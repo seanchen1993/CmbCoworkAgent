@@ -40,7 +40,9 @@ import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
 import { CmbDevClawLogo } from "@/components/branding/CmbDevClawLogo"
 import { TabbedPanel } from "@/components/tabs"
 import { RightPanel } from "@/components/panels/RightPanel"
-import { useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
+import { getWorkflowBrowserPanelFlex, useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
+import { useRightPanelModule } from "@/components/panels/useRightPanelModule"
+import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
@@ -87,7 +89,7 @@ const RequirementEntryView = lazy(() =>
 )
 import { ResizeHandle } from "@/components/ui/resizable"
 import { ResourcePanelOverlay } from "@/components/panels/ResourcePanelOverlay"
-import { openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
+import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
 import { PetStateBridge } from "@/components/pet/PetStateBridge"
 import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, useAppStore } from "@/lib/store"
 import { useGitChangeNoticeListener } from "@/components/git/GitChangeNotice"
@@ -157,6 +159,7 @@ const LEFT_MIN = 200
 const LEFT_MAX = 400
 const LEFT_DEFAULT = 280
 const LEFT_RESIZE_HANDLE_WIDTH = 6
+const hasSelectedBtw = (threadId: string): boolean => Boolean(useBtwChat.getState().selected[threadId])
 
 interface WorkerSplitHandleProps {
   onDrag: (totalDelta: number) => void
@@ -436,6 +439,7 @@ function App(): React.JSX.Element {
   // finish the old surface and yield before committing the new task/mode as a
   // single unit. In particular, the center must never render task B while the
   // right panel still reads task A from the global store.
+  const workflowFocusThreadId = workflowAgentFocusView?.threadId
   const selectedRenderRoute = useMemo(
     () => ({
       mainView,
@@ -443,7 +447,7 @@ function App(): React.JSX.Element {
       harnessSessionThreadId,
       workerFocusView,
       subagentFocusView,
-      workflowAgentFocusView
+      workflowFocusThreadId
     }),
     [
       currentThreadId,
@@ -451,18 +455,40 @@ function App(): React.JSX.Element {
       mainView,
       subagentFocusView,
       workerFocusView,
-      workflowAgentFocusView
+      workflowFocusThreadId
     ]
   )
   const renderedRoute = useDeferredValue(selectedRenderRoute)
   const renderRoutePending = renderedRoute !== selectedRenderRoute
   const renderedMainView = renderedRoute.mainView
   const renderedThreadId = renderedRoute.threadId
+  const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
+  const listenForRenderedThreadPreview = mainView === "thread" && currentThreadId === renderedThreadId
+  const activeRightPanelThreadId = mainView === "harness" ? harnessSessionThreadId : currentThreadId
+  const renderedRightPanelThreadId =
+    renderedMainView === "harness" ? renderedHarnessSessionThreadId : renderedThreadId
+  const restoreThreadPreview = useCompactToolDisplay()
+  useEffect(() => {
+    void window.api.turnFiles?.setCompactEditCapture?.(restoreThreadPreview).catch(error => {
+      console.warn("[TurnFiles] Could not update compact edit capture", error)
+    })
+  }, [restoreThreadPreview])
+  const { panelModule: routedPanelModule, selectedModule: selectedRightModule } = useRightPanelModule({
+    mainView,
+    threadId: activeRightPanelThreadId,
+    renderedMainView,
+    renderedThreadId: renderedRightPanelThreadId,
+    rightModule,
+    setRightModule,
+    hasSelectedBtw,
+    restoreThreadPreview
+  })
   const desktopBtw = useDesktopBtwViewport()
   const hasBtw = useBtwChat(state => state.tabs.some(tab => tab.parentId === renderedThreadId))
   const hasBtwLauncher = useBtwChat(state => renderedThreadId !== null && state.selected[renderedThreadId] === BTW_LAUNCHER_TAB)
-  const showBtw = desktopBtw && rightModule === "btw" && (hasBtw || hasBtwLauncher)
-  const panelModule = rightModule === "btw" && (!showBtw || renderedMainView !== "thread") ? "work" : rightModule
+  const showBtw = desktopBtw && routedPanelModule === "btw" && (hasBtw || hasBtwLauncher)
+  const panelModule = routedPanelModule === "btw" && (!showBtw || renderedMainView !== "thread") ? "work" : routedPanelModule
+  const threadSidebarWidth = sidebarCollapsed ? 0 : leftWidth + LEFT_RESIZE_HANDLE_WIDTH
   const {
     rightPanelSplitRef,
     rightPanelMainRef,
@@ -479,9 +505,17 @@ function App(): React.JSX.Element {
     handleRightResizeEnd,
     setPreviewFullscreen,
     setBrowserFullscreen
-  } = useRightPanelLayout({ rightModule: panelModule, sidebarWidth: sidebarCollapsed ? 0 : leftWidth })
+  } = useRightPanelLayout({
+    rightModule: panelModule,
+    sidebarWidth: sidebarCollapsed ? 0 : leftWidth,
+    sidebarOutsidePanelWidth: renderedMainView === "thread" ? threadSidebarWidth : 0,
+    threadPreviewSidebarWidth: restoreThreadPreview && renderedMainView === "thread"
+      ? threadSidebarWidth + LEFT_RESIZE_HANDLE_WIDTH : undefined,
+    // A docked preview uses the same fullscreen layout in both tool displays.
+    previewFullscreenScope: restoreThreadPreview || !rightPanelCollapsed
+      ? JSON.stringify([renderedMainView, renderedRightPanelThreadId, rightPanelCollapsed]) : undefined
+  })
 
-  const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
   const isThreadWorkerFocusActive =
     renderedMainView === "thread" &&
     Boolean(renderedThreadId && renderedRoute.workerFocusView?.threadId === renderedThreadId)
@@ -504,15 +538,19 @@ function App(): React.JSX.Element {
   const isSubagentFocusActive = isThreadSubagentFocusActive || isHarnessSubagentFocusActive
   const isThreadWorkflowAgentFocusActive =
     renderedMainView === "thread" &&
-    Boolean(renderedThreadId && renderedRoute.workflowAgentFocusView?.threadId === renderedThreadId)
+    Boolean(renderedThreadId && renderedRoute.workflowFocusThreadId === renderedThreadId)
   const isHarnessWorkflowAgentFocusActive =
     renderedMainView === "harness" &&
     Boolean(
       renderedHarnessSessionThreadId &&
-      renderedRoute.workflowAgentFocusView?.threadId === renderedHarnessSessionThreadId
+      renderedRoute.workflowFocusThreadId === renderedHarnessSessionThreadId
     )
   const isWorkflowAgentFocusActive =
     isThreadWorkflowAgentFocusActive || isHarnessWorkflowAgentFocusActive
+  const workflowBrowserWidth = isWorkflowAgentFocusActive && workflowAgentFocusView?.kind === "new-tab" &&
+    workflowAgentFocusView.threadId === renderedRightPanelThreadId ? workflowAgentFocusView.browserPanelWidth : undefined
+  const workflowBrowserFlex = workflowBrowserWidth === undefined ? undefined : getWorkflowBrowserPanelFlex(workflowBrowserWidth)
+  const splitConversationStyle = workflowBrowserFlex ? { flex: 1 } : { width: `${workerSplitLeftPercent}%` }
   const isAgentFocusActive =
     isWorkerFocusActive || isSubagentFocusActive || isWorkflowAgentFocusActive
   const isHarnessAgentFocusActive =
@@ -718,21 +756,32 @@ function App(): React.JSX.Element {
   const handleWorkerSplitResize = useCallback(
     (totalDelta: number) => {
       if (!workerSplitStartRef.current) {
+        const split = workerSplitRef.current
+        const width = split?.clientWidth || window.innerWidth
+        const leftWidth = workflowBrowserFlex && split?.firstElementChild?.getBoundingClientRect().width
         workerSplitStartRef.current = {
-          leftPercent: workerSplitLeftPercent,
-          width: workerSplitRef.current?.clientWidth || window.innerWidth
+          leftPercent: leftWidth ? leftWidth / width * 100 : workerSplitLeftPercent,
+          width
+        }
+        if (workflowBrowserFlex && renderedRightPanelThreadId) {
+          useAppStore.getState().clearWorkflowInspectorBrowserWidth(renderedRightPanelThreadId)
         }
       }
       const { leftPercent, width } = workerSplitStartRef.current
       const nextPercent = leftPercent + (totalDelta / Math.max(1, width)) * 100
       setWorkerSplitLeftPercent(Math.min(70, Math.max(30, nextPercent)))
     },
-    [workerSplitLeftPercent]
+    [renderedRightPanelThreadId, workerSplitLeftPercent, workflowBrowserFlex]
   )
 
   const selectPreviewModule = useCallback(() => {
     openResourcePanelOverlay("preview")
   }, [])
+
+  const requestThreadPreviewModule = useCallback(() => {
+    const route = useAppStore.getState()
+    if (route.mainView === "thread" && route.currentThreadId === renderedThreadId) selectPreviewModule()
+  }, [renderedThreadId, selectPreviewModule])
 
   const selectWorkModule = useCallback(() => {
     setRightModule("work")
@@ -751,10 +800,7 @@ function App(): React.JSX.Element {
     setHarnessSessionThreadId((prev) => (prev === threadId ? prev : threadId))
   }, [])
 
-  const activeRightPanelThreadId = mainView === "harness" ? harnessSessionThreadId : currentThreadId
-  useGitChangeNoticeListener(activeRightPanelThreadId, rightModule)
-  const renderedRightPanelThreadId =
-    renderedMainView === "harness" ? renderedHarnessSessionThreadId : renderedThreadId
+  useGitChangeNoticeListener(activeRightPanelThreadId, selectedRightModule, restoreThreadPreview)
   const isActiveRightPanelThreadGit = activeRightPanelThreadId
     ? Boolean(gitWorkspaceByThread[activeRightPanelThreadId])
     : false
@@ -777,6 +823,7 @@ function App(): React.JSX.Element {
   }, [fullSideView, fullSideHasTab])
   const sideFull = showBtwTabs && fullSideView?.parentId === renderedThreadId
   const mainTabVisible = sideFull && fullSideView.showMain
+  const sideChatSplit = showBtwTabs && !sideFull
   const sidePanelStyle = sideFull ? undefined : fullscreenRightPanelStyle
   const selectGitModule = useCallback(() => {
     if (activeRightPanelThreadId) {
@@ -785,51 +832,21 @@ function App(): React.JSX.Element {
     openResourcePanelOverlay("git")
   }, [activeRightPanelThreadId, setGitChangeNoticePending])
 
-  const rightModuleRef = useRef(rightModule)
-  const previousActiveRightPanelThreadIdRef = useRef<string | null>(activeRightPanelThreadId)
-  const previousMainViewRef = useRef(mainView)
-  rightModuleRef.current = rightModule
-
-  useEffect(() => {
-    const onPanelCloseRequest = window.api?.browser?.onPanelCloseRequest
-    if (typeof onPanelCloseRequest !== "function") return
-    return onPanelCloseRequest(() => {
-      if (rightModuleRef.current !== "browser") return
-      const side = useBtwChat.getState()
-      const selectedSideTab = activeRightPanelThreadId
-        ? side.selected[activeRightPanelThreadId]
-        : undefined
-      setRightModule(mainView === "thread" && selectedSideTab ? "btw" : "work")
-    })
+  const closeStandardBrowser = useCallback(() => {
+    if (useAppStore.getState().rightModule !== "browser") return
+    const side = useBtwChat.getState()
+    const selectedSideTab = activeRightPanelThreadId ? side.selected[activeRightPanelThreadId] : undefined
+    setRightModule(mainView === "thread" && selectedSideTab ? "btw" : "work")
   }, [activeRightPanelThreadId, mainView, setRightModule])
 
   useEffect(() => {
-    const previousActiveRightPanelThreadId = previousActiveRightPanelThreadIdRef.current
-    const previousMainView = previousMainViewRef.current
-    previousActiveRightPanelThreadIdRef.current = activeRightPanelThreadId
-    previousMainViewRef.current = mainView
-
-    const shouldPreserveCurrentModule =
-      rightModuleRef.current === "browser" &&
-      (mainView === "thread" || mainView === "harness") &&
-      previousMainView === mainView &&
-      Boolean(previousActiveRightPanelThreadId) &&
-      Boolean(activeRightPanelThreadId) &&
-      previousActiveRightPanelThreadId !== activeRightPanelThreadId
-
-    if (!shouldPreserveCurrentModule) {
-      const side = useBtwChat.getState()
-      const selectedSideTab = activeRightPanelThreadId ? side.selected[activeRightPanelThreadId] : undefined
-      setRightModule(mainView === "thread" && selectedSideTab ? "btw" : "work")
-    }
-
     try {
       // 主应用已经处于打开/查看状态，清空宠物完成任务提醒队列。
       window.api.pet.clearCompletedTasks()
     } catch (error) {
       console.warn("[App] Failed to clear pet completed tasks:", error)
     }
-  }, [activeRightPanelThreadId, mainView, setRightModule])
+  }, [activeRightPanelThreadId, mainView])
 
   useEffect(() => {
     if (mainView !== "harness") {
@@ -1093,7 +1110,12 @@ function App(): React.JSX.Element {
     <ThreadProvider>
       <BotConversationTransitions />
       <ThreadSearchDialog activateChat={() => {
-        if (previewFullscreen || browserFullscreen) setRightModule("work")
+        if (restoreThreadPreview && previewFullscreen && rightPanelCollapsed) {
+          closeResourcePanelOverlay("preview")
+          setPreviewFullscreen(false)
+        } else if (previewFullscreen || browserFullscreen) {
+          setRightModule("work")
+        }
         if (sideFull) setFullSideView(null)
       }} />
       {/*
@@ -1291,6 +1313,7 @@ function App(): React.JSX.Element {
                 title={rightPanelToggleText}
                 aria-label={rightPanelToggleText}
                 aria-pressed={!rightPanelCollapsed}
+                data-turn-file-focus-fallback={rightPanelCollapsed ? "" : undefined}
               >
                 {rightPanelCollapsed ? (
                   <PanelRightOpen
@@ -1392,52 +1415,46 @@ function App(): React.JSX.Element {
                     </Suspense>
                   </main>
                 ) : (
-                  <div className={sideFull ? "flex min-w-0 flex-1 flex-col overflow-hidden" : "contents"}>
-                    {/* Center - Content Panel */}
-                    {isAgentFocusActive ? (
+                  <div data-thread-conversation-columns data-side-full={sideFull || undefined}>
+                    {/* Keep the conversation mounted when an agent tools pane opens or closes. */}
+                    {(isAgentFocusActive || !previewFullscreen) && (
                       <main
-                        ref={workerSplitRef}
-                        className="relative flex flex-1 min-w-0 overflow-hidden bg-grid-subtle"
+                        ref={isAgentFocusActive ? workerSplitRef : rightPanelMainRef}
+                        data-workflow-inspector-split={isWorkflowAgentFocusActive || undefined}
+                        className={isAgentFocusActive
+                          ? "relative flex flex-1 min-w-0 overflow-hidden bg-grid-subtle"
+                          : fullscreenMainClassName}
+                        style={isAgentFocusActive ? undefined
+                          : sideFull && !mainTabVisible ? { display: "none" } : fullscreenMainStyle}
                       >
                         <section
-                          className="flex min-w-0 flex-col overflow-hidden"
-                          style={{ width: `${workerSplitLeftPercent}%` }}
+                          data-thread-conversation-content={isAgentFocusActive ? "split" : "single"}
+                          style={isAgentFocusActive ? splitConversationStyle : undefined}
                         >
                           {renderedThreadId ? (
-                            <TabbedPanel threadId={renderedThreadId} showTabBar={false} floatingChat />
+                            <TabbedPanel threadId={renderedThreadId} showTabBar={false} floatingChat
+                              deferWorkflowCardReads={!listenForRenderedThreadPreview || (!isAgentFocusActive && sideFull && !mainTabVisible)} />
                           ) : (
                             <div className="flex flex-1 items-center justify-center text-muted-foreground">
                               选择或创建一个任务开始
                             </div>
                           )}
                         </section>
-                        <WorkerSplitHandle onDrag={handleWorkerSplitResize} />
-                        <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                          {isWorkflowAgentFocusActive ? (
-                            <WorkflowAgentStreamPanel />
-                          ) : isWorkerFocusActive ? (
-                            <WorkerStreamPanel />
-                          ) : (
-                            <SubagentStreamPanel />
-                          )}
-                        </section>
+                        {isAgentFocusActive && (
+                          <>
+                            <WorkerSplitHandle onDrag={handleWorkerSplitResize} />
+                            <section className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ flex: workflowBrowserFlex }}>
+                              {isWorkflowAgentFocusActive ? (
+                                <WorkflowAgentStreamPanel />
+                              ) : isWorkerFocusActive ? (
+                                <WorkerStreamPanel />
+                              ) : (
+                                <SubagentStreamPanel />
+                              )}
+                            </section>
+                          </>
+                        )}
                       </main>
-                    ) : (
-                      !previewFullscreen && (
-                        <main
-                          ref={rightPanelMainRef}
-                          className={fullscreenMainClassName}
-                          style={sideFull && !mainTabVisible ? { display: "none" } : fullscreenMainStyle}
-                        >
-                          {renderedThreadId ? (
-                            <TabbedPanel threadId={renderedThreadId} showTabBar={false} floatingChat />
-                          ) : (
-                            <div className="flex flex-1 items-center justify-center text-muted-foreground">
-                              选择或创建一个任务开始
-                            </div>
-                          )}
-                        </main>
-                      )
                     )}
 
                     {renderedMainView === "thread" && !rightPanelCollapsed && !isAgentFocusActive && (
@@ -1453,13 +1470,16 @@ function App(): React.JSX.Element {
                         <div
                           ref={sideFull ? undefined : rightPanelContainerRef}
                           style={sidePanelStyle}
+                          data-side-chat-panel={sideChatSplit ? "" : undefined}
                           className={`${fullscreenRightPanelClassName} ${showBtw ? "border-l border-border" : ""} ${sideFull ? (mainTabVisible ? "order-first h-9" : "min-h-0 flex-1") : ""}`}
                         >
                           {/* Keep the main thread's file tracking and work-panel state alive during side chat. */}
                           <RightPanel
                             threadId={renderedThreadId}
                             moduleMode={panelModule}
-                            onRequestPreviewMode={selectPreviewModule}
+                            restoreThreadPreview={restoreThreadPreview}
+                            listenForResourcePreview={listenForRenderedThreadPreview}
+                            onRequestPreviewMode={requestThreadPreviewModule}
                             onRequestWorkMode={selectWorkModule}
                             onPreviewFullscreenChange={setPreviewFullscreen}
                             onBrowserFullscreenChange={setBrowserFullscreen}
@@ -1469,6 +1489,7 @@ function App(): React.JSX.Element {
                               key={renderedThreadId}
                               parentId={renderedThreadId}
                               full={sideFull}
+                              restoreThreadPreview={restoreThreadPreview}
                               mainTabVisible={mainTabVisible}
                               showMainTab={showMain => setFullSideView({ parentId: renderedThreadId, showMain })}
                               toggleFull={() => setFullSideView(sideFull ? null : { parentId: renderedThreadId, showMain: false })}
@@ -1547,6 +1568,7 @@ function App(): React.JSX.Element {
             {renderedMainView === "harness" && (
               <div
                 ref={isHarnessAgentFocusActive ? workerSplitRef : rightPanelSplitRef}
+                data-workflow-inspector-split={isHarnessWorkflowAgentFocusActive || undefined}
                 className="relative flex flex-1 overflow-hidden bg-grid-subtle"
               >
                 {!sidebarCollapsed && !isHarnessAgentFocusActive && (
@@ -1562,7 +1584,7 @@ function App(): React.JSX.Element {
                   key="harness-main"
                   style={
                     isHarnessAgentFocusActive
-                      ? { width: `${workerSplitLeftPercent}%` }
+                      ? splitConversationStyle
                       : fullscreenMainStyle
                   }
                   className={
@@ -1603,7 +1625,7 @@ function App(): React.JSX.Element {
                 {isHarnessAgentFocusActive && (
                   <>
                     <WorkerSplitHandle onDrag={handleWorkerSplitResize} />
-                    <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                    <section className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ flex: workflowBrowserFlex }}>
                       {isHarnessWorkflowAgentFocusActive ? (
                         <WorkflowAgentStreamPanel />
                       ) : isHarnessWorkerFocusActive ? (
@@ -1632,6 +1654,7 @@ function App(): React.JSX.Element {
                       >
                         <RightPanel
                           threadId={renderedHarnessSessionThreadId}
+                          compactSessionDiff={restoreThreadPreview}
                           moduleMode={panelModule}
                           showSystemConstraints={renderedMainView === "harness"}
                           onRequestPreviewMode={selectPreviewModule}
@@ -1697,10 +1720,16 @@ function App(): React.JSX.Element {
             {renderedMainView !== "bots" && (
               <ResourcePanelOverlay
                 isAgentFocusActive={isAgentFocusActive}
+                sidebarWidth={threadSidebarWidth}
+                previewFullscreen={previewFullscreen}
+                onPreviewFullscreenChange={setPreviewFullscreen}
+                restoreThreadPreview={restoreThreadPreview}
                 renderedMainView={renderedMainView}
                 renderedPanelThreadId={renderedRightPanelThreadId}
                 btwTabsVisible={showBtwTabs}
                 btwPaneVisible={showBtwTabs && !mainTabVisible}
+                sideChatSplit={sideChatSplit}
+                onStandardBrowserCloseRequest={closeStandardBrowser}
               />
             )}
           </div>

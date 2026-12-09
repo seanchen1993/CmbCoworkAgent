@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto"
 import { isIP } from "node:net"
 import { z } from "zod"
-import type { TemplateConnectionPreview, TemplateRemoteMcp } from "../../shared/bots/templates"
+import type {
+  TemplateConnectionPreview,
+  TemplateMcpConfig,
+  TemplateRemoteMcp
+} from "../../shared/bots/templates"
 import { resolveMcpConnectorKind } from "../mcp/connector-kind"
 import type { McpConnectorConfig } from "../types"
 
@@ -42,25 +46,32 @@ export const templateRemoteSchema = z
   .object({
     url: z
       .string()
-      .refine((raw) => !!portableUrl(raw), "需要可分享的免鉴权服务地址")
+      .refine((raw) => !!portableUrl(raw), "需要可分享的服务地址")
       .transform((raw) => new URL(raw).href),
     transport: z.enum(["streamable-http", "sse"]).optional()
   })
   .strict()
 
-export function portableMcp(c: McpConnectorConfig): TemplateRemoteMcp | undefined {
+export function shareableMcpConfig(c: McpConnectorConfig): TemplateMcpConfig {
+  if (resolveMcpConnectorKind(c) === "stdio") return { setupHint: "local-command" }
+  const url = portableUrl(c.url ?? "")
+  const headers = Object.values(c.advanced?.headers ?? {})
+  // Header values are private even when the same value was also pasted into the endpoint.
   if (
-    resolveMcpConnectorKind(c) !== "remote" ||
+    !url ||
     c.command ||
     c.args?.length ||
     Object.keys(c.env ?? {}).length ||
-    Object.keys(c.advanced?.headers ?? {}).length
-  )
-    return
-  const url = portableUrl(c.url ?? "")
-  return url
-    ? { url, ...(c.advanced?.transport ? { transport: c.advanced.transport } : {}) }
-    : undefined
+    headers.some((value) =>
+      value.split(/\s+/).some((part) => part.length >= 4 && url.includes(part))
+    )
+  ) {
+    return { setupHint: "service-url" }
+  }
+  return {
+    remote: { url, ...(c.advanced?.transport ? { transport: c.advanced.transport } : {}) },
+    ...(headers.length ? { setupHint: "credentials" as const } : {})
+  }
 }
 
 export function matchTemplateConnection(remote: TemplateRemoteMcp, local: McpConnectorConfig[]) {
@@ -75,27 +86,23 @@ export function matchTemplateConnection(remote: TemplateRemoteMcp, local: McpCon
 }
 
 export function previewConnections(
-  requirements: Pick<TemplateConnectionPreview, "key" | "required" | "remote">[],
+  requirements: Pick<TemplateConnectionPreview, "key" | "required" | "remote" | "setupHint">[],
   local: McpConnectorConfig[]
-): Pick<
-  import("../../shared/bots/templates").BotPackagePreview,
-  "connections" | "availableConnections"
-> {
+): { connections: TemplateConnectionPreview[] } {
   return {
-    connections: requirements.map(({ key, required, remote }) => {
-      if (!remote) return { key, required }
+    connections: requirements.map(({ key, required, remote, setupHint }) => {
+      const base = { key, required, setupHint }
+      if (!remote) return base
       const match = matchTemplateConnection(remote, local)
       if (match)
         return {
-          key,
-          required,
+          ...base,
           remote,
           action: match.enabled ? "reuse" : "disabled",
           localName: match.name
         }
-      return { key, required, remote, action: "add", approval: connectionApproval(remote) }
-    }),
-    availableConnections: local.filter((c) => c.enabled).map(({ id, name }) => ({ id, name }))
+      return { ...base, remote, action: "add", approval: connectionApproval(remote) }
+    })
   }
 }
 

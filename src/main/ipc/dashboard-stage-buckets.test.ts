@@ -106,7 +106,7 @@ it("按主轮次统计模式，Bot 接管 Feature 只占一轮并保留两种归
     { conversationMode: "project", harnessProjectId: "p" },
     { conversationMode: "project", ...feature },
     { conversationMode: "project", ...feature, botId: "b" },
-    feature, {},
+    feature, {}, { botId: "legacy-bot" },
     { traceKind: "subagent", ...feature, botId: "b" },
     { triggerSource: "internal_notification", botId: "b" }
   ].map(fields => ({ ...rootTurn, ...fields }))
@@ -116,7 +116,7 @@ it("按主轮次统计模式，Bot 接管 Feature 只占一轮并保留两种归
     [name, { doc_count: roots.filter(doc => matches(bucket.filter, doc)).length }]
   ))
   expect(readConversationRounds({ doc_count: roots.length, ...buckets })).toEqual({
-    total: 7, ordinary: 1, project: 4, botChat: 1, unknown: 1, bot: 2, feature: 3, botFeature: 1
+    total: 8, ordinary: 2, project: 4, botChat: 2, unknown: 0, bot: 3, feature: 3, botFeature: 1
   })
 })
 

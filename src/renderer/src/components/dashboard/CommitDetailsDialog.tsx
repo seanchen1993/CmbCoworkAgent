@@ -660,6 +660,7 @@ function NonGitAdoptionReportsPanel({
           upperOrgLv1: upperOrgLv1.trim() || null,
           userKeyword: userKeyword.trim() || null,
           orgLv1List: scopeUpperOrgLv1 ?? [],
+          selectedGroups: scope?.selectedGroups,
           projectMode: scope?.projectMode,
           projectId: scope?.projectId ?? null,
           featureSlug: scope?.featureSlug ?? null,
@@ -687,6 +688,7 @@ function NonGitAdoptionReportsPanel({
       scope?.projectMode,
       scope?.usedSkillsOnly,
       scopeUpperOrgLv1,
+      scope?.selectedGroups,
       userFilter
     ]
   )

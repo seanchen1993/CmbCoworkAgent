@@ -346,7 +346,8 @@ import {
   hasPendingApprovalForThread,
   isActiveAgentRunAborting,
   registerAgentHandlers,
-  shutdownAllAgentTasks
+  shutdownAllAgentTasks,
+  waitForLiveToolResultForPreview
 } from "./ipc/agent"
 import { registerWorkflowHandlers } from "./ipc/workflows"
 import { registerThreadHandlers } from "./ipc/threads"
@@ -1221,10 +1222,6 @@ if (browserNativeMessagingHostLaunch) {
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
     registerAgentHandlers(ipcMain, getChatWindow)
-    registerWorkflowHandlers(ipcMain)
-    const deleteThread = registerThreadHandlers(ipcMain)
-    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
-    registerThreadSearchHandlers(ipcMain)
     // A locally built desktop can load the bundled file without a dev server.
     const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
@@ -1237,15 +1234,23 @@ if (browserNativeMessagingHostLaunch) {
         isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
         isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
     }
+    const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
+      trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
+    registerWorkflowHandlers(ipcMain, canReadThreadHistory)
+    const deleteThread = registerThreadHandlers(ipcMain, canReadThreadHistory)
+    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
+    registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
       ipcMain,
-      (event, thread) => trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread),
+      canReadThreadHistory,
       thread => hasActiveAgentRun(thread) || hasPendingApprovalForThread(thread),
-      thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined
+      thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined,
+      waitForLiveToolResultForPreview,
+      trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
-    registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
+    registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
     registerSkillsHandlers(ipcMain)

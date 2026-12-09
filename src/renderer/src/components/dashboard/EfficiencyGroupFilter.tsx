@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import { Check, ChevronDown } from "lucide-react"
 import {
   projectMetricGroupKey,
+  type DashboardOverviewTab,
   type ProjectMetricGroup,
   type ProjectMetricGroupOptions
 } from "../../../../shared/project-metrics"
@@ -16,6 +17,7 @@ import {
 } from "./efficiency-filter-styles"
 
 interface EfficiencyGroupFilterProps extends ProjectMetricGroupOptions {
+  overviewTab?: DashboardOverviewTab
   value: ProjectMetricGroup[]
   onChange: (groups: ProjectMetricGroup[]) => void
   refreshKey: number
@@ -28,6 +30,7 @@ export function EfficiencyGroupFilter({
   granularity,
   upperOrgLv1,
   dateBasis,
+  overviewTab,
   value,
   onChange,
   refreshKey
@@ -37,9 +40,10 @@ export function EfficiencyGroupFilter({
     [upperOrgLv1]
   )
   const filters = useMemo(
-    () => ({ range, granularity, upperOrgLv1: realRooms, dateBasis }),
-    [range, granularity, realRooms, dateBasis]
+    () => ({ range, granularity, upperOrgLv1: realRooms, dateBasis, overviewTab }),
+    [range, granularity, realRooms, dateBasis, overviewTab]
   )
+  const [opened, setOpened] = useState(false)
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{
     filters: ProjectMetricGroupOptions
@@ -49,9 +53,12 @@ export function EfficiencyGroupFilter({
     error?: string
   }>()
   useEffect(() => {
-    if (!filters.upperOrgLv1?.length) return
+    if (!filters.upperOrgLv1?.length || (filters.overviewTab && !opened)) return
     let cancelled = false
-    void window.api.dashboard.projectMetricGroupOptions(filters).then(
+    const request = filters.overviewTab
+      ? window.api.dashboard.overviewGroupOptions(filters.upperOrgLv1, filters.overviewTab)
+      : window.api.dashboard.projectMetricGroupOptions(filters)
+    void request.then(
       (response) => {
         if (cancelled) return
         setResult({
@@ -70,7 +77,7 @@ export function EfficiencyGroupFilter({
     return () => {
       cancelled = true
     }
-  }, [filters, refreshKey, retry])
+  }, [filters, refreshKey, retry, opened])
 
   const enabled = realRooms.length > 0
   const current =
@@ -102,7 +109,11 @@ export function EfficiencyGroupFilter({
   return (
     <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
       <span className="text-xs text-muted-foreground">组筛选</span>
-      <Popover>
+      <Popover
+        onOpenChange={(open) => {
+          if (open && overviewTab) setOpened(true)
+        }}
+      >
         <PopoverTrigger asChild>
           <Button
             aria-label={`组筛选：${title}`}

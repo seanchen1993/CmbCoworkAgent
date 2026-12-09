@@ -85,6 +85,7 @@ describe("thread mutation incarnation lease", () => {
     expect(flush).toBeGreaterThanOrEqual(0)
     expect(mark).toBeGreaterThan(flush)
     expect(release).toBeGreaterThan(mark)
+    expect(settlement.slice(flush, mark)).toContain("...(interruptedForkBoundary ?")
     expect(settlement.slice(mark, release)).toContain('source: "agent_run_interrupted"')
     for (const kind of ["invoke", "resume", "interrupt"]) {
       expect(agent).toMatch(new RegExp(`kind: "${kind}",[\\s\\S]{0,220}interruptedForkBoundary,`))

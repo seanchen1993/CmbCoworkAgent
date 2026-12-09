@@ -10,6 +10,22 @@ export interface StreamPanelMessageWindow<T> {
   messages: T[]
 }
 
+/** Keep calls and interleaved receipts from the same locally available turn together. */
+export function extendWindowForToolResults<T extends { role: string; tool_calls?: unknown[] }>(
+  messages: readonly T[],
+  window: StreamPanelMessageWindow<T>
+): StreamPanelMessageWindow<T> {
+  if (window.end === messages.length || !window.messages.some(message => message.tool_calls?.length)) {
+    return window
+  }
+  let start = window.start
+  while (start > 0 && messages[start].role !== "user") start -= 1
+  let end = window.end
+  while (end < messages.length && messages[end].role !== "user") end += 1
+  return start === window.start && end === window.end
+    ? window : { start, end, messages: messages.slice(start, end) }
+}
+
 export interface StreamPanelMessageProjection {
   messages: Message[]
   contentVersion: number

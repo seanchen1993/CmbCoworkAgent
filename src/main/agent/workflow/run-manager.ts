@@ -22,6 +22,7 @@ import {
   prepareWorkflowRunStorage,
   pruneWorkflowRuns,
   type WorkflowFlushFailureSnapshot,
+  type WorkflowRunStore,
   workflowThreadDisposalEpoch
 } from "./run-store"
 import { runWorkflowSubagent, type WorkflowSubagentDeps } from "./subagent"
@@ -114,6 +115,7 @@ interface ActiveWorkflowRun {
   controller: AbortController
   userCancelled: boolean
   settled: Promise<void>
+  runStore: WorkflowRunStore
   /** Worktrees created by this run's isolated agents. Reclaimed when the run
    * settles or is cancelled; kept deliverables survive both. */
   worktrees: WorkflowWorktreeLedger
@@ -206,7 +208,7 @@ const trackedAgentStreamWebContents = new Set<number>()
 // until the next super-step (values frames arrive only per super-step, so a multi-minute tool
 // call would otherwise show "waiting" the whole time). Just a ref swap per frame — the
 // cumulative snapshot is already alive in the run — and cleared when the agent finishes.
-const agentLatestSnapshot = new Map<string, { snapshot: unknown; label: string }>()
+const agentLatestSnapshot = new Map<string, { snapshot: unknown; label: string; startedAt: string }>()
 
 /** Serialize ONE agent snapshot and send it to a single webContents (catch-up on open).
  * Best-effort + display-only: never throws, never touches the run. */
@@ -216,6 +218,7 @@ function sendAgentSnapshotTo(
   runId: string,
   agentIndex: number,
   label: string,
+  startedAt: string,
   snapshot: unknown
 ): void {
   try {
@@ -226,6 +229,7 @@ function sendAgentSnapshotTo(
       runId,
       agentIndex,
       label,
+      startedAt,
       snapshotMessages
     })
   } catch {
@@ -237,9 +241,18 @@ function agentStreamInterestKey(threadId: string, runId: string, agentIndex: num
   return `${threadId}|${runId}|${agentIndex}`
 }
 
+function clearAgentStreamInterest(key: string): void {
+  agentStreamInterest.delete(key)
+  // A returning viewer gets the current catch-up frame. Drop any older queued
+  // frame so it cannot arrive after that catch-up.
+  const timer = agentSnapshotCoalescers.get(key)?.timer
+  if (timer) clearTimeout(timer)
+  agentSnapshotCoalescers.delete(key)
+}
+
 function purgeAgentStreamInterestFor(webContentsId: number): void {
   for (const [key, ids] of agentStreamInterest) {
-    if (ids.delete(webContentsId) && ids.size === 0) agentStreamInterest.delete(key)
+    if (ids.delete(webContentsId) && ids.size === 0) clearAgentStreamInterest(key)
   }
 }
 
@@ -286,11 +299,11 @@ export function setWorkflowAgentStreamInterest(
     // its stream listener synchronously right after this IPC call, so it is ready to receive.
     const latest = agentLatestSnapshot.get(key)
     if (latest) {
-      sendAgentSnapshotTo(webContents, threadId, runId, agentIndex, latest.label, latest.snapshot)
+      sendAgentSnapshotTo(webContents, threadId, runId, agentIndex, latest.label, latest.startedAt, latest.snapshot)
     }
   } else {
     const ids = agentStreamInterest.get(key)
-    if (ids && ids.delete(id) && ids.size === 0) agentStreamInterest.delete(key)
+    if (ids && ids.delete(id) && ids.size === 0) clearAgentStreamInterest(key)
   }
 }
 
@@ -334,20 +347,18 @@ function emitWorkflowAgentSnapshot(
   runId: string,
   agentIndex: number,
   label: string,
+  startedAt: string,
   snapshot: unknown
 ): void {
   const interestKey = agentStreamInterestKey(parentThreadId, runId, agentIndex)
   // Remember the latest frame for catch-up on a LATER open (see setWorkflowAgentStreamInterest),
   // even when nobody is watching yet — a ref swap, no serialize/clone. Cleared on finish.
-  agentLatestSnapshot.set(interestKey, { snapshot, label })
+  agentLatestSnapshot.set(interestKey, { snapshot, label, startedAt })
   // Gate: do NOTHING further (no serialize, no clone, no send) unless a renderer is actively
   // viewing THIS agent. Just a Map.has — near-zero cost for everyone else.
   if (!agentStreamInterest.has(interestKey)) return
   try {
-    // Coalesce key matches the interest key's scoping (parentThreadId|runId|agentIndex): runId is
-    // only 48-bit random, so without the thread the throttle slots of two threads' runs that collide
-    // on runId + agentIndex could overwrite each other. Near-zero, but keep it consistent.
-    coalesceAgentSnapshotEmit(`${parentThreadId}:${runId}:${agentIndex}`, () => {
+    coalesceAgentSnapshotEmit(interestKey, () => {
       try {
         // Re-read at flush time (a window may have closed during the coalesce window) and
         // send ONLY to the webContents that registered interest for THIS agent — never a
@@ -358,7 +369,7 @@ function emitWorkflowAgentSnapshot(
         const snapshotMessages = serializeWorkflowAgentSnapshotMessages(snapshot)
         if (!snapshotMessages) return
         const channel = `${WORKFLOW_AGENT_STREAM_CHANNEL_PREFIX}${parentThreadId}`
-        const payload = { runId, agentIndex, label, snapshotMessages }
+        const payload = { runId, agentIndex, label, startedAt, snapshotMessages }
         for (const wcId of recipients) {
           try {
             const wc = webContents.fromId(wcId)
@@ -697,6 +708,14 @@ class WorkflowRunManager {
           startedAt: run.startedAt
         }
       : undefined
+  }
+
+  /** Cached agents can be inspected as soon as the engine reports their replay. */
+  getActiveCachedAgentToolStreamKey(reference: WorkflowRunReference, agentIndex: number): string | undefined {
+    const run = this.active.get(reference.threadId)
+    if (run?.runId !== reference.runId || run.startedAt !== reference.startedAt) return undefined
+    const agent = run.runStore.state.agents.find((candidate) => candidate.index === agentIndex)
+    return agent?.status === "cached" ? agent.toolStreamKey : undefined
   }
 
   /** A renderer can observe the engine's terminal event while manager-owned
@@ -1182,6 +1201,7 @@ class WorkflowRunManager {
       startedAt: now,
       userCancelled: false,
       settled: Promise.resolve(),
+      runStore,
       worktrees: new WorkflowWorktreeLedger({
         workspacePath: request.workspacePath,
         runId: request.runId,
@@ -1235,6 +1255,9 @@ class WorkflowRunManager {
             workflowEvent: { kind: "log", runId: request.runId, message: request.resumeNote! }
           })
         }
+        const resumeToolStreamKeys = new Set(
+          runStore.state.journal.map((item) => `${item.hash}_c${item.index}`)
+        )
         const engineResult = await runWorkflowEngine({
           parsed: request.parsed,
           runStore,
@@ -1290,6 +1313,12 @@ class WorkflowRunManager {
                 label: subRequest.label,
                 phase: subRequest.phase,
                 runId: request.runId,
+                runStartedAtMs: Date.parse(now),
+                // If this live call reuses a journal key, its capture cannot
+                // prove which attempt produced the result a later run replays.
+                replayToolStreamKey: resumeToolStreamKeys.has(subRequest.toolStreamKey)
+                  ? undefined
+                  : subRequest.toolStreamKey,
                 signal: subRequest.signal,
                 roleSystemPrompt: subRequest.roleSystemPrompt,
                 disallowedTools: subRequest.disallowedTools,
@@ -1302,6 +1331,7 @@ class WorkflowRunManager {
                     request.runId,
                     subRequest.agentIndex,
                     subRequest.label,
+                    now,
                     snapshot
                   )
                 }

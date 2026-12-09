@@ -118,6 +118,10 @@ export interface BrowserPanelRequest {
   restoreDefaultPanelWidth?: boolean
 }
 
+export interface BrowserPanelCloseRequest {
+  threadId: string
+}
+
 export interface BrowserNavigateOptions {
   workspacePath?: string | null
 }

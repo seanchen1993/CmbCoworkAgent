@@ -4,6 +4,51 @@
 @import "@fontsource/inter/600.css";
 @import "@fontsource/inter/700.css";
 @import "./components/chat/git-branch-menu.css";
+@import "./components/bots/bot-market.css";
+
+/* A file opened beside a chat shares the space to the right of the task sidebar. */
+:is(.thread-preview-width, [data-thread-preview-width]) {
+  --preview-space: max(0px, calc(100% - var(--preview-sidebar-width)));
+  --preview-max: calc(var(--preview-space) - min(var(--chat-min), var(--preview-space) / 2));
+}
+
+.thread-preview-width {
+  max-width: var(--preview-max);
+}
+
+[data-thread-preview-width] {
+  width: min(var(--preview-max), max(var(--preview-min), var(--preview-space) * var(--preview-ratio)));
+}
+
+[data-thread-preview-split] {
+  position: relative;
+  inset: auto;
+  flex: none;
+}
+
+[data-thread-preview-width]:not([data-thread-preview-split]) {
+  left: auto;
+}
+
+[data-thread-preview-split]:has(> [data-turn-file-maximized]) {
+  position: static;
+}
+
+[data-thread-preview-split] > [data-turn-file-maximized] {
+  position: absolute;
+  inset: 0 0 0 auto;
+  max-width: var(--preview-space);
+}
+
+/* A parent preview borrows the split side chat's existing column and divider. */
+[data-side-chat-panel] {
+  anchor-name: --side-chat-panel;
+}
+
+[data-side-chat-drawer]:not(:has(> [data-turn-file-maximized])) {
+  left: auto;
+  width: anchor-size(--side-chat-panel width, 0px);
+}
 
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -1320,6 +1365,50 @@
   }
 }
 
+/* Keep both conversation boxes in layout when the split changes. Chromium 142
+   can skip layout of nested query containers after display: contents changes. */
+[data-thread-conversation-columns] {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+[data-thread-conversation-columns][data-side-full] {
+  flex-direction: column;
+  overflow: hidden;
+}
+
+[data-thread-conversation-content] {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+[data-thread-conversation-content="single"] {
+  flex: 1;
+}
+
+/* Keep the split geometry so a hidden conversation can save its reading position. */
+[data-workflow-inspector-split]:has(> section > [data-workflow-inspector-fullview]) > :is(main, section):first-child,
+[data-workflow-inspector-split]:has(> section > [data-workflow-inspector-fullview]) > [role="separator"] {
+  visibility: hidden;
+  interactivity: inert;
+}
+
+[data-workflow-inspector-split] > section > [data-workflow-inspector-fullview] {
+  position: absolute;
+  inset: 0;
+}
+
 button {
   cursor: pointer;
+}
+
+.compact-file-tree-guides {
+  position: absolute;
+  inset-block: -1px;
+  left: 10px;
+  pointer-events: none;
+  background: repeating-linear-gradient(to right, transparent 0 5px, var(--color-border) 5px 6px, transparent 6px 12px);
 }

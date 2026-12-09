@@ -1,3 +1,4 @@
+import { projectMetricGroupFilter, validateProjectMetricGroups } from "./project-metric-group-scope"
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
@@ -14,6 +15,7 @@ interface Access {
 const source = readFileSync(new URL("./dashboard.ts", import.meta.url), "utf8")
 const ast = ts.createSourceFile("dashboard.ts", source, ts.ScriptTarget.Latest, true)
 const names = new Set([
+  "buildDashboardOrgFilter",
   "requireDashboardUncommittedAnalysisAccess",
   "getDashboardOrgFilterDefaults",
   "isDashboardProjectModeAdmin",
@@ -70,6 +72,8 @@ function fixture(override: Partial<Access> = {}) {
     }
   })
   const deps = {
+    projectMetricGroupFilter,
+    validateProjectMetricGroups,
     getDashboardAccessContext: () => access,
     requireDashboardAccess: () => {
       if (!access.loggedIn) throw new Error("请先登录后再查看运营面板")

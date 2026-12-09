@@ -21,6 +21,7 @@ import type { LocalBotHost } from "./host"
 import {
   choices,
   makePackage,
+  createTemplateBrowser,
   stageLocal,
   install,
   pending,
@@ -50,6 +51,7 @@ const fixtures = vi.hoisted(() => ({
   root: "",
   token: "test-only",
   ystId: "test-author",
+  sapId: "synthetic",
   global: [] as string[],
   connections: [] as (McpConnectorUpsert & { id: string; enabled: boolean })[]
 }))
@@ -72,7 +74,7 @@ vi.mock("../storage", async (original) => ({
   deleteMcpConnector: (id: string) => {
     fixtures.connections = fixtures.connections.filter((c) => c.id !== id)
   },
-  getUserInfo: () => ({ sapId: "synthetic", ystId: fixtures.ystId, ystIdToken: fixtures.token })
+  getUserInfo: () => ({ sapId: fixtures.sapId, ystId: fixtures.ystId, ystIdToken: fixtures.token })
 }))
 const sample = resolve("docs/examples/bot-templates/java-reviewer-1.0.0.zip")
 let root: string, db: NativeSqliteAdapter, store: BotStore, host: LocalBotHost
@@ -107,6 +109,7 @@ vi.mock("../models/registry", async (original) => ({
 beforeEach(async () => {
   fixtures.token = "test-only"
   fixtures.ystId = "test-author"
+  fixtures.sapId = "synthetic"
   root = await fs.mkdtemp(join(tmpdir(), "bot-template-test-"))
   fixtures.global = []
   fixtures.connections = []
@@ -337,12 +340,47 @@ describe("Bot template lifecycle", () => {
       )
     })
   })
+  it("keeps browsing off disk and resumes a single installation with the recipient’s choices", async () => {
+    const path = await zipWith((m) => {
+      m.setup = {
+        connections: [
+          { kind: "tracker", required: true },
+          { kind: "reports", required: false }
+        ]
+      }
+    })
+    const browser = createTemplateBrowser()
+    for (let i = 0; i < 2; i++) {
+      const p = await browser.local(path)
+      expect(await pending()).toEqual([])
+      expect(
+        await fs.stat(templateDirectory(p.installationId, "drafts")).catch(() => null)
+      ).toBeNull()
+      browser.release(p.installationId)
+    }
+    const p = await browser.local(path)
+    const selected = { tracker: "mine", reports: "" }
+    await browser.configure(p.installationId, selected)
+    browser.release(p.installationId)
+    const reopened = await createTemplateBrowser().local(path)
+    expect(reopened).toMatchObject({ installationId: p.installationId, savedConnections: selected })
+    expect(await pending()).toHaveLength(1)
+    await expect(install(host, p.installationId, selected)).rejects.toThrow("连接器")
+    expect((await browser.refresh(p.installationId)).savedConnections).toEqual(selected)
+    fixtures.connections = [{ id: "mine", name: "my tracker", enabled: true }]
+    expect((await install(host, p.installationId, selected)).templateSource?.connections).toEqual({
+      tracker: "mine"
+    })
+    expect(await pending()).toEqual([])
+  })
   it("keeps a recoverable draft on missing setup and rejects a modified archive before creating any Bot", async () => {
     const path = await zipWith((m) => {
       m.setup = { connections: [{ kind: "issue-tracker", required: true }] }
     })
     const draft = await stageLocal(path)
-    await expect(install(host, draft.installationId)).rejects.toThrow("issue-tracker")
+    await expect(
+      install(host, draft.installationId, { "issue-tracker": "missing" })
+    ).rejects.toThrow("issue-tracker")
     db.close()
     restart()
     expect((await pending())[0]).toMatchObject({
@@ -397,10 +435,9 @@ describe("Bot template lifecycle", () => {
     ]
     const options = (await choices(host, author.id)).connectionChoices
     expect(options.find((c) => c.name === "Reports")).toMatchObject({
-      shareEndpoint: true,
       remote: { url }
     })
-    expect(options.find((c) => c.name === "Issues")?.remote).toBeUndefined()
+    expect(options.find((c) => c.name === "Issues")?.remote).toEqual({ url })
     expect(options.find((c) => c.name === "My workspace")?.remote).toBeUndefined()
     const input = {
       botId: author.id,
@@ -410,15 +447,15 @@ describe("Bot template lifecycle", () => {
       skillIds: [],
       routineIds: [],
       assetIds: [],
-      connections: [
-        { kind: "Reports", required: true, shareEndpoint: true },
-        { kind: "Issues", required: false }
-      ]
+      connections: ["Reports", "Issues"]
     }
     const result = await makePackage(host, input, new Map())
     const archive = new AdmZip(result.bytes)
-    const portable = { Reports: { url, transport: "streamable-http" } }
-    expect(JSON.parse(archive.readAsText(".mcp.json"))).toEqual({ mcpServers: portable })
+    const portable = { Reports: { url, transport: "streamable-http" }, Issues: { url } }
+    expect(JSON.parse(archive.readAsText(".mcp.json"))).toEqual({
+      mcpServers: portable,
+      "x-devclaw-setup": { Issues: "credentials" }
+    })
     const contents = archive
       .getEntries()
       .map((e) => e.getData().toString())
@@ -444,13 +481,13 @@ describe("Bot template lifecycle", () => {
     expect(first.connections?.[0]).toMatchObject({ key: "Reports", action: "add" })
     expect(fixtures.connections).toHaveLength(1)
     await expect(install(host, first.installationId)).rejects.toThrow("确认")
-    const approvals = [first.connections![0].approval!]
+    const approvals = first.connections!.map((c) => c.approval!)
     const [one, two] = await Promise.all(
       [first, second].map((d) => install(host, d.installationId, {}, approvals))
     )
     const id = one.templateSource!.connections!.Reports
     expect(two.templateSource!.connections!.Reports).toBe(id)
-    expect(fixtures.connections).toHaveLength(2)
+    expect(fixtures.connections).toHaveLength(3)
     expect(fixtures.connections.find((c) => c.id === id)).toMatchObject({
       name: "Reports 2",
       url,
@@ -503,77 +540,126 @@ describe("Bot template lifecycle", () => {
     enabled.enabled = false
     const disabled = await stageLocal(path)
     expect(disabled.connections?.[0].action).toBe("disabled")
-    await expect(install(host, disabled.installationId)).rejects.toThrow("启用")
-    expect(fixtures.connections).toHaveLength(2)
+    expect(
+      (await install(host, disabled.installationId)).templateSource?.connections?.Reports
+    ).toBe(id)
+    expect(enabled.enabled).toBe(false)
+    expect(fixtures.connections).toHaveLength(3)
   })
 
-  it("shares only enabled MCP names or inherited requirements and binds the recipient's own connector", async () => {
+  it("shares manual MCP setup through the package without carrying local settings or auto-binding a recipient", async () => {
     const author = store.create({
       name: "发布者",
       color: "#111111",
       instructions: "",
       modelRef: null
     })
-    const git = {
-      id: "author-only-id",
-      name: "GitLab",
-      enabled: true,
-      url: "https://author.example.invalid/mcp",
-      env: { TOKEN: "author-only-secret" }
-    }
     fixtures.connections = [
-      git,
-      { id: "another", name: "gitlab", enabled: true },
+      { id: "one", name: "GitLab", enabled: true, url: "https://one.example.test" },
+      { id: "two", name: "gitlab", enabled: true, url: "https://two.example.test" },
+      {
+        id: "signed",
+        name: "签名地址",
+        enabled: true,
+        url: "https://svc.example.test/mcp?key=author-only-secret"
+      },
+      {
+        id: "local",
+        name: "本地命令",
+        enabled: true,
+        kind: "stdio",
+        command: "local-mcp",
+        env: { TOKEN: "author-only-secret" }
+      },
+      {
+        id: "path",
+        name: "个人路径",
+        enabled: true,
+        url: "https://svc.example.test/secret-path",
+        advanced: { headers: { Authorization: "Bearer secret-path" } }
+      },
       { id: "off", name: "停用", enabled: false }
     ]
-    const picks = await choices(host, author.id)
-    expect(picks.connectionChoices).toEqual([
-      { id: "GitLab", name: "GitLab", selected: false, required: true }
-    ])
-    const input = {
+    const { connectionChoices } = await choices(host, author.id)
+    expect(connectionChoices).toHaveLength(4)
+    const setup = { 签名地址: "service-url", 本地命令: "local-command", 个人路径: "service-url" }
+    const names = Object.keys(setup)
+    for (const [name, setupHint] of Object.entries(setup)) {
+      const c = connectionChoices.find((choice) => choice.name === name)!
+      expect(c).toMatchObject({ selected: false, setupHint })
+      expect(c.reason).toBeUndefined()
+      expect(c.remote).toBeUndefined()
+    }
+    const form = {
       botId: author.id,
-      key: "git-review",
+      key: "dev-helper",
       version: "1.0.0",
-      description: "review",
+      description: "",
       skillIds: [],
       routineIds: [],
       assetIds: [],
-      connections: [{ kind: "GitLab", required: true }]
+      connections: names
     }
-    const pkg = await makePackage(host, input, new Map())
-    expect(pkg.manifest.setup?.connections).toEqual(input.connections)
-    const serialized = JSON.stringify(pkg.manifest)
-    for (const privateValue of [git.id, git.env.TOKEN, git.url])
-      expect(serialized).not.toContain(privateValue)
-    for (const kind of ["停用", "随便输入"]) {
-      await expect(
-        makePackage(host, { ...input, connections: [{ kind, required: true }] }, new Map())
-      ).rejects.toThrow("未启用")
+    for (const kind of ["gitlab", "停用", "未登记"]) {
+      await expect(makePackage(host, { ...form, connections: [kind] }, new Map())).rejects.toThrow(
+        "未启用"
+      )
     }
-    fixtures.connections = []
-    await expect(
-      makePackage(host, { ...input, expectedDigest: pkg.digest }, new Map())
-    ).rejects.toThrow("未启用")
-    const path = join(root, "connector.zip")
+    const pkg = await makePackage(host, form, new Map())
+    const archive = new AdmZip(pkg.bytes)
+    const mcp = { mcpServers: {}, "x-devclaw-setup": setup }
+    expect(JSON.parse(archive.readAsText(".mcp.json"))).toEqual(mcp)
+    const contents = archive
+      .getEntries()
+      .map((e) => e.getData().toString())
+      .join("")
+    for (const value of [
+      "local-mcp",
+      "secret-path",
+      "author-only-secret",
+      "svc.example.test",
+      "Authorization",
+      "TOKEN"
+    ])
+      expect(contents).not.toContain(value)
+    const path = join(root, "manual.zip")
     await fs.writeFile(path, pkg.bytes)
     db.close()
-    await account("mcp-recipient")
-    fixtures.connections = [{ id: "recipient-id", name: "我的代码库", enabled: true }]
-    const draft = await stageLocal(path)
-    await expect(install(host, draft.installationId, { GitLab: git.id })).rejects.toThrow("连接器")
-    const recipient = await install(host, draft.installationId, { GitLab: "recipient-id" })
-    expect(recipient.templateSource?.connections).toEqual({ GitLab: "recipient-id" })
-    expect((await choices(host, recipient.id)).connectionChoices).toContainEqual({
-      id: "GitLab",
-      name: "GitLab",
-      selected: true,
-      required: true,
-      inheritedOnly: true
-    })
+    await account("another")
+    const existing = {
+      id: "unrelated",
+      name: "个人路径",
+      enabled: true,
+      url: "https://elsewhere.example.test"
+    }
+    fixtures.connections = [existing]
+    const draftManual = await stageLocal(path)
+    for (const [key, setupHint] of Object.entries(setup)) {
+      const item = draftManual.connections?.find((c) => c.key === key)
+      expect(item).toMatchObject({ setupHint })
+      expect(item?.action).toBeUndefined()
+      expect(item?.approval).toBeUndefined()
+    }
+    await expect(
+      install(host, draftManual.installationId, { 个人路径: existing.id })
+    ).rejects.toThrow("自行配置")
+    const created = await install(host, draftManual.installationId)
+    expect(created.templateSource?.connections).toEqual({})
+    expect(fixtures.connections).toEqual([existing])
     expect(
-      (await makePackage(host, { ...input, botId: recipient.id }, new Map())).manifest.setup
-        ?.connections
-    ).toEqual(input.connections)
+      parseMcpJsonFile(join(templateDirectory(created.id, "resources"), ".mcp.json"))
+    ).toBeNull()
+    fixtures.connections = []
+    const inherited = (await choices(host, created.id)).connectionChoices
+    expect(inherited.filter((c) => c.selected).map((c) => c.name)).toEqual(names)
+    const reshare = await makePackage(host, { ...form, botId: created.id }, new Map())
+    expect(JSON.parse(new AdmZip(reshare.bytes).readAsText(".mcp.json"))).toEqual(mcp)
+    // A name-only declaration cannot infer an account from the recipient's connector list.
+    const zip = await zipWith((m) => {
+      m.setup = { connections: [{ kind: "GitLab", required: true }] }
+    })
+    const draft = await stageLocal(zip)
+    expect((await install(host, draft.installationId)).templateSource?.connections).toEqual({})
   })
   it("distributes protected skills by reference and checks the recipient's permission", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
@@ -659,6 +745,24 @@ describe("Bot template lifecycle", () => {
           }
         ] as const
     ),
+    ...[
+      { mcpServers: {}, "x-devclaw-setup": { Reports: { command: "run" } } },
+      { mcpServers: {}, "x-devclaw-setup": { Other: "local-command" } },
+      { mcpServers: {}, "x-devclaw-setup": { Reports: "credentials" } },
+      {
+        mcpServers: { Reports: { url: "https://tools.example.test" } },
+        "x-devclaw-setup": { Reports: "service-url" }
+      }
+    ].map(
+      (config) =>
+        [
+          "invalid manual setup declaration",
+          (m: any, zip: AdmZip) => {
+            m.setup = { connections: [{ kind: "Reports", required: false }] }
+            zip.addFile(".mcp.json", Buffer.from(JSON.stringify(config)))
+          }
+        ] as const
+    ),
     [
       "shared project",
       (m: any) => {
@@ -740,6 +844,9 @@ describe("Bot template lifecycle", () => {
         const form = init.body as FormData
         expect(form.get("resource_type")).toBe("bot")
         expect(form.get("user_id")).toBe("synthetic")
+        expect(JSON.parse(String(form.get("extra_json"))).botTemplate.color).toMatch(
+          /^#[0-9a-f]{6}$/i
+        )
         const bytes = new Uint8Array(await (form.get("file") as Blob).arrayBuffer())
         const version = String(form.get("version")),
           name = String(form.get("name"))
@@ -795,16 +902,14 @@ describe("Bot template lifecycle", () => {
       skillIds: [],
       routineIds: [],
       assetIds: [],
-      connections: [
-        { kind: "Reports", required: true, shareEndpoint: true },
-        { kind: "Issues", required: false }
-      ]
+      connections: ["Reports", "Issues"]
     }
     const first = await publishPackage(host, form, new Map(), false)
     const second = await publishPackage(host, { ...form, version: "2.0.0" }, new Map(), true)
     const published = new AdmZip(Buffer.from(releases.get(first.version)!.bytes))
     expect(JSON.parse(published.readAsText(".mcp.json"))).toEqual({
-      mcpServers: { Reports: { url } }
+      mcpServers: { Reports: { url }, Issues: { url: "https://issues.example.test/mcp" } },
+      "x-devclaw-setup": { Issues: "credentials" }
     })
     const publishedContents = published
       .getEntries()
@@ -815,19 +920,32 @@ describe("Bot template lifecycle", () => {
       fixtures.token,
       "author-local",
       "author-personal",
-      "issues.example.test"
+      "Authorization"
     ])
       expect(publishedContents).not.toContain(secret)
     db.close()
     fixtures.connections = []
     await account("recipient")
     fixtures.token = "recipient"
-    const downloaded = await stageMarket(first)
+    fixtures.ystId = "test-recipient"
+    fixtures.sapId = "recipient-sap"
+    const browser = createTemplateBrowser()
+    const inspected = await browser.market(first)
+    browser.release(inspected.installationId)
+    expect(await pending()).toEqual([])
+    const visible = await browser.market(first)
+    const downloaded = await browser.configure(visible.installationId, {})
+    const resumed = await browser.market(first)
+    expect(resumed.installationId).toBe(downloaded.installationId)
+    expect(await pending()).toHaveLength(1)
     expect(downloaded.memories).toEqual([sharedMemory])
     expect(downloaded.connections?.[0].action).toBe("add")
-    const received = await install(host, downloaded.installationId, {}, [
-      downloaded.connections![0].approval!
-    ])
+    const received = await install(
+      host,
+      downloaded.installationId,
+      {},
+      downloaded.connections!.map((c) => c.approval!)
+    )
     const recipientMemory = new BotMemoryService(join(fixtures.root, "bots"))
     expect(recipientMemory.forPrompt(received.id)[0]?.content.trim()).toBe(sharedMemory.content)
     expect(received.templateSource?.connections?.Reports).toBe(fixtures.connections[0]?.id)
@@ -838,11 +956,13 @@ describe("Bot template lifecycle", () => {
     })
     await expect(removeMarket(second)).rejects.toThrow("下架")
     fixtures.token = "test-only"
+    fixtures.ystId = "test-author"
+    fixtures.sapId = "synthetic"
     await removeMarket(second)
     await expect(stageMarket(first)).rejects.toThrow("404")
     expect(host.getBot(received.id).id).toBe(received.id)
   })
-  it("allows only the author and existing market admins to delist, subject to current server permission", async () => {
+  it("checks the author or market admin in the desktop host even when the service accepts every deletion", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
     vi.stubEnv("VITE_ADMIN_YST_IDS", "first, test-moderator")
     const item = {
@@ -854,7 +974,7 @@ describe("Bot template lifecycle", () => {
       bytes: 1,
       sha256: "1".repeat(64)
     }
-    let canDelete: boolean | undefined
+    let canDelete = false
     const request = vi.fn(async (url: URL, init: RequestInit) => {
       const row = { ...item, canDelete }
       if (url.pathname.endsWith("/list/bot")) return Response.json({ type: "bot", items: [row] })
@@ -864,8 +984,9 @@ describe("Bot template lifecycle", () => {
     for (const account of ["test-author", "test-moderator"]) {
       fixtures.ystId = account
       expect((await listMarket())[0].canDelete).toBe(true)
-      await removeMarket(item)
+      await removeMarket({ ...item, canDelete: false })
     }
+    expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(2)
     canDelete = true
     fixtures.ystId = "moderator"
     expect((await listMarket())[0].canDelete).toBe(false)
@@ -874,16 +995,82 @@ describe("Bot template lifecycle", () => {
       "下架权限"
     )
     fixtures.ystId = "test-moderator"
-    canDelete = false
-    expect((await listMarket())[0].canDelete).toBe(false)
-    await expect(removeMarket(item)).rejects.toThrow("下架权限")
     vi.stubEnv("VITE_ADMIN_YST_IDS", "")
-    canDelete = true
+    expect((await listMarket())[0].canDelete).toBe(false)
     await expect(removeMarket(item)).rejects.toThrow("下架权限")
     expect(request.mock.calls.some(([, init]) => init.method === "DELETE")).toBe(false)
     fixtures.ystId = "test-author"
     await removeMarket(item)
     expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(1)
+  })
+
+  it.each([
+    ["123456", "", "80123456", true],
+    ["", "80123456", "123456 ／ 作者 ／ 团队", true],
+    ["", "80654321", "another-author", true],
+    ["123456", "", "90123456", false],
+    ["123456", "", "another-author / 123456 / 团队", false]
+  ] as const)(
+    "matches exact account aliases for delisting (%s, %s, %s)",
+    async (yst, sap, owner, allowed) => {
+      vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
+      vi.stubEnv("VITE_ADMIN_YST_IDS", "654321")
+      fixtures.ystId = yst
+      fixtures.sapId = sap
+      const item = {
+        type: "bot",
+        id: "one",
+        name: "one",
+        version: "1.0.0",
+        user_id: owner,
+        canDelete: false,
+        bytes: 1,
+        sha256: "a".repeat(64)
+      }
+      const request = vi.fn(async (url: URL, init: RequestInit) =>
+        Response.json(
+          url.pathname.endsWith("/list/bot")
+            ? { type: "bot", items: [item] }
+            : init.method === "DELETE"
+              ? { message: "已下架" }
+              : item
+        )
+      )
+      vi.stubGlobal("fetch", request)
+      const [card] = await listMarket()
+      expect(card.canDelete).toBe(allowed)
+      if (allowed) await removeMarket(card)
+      else await expect(removeMarket(card)).rejects.toThrow("下架权限")
+      expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(
+        allowed ? 1 : 0
+      )
+    }
+  )
+
+  it("reads catalog appearance without requiring it from older listings", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
+    const base = {
+      type: "bot",
+      name: "example",
+      version: "1.0.0",
+      user_id: "author",
+      bytes: 1,
+      sha256: "1".repeat(64)
+    }
+    const metadata = [
+      undefined,
+      "invalid",
+      JSON.stringify({ botTemplate: { color: "#00bca6", shape: "cloud" } })
+    ]
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        type: "bot",
+        items: metadata.map((extra_json, i) => ({ ...base, id: String(i), extra_json }))
+      })
+    )
+    const rows = await listMarket()
+    expect(rows.map((row) => row.color)).toEqual([undefined, undefined, "#00bca6"])
+    expect(rows[2].shape).toBe("cloud")
   })
 
   it("reports which market request rejected a template and preserves the server's explanation", async () => {

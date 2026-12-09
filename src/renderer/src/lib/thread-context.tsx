@@ -23,6 +23,8 @@ import {
 
 /* eslint-disable react-refresh/only-export-components */
 import { useElectronStream } from "./use-electron-stream"
+import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
+import type { CompactTurnOutcome } from "./compact-tool-projection"
 import { ElectronIPCTransport, type StreamFallbackIndexBaselines } from "./electron-transport"
 import {
   fallbackIndexBaselinesFromMessages,
@@ -94,6 +96,7 @@ import type {
 } from "@/types"
 import type { BotSkillSelection } from "../../../shared/bots/skill-selection"
 import { isThreadDeletionPending, isThreadRetired, selectThreadSummary, useAppStore } from "@/lib/store"
+import { discardStaleThreadFilePreview } from "@/components/panels/thread-preview-memory"
 import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
 import { forgetBtw, setBtwPendingInteraction, subscribeBtwSkillEvolution } from "@/lib/btw-chat"
 import { isBtwThreadId } from "../../../shared/btw-chat"
@@ -749,6 +752,8 @@ export interface ThreadState {
    * undo the suppression the moment the user glances at an open file and back.
    */
   queueAutoDrainSuppressed: boolean
+  /** Recent per-user-turn outcomes observed by this renderer, kept across tab switches. */
+  compactTurnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   goalUi: GoalUiState
   goalTranscriptEvents: GoalEvent[]
   goalTranscriptPageBoundary?: Pick<Message, "id" | "created_at">
@@ -1001,7 +1006,7 @@ export interface ThreadActions {
   setMessages: (messages: Message[]) => void
   loadEarlierMessages: () => Promise<number>
   loadMessageWindowAround: (
-    target: { messageId: string; ordinal: number },
+    target: { messageId: string; ordinal?: number },
     readPage?: (residentMessageIds: readonly string[]) => Promise<{
       page: ThreadMessagesPage; goalEvent?: GoalEvent; canonicalMessageId?: string
     } | null>,
@@ -1025,6 +1030,7 @@ export interface ThreadActions {
   reorderQueuedMessages: (orderedIds: string[]) => void
   promoteQueuedMessage: (messageId: string) => void
   setQueueAutoDrainSuppressed: (suppressed: boolean) => void
+  recordCompactTurnOutcome: (userMessageId: string, outcome: CompactTurnOutcome | undefined) => void
   setGoalUi: (goalUi: GoalUiState) => void
   refreshGoalUi: (options?: { includeEvents?: boolean }) => Promise<void>
   setActiveTurnStartTime: (startTime: number | null) => void
@@ -1800,12 +1806,13 @@ interface ThreadStreamHolderProps {
   subagentTranscriptBaseline: Record<string, Message[]>
   onStreamUpdate: (threadId: string, data: StreamData) => void
   onCustomEvent: (threadId: string, data: CustomEventData) => void
-  onError: (threadId: string, error: Error) => void
+  onError: (threadId: string, error: Error, userMessageId?: string) => void
   onDispose: (threadId: string) => void
 }
 
 const DEFAULT_THREAD_STATE = normalizeThreadState(createDefaultThreadState())
 const MAX_RETAINED_IDLE_STREAM_HOLDERS = 6
+const MAX_COMPACT_TURN_OUTCOMES = 64
 type ManagedAutoSendRunState = {
   start: ManagedAutoSendStreamStartEvent
   terminal: boolean
@@ -1874,11 +1881,12 @@ const ThreadStreamHolder = memo(function ThreadStreamHolder({
   const stream = useElectronStream({
     transport,
     threadId,
+    compactOutcomeEnabled: isCompactToolDisplayEnabled,
     onCustomEvent: (data) => {
       onCustomEventRef.current(threadId, data as CustomEventData)
     },
-    onError: (error: unknown) => {
-      onErrorRef.current(threadId, error instanceof Error ? error : new Error(String(error)))
+    onError: (error: unknown, userMessageId) => {
+      onErrorRef.current(threadId, error instanceof Error ? error : new Error(String(error)), userMessageId)
     }
   })
   const submittedManagedRunIdRef = useRef<string | null>(null)
@@ -2189,6 +2197,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         }
         if (threadDehydrationEligibilityMayHaveChanged(previous, state)) {
           dehydrationEligibilityChanged = true
+        }
+        if (previous && state && previous.workspacePath !== state.workspacePath) {
+          discardStaleThreadFilePreview(threadId, state.workspacePath)
+          useAppStore.getState().discardCollapsedWorkflowInspector(threadId, state.workspacePath)
         }
         const previousWorkspaceKey = previous?.workspacePath
           ? normalizeWorkspaceFileKey(previous.workspacePath)
@@ -4123,9 +4135,27 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     return errorMessage
   }, [])
 
+  const recordCompactTurnOutcome = useCallback(
+    (threadId: string, userMessageId: string, outcome: CompactTurnOutcome | undefined): void => {
+      updateThreadState(threadId, (state) => {
+        const previous = state.compactTurnOutcomes
+        if (previous?.get(userMessageId) === outcome) return {}
+        const outcomes = new Map(previous)
+        outcomes.delete(userMessageId)
+        if (outcome) outcomes.set(userMessageId, outcome)
+        if (outcomes.size > MAX_COMPACT_TURN_OUTCOMES) {
+          const oldest = outcomes.keys().next().value
+          if (oldest !== undefined) outcomes.delete(oldest)
+        }
+        return { compactTurnOutcomes: outcomes }
+      })
+    },
+    [updateThreadState]
+  )
+
   // Handle errors from ThreadStreamHolder
   const handleError = useCallback(
-    (threadId: string, error: Error) => {
+    (threadId: string, error: Error, userMessageId?: string) => {
       console.error("[ThreadContext] Stream error:", { threadId, error })
       const userFriendlyMessage = parseErrorMessage(error)
       // NOTE: do NOT clear errorDetail here. The `error_detail` custom event is
@@ -4135,8 +4165,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // previous turn is reset at the next turn start (ChatContainer submit) and
       // is gated by `threadError`, so it never shows on its own.
       updateThreadState(threadId, () => ({ error: userFriendlyMessage, modelRetry: null }))
+      if (userMessageId) recordCompactTurnOutcome(threadId, userMessageId, "failed")
     },
-    [parseErrorMessage, updateThreadState]
+    [parseErrorMessage, recordCompactTurnOutcome, updateThreadState]
   )
 
   const applyCoordinatorAssistantSnapshotMessage = useCallback(
@@ -5503,7 +5534,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         loadMessageWindowAround: async (target, readPage, onTargetResolved) => {
           const state = threadStatesRef.current[threadId]
           if (!state) return false
-          if (!target.messageId || !Number.isSafeInteger(target.ordinal) || target.ordinal < 0) {
+          if (!target.messageId ||
+              (target.ordinal !== undefined && (!Number.isSafeInteger(target.ordinal) || target.ordinal < 0))) {
             return false
           }
           const loadGeneration = threadHistoryLoadGenerationRef.current[threadId] ?? 0
@@ -6079,6 +6111,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         setQueueAutoDrainSuppressed: (suppressed: boolean) => {
           updateThreadState(threadId, () => ({ queueAutoDrainSuppressed: suppressed }))
         },
+        recordCompactTurnOutcome: (userMessageId, outcome) => {
+          recordCompactTurnOutcome(threadId, userMessageId, outcome)
+        },
         setGoalUi: (goalUi: GoalUiState) => {
           updateThreadState(threadId, () => ({ goalUi }))
         },
@@ -6299,6 +6334,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       cancelThreadHistoryHydrationRetry,
       messageWindowIntentCoordinator,
       openHookLogBucket,
+      recordCompactTurnOutcome,
       rememberDurableMessageIds,
       refreshGoalUi,
       updateThreadState

@@ -12,7 +12,7 @@ import type {
 import { resolve } from "node:path"
 import { rm } from "node:fs/promises"
 import { stripVTControlCharacters } from "node:util"
-import { formatKnowledgeSyncError } from "./knowledge-sync-error"
+import { formatKnowledgeSyncError, isGitMissingError } from "./knowledge-sync-error"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
 import { getLocalThreadRunLeases } from "../agent/thread-run-lease"
 import { getThreadCore } from "../db"
@@ -124,6 +124,11 @@ function errorMessage(
   return stripVTControlCharacters(message).slice(0, 4_096)
 }
 
+function gitFailureDetails(error: unknown): unknown {
+  if (error instanceof AggregateError) return gitFailureDetails(error.errors[0])
+  return isRecord(error) ? error.knowledgeGit : undefined
+}
+
 async function queryCloudKnowledgeBases(): Promise<ReturnType<typeof parseCloudKnowledgeItems>> {
   const startedAt = Date.now()
   const controller = new AbortController()
@@ -225,11 +230,17 @@ async function validateCloudKnowledgeBases(items: ReturnType<typeof parseCloudKn
       })
     } catch (error) {
       failedIds.add(item.idKey)
-      const message = `${item.idKey} Git 分支配置检查失败：${errorMessage(error, item)}`
-      errors.push(message)
-      console.warn(`[knowledge_manage] ${message}，跳过本次更新并保留已有本地配置`, {
-        elapsedMs: Date.now() - startedAt
-      })
+      const git = gitFailureDetails(error)
+      const details = errorMessage(error, item)
+      const useDetails = !git || (error instanceof Error && error.name === "TimeoutError")
+      const message = isGitMissingError(error)
+        ? formatKnowledgeSyncError(error)
+        : `${item.idKey} Git 分支配置检查失败：${useDetails ? details : formatKnowledgeSyncError(error)}`
+      if (!errors.includes(message)) errors.push(message)
+      console.warn(
+        `[knowledge_manage] ${item.idKey} Git 分支配置检查失败：${details}，跳过本次更新并保留已有本地配置`,
+        { elapsedMs: Date.now() - startedAt, git }
+      )
     }
   }
   return { validItems, failedIds, errors }
@@ -271,14 +282,29 @@ async function syncWorkspace(
     }
   } catch (error) {
     const blocked = error instanceof KnowledgeRepositoryLocalChangesError
-    const message = blocked ? error.message : formatKnowledgeSyncError(error)
+    let message = blocked ? error.message : formatKnowledgeSyncError(error)
+    if (error instanceof KnowledgeRepositoryFallbackError) {
+      const sshMessage = formatKnowledgeSyncError(error.sshError)
+      const fallback = item.repoUrl.toLowerCase().startsWith("https://") ? "HTTPS" : "备用地址"
+      message =
+        sshMessage === message
+          ? `SSH 和 ${fallback}：${message}`
+          : `SSH：${sshMessage} ${fallback}：${message}`
+    }
     if (!blocked) {
       const sshFailure =
         error instanceof KnowledgeRepositoryFallbackError
           ? `\nSSH 失败：${errorMessage(error.sshError, item)}`
           : ""
       console.warn(
-        `[knowledge_manage] ${item.idKey}/${role} 同步失败：${errorMessage(error, item)}${sshFailure}`
+        `[knowledge_manage] ${item.idKey}/${role} 同步失败：${errorMessage(error, item)}${sshFailure}`,
+        {
+          git: gitFailureDetails(error),
+          sshGit:
+            error instanceof KnowledgeRepositoryFallbackError
+              ? gitFailureDetails(error.sshError)
+              : undefined
+        }
       )
     }
     await updateWorkspace(item.idKey, {

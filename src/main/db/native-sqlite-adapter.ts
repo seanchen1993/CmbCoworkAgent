@@ -380,13 +380,13 @@ function getRecoveryCandidates(dbPath: string): RecoveryCandidate[] {
   return candidates.sort((left, right) => right.mtimeMs - left.mtimeMs)
 }
 
-function probeSqliteFile(path: string, verifyAllPages: boolean): boolean {
+function probeSqliteFile(path: string, verifyAllPages: boolean, failFastOnContention = false): boolean {
   let candidate: DatabaseSync | null = null
   try {
     candidate = new DatabaseSync(path, {
       readOnly: true,
       enableForeignKeyConstraints: false,
-      timeout: 1_000
+      timeout: failFastOnContention ? 0 : 1_000
     })
     if (!verifyAllPages) {
       candidate.prepare("PRAGMA schema_version").get()
@@ -395,7 +395,13 @@ function probeSqliteFile(path: string, verifyAllPages: boolean): boolean {
     }
     const row = candidate.prepare("PRAGMA quick_check(1)").get()
     return Boolean(row && Object.values(row)[0] === "ok")
-  } catch {
+  } catch (error) {
+    if (failFastOnContention && error && typeof error === "object" && "errcode" in error &&
+        typeof error.errcode === "number") {
+      // Extended SQLite result codes retain the primary code in the low byte.
+      const code = error.errcode & 0xff
+      if (code === 5 || code === 6) throw error // SQLITE_BUSY or SQLITE_LOCKED
+    }
     return false
   } finally {
     candidate?.close()
@@ -428,7 +434,7 @@ function chooseRecoveryCandidate(
 
 /** Resolve a durable recovery source without publishing, renaming or modifying its files. */
 export function findNativeSqliteRecoverySource(
-  dbPath: string, maximumBytes: number
+  dbPath: string, maximumBytes: number, options?: { indexedLiveRead?: boolean; failFastOnContention?: boolean }
 ): string | null {
   const candidates = getRecoveryCandidates(dbPath)
   const checkSize = (candidatePath: string) => {
@@ -440,10 +446,10 @@ export function findNativeSqliteRecoverySource(
   }
   const selected = chooseRecoveryCandidate(candidates, (path, verifyAllPages) => {
     if (verifyAllPages) checkSize(path)
-    return probeSqliteFile(path, verifyAllPages)
+    return probeSqliteFile(path, verifyAllPages, options?.failFastOnContention)
   })
   if (!selected) return null
-  checkSize(selected.path)
+  if (selected.suffix !== "" || !options?.indexedLiveRead) checkSize(selected.path)
   return selected.path
 }
 

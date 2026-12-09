@@ -184,6 +184,7 @@ import {
   formatKnowledgeApiTime,
   getKnowledgeCommitRateUrl,
   getKnowledgeRoomOrgIds,
+  normalizeRoomName,
   mockKnowledgeCommitRate,
   requestKnowledgeCommitRate,
   resolveKnowledgeCommitRateScope
@@ -193,7 +194,8 @@ import { fetchKnowledgeActiveList } from "./dashboard-knowledge-active-details"
 import {
   demoKnowledgeActiveCount,
   demoKnowledgeOrgs,
-  demoKnowledgePeople
+  demoKnowledgePeople,
+  demoOverviewGroups
 } from "./dashboard-knowledge-demo"
 import { fetchKnowledgeUserDetailList } from "./dashboard-knowledge-user-details"
 import {
@@ -219,6 +221,7 @@ import type {
   KnowledgeReadDetails,
   KnowledgeReadFileRef,
   KnowledgeRecentConstraintFiles,
+  KnowledgeUserDetail,
   KnowledgeUserDetails
 } from "../../shared/dashboard-knowledge-overview"
 import {
@@ -308,6 +311,8 @@ import {
 import { projectDashboardEsResponse } from "../services/dashboard-view-model-projection"
 import {
   buildThreadListPreviewBody,
+  createPersonalThreadPager,
+  indexPersonalThreads,
   MAX_THREAD_LIST_BUCKETS,
   orderThreadListPreviewHits,
   collectPagedThreadTraces,
@@ -339,11 +344,17 @@ import {
   type StageBucket
 } from "../../shared/harness-stage-bucket"
 import { SYSTEM_CONSTRAINT_READ_SUMMARY_EVENT } from "../services/system-constraint-read-reporter"
-import { PROJECT_METRIC_TEAM } from "../../shared/project-metrics"
+import {
+  matchesProjectMetricGroups,
+  projectMetricGroupKey,
+  PROJECT_METRIC_TEAM
+} from "../../shared/project-metrics"
 import type {
   ProjectMetricFilters,
   ProjectMetricListOptions,
   ProjectMetricTrendFilters,
+  DashboardOrgScope,
+  DashboardOverviewTab,
   ProjectMetricGroup,
   ProjectMetricGroupOptions
 } from "../../shared/project-metrics"
@@ -1145,6 +1156,7 @@ interface DashboardAwardTeamBenchmarkRow {
 }
 
 interface DashboardUserDetail {
+  threadCategories?: import("../../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -1191,9 +1203,7 @@ interface EsSearchResponse {
   aggregations?: Record<string, EsAggregation | undefined>
 }
 
-interface OrgFilterOptions {
-  // 用户主动选择的 LV1 组织维度筛选（非权限过滤）。支持多选；空/未传表示全部。
-  upperOrgLv1?: string | string[] | null
+interface OrgFilterOptions extends DashboardOrgScope {
   // 仅统计绑定了企业（精益）项目的项目（snapshot.properties.projectFromLean === true）。
   // 全局开关；缺省/false 表示不筛选。
   fromLeanOnly?: boolean | null
@@ -1209,6 +1219,7 @@ interface OrgFilterOptions {
 type UserStatsOptions = OrgFilterOptions
 
 interface UserListOptions {
+  selectedGroups?: ProjectMetricGroup[]
   pageSize?: number
   afterKey?: Record<string, string | number> | null
   keyword?: string | null
@@ -1231,8 +1242,7 @@ interface UserDetailOptions {
 // 二者差额 = 「生成了但没进 commit」的近似量。方案 A 按用户聚合做榜单；方案 B 对
 // 选中用户用 genEventId anti-join 精确定位其未提交的那批生成，并按 tool/语言/项目/会话
 // 归类，作为「为什么没提交」的证据。
-interface UncommittedScopeOptions {
-  upperOrgLv1?: string | string[] | null
+interface UncommittedScopeOptions extends DashboardOrgScope {
   /** 仅统计项目模式（带 properties.harnessProjectId）的生成。 */
   projectMode?: boolean
   /** 收窄到单个项目模式项目。 */
@@ -1310,7 +1320,7 @@ interface UncommittedDetailData {
 type TraceViewMode = "thread" | "trace"
 type TraceTriggerScope = DashboardTraceTriggerScope
 
-interface TracePageOptions {
+interface TracePageOptions extends DashboardOrgScope {
   projectMode?: boolean
   page?: number
   pageSize?: number
@@ -1358,6 +1368,7 @@ interface CommitDetailsOptions {
   upperOrgLv1?: string | null
   userKeyword?: string | null
   // 全局「室筛选」（多选 LV1，含「未归类」哨兵），与弹窗内部门搜索 AND 叠加。
+  selectedGroups?: ProjectMetricGroup[]
   orgLv1List?: string[]
 }
 
@@ -1366,6 +1377,7 @@ interface NonGitAdoptionReportsOptions {
   pageSize?: number
   upperOrgLv1?: string | null
   userKeyword?: string | null
+  selectedGroups?: ProjectMetricGroup[]
   orgLv1List?: string[]
   projectMode?: boolean
   projectId?: string | null
@@ -1657,16 +1669,20 @@ function buildProjectModeAccessFilter(
   return buildUpperOrgLv1Filter(access.upperOrgLv1)
 }
 
+function buildDashboardOrgFilter(opts?: DashboardOrgScope): Record<string, unknown> | null {
+  validateProjectMetricGroups(opts?.selectedGroups)
+  const rooms = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
+  const groups = projectMetricGroupFilter(opts?.selectedGroups, "upperOrgLv1", "upperOrgLv0")
+  return rooms && groups ? { bool: { filter: [rooms, groups] } } : (rooms ?? groups)
+}
+
 function buildProjectModeOrgFilter(
   opts: OrgFilterOptions | undefined,
   access: DashboardAccessContext
 ): Record<string, unknown> | null {
   const filters: Record<string, unknown>[] = []
   appendOptionalFilter(filters, buildProjectModeAccessFilter(access))
-  appendOptionalFilter(
-    filters,
-    buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
-  )
+  appendOptionalFilter(filters, buildDashboardOrgFilter(opts))
   if (filters.length === 0) return null
   if (filters.length === 1) return filters[0]
   return { bool: { filter: filters } }
@@ -2362,6 +2378,7 @@ function normalizeCommitDetailsOptions(
       pushedOnly: false,
       upperOrgLv1: null,
       userKeyword: null,
+      selectedGroups: [],
       orgLv1List: []
     }
   }
@@ -2374,6 +2391,7 @@ function normalizeCommitDetailsOptions(
     pushedOnly: value?.pushedOnly === true,
     upperOrgLv1: normalizeUpperOrgLv1Option(value?.upperOrgLv1),
     userKeyword: normalizeCommitUserKeyword(value?.userKeyword),
+    selectedGroups: value?.selectedGroups ?? [],
     orgLv1List: normalizeUpperOrgLv1List(value?.orgLv1List)
   }
 }
@@ -2386,6 +2404,7 @@ function normalizeNonGitAdoptionReportsOptions(
     pageSize: clampLimit(value?.pageSize, 20, 100),
     upperOrgLv1: normalizeUpperOrgLv1Option(value?.upperOrgLv1),
     userKeyword: normalizeCommitUserKeyword(value?.userKeyword),
+    selectedGroups: value?.selectedGroups ?? [],
     orgLv1List: normalizeUpperOrgLv1List(value?.orgLv1List),
     projectMode: value?.projectMode === true,
     projectId: typeof value?.projectId === "string" ? value.projectId.trim() : null,
@@ -2476,7 +2495,7 @@ function skillEvalFilterCacheKey(skillFilter: SkillEvalFilter | undefined): stri
 }
 
 function normalizeUserListOptions(value?: UserListOptions): Required<
-  Omit<UserListOptions, "afterKey" | "keyword" | "upperOrgLv1">
+  Pick<UserListOptions, "pageSize">
 > & {
   afterKey?: Record<string, string | number>
   keyword: string
@@ -3565,7 +3584,7 @@ async function fetchOverview(
 ): Promise<unknown> {
   requireDashboardAccess()
   // 统计指标不做组织级数据权限过滤；orgFilterClause 是用户主动选择的 LV1 组织维度筛选。
-  const orgFilterClause = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
+  const orgFilterClause = buildDashboardOrgFilter(opts)
   const interval = getCalendarInterval(granularity, range.from, range.to)
   const rankingTopSize = 20
   const rankingSearchSize = 1000
@@ -3715,7 +3734,7 @@ function botOverviewFilters(range: TimeRange, granularity: Granularity, opts?: O
     throw new Error("请选择有效的统计时间范围（最多 366 天）")
   const filters = [timeRangeFilter("eventTime", range)]
   appendOptionalFilter(filters, buildTraceAccessFilter(access))
-  appendOptionalFilter(filters, buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1)))
+  appendOptionalFilter(filters, buildDashboardOrgFilter(opts))
   return filters
 }
 
@@ -3726,7 +3745,7 @@ async function fetchModelStats(
 ): Promise<unknown> {
   requireDashboardAccess()
   // 统计指标不做组织级数据权限过滤；orgFilterClause 为用户主动选择的 LV1 组织维度筛选。
-  const orgFilterClause = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
+  const orgFilterClause = buildDashboardOrgFilter(opts)
   void granularity
   const body = {
     size: 0,
@@ -3934,7 +3953,7 @@ async function fetchUserStats(
   // 统计指标计入全部触发来源（含定时任务/心跳等后台触发，均视为真人参与）。
   // triggerSource 仅用于 trace 分析页的「主动触发/全部」切换，不在统计口径里过滤。
   const queryFilters = [timeRangeFilter("startedAt", range)]
-  const orgFilterClause = buildUpperOrgLv1ListFilter(selectedOrgs)
+  const orgFilterClause = buildDashboardOrgFilter(opts)
   if (orgFilterClause) {
     queryFilters.push(orgFilterClause)
   }
@@ -4053,7 +4072,7 @@ async function fetchUserListCodeStats(
   sapIds: string[],
   range: TimeRange,
   upperOrgLv1: string | null,
-  options?: { projectMode?: boolean }
+  options?: { projectMode?: boolean; selectedGroups?: ProjectMetricGroup[] }
 ): Promise<Map<string, DashboardCodeStats>> {
   const normalizedSapIds = Array.from(new Set(sapIds.map((sapId) => sapId.trim()).filter(Boolean)))
   if (normalizedSapIds.length === 0) return new Map()
@@ -4062,7 +4081,9 @@ async function fetchUserListCodeStats(
   // platform overview. Restricting the event query to the visible page avoids a
   // large all-user aggregation on every list request.
   const orgFilter = upperOrgLv1 ? buildOrgLevelMatchFilter(upperOrgLv1) : null
+  const groupFilter = buildDashboardOrgFilter({ selectedGroups: options?.selectedGroups })
   const scopeFilters: Record<string, unknown>[] = [
+    ...(groupFilter ? [groupFilter] : []),
     ...(orgFilter ? [orgFilter] : []),
     ...(options?.projectMode ? [{ exists: { field: "properties.harnessProjectId" } }] : [])
   ]
@@ -4116,6 +4137,10 @@ async function fetchUserList(
   if (upperOrgLv1 !== null) {
     filters.push(buildOrgLevelMatchFilter(upperOrgLv1))
   }
+  appendOptionalFilter(
+    filters,
+    buildDashboardOrgFilter({ selectedGroups: options?.selectedGroups })
+  )
   const searchFilter = buildUserListSearchFilter(keyword)
   if (searchFilter) filters.push(searchFilter)
 
@@ -4173,7 +4198,8 @@ async function fetchUserList(
   const codeStatsBySapId = await fetchUserListCodeStats(
     items.map((item) => item.sapId),
     range,
-    upperOrgLv1
+    upperOrgLv1,
+    { selectedGroups: options?.selectedGroups }
   )
   const totalActiveUsers = asNumber(asRecord(aggs.total_active_users).value)
   const nextOffset = offset + pageSize
@@ -4233,7 +4259,7 @@ function uncommittedScopeFilters(
   } else if (!access.admin && access.upperOrgLv1) {
     filters.push(buildUpperOrgLv1Filter(access.upperOrgLv1))
   }
-  const orgFilterClause = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(options?.upperOrgLv1))
+  const orgFilterClause = buildDashboardOrgFilter(options)
   if (orgFilterClause) filters.push(orgFilterClause)
   if (projectId) {
     filters.push({ term: { "properties.harnessProjectId": projectId } })
@@ -4605,12 +4631,14 @@ async function fetchThreadListPreviewTraces(
   threadIds: string[],
   baseFilter: unknown[],
   accessFilter: Record<string, unknown> | null,
-  recentFirst = false
+  recentFirst = false,
+  includesLegacy = false
 ): Promise<DashboardTraceDetail[]> {
   if (threadIds.length === 0) return []
   const body = buildThreadListPreviewBody({
     threadIds,
     recentFirst,
+    includesLegacy,
     baseFilter,
     accessFilter,
     sourceIncludes: dashboardTraceSummarySourceIncludes()
@@ -4621,6 +4649,8 @@ async function fetchThreadListPreviewTraces(
     normalizeTraceDetail(hit as EsSearchHit, { preview: true })
   )
 }
+
+const fetchPersonalThreadPage = createPersonalThreadPager()
 
 async function fetchUserDetail(
   sapId: string,
@@ -4634,7 +4664,7 @@ async function fetchUserDetail(
   if (!normalizedSapId) throw new Error("sapId is required")
   const traceViewMode = normalizeTraceViewMode(options?.viewMode ?? options?.mode)
   const tracePageSize = clampLimit(options?.tracePageSize ?? options?.traceLimit, 10, 50)
-  const tracePage = clampLimit(options?.tracePage, 1, 1000)
+  const tracePage = clampLimit(options?.tracePage, 1, traceViewMode === "thread" ? Number.MAX_SAFE_INTEGER : 1000)
   const triggerScope = normalizeTraceTriggerScope(options?.triggerScope)
   // 统计指标（顶层聚合）按该用户全量计算，不做组织级权限过滤；
   // 组织级权限作用于返回的会话/trace 明细（thread 模式经 thread_list 的 filter 聚合，
@@ -4672,20 +4702,14 @@ async function fetchUserDetail(
   }
 
   // 列表：
-  // - thread 视图：按会话分页，每页返回若干「完整会话」（与技能页共用 threadListAgg）。
+  // - thread 视图：分页和分类共用权限范围内的会话分组。
   // - trace 视图：按 trace 时间（startedAt 倒序）直接分页，一条 trace 一行。
   const body =
     traceViewMode === "thread"
       ? {
           size: 0,
           query: { bool: { filter: baseFilter } },
-          aggs: {
-            ...statsAggs,
-            thread_list: {
-              filter: traceAccessFilter ?? { match_all: {} },
-              aggs: threadListKeysAgg(threadListBucketsNeeded(tracePage, tracePageSize))
-            }
-          }
+          aggs: statsAggs
         }
       : {
           // trace 视图：按 trace 时间（startedAt 倒序）直接分页，一条 trace 一行。
@@ -4701,11 +4725,16 @@ async function fetchUserDetail(
           _source: { includes: triggerScope === "bot" ? dashboardTraceSummarySourceIncludes() : dashboardTraceSourceIncludes() }
         }
 
-  const [raw, codeStatsBySapId] = await Promise.all([
+  const [raw, codeStatsBySapId, threadPage] = await Promise.all([
     esQuery(getEsIndex("trace"), body) as Promise<EsSearchResponse>,
     fetchUserListCodeStats([normalizedSapId], range, null, {
       projectMode: options?.projectMode
-    })
+    }),
+    traceViewMode === "thread" ? fetchPersonalThreadPage(
+      JSON.stringify([getEsNodes(), getEsIndex("trace")]),
+      [...baseFilter, ...(traceAccessFilter ? [traceAccessFilter] : [])], tracePage, tracePageSize,
+      request => esQuery(getEsIndex("trace"), request)
+    ) : undefined
   ])
   const rawRecord = asRecord(raw)
   const aggs = asRecord(rawRecord.aggregations)
@@ -4724,11 +4753,11 @@ async function fetchUserDetail(
   // thread → 会话数；trace → 受权限过滤的 trace 总数（post_filter 后的 hits.total）。
   let traces: DashboardTraceDetail[]
   let total: number
-  if (traceViewMode === "thread") {
-    // 阶段 1 的会话 id 与统计聚合同批返回；阶段 2 只为当页会话补预览 trace。
-    const parsed = parseThreadListKeys(asRecord(aggs.thread_list), tracePage, tracePageSize)
-    traces = await fetchThreadListPreviewTraces(parsed.threadIds, baseFilter, traceAccessFilter, triggerScope === "bot")
-    total = parsed.totalThreads
+  if (threadPage) {
+    traces = await fetchThreadListPreviewTraces(
+      threadPage.threadIds, baseFilter, traceAccessFilter, triggerScope === "bot", threadPage.includesLegacy
+    )
+    total = threadPage.total
   } else {
     const hits = raw.hits?.hits ?? []
     traces = hits.map((hit) => normalizeTraceDetail(hit, { preview: triggerScope === "bot" }))
@@ -4762,6 +4791,7 @@ async function fetchUserDetail(
       "outcome"
     ) as DashboardUserDetail["byOutcome"],
     traces,
+    ...(threadPage && { threadCategories: threadPage.threadCategories }),
     tracePage,
     tracePageSize,
     total,
@@ -6473,6 +6503,76 @@ async function queryAllUser(): Promise<DashboardAllUserItem[]> {
   )
 }
 
+async function fetchOverviewGroupOptions(
+  rooms: string[],
+  tab: DashboardOverviewTab
+): Promise<ProjectMetricGroup[]> {
+  const access = requireDashboardAccess()
+  const selected = normalizeUpperOrgLv1List(rooms).filter(
+    (room) =>
+      room !== DASHBOARD_UNCLASSIFIED_ORG &&
+      (tab === "overview" || isDashboardProjectModeAdmin(access) || room === access.upperOrgLv1)
+  )
+  if (!selected.length) return []
+  if (import.meta.env.DEV) {
+    return selected.flatMap((roomName) =>
+      demoOverviewGroups(roomName).map((groupName) => ({ roomName, groupName }))
+    )
+  }
+  const query = {
+    size: 0,
+    query: {
+      bool: {
+        filter: [{ terms: { upperOrgLv1: selected } }, buildNonEmptyOrgLevelFilter("upperOrgLv0")]
+      }
+    },
+    aggs: {
+      groups: {
+        composite: {
+          size: 500,
+          sources: [
+            { roomName: { terms: { field: "upperOrgLv1" } } },
+            { groupName: { terms: { field: "upperOrgLv0" } } }
+          ]
+        }
+      }
+    }
+  }
+  const requests = (["trace", "event"] as const).map(async (index) => {
+    const buckets = await fetchAwardComposite(index, query, "groups")
+    return buckets.map((bucket) => {
+      const key = asRecord(bucket.key)
+      return { roomName: asString(key.roomName), groupName: asString(key.groupName) }
+    })
+  })
+  if (tab === "knowledge") {
+    const roomIds = getKnowledgeRoomOrgIds()
+    for (const roomName of selected) {
+      const roomId = roomIds.get(normalizeRoomName(roomName))
+      if (!roomId) continue
+      requests.push(
+        fetchKnowledgeOrgGroups(roomId, { upperOrgLv1: [roomName] }).then((items) =>
+          items
+            .filter((item) => item.id !== null && item.name !== "未归属组")
+            .map((item) => ({ roomName, groupName: item.name }))
+        )
+      )
+    }
+  }
+  const results = await Promise.allSettled(requests)
+  const groups = new Map<string, ProjectMetricGroup>()
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      for (const group of result.value) groups.set(projectMetricGroupKey(group), group)
+    } else {
+      logDashboardRequestError("overviewGroupOptions", result.reason)
+    }
+  }
+  const failure = results.find((result) => result.status === "rejected")
+  if (!groups.size && failure?.status === "rejected") throw failure.reason
+  return [...groups.values()]
+}
+
 // 返回时间范围内出现过的 LV1 组织列表，用于运营面板顶部的全量组织筛选下拉。
 async function fetchOrgOptions(range: TimeRange): Promise<string[]> {
   requireDashboardAccess()
@@ -6518,7 +6618,7 @@ async function fetchProductivity(
   requireDashboardAccess()
   const interval = getCalendarInterval(granularity, range.from, range.to)
   // orgFilterClause 为用户主动选择的 LV1 组织维度筛选。
-  const orgFilterClause = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
+  const orgFilterClause = buildDashboardOrgFilter(opts)
   const filters = [
     timeRangeFilter("eventTime", range),
     { term: { eventName: "git.commit.created" } },
@@ -6594,7 +6694,7 @@ async function fetchFeedback(
   requireDashboardAccess()
   const interval = getCalendarInterval(granularity, range.from, range.to)
   // orgFilterClause 为用户主动选择的 LV1 组织维度筛选。
-  const orgFilterClause = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
+  const orgFilterClause = buildDashboardOrgFilter(opts)
   const dislikeTypeFilters = Object.fromEntries(
     DISLIKE_TYPE_OPTIONS.map((item) => [
       item.id,
@@ -6892,7 +6992,7 @@ async function fetchAdvancedFeatures(
   opts?: OrgFilterOptions
 ): Promise<AdvancedFeaturesResult> {
   requireDashboardAccess()
-  const orgFilterClause = buildUpperOrgLv1ListFilter(normalizeUpperOrgLv1List(opts?.upperOrgLv1))
+  const orgFilterClause = buildDashboardOrgFilter(opts)
   const orgFilter = orgFilterClause ? [orgFilterClause] : []
 
   const eventBody = {
@@ -7063,7 +7163,7 @@ async function fetchSkillRecentTraces(
   page = 1,
   mode: TraceViewMode = "trace",
   triggerScope: TraceTriggerScope = "active",
-  projectMode = false
+  scope?: TracePageOptions
 ): Promise<{
   traces: DashboardTraceDetail[]
   total: number
@@ -7071,6 +7171,7 @@ async function fetchSkillRecentTraces(
   pageSize: number
   mode: TraceViewMode
 }> {
+  const projectMode = scope?.projectMode === true
   const access = projectMode ? requireDashboardProjectModeAccess() : requireDashboardAccess()
   const normalizedMode = normalizeTraceViewMode(mode)
   const normalizedTriggerScope = normalizeTraceTriggerScope(triggerScope)
@@ -7079,6 +7180,7 @@ async function fetchSkillRecentTraces(
   const filters = [timeRangeFilter("startedAt", range), buildSkillUsageWildcardFilter(skill)]
   // trace 聊天明细列表：按 lv1 组织做数据权限过滤。
   appendOptionalFilter(filters, projectMode ? buildProjectModeAccessFilter(access) : buildTraceAccessFilter(access))
+  appendOptionalFilter(filters, buildDashboardOrgFilter(scope))
   filters.push(...buildThreadTraceScopeFilters({ scope: projectMode ? "project" : "platform", triggerScope: normalizedTriggerScope }))
   const sourceIncludes = normalizedTriggerScope === "bot" ? dashboardTraceSummarySourceIncludes() : dashboardTraceSourceIncludes()
 
@@ -7254,7 +7356,11 @@ async function fetchThreadTraces(
   return traces
 }
 
-async function fetchSkillCodeStats(skill: string, range: TimeRange): Promise<DashboardCodeStats> {
+async function fetchSkillCodeStats(
+  skill: string,
+  range: TimeRange,
+  scope?: DashboardOrgScope
+): Promise<DashboardCodeStats> {
   requireDashboardAccess()
   const skillTerms = getSkillIdentifierLookupTerms(skill)
   const codeGenFilters: Record<string, unknown>[] = [
@@ -7270,6 +7376,9 @@ async function fetchSkillCodeStats(skill: string, range: TimeRange): Promise<Das
     timeRangeFilter("properties.generatedAt", range),
     { terms: { "properties.usedSkills": skillTerms } }
   ]
+  const orgFilter = buildDashboardOrgFilter(scope)
+  appendOptionalFilter(codeGenFilters, orgFilter)
+  appendOptionalFilter(codeAdoptFilters, orgFilter)
   const codeAdoptPushedFilters: Record<string, unknown>[] = [
     ...codeAdoptFilters,
     { term: { "properties.pushed": true } }
@@ -7323,8 +7432,16 @@ async function fetchSkillDetail(
   )
   const tracePage = clampLimit(pageOptions?.page, 1, 1000)
   const [stats, tracePageData] = await Promise.all([
-    fetchSkillCodeStats(skill, range),
-    fetchSkillRecentTraces(skill, range, tracePageSize, tracePage, traceViewMode, traceTriggerScope, pageOptions?.projectMode)
+    fetchSkillCodeStats(skill, range, pageOptions),
+    fetchSkillRecentTraces(
+      skill,
+      range,
+      tracePageSize,
+      tracePage,
+      traceViewMode,
+      traceTriggerScope,
+      pageOptions
+    )
   ])
   return {
     stats,
@@ -7831,7 +7948,7 @@ async function fetchCommitDetails(
   items: DashboardCommitDetail[]
 }> {
   requireDashboardAccess()
-  const { page, pageSize, pushedOnly, upperOrgLv1, userKeyword, orgLv1List } =
+  const { page, pageSize, pushedOnly, upperOrgLv1, userKeyword, orgLv1List, selectedGroups } =
     normalizeCommitDetailsOptions(options)
   const filters: Record<string, unknown>[] = [
     timeRangeFilter("eventTime", range),
@@ -7841,7 +7958,10 @@ async function fetchCommitDetails(
     filters.push({ term: { "properties.pushed": true } })
   }
   // 全局「室筛选」（多选 LV1，含未归类）
-  appendOptionalFilter(filters, buildUpperOrgLv1ListFilter(orgLv1List))
+  appendOptionalFilter(
+    filters,
+    buildDashboardOrgFilter({ upperOrgLv1: orgLv1List, selectedGroups })
+  )
   // 弹窗内的部门搜索（单值，模糊匹配 LV1/LV0）
   if (upperOrgLv1 !== null) {
     filters.push(buildOrgLevelMatchFilter(upperOrgLv1))
@@ -8044,7 +8164,10 @@ async function fetchNonGitAdoptionReports(
   if (opts.projectMode) {
     appendOptionalFilter(
       filters,
-      buildProjectModeOrgFilter({ upperOrgLv1: opts.orgLv1List }, access)
+      buildProjectModeOrgFilter(
+        { upperOrgLv1: opts.orgLv1List, selectedGroups: opts.selectedGroups },
+        access
+      )
     )
     if (opts.projectId) {
       filters.push({ term: { "properties.harnessProjectId": opts.projectId } })
@@ -8055,7 +8178,10 @@ async function fetchNonGitAdoptionReports(
       filters.push({ term: { "properties.harnessFeatureSlug": opts.featureSlug } })
     }
   } else {
-    appendOptionalFilter(filters, buildUpperOrgLv1ListFilter(opts.orgLv1List))
+    appendOptionalFilter(
+      filters,
+      buildDashboardOrgFilter({ upperOrgLv1: opts.orgLv1List, selectedGroups: opts.selectedGroups })
+    )
     if (opts.projectId) filters.push({ term: { "properties.harnessProjectId": opts.projectId } })
     if (opts.featureSlug) {
       filters.push({ term: { "properties.harnessFeatureSlug": opts.featureSlug } })
@@ -8112,7 +8238,17 @@ function getMockOrgScale(opts?: OrgFilterOptions): number {
   ])
   return Math.min(
     1,
-    selectedOrgs.reduce((sum, org) => sum + (weights.get(org) ?? 0), 0)
+    selectedOrgs.reduce((sum, org) => {
+      const groups = opts?.selectedGroups
+      const fraction = groups?.length
+        ? Math.min(
+            1,
+            groups.filter((g) => g.roomName === org).length /
+              Math.max(1, demoOverviewGroups(org).length)
+          )
+        : 1
+      return sum + (weights.get(org) ?? 0) * fraction
+    }, 0)
   )
 }
 
@@ -8338,7 +8474,7 @@ function makeMockOverview(range: TimeRange, opts?: OrgFilterOptions): unknown {
       aggregations: {
         total_calls: { value: 1247 },
         conversation_rounds: {
-          doc_count: 980, ordinary: { doc_count: 460 }, project: { doc_count: 320 },
+          doc_count: 980, ordinary: { doc_count: 510 }, project: { doc_count: 320 },
           bot_chat: { doc_count: 150 }, bot: { doc_count: 220 },
           feature: { doc_count: 280 }, bot_feature: { doc_count: 65 }
         },
@@ -8638,7 +8774,7 @@ function makeMockUserStats(range: TimeRange, opts?: UserStatsOptions): unknown {
     { key: "开发二部", doc_count: 245, unique_users: { value: 20 } },
     { key: "平台三部", doc_count: 189, unique_users: { value: 15 } }
   ]
-  const byOrgBuckets =
+  const orgBuckets =
     selectedUpperOrgLv1 === "测试 1 部"
       ? [
           { key: "测试 1 组", doc_count: 430, unique_users: { value: 36 } },
@@ -8652,6 +8788,15 @@ function makeMockUserStats(range: TimeRange, opts?: UserStatsOptions): unknown {
             ? allLv1OrgBuckets.filter((bucket) => selectedOrgs.includes(bucket.key))
             : allLv1OrgBuckets
 
+  const byOrgBuckets = opts?.selectedGroups?.length
+    ? orgBuckets.filter((bucket) =>
+        opts.selectedGroups!.some((group) =>
+          selectedUpperOrgLv1
+            ? group.roomName === selectedUpperOrgLv1 && group.groupName === bucket.key
+            : group.roomName === bucket.key
+        )
+      )
+    : orgBuckets
   const makeOrgAgg = (buckets: typeof byOrgBuckets): Record<string, unknown> => {
     const docCount = buckets.reduce((sum, bucket) => sum + bucket.doc_count, 0)
     return { doc_count: docCount, items: { buckets } }
@@ -8783,8 +8928,16 @@ function makeMockUserStats(range: TimeRange, opts?: UserStatsOptions): unknown {
   ]
   const topUserBuckets = !hasSelectedOrgs
     ? allTopUserBuckets
-    : allTopUserBuckets.filter((bucket) =>
-        selectedOrgs.includes(bucket.latest_user_info.hits.hits[0]._source.upperOrgLv1)
+    : allTopUserBuckets.filter(
+        (bucket) =>
+          selectedOrgs.includes(bucket.latest_user_info.hits.hits[0]._source.upperOrgLv1) &&
+          matchesProjectMetricGroups(
+            {
+              roomName: bucket.latest_user_info.hits.hits[0]._source.upperOrgLv1,
+              groupName: bucket.latest_user_info.hits.hits[0]._source.upperOrgLv0
+            },
+            opts?.selectedGroups
+          )
       )
 
   const byVersionBuckets = !hasSelectedOrgs
@@ -9251,6 +9404,13 @@ function makeMockUserList(_range: TimeRange, options?: UserListOptions): Dashboa
   const orgTokens = upperOrgLv1 !== null ? splitOrgQueryTokens(upperOrgLv1) : []
   const allUsers = Array.from({ length: 64 }, (_, index) => makeMockDashboardUser(index)).filter(
     (user) => {
+      if (
+        !matchesProjectMetricGroups(
+          { roomName: user.upperOrgLv1 ?? "", groupName: user.upperOrgLv0 },
+          options?.selectedGroups
+        )
+      )
+        return false
       if (orgTokens.length > 0) {
         const matched = orgTokens.some((token) => {
           if (isUnclassifiedOrgToken(token)) return !user.upperOrgLv1
@@ -9298,7 +9458,7 @@ function makeMockUserDetail(
   const user = makeMockDashboardUser(Number.isFinite(index) ? index : 0)
   const traceViewMode = normalizeTraceViewMode(options?.viewMode ?? options?.mode)
   const tracePageSize = clampLimit(options?.tracePageSize ?? options?.traceLimit, 10, 50)
-  const tracePage = clampLimit(options?.tracePage, 1, 1000)
+  const tracePage = clampLimit(options?.tracePage, 1, traceViewMode === "thread" ? Number.MAX_SAFE_INTEGER : 1000)
   const baseTraces = makeMockSkillRecentTraces("代码审查", range, 10)
   const baseTraceGroups = groupMockTraceDetailsByThread(baseTraces)
   // 列表按会话（thread）分页：每页 tracePageSize 个完整会话，每个会话内含若干 trace。
@@ -9309,10 +9469,20 @@ function makeMockUserDetail(
   )
   let traces: DashboardTraceDetail[]
   let total: number
+  let threadCategories: DashboardUserDetail["threadCategories"]
   if (options?.triggerScope === "bot") {
     const page = mockBotPage({ sapId, range, scope: options.projectMode ? "project" : "platform", triggerScope: "bot" }, traceViewMode, tracePage, tracePageSize)
     traces = page.traces
     total = page.total
+    if (traceViewMode === "thread") {
+      const groups = groupMockTraceDetailsByThread(mockBotTraces({
+        sapId, range, scope: options.projectMode ? "project" : "platform", triggerScope: "bot"
+      }))
+      threadCategories = indexPersonalThreads(groups.map(g => ({
+        id: g.threadId, latest: Date.parse(g.latestStartedAt),
+        bot: true, project: Boolean(options.projectMode)
+      }))).page(1, groups.length).threadCategories
+    }
   } else if (traceViewMode === "trace") {
     // trace 视图：按时间倒序的扁平 trace 分页。
     total = user.count
@@ -9335,6 +9505,15 @@ function makeMockUserDetail(
     )
   } else {
     total = totalThreads
+    const groups = Array.from({ length: totalThreads }, (_, i) => {
+      const source = baseTraceGroups[i % baseTraceGroups.length]
+      return {
+        id: `mock-thread-${sapId}-${i}-${source.threadId}`, latest: -i,
+        project: Boolean(options?.projectMode || source.traces.some(t => t.harnessProjectId || t.harnessFeatureSlug)),
+        bot: source.traces.some(t => Boolean(t.botId))
+      }
+    })
+    threadCategories = indexPersonalThreads(groups).page(tracePage, tracePageSize).threadCategories
     const startThread = (tracePage - 1) * tracePageSize
     const threadCountThisPage = Math.max(0, Math.min(tracePageSize, totalThreads - startThread))
     traces = Array.from({ length: threadCountThisPage }).flatMap((_, threadIndex) => {
@@ -9382,6 +9561,7 @@ function makeMockUserDetail(
       { outcome: "error", count: Math.floor(user.count * 0.1) },
       { outcome: "cancelled", count: Math.max(0, user.count - Math.floor(user.count * 0.96)) }
     ],
+    threadCategories,
     traces,
     tracePage,
     tracePageSize,
@@ -10028,12 +10208,17 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
   const orgProjects = allProjects.filter((_, i) =>
     mockProjectMatchesOrg(mockProjectOrgAt(i), selectedOrgs)
   )
-  const projects = allProjects.filter(
-    (project, i) =>
-      mockProjectMatchesOrg(mockProjectOrgAt(i), selectedOrgs) &&
+  const projects = allProjects.filter((project, i) => {
+    const roomName = mockProjectOrgAt(i)
+    const names = demoOverviewGroups(roomName)
+    const groupName = names[Math.floor(i / makeMockOrgOptions().length) % names.length]
+    return (
+      mockProjectMatchesOrg(roomName, selectedOrgs) &&
+      matchesProjectMetricGroups({ roomName, groupName }, opts?.selectedGroups) &&
       (!leanOnly || i % 2 === 0) &&
       matchesProjectModeCreatedAtRange(project.lifecycleCreatedAt, createdInRangeOnly, range)
-  )
+    )
+  })
   // 写死的聚合块（token/工具/技能/采纳明细/漏斗）不是从项目列表算出来的，真实 ES 路径会按命中的
   // 项目 id 集过滤这些块；mock 没有明细，故用「命中项目占比」整体缩放，让开关在 dev 里整屏联动
   // 而非只动计数卡片。
@@ -14890,9 +15075,12 @@ async function fetchProjectModeFeatureCommits(
   items: DashboardCommitDetail[]
 }> {
   const access = requireDashboardProjectModeAccess()
-  const { page, pageSize, pushedOnly, upperOrgLv1, userKeyword, orgLv1List } =
+  const { page, pageSize, pushedOnly, upperOrgLv1, userKeyword, orgLv1List, selectedGroups } =
     normalizeCommitDetailsOptions(options)
-  const orgFilterClause = buildProjectModeOrgFilter({ upperOrgLv1: orgLv1List }, access)
+  const orgFilterClause = buildProjectModeOrgFilter(
+    { upperOrgLv1: orgLv1List, selectedGroups },
+    access
+  )
   const normalizedProjectId = projectId.trim()
   const normalizedFeatureSlug = featureSlug.trim()
   const empty = { total: 0, page, pageSize, pushedOnly, items: [] as DashboardCommitDetail[] }
@@ -14961,9 +15149,12 @@ async function fetchProjectModeProjectCommits(
   items: DashboardCommitDetail[]
 }> {
   const access = requireDashboardProjectModeAccess()
-  const { page, pageSize, pushedOnly, upperOrgLv1, userKeyword, orgLv1List } =
+  const { page, pageSize, pushedOnly, upperOrgLv1, userKeyword, orgLv1List, selectedGroups } =
     normalizeCommitDetailsOptions(options)
-  const orgFilterClause = buildProjectModeOrgFilter({ upperOrgLv1: orgLv1List }, access)
+  const orgFilterClause = buildProjectModeOrgFilter(
+    { upperOrgLv1: orgLv1List, selectedGroups },
+    access
+  )
   const normalizedProjectId = projectId.trim()
   const empty = { total: 0, page, pageSize, pushedOnly, items: [] as DashboardCommitDetail[] }
   if (!normalizedProjectId) return empty
@@ -15016,10 +15207,7 @@ async function fetchDashboardEfficiency(
   opts?: DashboardEfficiencyFilters
 ): Promise<DashboardEfficiencyData> {
   const access = requireDashboardProjectModeAccess()
-  validateProjectMetricGroups(opts?.selectedGroups)
-  const rooms = buildProjectModeOrgFilter(opts, access)
-  const groups = projectMetricGroupFilter(opts?.selectedGroups, "upperOrgLv1", "upperOrgLv0")
-  const orgFilterClause = rooms && groups ? { bool: { filter: [rooms, groups] } } : rooms ?? groups
+  const orgFilterClause = buildProjectModeOrgFilter(opts, access)
 
   const { harnessIds, chatBindings } = await fetchProjectMetricTelemetryScope(
     projectMetricDependencies(access),
@@ -15468,10 +15656,51 @@ async function fetchKnowledgeUserDetails(
 ): Promise<KnowledgeUserDetails> {
   const scope = resolveKnowledgeRequestScope(opts)
   if (scope.unavailableReason) return { items: [], unavailableReason: scope.unavailableReason }
-  return fetchKnowledgePeopleForScope(scope.orgIds)
+  const data = await fetchKnowledgePeopleForScope(scope.orgIds)
+  const groups = opts?.selectedGroups
+  if (!groups?.length) return data
+  validateProjectMetricGroups(groups)
+  const mapping = import.meta.env.DEV ? getDemoKnowledgeRoomIds() : getKnowledgeRoomOrgIds()
+  const selectedRooms = new Map(
+    groups.map((group) => {
+      const name = normalizeRoomName(group.roomName)
+      return [mapping.get(name), name] as const
+    })
+  )
+  const roomFor = (row: KnowledgeUserDetail) =>
+    row.roomId ? selectedRooms.get(row.roomId) : normalizeRoomName(row.roomName)
+  // Some service versions return group IDs without group names. Resolve them within the room.
+  const missingNames = new Set(
+    data.items
+      .filter((row) => !row.groupName && row.groupId)
+      .map((row) => roomFor(row))
+      .filter((room): room is string => !!room && mapping.has(room))
+  )
+  const groupNames = new Map<string, string>()
+  for (const room of missingNames) {
+    const entries = await fetchKnowledgeOrgGroups(mapping.get(room)!, opts)
+    for (const entry of entries) {
+      if (entry.id) groupNames.set(JSON.stringify([room, entry.id]), entry.name)
+    }
+  }
+  return {
+    ...data,
+    items: data.items.flatMap((row) => {
+      const room = roomFor(row)
+      const name = row.groupName || groupNames.get(JSON.stringify([room, row.groupId]))
+      const selected = groups.find(
+        (group) => normalizeRoomName(group.roomName) === room && group.groupName.trim() === name
+      )
+      return selected
+        ? [{ ...row, roomName: selected.roomName, groupName: selected.groupName }]
+        : []
+    })
+  }
 }
 
-async function fetchKnowledgePeopleForScope(orgIds: string[] | null): Promise<KnowledgeUserDetails> {
+async function fetchKnowledgePeopleForScope(
+  orgIds: string[] | null
+): Promise<KnowledgeUserDetails> {
   if (import.meta.env.DEV) {
     return { items: demoKnowledgePeople(getDemoKnowledgeRoomIds(), orgIds) }
   }
@@ -15585,7 +15814,7 @@ function fetchMockKnowledgeCommitRate(
   )
 }
 
-interface ProjectModeTracesOptions {
+interface ProjectModeTracesOptions extends DashboardOrgScope {
   limit?: number
   page?: number
   pageSize?: number
@@ -15627,7 +15856,7 @@ async function fetchProjectModeTraces(
   const maxTracePage = Math.max(1, Math.floor(ES_MAX_RESULT_WINDOW / tracePageSize))
   const tracePage = clampLimit(options?.tracePage ?? options?.page, 1, maxTracePage)
   const triggerScope = normalizeTraceTriggerScope(options?.triggerScope)
-  const traceAccessFilter = buildProjectModeAccessFilter(access)
+  const traceAccessFilter = buildProjectModeOrgFilter(options, access)
   const baseFilter = [
     ...projectModeMetricTimeFilters("startedAt", range),
     { term: { harnessProjectId: normalizedProjectId } },
@@ -16433,7 +16662,8 @@ interface DashboardPluginAggregate {
  */
 async function fetchPluginAggregate(
   adapterName: string,
-  range: TimeRange
+  range: TimeRange,
+  scope?: DashboardOrgScope
 ): Promise<DashboardPluginAggregate> {
   const access = requireDashboardProjectModeAccess()
   const normalizedAdapterName = adapterName.trim()
@@ -16446,7 +16676,7 @@ async function fetchPluginAggregate(
   }
   if (!normalizedAdapterName) return empty
 
-  const orgFilterClause = buildProjectModeOrgFilter(undefined, access)
+  const orgFilterClause = buildProjectModeOrgFilter(scope, access)
   // Event side mirrors fetchProjectModeAggregateCodeStats: only project-mode code
   // events (those carrying properties.harnessProjectId), scoped to this adapter.
   const adapterEventFilters = [
@@ -17114,11 +17344,15 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
     "dashboard:knowledgeReadDetails",
     async (_, opts: OrgFilterOptions | undefined) => {
       try {
+        const fileCount =
+          import.meta.env.DEV && opts?.selectedGroups?.length
+            ? Math.round(286 * getMockOrgScale(opts))
+            : 286
         const data: KnowledgeReadDetails = import.meta.env.DEV
           ? {
-              fileCount: 286,
+              fileCount,
               complete: true,
-              items: Array.from({ length: 286 }, (_, i) => ({
+              items: Array.from({ length: fileCount }, (_, i) => ({
                 filePath: `sys/rules/local_rules_${i + 1}.md`,
                 pluginId: "demo-plugin",
                 pluginName: "演示插件",
@@ -17166,12 +17400,14 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
     "dashboard:knowledgeProjectStats",
     async (_, range: TimeRange | null, opts: OrgFilterOptions | undefined) => {
       try {
+        const scale =
+          import.meta.env.DEV && opts?.selectedGroups?.length ? getMockOrgScale(opts) : 1
         const data = import.meta.env.DEV
           ? {
-              projectCount: opts?.createdInRangeOnly ? 120 : 1284,
-              loadedProjectCount: opts?.createdInRangeOnly ? 80 : 856,
-              readProjectCount: opts?.createdInRangeOnly ? 60 : 642,
-              successfulReadCount: opts?.createdInRangeOnly ? 450 : 12400
+              projectCount: Math.round((opts?.createdInRangeOnly ? 120 : 1284) * scale),
+              loadedProjectCount: Math.round((opts?.createdInRangeOnly ? 80 : 856) * scale),
+              readProjectCount: Math.round((opts?.createdInRangeOnly ? 60 : 642) * scale),
+              successfulReadCount: Math.round((opts?.createdInRangeOnly ? 450 : 12400) * scale)
             }
           : await fetchKnowledgeOverviewProjects(range, opts)
         return { success: true, data }
@@ -17188,7 +17424,12 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
     async (_, opts: OrgFilterOptions | undefined) => {
       try {
         const data: KnowledgeRecentConstraintFiles = import.meta.env.DEV
-          ? { fileCount: 286, complete: true }
+          ? {
+              fileCount: opts?.selectedGroups?.length
+                ? Math.round(286 * getMockOrgScale(opts))
+                : 286,
+              complete: true
+            }
           : await fetchKnowledgeRecentConstraintFiles(opts)
         return { success: true, data }
       } catch (e) {
@@ -17673,11 +17914,11 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
   registerLatestDashboardHandler(
     _ipcMain,
     "dashboard:pluginAggregate",
-    async (_, adapterName: string, range: TimeRange) => {
+    async (_, adapterName: string, range: TimeRange, scope?: DashboardOrgScope) => {
       if (import.meta.env.DEV) return { success: true, data: makeMockPluginAggregate(adapterName) }
       try {
         requireDashboardProjectModeAccess()
-        return { success: true, data: await fetchPluginAggregate(adapterName, range) }
+        return { success: true, data: await fetchPluginAggregate(adapterName, range, scope) }
       } catch (e) {
         logDashboardRequestError("pluginAggregate", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
@@ -17811,6 +18052,19 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
         return { success: true, data: await fetchModelStats(range, granularity, opts) }
       } catch (e) {
         logDashboardRequestError("modelStats", e)
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:overviewGroupOptions",
+    async (_, rooms: string[], tab: DashboardOverviewTab) => {
+      try {
+        return { success: true, data: await fetchOverviewGroupOptions(rooms, tab) }
+      } catch (e) {
+        logDashboardRequestError("overviewGroupOptions", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
     }

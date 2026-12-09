@@ -148,7 +148,7 @@ export function registerBotHandlers(
       throw new BotError("CONFLICT", "此操作仅支持本机桌面窗口")
     return hostFor(hostId)
   }
-  for (const action of ["choices","catalog","chooseAssets","reviewExport","exportZip","chooseZip","pending","discard","install","list","download","publish","remove"] as const) {
+  for (const action of ["choices","catalog","chooseAssets","reviewExport","exportZip","chooseZip","pending","configure","refreshPreview","releasePreview","discard","install","list","download","publish","remove"] as const) {
     ipcMain.handle("bots:templates:" + action, async (event, hostId, ...args: unknown[]) => {
       if (!getChatWindow) throw new BotError("CONFLICT", "请在 App 主窗口管理 Bot 模板")
       const window = assertChatAttachmentWindow(event, getChatWindow)

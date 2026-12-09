@@ -3,18 +3,18 @@ import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { botImageMime } from "../../shared/bots/input-files"
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
-import { isSupportedFile } from "../file-parser"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import {
   MAX_ATTACHMENT_FILE_BYTES,
+  isSupportedAttachmentExtension,
   isVisualDocumentPath,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   type DraftAttachmentImage,
   type FileAttachment
 } from "../../shared/file-attachment"
-import { basename, dirname, join, relative } from "node:path"
+import { basename, dirname, extname, join, relative } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { botDirectory } from "../bots/paths"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
@@ -131,7 +131,7 @@ async function retainedAttachment(input: {
     truncated: false
   }
   const budget = Math.max(0, input.maxChars - reference.length - 2)
-  const canParse = input.size <= MAX_ATTACHMENT_FILE_BYTES && isSupportedFile(input.filename)
+  const canParse = input.size <= MAX_ATTACHMENT_FILE_BYTES && isSupportedAttachmentExtension(extname(input.filename))
   const discoverVisual = Boolean(input.assertVisualInput && canParse && isVisualDocumentPath(input.filename))
   if (!imageMime && (discoverVisual || (budget > 0 && ("readText" in input || canParse)))) {
     let parsed: AttachmentText

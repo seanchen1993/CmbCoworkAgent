@@ -35,7 +35,7 @@ function stableJson(value: unknown): string {
     .join(",")}}`
 }
 
-function hashString(input: string, radix: 16 | 36 = 16): string {
+export function hashString(input: string, radix: 16 | 36 = 16): string {
   let hash = 0x811c9dc5
   for (let index = 0; index < input.length; index += 1) {
     hash ^= input.charCodeAt(index)

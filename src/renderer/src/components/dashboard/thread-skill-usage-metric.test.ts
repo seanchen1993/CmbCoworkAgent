@@ -43,11 +43,13 @@ describe("Skill metrics without an ancestor TooltipProvider", () => {
       const html = renderToStaticMarkup(
         createElement(TraceExplorer, {
           traces: [trace],
+          threadCategories: { "user-thread": "bot" },
           viewMode,
           showCodeStats: false,
           allowFullscreen: false
         })
       )
+      if (viewMode === "thread") expect(html).toContain("Bot 对话")
       expect(html).toContain("使用过的技能")
       expect(html).toContain("autodev-code-v1.0.0")
     }

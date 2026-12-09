@@ -6,6 +6,8 @@ import path from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { getDb, getThreadCore } from "../db"
+import { findToolFileResult, findToolFileTurn } from "../services/turn-file-tool-history"
+import { isStreamedToolResultCopySql } from "../thread-message-hydration/tool-replay-evidence"
 import {
   activePredecessorGuardSql,
   bindFileSnapshot,
@@ -21,6 +23,7 @@ import {
   type TurnFileVerification
 } from "../services/turn-file-store"
 import {
+  CREATION_TOOL_PATCH_KEY,
   evidenceIdentity,
   MAX_IMAGE_BYTES,
   MAX_TURN_FILES,
@@ -31,12 +34,19 @@ import {
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
 import {
   fallbackIncompleteTurns,
+  getArchivedToolFile,
+  getCompactWriteTargets,
   getHistoricalReplacementCounts,
   getTurnPatch,
   retryHistoryWrite,
+  setCompactEditCaptureEnabled,
   waitForTurnCaptures
 } from "../services/turn-file-client"
 import { waitForTurnFileCaptureSidecars } from "../services/turn-file-sidecars"
+import {
+  resolveTrustedToolFilePreviewSource,
+  TRUSTED_TOOL_FILE_PREVIEW_SOURCE_TTL_MS
+} from "../services/trusted-tool-file-preview"
 import {
   openStableFileHandle,
   openStableWritableFileHandle,
@@ -57,14 +67,18 @@ import {
 } from "./thread-run-mutation-lock"
 import {
   canOpenTurnFileInDefaultApp,
+  MAX_COMPACT_WRITE_TARGETS,
   TURN_FILE_EDITORS,
   type TurnFileAction,
   type TurnFileItem,
   type TurnFileSummary,
+  type TurnFileToolReview,
+  type TurnFileToolReviewResult,
   type TurnRewindPreview,
   type TurnRewindResult
 } from "../../shared/turn-file-changes"
 import { INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX } from "../../shared/graph-transcript-boundary"
+import { isSameGitWorkspacePath } from "../../shared/workspace-path"
 
 const INCOMPLETE_PATH = "未完成记录的文件"
 const INCOMPLETE_REASON = "本轮的文件记录不完整"
@@ -111,6 +125,93 @@ function boundWorkspacePath(rawMetadata: string | null | undefined): string | un
     return undefined
   }
 }
+
+function currentToolReviewPath(root: string, relative: string, workspace: string | undefined): string | null {
+  if (!workspace || path.relative(root, workspace) !== "") return null
+  if (process.platform === "win32") {
+    const rootSpelling = (value: string) => path.resolve(value).replace(/^[a-z]:/i, drive => drive.toLowerCase())
+    // Native relative() folds directory case even when the workspace directory is case-sensitive.
+    if (rootSpelling(root) !== rootSpelling(workspace)) return null
+  }
+  return path.join(root, relative)
+}
+
+function foldPathSpelling(relative: string): string {
+  return relative.normalize("NFC").toLowerCase()
+}
+
+async function readWorkspacePathSpelling(
+  workspace: string,
+  physicalRoot: string,
+  relative: string,
+  { read }: TurnFileVerification,
+  trustedAbsolutePath?: string
+): Promise<string | undefined> {
+  const absolute = await read(() => nativeRealpath(trustedAbsolutePath ?? path.join(workspace, relative)))
+  const spelling = path.relative(physicalRoot, absolute).split(path.sep).join("/")
+  if ((!trustedAbsolutePath && spelling === relative) || !safeRelativePath(spelling) ||
+      foldPathSpelling(spelling) !== foldPathSpelling(relative)) return undefined
+
+  if (trustedAbsolutePath) {
+    // A case-sensitive sibling root may look relative to the record on Windows.
+    if (path.join(physicalRoot, spelling) !== absolute) return undefined
+    let entry = trustedAbsolutePath
+    for (let depth = relative.split("/").length; depth > 0; depth--) {
+      if ((await read(() => lstat(entry))).isSymbolicLink()) return undefined
+      entry = path.dirname(entry)
+    }
+    return spelling
+  }
+
+  // A symlink can redirect the lookup to a different file with the same folded name.
+  const actual = spelling.split("/")
+  let entry = workspace
+  for (const [index, part] of relative.split("/").entries()) {
+    entry = path.join(entry, part)
+    if (part !== actual[index] && (await read(() => lstat(entry))).isSymbolicLink()) return undefined
+  }
+  return spelling
+}
+
+function findToolFileOccurrence(thread: string, messageId: string, toolCallId: string) {
+  const rows = getDb().exec(
+    `SELECT target.ordinal, target.created_at, json_extract(call.value,'$.name')
+     FROM thread_messages AS target
+     CROSS JOIN json_each(CASE WHEN json_valid(target.tool_calls_json) THEN target.tool_calls_json ELSE '[]' END) AS call
+     WHERE target.thread_id=? AND target.message_id=? AND target.role='assistant'
+       AND CASE WHEN call.type='object' THEN json_extract(call.value,'$.id') END=? LIMIT 2`,
+    [thread, messageId, toolCallId]
+  )[0]?.values
+  if (rows?.length === 2) return "ambiguous" as const
+  if (!rows?.length) return undefined
+  const [ordinal, createdAt, name] = rows[0]
+  if (typeof ordinal !== "number" || (name !== "read_file" && name !== "write_file" && name !== "edit_file")) return undefined
+  return { ordinal, createdAt, name }
+}
+
+function readSavedToolEditPatch(
+  thread: string, turn: string, id: number, key: string
+): TurnFileToolReview["editPatch"] {
+  const preview = getDb().exec(
+    `SELECT CASE WHEN json_valid(edit_patches) THEN json_extract(edit_patches,?) END
+     FROM turn_file_changes WHERE thread=? AND turn=? AND id=? AND note='' AND result IS NOT NULL`,
+    ["$." + JSON.stringify(key), thread, turn, id]
+  )[0]?.values[0]?.[0]
+  if (typeof preview !== "string" || Buffer.byteLength(preview) > MAX_IMAGE_BYTES) return
+  try {
+    const hunks: unknown = JSON.parse(preview)
+    if (Array.isArray(hunks) && hunks.length && hunks.every(hunk =>
+      hunk && Number.isSafeInteger(hunk.oldStart) && Number.isSafeInteger(hunk.newStart) &&
+      hunk.oldStart >= 0 && hunk.newStart >= 0 &&
+      Array.isArray(hunk.lines) && hunk.lines.every((line: unknown) => typeof line === "string")
+    )) return hunks
+  } catch {
+    // A malformed optional preview does not prevent reviewing the turn.
+  }
+  return undefined
+}
+
+
 
 function isTurnFileAction(input: unknown): input is TurnFileAction {
   if (!input || typeof input !== "object") return false
@@ -605,7 +706,8 @@ async function readWorkspaceStatus(
 
 function loadFiles(thread: string, turn: string): FileRow[] {
   const stmt = getDb().prepare(
-    "SELECT * FROM turn_file_changes WHERE thread=? AND turn=? ORDER BY path",
+    `SELECT id,path,root,guard,note,original,result,predecessor,state,recovery_path
+     FROM turn_file_changes WHERE thread=? AND turn=? ORDER BY path`,
     [thread, turn]
   )
   const rows: FileRow[] = []
@@ -1571,11 +1673,281 @@ export function registerTurnFileHandlers(
   ipc: IpcMain,
   authorized: (event: IpcMainInvokeEvent, thread: string) => boolean,
   busy: (thread: string) => boolean,
-  stoppingRun?: (thread: string) => Promise<void> | undefined
+  stoppingRun?: (thread: string) => Promise<void> | undefined,
+  waitForLiveToolResult?: (
+    thread: string, messageId: string, toolCallId: string, savedOrdinal?: number, waitForStop?: boolean
+  ) => Promise<void> | undefined,
+  trustedRenderer?: (event: IpcMainInvokeEvent) => boolean
 ) {
+  ipc.handle("turnFiles:setCompactEditCapture", (event, enabled: unknown) => {
+    if (!trustedRenderer?.(event) || typeof enabled !== "boolean") {
+      throw new Error("无法更改紧凑编辑留档设置")
+    }
+    setCompactEditCaptureEnabled(enabled)
+  })
+
   function access(event: IpcMainInvokeEvent, thread: unknown): asserts thread is string {
     if (!isId(thread) || !authorized(event, thread)) throw new Error("无法访问此会话的文件历史")
   }
+
+  ipc.handle("turnFiles:compactWriteTargets", async (event, thread: unknown, calls: unknown) => {
+    access(event, thread)
+    if (!Array.isArray(calls) || calls.length > MAX_COMPACT_WRITE_TARGETS ||
+        ![...calls].every(call => Array.isArray(call) && call.length === 2 && isId(call[0]) &&
+          typeof call[1] === "string" && call[1].length > 0 && call[1].length <= 1024 && !call[1].includes("\0"))) {
+      throw new Error("无效的文件工具列表")
+    }
+    if (!calls.length) return []
+    const lease = requireThreadMutationLease(thread)
+    const paths = await getCompactWriteTargets(
+      thread, calls, Date.now() - TRUSTED_TOOL_FILE_PREVIEW_SOURCE_TTL_MS
+    )
+    access(event, thread)
+    return isThreadMutationLeaseCurrent(lease) ? paths : []
+  })
+
+  ipc.handle("turnFiles:reviewForTool", async (
+    event, thread: unknown, messageId: unknown, toolCallId: unknown, includeEditPatch?: unknown
+  ): Promise<TurnFileToolReviewResult> => {
+    access(event, thread)
+    if (!isId(messageId) || typeof toolCallId !== "string" || !toolCallId ||
+        toolCallId.length > 1024 || toolCallId.includes("\0")) throw new Error("无效的工具调用")
+    if (includeEditPatch !== undefined && includeEditPatch !== true) throw new Error("无效的差异选项")
+    const lease = requireThreadMutationLease(thread)
+    const db = getDb()
+    let owner = findToolFileOccurrence(thread, messageId, toolCallId)
+    if (owner === "ambiguous") return owner
+    let localResult = owner && findToolFileResult(db, thread, messageId, toolCallId, owner.ordinal)
+    // The normal transcript writer may still hold the exact live result for this request.
+    const transcriptReady = localResult ? undefined : waitForLiveToolResult?.(
+      thread, messageId, toolCallId, owner?.ordinal, owner?.name !== "read_file"
+    )
+    if (transcriptReady) {
+      await transcriptReady
+      access(event, thread)
+      if (!isThreadMutationLeaseCurrent(lease)) return null
+      owner = findToolFileOccurrence(thread, messageId, toolCallId)
+      if (owner === "ambiguous") return owner
+      localResult = owner && findToolFileResult(db, thread, messageId, toolCallId, owner.ordinal)
+    }
+    if (!owner) return null
+    const isRead = owner.name === "read_file"
+    const turn = isRead ? null : findToolFileTurn(db, thread, messageId, owner.ordinal)
+    if (turn === undefined) return null
+    const captures = turn && waitForTurnCaptures(thread, [turn])
+    if (captures) await captures
+    access(event, thread)
+    if (!isThreadMutationLeaseCurrent(lease)) return null
+    if (captures) localResult = findToolFileResult(db, thread, messageId, toolCallId, owner.ordinal)
+
+    // Receipts are keyed by provider call ID. An ID reused in this thread must
+    // not override the exact request path of a different durable occurrence.
+    const results = db.exec(
+      `SELECT message_id FROM thread_messages AS copy WHERE thread_id=? AND tool_call_id=? AND role='tool'
+       AND NOT (${isStreamedToolResultCopySql})
+       ORDER BY ordinal DESC,message_id DESC LIMIT 2`,
+      [thread, toolCallId]
+    )[0]?.values ?? []
+    let trustedPath: string | undefined
+    let editCaptureRange: readonly [number, number] | undefined
+    if (results.length) {
+      // A later call can be the only one with a persisted result. Its receipt
+      // cannot identify an earlier exchange in the same or a previous turn.
+      if (!localResult || localResult[0] === 1) return "ambiguous"
+      const resultCreatedAt = localResult[1]
+      const latestReusedCall = results.length > 1 && localResult[2] === results[0][0]
+      if ((results.length === 1 || latestReusedCall) && typeof owner.createdAt === "number" && typeof resultCreatedAt === "number") {
+        const receipt = resolveTrustedToolFilePreviewSource(thread, toolCallId, { cache: false })
+        // The actual file is recorded between this request and result. A later
+        // occurrence can own the only retained receipt when older results remain.
+        if (receipt?.toolName === owner.name &&
+            owner.createdAt <= receipt.updatedAt && receipt.updatedAt <= resultCreatedAt) {
+          // Check other occurrences only for a candidate receipt, using two
+          // covering indexes to avoid fetching their potentially large results.
+          const overlappingResult = latestReusedCall && db.exec(
+            `SELECT 1 FROM thread_messages AS calls INDEXED BY idx_thread_messages_tool_call_order
+             CROSS JOIN thread_messages AS copy INDEXED BY idx_thread_messages_role_order
+             WHERE calls.thread_id=? AND calls.tool_call_id=? AND calls.role='tool'
+               AND copy.thread_id=calls.thread_id AND copy.role='tool'
+               AND copy.ordinal=calls.ordinal AND copy.rowid=calls.rowid
+               AND copy.message_id<>? AND (typeof(copy.created_at)<>'integer' OR copy.created_at>=?)
+               AND NOT (${isStreamedToolResultCopySql})
+             LIMIT 1`,
+            [thread, toolCallId, results[0][0], owner.createdAt]
+          )[0]?.values.length
+          if (!overlappingResult) {
+            trustedPath = receipt.filePath
+            if (!isRead) editCaptureRange = [owner.createdAt, receipt.updatedAt]
+          }
+        }
+      }
+      // A capture can still identify the file after the live preview receipt expires.
+      if (!trustedPath && turn &&
+          typeof owner.createdAt === "number" && typeof resultCreatedAt === "number" &&
+          typeof localResult[2] === "string" && typeof localResult[3] === "number") {
+        const archived = await getArchivedToolFile(thread, turn, {
+          messageId, toolCallId, name: owner.name, createdAt: owner.createdAt,
+          resultCreatedAt, resultId: localResult[2], resultOrdinal: localResult[3]
+        }).catch(() => undefined)
+        access(event, thread)
+        if (!isThreadMutationLeaseCurrent(lease)) return null
+        if (archived) {
+          const { id, relative, root, patchKey, netAdded, netRemoved, added, removed } = archived
+          const archivedPath = path.join(root, relative)
+          const editPatch = includeEditPatch ? readSavedToolEditPatch(thread, turn, id, patchKey) : undefined
+          const hasEditPatch = includeEditPatch ? !!editPatch : !!db.exec(
+            `SELECT 1 FROM turn_file_changes WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
+              AND CASE WHEN json_valid(edit_patches) THEN json_type(edit_patches,?)='array' END`,
+            [id, thread, turn, "$." + JSON.stringify(patchKey)]
+          )[0]?.values.length
+          if (!hasEditPatch) return { archivedPath }
+          const currentPath = currentToolReviewPath(root, relative, boundWorkspacePath(getThreadCore(thread)?.metadata))
+          return {
+            turn, file: { id, path: relative, currentPath, added: netAdded, removed: netRemoved },
+            editCounts: { added, removed }, hasEditPatch: true,
+            ...(!currentPath ? { archivedPath } : {}),
+            ...(editPatch ? { editPatch } : {})
+          }
+        }
+      }
+    }
+    const noReview = trustedPath ? { trustedPreviewPath: trustedPath } : results.length > 1 ? "ambiguous" : null
+    // Hooks may redirect a successful write. A turn's snapshot at the requested path
+    // can belong to another call, even if it is the only snapshot retained.
+    if (!turn || !trustedPath) return noReview
+
+    // Evidence is bounded by MAX_TURN_FILES and indexed by thread and turn. A
+    // literal absolute match also works when this thread later binds a new root.
+    const candidates = db.exec(
+      `SELECT id,path,root,added,removed,note
+       FROM turn_file_changes WHERE thread=? AND turn=? AND shell=0`,
+      [thread, turn]
+    )[0]?.values ?? []
+    const windows = process.platform === "win32"
+    const expectedPath = path.normalize(trustedPath)
+    const reviewable = candidates.filter(candidate => candidate[5] === "")
+    let row = reviewable.find(([, relative, root]) => {
+      if (typeof relative !== "string" || !safeRelativePath(relative) ||
+          typeof root !== "string" || !path.isAbsolute(root)) return false
+      const recordedPath = path.join(root, relative)
+      return windows ? recordedPath === expectedPath : isSameGitWorkspacePath(recordedPath, expectedPath)
+    })
+    if (!row && (windows || process.platform === "darwin")) {
+      // Check possible aliases on disk: macOS and Windows both support case-sensitive directories.
+      const aliases = reviewable.flatMap(candidate => {
+        const [, relative, root] = candidate
+        if (typeof relative !== "string" || !safeRelativePath(relative) ||
+            typeof root !== "string" || !path.isAbsolute(root)) return []
+        const lexical = path.relative(root, expectedPath).split(path.sep).join("/")
+        const recorded = relative.split(path.sep).join("/")
+        return safeRelativePath(lexical) && (windows
+          ? foldPathSpelling(path.join(root, lexical)) === foldPathSpelling(expectedPath)
+          : path.join(root, lexical) === expectedPath) &&
+          foldPathSpelling(lexical) === foldPathSpelling(recorded)
+          ? [{ candidate, root, lexical, recorded }] : []
+      })
+      if (aliases.length) {
+        row = await verifyTurnFileReads(async verification => {
+          const spellings = new Map<string, string | undefined>()
+          for (const { candidate, root, lexical, recorded } of aliases) {
+            if (!spellings.has(root)) {
+              try {
+                const physicalRoot = await verification.read(() => nativeRealpath(root))
+                spellings.set(root, await readWorkspacePathSpelling(root, physicalRoot, lexical, verification, expectedPath))
+              } catch {
+                verification.signal.throwIfAborted()
+                spellings.set(root, undefined)
+              }
+            }
+            if (spellings.get(root) === recorded) return candidate
+          }
+          return undefined
+        }).catch(() => undefined)
+        access(event, thread)
+        if (!isThreadMutationLeaseCurrent(lease)) return null
+      }
+    }
+    if (!row) return noReview
+    const [id, relative, root, storedAdded, storedRemoved] = row
+    const capturedCounts = editCaptureRange
+      ? db.exec(
+          `SELECT event,json_extract(edit_counts,'$.added'),json_extract(edit_counts,'$.removed')
+           FROM turn_file_capture_events
+           WHERE thread=? AND turn=? AND state='recorded'
+             AND CASE WHEN json_valid(edit_counts) THEN
+               json_extract(edit_counts,'$.call')=? AND json_extract(edit_counts,'$.path')=?
+               AND json_extract(edit_counts,'$.capturedAt') BETWEEN ? AND ?
+             END
+           LIMIT 2`,
+          [thread, turn, toolCallId, relative, ...editCaptureRange]
+        )[0]?.values
+      : undefined
+    const [editEvent, editAdded, editRemoved] = capturedCounts?.length === 1 ? capturedCounts[0] : []
+    const editCounts = typeof editAdded === "number" && Number.isSafeInteger(editAdded) && editAdded >= 0 &&
+      typeof editRemoved === "number" && Number.isSafeInteger(editRemoved) && editRemoved >= 0 &&
+      editAdded + editRemoved > 0 ? { added: editAdded, removed: editRemoved } : undefined
+    const patchKey = editCounts && typeof editEvent === "string"
+      ? owner.name === "write_file" ? CREATION_TOOL_PATCH_KEY : editEvent
+      : undefined
+    const editPatch = includeEditPatch && patchKey
+      ? readSavedToolEditPatch(thread, turn, Number(id), patchKey)
+      : undefined
+    if (owner.name === "edit_file" && !editPatch) {
+      const saved = !includeEditPatch && patchKey && db.exec(
+        `SELECT 1 FROM turn_file_changes WHERE id=? AND
+           CASE WHEN json_valid(edit_patches) THEN json_type(edit_patches,?)='array' END`,
+        [id, "$." + JSON.stringify(patchKey)]
+      )[0]?.values.length
+      if (!saved) {
+        const byPath = new Map(db.exec(
+          `SELECT CASE WHEN state='pending' THEN '' WHEN json_valid(edit_counts) THEN json_extract(edit_counts,'$.path') END AS file,
+                  count(*) FROM turn_file_capture_events
+           WHERE thread=? AND turn=? GROUP BY file`,
+          [thread, turn]
+        )[0]?.values.map(([file, count]) => [file, Number(count)] as const))
+        // Each other file without a labelled capture accounts for at least one
+        // unlabelled write. Any remaining writes could have touched this file.
+        const otherFiles = candidates.filter(([, file]) => file !== "" && file !== relative && !byPath.has(file)).length
+        const unknownWrites = byPath.get(null) ?? 0
+        const possibleWrites = (byPath.get(relative) ?? 0) + unknownWrites - otherFiles
+        if (unknownWrites < otherFiles || possibleWrites !== 1 || (!editCounts && byPath.has(relative)) ||
+            byPath.has("") || candidates.some(([, file]) => file === "") ||
+            fallbackIncompleteTurns(thread, [turn]).length > 0) {
+          return editCounts ? { trustedPreviewPath: trustedPath, editCounts } : noReview
+        }
+      }
+    }
+    // SQLite materializes the BLOB to evaluate substr(). Inspect only the matched legacy file.
+    const [legacyUtf16, needsCounts] = storedAdded === null
+      ? db.exec(
+          `SELECT substr(original,1,2) IN (x'FFFE',x'FEFF') OR substr(result,1,2) IN (x'FFFE',x'FEFF'),
+            bytes>=? AND typeof(original)<>'null' AND typeof(result)<>'null'
+           FROM turn_file_changes WHERE id=? AND thread=? AND turn=? AND path=? AND root=?
+             AND added IS NULL AND note=''`,
+          [MIN_BULK_DIFF_BYTES, id, thread, turn, relative, root]
+        )[0]?.values[0] ?? []
+      : []
+    const recovered = needsCounts === 1
+      ? await getHistoricalReplacementCounts(thread, turn, Number(id)).catch(() => undefined)
+      : undefined
+    access(event, thread)
+    if (!isThreadMutationLeaseCurrent(lease)) return null
+    const added = (storedAdded === null ? recovered?.[Number(id)]?.added : Number(storedAdded)) ?? null
+    const removed = (storedRemoved === null ? recovered?.[Number(id)]?.removed : Number(storedRemoved)) ?? null
+    if (!editPatch && !(owner.name === "write_file" && editCounts) && legacyUtf16 !== 1 &&
+        (added === null || added + (removed ?? 0) === 0)) {
+      return editCounts ? { trustedPreviewPath: trustedPath, editCounts } : noReview
+    }
+    const workspace = boundWorkspacePath(getThreadCore(thread)?.metadata)
+    const currentPath = currentToolReviewPath(String(root), String(relative), workspace)
+    return {
+      turn,
+      file: { id: Number(id), path: String(relative), currentPath, added, removed },
+      ...(editCounts ? { editCounts } : {}),
+      ...(editPatch ? { editPatch } : {}),
+      ...(currentPath !== trustedPath ? { trustedPreviewPath: trustedPath } : {})
+    }
+  })
 
   ipc.handle("turnFiles:summaries", async (event, thread: unknown, messageIds: unknown, leadingMessageId?: unknown) => {
     access(event, thread)
@@ -1873,29 +2245,14 @@ export function registerTurnFileHandlers(
     const incarnation = captureThreadIncarnation(row)
     const spellings: Record<string, string> = Object.create(null)
     if (process.platform === "darwin" || process.platform === "win32") {
-      await verifyTurnFileReads(async ({ read, signal }) => {
-        const root = await read(() => nativeRealpath(workspace))
+      await verifyTurnFileReads(async verification => {
+        const root = await verification.read(() => nativeRealpath(workspace))
         for (const relative of new Set<string>(paths)) {
-          const parts = relative.split("/")
           try {
-            const absolute = await read(() => nativeRealpath(path.join(workspace, relative)))
-            const spelling = path.relative(root, absolute).split(path.sep).join("/")
-            if (spelling === relative || !safeRelativePath(spelling) ||
-                spelling.normalize("NFC").toLowerCase() !== relative.normalize("NFC").toLowerCase()) continue
-            // A differently spelled symlink is a separate directory entry, even if its target folds to the same name.
-            const actual = spelling.split("/")
-            let entry = workspace
-            let isAlias = true
-            for (let i = 0; i < parts.length; i++) {
-              entry = path.join(entry, parts[i])
-              if (parts[i] !== actual[i] && (await read(() => lstat(entry))).isSymbolicLink()) {
-                isAlias = false
-                break
-              }
-            }
-            if (isAlias) spellings[relative] = spelling
+            const spelling = await readWorkspacePathSpelling(workspace, root, relative, verification)
+            if (spelling) spellings[relative] = spelling
           } catch {
-            signal.throwIfAborted()
+            verification.signal.throwIfAborted()
           }
         }
       })

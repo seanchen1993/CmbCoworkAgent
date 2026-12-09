@@ -23,6 +23,7 @@ const LinkedBotConversation = lazy(() =>
 interface TabbedPanelProps {
   threadId: string
   showTabBar?: boolean
+  deferWorkflowCardReads?: boolean
   floatingChat?: boolean
   chatSurface?: ChatSurface
   hideWelcomeSkillTabs?: boolean
@@ -88,6 +89,7 @@ export const TabbedPanel = memo(function TabbedPanel({
   threadId,
   showTabBar = true,
   floatingChat = false,
+  deferWorkflowCardReads,
   chatSurface = "default",
   hideWelcomeSkillTabs = false,
   readOnlyReason = null,
@@ -201,6 +203,7 @@ export const TabbedPanel = memo(function TabbedPanel({
               hideWelcomeSkillTabs={hideWelcomeSkillTabs}
               readOnlyReason={readOnlyReason}
               historyOnly={searchAccessPending}
+              deferWorkflowCardReads={deferWorkflowCardReads}
               onHarnessSessionCreated={onHarnessSessionCreated}
             />
           )

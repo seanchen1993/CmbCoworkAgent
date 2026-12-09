@@ -8,7 +8,7 @@ export function focusBtwPaneComposer(pane: HTMLElement): void {
   if (document.activeElement !== target) target.focus({ preventScroll: true })
 }
 
-export function prepareBtwComposerFocus(parentId: string): (id: string | undefined) => void {
+export function prepareBtwComposerFocus(parentId: string, workflow = false): (id: string | undefined) => void {
   const intent = new AbortController()
   const cancel = () => intent.abort()
   for (const type of ["pointerdown", "keydown", "focusin"]) {
@@ -23,8 +23,10 @@ export function prepareBtwComposerFocus(parentId: string): (id: string | undefin
       if (intent.signal.aborted) return
       cancel()
       const app = useAppStore.getState()
-      if (app.currentThreadId !== parentId || app.mainView !== "thread" || app.rightModule !== "btw" ||
-        app.rightPanelCollapsed || app.showCustomizeView || useBtwChat.getState().selected[parentId] !== id) return
+      const routedToPane = workflow ? app.workflowAgentFocusView?.threadId === parentId :
+        app.rightModule === "btw" && !app.rightPanelCollapsed
+      if (app.currentThreadId !== parentId || app.mainView !== "thread" || !routedToPane ||
+        app.showCustomizeView || useBtwChat.getState().selected[parentId] !== id) return
       const pane = document.querySelector<HTMLElement>("[data-btw-pane]")
       if (pane?.dataset.btwPane === id) focusBtwPaneComposer(pane)
     })

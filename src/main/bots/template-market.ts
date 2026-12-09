@@ -1,6 +1,8 @@
 import { z } from "zod"
 import { isMarketAdmin, marketplaceApiUrl } from "../../shared/marketplace-api"
-import { getMarketSourceAccess } from "../../shared/market-source-access"
+import { BOT_AVATAR_SHAPES } from "../../shared/bots/contracts"
+import { normalizeMarketAccountId } from "../../shared/design-market"
+import { buildUploaderIdCandidates } from "../../shared/market-item-visibility"
 import { getUserInfo } from "../storage"
 import { readBoundedResponse } from "../services/market-source-access"
 import { readMarketplaceFailure } from "../services/marketplace-error"
@@ -15,8 +17,7 @@ export const marketItem = z.object({
   bytes: z.number().int().positive().max(limits.maxZipBytes),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
   chinese_name: z.string().default(""),
-  description: z.string().default(""),
-  canDelete: z.boolean().optional()
+  description: z.string().default("")
 })
 type Receipt = z.infer<typeof marketItem>
 export function sameArtifact(a: Receipt, b: Receipt) {
@@ -29,8 +30,10 @@ export function sameArtifact(a: Receipt, b: Receipt) {
     a.bytes === b.bytes
   )
 }
-function mayDelist(item: Receipt, user: ReturnType<typeof getUserInfo>, admin: boolean) {
-  return item.canDelete !== false && (admin || getMarketSourceAccess(item, user) === "owner")
+function canManageTemplates(user: ReturnType<typeof getUserInfo>) {
+  const accounts = new Set([user?.ystId, user?.sapId].flatMap(buildUploaderIdCandidates))
+  const admin = [...accounts].some(isMarketAdmin)
+  return (item: Receipt) => admin || accounts.has(normalizeMarketAccountId(item.user_id))
 }
 
 export function marketSession() {
@@ -85,12 +88,36 @@ export function marketSession() {
     )
   return { request, check, detail, user }
 }
+const appearanceSchema = z.object({
+  color: z
+    .string()
+    .regex(/^#[0-9a-f]{6}$/i)
+    .optional(),
+  shape: z.enum(BOT_AVATAR_SHAPES).optional()
+})
+function catalogAppearance(metadata: string) {
+  if (!metadata) return {}
+  try {
+    const result = appearanceSchema.safeParse(JSON.parse(metadata)?.botTemplate)
+    return result.success ? result.data : {}
+  } catch {
+    return {}
+  }
+}
+const marketCatalog = z.object({
+  type: z.literal("bot"),
+  items: z.array(marketItem.extend({ extra_json: z.string().catch("") }))
+})
 export async function listMarket() {
   const session = marketSession()
   const value = JSON.parse((await session.request("/list/bot", 4 << 20)).toString())
-  const items = z.object({ type: z.literal("bot"), items: z.array(marketItem) }).parse(value).items
-  const admin = isMarketAdmin(session.user?.ystId)
-  return items.map((item) => ({ ...item, canDelete: mayDelist(item, session.user, admin) }))
+  const { items } = marketCatalog.parse(value)
+  const canManage = canManageTemplates(session.user)
+  return items.map(({ extra_json, ...item }) => ({
+    ...item,
+    ...catalogAppearance(extra_json),
+    canDelete: canManage(item)
+  }))
 }
 export async function downloadMarket(raw: unknown) {
   const item = marketItem.parse(raw)
@@ -115,7 +142,16 @@ export async function publishMarket(bytes: Buffer, manifest: TemplateManifest, u
     description,
     chinese_name: displayName,
     version,
-    category: "Bot"
+    category: "Bot",
+    extra_json: JSON.stringify({
+      botTemplate: {
+        schemaVersion: 1,
+        color: manifest.bot.color,
+        shape: manifest.bot.shape,
+        skills: manifest.skills.map((skill) => skill.key),
+        routines: manifest.routines.map((routine) => routine.name)
+      }
+    })
   }))
     form.set(k, v)
   const authorId = session.user?.sapId?.trim() || session.user?.ystId?.trim()
@@ -160,7 +196,7 @@ export async function removeMarket(raw: unknown) {
   const current = marketItem.parse(
     JSON.parse((await session.request("/bot/" + item.name, 1 << 20)).toString())
   )
-  if (!mayDelist(current, session.user, isMarketAdmin(session.user?.ystId)))
+  if (!canManageTemplates(session.user)(current))
     throw new Error("当前账号没有此模板的下架权限")
   if (!sameArtifact(item, current)) throw new Error("请刷新后确认可下架的版本")
   await session.request("/bot/" + item.name, 1 << 20, { method: "DELETE" })

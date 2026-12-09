@@ -7,9 +7,19 @@ import type { LocalBotHost } from "../bots/host"
 import * as library from "../bots/template-library"
 import { marketItem, listMarket, removeMarket } from "../bots/template-market"
 
+const browsers = new WeakMap<BrowserWindow, ReturnType<typeof library.createTemplateBrowser>>()
 const assetsByWindow = new WeakMap<BrowserWindow, Map<string, string>>()
 const filter = [{ name: "Bot 模板", extensions: ["zip"] }]
 export function templateOperations(host: LocalBotHost, window: BrowserWindow) {
+  let browser = browsers.get(window)
+  if (!browser) {
+    browser = library.createTemplateBrowser()
+    browsers.set(window, browser)
+    const { release } = browser
+    window.once("closed", () => release())
+    window.webContents.on("render-process-gone", () => release())
+  }
+  const previews = browser
   let assets = assetsByWindow.get(window)
   if (!assets) {
     assets = new Map()
@@ -33,8 +43,8 @@ export function templateOperations(host: LocalBotHost, window: BrowserWindow) {
       })
     },
     async reviewExport(input: BotPackageExport) {
-      const { digest, files } = await library.makePackage(host, input, chosen)
-      return { digest, files }
+      const { digest, files, connections } = await library.makePackage(host, input, chosen)
+      return { digest, files, connections }
     },
     async exportZip(input: BotPackageExport) {
       const { bytes, manifest } = await library.makePackage(host, input, chosen)
@@ -59,14 +69,17 @@ export function templateOperations(host: LocalBotHost, window: BrowserWindow) {
         filters: filter,
         properties: ["openFile"]
       })
-      return filePaths[0] ? library.stageLocal(filePaths[0]) : null
+      return filePaths[0] ? previews.local(filePaths[0]) : null
     },
     install: (id: string, connections?: Record<string, string>, changes?: string[]) =>
       library.install(host, id, connections, changes),
     discard: (id: string) => library.discard(host, id),
     pending: library.pending,
+    configure: previews.configure,
+    refreshPreview: previews.refresh,
+    releasePreview: previews.release,
     list: listMarket,
-    download: (item: unknown) => library.stageMarket(marketItem.parse(item)),
+    download: (item: unknown) => previews.market(marketItem.parse(item)),
     publish: (input: BotPackageExport, update: boolean) =>
       library.publishPackage(host, input, chosen, update === true),
     remove: removeMarket

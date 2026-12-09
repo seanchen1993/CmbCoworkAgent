@@ -1,4 +1,4 @@
-import type { Message, ToolCallState } from "../types"
+import type { Message, ToolCall, ToolCallState } from "../types"
 import { getWorkerToolUiKey, type ToolResultAssociation } from "./worker-tool-result-key"
 
 function areStructuredValuesEqual(left: unknown, right: unknown): boolean {
@@ -30,17 +30,17 @@ function areStructuredValuesEqual(left: unknown, right: unknown): boolean {
   )
 }
 
+export function areToolCallRenderFieldsEqual(left?: ToolCall, right?: ToolCall): boolean {
+  return left === right || Boolean(left && right &&
+    left.id === right.id &&
+    left.name === right.name &&
+    areStructuredValuesEqual(left.args, right.args))
+}
+
 function areToolCallsEqual(left: Message["tool_calls"], right: Message["tool_calls"]): boolean {
   if (left === right) return true
   if (!left || !right || left.length !== right.length) return false
-  return left.every((toolCall, index) => {
-    const other = right[index]
-    return (
-      toolCall.id === other?.id &&
-      toolCall.name === other?.name &&
-      areStructuredValuesEqual(toolCall.args, other?.args)
-    )
-  })
+  return left.every((toolCall, index) => areToolCallRenderFieldsEqual(toolCall, right[index]))
 }
 
 export function areMessageRenderFieldsEqual(
@@ -212,28 +212,31 @@ function areToolCallStatesEqual(
   )
 }
 
+interface ToolRenderInputs {
+  toolResults?: ReadonlyMap<string, ToolResultAssociation>
+  toolCallStates?: ReadonlyMap<string, ToolCallState>
+  pendingApprovalToolCallKeys?: ReadonlySet<string>
+}
+
+export function areToolRenderInputsForKeyEqual(
+  key: string,
+  previous: ToolRenderInputs,
+  next: ToolRenderInputs
+): boolean {
+  return (
+    areToolResultAssociationsEqual(previous.toolResults?.get(key), next.toolResults?.get(key)) &&
+    areToolCallStatesEqual(previous.toolCallStates?.get(key), next.toolCallStates?.get(key)) &&
+    Boolean(previous.pendingApprovalToolCallKeys?.has(key)) ===
+      Boolean(next.pendingApprovalToolCallKeys?.has(key))
+  )
+}
+
 export function areMessageToolRenderInputsEqual(
   message: Pick<Message, "id" | "tool_calls">,
-  previous: {
-    toolResults?: ReadonlyMap<string, ToolResultAssociation>
-    toolCallStates?: ReadonlyMap<string, ToolCallState>
-    pendingApprovalToolCallKeys?: ReadonlySet<string>
-  },
-  next: {
-    toolResults?: ReadonlyMap<string, ToolResultAssociation>
-    toolCallStates?: ReadonlyMap<string, ToolCallState>
-    pendingApprovalToolCallKeys?: ReadonlySet<string>
-  }
+  previous: ToolRenderInputs,
+  next: ToolRenderInputs
 ): boolean {
-  if (!message.tool_calls?.length) return true
-
-  return message.tool_calls.every((toolCall, index) => {
-    const key = getWorkerToolUiKey(message.id, toolCall.id, index)
-    return (
-      areToolResultAssociationsEqual(previous.toolResults?.get(key), next.toolResults?.get(key)) &&
-      areToolCallStatesEqual(previous.toolCallStates?.get(key), next.toolCallStates?.get(key)) &&
-      Boolean(previous.pendingApprovalToolCallKeys?.has(key)) ===
-        Boolean(next.pendingApprovalToolCallKeys?.has(key))
-    )
-  })
+  return !message.tool_calls?.length || message.tool_calls.every((toolCall, index) =>
+    areToolRenderInputsForKeyEqual(getWorkerToolUiKey(message.id, toolCall.id, index), previous, next)
+  )
 }

@@ -14,6 +14,8 @@ import {
   type CSSProperties
 } from "react"
 import { ArrowLeft, Loader2, Workflow } from "lucide-react"
+import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
+import { useAgentStreamPresentation } from "./useAgentStreamPresentation"
 import { MessageBubble } from "./MessageBubble"
 import { SubagentSessionExportButton } from "./SubagentSessionExportButton"
 import { HookLogChip, HookLogModal } from "./HookLogViews"
@@ -27,11 +29,9 @@ import {
 } from "@/lib/store"
 import { buildMessageBubbleTimingMeta } from "@/lib/message-bubble-timing"
 import {
-  buildVisibleMessageLayout,
   messageRendersNothing,
   messageVisibleReasoningLength
 } from "@/lib/message-display-visibility"
-import { buildToolResultAssociations } from "@/lib/worker-tool-result-key"
 import {
   mergeWorkerProviderWireIds,
   applyWorkerToolCallSnapshot,
@@ -54,6 +54,7 @@ import {
   buildWorkerMessageWindow,
   WORKER_MESSAGE_WINDOW_SIZE
 } from "@/lib/worker-message-window"
+import { extendWindowForToolResults } from "@/lib/stream-panel-message-window"
 import {
   getMessageProviderOccurrence,
   getMessageProviderSourceId,
@@ -1081,9 +1082,14 @@ export function WorkerStreamPanel(): React.JSX.Element {
     messageMergeCacheRef.current = nextCache
     return nextCache.messages
   }, [historyMessages, workerFocusMessages, workerFocusMessagesContentVersion])
+  // In-place token updates only replace the last assistant. Earlier pages and
+  // their receipts stay stable until a structural update replaces the array.
+  const compact = useCompactToolDisplay()
+  const detachedWindow = messageWindowEnd !== null && messageWindowEnd < messages.length
+  const windowContentVersion = compact && detachedWindow ? 0 : workerFocusMessagesContentVersion
   const messageWindow = useMemo(
     () => buildWorkerMessageWindow(messages, messageWindowEnd),
-    [messageWindowEnd, messages, workerFocusMessagesContentVersion]
+    [messageWindowEnd, messages, windowContentVersion]
   )
   const messageWindowStart = messageWindow.start
   const effectiveMessageWindowEnd = messageWindow.end
@@ -1140,15 +1146,17 @@ export function WorkerStreamPanel(): React.JSX.Element {
   const openHookLogBucket = openHookLogBucketId
     ? (workerHookLogs.bucketById.get(openHookLogBucketId) ?? null)
     : null
-  const visibleMessageLayout = useMemo(
-    () =>
-      buildVisibleMessageLayout(windowMessages, (message) => {
-        if (!messageRendersNothing(message)) return true
-        if (message.role !== "user") return false
-        return Boolean(workerHookLogs.bucketByMessageId.get(message.id)?.entries.length)
-      }),
-    [windowMessages, workerHookLogs.bucketByMessageId]
+  const isTailWindow = effectiveMessageWindowEnd >= messages.length
+  const toolResultMessages = useMemo(
+    () => compact && !isTailWindow ? extendWindowForToolResults(messages, messageWindow).messages : undefined,
+    [compact, isTailWindow, messages, messageWindow]
   )
+  const hasHookRow = useCallback((message: Message) => message.role === "user" &&
+    Boolean(workerHookLogs.bucketByMessageId.get(message.id)?.entries.length), [workerHookLogs.bucketByMessageId])
+  const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
+    transcriptFilePreview: "workspace", compact, messages: windowMessages, scope: workerFocusView?.workerThreadId ?? "", threadId: focusedParentThreadId ?? "",
+    workspacePath: threadState?.workspacePath, isRunning, isTailWindow, toolResultMessages, hasExtraRow: hasHookRow
+  })
   const showAssistantMetaByIndex = useMemo(() => {
     const result = new Array<boolean>(windowMessages.length)
     let nextVisibleMessage: Message | null = null
@@ -1187,10 +1195,6 @@ export function WorkerStreamPanel(): React.JSX.Element {
 
   const { assistantDurationMsById, userSendTimeLabelById } = useMemo(
     () => buildMessageBubbleTimingMeta(windowMessages),
-    [windowMessages]
-  )
-  const toolResults = useMemo(
-    () => buildToolResultAssociations(windowMessages),
     [windowMessages]
   )
   const getScrollViewport = useCallback((): HTMLDivElement | null => {
@@ -1454,12 +1458,10 @@ export function WorkerStreamPanel(): React.JSX.Element {
                 ))}
               </div>
             )}
-            {windowMessages.map((message, index) => {
+            {(compactProjection?.visibleMessageIndexes ?? visibleIndexes).map(index => {
+              const message = windowMessages[index]
               const hookLogBucketForTurn =
                 message.role === "user" ? workerHookLogs.bucketByMessageId.get(message.id) : null
-              if (messageRendersNothing(message) && !hookLogBucketForTurn?.entries.length) {
-                return null
-              }
               const previousMessage = visibleMessageLayout.previousVisibleMessageByIndex[index]
               const isLastMessage = index === visibleMessageLayout.lastVisibleMessageIndex
 
@@ -1470,16 +1472,17 @@ export function WorkerStreamPanel(): React.JSX.Element {
                   style={WORKER_MESSAGE_ROW_STYLE}
                 >
                   <MessageBubble
+                    compact={compactBubbles?.get(index)}
                     message={message}
                     previousMessage={previousMessage}
-                    isStreaming={isRunning && isLastMessage}
+                    isStreaming={isRunning && isLastMessage && (!compact || isTailWindow)}
                     showAssistantMeta={showAssistantMetaByIndex[index] ?? true}
                     toolResults={toolResults}
                     threadId={workerFocusView.threadId}
                     isLoading={isRunning}
                     hasUserAfterHead={hasUserAfterHeadByIndex[index] ?? false}
                     assistantDurationMs={assistantDurationMsById.get(message.id)}
-                    userSendTimeLabel={userSendTimeLabelById.get(message.id) ?? null}
+                    userSendTimeLabel={compact ? null : userSendTimeLabelById.get(message.id) ?? null}
                   />
                   {hookLogBucketForTurn && hookLogBucketForTurn.entries.length > 0 && (
                     <div className="mt-1 flex justify-end pr-2">

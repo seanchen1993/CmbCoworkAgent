@@ -27,6 +27,8 @@ import {
 import {
   BOT_THREAD_PREVIEW_TURNS,
   type DashboardThreadTraceScope,
+  type ThreadCategory,
+  threadCategoryLabels,
   type DashboardTraceCursor
 } from "../../../../shared/dashboard-thread-trace-scope"
 import { BotTraceReader, readBotTraceTurn } from "./BotTraceReader"
@@ -697,12 +699,14 @@ function buildTraceThreadGroups(traces: DashboardTraceDetail[]): TraceThreadGrou
 
 function TraceThreadGroupCard({
   group,
+  category,
   active,
   selectedTraceId,
   onSelectTrace,
   botScope
 }: {
   group: TraceThreadGroup
+  category?: ThreadCategory
   active: boolean
   botScope?: DashboardThreadTraceScope
   selectedTraceId: string | null
@@ -803,6 +807,11 @@ function TraceThreadGroupCard({
               value={group.threadId}
               label="threadId"
             />
+            {category && (
+              <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-normal">
+                {threadCategoryLabels[category]}
+              </Badge>
+            )}
             {!compact && groupBotLabel && (
               <span className="truncate text-[10px] text-muted-foreground">{groupBotLabel}</span>
             )}
@@ -989,6 +998,7 @@ export function TraceTriggerScopeToggle({
 
 export function TraceExplorer({
   traces,
+  threadCategories,
   codeStats = null,
   loading = false,
   error = null,
@@ -1010,6 +1020,7 @@ export function TraceExplorer({
   className
 }: {
   traces: DashboardTraceDetail[]
+  threadCategories?: Record<string, ThreadCategory>
   codeStats?: DashboardCodeStats | null
   loading?: boolean
   onRetry?: () => void
@@ -1395,6 +1406,7 @@ export function TraceExplorer({
                       <TraceThreadGroupCard
                         key={JSON.stringify([group.threadId, botScope])}
                         group={group}
+                        category={threadCategories?.[group.threadId]}
                         active={selectedThreadId === group.threadId}
                         botScope={botScope}
                         selectedTraceId={selectedTrace?.traceId ?? null}

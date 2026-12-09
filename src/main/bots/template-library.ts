@@ -11,6 +11,7 @@ import type {
   BotPackageExport,
   BotPackagePreview,
   TemplateConnectionChoice,
+  TemplateMcpConfig,
   TemplateChoice
 } from "../../shared/bots/templates"
 import type { LocalBotHost } from "./host"
@@ -59,7 +60,7 @@ import { parseSkillFrontmatter } from "../skills/frontmatter"
 import {
   connectionApproval,
   matchTemplateConnection,
-  portableMcp,
+  shareableMcpConfig,
   previewConnections
 } from "./template-connections"
 import { invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
@@ -233,7 +234,6 @@ export async function choices(host: LocalBotHost, botId: string) {
     memories: sharedMemoryChoices(botId),
     suggestedKey: previous?.template.key ?? "bot-" + digest(bot.id).slice(0, 12),
     suggestedDescription: previous?.template.description.trim() || bot.label?.trim() || bot.name,
-    connections: previous?.setup?.connections ?? [],
     connectionChoices: shareConnectionChoices(previous?.setup?.connections ?? [])
   }
 }
@@ -254,48 +254,57 @@ function shareConnectionChoices(inherited: ConnectionRequirements): TemplateConn
   ]
     .filter((v): v is string => !!v?.trim())
     .map((v) => v.trim().toLowerCase())
-  const canShare = (remote: TemplateConnectionChoice["remote"]) =>
-    remote && !personalValues.some((value) => remote.url.toLowerCase().includes(value))
-  const seen = new Set<string>()
+  const containsPersonalValue = (text: string) =>
+    personalValues.some((value) => text.toLowerCase().includes(value))
   const normalized = (name: string) => name.normalize("NFC").toLowerCase()
-  for (const { kind, required, remote } of inherited) {
-    byName.set(normalized(kind), {
-      id: kind,
-      name: kind,
-      selected: true,
-      required,
-      inheritedOnly: true,
-      ...(canShare(remote) ? { remote, shareEndpoint: true } : {})
-    })
+  const seen = new Set<string>()
+  function choice(
+    name: string,
+    config: TemplateMcpConfig,
+    selected: boolean
+  ): TemplateConnectionChoice {
+    const item = { id: name, name, selected: false }
+    if (name.length > 100) return { ...item, reason: "请先将连接名称缩短至 100 个字符以内" }
+    if (containsPersonalValue(name) || /:\/\/|^(?:[~/\\]|[a-z]:[\\/])/i.test(name))
+      return { ...item, reason: "请先在「连接应用」中改用不含个人信息的应用名称" }
+    if (config.remote && containsPersonalValue(config.remote.url)) {
+      return { ...item, setupHint: "service-url", selected }
+    }
+    return { ...item, ...config, selected }
+  }
+  for (const { kind, remote, setupHint } of inherited) {
+    byName.set(
+      normalized(kind),
+      choice(kind, { remote, setupHint: setupHint ?? (remote ? undefined : "service-url") }, true)
+    )
   }
   for (const connector of getMcpConnectors().filter((c) => c.enabled)) {
     const name = connector.name.trim()
     if (!name) continue
     const key = normalized(name)
-    const previous = byName.get(key)
-    const remote = portableMcp(connector)
-    if (previous) {
-      delete previous.inheritedOnly
-      // A name alone cannot identify which of two same-named endpoints the author intended.
-      if (seen.has(key) || !remote || !canShare(remote)) {
-        delete previous.remote
-        delete previous.shareEndpoint
-      } else {
-        previous.shareEndpoint =
-          previous.remote?.url === remote.url && previous.remote.transport === remote.transport
-        previous.remote = remote
-      }
-    } else {
+    if (seen.has(key)) {
       byName.set(key, {
         id: name,
         name,
         selected: false,
-        required: true,
-        ...(canShare(remote) ? { remote, shareEndpoint: true } : {}),
-        ...(name.length > 100 ? { reason: "请先将连接名称缩短至 100 个字符以内" } : {})
+        reason: "有多个同名连接，请先在「连接应用」中为它们改名"
       })
+      continue
     }
     seen.add(key)
+    const previous = byName.get(key)
+    const current = choice(name, shareableMcpConfig(connector), false)
+    if (
+      previous?.selected &&
+      !current.reason &&
+      current.remote?.url === previous.remote?.url &&
+      current.remote?.transport === previous.remote?.transport &&
+      (current.remote || current.setupHint === previous.setupHint)
+    ) {
+      current.selected = true
+      current.setupHint ??= previous.setupHint
+    }
+    byName.set(key, current)
   }
   return [...byName.values()]
 }
@@ -311,15 +320,7 @@ const selectionSchema = z
     routineIds: z.array(z.string()).max(templateSelectionLimits.routines),
     assetIds: z.array(z.string()).max(templateSelectionLimits.assets),
     connections: z
-      .array(
-        z
-          .object({
-            kind: z.string().trim().min(1).max(100),
-            required: z.boolean(),
-            shareEndpoint: z.boolean().optional()
-          })
-          .strict()
-      )
+      .array(z.string().trim().min(1).max(100))
       .max(templateSelectionLimits.connections)
       .optional(),
     expectedDigest: z
@@ -337,15 +338,15 @@ export async function makePackage(
   const bot = host.getBot(selection.botId),
     skills = selection.skillIds.length ? await skillChoices(bot) : [],
     schedules = host.templateRoutines(bot.id)
-  let connections: ConnectionRequirements = []
+  let connections: ({ name: string } & TemplateMcpConfig)[] = []
   if (selection.connections?.length) {
     const inherited = (await originalManifest(bot))?.setup?.connections ?? []
     const allowed = new Map(shareConnectionChoices(inherited).map((c) => [c.name, c]))
-    connections = selection.connections.map(({ kind, required, shareEndpoint }) => {
+    connections = selection.connections.map((kind) => {
       const choice = allowed.get(kind)
-      if (!choice || choice.reason || (shareEndpoint && !choice.remote))
+      if (!choice || choice.reason || (!choice.remote && !choice.setupHint))
         throw new Error("MCP 连接已变更或未启用，请重新打开分享窗口并选择：" + kind)
-      return { kind, required, ...(shareEndpoint ? { remote: choice.remote } : {}) }
+      return { name: kind, remote: choice.remote, setupHint: choice.setupHint }
     })
   }
   const selected = selection.skillIds.map((id) => {
@@ -420,11 +421,22 @@ export async function makePackage(
       await copy(source, path)
       included.push({ path, purpose: "reference" })
     }
-    const servers = Object.fromEntries(
-      connections.flatMap((c) => (c.remote ? [[c.kind, c.remote]] : []))
-    )
-    if (Object.keys(servers).length)
-      await put(".mcp.json", JSON.stringify({ mcpServers: servers }, null, 2))
+    if (connections.length) {
+      const mcpServers = Object.fromEntries(
+        connections.flatMap((c) => (c.remote ? [[c.name, c.remote]] : []))
+      )
+      const setup = Object.fromEntries(
+        connections.flatMap((c) => (c.setupHint ? [[c.name, c.setupHint]] : []))
+      )
+      await put(
+        ".mcp.json",
+        JSON.stringify(
+          { mcpServers, ...(Object.keys(setup).length ? { "x-devclaw-setup": setup } : {}) },
+          null,
+          2
+        )
+      )
+    }
     const manifest = manifestSchema.parse({
       schemaVersion: 1,
       template: {
@@ -451,7 +463,7 @@ export async function makePackage(
       ],
       setup: {
         model: "host-default",
-        connections: connections.map(({ kind, required }) => ({ kind, required }))
+        connections: connections.map(({ name }) => ({ kind: name, required: false }))
       },
       routines
     })
@@ -464,7 +476,7 @@ export async function makePackage(
     const hash = digest(bytes)
     if (selection.expectedDigest && selection.expectedDigest !== hash)
       throw new Error("模板内容已变化，请重新查看文件清单")
-    return { bytes, manifest, files, digest: hash }
+    return { bytes, manifest, files, digest: hash, connections }
   })
 }
 
@@ -496,6 +508,8 @@ function preview(id: string, result: Inspected): BotPackagePreview {
     key: m.template.key,
     version: m.template.version,
     name: profile.name,
+    color: profile.color,
+    shape: profile.shape,
     description: m.template.description,
     instructions: profile.instructions,
     memories: m.memories,
@@ -505,11 +519,7 @@ function preview(id: string, result: Inspected): BotPackagePreview {
     files: m.assets.map((a) => a.path),
     ...(m.setup?.connections.length
       ? previewConnections(
-          m.setup.connections.map(({ kind, required, remote }) => ({
-            key: kind,
-            required,
-            remote
-          })),
+          m.setup.connections.map(({ kind, ...config }) => ({ key: kind, ...config })),
           getMcpConnectors()
         )
       : {}),
@@ -543,32 +553,43 @@ async function treeSignature(root: string) {
   return digest(JSON.stringify(files.sort()))
 }
 
-async function stage(bytes: Buffer, item?: MarketReceipt) {
-  const id = randomUUID(),
-    dest = templateDirectory(id, "drafts")
+async function inspectDraft(bytes: Buffer, item?: MarketReceipt): Promise<Draft> {
+  const id = randomUUID()
+  const info = await temp(async (dir) => {
+    const zip = join(dir, "package.zip")
+    await fs.writeFile(zip, bytes, { mode: 0o600 })
+    return inspectPackage(zip, join(dir, "unpacked"))
+  })
+  if (
+    item &&
+    (info.manifest.template.key !== item.name || info.manifest.template.version !== item.version)
+  )
+    throw new Error("模板清单与市场记录不一致")
+  return {
+    id,
+    digest: digest(bytes),
+    item,
+    preview: { ...preview(id, info), publisher: item?.user_id }
+  }
+}
+
+async function writeNewDraft(draft: Draft, bytes: Buffer) {
+  const dest = templateDirectory(draft.id, "drafts")
   await fs.mkdir(dirname(dest), { recursive: true })
   const staging = await fs.mkdtemp(join(dirname(dest), ".new-"))
   try {
-    const zip = join(staging, "package.zip")
-    await fs.writeFile(zip, bytes, { mode: 0o600 })
-    const info = await temp((dir) => inspectPackage(zip, dir))
-    if (
-      item &&
-      (info.manifest.template.key !== item.name || info.manifest.template.version !== item.version)
-    )
-      throw new Error("模板清单与市场记录不一致")
-    const draft: Draft = {
-      id,
-      digest: digest(bytes),
-      item,
-      preview: { ...preview(id, info), publisher: item?.user_id }
-    }
+    await fs.writeFile(join(staging, "package.zip"), bytes, { mode: 0o600 })
     await fs.writeFile(join(staging, "draft.json"), JSON.stringify(draft), { mode: 0o600 })
     await fs.rename(staging, dest)
-    return draft.preview
   } finally {
     await fs.rm(staging, { recursive: true, force: true })
   }
+}
+
+async function stage(bytes: Buffer, item?: MarketReceipt) {
+  const draft = await inspectDraft(bytes, item)
+  await writeNewDraft(draft, bytes)
+  return draft.preview
 }
 export const stageLocal = async (path: string) => {
   assertOriginalContent(path)
@@ -602,7 +623,7 @@ async function saveDraft(draft: Draft) {
   await fs.writeFile(next, JSON.stringify(draft), { mode: 0o600 })
   await fs.rename(next, join(dir, "draft.json"))
 }
-export async function pending() {
+async function readDrafts() {
   const root = join(getOpenworkDir(), "bots", "template-drafts")
   let entries
   try {
@@ -611,18 +632,114 @@ export async function pending() {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return []
     throw e
   }
-  const result: BotPackagePreview[] = []
-  for (const entry of entries)
-    if (entry.isDirectory() && !entry.name.startsWith(".")) {
-      const p = (await readDraft(entry.name)).preview
-      result.push(
-        p.connections?.length
-          ? { ...p, ...previewConnections(p.connections, getMcpConnectors()) }
-          : p
-      )
+  const drafts: Draft[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue
+    try {
+      drafts.push(await readDraft(entry.name))
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e
     }
-  return result
+  }
+  return drafts
 }
+
+function currentPreview(draft: Draft) {
+  const p = draft.preview
+  return p.connections?.length
+    ? { ...p, ...previewConnections(p.connections, getMcpConnectors()) }
+    : p
+}
+
+function hasProgress(d: Draft) {
+  return !!(d.preview.savedConnections || d.preview.lastError || d.preview.appliedPlugins?.length)
+}
+
+export async function pending() {
+  // Older releases wrote a market draft on every card click, even without user input.
+  return (await readDrafts()).filter((d) => !d.item || hasProgress(d)).map(currentPreview)
+}
+
+// The desktop IPC is restricted to one chat window. Keep only its current verified package
+// while browsing, then release it on navigation. An untouched preview never enters the draft directory.
+export function createTemplateBrowser() {
+  let cached: { draft: Draft; bytes: Buffer; root: string; check?: () => void } | undefined
+  let revision = 0
+  const release = (id?: string) => {
+    if (id && id !== cached?.draft.id) return
+    revision++
+    cached = undefined
+  }
+  let saved: Promise<BotPackagePreview> | undefined
+  const browse = async (
+    load: () => Promise<{ bytes: Buffer; item?: MarketReceipt; check?: () => void }>
+  ) => {
+    release()
+    const sequence = revision
+    const root = getOpenworkDir()
+    const [pkg] = await Promise.all([load(), saved?.catch(() => {})])
+    const hash = pkg.item?.sha256 ?? digest(pkg.bytes)
+    const existing = (await readDrafts()).find(
+      (d) =>
+        d.digest === hash &&
+        (pkg.item ? !!d.item && hasProgress(d) && sameArtifact(d.item, pkg.item) : !d.item)
+    )
+    const draft = existing ?? (await inspectDraft(pkg.bytes, pkg.item))
+    pkg.check?.()
+    if (sequence !== revision || root !== getOpenworkDir())
+      throw new Error("模板预览已关闭，请重新打开")
+    if (existing) return currentPreview(existing)
+    cached = { draft, bytes: pkg.bytes, root, check: pkg.check }
+    return currentPreview(cached.draft)
+  }
+  const checkedCache = (id: string) => {
+    const c = cached
+    if (!c || c.draft.id !== id) return
+    if (c.root !== getOpenworkDir()) throw new Error("账号已变化，请重新打开模板")
+    c.check?.()
+    return c
+  }
+  const configure = async (id: string, choices: Record<string, string>) => {
+    if (active.has(id) || discarding.has(id)) throw new Error("正在处理这次安装，请稍后再试")
+    const c = checkedCache(id)
+    const draft = c?.draft ?? (await readDraft(id))
+    const selected = connectionChoicesSchema.parse(choices)
+    if (Object.keys(selected).some((key) => !draft.preview.connections?.some((v) => v.key === key)))
+      throw new Error("连接应用已变化，请重新打开模板")
+    const next = { ...draft, preview: { ...draft.preview, savedConnections: selected } }
+    if (c) {
+      await writeNewDraft(next, c.bytes)
+      if (cached === c) cached = undefined
+    } else {
+      await saveDraft(next)
+    }
+    return currentPreview(next)
+  }
+  return {
+    release,
+    market: (item: MarketReceipt) => browse(() => downloadMarket(item)),
+    local: (path: string) =>
+      browse(async () => {
+        assertOriginalContent(path)
+        return { bytes: await readBounded(path, limits.maxZipBytes) }
+      }),
+    refresh: async (id: string) => currentPreview(checkedCache(id)?.draft ?? (await readDraft(id))),
+    configure: (id: string, choices: Record<string, string>) => {
+      const operation = saved
+        ? saved.catch(() => {}).then(() => configure(id, choices))
+        : configure(id, choices)
+      saved = operation
+      const done = () => {
+        if (saved === operation) saved = undefined
+      }
+      void operation.then(done, done)
+      return operation
+    }
+  }
+}
+const connectionChoicesSchema = z
+  .record(z.string().max(512), z.string().max(512))
+  .refine((v) => Object.keys(v).length <= templateSelectionLimits.connections)
 const active = new Map<string, Promise<BotDefinition>>()
 const discarding = new Set<string>()
 export async function discard(host: LocalBotHost, id: string) {
@@ -690,18 +807,18 @@ function planConnections(
   >()
   const local = requirements.length ? getMcpConnectors() : []
   const names = new Set(local.map((c) => c.name.trim().toLowerCase()))
-  for (const { kind, required, remote } of requirements) {
+  for (const { kind, required, remote, setupHint } of requirements) {
     const selected = Object.hasOwn(choices, kind) ? choices[kind] : undefined
     if (selected === "" && !required) continue
     if (!remote) {
+      if (setupHint && selected) throw new Error("请在「连接应用」中自行配置：" + kind)
       if (selected && local.some((c) => c.id === selected && c.enabled)) configured[kind] = selected
-      else if (selected || required) throw new Error("请选择你要使用的连接器：" + kind)
+      else if (selected) throw new Error("请选择你要使用的连接器：" + kind)
       continue
     }
     if (selected !== undefined) throw new Error("工具配置已变化，请重新查看：" + kind)
     const match = matchTemplateConnection(remote, local)
     if (match) {
-      if (!match.enabled) throw new Error("请先在 MCP 设置中启用「" + match.name + "」")
       configured[kind] = match.id
       continue
     }

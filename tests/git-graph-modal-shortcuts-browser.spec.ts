@@ -161,7 +161,7 @@ export const useBtwChat = create(() => ({
   selected: { main: "side" }, tabs: ["side", "side-sibling"].map(id => ({ id, parentId: "main" }))
 }))
 ` : path.endsWith("/store") ? `
-const state = { currentThreadId: null, threads: [], showCustomizeView: false, rightPanelCollapsed: false,
+const state = { mainView: "thread", currentThreadId: "main", threads: [], showCustomizeView: false, rightPanelCollapsed: false,
   setRightModule: mode => window.directResourceModes.push(mode) };
 export const useAppStore = select => select(state);
 useAppStore.getState = () => state;
@@ -172,7 +172,7 @@ export const RightPanel = ({ threadId, moduleMode, resourcePreviewRequest: reque
   React.createElement("output", { "data-file-preview-owner": threadId, "data-file-preview-grant": request?.externalPreviewGrant }, moduleMode);
 import React from "react";
 ` : path.endsWith("useBrowserViewLifecycle") ? "export const useBrowserViewLifecycle = () => undefined;"
-  : "export const useThreadStateSelector = () => undefined;",
+  : "export const useThreadStateSelector = () => undefined; export const useThreadContext = () => ({ getThreadState: () => ({ workspacePath: null }) });",
           resolveDir: resolve(".")
         }))
       }
