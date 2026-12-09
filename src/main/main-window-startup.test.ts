@@ -1,31 +1,48 @@
 import { describe, expect, it, vi } from "vitest"
-import { enterpriseLoginPageUrl, loadMainWindowStartupDocument } from "./main-window-startup"
+import {
+  enterpriseLoginPageUrl,
+  isStartupLoginRetry,
+  loadMainWindowStartupDocument
+} from "./main-window-startup"
 import type { UserInfoConfig } from "./storage"
 
 function fixture(user: UserInfoConfig | null = null) {
+  let currentUrl = ""
   const window = {
-    loadURL: vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined),
+    loadURL: vi.fn(async (url: string) => {
+      currentUrl = url
+    }),
     loadFile: vi.fn<(file: string) => Promise<void>>().mockResolvedValue(undefined),
-    isDestroyed: vi.fn(() => false)
+    isDestroyed: vi.fn(() => false),
+    webContents: {
+      getURL: vi.fn(() => currentUrl),
+      on: vi.fn(),
+      removeListener: vi.fn()
+    }
   }
   const options = {
     bundledFile: "renderer/index.html",
     packaged: true,
     loginEnvironment: "test",
-    getUserInfo: vi.fn(() => user)
+    getUserInfo: vi.fn(() => user),
+    firstWindowPaint: Promise.resolve()
   }
   return { window, options }
 }
 
 describe("main window startup navigation", () => {
   it.each([null, {}, { sapId: "", ystCode: "old" }])(
-    "navigates directly to the existing SSO endpoint for a signed-out profile",
+    "paints a resource-free local status before the existing SSO endpoint for a signed-out profile",
     async (user) => {
       const { window, options } = fixture(user)
       await loadMainWindowStartupDocument(window, options)
       expect(window.loadFile).not.toHaveBeenCalled()
-      expect(window.loadURL).toHaveBeenCalledTimes(1)
-      const url = new URL(window.loadURL.mock.calls[0][0])
+      expect(window.loadURL).toHaveBeenCalledTimes(2)
+      const status = decodeURIComponent(window.loadURL.mock.calls[0][0])
+      expect(status).toContain("正在连接企业登录服务")
+      expect(status).toContain("default-src 'none'")
+      expect(status).not.toMatch(/<script|\bsrc=|\bhref=/i)
+      const url = new URL(window.loadURL.mock.calls[1][0])
       expect(url.origin + url.pathname).toBe("https://oa-auth.paas.test.com/auth/sso-login")
       expect(url.searchParams.get("client_id")).toBe("5221ab160e0145d9b0736c2f8fb84229")
       expect(url.searchParams.get("response_type")).toBe("code")
@@ -88,29 +105,72 @@ describe("main window startup navigation", () => {
     }
   )
 
-  it("recovers the original bundled startup after an offline SSO failure", async () => {
+  it("offers a scoped manual retry after an offline SSO failure", async () => {
     const { window, options } = fixture()
-    window.loadURL.mockRejectedValueOnce(Object.assign(new Error("offline"), { errno: -106 }))
+    const navigate = window.loadURL.getMockImplementation()!
+    window.loadURL
+      .mockImplementationOnce(navigate)
+      .mockRejectedValueOnce(Object.assign(new Error("offline"), { errno: -106 }))
     await loadMainWindowStartupDocument(window, options)
     expect(window.loadURL).toHaveBeenCalledWith(enterpriseLoginPageUrl("test"))
-    expect(window.loadFile).toHaveBeenCalledExactlyOnceWith(options.bundledFile)
+    const offline = window.loadURL.mock.calls[2][0]
+    const html = decodeURIComponent(offline)
+    expect(html).toContain("无法连接企业登录服务")
+    expect(html).toContain("default-src 'none'")
+    expect(html).not.toMatch(/<script|\bsrc=/i)
+    const retry = html.match(/href="([^"]+)"/)?.[1].replaceAll("&amp;", "&") ?? ""
+    expect(isStartupLoginRetry(offline, retry, "test")).toBe(true)
+    expect(isStartupLoginRetry("https://example.com", retry, "test")).toBe(false)
+    expect(isStartupLoginRetry(offline, "https://example.com", "test")).toBe(false)
+    expect(window.loadFile).not.toHaveBeenCalled()
   })
 
   it.each([{ code: "ERR_ABORTED" }, { errno: -3 }])(
     "never replaces a newer navigation or a login callback",
     async (reason) => {
       const { window, options } = fixture()
-      window.loadURL.mockRejectedValueOnce(reason)
+      window.loadURL
+        .mockImplementationOnce(window.loadURL.getMockImplementation()!)
+        .mockRejectedValueOnce(reason)
       await loadMainWindowStartupDocument(window, options)
+      expect(window.loadURL).toHaveBeenCalledTimes(2)
       expect(window.loadFile).not.toHaveBeenCalled()
     }
   )
 
-  it("never recreates a window destroyed during navigation", async () => {
+  it("never recreates a window destroyed before its first paint", async () => {
     const { window, options } = fixture()
-    window.loadURL.mockRejectedValueOnce(new Error("closed"))
     window.isDestroyed.mockReturnValue(true)
     await loadMainWindowStartupDocument(window, options)
+    expect(window.loadFile).not.toHaveBeenCalled()
+    expect(window.loadURL).toHaveBeenCalledTimes(1)
+  })
+
+  it("waits for the actual window paint and leaves a newer navigation alone", async () => {
+    const { window, options } = fixture()
+    let paint!: () => void
+    options.firstWindowPaint = new Promise<void>((resolve) => {
+      paint = resolve
+    })
+    const navigation = loadMainWindowStartupDocument(window, options)
+    await Promise.resolve()
+    expect(window.loadURL).toHaveBeenCalledTimes(1)
+    const observeNavigation = window.webContents.on.mock.calls[0][1]
+    observeNavigation({
+      isMainFrame: true,
+      isSameDocument: false,
+      url: "https://example.com/login"
+    })
+    paint()
+    await navigation
+    expect(window.loadURL).toHaveBeenCalledTimes(1)
+  })
+
+  it("never takes over a window that already navigated to the login callback", async () => {
+    const { window, options } = fixture()
+    window.webContents.getURL.mockReturnValue("https://example.com/login.html")
+    await loadMainWindowStartupDocument(window, options)
+    expect(window.loadURL).toHaveBeenCalledTimes(1)
     expect(window.loadFile).not.toHaveBeenCalled()
   })
 })

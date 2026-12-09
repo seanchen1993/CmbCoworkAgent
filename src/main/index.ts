@@ -71,7 +71,11 @@ import {
 import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
 import { createNativeClosePrompt } from "./native-close-prompt"
-import { enterpriseLoginPageUrl, loadMainWindowStartupDocument } from "./main-window-startup"
+import {
+  enterpriseLoginPageUrl,
+  isStartupLoginRetry,
+  loadMainWindowStartupDocument
+} from "./main-window-startup"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
 import {
   clearAppAttention,
@@ -776,9 +780,15 @@ function createWindow(): void {
     ) // 自动隐藏菜单栏
   })
 
-  mainWindow.on("ready-to-show", () => {
-    mainWindow?.show()
-    applyMacDockIcon()
+  const startupWindow = mainWindow
+  const firstWindowPaint = new Promise<void>((resolve) => {
+    startupWindow.once("closed", resolve)
+    startupWindow.once("ready-to-show", () => {
+      startupWindow.removeListener("closed", resolve)
+      startupWindow.show()
+      applyMacDockIcon()
+      resolve()
+    })
   })
 
   mainWindow.on("focus", clearAppAttention)
@@ -932,14 +942,24 @@ function createWindow(): void {
     }
   })
 
-  void loadMainWindowStartupDocument(mainWindow, {
-    packaged: app.isPackaged,
-    devServerUrl: process.env["ELECTRON_RENDERER_URL"],
-    rendererUrl: import.meta.env.VITE_RENDER_URL,
-    loginEnvironment: import.meta.env.VITE_LOGIN_PT,
-    bundledFile: join(__dirname, "../renderer/index.html"),
-    getUserInfo
-  }).catch((error) => console.warn("[Main] Initial navigation failed:", error))
+  const loadStartupDocument = () => {
+    void loadMainWindowStartupDocument(startupWindow, {
+      packaged: app.isPackaged,
+      devServerUrl: process.env["ELECTRON_RENDERER_URL"],
+      rendererUrl: import.meta.env.VITE_RENDER_URL,
+      loginEnvironment: import.meta.env.VITE_LOGIN_PT,
+      bundledFile: join(__dirname, "../renderer/index.html"),
+      getUserInfo,
+      firstWindowPaint
+    }).catch((error) => console.warn("[Main] Initial navigation failed:", error))
+  }
+  startupWindow.webContents.on("will-navigate", (event) => {
+    if (isStartupLoginRetry(startupWindow.webContents.getURL(), event.url, import.meta.env.VITE_LOGIN_PT)) {
+      event.preventDefault()
+      loadStartupDocument()
+    }
+  })
+  loadStartupDocument()
 
   mainWindow.on("close", (event) => {
     console.warn("[Main] Main window close requested", {
