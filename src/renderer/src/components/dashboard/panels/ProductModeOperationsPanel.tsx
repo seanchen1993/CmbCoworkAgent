@@ -127,18 +127,13 @@ export function ProductModeOperationsPanel({
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="flex items-center gap-1 text-xs font-medium">
               进入设计的需求个数
-              <InfoHint content="从需求入口成功建立设计会话关联的需求，按需求 ID 去重；本地和需求空间入口分别统计。" />
+              <InfoHint content="从需求入口成功建立设计会话关联的需求，按需求 ID 去重；本地需求和需求空间 3.0 入口分别统计。" />
             </div>
-            <div className="my-3 text-xl font-semibold">
-              {count(t.localDesign + t.spaceDesign)}
-              <span className="ml-2 text-[11px] font-normal text-muted-foreground">
-                本地 PRD 转设计 {percent(t.localDesignOfPrd)}
-              </span>
-            </div>
+            <div className="my-3 text-xl font-semibold">{count(t.localDesign + t.spaceDesign)}</div>
             <Row
               label="从本地需求进入"
               value={t.localDesign}
-              description={`从本地需求详情成功建立设计关联的需求数，按需求 ID 去重。本期形成规范 PRD 的本地需求中，进入设计的占比为 ${percent(t.localDesignOfPrd)}。`}
+              description="从本地需求详情成功建立设计关联的需求数，按需求 ID 去重。"
             />
             <Row
               label="从需求空间 3.0 进入"
@@ -149,18 +144,15 @@ export function ProductModeOperationsPanel({
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="flex items-center gap-1 text-xs font-medium">
               进入开发的需求个数
-              <InfoHint content="从需求入口成功建立开发会话关联的需求，按需求 ID 去重；本地和需求空间入口分别统计。" />
+              <InfoHint content="从需求入口成功建立开发会话关联的需求，按需求 ID 去重；本地需求和需求空间 3.0 入口分别统计。" />
             </div>
             <div className="my-3 text-xl font-semibold">
               {count(t.localDevelopment + t.spaceDevelopment)}
-              <span className="ml-2 text-[11px] font-normal text-muted-foreground">
-                本地 PRD 转开发 {percent(t.localDevelopmentOfPrd)}
-              </span>
             </div>
             <Row
               label="从本地需求进入"
               value={t.localDevelopment}
-              description={`从本地需求详情成功建立开发关联的需求数，按需求 ID 去重。本期形成规范 PRD 的本地需求中，进入开发的占比为 ${percent(t.localDevelopmentOfPrd)}。`}
+              description="从本地需求详情成功建立开发关联的需求数，按需求 ID 去重。"
             />
             <Row
               label="从需求空间 3.0 进入"
@@ -210,7 +202,7 @@ export function ProductModeOperationsPanel({
             <div className="mt-4 max-h-64 space-y-4 overflow-y-auto pr-2">
               {data.orgs.map((org) => (
                 <div key={org.name} className="flex items-center gap-2 text-[11px]">
-                  <span className="w-28 truncate" title={org.name}>
+                  <span className="w-40 shrink-0 truncate" title={org.name}>
                     {org.name}
                   </span>
                   <div className="h-1 flex-1 rounded bg-muted">
@@ -235,11 +227,11 @@ export function ProductModeOperationsPanel({
                   ["新建需求", "成功创建的本地需求数，按需求 ID 去重。"],
                   ["形成 PRD", "首次形成规范 PRD 的需求数，按需求 ID 去重。"],
                   ["绑定原型", "绑定到需求的原型数，按原型 ID 去重。"],
-                  ["发布到 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
+                  ["发布到需求空间 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
                   ["本地进入设计", "从本地需求入口建立设计关联的需求数，按需求 ID 去重。"],
-                  ["空间进入设计", "从需求空间 3.0 入口建立设计关联的需求数，按需求 ID 去重。"],
+                  ["需求空间 3.0 进入设计", "从需求空间 3.0 入口建立设计关联的需求数，按需求 ID 去重。"],
                   ["本地进入开发", "从本地需求入口建立开发关联的需求数，按需求 ID 去重。"],
-                  ["空间进入开发", "从需求空间 3.0 入口建立开发关联的需求数，按需求 ID 去重。"]
+                  ["需求空间 3.0 进入开发", "从需求空间 3.0 入口建立开发关联的需求数，按需求 ID 去重。"]
                 ].map(([label, explanation]) => (
                   <th key={label} className="px-3 py-2 text-left font-medium whitespace-nowrap">
                     {label}
