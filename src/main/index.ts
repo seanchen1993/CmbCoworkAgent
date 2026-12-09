@@ -71,6 +71,7 @@ import {
 import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
 import { createNativeClosePrompt } from "./native-close-prompt"
+import { enterpriseLoginPageUrl, loadMainWindowStartupDocument } from "./main-window-startup"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
 import {
   clearAppAttention,
@@ -485,6 +486,7 @@ import {
   getGitChangeNoticeEnabled,
   getOpenworkDir,
   getStartupView,
+  getUserInfo,
   getStoredAgentGraphRecursionLimit,
   getStoredAgentToolStrategy,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
@@ -930,20 +932,14 @@ function createWindow(): void {
     }
   })
 
-  // HMR for renderer based on electron-vite cli
-  if (isDev && process.env["ELECTRON_RENDERER_URL"]) {
-    console.log("local render")
-    mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"])
-  } else {
-    console.log("url render")
-    // mainWindow.loadFile(join(__dirname, "../renderer/index.html"))
-    const renderUrl = import.meta.env.VITE_RENDER_URL
-    if (!renderUrl) {
-      mainWindow.loadFile(join(__dirname, "../renderer/index.html"))
-    } else {
-      mainWindow.loadURL(renderUrl)
-    }
-  }
+  void loadMainWindowStartupDocument(mainWindow, {
+    packaged: app.isPackaged,
+    devServerUrl: process.env["ELECTRON_RENDERER_URL"],
+    rendererUrl: import.meta.env.VITE_RENDER_URL,
+    loginEnvironment: import.meta.env.VITE_LOGIN_PT,
+    bundledFile: join(__dirname, "../renderer/index.html"),
+    getUserInfo
+  }).catch((error) => console.warn("[Main] Initial navigation failed:", error))
 
   mainWindow.on("close", (event) => {
     console.warn("[Main] Main window close requested", {
@@ -1623,15 +1619,7 @@ if (browserNativeMessagingHostLaunch) {
           }
         })
       }
-      loginWindow.loadURL(
-        `https://oa-auth.paas.${import.meta.env.VITE_LOGIN_PT}.com/auth/sso-login` +
-          "?client_id=5221ab160e0145d9b0736c2f8fb84229" +
-          "&redirect_uri=" +
-          encodeURIComponent(
-            `https://cmbdevclawweb.paas.${import.meta.env.VITE_LOGIN_PT}.cn/login.html`
-          ) +
-          "&response_type=code"
-      )
+      loginWindow.loadURL(enterpriseLoginPageUrl(import.meta.env.VITE_LOGIN_PT))
     })
 
     ipcMain.handle("close-login-window", async () => {
@@ -1647,15 +1635,7 @@ if (browserNativeMessagingHostLaunch) {
     ipcMain.handle("open-login-page", async () => {
       if (mainWindow && !mainWindow.isDestroyed() && !isDev) {
         mainLogForwardingGate.disableForLifecycle()
-        mainWindow.loadURL(
-          `https://oa-auth.paas.${import.meta.env.VITE_LOGIN_PT}.com/auth/sso-login` +
-            "?client_id=5221ab160e0145d9b0736c2f8fb84229" +
-            "&redirect_uri=" +
-            encodeURIComponent(
-              `https://cmbdevclawweb.paas.${import.meta.env.VITE_LOGIN_PT}.cn/login.html`
-            ) +
-            "&response_type=code"
-        )
+        mainWindow.loadURL(enterpriseLoginPageUrl(import.meta.env.VITE_LOGIN_PT))
       }
     })
 
