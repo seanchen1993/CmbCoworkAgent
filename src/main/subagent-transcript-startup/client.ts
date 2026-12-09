@@ -8,6 +8,13 @@ import {
 
 type SubagentTranscriptStartupWorkerFactory = () => Promise<Worker>
 
+interface StartupReadOptions {
+  scope?: string
+  signal?: AbortSignal
+  /** Determined by the main process under the thread mutation lock. */
+  knownEmpty?: boolean
+}
+
 export const SUBAGENT_TRANSCRIPT_STARTUP_WORKER_RESOURCE_LIMITS: ResourceLimits = {
   maxOldGenerationSizeMb: 128,
   maxYoungGenerationSizeMb: 16,
@@ -58,7 +65,7 @@ export class SubagentTranscriptStartupClient {
 
   read(
     threadId: string,
-    options: { scope?: string; signal?: AbortSignal } = {}
+    options: StartupReadOptions = {}
   ): Promise<Record<string, unknown>> {
     if (threadId.length > 32_768 || (options.scope?.length ?? 0) > 1_024) {
       return Promise.reject(new Error("Subagent transcript startup request exceeds its string limit"))
@@ -69,6 +76,11 @@ export class SubagentTranscriptStartupClient {
       SUBAGENT_TRANSCRIPT_STARTUP_MAX_WORKERS + SUBAGENT_TRANSCRIPT_STARTUP_MAX_WAITERS
     ) {
       return Promise.reject(new Error("Subagent transcript startup request capacity exceeded"))
+    }
+    if (options.knownEmpty) {
+      return options.signal?.aborted
+        ? Promise.reject(new SubagentTranscriptStartupCancelledError())
+        : Promise.resolve({})
     }
     const controller = new AbortController()
     const abort = (): void => controller.abort()
@@ -186,7 +198,7 @@ const defaultClient = new SubagentTranscriptStartupClient()
 
 export function readSubagentTranscriptStartupInWorker(
   threadId: string,
-  options?: { scope?: string; signal?: AbortSignal }
+  options?: StartupReadOptions
 ): Promise<Record<string, unknown>> {
   return defaultClient.read(threadId, options)
 }

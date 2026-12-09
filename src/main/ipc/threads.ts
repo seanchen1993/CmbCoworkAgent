@@ -31,6 +31,7 @@ import AdmZip from "adm-zip"
 import { v4 as uuid } from "uuid"
 import {
   copyThreadSubagentManifestRowsPage,
+  getSubagentTranscriptStartupSource,
   getThreadCore,
   getThreadRowLifetime,
   searchThreadMessages,
@@ -3647,9 +3648,11 @@ export function registerThreadHandlers(
       }
       try {
         return await withThreadRunMutationLock(threadId, async () => {
-          if (!getThreadCore(threadId)) return {}
-          await ensureSubagentTranscriptRows(threadId)
+          const source = getSubagentTranscriptStartupSource(threadId)
+          if (source === "missing") return {}
+          if (source === "check-legacy") await ensureSubagentTranscriptRows(threadId)
           return readSubagentTranscriptStartupInWorker(threadId, {
+            knownEmpty: source === "empty",
             scope: isForeground
               ? `webContents:${webContentsId}:foreground`
               : `webContents:${webContentsId}:background:${threadId}`

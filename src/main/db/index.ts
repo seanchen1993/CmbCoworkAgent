@@ -3585,6 +3585,41 @@ export function insertLegacyThreadSubagentManifestBatch(
   }
 }
 
+/** Keep the first projection for an ordinary chat off both transcript Workers.
+ * SQLite obtains octet_length from the record header without reading overflow
+ * pages. The migration Worker still owns all large or ambiguous legacy values. */
+export function getSubagentTranscriptStartupSource(
+  threadId: string
+): "missing" | "check-legacy" | "buckets" | "empty" {
+  const stmt = getDb().prepare(
+    `SELECT thread_values IS NULL AS no_values,
+            CASE WHEN octet_length(thread_values) <= 4096 THEN thread_values END AS small_values,
+            EXISTS (SELECT 1 FROM thread_subagent_buckets
+                     WHERE thread_id = threads.thread_id) AS has_buckets
+       FROM threads WHERE thread_id = ?`
+  )
+  try {
+    stmt.bind([threadId])
+    if (!stmt.step()) return "missing"
+    const row = stmt.getAsObject()
+    if (!row.no_values) {
+      if (typeof row.small_values !== "string") return "check-legacy"
+      try {
+        const values: unknown = JSON.parse(row.small_values)
+        if (!values || typeof values !== "object" || Array.isArray(values) ||
+            Object.prototype.hasOwnProperty.call(values, "subagentTranscripts")) {
+          return "check-legacy"
+        }
+      } catch {
+        return "check-legacy"
+      }
+    }
+    return row.has_buckets ? "buckets" : "empty"
+  } finally {
+    stmt.free()
+  }
+}
+
 export function hasThreadSubagentManifestRows(threadId: string): boolean {
   const database = getDb()
   const stmt = database.prepare(

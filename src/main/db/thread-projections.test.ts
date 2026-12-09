@@ -56,6 +56,40 @@ afterAll(async () => {
 })
 
 describe("thread database narrow projections", () => {
+  it("only skips startup Workers for a proven empty transcript at the current read", ({ onTestFinished }) => {
+    const read = threadDb.getSubagentTranscriptStartupSource
+    const db = threadDb.getDb()
+    db.run("SAVEPOINT startup_source_probe")
+    onTestFinished(() => {
+      db.run("ROLLBACK TO startup_source_probe; RELEASE startup_source_probe")
+    })
+    const threadId = "startup-source-probe"
+    expect(read(threadId)).toBe("missing")
+    db.run("INSERT INTO threads (thread_id, created_at, updated_at, status) VALUES (?, 1, 1, 'idle')", [threadId])
+    expect(read(threadId)).toBe("empty")
+    const setValues = (value: string) =>
+      db.run("UPDATE threads SET thread_values = ? WHERE thread_id = ?", [value, threadId])
+    setValues('{"messageTimes":{"m":1}}')
+    expect(read(threadId)).toBe("empty")
+    db.run(
+      "INSERT INTO thread_subagent_buckets (thread_id, subagent_id, updated_at) VALUES (?, 'worker', 1)",
+      [threadId]
+    )
+    expect(read(threadId)).toBe("buckets") // even an empty bucket has a visible subagent ID
+    for (const value of ['{"\\u0073ubagentTranscripts":null}', '{"subagentTranscripts":{}}', "{broken"]) {
+      setValues(value)
+      expect(read(threadId)).toBe("check-legacy")
+    }
+    setValues(LARGE_THREAD_VALUES)
+    const parse = vi.spyOn(JSON, "parse")
+    try {
+      expect(read(threadId)).toBe("check-legacy")
+      expect(parse).not.toHaveBeenCalled()
+    } finally {
+      parse.mockRestore()
+    }
+  })
+
   it("keeps 20k-thread list, core reads, and metadata updates away from thread_values", () => {
     const database = threadDb.getDb()
     const originalPrepare = database.prepare

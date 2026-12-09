@@ -433,7 +433,9 @@ describe("threads:get hydration contract", () => {
     const handler = source.slice(start, end)
 
     expect(start).toBeGreaterThanOrEqual(0)
-    expect(handler).toContain("if (!getThreadCore(threadId)) return {}")
+    expect(handler).toContain('if (source === "missing") return {}')
+    expect(handler).toContain('if (source === "check-legacy") await ensureSubagentTranscriptRows')
+    expect(handler).toContain('knownEmpty: source === "empty"')
     expect(handler).toContain("if (isSubagentTranscriptStartupCancelled(error)) return {}")
     expect(handler).toContain("throw error")
   })
