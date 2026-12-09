@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react"
+import { useMemo, useState } from "react"
 import {
   Brain,
   CalendarClock,
@@ -11,16 +11,29 @@ import {
   Sparkles
 } from "lucide-react"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { templateSelectionLimits, type TemplateChoice } from "../../../../shared/bots/templates"
+import {
+  templateSelectionLimits,
+  type TemplateChoice,
+  type TemplateConnectionChoice,
+  type TemplateMcpSetup
+} from "../../../../shared/bots/templates"
+
+export const templateConnectionsLabel = "连接应用(MCP)"
+
+export const mcpSetupText: Record<TemplateMcpSetup, string> = {
+  "local-command": "需填写本机的启动命令和参数",
+  "service-url": "需填写自己的服务地址",
+  credentials: "如需登录，使用自己的凭据"
+}
 
 const sections = {
   memories: { title: "记忆", icon: Brain, empty: "这只 Bot 还没有可分享的「Bot 共享」记忆。" },
   skills: { title: "技能", icon: Sparkles, empty: "这只 Bot 暂无可分享的技能。" },
   routines: { title: "例行任务", icon: CalendarClock, empty: "这只 Bot 还没有例行任务。" },
   connections: {
-    title: "MCP",
+    title: "连接应用",
     icon: Plug,
-    empty: "当前没有已启用的 MCP。需要时可先在 App 中添加并启用连接。"
+    empty: "暂无可分享的连接应用。可前往 Bot 侧栏的「连接应用」添加或启用连接。"
   },
   assets: { title: "资料", icon: FileText, empty: "还没有随附资料，可从本机添加文件。" }
 } as const
@@ -29,22 +42,58 @@ const sectionKeys = ["skills", "routines", "assets", "memories"] as const
 type ContentSection = (typeof sectionKeys)[number]
 const pageSize = 12
 
-export function TemplateChoiceList<T extends TemplateChoice>({
+export function TemplatePagination({
+  label,
+  page,
+  pages,
+  onPage
+}: {
+  label: string
+  page: number
+  pages: number
+  onPage: (page: number) => void
+}) {
+  return (
+    <nav aria-label={label} className="flex items-center gap-2">
+      <button
+        type="button"
+        aria-label="上一页"
+        disabled={page === 0}
+        className="rounded p-1 hover:bg-accent disabled:opacity-30"
+        onClick={() => onPage(page - 1)}
+      >
+        <ChevronLeft className="size-4" />
+      </button>
+      <span>
+        {page + 1} / {pages}
+      </span>
+      <button
+        type="button"
+        aria-label="下一页"
+        disabled={page === pages - 1}
+        className="rounded p-1 hover:bg-accent disabled:opacity-30"
+        onClick={() => onPage(page + 1)}
+      >
+        <ChevronRight className="size-4" />
+      </button>
+    </nav>
+  )
+}
+
+function TemplateChoiceList<T extends TemplateChoice>({
   section,
   items,
   count,
   onChange,
   onAdd,
-  renderAction,
-  renderDetail
+  describe
 }: {
   section: Section
   items: T[]
   count: number
   onChange: (items: T[]) => void
   onAdd?: () => void
-  renderAction?: (item: T) => ReactNode
-  renderDetail?: (item: T) => ReactNode
+  describe?: (item: T) => string | undefined
 }) {
   const [query, setQuery] = useState("")
   const [onlySelected, setOnlySelected] = useState(false)
@@ -100,18 +149,17 @@ export function TemplateChoiceList<T extends TemplateChoice>({
       >
         {visible.map((item) => {
           const checked = item.selected && !item.reason
+          const description = describe?.(item) ?? item.content
           return (
             <div key={item.id} className="rounded-md px-2 hover:bg-accent">
               <div className="flex items-center gap-2">
                 <label className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-3 py-2 has-[:disabled]:cursor-default">
-                  {section !== "connections" && (
-                    <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                  )}
+                  <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
                     {item.name}
-                    {item.content && (
+                    {description && (
                       <span className="mt-1 block whitespace-pre-wrap text-xs text-muted-foreground">
-                        {item.content}
+                        {description}
                       </span>
                     )}
                     {item.reason && (
@@ -122,11 +170,7 @@ export function TemplateChoiceList<T extends TemplateChoice>({
                     type="checkbox"
                     checked={checked}
                     disabled={!!item.reason || (!checked && count >= limit)}
-                    className={
-                      section === "connections"
-                        ? "order-first size-4 shrink-0 accent-foreground"
-                        : "size-4 shrink-0 accent-foreground"
-                    }
+                    className="size-4 shrink-0 accent-foreground"
                     onChange={(event) =>
                       onChange(
                         items.map((v) =>
@@ -136,9 +180,7 @@ export function TemplateChoiceList<T extends TemplateChoice>({
                     }
                   />
                 </label>
-                {renderAction?.(item)}
               </div>
-              {renderDetail?.(item)}
             </div>
           )
         })}
@@ -154,29 +196,12 @@ export function TemplateChoiceList<T extends TemplateChoice>({
           {filtered.length} 项{count >= limit && " · 最多可选 " + limit + " 项"}
         </span>
         {pages > 1 && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              aria-label="上一页"
-              disabled={currentPage === 0}
-              className="rounded p-1 hover:bg-accent disabled:opacity-30"
-              onClick={() => setPage(currentPage - 1)}
-            >
-              <ChevronLeft className="size-4" />
-            </button>
-            <span>
-              {currentPage + 1} / {pages}
-            </span>
-            <button
-              type="button"
-              aria-label="下一页"
-              disabled={currentPage === pages - 1}
-              className="rounded p-1 hover:bg-accent disabled:opacity-30"
-              onClick={() => setPage(currentPage + 1)}
-            >
-              <ChevronRight className="size-4" />
-            </button>
-          </div>
+          <TemplatePagination
+            label={title + "分页"}
+            page={currentPage}
+            pages={pages}
+            onPage={setPage}
+          />
         )}
         {section === "assets" && (
           <button
@@ -196,28 +221,36 @@ export function TemplateChoiceList<T extends TemplateChoice>({
 export function BotTemplateContents({
   choices,
   onChange,
-  onAdd
+  onAdd,
+  connectionChoices,
+  onConnectionsChange,
+  memoryDisabled
 }: {
+  connectionChoices: TemplateConnectionChoice[]
+  onConnectionsChange: (items: TemplateConnectionChoice[]) => void
+  memoryDisabled: boolean
   choices: Record<ContentSection, TemplateChoice[]>
   onChange: Record<ContentSection, (items: TemplateChoice[]) => void>
   onAdd: () => void
 }) {
+  const allSections = [...sectionKeys, "connections"] as const
   const counts = Object.fromEntries(
-    sectionKeys.map((k) => [k, choices[k].filter((item) => item.selected && !item.reason).length])
+    allSections.map((key) => [
+      key,
+      (key === "connections" ? connectionChoices : choices[key]).filter(
+        (item) => item.selected && !item.reason
+      ).length
+    ])
   )
   return (
     <Tabs defaultValue="skills">
-      <TabsList
-        aria-label="分享内容"
-        className="grid h-auto w-full grid-cols-4 rounded-xl bg-[var(--bot-panel)]"
-      >
-        {sectionKeys.map((key) => (
-          <TabsTrigger key={key} value={key} className="min-w-0 gap-1.5 px-1 py-1.5">
-            {sections[key].title}
+      <TabsList aria-label="分享内容" className="bot-share-tabs">
+        {allSections.map((key) => (
+          <TabsTrigger key={key} value={key} className="bot-share-tab">
+            {key === "connections" ? templateConnectionsLabel : sections[key].title}
             <span
-              title={"已选 " + counts[key] + " 项"}
               aria-label={"已选 " + counts[key] + " 项"}
-              className="rounded bg-foreground/5 px-1.5 text-xs tabular-nums"
+              className={counts[key] ? "bot-share-count" : "sr-only"}
             >
               {counts[key]}
             </span>
@@ -238,8 +271,25 @@ export function BotTemplateContents({
             onChange={onChange[key]}
             onAdd={onAdd}
           />
+          {key === "memories" && memoryDisabled && counts.memories > 0 && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              长期记忆已关闭，安装后开启才会使用这些记忆。
+            </p>
+          )}
         </TabsContent>
       ))}
+      <TabsContent value="connections" className="mt-3">
+        <p className="mb-2 text-xs leading-relaxed text-muted-foreground">
+          勾选要分享的应用。个人地址、登录信息和本机命令由同事在自己的电脑上配置。
+        </p>
+        <TemplateChoiceList
+          section="connections"
+          items={connectionChoices}
+          describe={(item) => item.setupHint && mcpSetupText[item.setupHint]}
+          count={counts.connections}
+          onChange={onConnectionsChange}
+        />
+      </TabsContent>
     </Tabs>
   )
 }

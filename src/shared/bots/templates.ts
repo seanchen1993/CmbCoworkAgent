@@ -20,6 +20,8 @@ export interface TemplateMemory {
   content: string
 }
 export interface BotMarketItem {
+  color?: string
+  shape?: BotDefinition["shape"]
   type: "bot"
   name: string
   chinese_name: string
@@ -35,17 +37,26 @@ export interface TemplateRemoteMcp {
   url: string
   transport?: "streamable-http" | "sse"
 }
-export interface TemplateConnectionPreview {
+export const templateMcpSetupHints = ["local-command", "service-url", "credentials"] as const
+export type TemplateMcpSetup = (typeof templateMcpSetupHints)[number]
+export interface TemplateMcpConfig {
+  remote?: TemplateRemoteMcp
+  setupHint?: TemplateMcpSetup
+}
+export interface TemplateConnectionPreview extends TemplateMcpConfig {
   key: string
   required: boolean
-  remote?: TemplateRemoteMcp
   action?: "add" | "reuse" | "disabled"
   localName?: string
   approval?: string
 }
 export interface BotPackagePreview {
+  color?: string
+  shape?: BotDefinition["shape"]
   installationId: string
   publisher?: string
+  /** Only the on-device installation draft stores these selections. */
+  savedConnections?: Record<string, string>
   key: string
   version: string
   name: string
@@ -57,7 +68,6 @@ export interface BotPackagePreview {
   files: string[]
   routines: TemplateRoutine[]
   connections?: TemplateConnectionPreview[]
-  availableConnections?: { id: string; name: string }[]
   needs: string[]
   lastError?: string
   appliedPlugins?: string[]
@@ -77,12 +87,7 @@ export interface TemplateChoice {
   content?: string
   reason?: string
 }
-export interface TemplateConnectionChoice extends TemplateChoice {
-  required: boolean
-  inheritedOnly?: boolean
-  remote?: TemplateRemoteMcp
-  shareEndpoint?: boolean
-}
+export type TemplateConnectionChoice = TemplateChoice & TemplateMcpConfig
 export interface BotPackageExport {
   botId: string
   key: string
@@ -92,7 +97,7 @@ export interface BotPackageExport {
   skillIds: string[]
   routineIds: string[]
   assetIds: string[]
-  connections?: { kind: string; required: boolean; shareEndpoint?: boolean }[]
+  connections?: string[]
   expectedDigest?: string
 }
 export interface BotTemplateClient {
@@ -103,14 +108,22 @@ export interface BotTemplateClient {
     assets: TemplateChoice[]
     suggestedKey?: string
     suggestedDescription?: string
-    connections?: BotPackageExport["connections"]
-    connectionChoices?: TemplateConnectionChoice[]
+    connectionChoices: TemplateConnectionChoice[]
   }>
   chooseAssets(): Promise<TemplateChoice[]>
-  reviewExport(input: BotPackageExport): Promise<{ files: string[]; digest: string }>
+  reviewExport(
+    input: BotPackageExport
+  ): Promise<{
+    files: string[]
+    digest: string
+    connections: ({ name: string } & TemplateMcpConfig)[]
+  }>
   exportZip(input: BotPackageExport): Promise<boolean>
   chooseZip(): Promise<BotPackagePreview | null>
   pending(): Promise<BotPackagePreview[]>
+  configure(id: string, connections: Record<string, string>): Promise<BotPackagePreview>
+  refreshPreview(id: string): Promise<BotPackagePreview>
+  releasePreview(id: string): Promise<void>
   discard(id: string): Promise<void>
   install(
     id: string,

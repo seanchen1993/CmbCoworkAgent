@@ -1,4 +1,6 @@
 import { isMarketAdmin } from "../../../../../shared/marketplace-api"
+import type { BotMarketItem } from "../../../../../shared/bots/templates"
+import { botMainConversationSelection, useBotViewStore } from "../../bots/view-store"
 import { BotTemplateLibrary } from "../../bots/BotTemplates"
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -66,6 +68,7 @@ import {
 import {
   getOrgSkillUploaderProfile,
   renderUploaderProfile,
+  useMarketUploaderProfiles,
   type UploaderProfile
 } from "./MarketUploaderProfile"
 import { marketInstalledSourceStorage } from "./market-installed-source-storage"
@@ -84,7 +87,6 @@ import {
 } from "./market-plugin-update"
 import { getMarketMockResponse } from "./MarketMockData"
 import {
-  formatTopUserOrgName,
   getDefaultRange,
   parseTopUsersFromAgg,
   type DashboardTraceDetail,
@@ -93,7 +95,6 @@ import {
 import { TraceExplorer } from "../../dashboard/TraceHistoryDialog"
 import { toast } from "sonner"
 import {
-  buildUploaderIdCandidates,
   getAllSkills,
   getSkillMetricByName,
   sortSkillItemsByUsage,
@@ -118,14 +119,6 @@ import {
 const UPLOADED_ITEMS_KEY = "marketplace_uploaded_items"
 const LOCAL_UPLOADED_SKILL_PATHS_KEY = "skills_panel_uploaded_skill_paths"
 const MARKET_FRONTEND_PAGE_SIZE = 10
-
-interface MarketPanelAllUserItem {
-  sapId: string
-  userName: string
-  orgName: string
-  upperOrgLv0?: string
-  upperOrgLv1?: string
-}
 
 function normalizeSkillName(value?: string): string {
   return String(value || "")
@@ -218,34 +211,6 @@ function readLocalUploadedSkillPathSetFromStorage(): Set<string> {
   }
 }
 
-function normalizeMarketPanelAllUserItem(value: unknown): MarketPanelAllUserItem | null {
-  if (!value || typeof value !== "object") return null
-
-  const record = value as Record<string, unknown>
-  const sapId = String(record.sapId || "").trim()
-  if (!sapId) return null
-
-  const userName = String(record.userName || "").trim()
-  const orgName = String(record.orgName || "").trim()
-  const upperOrgLv0 = String(record.upperOrgLv0 || "").trim()
-  const upperOrgLv1 = String(record.upperOrgLv1 || "").trim()
-
-  return {
-    sapId,
-    userName,
-    orgName,
-    upperOrgLv0: upperOrgLv0 || undefined,
-    upperOrgLv1: upperOrgLv1 || undefined
-  }
-}
-
-function normalizeMarketPanelAllUsers(value: unknown): MarketPanelAllUserItem[] {
-  if (!Array.isArray(value)) return []
-  return value
-    .map((item) => normalizeMarketPanelAllUserItem(item))
-    .filter((item): item is MarketPanelAllUserItem => item !== null)
-}
-
 interface SkillUserUsage {
   sapId: string
   userName: string
@@ -259,29 +224,6 @@ interface SkillUsageDetail {
   uniqueUsersCount?: number
   // 空用户调用次数（ystId 为空或缺失）
   emptyUserCalls?: number
-}
-
-function resolveUploaderProfile(
-  profiles: Record<string, UploaderProfile>,
-  userId?: string | null
-): UploaderProfile | null {
-  const normalizedUserId = userId?.trim()
-  if (!normalizedUserId) return null
-
-  const directProfile = profiles[normalizedUserId]
-  if (directProfile) return directProfile
-
-  const candidates = buildUploaderIdCandidates(normalizedUserId)
-  for (const candidate of candidates) {
-    const profile = profiles[candidate]
-    if (profile) return profile
-  }
-
-  return (
-    Object.values(profiles).find((profile) =>
-      candidates.some((candidate) => profile.sapId.includes(candidate))
-    ) ?? null
-  )
 }
 
 function getMarketUpdatedAt(item: Pick<MarketItem, "created_at" | "updated_at" | "extra_json">): string {
@@ -783,7 +725,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       pluginVersion: state.pluginVersion
     }))
   )
-  const [botMarket, setBotMarket] = useState(false)
+  const [botMarket, setBotMarket] = useState(marketInitialTab === "bot")
+  const [publishedTemplate, setPublishedTemplate] = useState<BotMarketItem | null>(() => marketInitialTab === "bot" ? useAppStore.getState().marketInitialBotTemplate : null)
   const [activeTab, setActiveTab] = useState<MarketItemType>("skill")
   const [searchQueries, setSearchQueries] = useState<Record<MarketItemType, string>>({
     skill: "",
@@ -850,7 +793,6 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   const [skillTracesError, setSkillTracesError] = useState<string | null>(null)
   const [skillTraceDialogOpen, setSkillTraceDialogOpen] = useState(false)
   const [canViewSkillUserDetail, setCanViewSkillUserDetail] = useState(false)
-  const [uploaderProfiles, setUploaderProfiles] = useState<Record<string, UploaderProfile>>({})
   const [currentUserUploadCandidates, setCurrentUserUploadCandidates] = useState<string[]>([])
   const [currentUserSapId, setCurrentUserSapId] = useState<string | null>(null)
   const [currentUserPathName, setCurrentUserPathName] = useState<string | null>(null)
@@ -872,7 +814,6 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   const installedMcpsRef = useRef<string[]>([])
   const installedPluginsRef = useRef<PluginMetadata[]>([])
   const updateNoticeShownRef = useRef<Set<string>>(new Set())
-  const uploaderProfilesRequestIdRef = useRef(0)
   const openItemDetailRef = useRef<(item: MarketItem) => Promise<void>>(async () => {})
   const previousActiveTabRef = useRef<MarketItemType>(activeTab)
   const currentUserCandidateSet = useMemo(
@@ -1117,60 +1058,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     }
   }, [])
 
-  const loadUploaderProfiles = useCallback(async (sapIds: string[]) => {
-    const requestId = ++uploaderProfilesRequestIdRef.current
-    const rawUserIds = Array.from(new Set(sapIds.map((id) => id.trim()).filter(Boolean)))
-    if (rawUserIds.length === 0) {
-      setUploaderProfiles({})
-      return
-    }
-
-    try {
-      if (typeof window.api?.dashboard?.userProfiles !== "function") {
-        throw new Error("userProfiles API unavailable")
-      }
-      const requestedSapIds = Array.from(
-        new Set(rawUserIds.flatMap((rawUserId) => buildUploaderIdCandidates(rawUserId)))
-      )
-      const response = await window.api.dashboard.userProfiles(requestedSapIds, {
-        family: "customize-market"
-      })
-      if (!response.success || !response.data) {
-        throw new Error(response.error || "获取上传者信息失败")
-      }
-      if (requestId !== uploaderProfilesRequestIdRef.current) return
-
-      const allUsers = normalizeMarketPanelAllUsers(response.data)
-      const nextMap: Record<string, UploaderProfile> = {}
-      for (const rawUserId of rawUserIds) {
-        const lookupIds = buildUploaderIdCandidates(rawUserId)
-        const target = allUsers.find((user) =>
-          lookupIds.some((lookupId) => user.sapId.includes(lookupId))
-        )
-        if (!target) continue
-        nextMap[rawUserId] = {
-          sapId: target.sapId,
-          userName: target.userName,
-          orgName: formatTopUserOrgName(
-            target.orgName || "",
-            target.upperOrgLv1 || "",
-            target.upperOrgLv0 || ""
-          ),
-          upperOrgLv0: target.upperOrgLv0,
-          upperOrgLv1: target.upperOrgLv1
-        }
-      }
-      setUploaderProfiles(nextMap)
-    } catch (err) {
-      if (requestId !== uploaderProfilesRequestIdRef.current) return
-      console.warn("[MarketPanel] Failed to load uploader profiles:", err)
-      setUploaderProfiles({})
-    }
-  }, [])
-
   useEffect(() => {
     return () => {
-      uploaderProfilesRequestIdRef.current += 1
       if (typeof window.api.dashboard.cancelRequests === "function") {
         void window.api.dashboard.cancelRequests(["dashboard:userProfiles"]).catch(() => undefined)
       }
@@ -1303,7 +1192,16 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }, [canViewSkillUserDetail])
 
   useEffect(() => {
+    if (marketInitialTab === "bot") {
+      setPublishedTemplate(useAppStore.getState().marketInitialBotTemplate)
+      setBotMarket(true)
+      setDetailMode("list")
+      useAppStore.setState({ marketInitialTab: null, marketInitialBotTemplate: null, marketInitialSkillFilters: null,
+        marketInitialSkillDetailName: null, marketInitialSkillSearchQuery: null, marketInitialSkillCategory: null })
+      return
+    }
     if (marketInitialTab) {
+      setBotMarket(false)
       const detailName = marketInitialSkillDetailName?.trim() || null
       setActiveTab(marketInitialTab as MarketItemType)
       setDetailMode("list")
@@ -1334,6 +1232,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     const hasInitialFilters = marketInitialSkillFilters !== null
     if (!hasInitialCategory && !hasInitialSearch && !hasInitialDetail && !hasInitialFilters) return
 
+    setBotMarket(false)
     setActiveTab("skill")
     setDetailMode("list")
     setSelectedItemKey(null)
@@ -1399,16 +1298,15 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     installedSkillsRef.current = installedSkills
   }, [installedSkills])
 
-  useEffect(() => {
-    if (activeTab === ORG_SKILL_MARKET_TYPE) {
-      setUploaderProfiles({})
-      return
-    }
-    const sourceItems =
-      activeTab === "skill" ? skillsData : activeTab === "mcp" ? mcpsData : pluginsData
-    const sapIds = sourceItems.map((item) => item.user_id?.trim() || "").filter(Boolean)
-    void loadUploaderProfiles(sapIds)
-  }, [activeTab, skillsData, mcpsData, pluginsData, loadUploaderProfiles, reloadToken])
+  const uploaderItems =
+    botMarket || activeTab === ORG_SKILL_MARKET_TYPE
+      ? null
+      : { skill: skillsData, mcp: mcpsData, plugin: pluginsData }[activeTab]
+  const uploaderIds = useMemo(
+    () => uploaderItems?.map((item) => item.user_id || "") ?? [],
+    [uploaderItems]
+  )
+  const uploaderProfiles = useMarketUploaderProfiles(uploaderIds, reloadToken)
 
   useEffect(() => {
     setMcpsData((prev) =>
@@ -1568,6 +1466,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   // Load data for current tab
   useEffect(() => {
+    if (botMarket) return
     let cancelled = false
     const getMarketDataByTab = async (tab: MarketItemType): Promise<MarketApiResponse> => {
       switch (tab) {
@@ -1695,6 +1594,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       cancelled = true
     }
   }, [
+    botMarket,
     activeTab,
     currentUserCandidateSet,
     currentUserSapId,
@@ -1798,7 +1698,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     if (activeTab === ORG_SKILL_MARKET_TYPE) {
       selectedUploaderProfile = getOrgSkillUploaderProfile(selectedItem)
     } else if (shouldResolveUploader && selectedItem.user_id) {
-      selectedUploaderProfile = resolveUploaderProfile(uploaderProfiles, selectedItem.user_id)
+      selectedUploaderProfile = uploaderProfiles.get(selectedItem.user_id.trim()) ?? null
     }
   }
   const selectedUploaderFallback =
@@ -2679,7 +2579,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       ) : (
         <Tabs
           value={botMarket ? "bot" : activeTab}
-          onValueChange={(value) => { setBotMarket(value === "bot"); if(value !== "bot") setActiveTab(value as MarketItemType) }}
+          onValueChange={(value) => {
+            setBotMarket(value === "bot")
+            setPublishedTemplate(null)
+            if (value !== "bot") setActiveTab(value as MarketItemType)
+          }}
           className="flex-1 flex flex-col overflow-hidden"
         >
           <div className="px-5 pt-3 pb-0 bg-background border-b border-border">
@@ -2751,7 +2655,19 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             </div>}
           </div>
 
-          {botMarket && window.api.bots?.templates && <TabsContent value="bot" className="mt-0 flex-1 overflow-auto p-5"><BotTemplateLibrary api={window.api.bots.templates} market/></TabsContent>}
+          {botMarket && window.api.bots?.templates && (
+            <TabsContent value="bot" className="mt-0 flex-1 overflow-auto p-5">
+              <BotTemplateLibrary key={publishedTemplate?.sha256 ?? "catalog"} market
+                api={window.api.bots.templates} initialTemplate={publishedTemplate}
+                onOpenBot={bot => {
+                  const views = useBotViewStore.getState()
+                  const hostId = window.api.bots.hostId
+                  views.update(hostId, { ...botMainConversationSelection(views.hosts[hostId], bot.id), showArchived: false })
+                  useAppStore.getState().setMainView("bots")
+                }}
+              />
+            </TabsContent>
+          )}
           {!botMarket && <div className="flex-1 overflow-hidden bg-background">
             <TabsContent value={activeTab} className="mt-0 h-full">
               <ScrollArea className="h-full" ref={listScrollAreaRef}>
@@ -3045,7 +2961,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                                 }
                                 uploaderProfile={
                                   shouldResolveUploader && item.user_id
-                                    ? resolveUploaderProfile(uploaderProfiles, item.user_id)
+                                    ? uploaderProfiles.get(item.user_id.trim()) ?? null
                                     : null
                                 }
                                 showResolvedUploader={shouldResolveUploader}

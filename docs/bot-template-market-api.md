@@ -1,18 +1,25 @@
 # Bot 模板市场 · 内网后端接口约定
 
-本文供内网市场服务和 DevClaw App 联调使用。客户端已按以下契约实现，服务端待接入。客户端开发基线为 `codex/merge-uat-into-bot-beta` 的 `5e36f62fc`。
+本文供内网市场服务和 DevClaw App 联调使用。以下六个接口、请求和响应结构已按客户端 `codex/merge-uat-into-bot-beta` 的 `2b55bc0b1` 核对。
 
-市场增加一种资源类型 `bot`。作者发布一个模板 ZIP，同事下载自己选中的版本，在自己的 App 创建一只新 Bot。后台负责资源的发布、权限、版本和下载。创建 Bot、安装技能及连接接收者自己的账号由 App 完成。模板发布和安装都无需选择项目，也不传项目、群或原 Bot 的实例 ID。
+市场增加一种资源类型 `bot`。作者发布一个模板 ZIP，同事下载自己选中的版本，在自己的 App 创建一只新 Bot。后台负责资源的发布、权限、版本和下载。创建 Bot、安装技能和添加随包应用由 App 完成。模板发布和安装都无需选择项目，也不传项目、群或原 Bot 的实例 ID。
+
+### 先定位两处已出现的错误
+
+| 看到的错误 | 内网服务先检查什么 |
+| --- | --- |
+| 查询时报 `path: ["items", 0, "type"]`、`values: ["bot"]` | 取同一账号的 `GET /list/bot` 原始响应，核对第一项自身的 `type`。响应顶层和每一项都要输出小写字符串 `"bot"`。错误中的 `values` 表示客户端允许的值，实际返回值需查响应。检查查询过滤、历史数据及序列化字段映射；仅一条不合约就会使整份列表校验失败。 |
+| 上传报 HTTP 400，提示清单的 `skills` 必须为非空字符串数组 | 检查 `POST /upload` 和 `PUT /bot/{name}` 的包校验器。ZIP 清单的 `skills` 接受技能对象数组和空数组；市场展示用的技能名字符串数组在校验通过后生成。见第 2 节。 |
 
 ## 1. 接口一览
 
-沿用 Skill / Plugin 的前缀 `/api/trajectories/marketplace`。下表的路径均相对此前缀。名称放在 URL 中时按一个路径段编码。
+服务根地址为 `{VITE_API_BASE_URL}/api/trajectories/marketplace`。六个接口均携带当前账号登录令牌的完整 `Authorization` 值。下表的路径均相对此前缀。名称放在 URL 中时按一个路径段编码。
 
 | 操作 | 方法与路径 | 请求 | 成功响应 |
 | --- | --- | --- | --- |
 | 首次发布 | `POST /upload` | 下述 multipart 表单，`resource_type=bot` | 200 或 201，发布回执 |
 | 发布新版本 | `PUT /bot/{name}` | 同一表单，含新版本和完整 ZIP | 200，发布回执 |
-| 列表 | `GET /list/bot` | 与现有 Plugin 列表相同 | 200，`{"type":"bot","items":[...]}`，每个可见模板只列当前版本 |
+| 列表 | `GET /list/bot` | 无请求体，无分页参数 | 200，`{"type":"bot","items":[...]}`，每个可见模板只列当前版本 |
 | 详情及发布后回读 | `GET /bot/{name}` | 可选查询参数 `version` | 200，单个条目，结构同列表项 |
 | 下载 | `GET /download/bot/{name}` | 可选查询参数 `version` | 200，ZIP 字节流 |
 | 下架 | `DELETE /bot/{name}` | 无请求体 | 200，`{"message":"已下架"}` |
@@ -35,11 +42,52 @@
 | `guidance`、`extra_json` | 可选。前者为用法，后者为 JSON **字符串**。受众配置沿用现有市场字段，如 `grayUserIds`、`grayOrgs`。 |
 | `user_id`、`ip` | 可兼容旧表单。资源归属以服务端认证账号为准，这两个字段不授予发布、更新或下载权限。 |
 
+当前 App 用已登录账号的 `Authorization` 发起请求，`category` 固定传 `Bot`，有账号标识时传 `user_id`。文件字段 `file` 的类型为 `application/zip`，文件名为 `{name}-{version}.zip`。请求中没有单独的 `skills` 字段。服务端从 ZIP 根目录读取 UTF-8 编码的 `bot-package.json`。表单 `name`、`version` 分别对应清单里的 `template.key`、`template.version`。
+
+### 包内技能和目录摘要
+
+| 字段位置 | Java 评审示例 | 用途 |
+| --- | --- | --- |
+| ZIP 内 `bot-package.json` 的 `skills` | `[{"key":"java-review","source":{"kind":"bundled","path":"skills/java-review"},"required":true}]` | 安装时定位技能文件或依赖。允许缺省或空数组，最多 128 项。 |
+| 同一清单的 `bot.allowedSkillNames` | `["java-review"]` | 新 Bot 可使用的技能名。App 导出时写入本次选择，显式数组的名称集合须与 `skills[].key` 一致。 |
+| 市场列表或详情的 `extra_json` 解析后的 `botTemplate.skills` | `["java-review"]` | 市场展示用。服务端在校验通过后从 `skills[].key` 提取名称，再将摘要序列化为 `extra_json` 字符串。 |
+
+发布与更新共用同一个清单校验器。`skills[].source` 按 `kind` 识别来源：
+
+| `kind` | 同一 `source` 对象内的其他字段 | 校验要点 |
+| --- | --- | --- |
+| `bundled` | `path` | 指向 `skills/` 下的一级目录，包中须有对应的 `SKILL.md`，并核对技能名。 |
+| `plugin` | `pluginId` | 对应清单里的一项 `pluginDependencies[].id`。 |
+| `market` | `id`、`name`、`version`、`sha256` | 锁定市场技能的具体版本和制品。 |
+| `organization` | `skillId`、`versionId`、`sha256` | 前两项为正整数。 |
+
+完整的字段类型、必填项、默认值和数组上限见 [bot-package.json 的 JSON Schema](examples/bot-templates/bot-package-v1.schema.json)，由 App 的 `manifestSchema` 按输入格式导出。JSON Schema 用于验证清单结构。文件存在性、路径、重复名称、依赖引用、例行任务时间和可选的根目录 `.mcp.json` 还需对照 [App 包校验实现](../src/main/bots/template-package.ts) 和 [MCP 地址校验](../src/main/bots/template-connections.ts)。保留上传的原始 ZIP，详情摘要单独生成。App 同时通过表单 `extra_json.botTemplate`（JSON 字符串中的对象）提供展示摘要。服务端可从清单的 `bot.color`、`bot.shape` 生成同名摘要字段并随列表返回。缺少头像字段时，App 按模板标识展示稳定的默认头像。
+
+作者勾选的 MCP 随 ZIP 根目录的 `.mcp.json` 分发。可共享的远程地址写入插件通用的 `mcpServers`，每项只含 `url` 和可选的 `transport`。需要接收者补配置时，在同一文件的可选扩展 `x-devclaw-setup` 中记录应用名及提示类型。所有应用名均对应 `bot-package.json` 中的 `setup.connections[].kind`。例如：
+
+```json
+{
+  "mcpServers": {
+    "团队报表": { "url": "https://reports.example.test/mcp", "transport": "streamable-http" }
+  },
+  "x-devclaw-setup": {
+    "团队报表": "credentials",
+    "本地浏览器": "local-command",
+    "个人工单": "service-url"
+  }
+}
+```
+
+`credentials` 必须对应一个可分享的远程地址。此提示表明发布者配置过请求头，仅提示接收者按需补充，模板不携带请求头或凭据。`local-command` 与 `service-url` 仅作配置提示，同名应用不能同时出现在 `mcpServers`。只有待配置应用时，`mcpServers` 为 `{}`。插件读取器照常读取 `mcpServers`。Bot 安装器按地址和传输方式复用或添加可共享服务，保留本机停用状态；手动项不创建连接、不执行命令，也不阻塞创建 Bot。
+
+
+联调可直接使用仓库的 [Java 代码评审助手 ZIP](examples/bot-templates/java-reviewer-1.0.0.zip)。该样包含 1 个技能、1 项例行任务、2 份资料，原始文件为 3441 字节，SHA-256 为 `b82311fd760068cd14def5b65be942694e125389747735aa5aab3e163d75a790`。验收时同时覆盖零技能包、误传字符串数组、缺少随包技能文件，以及四种技能来源。无效输入应返回具体字段或缺失路径。
+
 **版本规则**。服务端为模板分配稳定的字符串 `id`，后续版本复用它。成功发布新版本后，未带版本的请求返回新版本；指定版本始终对应当次上传的原始 ZIP。先识别重试：同一发布者、同一模板、同一版本和相同 ZIP 返回原回执，发布顺序保持不变。除此之外，用 POST 占用已有名称，或用 PUT 向同一版本写入不同 ZIP，均返回 409。并发发布也执行同一规则。已下架的旧请求重试不能使模板重新上架。
 
 **写入规则**：先校验包和清单，再由服务端计算原始 ZIP 的 SHA-256 和字节数。包可读取、权限与版本记录均保存成功后才返回成功。复用现有文件设施；建议 Bot 包压缩后上限 32 MiB，解压后上限 50 MiB，最多 1,000 个条目。校验实际读取量，拒绝越界路径、逃逸链接和重复目标路径；检查清单时不执行包内脚本。
 
-发布回执示例，摘要和大小为示例值。保留通用市场的 `type/name/message/s3_path` 字段，并返回可供 App 回读核验的标识。客户端下载统一走授权下载路由。
+发布回执示例，摘要和大小对应第 2 节的样包。保留通用市场的 `type/name/message/s3_path` 字段，并返回可供 App 回读核验的标识。客户端下载统一走授权下载路由。
 
 ```json
 {
@@ -50,36 +98,57 @@
   "id": "bot-template-001",
   "user_id": "demo-author",
   "version": "1.0.0",
-  "sha256": "c13d94c158a4108f072589c82907e50c60ae8ae695b650d47daf10590a8f2528",
-  "bytes": 18432
+  "sha256": "b82311fd760068cd14def5b65be942694e125389747735aa5aab3e163d75a790",
+  "bytes": 3441
 }
 ```
 
 ## 3. 列表、详情与下载
 
-列表项和详情共用以下结构。既有市场页面按 `name/chinese_name/description/user_id` 等字段展示，Bot 页面用 `id/version/sha256/bytes` 锁定用户预览的制品。`canDelete` 按本次请求者计算。服务端从已校验的包清单生成 `extra_json` 的 `botTemplate` 部分，提供技能名称及随包例行任务名称。App 可直接展示“含 2 个技能、1 项例行任务”。省略 `routines` 或传空数组均表示零项。
+### 列表成功响应
+
+`GET /list/bot` 返回 HTTP 200 和 JSON 对象。无可见模板时，完整响应为 `{"type":"bot","items":[]}`。有一个模板时，下面是可直接用作联调基准的完整响应。大小和摘要对应第 2 节的样包。
 
 ```json
 {
-  "id": "bot-template-001",
   "type": "bot",
-  "name": "java-reviewer",
-  "chinese_name": "Java 代码评审助手",
-  "description": "检查 Java 代码并生成评审报告",
-  "category": "研发",
-  "filename": "java-reviewer-1.0.0.zip",
-  "version": "1.0.0",
-  "sha256": "c13d94c158a4108f072589c82907e50c60ae8ae695b650d47daf10590a8f2528",
-  "bytes": 18432,
-  "user_id": "demo-author",
-  "created_at": "2026-12-08T01:00:00Z",
-  "updated_at": "2026-12-08T01:00:00Z",
-  "canDelete": false,
-  "extra_json": "{\"botTemplate\":{\"schemaVersion\":1,\"skills\":[\"java-review\",\"report-writer\"],\"routines\":[\"每周评审汇总\"]}}"
+  "items": [
+    {
+      "type": "bot",
+      "id": "bot-template-001",
+      "name": "java-reviewer",
+      "version": "1.0.0",
+      "user_id": "demo-author",
+      "bytes": 3441,
+      "sha256": "b82311fd760068cd14def5b65be942694e125389747735aa5aab3e163d75a790",
+      "chinese_name": "Java 代码评审助手",
+      "description": "检查 Java 代码并生成评审报告",
+      "canDelete": true
+    }
+  ]
 }
 ```
 
-**实际调用顺序**：App 从列表打开详情，记下版本和摘要。用户点「创建 Bot」后，例如请求 `GET /download/bot/java-reviewer?version=1.0.0`，响应为 `Content-Type: application/zip`，推荐带 `Content-Length` 和 `Content-Disposition: attachment; filename="java-reviewer-1.0.0.zip"`。App 校验字节数和摘要后才安装。发布 v2 不会打断已预览 v1 的用户。指定版本不存在或模板已下架时返回 404，不回退到最新版。
+### 发布回执、列表项、详情共用的字段
+
+| 字段 | App 接受的 JSON 值 |
+| --- | --- |
+| `type` | 必填，固定字符串 `"bot"`。上传表单的 `resource_type` 是另一个字段。后端从存储记录映射成对外响应时需输出 `type`。 |
+| `id`、`user_id` | 必填，非空字符串。`id` 是跨版本稳定的模板标识；`user_id` 是作者账号。 |
+| `name` | 必填，模板 key，匹配 `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$`。 |
+| `version` | 必填，最长 64 个字符，格式为 `主.次.修订`，可带 `-rc.1` 之类的预发布后缀；三个数字段均不带前导零（单独的 0 合法）。 |
+| `bytes` | 必填，JSON 整数，范围 1 至 33554432；取原始 ZIP 字节数。 |
+| `sha256` | 必填，原始 ZIP 的 SHA-256，64 位小写十六进制字符串。 |
+| `chinese_name`、`description` | 可省略，缺省为空字符串；提供时须为字符串。 |
+| `canDelete` | 可省略，提供时须为 JSON 布尔值。建议服务端按本次请求者返回，在 DELETE 时重新鉴权。 |
+
+可选字段省略时直接省去该键，显式 `null` 会被拒绝。服务端可额外返回 `category`、`filename` 等展示元数据。`extra_json` 如提供则沿用市场的 JSON 字符串格式，例如 `{"botTemplate":{"schemaVersion":1,"skills":["java-review"],"routines":["每周评审汇总"]}}` 的序列化结果。
+
+### 详情与下载
+
+`GET /bot/java-reviewer?version=1.0.0` 直接返回上例中 `items[0]` 对象。发布回执也在 JSON 根层返回同样的必填字段。三个位置对同一版本的 `id/name/version/user_id/bytes/sha256` 应完全一致。省略版本时返回最新可见版本。指定版本不存在或模板已下架时返回 404。
+
+用户点击「查看模板」时，App 先读取所选版本详情，再请求 `GET /download/bot/java-reviewer?version=1.0.0`。成功响应体直接返回原始 ZIP 字节，类型为 `application/zip`。App 在打开安装预览前核对字节数和摘要。发布新版本后，先前选中的版本仍按原版本下载。
 
 ## 4. 发布者选技能，接收者一次安装
 
@@ -133,13 +202,21 @@
 
 ## 6. 内网联调验收
 
+先用出现问题的账号读取原始列表。以下命令使用 `MARKET_URL`（含公共前缀）和 `MARKET_AUTH`（完整 Authorization 值），本机需要 curl 和 jq。最后一条命令只输出异常行的位置及类型字段，空结果表示所有行的类型校验通过。空市场也应返回合法的顶层对象。
+
+```sh
+curl --fail-with-body -sS -H "Authorization: ${MARKET_AUTH}" "${MARKET_URL}/list/bot" -o bot-list.json
+jq -e '(.type == "bot") and (.items | type == "array")' bot-list.json
+jq '.items | to_entries[] | select(.value.type != "bot") | {index: .key, type: .value.type, resource_type: .value.resource_type}' bot-list.json
+```
+
 以下示例假设 `MARKET_URL` 已包含公共前缀，`MARKET_AUTH` 为内网登录链路提供的完整 Authorization 值，当前目录有导出的示例包。下载得到的 ZIP 执行 SHA-256 校验后应与详情中的 `sha256` 相同。
 
 ```sh
 curl --fail-with-body -H "Authorization: ${MARKET_AUTH}" \
   -F resource_type=bot -F name=java-reviewer -F version=1.0.0 \
   -F 'chinese_name=Java 代码评审助手' -F 'description=生成代码评审报告' \
-  -F 'category=研发' -F 'file=@java-reviewer-1.0.0.zip;type=application/zip' \
+  -F 'category=Bot' -F 'file=@java-reviewer-1.0.0.zip;type=application/zip' \
   "${MARKET_URL}/upload"
 
 curl --fail-with-body -H "Authorization: ${MARKET_AUTH}" \

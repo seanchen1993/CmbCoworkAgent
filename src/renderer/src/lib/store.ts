@@ -1,3 +1,4 @@
+import type { BotMarketItem } from "../../../shared/bots/templates"
 import type { ChatProject, ChatProjectChange } from "../../../shared/chat-project"
 import {
   compatibleWorkerProviderIdentity,
@@ -1132,6 +1133,7 @@ interface AppState {
   marketInitialSkillSearchQuery: string | null
   marketInitialSkillDetailName: string | null
   marketInitialSkillFilters: string[] | null
+  marketInitialBotTemplate: BotMarketItem | null
   marketInitialTab: string | null
 
   // Thread actions
@@ -1325,6 +1327,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   marketInitialSkillSearchQuery: null,
   marketInitialSkillDetailName: null,
   marketInitialSkillFilters: null,
+  marketInitialBotTemplate: null,
   marketInitialTab: null,
   pluginVersion: 0,
   evolutionTab: "candidates",

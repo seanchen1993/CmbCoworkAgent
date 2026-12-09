@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { isMarketAdmin, marketplaceApiUrl } from "../../shared/marketplace-api"
+import { BOT_AVATAR_SHAPES } from "../../shared/bots/contracts"
 import { getMarketSourceAccess } from "../../shared/market-source-access"
 import { getUserInfo } from "../storage"
 import { readBoundedResponse } from "../services/market-source-access"
@@ -85,12 +86,36 @@ export function marketSession() {
     )
   return { request, check, detail, user }
 }
+const appearanceSchema = z.object({
+  color: z
+    .string()
+    .regex(/^#[0-9a-f]{6}$/i)
+    .optional(),
+  shape: z.enum(BOT_AVATAR_SHAPES).optional()
+})
+function catalogAppearance(metadata: string) {
+  if (!metadata) return {}
+  try {
+    const result = appearanceSchema.safeParse(JSON.parse(metadata)?.botTemplate)
+    return result.success ? result.data : {}
+  } catch {
+    return {}
+  }
+}
+const marketCatalog = z.object({
+  type: z.literal("bot"),
+  items: z.array(marketItem.extend({ extra_json: z.string().catch("") }))
+})
 export async function listMarket() {
   const session = marketSession()
   const value = JSON.parse((await session.request("/list/bot", 4 << 20)).toString())
-  const items = z.object({ type: z.literal("bot"), items: z.array(marketItem) }).parse(value).items
+  const { items } = marketCatalog.parse(value)
   const admin = isMarketAdmin(session.user?.ystId)
-  return items.map((item) => ({ ...item, canDelete: mayDelist(item, session.user, admin) }))
+  return items.map(({ extra_json, ...item }) => ({
+    ...item,
+    ...catalogAppearance(extra_json),
+    canDelete: mayDelist(item, session.user, admin)
+  }))
 }
 export async function downloadMarket(raw: unknown) {
   const item = marketItem.parse(raw)
@@ -115,7 +140,16 @@ export async function publishMarket(bytes: Buffer, manifest: TemplateManifest, u
     description,
     chinese_name: displayName,
     version,
-    category: "Bot"
+    category: "Bot",
+    extra_json: JSON.stringify({
+      botTemplate: {
+        schemaVersion: 1,
+        color: manifest.bot.color,
+        shape: manifest.bot.shape,
+        skills: manifest.skills.map((skill) => skill.key),
+        routines: manifest.routines.map((routine) => routine.name)
+      }
+    })
   }))
     form.set(k, v)
   const authorId = session.user?.sapId?.trim() || session.user?.ystId?.trim()

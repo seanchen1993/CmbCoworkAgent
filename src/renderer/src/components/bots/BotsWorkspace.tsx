@@ -3103,7 +3103,12 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
         )}
         {shareTarget && client.templates && <Suspense fallback={openingDialog}>
           <BotTemplateShare key={shareTarget.bot.id} bot={shareTarget.bot} api={client.templates}
-            returnFocusTo={shareTarget.trigger} onClose={() => setShareTarget(null)} />
+            returnFocusTo={shareTarget.trigger} onClose={() => setShareTarget(null)}
+            onViewMarket={item => {
+              setShareTarget(null)
+              useAppStore.setState({ marketInitialTab: "bot", marketInitialBotTemplate: item })
+              useAppStore.getState().setMainView("market")
+            }} />
         </Suspense>}
         {renaming && <Suspense fallback={openingDialog}>
           <BotEditor

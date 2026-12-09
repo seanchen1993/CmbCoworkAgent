@@ -4,7 +4,12 @@ import { join } from "node:path"
 import { z } from "zod"
 import { parseCreateBot, parseSchedule } from "../../shared/bots/validation"
 import type { BotSchedule } from "../../shared/bots/contracts"
-import { templateSelectionLimits, type TemplateRoutine } from "../../shared/bots/templates"
+import {
+  templateMcpSetupHints,
+  templateSelectionLimits,
+  type TemplateMcpConfig,
+  type TemplateRoutine
+} from "../../shared/bots/templates"
 import { parseSkillFrontmatter } from "../skills/frontmatter"
 import { assertOriginalUpload } from "../services/market-content"
 import { extractZipStreaming } from "../services/design/streaming-zip"
@@ -122,17 +127,14 @@ export const manifestSchema = z
 type PackageManifest = z.infer<typeof manifestSchema>
 export type TemplateManifest = Omit<PackageManifest, "setup"> & {
   setup?: Omit<NonNullable<PackageManifest["setup"]>, "connections"> & {
-    connections: {
-      kind: string
-      required: boolean
-      remote?: z.infer<typeof templateRemoteSchema>
-    }[]
+    connections: ({ kind: string; required: boolean } & TemplateMcpConfig)[]
   }
 }
 
 const mcpFile = z
   .object({
-    mcpServers: z.record(name, templateRemoteSchema)
+    mcpServers: z.record(name, templateRemoteSchema),
+    "x-devclaw-setup": z.record(name, z.enum(templateMcpSetupHints)).optional()
   })
   .strict()
 
@@ -226,22 +228,27 @@ export async function readTemplateManifest(dir: string): Promise<TemplateManifes
     throw new Error("无法读取模板中的 .mcp.json")
   }
   const parsedMcp = mcpFile.safeParse(mcpDeclaration)
-  if (!parsedMcp.success) throw new Error("模板中的 MCP 配置仅支持可分享的服务地址和传输方式")
+  if (!parsedMcp.success) throw new Error("模板中的 MCP 服务配置或自行配置说明无效")
   const servers = parsedMcp.data.mcpServers
+  const hints = parsedMcp.data["x-devclaw-setup"] ?? {}
+  const keys = new Set([...Object.keys(servers), ...Object.keys(hints)])
   const setup = manifest.setup
-  if (
-    !setup ||
-    !Object.keys(servers).length ||
-    Object.keys(servers).some((k) => !setup.connections.some((c) => c.kind === k))
-  )
+  if (!setup || !keys.size || [...keys].some((k) => !setup.connections.some((c) => c.kind === k))) {
     throw new Error("模板中的 MCP 服务与声明不一致")
+  }
+  for (const [key, hint] of Object.entries(hints)) {
+    // Manual-only entries must never acquire an executable endpoint from the same file.
+    if ((hint === "credentials") !== Object.hasOwn(servers, key))
+      throw new Error("模板中的 MCP 服务与自行配置说明不一致")
+  }
   return {
     ...manifest,
     setup: {
       ...setup,
       connections: setup.connections.map((c) => ({
         ...c,
-        ...(Object.hasOwn(servers, c.kind) ? { remote: servers[c.kind] } : {})
+        ...(Object.hasOwn(servers, c.kind) ? { remote: servers[c.kind] } : {}),
+        ...(Object.hasOwn(hints, c.kind) ? { setupHint: hints[c.kind] } : {})
       }))
     }
   }
@@ -268,7 +275,8 @@ export async function inspectPackage(zip: string, dir: string) {
   }
   const skillRoots: string[] = []
   const requiredFiles = new Set(["bot-package.json", bot.instructionsFile])
-  if (manifest.setup?.connections.some((c) => c.remote)) requiredFiles.add(".mcp.json")
+  if (manifest.setup?.connections.some((c) => c.remote || c.setupHint))
+    requiredFiles.add(".mcp.json")
   for (const { key, source } of skills) {
     if (source.kind === "plugin" && !pluginDependencies.some((p) => p.id === source.pluginId))
       throw new Error("未声明插件依赖：" + key)

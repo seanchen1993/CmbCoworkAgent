@@ -1,0 +1,139 @@
+.bot-market-page {
+  width: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+  container-type: inline-size;
+}
+.bot-market-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 235px), 1fr));
+  gap: 18px;
+}
+.bot-market-card {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--background-elevated);
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+.bot-market-card:hover,
+.bot-market-card:focus-within {
+  border-color: var(--border-emphasis);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--foreground) 6%, transparent);
+}
+.bot-market-card button[data-open-template]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 18px;
+}
+.bot-market-card button[data-open-template]:focus-visible {
+  outline: none;
+}
+.bot-market-card button[data-open-template]:focus-visible::after {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+.bot-market-cover {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  height: 108px;
+  margin: 6px 6px 0;
+  border-radius: 13px;
+  background: linear-gradient(
+    112deg,
+    color-mix(in srgb, var(--bot-ink) 8%, var(--background-elevated)),
+    color-mix(in srgb, var(--bot-ink) 18%, var(--background-elevated))
+  );
+}
+.bot-market-cover::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--bot-ink) 30%, transparent) 0.8px,
+    transparent 0.9px
+  );
+  background-size: 8px 8px;
+  mask-image: linear-gradient(110deg, transparent 35%, black);
+}
+.bot-market-hero {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: 24px;
+}
+.bot-market-hero .bot-market-cover {
+  margin: 0;
+  height: 112px;
+}
+@container (max-width: 390px) {
+  .bot-market-toolbar > label {
+    flex: 1 0 100%;
+    max-width: none;
+  }
+  .bot-market-toolbar > button:last-child {
+    margin-inline-start: auto;
+  }
+}
+@container (max-width: 480px) {
+  .bot-market-hero {
+    grid-template-columns: 66px minmax(0, 1fr);
+    gap: 14px;
+  }
+  .bot-market-hero .bot-market-cover {
+    height: 66px;
+  }
+  .bot-market-hero svg {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+.bot-share-tabs[role="tablist"] {
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  height: auto;
+  flex-wrap: wrap;
+  gap: 0 clamp(0.25rem, calc(3vw - 0.5rem), 1.3rem);
+  padding: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+}
+.bot-share-tabs .bot-share-tab[role="tab"] {
+  flex: none;
+  gap: 0.25rem;
+  padding: 0.5rem 0.125rem;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted-foreground);
+  background: transparent;
+  box-shadow: none;
+}
+.bot-share-tabs .bot-share-tab[data-state="active"] {
+  border-bottom-color: var(--foreground);
+  color: var(--foreground);
+}
+.bot-share-tabs .bot-share-tab:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+.bot-share-count {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bot-panel);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}

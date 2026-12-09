@@ -90,12 +90,12 @@ export function BotEditor({
   if (templatesOpen && client.templates) {
     return (
       <Dialog open onOpenChange={open => { if (!open) setTemplatesOpen(false) }}>
-        <DialogContent data-bot-settings className="bot-editor max-h-[85dvh] overflow-y-auto">
-          <DialogHeader>
+        <DialogContent data-bot-settings className="max-h-[90dvh] w-[calc(100%-24px)] overflow-y-auto sm:max-w-3xl">
+          <DialogHeader className="text-left">
             <DialogTitle>从模板创建 Bot</DialogTitle>
-            <DialogDescription>选择一份模板，查看职责、技能和例行任务。</DialogDescription>
+            <DialogDescription>从 Bots 市场选一份模板，或导入同事发给你的文件。</DialogDescription>
           </DialogHeader>
-          <BotTemplateLibrary api={client.templates} onSaved={onSaved} />
+          <BotTemplateLibrary api={client.templates} onSaved={onSaved} market />
         </DialogContent>
       </Dialog>
     )
@@ -262,7 +262,7 @@ export function BotEditor({
             </div>
             {creating && client.templates && (
               <button type="button" className="mx-auto mb-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => setTemplatesOpen(true)}>
-                从模板创建
+                去 Bots 市场选模板
               </button>
             )}
             <DialogFooter className={creating ? "bot-create-footer" : undefined}>
