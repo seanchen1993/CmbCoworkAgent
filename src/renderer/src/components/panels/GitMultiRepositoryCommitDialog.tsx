@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode
+} from "react"
 import { ChevronDown, ChevronRight, Loader2 } from "lucide-react"
 import { useWorkspaceTaskCard } from "@/components/git/use-workspace-task-card"
 import { getGitPanelChangePresentation } from "@/lib/git-panel-change-presentation"
@@ -10,6 +18,10 @@ import type { GitPanelRepository } from "../../../../shared/git-panel-repository
 import type { GitCommitHistoryRecord } from "../../../../shared/git-commit-history"
 import { GitPanelChangeBadge } from "./GitPanelChangeBadge"
 import { GitCommitDialog, type CommitType, type GitCommitDraft } from "./GitCommitDialog"
+import { DiffDisplay } from "@/components/chat/DiffDisplay"
+import { isBinaryFile } from "@/lib/file-types"
+import { Button } from "@/components/ui/button"
+import { GIT_BRANCH_REFRESH_EVENT } from "../../../../shared/git-branches"
 
 type Preview = Awaited<ReturnType<typeof window.api.workspace.getManualCommitFiles>>
 type GroupState = "loading" | "ready" | "failed" | "submitting" | "submitted"
@@ -23,6 +35,7 @@ interface CommitGroup {
   error?: string
   sha?: string
   warning?: string
+  refreshing?: boolean
 }
 
 const FILE_PAGE_SIZE = 50
@@ -44,6 +57,72 @@ function blankGroup(repo: GitPanelRepository, bindingRevision: number): CommitGr
 
 function requestTarget(repo: GitPanelRepository) {
   return { worktreePath: repo.path, panelRepository: repo.source === "authorized" }
+}
+
+function RepositoryFileDiff({
+  threadId,
+  group,
+  file
+}: {
+  threadId: string
+  group: CommitGroup
+  file: string
+}): React.JSX.Element {
+  const [result, setResult] = useState<{ diff?: string; error?: string }>()
+  const binary = isBinaryFile(file.split(/[\\/]/).pop() || file)
+  const { repo, preview } = group
+  const request = useRef<() => void>(undefined)
+  const worktreePath = repo.path
+  const panelRepository = repo.source === "authorized"
+  const panelRevision = preview?.panelRevision
+  const panelBindingVersion = preview?.panelBindingVersion
+  useEffect(() => {
+    if (binary || !panelRevision) return
+    let current = true
+    let reading = false
+    let queued = false
+    // File notifications during a read queue one follow-up without discarding
+    // a completed diff for the same file and checkout.
+    const refresh = async () => {
+      queued = true
+      if (reading) return
+      reading = true
+      while (current && queued) {
+        queued = false
+        try {
+          const response = await window.api.workspace.getGitPanelFileDiff(threadId, file, {
+            worktreePath,
+            panelRepository,
+            panelRevision,
+            panelBindingVersion
+          })
+          if (!current) return
+          if (!response.success || response.taskId !== threadId || !response.file) {
+            throw new Error(response.error || "读取文件差异失败")
+          }
+          setResult({ diff: response.file.diff })
+        } catch (error) {
+          if (current)
+            setResult({ error: error instanceof Error ? error.message : "读取文件差异失败" })
+        }
+      }
+      reading = false
+    }
+    request.current = () => {
+      void refresh()
+    }
+    return () => {
+      current = false
+      request.current = undefined
+    }
+  }, [binary, file, panelBindingVersion, panelRepository, panelRevision, threadId, worktreePath])
+  useEffect(() => {
+    request.current?.()
+  }, [preview])
+  if (binary) return <p>二进制文件无法展示文本差异</p>
+  if (result?.error) return <p role="alert">{result.error}</p>
+  if (!result) return <p role="status">正在读取文件差异</p>
+  return result.diff ? <DiffDisplay diff={result.diff} filePath={file} /> : <p>无文本差异</p>
 }
 
 function CheckAll({
@@ -84,12 +163,16 @@ function RepositoryGroup({
   group,
   running,
   updateSelection,
-  reload
+  reload,
+  onViewFile,
+  detail
 }: {
   group: CommitGroup
   running: boolean
   updateSelection: (selected: Set<string>) => void
   reload: () => void
+  onViewFile?: (file: string) => void
+  detail?: ReactNode
 }): React.JSX.Element {
   const { repo, preview, state, selected } = group
   const files = preview?.files ?? EMPTY_FILES
@@ -101,6 +184,8 @@ function RepositoryGroup({
     return term ? files.filter((file) => file.path.toLowerCase().includes(term)) : files
   }, [files, filter])
   const branch = preview?.branch ?? repo.branch
+  const Row = onViewFile ? "div" : "label"
+  const FileName = onViewFile ? "button" : "span"
   return (
     <section
       role="group"
@@ -179,7 +264,7 @@ function RepositoryGroup({
       {expanded &&
         state === "ready" &&
         visibleFiles.slice(0, limit).map((file) => (
-          <label key={file.path} className="ml-5 mt-1 flex items-center gap-2 py-0.5">
+          <Row key={file.path} className="ml-5 mt-1 flex items-center gap-2 py-0.5">
             <input
               type="checkbox"
               className="size-3.5 shrink-0 accent-blue-600"
@@ -193,15 +278,22 @@ function RepositoryGroup({
                 updateSelection(next)
               }}
             />
-            <span
-              className="min-w-0 flex-1 truncate font-mono"
+            <FileName
+              {...(onViewFile
+                ? {
+                    type: "button" as const,
+                    onClick: () => onViewFile(file.path),
+                    "aria-label": `查看 ${file.path} 的 diff`
+                  }
+                : {})}
+              className="min-w-0 flex-1 truncate text-left font-mono"
               title={file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
             >
               {file.previousPath && <>{file.previousPath} → </>}
               {file.path}
-            </span>
+            </FileName>
             <GitPanelChangeBadge change={getGitPanelChangePresentation(file)} />
-          </label>
+          </Row>
         ))}
       {expanded && state === "ready" && visibleFiles.length > limit && (
         <button
@@ -212,6 +304,7 @@ function RepositoryGroup({
           显示更多文件（已显示 {limit}/{visibleFiles.length}）
         </button>
       )}
+      {expanded && state === "ready" && detail}
     </section>
   )
 }
@@ -227,7 +320,9 @@ export function GitMultiRepositoryCommitDialog({
   bindingRevision,
   initialDraft,
   onClose,
-  onCommitted
+  onCommitted,
+  panelPicker,
+  onRefreshCatalog
 }: {
   threadId: string
   workspacePath: string | null
@@ -236,7 +331,15 @@ export function GitMultiRepositoryCommitDialog({
   initialDraft: MultiRepositoryCommitDraft
   onClose: () => void
   onCommitted: () => void
+  panelPicker?: ReactNode
+  onRefreshCatalog?: () => void
 }): React.JSX.Element {
+  const panel = Boolean(panelPicker)
+  const [confirming, setConfirming] = useState(false)
+  const [generation, setGeneration] = useState(0)
+  const [refreshRequested, setRefreshRequested] = useState(false)
+  const [viewing, setViewing] = useState<{ repo: string; path: string } | null>(null)
+  const [panelHistory, setPanelHistory] = useState<GitCommitHistoryRecord[]>([])
   const [draft, setDraft] = useState<GitCommitDraft>(initialDraft)
   const [groups, setGroups] = useState<CommitGroup[]>(() =>
     catalog.map((repo) => blankGroup(repo, bindingRevision))
@@ -248,13 +351,20 @@ export function GitMultiRepositoryCommitDialog({
   const submitting = useRef(false)
   const mounted = useRef(false)
   const catalogKey = JSON.stringify([
+    generation,
     bindingRevision,
     catalog.map((repo) => groupScope(repo, bindingRevision)).sort()
   ])
   const liveCatalog = useRef({ catalog, key: catalogKey })
   const loadedCatalog = useRef<string | undefined>(undefined)
+  const loadedGeneration = useRef(generation)
   const loadIds = useRef(new Map<string, number>())
   const userPickedCard = useRef(Boolean(initialDraft.cardNumber))
+  const hasAuthorizedRepository = catalog.some((repo) => repo.source === "authorized")
+  useLayoutEffect(() => {
+    if (!userPickedCard.current)
+      setDraft((old) => (old.cardNumber ? { ...old, cardNumber: "" } : old))
+  }, [bindingRevision, hasAuthorizedRepository])
   const { persistNow } = useWorkspaceTaskCard(workspacePath)
   useLayoutEffect(() => {
     liveCatalog.current = { catalog, key: catalogKey }
@@ -266,6 +376,42 @@ export function GitMultiRepositoryCommitDialog({
       mounted.current = false
     }
   }, [])
+
+  const refreshPanel = useCallback(() => setRefreshRequested(true), [])
+
+  useEffect(() => {
+    if (!panel || confirming) return
+    let timer: ReturnType<typeof setTimeout>
+    const schedule = () => {
+      clearTimeout(timer)
+      timer = setTimeout(refreshPanel, 200)
+    }
+    const unsubscribe = window.api.workspace.onFilesChanged((event) => {
+      if (event.threadIds.includes(threadId)) schedule()
+    })
+    window.addEventListener(GIT_BRANCH_REFRESH_EVENT, schedule)
+    return () => {
+      clearTimeout(timer)
+      unsubscribe()
+      window.removeEventListener(GIT_BRANCH_REFRESH_EVENT, schedule)
+    }
+  }, [confirming, panel, refreshPanel, threadId])
+
+  useEffect(() => {
+    if (!panel || !confirming) return
+    let current = true
+    void window.api.gitPanel
+      .getCommitHistory(threadId)
+      .then((result) => {
+        if (current) setPanelHistory(result.success ? result.records : [])
+      })
+      .catch(() => {
+        if (current) setPanelHistory([])
+      })
+    return () => {
+      current = false
+    }
+  }, [confirming, panel, threadId])
 
   const patchGroup = useCallback((path: string, patch: Partial<CommitGroup>) => {
     setGroups((previous) =>
@@ -280,7 +426,7 @@ export function GitMultiRepositoryCommitDialog({
       const current = () =>
         mounted.current && liveCatalog.current.key === key && loadIds.current.get(repo.path) === id
       if (!current()) return
-      patchGroup(repo.path, { state: "loading", error: undefined })
+      if (!previous?.refreshing) patchGroup(repo.path, { state: "loading", error: undefined })
       try {
         const preview = await window.api.workspace.getManualCommitFiles(
           threadId,
@@ -294,38 +440,50 @@ export function GitMultiRepositoryCommitDialog({
         ) {
           throw new Error(preview.error || "未能读取可提交的文件，请重试")
         }
-        // On an explicit retry retain only the files the user had already reviewed with the same scope.
-        const selected = new Set<string>()
-        if (
-          previous?.preview &&
-          previous.selected.size &&
-          previous.preview.branch === preview.branch &&
-          previous.preview.panelBindingVersion === preview.panelBindingVersion
-        ) {
-          const oldFiles = new Map(previous.preview.files.map((file) => [file.path, file]))
-          for (const file of preview.files) {
-            const old = oldFiles.get(file.path)
+        // Keep selections made while a background read was in flight only for unchanged entries.
+        setGroups((groups) =>
+          groups.map((group) => {
+            if (group.repo.path !== repo.path) return group
+            const selected = new Set<string>()
             if (
-              previous.selected.has(file.path) &&
-              old &&
-              old.status === file.status &&
-              old.previousPath === file.previousPath &&
-              old.xy === file.xy &&
-              old.companionXY === file.companionXY
-            )
-              selected.add(file.path)
-          }
-        }
-        patchGroup(repo.path, { state: "ready", preview, selected })
-        if (preview.panelCardNumber && !userPickedCard.current) {
-          setDraft((old) =>
-            old.cardNumber ? old : { ...old, cardNumber: preview.panelCardNumber! }
-          )
+              group.preview &&
+              group.selected.size &&
+              group.preview.branch === preview.branch &&
+              group.preview.panelBindingVersion === preview.panelBindingVersion
+            ) {
+              const oldFiles = new Map(group.preview.files.map((file) => [file.path, file]))
+              for (const file of preview.files) {
+                const old = oldFiles.get(file.path)
+                if (
+                  group.selected.has(file.path) &&
+                  old &&
+                  old.status === file.status &&
+                  old.previousPath === file.previousPath &&
+                  old.xy === file.xy &&
+                  old.companionXY === file.companionXY
+                )
+                  selected.add(file.path)
+              }
+            }
+            return {
+              ...group,
+              state: "ready",
+              refreshing: false,
+              preview,
+              selected,
+              error: undefined
+            }
+          })
+        )
+        if (repo.source === "authorized" && !userPickedCard.current) {
+          const cardNumber = preview.panelCardNumber ?? ""
+          setDraft((old) => (old.cardNumber === cardNumber ? old : { ...old, cardNumber }))
         }
       } catch (cause) {
         if (current())
           patchGroup(repo.path, {
             state: "failed",
+            refreshing: false,
             error: cause instanceof Error ? cause.message : "读取仓库失败"
           })
       }
@@ -337,30 +495,42 @@ export function GitMultiRepositoryCommitDialog({
   useEffect(() => {
     if (running || loadedCatalog.current === catalogKey) return
     loadedCatalog.current = catalogKey
+    const refreshAll = loadedGeneration.current !== generation
+    loadedGeneration.current = generation
     const repos = liveCatalog.current.catalog
     const previous = new Map(latestGroups.current.map((group) => [group.repo.path, group]))
     const next = repos.map((repo) => {
       const receipt = successful.current.get(repo.path)
       if (receipt) return receipt
       const group = previous.get(repo.path)
-      if (group?.scope === groupScope(repo, bindingRevision) && group.state !== "loading")
+      if (
+        !refreshAll &&
+        group?.scope === groupScope(repo, bindingRevision) &&
+        group.state !== "loading" &&
+        !group.refreshing
+      )
         return group
-      return blankGroup(repo, bindingRevision)
+      const blank = blankGroup(repo, bindingRevision)
+      if (group?.scope === blank.scope && group.state === "ready") {
+        return { ...group, refreshing: true }
+      }
+      return group?.scope === blank.scope ? { ...group, state: blank.state } : blank
     })
     // Keep the receipt visible if an authorization disappears after the commit.
     for (const receipt of successful.current.values()) {
       if (!next.some((group) => group.repo.path === receipt.repo.path)) next.push(receipt)
     }
     setGroups(next)
-    const pending = next.filter((group) => group.state === "loading")
+    const pending = next.filter((group) => group.state === "loading" || group.refreshing)
     let index = 0
     const worker = async () => {
       while (mounted.current && liveCatalog.current.key === catalogKey && index < pending.length) {
-        await load(pending[index++].repo, catalogKey)
+        const group = pending[index++]
+        await load(group.repo, catalogKey, group)
       }
     }
     for (let i = 0; i < Math.min(PREVIEW_CONCURRENCY, pending.length); i++) void worker()
-  }, [bindingRevision, catalogKey, load, running])
+  }, [bindingRevision, catalogKey, generation, load, running])
 
   const visibleScopes = new Set(catalog.map((repo) => groupScope(repo, bindingRevision)))
   const visibleGroups = groups.filter(
@@ -370,7 +540,14 @@ export function GitMultiRepositoryCommitDialog({
   const count = ready.reduce((sum, group) => sum + group.selected.size, 0)
   const total = ready.reduce((sum, group) => sum + (group.preview?.files.length ?? 0), 0)
   const loading =
-    groups.some((group) => group.state === "loading") || loadedCatalog.current !== catalogKey
+    groups.some((group) => group.state === "loading" || group.refreshing) ||
+    loadedCatalog.current !== catalogKey
+  useEffect(() => {
+    if (!refreshRequested || loading || running || confirming) return
+    setRefreshRequested(false)
+    setGeneration((value) => value + 1)
+    onRefreshCatalog?.()
+  }, [confirming, loading, onRefreshCatalog, refreshRequested, running])
   const complete =
     confirmedPaths.size > 0 && [...confirmedPaths].every((path) => successful.current.has(path))
   const submit = async () => {
@@ -455,6 +632,108 @@ export function GitMultiRepositoryCommitDialog({
     }
   }
 
+  const repositoryGroups = (
+    <div className="mx-4 space-y-2">
+      <label className="flex items-center gap-2 text-xs font-medium">
+        <CheckAll
+          label="选择全部仓库的文件"
+          count={count}
+          total={total}
+          disabled={running || loading || complete}
+          toggle={(checked) =>
+            setGroups((old) =>
+              old.map((group) =>
+                group.state === "ready"
+                  ? { ...group, selected: selectedPaths(group.preview!.files, checked) }
+                  : group
+              )
+            )
+          }
+        />
+        全部仓库{" "}
+        <span className="text-muted-foreground">
+          已选 {count}/{total} 个可提交文件
+        </span>
+      </label>
+      {complete && (
+        <p role="status" className="text-xs text-emerald-700 dark:text-emerald-300">
+          已完成本次提交（{confirmedPaths.size} 个仓库）
+        </p>
+      )}
+      {[...notices].map(([path, message]) => {
+        const group = visibleGroups.find((item) => item.repo.path === path)
+        if (group?.error === message) return null
+        return (
+          <p key={path} role="alert" className="break-all text-xs text-destructive">
+            {path} — {message}
+          </p>
+        )
+      })}
+      <div
+        className={panel && !confirming ? "space-y-2" : "max-h-[34vh] space-y-2 overflow-y-auto"}
+      >
+        {visibleGroups.length === 0 && (
+          <p className="p-2 text-xs text-muted-foreground">当前没有可用仓库</p>
+        )}
+        {visibleGroups.map((group) => (
+          <RepositoryGroup
+            key={group.repo.path}
+            group={group}
+            onViewFile={
+              panel && !confirming
+                ? (path) =>
+                    setViewing((previous) =>
+                      previous?.repo === group.repo.path && previous.path === path
+                        ? null
+                        : { repo: group.repo.path, path }
+                    )
+                : undefined
+            }
+            detail={
+              panel &&
+              !confirming &&
+              viewing?.repo === group.repo.path &&
+              group.preview?.files.some((file) => file.path === viewing.path) && (
+                <RepositoryFileDiff
+                  key={JSON.stringify([
+                    group.scope,
+                    group.preview.panelRevision,
+                    group.preview.panelBindingVersion,
+                    viewing.path
+                  ])}
+                  threadId={threadId}
+                  group={group}
+                  file={viewing.path}
+                />
+              )
+            }
+            running={running || complete || (loading && group.state !== "ready")}
+            updateSelection={(selected) => patchGroup(group.repo.path, { selected })}
+            reload={() => {
+              if (!submitting.current) void load(group.repo, catalogKey, group)
+            }}
+          />
+        ))}
+      </div>
+    </div>
+  )
+
+  if (panel && !confirming) {
+    return (
+      <div className="flex h-full min-h-0 flex-col rounded-xl border border-border/70 bg-background-elevated">
+        <div className="flex flex-wrap items-center gap-2 border-b p-2">
+          {panelPicker}
+          <Button size="sm" variant="outline" onClick={() => setConfirming(true)}>
+            Commit
+          </Button>
+          <Button size="sm" variant="ghost" onClick={refreshPanel}>
+            刷新
+          </Button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto py-2">{repositoryGroups}</div>
+      </div>
+    )
+  }
   return (
     <GitCommitDialog
       open
@@ -464,12 +743,23 @@ export function GitMultiRepositoryCommitDialog({
       deletions={0}
       fileCount={count}
       {...draft}
-      commitHistory={initialDraft.history}
+      commitHistory={panel ? panelHistory : initialDraft.history}
       submitDisabled={loading}
       formLocked={successful.current.size > 0}
       complete={complete}
       onOpenChange={(open) => {
-        if (!open && !submitting.current) onClose()
+        if (open || submitting.current) return
+        if (!panel) {
+          onClose()
+          return
+        }
+        successful.current.clear()
+        setConfirmedPaths(new Set())
+        setNotices(new Map())
+        setConfirming(false)
+        userPickedCard.current = false
+        setDraft({ cardNumber: "", commitType: "", commitMessage: "" })
+        refreshPanel()
       }}
       onCardNumberChange={(cardNumber) => {
         userPickedCard.current = true
@@ -490,61 +780,7 @@ export function GitMultiRepositoryCommitDialog({
       onSubmit={() => {
         void submit()
       }}
-      repositoryGroups={
-        <div className="mx-4 space-y-2">
-          <label className="flex items-center gap-2 text-xs font-medium">
-            <CheckAll
-              label="选择全部仓库的文件"
-              count={count}
-              total={total}
-              disabled={running || loading || complete}
-              toggle={(checked) =>
-                setGroups((old) =>
-                  old.map((group) =>
-                    group.state === "ready"
-                      ? { ...group, selected: selectedPaths(group.preview!.files, checked) }
-                      : group
-                  )
-                )
-              }
-            />
-            全部仓库{" "}
-            <span className="text-muted-foreground">
-              已选 {count}/{total} 个可提交文件
-            </span>
-          </label>
-          {complete && (
-            <p role="status" className="text-xs text-emerald-700 dark:text-emerald-300">
-              已完成本次提交（{confirmedPaths.size} 个仓库）
-            </p>
-          )}
-          {[...notices].map(([path, message]) => {
-            const group = visibleGroups.find((item) => item.repo.path === path)
-            if (group?.error === message) return null
-            return (
-              <p key={path} role="alert" className="break-all text-xs text-destructive">
-                {path} — {message}
-              </p>
-            )
-          })}
-          <div className="max-h-[34vh] space-y-2 overflow-y-auto">
-            {visibleGroups.length === 0 && (
-              <p className="p-2 text-xs text-muted-foreground">当前没有可用仓库</p>
-            )}
-            {visibleGroups.map((group) => (
-              <RepositoryGroup
-                key={group.repo.path}
-                group={group}
-                running={running || complete || (loading && group.state !== "ready")}
-                updateSelection={(selected) => patchGroup(group.repo.path, { selected })}
-                reload={() => {
-                  if (!submitting.current) void load(group.repo, catalogKey, group)
-                }}
-              />
-            ))}
-          </div>
-        </div>
-      }
+      repositoryGroups={repositoryGroups}
     />
   )
 }

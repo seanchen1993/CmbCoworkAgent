@@ -13,6 +13,7 @@ async function main(): Promise<void> {
 import { useState } from "react"
 import { createRoot } from "react-dom/client"
 import { GitMultiRepositoryCommitDialog } from "./src/renderer/src/components/panels/GitMultiRepositoryCommitDialog"
+import { GitPanelRepositoryPicker } from "./src/renderer/src/components/panels/GitPanelRepositoryPicker"
 const workspace = { path: "/repo", branch: "main", source: "workspace" }
 const external = { path: "/outside", branch: "review", source: "authorized" }
 const untouched = { path: "/untouched", branch: "main", source: "workspace" }
@@ -28,16 +29,27 @@ const observer = new MutationObserver(() => {
 observer.observe(document.body, { childList: true, subtree: true })
 window.api = {
   taskCards: { list: async () => ({ success: true, cards: [] }) },
+  gitPanel: { getCommitHistory: async () => ({ success: true, records: [] }) },
   workspace: {
+    onFilesChanged: listener => { state.notify = () => listener({threadIds:["t"]}); return () => {} },
+    getGitPanelFileDiff: async (_thread, path, options) => {
+      state.diff = { path, options }
+      state.diffCount = (state.diffCount || 0) + 1
+      await new Promise(resolve => { state.finishDiff = resolve })
+      if (state.showDetail) return { taskId: "t", success: true, file: { path, diff: "" } }
+      return { taskId: "t", success: false, error: "stale detail from revoked repo" }
+    },
     getManualCommitFiles: async (_thread, options) => {
       const key = options.worktreePath
       state.reads[key] = (state.reads[key] ?? 0) + 1
+      if (state.deferScan && key === "/outside") await new Promise(resolve => { state.finishScan = resolve })
       const common = [{ path: "same.txt", xy: " M", status: "modified" }]
       const files = key === "/repo" ? [...common, ...Array.from({length: 9999}, (_, i) => ({
         path: "large/file-" + i + ".ts", status: "modified", xy: " M"
       }))] : [...common, ...(state.reads[key] > 1 ? [{ path: "appeared.txt", xy: "??", status: "untracked" }] : [])]
       return { success: true, files, branch: key === "/repo" ? "main" : "review",
-        panelRevision: "rev-" + state.reads[key], panelBindingVersion: key === "/repo" ? undefined : "v" }
+        panelCardNumber: key === "/outside" ? (state.card || "CARD-A") : undefined,
+        panelRevision: window.panelFixture ? "stable-branch-head" : "rev-" + state.reads[key], panelBindingVersion: key === "/repo" ? undefined : "v" }
     },
     commitWorktree: async (_thread, message, files, options) => {
       state.writes.push({message, files, options})
@@ -52,10 +64,18 @@ window.api = {
 }
 function Harness() {
   const [revision, setRevision] = useState(0)
-  state.revoke = () => setRevision(n => n + 1)
+  const [overview, setOverview] = useState(false)
+  const [revoked, setRevoked] = useState(false)
+  state.revoke = () => { setRevoked(true); setRevision(n => n + 1) }
+  state.rebind = () => { state.card = "CARD-B"; setRevision(n => n + 1) }
+  const catalog = revoked ? [workspace] : window.panelFixture === "authorized" ? [external] : [workspace, external]
+  const picker = <GitPanelRepositoryPicker repositories={catalog} selected={overview ? null : external}
+    onOpen={() => {}} allSelected={overview} onSelectAll={() => setOverview(true)} onSelect={() => setOverview(false)} />
+  if (window.panelFixture && !overview) return picker
   return <GitMultiRepositoryCommitDialog threadId="t" workspacePath={null}
-    catalog={revision ? [workspace, untouched] : [workspace, external, untouched]} bindingRevision={revision}
-    initialDraft={{cardNumber:"CARD",commitMessage:"message",commitType:"fix",history:[]}}
+    catalog={window.panelFixture ? catalog : revision ? [workspace, untouched] : [workspace, external, untouched]} bindingRevision={revision}
+    panelPicker={window.panelFixture ? picker : undefined}
+    initialDraft={{cardNumber:window.panelFixture ? "" : "CARD",commitMessage:"message",commitType:"fix",history:[]}}
     onCommitted={() => { state.refreshes++ }} onClose={() => {}} />
 }
 createRoot(document.getElementById("root")).render(<Harness />)
@@ -158,6 +178,61 @@ createRoot(document.getElementById("root")).render(<Harness />)
       }
     }
     if (repetitions > 1) console.log("MANUAL_COMMIT_LAYOUT_10000", JSON.stringify(samples))
+    for (const fixture of ["mixed", "authorized"]) {
+      const page = await browser.newPage()
+      try {
+        await page.setContent('<main id="root"></main>')
+        await page.evaluate((mode) => {
+          Object.assign(window, { panelFixture: mode })
+        }, fixture)
+        await page.addScriptTag({ content: outputFiles[0].text })
+        await page.getByRole("button", { name: /^操作仓库/ }).click()
+        await page.getByRole("button", { name: "全部仓库", exact: true }).click()
+        const external = page.getByRole("group", { name: "仓库 /outside", exact: true })
+        await external.getByRole("checkbox", { name: "选择文件 same.txt" }).waitFor()
+        await page.evaluate("window.fixture.deferScan = true")
+        await page.getByRole("button", { name: "刷新", exact: true }).click()
+        await page.waitForFunction("!!window.fixture.finishScan")
+        await external.getByRole("checkbox", { name: "选择文件 same.txt" }).check()
+        await page.evaluate("window.fixture.notify()")
+        await page.waitForTimeout(300)
+        assert.equal(await page.evaluate("window.fixture.reads['/outside']"), 2)
+        assert(await external.getByRole("checkbox", { name: "选择文件 same.txt" }).isChecked())
+        await page.evaluate("window.fixture.deferScan = false; window.fixture.finishScan()")
+        await page.waitForFunction("window.fixture.reads['/outside'] >= 3")
+        await external.getByRole("checkbox", { name: "选择文件 appeared.txt" }).waitFor()
+        assert(await external.getByRole("checkbox", { name: "选择文件 same.txt" }).isChecked())
+        assert(
+          !(await external.getByRole("checkbox", { name: "选择文件 appeared.txt" }).isChecked())
+        )
+        await page.evaluate("window.fixture.rebind()")
+        await external.getByRole("checkbox", { name: "选择文件 same.txt" }).waitFor()
+        await page.getByRole("button", { name: "Commit", exact: true }).click()
+        await page.getByRole("dialog").getByText("CARD-B", { exact: true }).first().waitFor()
+        await page.keyboard.press("Escape")
+        await external.getByRole("button", { name: "查看 same.txt 的 diff" }).click()
+        await page.waitForFunction("!!window.fixture.finishDiff")
+        const request = await page.evaluate("window.fixture.diff")
+        assert.equal(request.options.worktreePath, "/outside")
+        assert.equal(request.options.panelBindingVersion, "v")
+        for (let index = 0; index < 3; index++) {
+          const before = await page.evaluate("window.fixture.reads['/outside']")
+          await page.evaluate("window.fixture.notify()")
+          await page.waitForFunction(`window.fixture.reads['/outside'] > ${Number(before)}`)
+        }
+        assert.equal(await page.evaluate("window.fixture.diffCount"), 1)
+        await page.evaluate("window.fixture.showDetail = true; window.fixture.finishDiff()")
+        await external.getByText("无文本差异", { exact: true }).waitFor()
+        await page.waitForFunction("window.fixture.diffCount === 2")
+        await page.evaluate("window.fixture.showDetail = false")
+        await page.evaluate("window.fixture.revoke()")
+        await external.waitFor({ state: "hidden" })
+        await page.evaluate("window.fixture.finishDiff()")
+        assert.equal(await page.getByText("stale detail from revoked repo").count(), 0)
+      } finally {
+        await page.close()
+      }
+    }
   } finally {
     await browser.close()
   }

@@ -181,6 +181,24 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(max(results[2], "commands")).toBeLessThanOrEqual(max(results[1], "commands") + 8)
   }, 240_000)
 
+  it("rejects an aggregate workspace diff after a same-SHA checkout or scope change", async () => {
+    const repo = mkdtempSync(path.join(container, "panel-detail-"))
+    git(repo, "init", "-q")
+    git(repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base")
+    writeFileSync(path.join(repo, "new.txt"), "visible change\n")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    await invoke("listGitPanelRepositories")
+    const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
+    const detail = () => invoke("getGitPanelFileDiff", {
+      filePath: "new.txt", options: { worktreePath: repo, panelRevision: preview.panelRevision }
+    })
+    expect((await detail()).file.diff).toContain("visible change")
+    git(repo, "checkout", "-qb", "same-commit")
+    expect(await detail()).toMatchObject({ success: false })
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: workspace } })
+    expect(await detail()).toMatchObject({ success: false })
+  })
+
   it("commits independent manual selections and rejects replay or a changed checkout", async () => {
     const work = mkdtempSync(path.join(container, "manual-work-"))
     const external = mkdtempSync(path.join(container, "manual-extra-"))
