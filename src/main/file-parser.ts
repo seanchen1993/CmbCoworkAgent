@@ -7,6 +7,7 @@ import {
   attachmentExtensions,
   attachmentFormatLabel,
   attachmentMimeTypes,
+  isSupportedAttachmentExtension,
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_CHAT_IMAGE_REFERENCES
@@ -28,8 +29,7 @@ export const MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
 const SUPPORTED_EXTENSIONS = new Set(attachmentExtensions)
 
 export function isSupportedFile(filePath: string): boolean {
-  const ext = path.extname(filePath).toLowerCase()
-  return SUPPORTED_EXTENSIONS.has(ext)
+  return isSupportedAttachmentExtension(path.extname(filePath))
 }
 
 export function getSupportedExtensions(): string[] {

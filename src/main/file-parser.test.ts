@@ -1,5 +1,6 @@
 import { MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
+import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { encode } from "iconv-lite"
 import AdmZip from "adm-zip"
@@ -8,6 +9,7 @@ import {
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_TEXT_LENGTH,
   getSupportedExtensions,
+  isSupportedFile,
   parseFileBytes
 } from "./file-parser"
 
@@ -49,6 +51,37 @@ describe("bounded attachment byte parser", () => {
     await expect(parseFileBytes("payload.exe", bytes("not executable"))).rejects.toThrow(
       /不支持的文件类型/
     )
+  })
+
+  it("matches supported attachment extensions consistently across POSIX and Windows paths", () => {
+    for (const supported of [
+      "report.txt",
+      "REPORT.DOCX",
+      "nested/dir/data.xlsx",
+      "C:\\Users\\demo\\notes.MD",
+      "dir/report.txt/",
+      "..txt"
+    ]) {
+      expect(isSupportedFile(supported)).toBe(true)
+    }
+    for (const unsupported of ["", ".", "..", ".txt", "dir/.txt", "dir.txt/file", "photo.png", "archive.zip"]) {
+      expect(isSupportedFile(unsupported)).toBe(false)
+    }
+  })
+
+  it("uses the host filename rules for backslashes in attachment names", () => {
+    expect(isSupportedFile("报告\\.txt")).toBe(process.platform !== "win32")
+    expect(isSupportedFile("报告.txt\\")).toBe(process.platform === "win32")
+  })
+
+  it("keeps startup bot-files and document image helpers decoupled from static xlsx imports", () => {
+    const botFilesSource = readFileSync(new URL("./ipc/bot-files.ts", import.meta.url), "utf8")
+    const documentImagesSource = readFileSync(
+      new URL("./document-attachment-images.ts", import.meta.url),
+      "utf8"
+    )
+    expect(botFilesSource).not.toMatch(/from\s+["']\.\.\/file-parser["']/)
+    expect(documentImagesSource).not.toMatch(/from\s+["']xlsx["']/)
   })
 
   it("rejects an Office archive whose declared expansion exceeds the hard budget", async () => {

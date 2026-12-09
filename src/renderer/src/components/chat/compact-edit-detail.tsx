@@ -43,8 +43,7 @@ function resolvedEditPath(review: TurnFileToolReviewResult | undefined): string 
     ("archivedPath" in review ? review.archivedPath : undefined)
 }
 
-const readCollapsedEditPatch = createTurnPatchReader()
-let pendingFileReview: Promise<unknown> = Promise.resolve()
+const pendingFileReviews = new Map<string, Promise<CompactFileReview | null>>()
 
 interface CompactFileReview {
   path?: string
@@ -54,9 +53,10 @@ interface CompactFileReview {
 export function readCompactFileReview(
   threadId: string, messageId: string, callId: string, replacement: SavedEditReplacement | undefined, signal: AbortSignal
 ) {
-  // Rows enter as the user expands or scrolls a group. Limit verification to one
-  // visible file call at a time and skip rows that have already left the viewport.
-  const lookup = pendingFileReview.then(async (): Promise<CompactFileReview | null> => {
+  // Serialize rows within each conversation. A stopping run may still be
+  // publishing an edit receipt after the user switches conversations.
+  const previous = pendingFileReviews.get(threadId) ?? Promise.resolve()
+  const lookup = previous.then(async (): Promise<CompactFileReview | null> => {
     if (signal.aborted) return null
     const review = await loadEdit(threadId, messageId, callId)
     if (signal.aborted || !review || typeof review !== "object") return null
@@ -68,14 +68,17 @@ export function readCompactFileReview(
     if (!before || before === after || before.length + after.length > MAX_COMPACT_EDIT_PATCH_LENGTH) return target
     const { file, turn } = review
     if (file.added === null || file.removed === null || file.added + file.removed > 4096) return target
-    const patch = await readCollapsedEditPatch(threadId, turn, file.id, signal, { messageId, callId }).catch(() => undefined)
+    const readPatch = createTurnPatchReader()
+    const patch = await readPatch(threadId, turn, file.id, signal, { messageId, callId }).catch(() => undefined)
     if (signal.aborted) return null
     if (!patch || patch.length > MAX_COMPACT_EDIT_PATCH_LENGTH) return target
     const match = matchSavedEditReplacement(savedPatchReviewRows(patch), replacement)
     return match ? { ...target, counts: { added: match.added, removed: match.removed } } : target
   }).catch(() => null)
-  pendingFileReview = lookup
-  return lookup
+  pendingFileReviews.set(threadId, lookup)
+  return lookup.finally(() => {
+    if (pendingFileReviews.get(threadId) === lookup) pendingFileReviews.delete(threadId)
+  })
 }
 
 interface CompactFilePreviewOptions {

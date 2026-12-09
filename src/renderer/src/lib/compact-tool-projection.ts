@@ -350,6 +350,7 @@ function project(
   const rememberedGroupKeyFor = input.reading?.readGroups().size ? input.reading.groupKeyFor : undefined
   const rememberedHistoryKeyFor = input.openHistoryKeys?.size ? input.reading?.historyKeyFor : undefined
   const windowsPaths = compactFilePlatform(input.workspacePath) === "win32"
+  const tailStart = input.gapIndex ?? 0
   const abnormalTurn = !input.isLoading && Boolean(input.interrupted || input.failed)
   const lastUserIndex = abnormalTurn ? messages.findLastIndex((message) => message.role === "user") : -1
   const lastAssistantIndex = abnormalTurn && input.interrupted
@@ -476,7 +477,7 @@ function project(
     // System notices end work groups, but a turn can own several groups.
     const outcome = !live && turnUser ? input.turnOutcomes?.get(turnUser) : undefined
     const abnormal = outcome === "interrupted" || outcome === "failed" ||
-      (abnormalTurn && head > lastUserIndex)
+      (abnormalTurn && head >= tailStart && head > lastUserIndex)
     const interrupted = outcome === "interrupted" || (abnormal && tail === lastAssistantIndex)
     if (!hasWork && !hasVisibleTools && firstBodyIndex !== undefined && turnUser && interrupted) {
       placeStoppedHistory({
@@ -683,7 +684,8 @@ function project(
       result.ownerByMessageId.set(row.id, i)
     }
   }
-  finishSection(true)
+  // Only treat the final section as the live tail when visible rows actually reach past any gap.
+  finishSection(input.gapIndex == null || last >= input.gapIndex)
   finishStoppedText()
   return result
 }
