@@ -18,7 +18,7 @@ const workspace = { path: "/repo", branch: "main", source: "workspace" }
 const external = { path: "/outside", branch: "review", source: "authorized" }
 const untouched = { path: "/untouched", branch: "main", source: "workspace" }
 const state = window.fixture = { writes: [], hold: false, fail: true, reads: {}, refreshes: 0 }
-const started = performance.now()
+let started = performance.now()
 const observer = new MutationObserver(() => {
   const rows = document.querySelectorAll('[role="group"][aria-label="仓库 /repo"] input[aria-label^="选择文件 "]')
   if (rows.length !== 50) return
@@ -70,7 +70,7 @@ function Harness() {
   state.rebind = () => { state.card = "CARD-B"; setRevision(n => n + 1) }
   const catalog = revoked ? [workspace] : window.panelFixture === "authorized" ? [external] : [workspace, external]
   const picker = <GitPanelRepositoryPicker repositories={catalog} selected={overview ? null : external}
-    onOpen={() => {}} allSelected={overview} onSelectAll={() => setOverview(true)} onSelect={() => setOverview(false)} />
+    onOpen={() => {}} allSelected={overview} onSelectAll={() => { started = performance.now(); setOverview(true) }} onSelect={() => setOverview(false)} />
   if (window.panelFixture && !overview) return picker
   return <GitMultiRepositoryCommitDialog threadId="t" workspacePath={null}
     catalog={window.panelFixture ? catalog : revision ? [workspace, untouched] : [workspace, external, untouched]} bindingRevision={revision}
@@ -178,16 +178,25 @@ createRoot(document.getElementById("root")).render(<Harness />)
       }
     }
     if (repetitions > 1) console.log("MANUAL_COMMIT_LAYOUT_10000", JSON.stringify(samples))
-    for (const fixture of ["mixed", "authorized"]) {
+    const panelSamples: number[] = []
+    for (const fixture of [...Array<string>(repetitions).fill("mixed"), "authorized"]) {
       const page = await browser.newPage()
       try {
         await page.setContent('<main id="root"></main>')
+        if (process.env.CMB_GIT_PANEL_BENCH_CSS)
+          await page.addStyleTag({ path: process.env.CMB_GIT_PANEL_BENCH_CSS })
         await page.evaluate((mode) => {
           Object.assign(window, { panelFixture: mode })
         }, fixture)
         await page.addScriptTag({ content: outputFiles[0].text })
         await page.getByRole("button", { name: /^操作仓库/ }).click()
         await page.getByRole("button", { name: "全部仓库", exact: true }).click()
+        if (fixture === "mixed") {
+          await page.waitForFunction("Number.isFinite(window.fixture.firstLayoutMs)")
+          panelSamples.push(await page.evaluate("window.fixture.firstLayoutMs"))
+          const workspace = page.getByRole("group", { name: "仓库 /repo", exact: true })
+          assert.equal(await workspace.getByRole("checkbox", { name: /^选择文件 / }).count(), 50)
+        }
         const external = page.getByRole("group", { name: "仓库 /outside", exact: true })
         await external.getByRole("checkbox", { name: "选择文件 same.txt" }).waitFor()
         await page.evaluate("window.fixture.deferScan = true")
@@ -222,17 +231,21 @@ createRoot(document.getElementById("root")).render(<Harness />)
         }
         assert.equal(await page.evaluate("window.fixture.diffCount"), 1)
         await page.evaluate("window.fixture.showDetail = true; window.fixture.finishDiff()")
-        await external.getByText("无文本差异", { exact: true }).waitFor()
+        const preview = page.getByRole("region", { name: "文件差异预览", exact: true })
+        await preview.getByText("无文本差异", { exact: true }).waitFor()
+        assert.equal(await external.getByText("无文本差异", { exact: true }).count(), 0)
         await page.waitForFunction("window.fixture.diffCount === 2")
         await page.evaluate("window.fixture.showDetail = false")
         await page.evaluate("window.fixture.revoke()")
         await external.waitFor({ state: "hidden" })
+        await preview.getByText("查看文件变更", { exact: true }).waitFor()
         await page.evaluate("window.fixture.finishDiff()")
         assert.equal(await page.getByText("stale detail from revoked repo").count(), 0)
       } finally {
         await page.close()
       }
     }
+    if (repetitions > 1) console.log("ALL_REPOSITORIES_LAYOUT_10000", JSON.stringify(panelSamples))
   } finally {
     await browser.close()
   }

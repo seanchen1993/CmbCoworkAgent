@@ -313,13 +313,51 @@ async function verifyAuthorizedPanel(
     page.getByRole("button", { name: `查看 ${path} 的 diff`, exact: true })
   await page.getByRole("dialog").getByRole("button", { name: "全部仓库", exact: true }).click()
   const group = (path: string) => page.getByRole("group", { name: `仓库 ${path}`, exact: true })
+  const divider = page.getByRole("separator", { name: "调整面板宽度" }).last()
+  const initial = await divider.boundingBox()
+  if (!initial) throw new Error("Git 面板宽度调节器不可见")
+  const resize = async (targetX: number) => {
+    const box = await divider.boundingBox()
+    if (!box) throw new Error("Git 面板宽度调节器不可见")
+    const y = box.y + box.height / 2
+    await page.mouse.move(box.x + box.width / 2, y)
+    await page.mouse.down()
+    try {
+      await page.mouse.move(targetX, y, { steps: 10 })
+    } finally {
+      await page.mouse.up()
+    }
+  }
+  const list = page.getByRole("region", { name: "变更文件列表", exact: true })
+  const preview = page.getByRole("region", { name: "文件差异预览", exact: true })
+  const verifyColumns = async () => {
+    const [left, right] = await Promise.all([list.boundingBox(), preview.boundingBox()])
+    assert(left && right && left.width > 0 && right.width > 0 &&
+      Math.abs(left.y - right.y) < 2 && Math.abs(left.x + left.width - right.x) < 2 &&
+      Math.abs(left.height - right.height) < 2, "文件列表和差异预览左右并排且等高")
+  }
+  await preview.getByText("查看文件变更", { exact: true }).waitFor()
+  await verifyColumns()
   await group(mainRepository).getByRole("button", { name: "查看 tracked.txt 的 diff" }).click()
-  await group(mainRepository).getByText("pending in main checkout", { exact: true }).waitFor()
+  await preview.getByText("pending in main checkout", { exact: true }).waitFor()
   await group(external).getByRole("button", { name: "查看 tracked.txt 的 diff" }).click()
-  await group(external).getByText("reviewed external change", { exact: true }).waitFor()
+  await preview.getByText("reviewed external change", { exact: true }).waitFor()
   await group(linkedWorktree).getByRole("checkbox", { name: "选择文件 linked-only.txt" }).waitFor()
   await group(external).getByRole("checkbox", { name: "选择文件 tracked.txt" }).check()
+  await preview.getByText("pending in main checkout", { exact: true }).waitFor({ state: "hidden" })
+  const statusButton = group(external).getByRole("button", { name: "查看 external-only.txt 的 diff" })
+  const statusDescription = await statusButton.getAttribute("aria-description")
+  assert(statusDescription?.includes("暂存区新增") && statusDescription.includes("工作区修改"),
+    "全部仓库在打开文件前提供完整复合状态")
+  assert((await statusButton.getAttribute("title"))?.includes(statusDescription),
+    "全部仓库支持悬停查看完整复合状态")
+  await statusButton.getByText("AM", { exact: true }).waitFor()
+  await resize(initial.x - 350)
+  await statusButton.getByText("新增/修改", { exact: true }).waitFor()
+  await verifyColumns()
   await page.screenshot({ path: join(SCREENSHOT_DIR, "git-panel-all-repositories.png") })
+  await resize(initial.x + initial.width / 2)
+  await verifyColumns()
   await page.getByRole("button", { name: "Commit", exact: true }).click()
   const batch = page.getByRole("dialog", { name: "全部仓库提交" })
   const checked = (repo: string) => batch.getByRole("group", { name: `仓库 ${repo}`, exact: true })
@@ -376,21 +414,6 @@ async function verifyAuthorizedPanel(
     "复合状态在打开 diff 前显示暂存区信息")
   assert(description?.includes("工作区修改"),
     "复合状态在打开 diff 前显示工作区信息")
-  const divider = page.getByRole("separator", { name: "调整面板宽度" }).last()
-  const initial = await divider.boundingBox()
-  if (!initial) throw new Error("Git 面板宽度调节器不可见")
-  const resize = async (targetX: number) => {
-    const box = await divider.boundingBox()
-    if (!box) throw new Error("Git 面板宽度调节器不可见")
-    const y = box.y + box.height / 2
-    await page.mouse.move(box.x + box.width / 2, y)
-    await page.mouse.down()
-    try {
-      await page.mouse.move(targetX, y, { steps: 10 })
-    } finally {
-      await page.mouse.up()
-    }
-  }
   await resize(initial.x - 350)
   await fullLabel.waitFor()
   await compactLabel.waitFor({ state: "hidden" })
