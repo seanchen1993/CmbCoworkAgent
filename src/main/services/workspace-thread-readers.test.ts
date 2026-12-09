@@ -21,13 +21,13 @@ class ReaderWorker extends EventEmitter {
   unref = vi.fn()
   terminate = vi.fn(async () => 0)
 
-  readonly releaseDatabase = vi.fn()
+  readonly shrinkDatabase = vi.fn()
 
   postMessage(request: { type: string; requestId: number }): void {
     if (request.type === "shutdown") {
       this.emit("message", { type: "shutdown-complete" })
-    } else if (request.type === "release-database") {
-      this.releaseDatabase()
+    } else if (request.type === "shrink-database") {
+      this.shrinkDatabase()
     } else if (request.type === "read-list-page") {
       this.emit("message", {
         ok: true, requestId: request.requestId, type: "read-list-page-result",
@@ -116,7 +116,7 @@ it("closes both retained readers immediately during workbench shutdown", async (
 })
 
 it.each(["hidden", "minimized"])(
-  "releases each idle database once while %s and reuses the reader on either side of restore",
+  "shrinks each idle database once while %s and reuses the reader on either side of restore",
   async (visibility) => {
     let background = true
     let bound = true
@@ -133,17 +133,17 @@ it.each(["hidden", "minimized"])(
     await readThreadSummaryPageInWorker({}, 1)
     await readThreadMessagesPageInWorker("selected", {}, 2)
     await vi.advanceTimersByTimeAsync(180_001)
-    expect(metadata.releaseDatabase).toHaveBeenCalledOnce()
-    expect(messages.releaseDatabase).toHaveBeenCalledOnce()
+    expect(metadata.shrinkDatabase).toHaveBeenCalledOnce()
+    expect(messages.shrinkDatabase).toHaveBeenCalledOnce()
 
     await readThreadSummaryPageInWorker({}, 2)
     await vi.advanceTimersByTimeAsync(60_001)
-    expect(metadata.releaseDatabase).toHaveBeenCalledTimes(2)
-    expect(messages.releaseDatabase).toHaveBeenCalledOnce()
+    expect(metadata.shrinkDatabase).toHaveBeenCalledTimes(2)
+    expect(messages.shrinkDatabase).toHaveBeenCalledOnce()
     background = false
     await readThreadMessagesPageInWorker("selected", {}, 1)
     await vi.advanceTimersByTimeAsync(60_001)
-    expect(messages.releaseDatabase).toHaveBeenCalledOnce()
+    expect(messages.shrinkDatabase).toHaveBeenCalledOnce()
     expect(factories.metadata).toHaveBeenCalledOnce()
     expect(factories.messages).toHaveBeenCalledOnce()
     expect(metadata.terminate).not.toHaveBeenCalled()
@@ -157,7 +157,7 @@ it.each(["hidden", "minimized"])(
   }
 )
 
-it("waits until in-flight reads have settled before releasing hidden databases", async () => {
+it("waits until in-flight reads have settled before shrinking hidden databases", async () => {
   configureWorkspaceThreadReaders(() => ({
     isVisible: () => false, isMinimized: () => false, isDestroyed: () => false
   }), () => true)
@@ -175,11 +175,11 @@ it("waits until in-flight reads have settled before releasing hidden databases",
   const reads = Promise.all([readThreadSummaryPageInWorker(), readThreadMessagesPageInWorker("a")])
   await vi.advanceTimersByTimeAsync(120_000)
   expect(responses).toHaveLength(2)
-  for (const worker of workers) expect(worker.releaseDatabase).not.toHaveBeenCalled()
+  for (const worker of workers) expect(worker.shrinkDatabase).not.toHaveBeenCalled()
   for (const respond of responses) respond()
   await reads
   await vi.advanceTimersByTimeAsync(60_001)
-  for (const worker of workers) expect(worker.releaseDatabase).toHaveBeenCalledOnce()
+  for (const worker of workers) expect(worker.shrinkDatabase).toHaveBeenCalledOnce()
   await Promise.all([closeThreadMetadataHydrationWorker(), closeThreadMessageHydrationWorker()])
   for (const worker of workers) expect(worker.terminate).toHaveBeenCalledOnce()
 })
@@ -189,7 +189,7 @@ it("retires a reader with a broken control port and reopens on the next read", a
     isVisible: () => false, isMinimized: () => false, isDestroyed: () => false
   }), () => true)
   const broken = new ReaderWorker()
-  broken.releaseDatabase.mockImplementation(() => { throw new Error("closed port") })
+  broken.shrinkDatabase.mockImplementation(() => { throw new Error("closed port") })
   const replacement = new ReaderWorker()
   factories.metadata.mockReturnValueOnce(broken).mockReturnValueOnce(replacement)
   await readThreadSummaryPageInWorker()
@@ -197,7 +197,7 @@ it("retires a reader with a broken control port and reopens on the next read", a
   expect(broken.terminate).toHaveBeenCalledOnce()
   await readThreadSummaryPageInWorker()
   await vi.advanceTimersByTimeAsync(60_001)
-  expect(replacement.releaseDatabase).toHaveBeenCalledOnce()
+  expect(replacement.shrinkDatabase).toHaveBeenCalledOnce()
   expect(replacement.terminate).not.toHaveBeenCalled()
   expect(factories.metadata).toHaveBeenCalledTimes(2)
 })

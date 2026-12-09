@@ -1,3 +1,4 @@
+import { ThreadReaderDatabase } from "../db/thread-reader-database"
 import { parentPort } from "node:worker_threads"
 import type {
   ThreadMessageHydrationWorkerRequest,
@@ -5,7 +6,6 @@ import type {
 } from "./protocol"
 import { THREAD_MESSAGE_HYDRATION_CANCELLED } from "./protocol"
 import {
-  openThreadMessageHydrationDatabase,
   readThreadMessagesPage,
   ThreadMessageHydrationCancelledError
 } from "./page-reader"
@@ -15,23 +15,7 @@ if (!workerPort) {
   throw new Error("Thread message hydration worker requires a parent port")
 }
 
-let databasePath: string | null = null
-let database: ReturnType<typeof openThreadMessageHydrationDatabase> | null = null
-
-function closeDatabase(): void {
-  if (!database) return
-  database.close()
-  database = null
-  databasePath = null
-}
-
-function getDatabase(path: string): ReturnType<typeof openThreadMessageHydrationDatabase> {
-  if (database && databasePath === path) return database
-  closeDatabase()
-  database = openThreadMessageHydrationDatabase(path)
-  databasePath = path
-  return database
-}
+const database = new ThreadReaderDatabase()
 
 function errorResponse(
   requestId: number,
@@ -54,12 +38,12 @@ function errorResponse(
 }
 
 workerPort.on("message", (request: ThreadMessageHydrationWorkerRequest) => {
-  if (request.type === "release-database") {
-    closeDatabase()
+  if (request.type === "shrink-database") {
+    database.shrink()
     return
   }
   if (request.type === "shutdown") {
-    closeDatabase()
+    database.close()
     workerPort.postMessage({
       type: "shutdown-complete"
     } satisfies ThreadMessageHydrationWorkerResponse)
@@ -67,7 +51,7 @@ workerPort.on("message", (request: ThreadMessageHydrationWorkerRequest) => {
   }
 
   try {
-    const result = readThreadMessagesPage(getDatabase(request.databasePath), request)
+    const result = readThreadMessagesPage(database.get(request.databasePath), request)
     workerPort.postMessage({
       type: "read-page-result",
       requestId: request.requestId,

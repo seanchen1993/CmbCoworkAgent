@@ -1,5 +1,5 @@
 import { join } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import type { DatabaseSync } from "node:sqlite"
 import { decodeTranscriptRecoveryIntegrity } from "../../shared/transcript-recovery-integrity"
 import { hasPendingLegacyMessageTimes } from "../checkpointer/legacy-message-times"
 import { readLegacyReplayCheckpoint, readLegacyReplayCheckpointAncestors } from "../checkpointer/runtime-projection-store"
@@ -959,15 +959,7 @@ function legacySourceNeedsVerification(
   }
 }
 
-export function openThreadMessageHydrationDatabase(databasePath: string): DatabaseSync {
-  const database = new DatabaseSync(databasePath, {
-    readOnly: true,
-    enableForeignKeyConstraints: false,
-    timeout: 1_000
-  })
-  database.exec("PRAGMA query_only = ON")
-  return database
-}
+export { openThreadMessageHydrationDatabase } from "../db/thread-reader-database"
 
 function readResidentOrdinals(
   database: DatabaseSync, threadId: string, ids: readonly string[], byteBudget: number

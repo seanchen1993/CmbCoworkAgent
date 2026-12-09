@@ -5,7 +5,7 @@ type WorkbenchWindow = Pick<BrowserWindow, "isDestroyed" | "isVisible" | "isMini
 type IdleReaderState = "unbound" | "visible" | "hidden"
 
 let getIdleState: (() => IdleReaderState) | undefined
-const releasedDatabases = new WeakSet<Worker>()
+const idleReaders = new WeakSet<Worker>()
 
 export function configureWorkspaceThreadReaders(
   getWindow: () => WorkbenchWindow | null,
@@ -23,17 +23,16 @@ export function configureWorkspaceThreadReaders(
 export function retainIdleWorkspaceThreadReader(worker: Worker): boolean {
   const state = getIdleState?.()
   if (!state || state === "unbound") return false
-  if (state === "hidden" && !releasedDatabases.has(worker)) {
-    // The reader releases SQLite pages and handles, retaining only its loaded code.
-    // Reads and release travel on the same port. The next read reopens its own path.
+  if (state === "hidden" && !idleReaders.has(worker)) {
+    // Idle maintenance travels on the same port as reads. Send once per idle period.
     try {
-      worker.postMessage({ type: "release-database" })
+      worker.postMessage({ type: "shrink-database" })
     } catch {
       // A broken port cannot serve the next read. Let the owner retire it now.
       return false
     }
-    releasedDatabases.add(worker)
-    worker.once("message", () => releasedDatabases.delete(worker))
+    idleReaders.add(worker)
+    worker.once("message", () => idleReaders.delete(worker))
   }
   return true
 }

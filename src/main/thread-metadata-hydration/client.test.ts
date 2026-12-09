@@ -95,7 +95,7 @@ function clientFor(path: string): ThreadMetadataHydrationClient {
 }
 
 describe("ThreadMetadataHydrationClient", () => {
-  it("releases its SQLite handle while idle and reads new commits and database paths on reuse", async () => {
+  it("reads WAL commits and the requested database after shrinking its idle cache", async () => {
     const { path, database } = fixture()
     const other = fixture()
     let selectedPath = path
@@ -107,16 +107,13 @@ describe("ThreadMetadataHydrationClient", () => {
       expect((await client.readListPage()).threads).toHaveLength(0)
       database.exec("PRAGMA busy_timeout = 0")
       expect(() => database.exec("PRAGMA journal_mode = DELETE")).toThrow(/locked|busy/i)
-      worker.postMessage({ type: "release-database" })
-      // SQLite can leave WAL mode only after the reader has released its connection.
-      await vi.waitFor(() => database.exec("PRAGMA journal_mode = DELETE"))
-      database.exec("PRAGMA journal_mode = WAL")
+      worker.postMessage({ type: "shrink-database" })
       database.prepare(
         "INSERT INTO threads (thread_id, created_at, updated_at, metadata, status, title) " +
         "VALUES ('new', 1, 2, '{}', 'idle', 'new')"
       ).run()
       expect((await client.readListPage()).threads).toHaveLength(1)
-      worker.postMessage({ type: "release-database" })
+      worker.postMessage({ type: "shrink-database" })
       selectedPath = other.path
       expect((await client.readListPage()).threads).toHaveLength(0)
       expect(factory).toHaveBeenCalledOnce()

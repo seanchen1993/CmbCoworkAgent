@@ -46,7 +46,7 @@ export interface ThreadMessageHydrationShutdownRequest {
 }
 
 export type ThreadMessageHydrationWorkerRequest =
-  | { type: "release-database" }
+  | { type: "shrink-database" }
   | ThreadMessageHydrationReadRequest
   | ThreadMessageHydrationShutdownRequest
 

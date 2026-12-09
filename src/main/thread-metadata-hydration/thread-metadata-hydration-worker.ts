@@ -1,5 +1,5 @@
+import { ThreadReaderDatabase } from "../db/thread-reader-database"
 import { parentPort } from "node:worker_threads"
-import { openThreadMessageHydrationDatabase } from "../thread-message-hydration/page-reader"
 import type {
   ThreadMetadataHydrationWorkerRequest,
   ThreadMetadataHydrationWorkerResponse
@@ -21,25 +21,10 @@ import {
 const workerPort = parentPort
 if (!workerPort) throw new Error("Thread metadata hydration worker requires a parent port")
 
-let databasePath: string | null = null
-let database: ReturnType<typeof openThreadMessageHydrationDatabase> | null = null
-
-function closeDatabase(): void {
-  database?.close()
-  database = null
-  databasePath = null
-}
-
-function getDatabase(path: string): ReturnType<typeof openThreadMessageHydrationDatabase> {
-  if (database && databasePath === path) return database
-  closeDatabase()
-  database = openThreadMessageHydrationDatabase(path)
-  databasePath = path
-  return database
-}
+const database = new ThreadReaderDatabase()
 
 function failure(
-  request: Exclude<ThreadMetadataHydrationWorkerRequest, { type: "shutdown" | "release-database" }>,
+  request: Exclude<ThreadMetadataHydrationWorkerRequest, { type: "shutdown" | "shrink-database" }>,
   error: unknown
 ): ThreadMetadataHydrationWorkerResponse {
   const normalized = error instanceof Error ? error : new Error(String(error))
@@ -70,12 +55,12 @@ function failure(
 }
 
 workerPort.on("message", (request: ThreadMetadataHydrationWorkerRequest) => {
-  if (request.type === "release-database") {
-    closeDatabase()
+  if (request.type === "shrink-database") {
+    database.shrink()
     return
   }
   if (request.type === "shutdown") {
-    closeDatabase()
+    database.close()
     workerPort.postMessage({
       type: "shutdown-complete"
     } satisfies ThreadMetadataHydrationWorkerResponse)
@@ -83,7 +68,7 @@ workerPort.on("message", (request: ThreadMetadataHydrationWorkerRequest) => {
   }
 
   try {
-    const db = getDatabase(request.databasePath)
+    const db = database.get(request.databasePath)
     if (request.type === "read-thread") {
       const result = readThreadHydrationProjection(db, request)
       if (
