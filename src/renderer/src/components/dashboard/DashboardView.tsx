@@ -93,6 +93,7 @@ import { ModelPanel } from "./panels/ModelPanel"
 import { UserPanel } from "./panels/UserPanel"
 import { ProductivityPanel } from "./panels/ProductivityPanel"
 import { AdvancedFeaturesPanel } from "./panels/AdvancedFeaturesPanel"
+import { threadCategoryLabels } from "../../../../shared/dashboard-thread-trace-scope"
 import { TraceExplorer, TraceHistoryDialog, TraceTriggerScopeToggle } from "./TraceHistoryDialog"
 import { CommitDetailsDialog } from "./CommitDetailsDialog"
 import { UncommittedCodeDialog } from "./UncommittedCodeDialog"
@@ -1145,7 +1146,13 @@ function UserDetailPage({
       : `Trace 记录（第 ${tracePage} 页）`
   const traceSubtitle =
     traceViewMode === "thread"
-      ? `共 ${formatNumber(total)} 个会话，选择记录定位到对话`
+      ? [
+          `共 ${formatNumber(total)} 个会话`,
+          ...Object.entries(threadCategoryLabels).map(([key, label]) => {
+            const count = data?.threadCategories?.counts[key as keyof typeof threadCategoryLabels]
+            return count === undefined ? "" : `${label} ${formatNumber(count)}`
+          }).filter(Boolean)
+        ].join(" · ")
       : `共 ${formatNumber(total)} 条，选择记录定位到对话`
 
   return (
@@ -1334,6 +1341,7 @@ function UserDetailPage({
       <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
         <TraceExplorer
           traces={data?.traces ?? []}
+          threadCategories={data?.threadCategories?.byThread}
           loading={loading}
           error={error}
           onRetry={onRetry}
@@ -4085,7 +4093,6 @@ function DashboardContent({
               ["普通对话", overview.conversationRounds.ordinary],
               ["项目模式", overview.conversationRounds.project],
               ["非项目 Bot 对话", overview.conversationRounds.botChat],
-              ["未归类", overview.conversationRounds.unknown],
               ["其中 Bot 处理", overview.conversationRounds.bot],
               ["其中项目 Feature", overview.conversationRounds.feature],
               ["其中 Bot 处理的项目 Feature", overview.conversationRounds.botFeature]

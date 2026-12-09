@@ -34,36 +34,6 @@ import {
 import type { OverviewData } from "../use-dashboard"
 import { DrilldownArrow } from "../DrilldownArrow"
 
-function ConversationRoundSummary({ rounds }: { rounds: NonNullable<OverviewData["conversationRounds"]> }) {
-  const modes = [
-    ["普通对话", rounds.ordinary],
-    ["项目模式", rounds.project],
-    ["非项目 Bot 对话", rounds.botChat],
-    ["未归类", rounds.unknown]
-  ] as const
-  return (
-    <section className="rounded-xl border border-border bg-card px-4 py-3" aria-label="对话轮次分布">
-      <div className="flex items-baseline gap-2">
-        <h3 className="text-sm font-semibold">对话总轮次</h3>
-        <strong className="text-lg tabular-nums">{rounds.total.toLocaleString()}</strong>
-        <InfoHint content={<p className="max-w-xs">按主动触发的主对话轮次统计。Bot 执行项目任务归入项目模式。缺少模式信息的历史轮次归入未归类。</p>} />
-      </div>
-      <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-        {modes.map(([label, count]) => (
-          <div key={label}>
-            <dt className="text-muted-foreground">{label}</dt>
-            <dd className="mt-1 font-medium tabular-nums">{count.toLocaleString()}</dd>
-          </div>
-        ))}
-      </dl>
-      <details className="mt-3 border-t border-border pt-2 text-xs">
-        <summary className="cursor-pointer text-muted-foreground">其中 Bot 处理 {rounds.bot.toLocaleString()} 轮</summary>
-        <p className="mt-2">项目 Feature 共 {rounds.feature.toLocaleString()} 轮，其中 Bot 处理 {rounds.botFeature.toLocaleString()} 轮。</p>
-      </details>
-    </section>
-  )
-}
-
 function StatCard({
   icon: Icon,
   label,
@@ -292,7 +262,6 @@ export function OverviewPanel({
         />
       </div>
 
-      {data.conversationRounds && <ConversationRoundSummary rounds={data.conversationRounds} />}
 
       {/* Skill & Tool Top rankings */}
       <div className="grid grid-cols-2 gap-3">

@@ -308,6 +308,8 @@ import {
 import { projectDashboardEsResponse } from "../services/dashboard-view-model-projection"
 import {
   buildThreadListPreviewBody,
+  createPersonalThreadPager,
+  indexPersonalThreads,
   MAX_THREAD_LIST_BUCKETS,
   orderThreadListPreviewHits,
   collectPagedThreadTraces,
@@ -1145,6 +1147,7 @@ interface DashboardAwardTeamBenchmarkRow {
 }
 
 interface DashboardUserDetail {
+  threadCategories?: import("../../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -4605,12 +4608,14 @@ async function fetchThreadListPreviewTraces(
   threadIds: string[],
   baseFilter: unknown[],
   accessFilter: Record<string, unknown> | null,
-  recentFirst = false
+  recentFirst = false,
+  includesLegacy = false
 ): Promise<DashboardTraceDetail[]> {
   if (threadIds.length === 0) return []
   const body = buildThreadListPreviewBody({
     threadIds,
     recentFirst,
+    includesLegacy,
     baseFilter,
     accessFilter,
     sourceIncludes: dashboardTraceSummarySourceIncludes()
@@ -4621,6 +4626,8 @@ async function fetchThreadListPreviewTraces(
     normalizeTraceDetail(hit as EsSearchHit, { preview: true })
   )
 }
+
+const fetchPersonalThreadPage = createPersonalThreadPager()
 
 async function fetchUserDetail(
   sapId: string,
@@ -4634,7 +4641,7 @@ async function fetchUserDetail(
   if (!normalizedSapId) throw new Error("sapId is required")
   const traceViewMode = normalizeTraceViewMode(options?.viewMode ?? options?.mode)
   const tracePageSize = clampLimit(options?.tracePageSize ?? options?.traceLimit, 10, 50)
-  const tracePage = clampLimit(options?.tracePage, 1, 1000)
+  const tracePage = clampLimit(options?.tracePage, 1, traceViewMode === "thread" ? Number.MAX_SAFE_INTEGER : 1000)
   const triggerScope = normalizeTraceTriggerScope(options?.triggerScope)
   // 统计指标（顶层聚合）按该用户全量计算，不做组织级权限过滤；
   // 组织级权限作用于返回的会话/trace 明细（thread 模式经 thread_list 的 filter 聚合，
@@ -4672,20 +4679,14 @@ async function fetchUserDetail(
   }
 
   // 列表：
-  // - thread 视图：按会话分页，每页返回若干「完整会话」（与技能页共用 threadListAgg）。
+  // - thread 视图：分页和分类共用权限范围内的会话分组。
   // - trace 视图：按 trace 时间（startedAt 倒序）直接分页，一条 trace 一行。
   const body =
     traceViewMode === "thread"
       ? {
           size: 0,
           query: { bool: { filter: baseFilter } },
-          aggs: {
-            ...statsAggs,
-            thread_list: {
-              filter: traceAccessFilter ?? { match_all: {} },
-              aggs: threadListKeysAgg(threadListBucketsNeeded(tracePage, tracePageSize))
-            }
-          }
+          aggs: statsAggs
         }
       : {
           // trace 视图：按 trace 时间（startedAt 倒序）直接分页，一条 trace 一行。
@@ -4701,11 +4702,16 @@ async function fetchUserDetail(
           _source: { includes: triggerScope === "bot" ? dashboardTraceSummarySourceIncludes() : dashboardTraceSourceIncludes() }
         }
 
-  const [raw, codeStatsBySapId] = await Promise.all([
+  const [raw, codeStatsBySapId, threadPage] = await Promise.all([
     esQuery(getEsIndex("trace"), body) as Promise<EsSearchResponse>,
     fetchUserListCodeStats([normalizedSapId], range, null, {
       projectMode: options?.projectMode
-    })
+    }),
+    traceViewMode === "thread" ? fetchPersonalThreadPage(
+      JSON.stringify([getEsNodes(), getEsIndex("trace")]),
+      [...baseFilter, ...(traceAccessFilter ? [traceAccessFilter] : [])], tracePage, tracePageSize,
+      request => esQuery(getEsIndex("trace"), request)
+    ) : undefined
   ])
   const rawRecord = asRecord(raw)
   const aggs = asRecord(rawRecord.aggregations)
@@ -4724,11 +4730,11 @@ async function fetchUserDetail(
   // thread → 会话数；trace → 受权限过滤的 trace 总数（post_filter 后的 hits.total）。
   let traces: DashboardTraceDetail[]
   let total: number
-  if (traceViewMode === "thread") {
-    // 阶段 1 的会话 id 与统计聚合同批返回；阶段 2 只为当页会话补预览 trace。
-    const parsed = parseThreadListKeys(asRecord(aggs.thread_list), tracePage, tracePageSize)
-    traces = await fetchThreadListPreviewTraces(parsed.threadIds, baseFilter, traceAccessFilter, triggerScope === "bot")
-    total = parsed.totalThreads
+  if (threadPage) {
+    traces = await fetchThreadListPreviewTraces(
+      threadPage.threadIds, baseFilter, traceAccessFilter, triggerScope === "bot", threadPage.includesLegacy
+    )
+    total = threadPage.total
   } else {
     const hits = raw.hits?.hits ?? []
     traces = hits.map((hit) => normalizeTraceDetail(hit, { preview: triggerScope === "bot" }))
@@ -4762,6 +4768,7 @@ async function fetchUserDetail(
       "outcome"
     ) as DashboardUserDetail["byOutcome"],
     traces,
+    ...(threadPage && { threadCategories: threadPage.threadCategories }),
     tracePage,
     tracePageSize,
     total,
@@ -8338,7 +8345,7 @@ function makeMockOverview(range: TimeRange, opts?: OrgFilterOptions): unknown {
       aggregations: {
         total_calls: { value: 1247 },
         conversation_rounds: {
-          doc_count: 980, ordinary: { doc_count: 460 }, project: { doc_count: 320 },
+          doc_count: 980, ordinary: { doc_count: 510 }, project: { doc_count: 320 },
           bot_chat: { doc_count: 150 }, bot: { doc_count: 220 },
           feature: { doc_count: 280 }, bot_feature: { doc_count: 65 }
         },
@@ -9298,7 +9305,7 @@ function makeMockUserDetail(
   const user = makeMockDashboardUser(Number.isFinite(index) ? index : 0)
   const traceViewMode = normalizeTraceViewMode(options?.viewMode ?? options?.mode)
   const tracePageSize = clampLimit(options?.tracePageSize ?? options?.traceLimit, 10, 50)
-  const tracePage = clampLimit(options?.tracePage, 1, 1000)
+  const tracePage = clampLimit(options?.tracePage, 1, traceViewMode === "thread" ? Number.MAX_SAFE_INTEGER : 1000)
   const baseTraces = makeMockSkillRecentTraces("代码审查", range, 10)
   const baseTraceGroups = groupMockTraceDetailsByThread(baseTraces)
   // 列表按会话（thread）分页：每页 tracePageSize 个完整会话，每个会话内含若干 trace。
@@ -9309,10 +9316,20 @@ function makeMockUserDetail(
   )
   let traces: DashboardTraceDetail[]
   let total: number
+  let threadCategories: DashboardUserDetail["threadCategories"]
   if (options?.triggerScope === "bot") {
     const page = mockBotPage({ sapId, range, scope: options.projectMode ? "project" : "platform", triggerScope: "bot" }, traceViewMode, tracePage, tracePageSize)
     traces = page.traces
     total = page.total
+    if (traceViewMode === "thread") {
+      const groups = groupMockTraceDetailsByThread(mockBotTraces({
+        sapId, range, scope: options.projectMode ? "project" : "platform", triggerScope: "bot"
+      }))
+      threadCategories = indexPersonalThreads(groups.map(g => ({
+        id: g.threadId, latest: Date.parse(g.latestStartedAt),
+        bot: true, project: Boolean(options.projectMode)
+      }))).page(1, groups.length).threadCategories
+    }
   } else if (traceViewMode === "trace") {
     // trace 视图：按时间倒序的扁平 trace 分页。
     total = user.count
@@ -9335,6 +9352,15 @@ function makeMockUserDetail(
     )
   } else {
     total = totalThreads
+    const groups = Array.from({ length: totalThreads }, (_, i) => {
+      const source = baseTraceGroups[i % baseTraceGroups.length]
+      return {
+        id: `mock-thread-${sapId}-${i}-${source.threadId}`, latest: -i,
+        project: Boolean(options?.projectMode || source.traces.some(t => t.harnessProjectId || t.harnessFeatureSlug)),
+        bot: source.traces.some(t => Boolean(t.botId))
+      }
+    })
+    threadCategories = indexPersonalThreads(groups).page(tracePage, tracePageSize).threadCategories
     const startThread = (tracePage - 1) * tracePageSize
     const threadCountThisPage = Math.max(0, Math.min(tracePageSize, totalThreads - startThread))
     traces = Array.from({ length: threadCountThisPage }).flatMap((_, threadIndex) => {
@@ -9382,6 +9408,7 @@ function makeMockUserDetail(
       { outcome: "error", count: Math.floor(user.count * 0.1) },
       { outcome: "cancelled", count: Math.max(0, user.count - Math.floor(user.count * 0.96)) }
     ],
+    threadCategories,
     traces,
     tracePage,
     tracePageSize,

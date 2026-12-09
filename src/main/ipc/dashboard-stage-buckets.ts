@@ -87,16 +87,17 @@ export function conversationRoundsAggregation() {
   const bot = { exists: { field: "botId" } }
   const project = { bool: { should: [
     { term: { conversationMode: "project" } },
-    { exists: { field: "harnessProjectId" } }
+    { exists: { field: "harnessProjectId" } },
+    { exists: { field: "harnessFeatureSlug" } }
   ], minimum_should_match: 1 } }
-  const chat = { bool: { filter: [{ term: { conversationMode: "chat" } }], must_not: [project] } }
+
   const feature = { bool: { filter: [project, { exists: { field: "harnessFeatureSlug" } }] } }
   return {
     filter: projectModeMainAgentConversationFilter(),
     aggs: {
-      ordinary: { filter: { bool: { filter: [chat], must_not: [bot] } } },
+      ordinary: { filter: { bool: { must_not: [project, bot] } } },
       project: { filter: project },
-      bot_chat: { filter: { bool: { filter: [chat, bot] } } },
+      bot_chat: { filter: { bool: { filter: [bot], must_not: [project] } } },
       bot: { filter: bot },
       feature: { filter: feature },
       bot_feature: { filter: { bool: { filter: [feature, bot] } } }

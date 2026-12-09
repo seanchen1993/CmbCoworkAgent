@@ -1,3 +1,5 @@
+import type { UserThreadCategories } from "../../shared/dashboard-thread-trace-scope"
+import { assertDashboardTraceSearchComplete } from "./dashboard-trace-pages"
 import { groupAwardSkillCandidates } from "./dashboard-awards-skill"
 import { buildSkillUsageMatchFilter } from "./dashboard-skill-usage"
 import {
@@ -179,17 +181,125 @@ export function parseThreadListKeys(
   return { threadIds, totalThreads }
 }
 
+interface UserThreadGroup {
+  id: string
+  latest: number
+  bot: boolean
+  project: boolean
+  legacy?: boolean
+}
+
+export function indexPersonalThreads(groups: UserThreadGroup[]) {
+  const counts: UserThreadCategories["counts"] = { ordinary: 0, project: 0, bot: 0 }
+  const ranked = groups.map(group => {
+    const category = group.bot ? "bot" : group.project ? "project" : "ordinary"
+    counts[category]++
+    return { ...group, category } as const
+  }).sort((a, b) => b.latest - a.latest || a.id.localeCompare(b.id))
+  return {
+    total: ranked.length,
+    page(page: number, size: number) {
+      const selected = ranked.slice((page - 1) * size, page * size)
+      const threadCategories: UserThreadCategories = {
+        counts, byThread: Object.fromEntries(selected.map(g => [g.id, g.category]))
+      }
+      return {
+        total: ranked.length, threadCategories, threadIds: selected.map(g => g.id),
+        includesLegacy: selected.some(g => g.legacy)
+      }
+    }
+  }
+}
+
+/** Classify from all matching indexed metadata, independently of the preview limit. */
+async function loadPersonalThreadIndex(
+  filters: unknown[],
+  search: (body: Record<string, unknown>) => Promise<unknown>
+) {
+  const groups = new Map<string, UserThreadGroup>()
+  const cursors = new Set<string>()
+  let after: Record<string, unknown> | undefined
+  const batchSize = 512
+  for (;;) {
+    const response = asRecord(await search({
+      size: 0, track_total_hits: false, query: { bool: { filter: filters } },
+      aggs: { threads: {
+        composite: {
+          size: batchSize, ...(after && { after }), sources: [
+            { root: { terms: { field: "rootThreadId", missing_bucket: true } } },
+            { physical: { terms: { field: "threadId", missing_bucket: true } } }
+          ]
+        },
+        aggs: {
+          latest: { max: { field: "startedAt" } },
+          bot: { filter: { exists: { field: "botId" } } },
+          project: { filter: { bool: { should: [
+            { term: { conversationMode: "project" } },
+            { exists: { field: "harnessProjectId" } },
+            { exists: { field: "harnessFeatureSlug" } }
+          ], minimum_should_match: 1 } } }
+        }
+      } }
+    }))
+    assertDashboardTraceSearchComplete(response)
+    const result = asRecord(asRecord(response.aggregations).threads)
+    if (!Array.isArray(result.buckets)) throw new Error("会话分类统计未完整返回，请重试")
+    for (const bucket of result.buckets) {
+      const key = asRecord(bucket.key)
+      const id = asString(key.root || key.physical)
+      if (!id) continue
+      const group = groups.get(id) ?? { id, latest: 0, bot: false, project: false, legacy: false }
+      group.latest = Math.max(group.latest, asNumber(bucket.latest?.value))
+      group.bot ||= asNumber(bucket.bot?.doc_count) > 0
+      group.project ||= asNumber(bucket.project?.doc_count) > 0
+      group.legacy ||= !key.root
+      groups.set(id, group)
+    }
+    if (result.buckets.length < batchSize || !result.after_key) break
+    after = asRecord(result.after_key)
+    const cursor = JSON.stringify(after)
+    if (cursors.has(cursor)) throw new Error("会话统计游标重复，请重试")
+    cursors.add(cursor)
+  }
+  return indexPersonalThreads(Array.from(groups.values()))
+}
+
+/** Keep only the last small index for pagination. Opening or refreshing page one always re-queries. */
+export function createPersonalThreadPager() {
+  let last: { key: string; expires: number; index: ReturnType<typeof indexPersonalThreads> } | undefined
+  return async (
+    source: string, filters: unknown[], page: number, size: number,
+    search: (body: Record<string, unknown>) => Promise<unknown>
+  ) => {
+    const key = JSON.stringify([source, filters])
+    if (page > 1 && last?.key === key && Date.now() < last.expires) return last.index.page(page, size)
+    last = undefined
+    const index = await loadPersonalThreadIndex(filters, search)
+    if (index.total > size && index.total <= 10000)
+      last = { key, expires: Date.now() + 60_000, index }
+    return index.page(page, size)
+  }
+}
+
 /**
  * 阶段 2 的查询体：只为当页会话回带预览 trace（升序、每会话最多
  * THREAD_LIST_TRACES_PER_THREAD 条、不含 `_raw`）。
  */
 export function buildThreadListPreviewBody(input: {
   recentFirst?: boolean
+  includesLegacy?: boolean
   threadIds: readonly string[]
   baseFilter: readonly unknown[]
   accessFilter: Record<string, unknown> | null
   sourceIncludes: readonly string[]
 }): Record<string, unknown> {
+  const threadFilter = (ids: readonly string[]) => {
+    const root = { terms: { rootThreadId: ids } }
+    return input.includesLegacy ? { bool: { should: [
+      root,
+      { bool: { must_not: [{ exists: { field: "rootThreadId" } }], filter: [{ terms: { threadId: ids } }] } }
+    ], minimum_should_match: 1 } } : root
+  }
   return {
     size: 0,
     track_total_hits: false,
@@ -197,14 +307,16 @@ export function buildThreadListPreviewBody(input: {
       bool: {
         filter: [
           ...input.baseFilter,
-          { terms: { rootThreadId: [...input.threadIds] } },
+          threadFilter(input.threadIds),
           ...(input.accessFilter ? [input.accessFilter] : [])
         ]
       }
     },
     aggs: {
       by_thread: {
-        terms: { field: "rootThreadId", size: input.threadIds.length },
+        ...(input.includesLegacy
+          ? { filters: { filters: Object.fromEntries(input.threadIds.map(id => [id, threadFilter([id])])) } }
+          : { terms: { field: "rootThreadId", size: input.threadIds.length } }),
         aggs: {
           traces: {
             top_hits: {
@@ -242,6 +354,12 @@ export function orderThreadListPreviewHits(
       if (!threadId) continue
       const hits = asRecord(asRecord(asRecord(bucket).traces).hits).hits
       hitsByThread.set(threadId, Array.isArray(hits) ? hits : [])
+    }
+  }
+  if (buckets && !Array.isArray(buckets)) {
+    for (const [id, bucket] of Object.entries(asRecord(buckets))) {
+      const hits = asRecord(asRecord(asRecord(bucket).traces).hits).hits
+      if (Array.isArray(hits)) hitsByThread.set(id, hits)
     }
   }
   return threadIds.flatMap((threadId) => hitsByThread.get(threadId) ?? [])

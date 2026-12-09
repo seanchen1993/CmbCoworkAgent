@@ -416,6 +416,7 @@ export interface DashboardUserListData {
 }
 
 export interface DashboardUserDetail {
+  threadCategories?: import("../../../../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string

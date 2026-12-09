@@ -2,6 +2,7 @@ import { buildThreadTraceScopeFilters } from "./dashboard-trace-thread-list"
 import { describe, expect, it } from "vitest"
 import {
   buildThreadListPreviewBody,
+  createPersonalThreadPager,
   collectPagedThreadTraces,
   MAX_THREAD_LIST_BUCKETS,
   orderThreadListPreviewHits,
@@ -407,5 +408,51 @@ describe("thread detail scope", () => {
     expect(JSON.stringify(buildThreadTraceScopeFilters({ triggerScope: "active" }))).toContain(
       "chat"
     )
+  })
+})
+
+describe("个人 Trace 的会话分类", () => {
+  const row = (root: string | null, physical: string, time: number, project = 0, bot = 0) => ({
+    key: { root, physical }, latest: { value: time }, project: { doc_count: project }, bot: { doc_count: bot }
+  })
+  const response = (buckets: ReturnType<typeof row>[], after_key?: object) => ({
+    hits: { hits: [] }, aggregations: { threads: { buckets, after_key } }
+  })
+
+  it("跨聚合分页合并根会话证据，并将缺标历史计入普通对话", async () => {
+    const filters = [{ term: { sapId: "self" } }, { term: { upperOrgLv1: "room" } }]
+    const first = Array.from({ length: 512 }, (_, i) => row(null, String(i), i))
+    const second = [row("511", "child", 513, 1), row("511", "child2", 515, 0, 1),
+      row("project", "project", 514, 1), row("bot", "bot", 516, 0, 1)]
+    let requests = 0
+    const fetchPage = createPersonalThreadPager()
+    const result = await fetchPage("trace", filters, 1, 2, async body => {
+      expect(body.query).toEqual({ bool: { filter: filters } })
+      expect(body.size).toBe(0)
+      if (++requests === 1) return response(first, { root: null, physical: "511" })
+      expect(body.aggs).toMatchObject({ threads: { composite: { after: { root: null, physical: "511" } } } })
+      return response(second)
+    })
+    expect(requests).toBe(2)
+    const next = await fetchPage("trace", filters, 2, 2, async () => { throw new Error("重复查询") })
+    expect(next.threadCategories.counts).toEqual(result.threadCategories.counts)
+    expect(next.threadIds).toEqual(["project", "510"])
+    const empty = await fetchPage("trace", [...filters, { term: { botId: "other" } }], 2, 2, async () => response([]))
+    expect(empty.total).toBe(0)
+    expect(result).toEqual({ total: 514, threadIds: ["bot", "511"], includesLegacy: true,
+      threadCategories: { counts: { ordinary: 511, project: 1, bot: 2 },
+        byThread: { bot: "bot", "511": "bot" } } })
+  })
+
+  it("保留无根标记的历史预览，并按当前页顺序读取命中", () => {
+    const body = buildThreadListPreviewBody({ threadIds: ["old"], baseFilter: [],
+      accessFilter: null, sourceIncludes: [], includesLegacy: true })
+    expect(body.aggs).toMatchObject({ by_thread: { filters: { filters: { old: { bool: { should: [
+      { terms: { rootThreadId: ["old"] } },
+      { bool: { must_not: [{ exists: { field: "rootThreadId" } }], filter: [{ terms: { threadId: ["old"] } }] } }
+    ] } } } } } })
+    expect(orderThreadListPreviewHits({ by_thread: { buckets: {
+      old: { traces: { hits: { hits: [{ _id: "t" }] } } }
+    } } }, ["old"])).toEqual([{ _id: "t" }])
   })
 })

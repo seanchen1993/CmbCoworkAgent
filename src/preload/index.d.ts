@@ -717,6 +717,7 @@ interface DashboardUncommittedDetailData {
 }
 
 interface DashboardUserDetail {
+  threadCategories?: import("../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
