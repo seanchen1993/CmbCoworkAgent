@@ -3,6 +3,7 @@ import { runInNewContext } from "node:vm"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
+import { isSameGitWorkspacePath, normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
 import { CodeViewer } from "./CodeViewer"
 
 const fileViewer = readFileSync(new URL("./FileViewer.tsx", import.meta.url), "utf8")
@@ -110,6 +111,32 @@ describe("persisted active file preview isolation", () => {
     expect(fileViewer).toContain("{ botDeliveryImage }")
   })
 
+  it("rejects a renewed tool grant for a different literal POSIX filename", () => {
+    const condition = rightPanel.match(
+      /if \(\s*(current\.toolCallId &&[\s\S]+?)\s*\) \{\s*throw new Error\("工具文件预览来源已变化，已拒绝复用授权"\)/
+    )?.[1]
+    expect(condition).toBeDefined()
+    vi.stubGlobal("window", { electron: { process: { platform: "linux" } } })
+    try {
+      const rejects = (previousPath: string, renewedPath: string) => runInNewContext(condition!, {
+        current: { toolCallId: "read-file" },
+        latest: { filePath: previousPath },
+        refreshed: { filePath: renewedPath },
+        isSameGitWorkspacePath,
+        normalizeWorkspaceFileKey: normalizeWorkspacePathKey
+      })
+
+      const literalBackslash = "/outside/reports\\notes.txt"
+      const trailingSpace = "/outside/notes.txt "
+      expect(rejects(literalBackslash, literalBackslash)).toBe(false)
+      expect(rejects(trailingSpace, trailingSpace)).toBe(false)
+      expect(rejects(literalBackslash, "/outside/reports/notes.txt")).toBe(true)
+      expect(rejects(trailingSpace, "/outside/notes.txt")).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("saves formal snapshots by their exact receipt without exposing their storage folder", async () => {
     const revealCondition = rightPanel.match(/const canRevealInFolder = ([^\n]+)/)?.[1]
     expect(revealCondition).toBeDefined()
@@ -192,7 +219,9 @@ describe("persisted active file preview isolation", () => {
     expect(rightPanel).not.toContain("htmlPreviewPolicy=")
     expect(rightPanel).not.toContain("onRequestBrowserMode")
     expect(rightPanel).not.toContain("browserPreviewUrl")
-    const filePreviewRequest = resourcePanelOverlay.match(/const handlePreviewRequest = useCallback\(([\s\S]*?)\}, \[\]\)/)?.[1]
+    const filePreviewRequest = resourcePanelOverlay.match(
+      /const handlePreviewRequest = useCallback\(([\s\S]*?)\n  \}, \[[^\]]*\]\)/
+    )?.[1]
     expect(filePreviewRequest).toContain('setMode("preview")')
     expect(filePreviewRequest).not.toContain('setMode("browser")')
     expect(htmlPreview).toContain("buildHtmlPreviewDocument")
@@ -265,9 +294,10 @@ describe("persisted active file preview isolation", () => {
     expect(trustedToolPreview).toContain("recordTrustedToolFilePreviewSource")
     expect(trustedToolPreview).toContain("threadGeneration !== currentThreadGeneration")
     expect(trustedToolPreview).toContain("external: false")
-    expect(messageBubble).toContain("authorizeToolFilePreview")
-    expect(messageBubble).toContain("beginOpenResourcePreviewIntent(threadId)")
-    expect(messageBubble).toContain("toolCallId: resolvedToolCall.id")
+    const previewEvents = readFileSync(new URL("../../lib/resource-preview-events.ts", import.meta.url), "utf8")
+    expect(messageBubble).toContain("openToolFilePreview(threadId, resolvedToolCall.id, previewPath)")
+    expect(previewEvents).toContain("authorizeToolFilePreview({ threadId, toolCallId })")
+    expect(previewEvents).toContain("const intentId = beginOpenResourcePreviewIntent(threadId)")
     expect(rightPanel).toContain("toolCallId: latestResourceEvent.toolCallId")
     expect(rightPanel).toContain("isCurrentOpenResourcePreviewIntent(")
     expect(resourcePreviewRequestHook).toContain("isCurrentOpenResourcePreviewIntent(")
@@ -311,9 +341,8 @@ describe("persisted active file preview isolation", () => {
     expect(overlayDrawer).toContain('role="separator"')
     expect(overlayDrawer).toContain('aria-orientation="vertical"')
     expect(overlayDrawer).toContain('document.body.style.cursor = "col-resize"')
-    expect(overlayDrawer).toContain(
-      "setWidth(clampWidth(start.width - (latestClientX - start.clientX)))"
-    )
+    expect(overlayDrawer).toContain("setWidth(clampWidth(nextWidth))")
+    expect(overlayDrawer).toContain("clampThreadPreviewRatio(nextWidth, available)")
     expect(overlayDrawer).toContain('className="pointer-events-none absolute inset-0')
     expect(overlayDrawer).toContain("onClick={onClose}")
     expect(overlayDrawer).not.toContain("handleBackdropClick")

@@ -9,6 +9,8 @@ import {
   buildWorkerMessageWindow,
   WORKER_MESSAGE_WINDOW_SIZE
 } from "../src/renderer/src/lib/worker-message-window"
+import { extendWindowForToolResults } from "../src/renderer/src/lib/stream-panel-message-window"
+import { getWorkerToolUiKey, resolveToolResultOwnership } from "../src/shared/tool-result-ownership"
 
 const history = Array.from({ length: 2_500 }, (_, index) => ({ id: `message-${index}` }))
 let stablePrefixReads = 0
@@ -34,11 +36,30 @@ assert.equal(older.start, 2_020)
 assert.equal(older.end, 2_260)
 assert.equal(older.messages.length, WORKER_MESSAGE_WINDOW_SIZE)
 
+const call = { id: "last-call", role: "assistant", tool_calls: [{ id: "one" }, { id: "two" }, { id: "three" }] }
+const receipt = (id: string) => ({ id: `result-${id}`, role: "tool", tool_call_id: id })
+const boundaryHistory = [
+  ...Array.from({ length: WORKER_MESSAGE_WINDOW_SIZE - 1 }, (_, index) => ({ id: String(index), role: "user" })),
+  call, receipt("two"), { id: "progress", role: "assistant" }, receipt("one"),
+  { id: "next-turn", role: "user" }, receipt("three")
+]
+const boundary = buildWorkerMessageWindow(boundaryHistory, WORKER_MESSAGE_WINDOW_SIZE)
+const withResults = extendWindowForToolResults(boundaryHistory, boundary).messages
+const associations = resolveToolResultOwnership(withResults)
+assert.equal(boundary.messages.length, WORKER_MESSAGE_WINDOW_SIZE)
+assert.equal(boundary.messages.at(-1), call)
+assert.equal(withResults.length, boundary.messages.length + 3)
+assert.equal(associations.get(getWorkerToolUiKey(call.id, "one", 0))?.id, "result-one")
+assert.equal(associations.get(getWorkerToolUiKey(call.id, "two", 1))?.id, "result-two")
+assert.equal(associations.has(getWorkerToolUiKey(call.id, "three", 2)), false)
+const tail = buildWorkerMessageWindow(boundaryHistory, null)
+assert.equal(extendWindowForToolResults(boundaryHistory, tail), tail)
+
 const panelSource = readFileSync(
   join(process.cwd(), "src/renderer/src/components/chat/WorkerStreamPanel.tsx"),
   "utf8"
 )
-assert.match(panelSource, /windowMessages\.map\(\(message, index\) =>/)
+assert.match(panelSource, /const message = windowMessages\[index\]/)
 assert.doesNotMatch(
   panelSource,
   /\{messages\.map\(\(message, index\) =>/,

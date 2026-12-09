@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import {
   AlertCircle,
   Gauge,
+  ListCollapse,
   Loader2,
   PanelTopClose,
   PanelTopOpen,
@@ -39,6 +40,7 @@ import {
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MAX,
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MIN
 } from "../../../../shared/agent-runtime-limits"
+import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { useAppStore } from "@/lib/store"
 import { ModelRetryPanel } from "./ModelRetryPanel"
 import { SettingRowIcon } from "./SettingRowIcon"
@@ -48,6 +50,7 @@ export function GeneralPanel({
 }: {
   targetSection?: string | null
 }): React.JSX.Element {
+  const compactToolDisplay = useCompactToolDisplay()
   const [closeBehavior, setCloseBehavior] = useState<WindowCloseBehavior | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -404,6 +407,46 @@ export function GeneralPanel({
               )}
             </div>
           )}
+        </section>
+
+        <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+          <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
+            <h2 className="text-sm font-semibold text-foreground">聊天</h2>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 px-5 py-5">
+            <div className="flex min-w-0 flex-[1_1_13rem] items-start gap-3">
+              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
+                <ListCollapse aria-hidden="true" className="size-4" />
+              </div>
+              <div>
+                <div id="conversation-steps-title" className="text-sm font-medium text-foreground">会话步骤</div>
+                <p id="conversation-steps-hint" className="mt-1 text-xs leading-5 text-balance text-muted-foreground">
+                  「简洁」适合知识工程，汇总工具调用。「详细」适合软件工程，逐条展示结果。
+                </p>
+              </div>
+            </div>
+            <div role="radiogroup" aria-labelledby="conversation-steps-title" aria-describedby="conversation-steps-hint"
+              className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/50 p-0.5">
+              {[
+                { compact: true, title: "简洁" },
+                { compact: false, title: "详细" }
+              ].map(({ compact, title }) => (
+                <label key={title}
+                  className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
+                  <input type="radio" name="tool-display-mode" className="sr-only forced-colors:not-sr-only forced-colors:me-1.5 forced-colors:align-middle" checked={compactToolDisplay === compact}
+                    onChange={() => {
+                      try {
+                        setCompactToolDisplay(compact)
+                      } catch {
+                        toast.error("工具展示设置保存失败")
+                      }
+                    }}
+                  />
+                  {title}
+                </label>
+              ))}
+            </div>
+          </div>
         </section>
 
         <section

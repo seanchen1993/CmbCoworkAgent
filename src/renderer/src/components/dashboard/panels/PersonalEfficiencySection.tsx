@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import {
+  isFutureProjectRange,
   projectCompleteMonths,
   projectMonthlyPeriodLabel
 } from "../../../../../shared/project-metric-calendar"
@@ -32,7 +33,8 @@ export function PersonalEfficiencySection({
     [range, upperOrgLv1, selectedGroups, dateBasis, refreshKey]
   )
   const groupScoped = Boolean(selectedGroups?.length)
-  const months = projectCompleteMonths(range)
+  const emptyRange = isFutureProjectRange(range)
+  const months = emptyRange ? [] : projectCompleteMonths(range)
   const monthLabel = months.length ? projectMonthlyPeriodLabel(months) : null
   const [result, setResult] = useState<{
     filters: PersonalEfficiencyFilters
@@ -56,18 +58,22 @@ export function PersonalEfficiencySection({
     person: PersonalEfficiencyPerson
   } | null>(null)
   const current =
-    result?.filters === filters && result?.refreshKey === refreshKey && result?.retry === retry
+    !emptyRange &&
+    result?.filters === filters &&
+    result?.refreshKey === refreshKey &&
+    result?.retry === retry
       ? result
       : null
   const data = current?.data ?? null
   const error = current?.error
-  const loading = !current
+  const loading = !emptyRange && !current
   const selected =
     selection?.filters === filters && selection?.refreshKey === refreshKey ? selection.person : null
   function setSelected(person: PersonalEfficiencyPerson | null): void {
     setSelection(person ? { filters, refreshKey, person } : null)
   }
   useEffect(() => {
+    if (emptyRange) return
     let active = true
     void window.api.dashboard
       .personalEfficiency(filters)
@@ -90,7 +96,7 @@ export function PersonalEfficiencySection({
     return () => {
       active = false
     }
-  }, [filters, refreshKey, retry])
+  }, [emptyRange, filters, refreshKey, retry])
 
   const metrics = visiblePersonalEfficiencyMetrics(Boolean(monthLabel), groupScoped)
   const effectiveSort = sort === "score" || metrics.some((metric) => metric.key === sort)
@@ -248,7 +254,7 @@ export function PersonalEfficiencySection({
           加载个人使用情况
         </div>
       ) : null}
-      {data ? (
+      {data || emptyRange ? (
         <>
           <div className="overflow-x-auto rounded-md border border-border">
             <table className="w-full whitespace-nowrap text-xs">
@@ -365,12 +371,14 @@ export function PersonalEfficiencySection({
           }}
         />
       ) : null}
-      <PersonalEfficiencyDetail
-        key={selected?.sapId ?? "closed"}
-        person={selected}
-        filters={filters}
-        onClose={() => setSelected(null)}
-      />
+      {selected && !emptyRange ? (
+        <PersonalEfficiencyDetail
+          key={selected.sapId}
+          person={selected}
+          filters={filters}
+          onClose={() => setSelected(null)}
+        />
+      ) : null}
     </section>
   )
 }

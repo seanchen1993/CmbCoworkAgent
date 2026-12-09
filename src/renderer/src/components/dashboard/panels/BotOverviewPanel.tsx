@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../../shared/project-metrics"
 import { useEffect, useState } from "react"
 import { Bot, RefreshCw } from "lucide-react"
 import {
@@ -23,10 +24,12 @@ export function BotOverviewPanel({
   range,
   granularity,
   organizations,
+  selectedGroups,
   refreshKey
 }: {
   range: TimeRange
   granularity: Granularity
+  selectedGroups?: ProjectMetricGroup[]
   organizations: string[]
   refreshKey: number
 }) {
@@ -34,14 +37,14 @@ export function BotOverviewPanel({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [retry, setRetry] = useState(0)
-  const orgKey = JSON.stringify([...organizations].sort())
+  const orgKey = JSON.stringify({ upperOrgLv1: [...organizations].sort(), selectedGroups })
   useEffect(() => {
     let live = true
     setLoading(true)
     setError(null)
     setData(null)
     void window.api.dashboard
-      .botOverview(range, granularity, { upperOrgLv1: JSON.parse(orgKey) })
+      .botOverview(range, granularity, JSON.parse(orgKey))
       .then((result) => {
         if (!live) return
         if (!result.success || !result.data) throw new Error(result.error ?? "Bot 统计暂时不可用")
@@ -119,7 +122,7 @@ export function BotOverviewPanel({
             const result = await window.api.dashboard.botActiveUsers(
               range,
               granularity,
-              { upperOrgLv1: JSON.parse(orgKey) },
+              JSON.parse(orgKey),
               cursor
             )
             if (!result.success || !result.data)

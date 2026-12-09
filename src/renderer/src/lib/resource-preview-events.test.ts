@@ -6,6 +6,7 @@ import {
   invalidateOpenResourcePreviewIntent,
   isCurrentOpenResourcePreviewIntent,
   onOpenResourcePreview,
+  openToolFilePreview,
   onReloadResourcePreview,
   type OpenResourcePreviewDetail
 } from "./resource-preview-events"
@@ -22,6 +23,25 @@ afterEach(() => {
 })
 
 describe("resource preview events", () => {
+  it.each([
+    ["/tmp/./child.txt", "/tmp/child.txt", true],
+    ["/tmp/child.txt", "/tmp/parent.txt", false],
+    ["/tmp/child.txt ", "/tmp/child.txt", false],
+    ["../shared/child.txt", "/repo/shared/child.txt", true],
+    ["../shared/child.txt", "/repo/other/child.txt", false]
+  ] as const)("checks the recorded child path %s against %s", async (recorded, authorized, sameFile) => {
+    installWindow("darwin")
+    Object.assign(window, { api: { workspace: { authorizeToolFilePreview: async () => ({
+      success: true, external: true, grant: "grant", filePath: authorized
+    }) } } })
+    const preview = new Promise<OpenResourcePreviewDetail>(resolve => onOpenResourcePreview(resolve))
+    openToolFilePreview("parent", "reused-call", recorded, { requireRecordedPath: true, workspacePath: "/repo/project" })
+    const detail = await preview
+    expect(detail.filePath).toBe(sameFile ? authorized : recorded)
+    expect(detail.externalPreviewGrant).toBe(sameFile ? "grant" : undefined)
+    expect(detail.toolCallId).toBe(sameFile ? "reused-call" : undefined)
+  })
+
   it("publishes file reloads independently of open intents", () => {
     installWindow("linux")
     const open = vi.fn()

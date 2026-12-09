@@ -626,6 +626,17 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     }
   })
 
+  runSchemaMigration("turn-files-edit-evidence-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_capture_events)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "edit_counts")) {
+      db!.run("ALTER TABLE turn_file_capture_events ADD COLUMN edit_counts TEXT")
+    }
+    const files = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!files.some((column) => column[1] === "edit_patches")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN edit_patches TEXT")
+    }
+  })
+
   // Early summary previews included inferred Shell effects. Only file-tool evidence belongs here.
   runSchemaMigration("turn-files-drop-inferred-shell-v1", () => {
     // A preview build could also leave an overflow sentinel on an exclusively Shell turn.
@@ -1993,6 +2004,66 @@ export function isFirstThreadUserMessage(threadId: string, messageId?: string): 
 /** Exclusive durable ordinal boundary for an already copied transcript. */
 export function getThreadMessageOrdinalBoundary(threadId: string): number {
   return getOrRepairThreadMessageBucket(getDb(), threadId).bucket.next_ordinal
+}
+
+/** Read the native launch pair without transferring the workflow script in the call arguments. */
+export function getThreadWorkflowLaunchEvidence(
+  threadId: string,
+  callOrdinal: number,
+  receiptOrdinal: number
+): { callStartedAt: number; receiptObservedAt: number; resumeFromRunId?: string; receipt: string } | undefined {
+  // Native stream snapshots can reach storage without renderer timing. Their
+  // created_at is observed by the main process when the message is received.
+  const stmt = getDb().prepare(
+    `WITH messages AS MATERIALIZED (
+       SELECT message_id, ordinal, role, tool_call_id, name, status, is_error,
+              COALESCE(start_at, CASE
+                WHEN role = 'assistant' AND (stream_authority & 4) = 4 THEN created_at
+                WHEN role = 'tool' AND (stream_authority & 1) = 1 THEN created_at
+              END) AS observed_at,
+              CASE WHEN role = 'assistant' AND length(CAST(tool_calls_json AS BLOB)) <= 1048576
+                   THEN tool_calls_json END AS tool_calls_json,
+              CASE WHEN role = 'tool' AND length(content_json) <= 65536 THEN content_json END AS receipt
+       FROM thread_messages
+       WHERE thread_id = ? AND ordinal IN (?, ?)
+       ORDER BY ordinal LIMIT 3
+     )
+     SELECT call.observed_at AS call_started_at, receipt.observed_at AS receipt_observed_at, receipt.receipt,
+            json_extract(tool.value, '$.args.resumeFromRunId') AS resume_from_run_id
+     FROM messages AS call
+     JOIN messages AS receipt ON receipt.ordinal = ? AND receipt.role = 'tool'
+     JOIN json_each(CASE WHEN json_valid(call.tool_calls_json) THEN call.tool_calls_json ELSE '[]' END) AS tool
+     WHERE call.ordinal = ? AND call.role = 'assistant' AND (SELECT count(*) FROM messages) = 2
+       AND receipt.name = 'workflow' AND receipt.is_error IS NOT 1 AND receipt.status IS NOT 'error'
+       AND receipt.tool_call_id IS NOT NULL AND receipt.receipt IS NOT NULL
+       AND receipt.ordinal > call.ordinal AND receipt.observed_at > call.observed_at
+       AND NOT EXISTS (
+         SELECT 1 FROM legacy_checkpoint_transcript_imports AS migration
+          WHERE migration.thread_id = ? AND migration.message_id IN (call.message_id, receipt.message_id)
+            AND migration.owned_by_migration = 1
+       )
+       AND CASE WHEN tool.type = 'object' THEN json_extract(tool.value, '$.name') = 'workflow'
+             AND json_extract(tool.value, '$.id') = receipt.tool_call_id ELSE 0 END
+     LIMIT 2`
+  )
+  try {
+    stmt.bind([threadId, callOrdinal, receiptOrdinal, receiptOrdinal, callOrdinal, threadId])
+    if (!stmt.step()) return undefined
+    const row = stmt.getAsObject()
+    if (stmt.step() || typeof row.call_started_at !== "number" || typeof row.receipt_observed_at !== "number") {
+      return undefined
+    }
+    const receipt = parseMessageContent(row.receipt)
+    if (typeof receipt !== "string") return undefined
+    return {
+      callStartedAt: row.call_started_at,
+      receiptObservedAt: row.receipt_observed_at,
+      resumeFromRunId: typeof row.resume_from_run_id === "string" ? row.resume_from_run_id : undefined,
+      receipt
+    }
+  } finally {
+    stmt.free()
+  }
 }
 
 /** Use the first durable reply to distinguish a recorded exchange from a cancelled input. */

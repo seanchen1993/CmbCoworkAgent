@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../../shared/project-metrics"
 import type { DashboardTimeControl } from "../TimeControlBar"
 import type {
   RunAnalysisFeature,
@@ -3437,6 +3438,7 @@ function AdapterProjectsDialogBody({
 
 export function ProjectModePanel(
   props: React.ComponentProps<typeof ProjectModePanelContent> & {
+    selectedGroups?: ProjectMetricGroup[]
     codeTraceOrgLv1?: string | string[] | null
   }
 ): React.JSX.Element {
@@ -3449,6 +3451,7 @@ export function ProjectModePanel(
           key={target.projectId + target.bucket}
           target={target}
           upperOrgLv1={props.codeTraceOrgLv1}
+          selectedGroups={props.selectedGroups}
           onClose={() => setTarget(null)}
         />
       ) : null}

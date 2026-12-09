@@ -18,7 +18,7 @@ import fs, {
   writeFile,
   lstat
 } from "node:fs/promises"
-import { constants, ftruncateSync, renameSync, writeFileSync, writeSync } from "node:fs"
+import { constants, ftruncateSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { EventEmitter, once } from "node:events"
@@ -26,19 +26,27 @@ import { Worker } from "node:worker_threads"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 import type { IpcMain, IpcMainInvokeEvent } from "electron"
-import type { TurnFileItem } from "../../shared/turn-file-changes"
+import ts from "typescript"
+import type { TurnFileItem, TurnFileToolReview } from "../../shared/turn-file-changes"
 import { INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX } from "../../shared/graph-transcript-boundary"
+import { buildMessageSameRoleDuplicateId } from "../../shared/message-role-collision"
+import { getWorkerToolUiKey, resolveToolResultOwnership } from "../../shared/tool-result-ownership"
 import { withFileOperation } from "../agent/file-operation-lock"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { runGitProcessTree } from "../services/git-graph-process"
 import { findProtectedMarketRoot, MARKET_CONTENT_MARKER } from "../services/market-content"
-import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
+import { TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES, TURN_FILES_SCHEMA } from "../services/turn-file-schema"
+import { getArchivedToolFile, getHistoricalReplacementCounts } from "../services/turn-file-client"
+import { THREAD_INCARNATION_METADATA_KEY } from "../services/thread-incarnation"
+import { findArchivedToolFiles, type ArchivedToolOccurrence } from "../services/turn-file-tool-history"
+import { resolveTrustedToolFilePreviewSource } from "../services/trusted-tool-file-preview"
 import {
   captureForWrite,
   fileGuard,
   filePathGuard,
   findFileGitRoot,
   historicalReplacementCounts,
+  readCompactWriteTargets,
   savedPatch,
   storeObservation,
   TurnFileVerificationTimeoutError,
@@ -52,7 +60,10 @@ let adapter: NativeSqliteAdapter
 let root: string
 let trashDirectory: string | undefined
 let busy = false
+let historyAccess = true
 let stopping: Promise<void> | undefined
+type WaitForLiveToolResult = NonNullable<Parameters<typeof registerTurnFileHandlers>[4]>
+let waitForLiveToolResult: WaitForLiveToolResult | undefined
 let threadMetadata: Record<string, unknown>
 const fileActionMocks = vi.hoisted(() => ({
   showSaveDialog: vi.fn(),
@@ -93,8 +104,19 @@ vi.mock("../services/git-graph-process", async (importOriginal) => {
 })
 vi.mock("../services/turn-file-client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/turn-file-client")>()),
-  getHistoricalReplacementCounts: (thread: string, turn: string) => historicalReplacementCounts(db, thread, turn),
+  getArchivedToolFile: vi.fn(async (thread: string, turn: string, occurrence: ArchivedToolOccurrence) =>
+    findArchivedToolFiles(adapter, thread, turn, [occurrence])[0]
+  ),
+  getCompactWriteTargets: (thread: string, calls: Parameters<typeof readCompactWriteTargets>[2], cutoff: number) =>
+    Promise.resolve(readCompactWriteTargets(db, thread, calls, cutoff)),
+  getHistoricalReplacementCounts: vi.fn((thread: string, turn: string, id?: number) =>
+    historicalReplacementCounts(db, thread, turn, { id })
+  ),
   getTurnPatch: (thread: string, turn: string, id: number) => savedPatch(db, thread, turn, id)
+}))
+vi.mock("../services/trusted-tool-file-preview", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/trusted-tool-file-preview")>()),
+  resolveTrustedToolFilePreviewSource: vi.fn()
 }))
 type Handler = (e: IpcMainInvokeEvent, ...args: unknown[]) => unknown
 const handlers = new Map<string, Handler>()
@@ -117,7 +139,8 @@ async function record(
   before: string | null,
   after: string,
   turn = "one",
-  mode?: number
+  mode?: number,
+  edit?: { call: string; capturedAt: number }
 ) {
   const target = path.join(root, name)
   if (before !== null && (await readFile(target, "utf8").catch(() => null)) !== before) {
@@ -125,7 +148,7 @@ async function record(
   }
   const baseline = await fileGuard(root, name, { allowMissing: true })
   const event = randomUUID()
-  db.prepare("INSERT INTO turn_file_capture_events VALUES ('session', ?, ?, 'pending')").run(
+  db.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('session', ?, ?, 'pending')").run(
     turn,
     event
   )
@@ -146,7 +169,8 @@ async function record(
     baseline,
     beforeIdentity: baseline.file ?? undefined,
     identity,
-    checkoutVerified: true
+    checkoutVerified: true,
+    edit
   })
 }
 function git(...args: string[]) {
@@ -198,7 +222,9 @@ async function moveToFixtureTrash(file: string) {
 
 beforeEach(async () => {
   busy = false
+  historyAccess = true
   stopping = undefined
+  waitForLiveToolResult = undefined
   trashDirectory = undefined
   fileActionMocks.trashItem.mockReset().mockImplementation(moveToFixtureTrash)
   root = await realpath(await mkdtemp(path.join(tmpdir(), "turn-rewind-")))
@@ -210,15 +236,24 @@ beforeEach(async () => {
         handlers.set(channel, handler)
       }
     } as IpcMain,
-    (e, t) => e === event && t === "session",
+    (e, t) => historyAccess && e === event && t === "session",
     () => busy,
-    () => stopping
+    () => stopping,
+    (...args) => waitForLiveToolResult?.(...args),
+    e => e === event
   )
 })
 afterEach(async () => {
   db.close()
   await rm(root, { recursive: true, force: true })
   if (trashDirectory) await rm(trashDirectory, { recursive: true, force: true })
+})
+
+it("accepts a compact capture preference only from the trusted renderer as a boolean", () => {
+  const update = handlers.get("turnFiles:setCompactEditCapture")!
+  expect(() => update({ ...event } as IpcMainInvokeEvent, true)).toThrow()
+  expect(() => update(event, "false")).toThrow()
+  expect(() => update(event, false)).not.toThrow()
 })
 
 it("uses the current authorized workspace file for document and editor actions", async () => {
@@ -1166,6 +1201,1077 @@ it("keeps the current-file shortcut with the recorded workspace after a managed 
   expect(await invoke("patch", "one", file.id)).toContain("+edited in first project")
 })
 
+describe("saved tool file review", () => {
+  const reviewTime = 1_700_000_000_000
+
+  function addMessage(id: string, role: string, ordinal: number, callId?: string, filePath?: string, toolName = "edit_file") {
+    const calls = role === "assistant" && callId
+      ? JSON.stringify([{ id: callId, name: toolName, args: { path: filePath } }]) : null
+    db.prepare(`INSERT INTO thread_messages(thread_id,message_id,role,ordinal,tool_calls_json,tool_call_id,created_at)
+      VALUES ('session',?,?,?,?,?,?)`)
+      .run(id, role, ordinal, calls, role === "tool" ? callId ?? null : null, reviewTime + ordinal * 1000)
+  }
+
+  function confirmEdit(callId: string, file: string, requestOrdinal: number) {
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValueOnce({
+      id: "source-" + callId, threadId: "session", toolCallId: callId, toolName: "edit_file",
+      operation: "edit", filePath: path.join(root, file), updatedAt: reviewTime + requestOrdinal * 1000 + 500
+    })
+  }
+
+  beforeEach(() => {
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReset().mockReturnValue(null)
+    db.exec("ALTER TABLE thread_messages ADD COLUMN tool_calls_json TEXT")
+    db.exec("ALTER TABLE thread_messages ADD COLUMN tool_call_id TEXT")
+    db.exec("ALTER TABLE thread_messages ADD COLUMN is_error INTEGER")
+    db.exec("ALTER TABLE thread_messages ADD COLUMN status TEXT")
+    db.exec("ALTER TABLE thread_messages ADD COLUMN created_at INTEGER")
+    db.exec(`
+      ALTER TABLE thread_messages ADD COLUMN provider_source_id TEXT;
+      ALTER TABLE thread_messages ADD COLUMN provider_occurrence INTEGER;
+      ALTER TABLE thread_messages ADD COLUMN stream_authority INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE thread_messages ADD COLUMN content_json TEXT;
+      ALTER TABLE thread_messages ADD COLUMN name TEXT;
+      ALTER TABLE thread_messages ADD COLUMN reasoning TEXT;
+      ALTER TABLE thread_messages ADD COLUMN goal_id TEXT;
+      ALTER TABLE thread_messages ADD COLUMN active_window_id TEXT;
+      CREATE UNIQUE INDEX message_id_lookup ON thread_messages(thread_id, message_id);
+      CREATE TABLE thread_message_fragment_states (
+        thread_id TEXT, message_id TEXT, PRIMARY KEY(thread_id, message_id)
+      );
+      CREATE TABLE trusted_tool_file_preview_sources (
+        thread_id TEXT, tool_call_id TEXT, file_path_key TEXT, source_id TEXT,
+        tool_name TEXT, operation TEXT, file_path TEXT, updated_at INTEGER,
+        PRIMARY KEY(thread_id, tool_call_id, file_path_key)
+      );
+      CREATE INDEX idx_trusted_tool_file_preview_sources_updated
+        ON trusted_tool_file_preview_sources(updated_at);`)
+    db.exec(`CREATE INDEX idx_thread_messages_role_order
+      ON thread_messages(thread_id, role, ordinal DESC, created_at DESC, message_id DESC);
+      CREATE INDEX idx_thread_messages_tool_call_order
+      ON thread_messages(thread_id, tool_call_id, ordinal) WHERE role='tool' AND tool_call_id IS NOT NULL`)
+    addMessage("one", "user", 1)
+  })
+
+  it("batches actual write targets and skips requests without an unambiguous successful receipt", async () => {
+    const addReceipt = (call: string, file: string, ordinal: number) => {
+      const target = path.join(root, file)
+      db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+        VALUES ('session', ?, ?, ?, 'edit_file', 'edit', ?, ?)`)
+        .run(call, target, randomUUID(), target, reviewTime + ordinal * 1000 + 500)
+    }
+    addMessage("first", "assistant", 2, "edit-one", "requested.txt")
+    addMessage("first-result", "tool", 3, "edit-one")
+    addReceipt("edit-one", "actual.txt", 2)
+    addMessage("second", "assistant", 4, "edit-two", "other.txt")
+    addMessage("second-result", "tool", 5, "edit-two")
+    addReceipt("edit-two", "actual.txt", 4)
+    addMessage("reused-first", "assistant", 6, "reused", "requested.txt")
+    addMessage("reused-second", "assistant", 7, "reused", "requested.txt")
+    addMessage("reused-result", "tool", 8, "reused")
+    addReceipt("reused", "second-actual.txt", 7)
+    addMessage("failed", "assistant", 9, "failed-call", "requested.txt")
+    addMessage("failed-result", "tool", 10, "failed-call")
+    addReceipt("failed-call", "ignored.txt", 9)
+    db.exec("UPDATE thread_messages SET status='error' WHERE message_id='failed-result'")
+    addMessage("nested", "assistant", 11, "outer", "requested.txt")
+    db.prepare("UPDATE thread_messages SET tool_calls_json=? WHERE message_id='nested'").run(
+      JSON.stringify([{ id: "outer", name: "edit_file", args: [{ id: "inner", name: "edit_file" }] }])
+    )
+    addMessage("nested-result", "tool", 12, "inner")
+    addReceipt("inner", "ignored.txt", 11)
+    const calls = [
+      ["first", "edit-one"], ["second", "edit-two"], ["first", "edit-two"],
+      ["reused-first", "reused"], ["reused-second", "reused"], ["failed", "failed-call"],
+      ["nested", "inner"]
+    ]
+    const clock = vi.spyOn(Date, "now").mockReturnValue(reviewTime + 20_000)
+    try {
+      addReceipt("edit-one", "old.txt", -24 * 60 * 60)
+      expect(await invoke("compactWriteTargets", calls)).toEqual([
+        path.join(root, "actual.txt"), path.join(root, "actual.txt"), null,
+        null, path.join(root, "second-actual.txt"), null, null
+      ])
+      addReceipt("edit-one", "still-current.txt", 1)
+      expect(await invoke("compactWriteTargets", [["first", "edit-one"]])).toEqual([null])
+      addMessage("extra-result", "tool", 13, "reused")
+      expect(await invoke("compactWriteTargets", [["reused-second", "reused"]])).toEqual([null])
+      await expect(invoke("compactWriteTargets", new Array(1))).rejects.toThrow("无效的文件工具列表")
+      await expect(invoke("compactWriteTargets", [["first", "bad\0id"]])).rejects.toThrow("无效的文件工具列表")
+      await expect(handlers.get("turnFiles:compactWriteTargets")!(event, "other-thread", calls))
+        .rejects.toThrow("无法访问此会话的文件历史")
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("only shows retained batch preview receipts at the global source cutoff", () => {
+    const evictedPath = path.resolve(root, "..", "evicted.txt")
+    const retainedPath = path.resolve(root, "..", "retained.txt")
+    addMessage("edit-calls", "assistant", 2)
+    db.prepare("UPDATE thread_messages SET tool_calls_json=? WHERE message_id='edit-calls'").run(JSON.stringify([
+      { id: "evicted", name: "edit_file", args: { path: evictedPath } },
+      { id: "retained", name: "edit_file", args: { path: retainedPath } }
+    ]))
+    addMessage("evicted-result", "tool", 3, "evicted")
+    addMessage("retained-result", "tool", 4, "retained")
+
+    const updatedAt = reviewTime + 2500
+    const addReceipt = db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+      VALUES ('session', ?, ?, ?, 'edit_file', 'edit', ?, ?)`)
+    addReceipt.run("evicted", evictedPath, randomUUID(), evictedPath, updatedAt)
+    addReceipt.run("retained", retainedPath, randomUUID(), retainedPath, updatedAt)
+    db.prepare(`WITH RECURSIVE newer(n) AS (
+      VALUES(1) UNION ALL SELECT n+1 FROM newer WHERE n<?
+    ) INSERT INTO trusted_tool_file_preview_sources
+      SELECT 'other-thread', 'newer-'||n, ?, 'source-'||n, 'edit_file', 'edit', ?, ? FROM newer`
+    ).run(TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES - 1, retainedPath, retainedPath, updatedAt)
+
+    expect(readCompactWriteTargets(db, "session", [
+      ["edit-calls", "evicted"], ["edit-calls", "retained"]
+    ], reviewTime)).toEqual([null, retainedPath])
+    expect(db.prepare("SELECT count(*) AS total FROM trusted_tool_file_preview_sources").get()?.total)
+      .toBe(TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES + 1)
+  })
+
+  it("distinguishes successive edit counts and patches from the net file changes", async () => {
+    addMessage("first", "assistant", 2, "edit-first", "requested.txt")
+    addMessage("first-result", "tool", 3, "edit-first")
+    addMessage("second", "assistant", 4, "edit-second", "requested.txt")
+    addMessage("second-result", "tool", 5, "edit-second")
+    await record("actual.txt", "start\n", "middle\n", "one", undefined, {
+      call: "edit-first", capturedAt: reviewTime + 2_250
+    })
+    await record("actual.txt", "middle\n", "final\nextra\n", "one", undefined, {
+      call: "edit-second", capturedAt: reviewTime + 4_250
+    })
+    confirmEdit("edit-first", "actual.txt", 2)
+    expect(await invoke("reviewForTool", "first", "edit-first")).toMatchObject({
+      file: { path: "actual.txt", added: 2, removed: 1 },
+      editCounts: { added: 1, removed: 1 }
+    })
+    confirmEdit("edit-first", "actual.txt", 2)
+    expect(await invoke("reviewForTool", "first", "edit-first", true)).toMatchObject({
+      editPatch: [{ oldStart: 1, newStart: 1, lines: ["-start", "+middle"] }]
+    })
+    confirmEdit("edit-second", "actual.txt", 4)
+    expect(await invoke("reviewForTool", "second", "edit-second", true)).toMatchObject({
+      file: { path: "actual.txt", added: 2, removed: 1 },
+      editCounts: { added: 2, removed: 1 },
+      editPatch: [{ oldStart: 1, newStart: 1, lines: ["-middle", "+final", "+extra"] }]
+    })
+    confirmEdit("edit-second", "actual.txt", 4)
+    expect(await invoke("reviewForTool", "second", "edit-second")).not.toHaveProperty("editPatch")
+    await expect(invoke("reviewForTool", "second", "edit-second", "yes")).rejects.toThrow("无效的差异选项")
+    db.exec(`UPDATE turn_file_capture_events
+      SET edit_counts=json_set(edit_counts,'$.capturedAt',0)
+      WHERE json_extract(edit_counts,'$.call')='edit-second'`)
+    confirmEdit("edit-second", "actual.txt", 4)
+    const stale = await invoke("reviewForTool", "second", "edit-second", true)
+    expect(stale).not.toHaveProperty("editCounts")
+    expect(stale).not.toHaveProperty("editPatch")
+  })
+
+  it.each(["traditional", "mixed"])("keeps the net diff out of an individual review of %s edit history", async (history) => {
+    const file = "same.txt"
+    const context = Array.from({ length: 8 }, (_, index) => `context-${index}\n`).join("")
+    const original = `OLD\n${context}OLD\nEND\n`
+    const first = `OLD\n${context}BLOCKED\nEND\n`
+    const second = `NEW\n${context}BLOCKED\nEND\n`
+    const final = `OLD\n${context}NEW\nEND\n`
+    const changes = [
+      { call: "move-match", before: original, after: first, oldString: "OLD\nEND", newString: "BLOCKED\nEND" },
+      { call: "legacy-edit", before: first, after: second, oldString: "OLD", newString: "NEW" },
+      { call: "swap-match", before: second, after: final, oldString: second, newString: final }
+    ]
+    const updateCall = db.prepare("UPDATE thread_messages SET tool_calls_json=? WHERE message_id=?")
+    for (const [index, change] of changes.entries()) {
+      const ordinal = index * 2 + 2
+      addMessage(change.call, "assistant", ordinal, change.call, file)
+      addMessage(change.call + "-result", "tool", ordinal + 1, change.call)
+      updateCall.run(JSON.stringify([{
+        id: change.call, name: "edit_file",
+        args: { path: file, old_string: change.oldString, new_string: change.newString }
+      }]), change.call)
+      const capture = history === "mixed" && change.call !== "legacy-edit"
+        ? { call: change.call, capturedAt: reviewTime + ordinal * 1000 + 250 } : undefined
+      await record(file, change.before, change.after, "one", undefined, capture)
+    }
+
+    const [archived] = await invoke("files", "one") as TurnFileItem[]
+    expect(archived).toMatchObject({ path: file, added: 1, removed: 1, reviewable: true })
+    const net = await invoke("patch", "one", archived.id)
+    // The net hunk contains the legacy edit's submitted replacement only at the other location.
+    expect(net).toContain("@@ -7,5 +7,5 @@")
+    expect(net).toContain("-OLD\n+NEW\n END\n")
+
+    const trustedPreviewPath = path.join(root, file)
+    confirmEdit("legacy-edit", file, 4)
+    expect(await invoke("reviewForTool", "legacy-edit", "legacy-edit")).toEqual({ trustedPreviewPath })
+    confirmEdit("legacy-edit", file, 4)
+    expect(await invoke("reviewForTool", "legacy-edit", "legacy-edit", true)).toEqual({ trustedPreviewPath })
+
+    if (history === "mixed") {
+      confirmEdit("swap-match", file, 6)
+      expect(await invoke("reviewForTool", "swap-match", "swap-match", true)).toMatchObject({
+        editCounts: { added: 2, removed: 2 },
+        editPatch: [
+          { oldStart: 1, newStart: 1, lines: expect.arrayContaining(["-NEW", "+OLD"]) },
+          { oldStart: 7, newStart: 7, lines: expect.arrayContaining(["-BLOCKED", "+NEW"]) }
+        ]
+      })
+    }
+  })
+
+  it.each([false, true])("returns the edit and turn diff, with the creation preview retained when it fits (%s)", async (large) => {
+    addMessage("create", "assistant", 2, "first-write", "requested.txt", "write_file")
+    addMessage("written", "tool", 3, "first-write")
+    addMessage("replace", "assistant", 4, "first-edit", "actual.txt")
+    addMessage("replaced", "tool", 5, "first-edit")
+    const prefix = large ? "x".repeat(110 * 1024) + "\n" : ""
+    await record("actual.txt", null, prefix + "initial\n", "one", undefined, {
+      call: "first-write", capturedAt: reviewTime + 2_250
+    })
+    await record("actual.txt", prefix + "initial\n", prefix + "final\n", "one", undefined, {
+      call: "first-edit", capturedAt: reviewTime + 4_250
+    })
+    db.prepare("UPDATE thread_messages SET content_json=? WHERE message_id='written'")
+      .run(JSON.stringify("Successfully wrote to 'actual.txt'"))
+    const archivedPath = path.join(root, "actual.txt")
+    expect(await invoke("compactWriteTargets", [["create", "first-write"]]))
+      .toEqual([archivedPath])
+    if (large) {
+      expect(await invoke("reviewForTool", "create", "first-write")).toEqual({ archivedPath })
+      expect(await invoke("reviewForTool", "create", "first-write", true)).toEqual({ archivedPath })
+    }
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValueOnce({
+      id: "source-write", threadId: "session", toolCallId: "first-write", toolName: "write_file",
+      operation: "write", filePath: path.join(root, "actual.txt"), updatedAt: reviewTime + 2_500
+    })
+    const write = await invoke("reviewForTool", "create", "first-write", true) as TurnFileToolReview
+    expect(write.file).toMatchObject({ path: "actual.txt", added: large ? 2 : 1, removed: 0 })
+    if (large) expect(write.editPatch).toBeUndefined()
+    else expect(write.editPatch).toMatchObject([{ lines: ["+initial"] }])
+    confirmEdit("first-edit", "actual.txt", 4)
+    expect(await invoke("reviewForTool", "replace", "first-edit", true)).toMatchObject({
+      editPatch: [{ lines: expect.arrayContaining(["-initial", "+final"]) }]
+    })
+    const net = await invoke("patch", "one", write.file.id)
+    expect(net).toContain("+final")
+    expect(net).not.toContain("initial")
+    db.prepare("UPDATE turn_file_changes SET result=NULL, edit_patches=NULL, note='历史快照已清理' WHERE id=?")
+      .run(write.file.id)
+    expect(await invoke("reviewForTool", "create", "first-write", true)).toEqual({ archivedPath })
+  })
+
+  it("keeps the individual patch after a later edit returns the file to its original contents", async () => {
+    addMessage("first", "assistant", 2, "edit-first", "same.txt")
+    addMessage("first-result", "tool", 3, "edit-first")
+    addMessage("second", "assistant", 4, "edit-second", "requested.txt")
+    addMessage("second-result", "tool", 5, "edit-second")
+    await record("same.txt", "start\n", "middle\n", "one", undefined, {
+      call: "edit-first", capturedAt: reviewTime + 2_250
+    })
+    await record("same.txt", "middle\n", "start\n", "one", undefined, {
+      call: "edit-second", capturedAt: reviewTime + 4_250
+    })
+    confirmEdit("edit-second", "same.txt", 4)
+    expect(await invoke("reviewForTool", "second", "edit-second", true)).toMatchObject({
+      file: { added: 0, removed: 0 },
+      editPatch: [{ oldStart: 1, newStart: 1, lines: ["-middle", "+start"] }]
+    })
+    const resultContent = db.prepare("UPDATE thread_messages SET content_json=? WHERE message_id='second-result'")
+    const success = JSON.stringify("Successfully replaced 1 occurrence(s) in 'same.txt'")
+    resultContent.run(success)
+    db.prepare("UPDATE thread_messages SET content_json=? WHERE message_id='first-result'").run(success)
+    const actualPath = path.join(root, "same.txt")
+    // After the preview grant expires the exact archived edit still identifies the file.
+    db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+      VALUES ('session', 'edit-second', ?, ?, 'edit_file', 'edit', ?, ?)`)
+      .run(actualPath, randomUUID(), actualPath, reviewTime + 4_500)
+    const summaryPaths = () => invoke("compactWriteTargets", [["second", "edit-second"], ["first", "edit-first"]])
+    expect(await summaryPaths()).toEqual([actualPath, actualPath])
+    const stats = await invoke("reviewForTool", "second", "edit-second")
+    expect(stats).toMatchObject({
+      file: { added: 0, removed: 0 }, hasEditPatch: true,
+      editCounts: { added: 1, removed: 1 }
+    })
+    expect(stats).not.toHaveProperty("editPatch")
+    expect(stats).not.toHaveProperty("trustedPreviewPath")
+    threadMetadata = { workspacePath: path.join(root, "another-workspace") }
+    const historical = await invoke("reviewForTool", "second", "edit-second", true)
+    expect(historical).toMatchObject({
+      file: { added: 0, removed: 0 },
+      archivedPath: path.join(root, "same.txt"),
+      editPatch: [{ oldStart: 1, newStart: 1, lines: ["-middle", "+start"] }]
+    })
+    expect(historical).not.toHaveProperty("trustedPreviewPath")
+    resultContent.run(JSON.stringify("Error editing file 'same.txt'"))
+    expect(await invoke("reviewForTool", "second", "edit-second", true)).toBeNull()
+    expect(await summaryPaths()).toEqual([null, actualPath])
+    resultContent.run(success)
+    db.exec(`UPDATE thread_messages SET tool_calls_json=json_insert(tool_calls_json,'$[#]',json('{"id":"child","name":"task"}'))
+             WHERE message_id='second'`)
+    expect(await invoke("reviewForTool", "second", "edit-second", true)).toBeNull()
+    expect(await summaryPaths()).toEqual([null, actualPath])
+    db.exec("UPDATE thread_messages SET tool_calls_json=json_remove(tool_calls_json,'$[#-1]') WHERE message_id='second'")
+    addMessage("retry-without-result", "assistant", 3, "edit-second", "other.txt")
+    expect(await invoke("reviewForTool", "second", "edit-second", true)).toBeNull()
+    expect(await summaryPaths()).toEqual([null, actualPath])
+  })
+
+  it("finds a saved edit before, between or after guidance without moving the summary anchor", async () => {
+    addMessage("before", "assistant", 2, "edit-first", "first.txt")
+    addMessage("result-first", "tool", 3, "edit-first")
+    addMessage("first-guide", "user", 4)
+    addMessage("between", "assistant", 5, "edit-between", "between.txt")
+    addMessage("result-between", "tool", 6, "edit-between")
+    addMessage("last-guide", "user", 7)
+    addMessage("after", "assistant", 8, "edit-last", "last.txt")
+    addMessage("result-last", "tool", 9, "edit-last")
+    db.exec("INSERT INTO turn_file_guidance VALUES ('session','one','last-guide')")
+    await record("first.txt", null, "first\n")
+    await record("between.txt", null, "between\n")
+    await record("last.txt", null, "last\n")
+
+    expect(await invoke("summaries", [], "before")).toEqual([])
+    expect(await invoke("summaries", ["last-guide"])).toMatchObject([{ turnId: "one", files: 3 }])
+    for (const [message, call, file, ordinal] of [
+      ["before", "edit-first", "first.txt", 2],
+      ["between", "edit-between", "between.txt", 5],
+      ["after", "edit-last", "last.txt", 8]
+    ] as const) {
+      confirmEdit(call, file, ordinal)
+      expect(await invoke("reviewForTool", message, call)).toMatchObject({
+        turn: "one", file: { path: file, currentPath: path.join(root, file) }
+      })
+    }
+  })
+
+  it("preserves an edit before guidance when its exact streamed result is replayed", async () => {
+    const call = "edit-before-guide"
+    const result = `run-${randomUUID()}-tool-${call}`
+    const replay = buildMessageSameRoleDuplicateId(result, "tool")
+    const actualPath = path.join(root, "actual.txt")
+    addMessage("before-guide", "assistant", 2, call, "requested.txt")
+    addMessage(result, "tool", 3, call)
+    addMessage("guide", "user", 4)
+    addMessage(replay, "tool", 5, call)
+    db.prepare(`UPDATE thread_messages SET provider_source_id=?, provider_occurrence=?,
+      stream_authority=?, content_json='"edited"', name='edit_file' WHERE message_id=?`)
+      .run(result, 1, 1, result)
+    db.prepare(`UPDATE thread_messages SET provider_source_id=?, provider_occurrence=2,
+      content_json='"edited"', name='edit_file' WHERE message_id=?`).run(result, replay)
+    db.exec("INSERT INTO turn_file_guidance VALUES ('session','one','guide')")
+    await record("actual.txt", "start\n", "middle\n", "one", undefined, {
+      call, capturedAt: reviewTime + 2_250
+    })
+    db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+      VALUES ('session', ?, ?, ?, 'edit_file', 'edit', ?, ?)`)
+      .run(call, actualPath, randomUUID(), actualPath, reviewTime + 2_500)
+    const clock = vi.spyOn(Date, "now").mockReturnValue(reviewTime + 10_000)
+    const calls = [["before-guide", call]]
+    try {
+      confirmEdit(call, "actual.txt", 2)
+      expect(await invoke("reviewForTool", "before-guide", call, true)).toMatchObject({
+        file: { path: "actual.txt", currentPath: actualPath },
+        editCounts: { added: 1, removed: 1 },
+        editPatch: [{ lines: ["-start", "+middle"] }]
+      })
+      expect(await invoke("compactWriteTargets", calls)).toEqual([actualPath])
+
+      db.prepare("UPDATE thread_messages SET stream_authority=1 WHERE message_id=?").run(replay)
+      expect(await invoke("reviewForTool", "before-guide", call, true)).toBe("ambiguous")
+      expect(await invoke("compactWriteTargets", calls)).toEqual([null])
+
+      db.prepare("UPDATE thread_messages SET stream_authority=0, content_json='\"different\"' WHERE message_id=?")
+        .run(replay)
+      expect(await invoke("reviewForTool", "before-guide", call, true)).toBe("ambiguous")
+      expect(await invoke("compactWriteTargets", calls)).toEqual([null])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("only uses a reused read receipt for its own successful tool occurrence", async () => {
+    addMessage("read-a", "assistant", 2, "same", "A.txt", "read_file")
+    addMessage("result-a", "tool", 3, "same")
+    addMessage("two", "user", 4)
+    addMessage("read-b", "assistant", 5, "same", "B-requested.txt", "read_file")
+    addMessage("result-b", "tool", 6, "same")
+    const actualPath = path.join(root, "outside", "B.txt")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "new-read-receipt", threadId: "session", toolCallId: "same", toolName: "read_file",
+      operation: "read", filePath: actualPath, updatedAt: reviewTime + 5500
+    })
+
+    expect(await invoke("reviewForTool", "read-a", "same")).toBe("ambiguous")
+    // Completed reads return a path receipt without querying historical diffs.
+    db.exec("DROP TABLE turn_file_changes")
+    stopping = new Promise(() => {})
+    expect(await invoke("reviewForTool", "read-b", "same")).toEqual({ trustedPreviewPath: actualPath })
+    db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='result-a'").run(reviewTime + 5500)
+    expect(await invoke("reviewForTool", "read-a", "same")).toBe("ambiguous")
+    expect(await invoke("reviewForTool", "read-b", "same")).toBe("ambiguous")
+    db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='result-a'").run(reviewTime + 3000)
+    db.exec("UPDATE thread_messages SET is_error=1 WHERE message_id='result-b'")
+    expect(await invoke("reviewForTool", "read-b", "same")).toBe("ambiguous")
+  })
+
+  it.each([["write_file", "write"], ["edit_file", "edit"]] as const)(
+    "opens the verified external file for only the latest sequential %s with the same ID", async (name, operation) => {
+      const outside = path.join(path.dirname(root), "external-notes.txt")
+      addMessage("first", "assistant", 2, "same", outside, name)
+      addMessage("result-a", "tool", 3, "same")
+      addMessage("next", "user", 4)
+      addMessage("second", "assistant", 5, "same", outside, name)
+      addMessage("result-b", "tool", 6, "same")
+      vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+        id: "latest", threadId: "session", toolCallId: "same", toolName: name, operation,
+        filePath: outside, updatedAt: reviewTime + 5500
+      })
+      db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+        VALUES ('session','same',?,'latest',?,?,?,?)`)
+        .run(outside, name, operation, outside, reviewTime + 5500)
+      const summaryPaths = () => readCompactWriteTargets(db, "session", [
+        ["first", "same"], ["second", "same"]
+      ], reviewTime)
+      expect(await invoke("reviewForTool", "first", "same")).toBe("ambiguous")
+      expect(await invoke("reviewForTool", "second", "same")).toEqual({ trustedPreviewPath: outside })
+      expect(summaryPaths()).toEqual([null, outside])
+      db.exec("UPDATE thread_messages SET created_at='invalid' WHERE message_id='result-b'")
+      expect(await invoke("reviewForTool", "second", "same")).toBe("ambiguous")
+      expect(summaryPaths()).toEqual([null, null])
+      db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='result-b'").run(reviewTime + 6000)
+      db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='result-a'").run(reviewTime + 5000)
+      expect(await invoke("reviewForTool", "second", "same")).toBe("ambiguous")
+      expect(summaryPaths()).toEqual([null, null])
+      db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='result-a'").run(reviewTime + 3000)
+      addMessage("z-unknown-call", "assistant", 5)
+      db.exec("UPDATE thread_messages SET tool_calls_json='{' WHERE message_id='z-unknown-call'")
+      expect(await invoke("reviewForTool", "second", "same")).toBe("ambiguous")
+      expect(summaryPaths()).toEqual([null, null])
+      db.exec("DELETE FROM thread_messages WHERE message_id='z-unknown-call'")
+      db.prepare("UPDATE thread_messages SET tool_calls_json=? WHERE message_id='second'")
+        .run(JSON.stringify([{ id: "same", name }, { id: "same" }]))
+      expect(await invoke("reviewForTool", "second", "same")).toBe("ambiguous")
+      expect(summaryPaths()).toEqual([null, null])
+    }
+  )
+
+  it.each([
+    { previousResultTime: reviewTime + 3000, verified: true },
+    { previousResultTime: reviewTime + 8500, verified: false },
+    { previousResultTime: null, verified: false }
+  ])("checks every older reused read result for nonoverlapping evidence ($previousResultTime)", async ({
+    previousResultTime, verified
+  }) => {
+    for (const [ordinal, id] of [[2, "first"], [5, "second"], [8, "third"]] as const) {
+      if (ordinal !== 2) addMessage(`user-${id}`, "user", ordinal - 1)
+      addMessage(`read-${id}`, "assistant", ordinal, "reused", "requested.txt", "read_file")
+      addMessage(`result-${id}`, "tool", ordinal + 1, "reused")
+    }
+    addMessage("unrelated-result", "tool", 3, "other-call")
+    db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='unrelated-result'").run(reviewTime + 8500)
+    db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='result-first'").run(previousResultTime)
+    const actualPath = path.join(root, "outside", "actual.txt")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "latest-read", threadId: "session", toolCallId: "reused", toolName: "read_file",
+      operation: "read", filePath: actualPath, updatedAt: reviewTime + 8500
+    })
+
+    expect(await invoke("reviewForTool", "read-third", "reused")).toEqual(
+      verified ? { trustedPreviewPath: actualPath } : "ambiguous"
+    )
+    expect(await invoke("reviewForTool", "read-first", "reused")).toBe("ambiguous")
+  })
+
+  function setLiveTranscript(messages: Array<{
+    id: string; role: "assistant" | "tool"; tool_call_id?: string; tool_calls?: { id: string }[]
+  }>, boundary = 1) {
+    // Bind the production wait to a physical-run fixture without starting Electron.
+    const source = ts.createSourceFile("agent.ts", readFileSync("src/main/ipc/agent.ts", "utf8"), ts.ScriptTarget.Latest, true)
+    const waitDeclaration = source.statements.find((statement) =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === "waitForLiveToolResultForPreview"
+    )!
+    const code = ts.transpileModule(waitDeclaration.getText(source), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+    }).outputText
+    const pending = { messages, timer: true, filePreviewFlushed: undefined as PromiseWithResolvers<void> | undefined }
+    const bindings = {
+      turnStates: new Map([["session", { runToken: "run", userMessageId: "active-user" }]]),
+      activeRuns: new Map([["session", new AbortController()]]),
+      isCurrentRunMessageQueueOwner: () => true,
+      pendingStreamTranscriptKey: () => "session-run",
+      pendingStreamTranscriptMessages: new Map([["session-run", pending]]),
+      getAbortingForegroundSettlement: () => stopping,
+      streamTranscriptAssistantIdentities: new Map(),
+      streamTranscriptBoundaries: new Map(),
+      getMessageProviderOccurrence: () => undefined,
+      getThreadTranscriptBoundaryOrdinal: () => boundary
+    }
+    const wait = new Function("exports", ...Object.keys(bindings),
+      `${code}\nreturn exports.waitForLiveToolResultForPreview`
+    )({}, ...Object.values(bindings)) as WaitForLiveToolResult
+    waitForLiveToolResult = vi.fn(wait)
+    return pending
+  }
+
+  it.each([
+    { toolName: "read_file", operation: "read", assistantReady: false },
+    { toolName: "read_file", operation: "read", assistantReady: true },
+    { toolName: "write_file", operation: "write", assistantReady: true },
+    { toolName: "edit_file", operation: "edit", assistantReady: true }
+  ] as const)("waits for the ordinary live $toolName write (assistant ready=$assistantReady)", async ({
+    toolName, operation, assistantReady
+  }) => {
+    if (assistantReady) addMessage("live-assistant", "assistant", 2, "live", "requested.txt", toolName)
+    const isRead = operation === "read"
+    const actualPath = path.join(root, "actual.txt")
+    if (!isRead) {
+      await record("requested.txt", "original\n", "changed by another call\n")
+      await record("actual.txt", operation === "write" ? null : "original\n", "changed by the live call\n")
+    }
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "live-receipt", threadId: "session", toolCallId: "live", toolName,
+      operation, filePath: actualPath, updatedAt: reviewTime + 2500
+    })
+    const pending = setLiveTranscript([
+      ...(assistantReady ? [] : [{ id: "live-assistant", role: "assistant" as const, tool_calls: [{ id: "live" }] }]),
+      { id: "live-result", role: "tool", tool_call_id: "live" }
+    ])
+    const reviewPromise = invoke("reviewForTool", "live-assistant", "live")
+    await Promise.resolve()
+    expect(pending.filePreviewFlushed).toBeDefined()
+    expect(db.prepare("SELECT 1 FROM thread_messages WHERE message_id='live-result'").get()).toBeUndefined()
+
+    if (!assistantReady) addMessage("live-assistant", "assistant", 2, "live", "requested.txt", toolName)
+    addMessage("live-result", "tool", 3, "live")
+    pending.filePreviewFlushed?.resolve()
+    const review = await reviewPromise
+    if (isRead) expect(review).toEqual({ trustedPreviewPath: actualPath })
+    else expect(review).toMatchObject({ turn: "one", file: { path: "actual.txt", currentPath: actualPath } })
+    expect(waitForLiveToolResult).toHaveBeenCalledExactlyOnceWith(
+      "session", "live-assistant", "live", assistantReady ? 2 : undefined, toolName !== "read_file" || !assistantReady
+    )
+  })
+
+  it.each([false, true])("only waits for the current occurrence of a reused tool ID (request saved: %s)", async (saved) => {
+    addMessage("old-read", "assistant", 2, "reused", "old.txt", "read_file")
+    addMessage("old-result", "tool", 3, "reused")
+    addMessage("unanswered", "assistant", 4, "reused", "unfinished.txt", "read_file")
+    addMessage("active-user", "user", 5)
+    if (saved) addMessage("new-read", "assistant", 6, "reused", "new.txt", "read_file")
+    const pending = setLiveTranscript([
+      ...(saved ? [] : [{ id: "new-read", role: "assistant" as const, tool_calls: [{ id: "reused" }] }]),
+      { id: "new-result", role: "tool", tool_call_id: "reused" }
+    ], 5)
+    stopping = new Promise(() => {})
+    const actualPath = path.join(root, "old.txt")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "old-receipt", threadId: "session", toolCallId: "reused", toolName: "read_file",
+      operation: "read", filePath: actualPath, updatedAt: reviewTime + 2500
+    })
+
+    expect(await invoke("reviewForTool", "old-read", "reused")).toEqual({ trustedPreviewPath: actualPath })
+    expect(waitForLiveToolResult).not.toHaveBeenCalled()
+    expect(await invoke("reviewForTool", "unanswered", "reused")).toBe("ambiguous")
+    expect(await invoke("reviewForTool", "missing", "reused")).toBeNull()
+    expect(pending.filePreviewFlushed).toBeUndefined()
+    expect(db.prepare("SELECT 1 FROM thread_messages WHERE message_id='new-result'").get()).toBeUndefined()
+  })
+
+  it.each([true, false])("never assigns the requested file's patch to a redirected edit after its receipt expires (actual snapshot retained: %s)", async (retained) => {
+    addMessage("first", "assistant", 2, "call-a", "requested.txt")
+    addMessage("first-result", "tool", 3, "call-a")
+    addMessage("redirected", "assistant", 4, "call-b", "requested.txt")
+    addMessage("second-result", "tool", 5, "call-b")
+    await record("requested.txt", "old\n", "first change\n")
+    if (retained) await record("actual.txt", "old\n", "second change\n")
+
+    confirmEdit("call-b", "actual.txt", 4)
+    const fresh = await invoke("reviewForTool", "redirected", "call-b")
+    expect(fresh).toMatchObject(retained
+      ? { file: { path: "actual.txt" } }
+      : { trustedPreviewPath: path.join(root, "actual.txt") })
+    expect(await invoke("reviewForTool", "redirected", "call-b")).toBeNull()
+    expect(await invoke("files", "one")).toHaveLength(retained ? 2 : 1)
+  })
+
+  it("recovers only the selected file's legacy counts for an individual tool review", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "selected.txt")
+    addMessage("result", "tool", 3, "edit")
+    confirmEdit("edit", "selected.txt", 2)
+    await record("selected.txt", "selected old\n".repeat(400), "selected new\n".repeat(450))
+    await record("adjacent.txt", "adjacent old\n".repeat(600), "adjacent new\n".repeat(650))
+    db.exec("UPDATE turn_file_changes SET added=NULL, removed=NULL")
+    const selected = db.prepare("SELECT id FROM turn_file_changes WHERE path='selected.txt'").get()!
+    const adjacent = db.prepare("SELECT id FROM turn_file_changes WHERE path='adjacent.txt'").get()!
+    const id = Number(selected.id)
+
+    vi.mocked(getHistoricalReplacementCounts).mockClear()
+    expect(await invoke("reviewForTool", "assistant", "edit")).toMatchObject({
+      turn: "one", file: { id, added: 450, removed: 400 }
+    })
+    expect(getHistoricalReplacementCounts).toHaveBeenCalledExactlyOnceWith("session", "one", id)
+    await expect(historicalReplacementCounts(db, "session", "one", { id })).resolves.toEqual({
+      [id]: { added: 450, removed: 400 }
+    })
+    await expect(historicalReplacementCounts(db, "session", "one")).resolves.toEqual({
+      [id]: { added: 450, removed: 400 },
+      [Number(adjacent.id)]: { added: 650, removed: 600 }
+    })
+    await expect(historicalReplacementCounts(db, "session", "other", { id })).resolves.toEqual({})
+    await expect(historicalReplacementCounts(db, "other", "one", { id })).resolves.toEqual({})
+
+    let current = true
+    const pending = historicalReplacementCounts(db, "session", "one", { id, current: () => current })
+    current = false
+    await expect(pending).resolves.toEqual({})
+  })
+
+  it("keeps a single traditional edit reviewable alongside repeated compact edits to another file", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "selected.txt")
+    addMessage("result", "tool", 3, "edit")
+    await record("selected.txt", "before\n", "after\n")
+    await record("other.txt", "one\n", "two\n", "one", undefined, {
+      call: "other-1", capturedAt: reviewTime + 4250
+    })
+    await record("other.txt", "two\n", "three\n", "one", undefined, {
+      call: "other-2", capturedAt: reviewTime + 6250
+    })
+    confirmEdit("edit", "selected.txt", 2)
+    expect(await invoke("reviewForTool", "assistant", "edit", true)).toMatchObject({
+      turn: "one", file: { path: "selected.txt", added: 1, removed: 1 }
+    })
+  })
+
+  it("preserves a short legacy UTF-16 patch without requiring historical counts", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "wide.txt")
+    addMessage("result", "tool", 3, "edit")
+    confirmEdit("edit", "wide.txt", 2)
+    await record("wide.txt", "before\n", "after\n")
+    const before = Buffer.from("\uFEFFbefore\n", "utf16le")
+    const after = Buffer.from("\uFEFFafter\n", "utf16le")
+    db.prepare(`UPDATE turn_file_changes SET original=?, result=?, bytes=?, added=NULL,
+      removed=NULL, text_encodings=NULL WHERE path='wide.txt'`).run(before, after, before.length + after.length)
+
+    vi.mocked(getHistoricalReplacementCounts).mockClear()
+    const saved = await invoke("reviewForTool", "assistant", "edit") as TurnFileToolReview
+    expect(saved).toMatchObject({ turn: "one", file: { path: "wide.txt", added: null, removed: null } })
+    expect(getHistoricalReplacementCounts).not.toHaveBeenCalled()
+    expect(await invoke("patch", "one", saved.file.id)).toContain("+after")
+  })
+
+  it("keeps a hook-adjusted saved edit after rebind without a current file shortcut", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "before-hook.txt")
+    addMessage("result", "tool", 3, "edit")
+    const receipt = {
+      id: "receipt", threadId: "session", toolCallId: "edit", toolName: "edit_file",
+      operation: "edit" as const, filePath: path.join(root, "after-hook.txt"), updatedAt: reviewTime + 2500
+    }
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue(receipt)
+    threadMetadata = { workspacePath: path.join(root, "new-project") }
+    expect(await invoke("reviewForTool", "assistant", "edit")).toEqual({
+      trustedPreviewPath: receipt.filePath
+    })
+    expect(resolveTrustedToolFilePreviewSource).toHaveBeenCalledWith("session", "edit", { cache: false })
+    await record("after-hook.txt", "before\n", "historic edit\n")
+    const saved = await invoke("reviewForTool", "assistant", "edit") as TurnFileToolReview
+    expect(saved).toMatchObject({
+      turn: "one", file: { path: "after-hook.txt", currentPath: null, added: 1, removed: 1 },
+      trustedPreviewPath: receipt.filePath
+    })
+    expect(await invoke("patch", saved.turn, saved.file.id)).toContain("+historic edit")
+
+    const withoutPatch = path.join(root, "other", "after-hook.txt")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({ ...receipt, filePath: withoutPatch })
+    expect(await invoke("reviewForTool", "assistant", "edit")).toEqual({
+      trustedPreviewPath: withoutPatch
+    })
+  })
+
+  it("chooses the exact historical path for two Windows files with distinct casing", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "report.txt")
+    addMessage("result", "tool", 3, "edit")
+    await record("Report.txt", "upper old\n", "upper new\n")
+    await record("separate.txt", "lower old\n", "lower new\n")
+    // Supply two archived paths even if the host test volume cannot store both spellings.
+    db.exec("UPDATE turn_file_changes SET path='report.txt' WHERE path='separate.txt'")
+    confirmEdit("edit", "report.txt", 2)
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    try {
+      const saved = await invoke("reviewForTool", "assistant", "edit") as TurnFileToolReview
+      expect(saved.file.path).toBe("report.txt")
+      expect(await invoke("patch", saved.turn, saved.file.id)).toContain("+lower new")
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
+  })
+
+  it.skipIf(process.platform !== "darwin")("checks the on-disk spelling of a trusted macOS path before opening its saved diff", async () => {
+    const recorded = "Report.txt"
+    const alias = "report.txt"
+    const recordedPath = path.join(root, recorded)
+    const aliasPath = path.join(root, alias)
+    addMessage("assistant", "assistant", 2, "edit", alias)
+    addMessage("result", "tool", 3, "edit")
+    await record(recorded, "before\n", "historic edit\n")
+
+    // A submitted path alone cannot use the spelling fallback.
+    expect(await invoke("reviewForTool", "assistant", "edit")).toBeNull()
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "receipt", threadId: "session", toolCallId: "edit", toolName: "edit_file",
+      operation: "edit", filePath: aliasPath, updatedAt: reviewTime + 2500
+    })
+    if (await realpath(aliasPath).catch(() => undefined) !== recordedPath) {
+      await writeFile(aliasPath, "a distinct file\n", { flag: "wx" })
+      expect(await invoke("reviewForTool", "assistant", "edit")).toEqual({ trustedPreviewPath: aliasPath })
+      return
+    }
+
+    threadMetadata = { workspacePath: root }
+    const saved = await invoke("reviewForTool", "assistant", "edit") as TurnFileToolReview
+    expect(saved).toMatchObject({
+      turn: "one", file: { path: recorded, currentPath: recordedPath }, trustedPreviewPath: aliasPath
+    })
+    expect(await invoke("patch", saved.turn, saved.file.id)).toContain("+historic edit")
+
+    await unlink(recordedPath)
+    expect(await invoke("reviewForTool", "assistant", "edit")).toEqual({ trustedPreviewPath: aliasPath })
+    const other = path.join(root, "other.txt")
+    await writeFile(other, "another file\n")
+    await symlink(other, aliasPath)
+    expect(await invoke("reviewForTool", "assistant", "edit")).toEqual({ trustedPreviewPath: aliasPath })
+  })
+
+  it("requires the durable assistant and its own successful result before returning a receipt", async () => {
+    const receipt = {
+      id: "old-receipt", threadId: "session", toolCallId: "same", toolName: "edit_file",
+      operation: "edit" as const, filePath: path.join(root, "previous.txt"), updatedAt: reviewTime + 2500
+    }
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue(receipt)
+    expect(await invoke("reviewForTool", "new-assistant", "same")).toBeNull()
+    addMessage("new-assistant", "assistant", 2, "same", "requested.txt")
+    expect(await invoke("reviewForTool", "new-assistant", "same")).toBeNull()
+    addMessage("result", "tool", 3, "same")
+    db.exec("UPDATE thread_messages SET status='error',is_error=0 WHERE message_id='result'")
+    expect(await invoke("reviewForTool", "new-assistant", "same")).toBe("ambiguous")
+    db.exec("UPDATE thread_messages SET status=NULL,is_error=1 WHERE message_id='result'")
+    expect(await invoke("reviewForTool", "new-assistant", "same")).toBe("ambiguous")
+    expect(resolveTrustedToolFilePreviewSource).not.toHaveBeenCalled()
+
+    db.exec("UPDATE thread_messages SET is_error=0 WHERE message_id='result'")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      ...receipt, toolName: "read_file", operation: "read"
+    })
+    expect(await invoke("reviewForTool", "new-assistant", "same")).toBeNull()
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue(receipt)
+    addMessage("two", "user", 4)
+    expect(await invoke("reviewForTool", "still-not-durable", "same")).toBeNull()
+    addMessage("still-not-durable", "assistant", 5, "same", "another.txt")
+    expect(await invoke("reviewForTool", "still-not-durable", "same")).toBe("ambiguous")
+  })
+
+  it("opens an older saved edit while a later turn is still stopping", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "one.txt")
+    addMessage("result", "tool", 3, "edit")
+    addMessage("two", "user", 4)
+    addMessage("later", "assistant", 5, "next-edit", "two.txt")
+    confirmEdit("edit", "one.txt", 2)
+    await record("one.txt", "before\n", "after\n")
+    const settlement = Promise.withResolvers<void>()
+    stopping = settlement.promise
+    try {
+      const review = invoke("reviewForTool", "assistant", "edit")
+      const nextTick = new Promise<string>((resolve) => setImmediate(() => resolve("pending")))
+      expect(await Promise.race([review, nextTick])).toMatchObject({
+        turn: "one", file: { path: "one.txt" }
+      })
+    } finally {
+      settlement.resolve()
+    }
+  })
+
+  it("waits for the selected edit's pending result", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "one.txt")
+    const settlement = Promise.withResolvers<void>()
+    stopping = settlement.promise
+    setLiveTranscript([])
+    const review = invoke("reviewForTool", "assistant", "edit")
+    const nextTick = new Promise<string>((resolve) => setImmediate(() => resolve("pending")))
+    expect(await Promise.race([review, nextTick])).toBe("pending")
+    addMessage("result", "tool", 3, "edit")
+    confirmEdit("edit", "one.txt", 2)
+    settlement.resolve()
+    await expect(review).resolves.toEqual({ trustedPreviewPath: path.join(root, "one.txt") })
+  })
+
+  it("does not return a receipt when the thread changes during settlement", async () => {
+    addMessage("assistant", "assistant", 2, "edit", "requested.txt")
+    const settlement = Promise.withResolvers<void>()
+    stopping = settlement.promise
+    setLiveTranscript([])
+    const review = invoke("reviewForTool", "assistant", "edit")
+    await Promise.resolve()
+    threadMetadata.cmb_thread_incarnation = "replacement"
+    settlement.resolve()
+    expect(await review).toBeNull()
+    expect(resolveTrustedToolFilePreviewSource).not.toHaveBeenCalled()
+  })
+
+  it("scopes reused provider IDs to their durable messages and excludes detached notifications", async () => {
+    addMessage("assistant", "assistant", 2, "same", "one.txt")
+    addMessage("result", "tool", 3, "same")
+    addMessage("notification", "assistant", 5, "notification-edit", "one.txt")
+    addMessage("two", "user", 6)
+    addMessage("next-assistant", "assistant", 7, "same", "two.txt")
+    addMessage("next-result", "tool", 8, "same")
+    db.prepare("INSERT INTO thread_graph_transcript_boundaries VALUES ('session',?,4)")
+      .run(`${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}detached`)
+    await record("one.txt", null, "one\n")
+    await record("two.txt", null, "two\n", "two")
+    threadMetadata = { workspacePath: path.join(root, "new-project") }
+    const first = await invoke("reviewForTool", "assistant", "same")
+    const second = await invoke("reviewForTool", "next-assistant", "same")
+    expect(first).toBe("ambiguous")
+    expect(second).toBe("ambiguous")
+    expect(await invoke("files", "one")).toMatchObject([{ path: "one.txt", currentPath: null }])
+    expect(await invoke("files", "two")).toMatchObject([{ path: "two.txt", currentPath: null }])
+    expect(resolveTrustedToolFilePreviewSource).toHaveBeenCalledTimes(1)
+    expect(await invoke("reviewForTool", "notification", "notification-edit")).toBeNull()
+    expect(await invoke("reviewForTool", "assistant", "other")).toBeNull()
+    await expect(invoke("reviewForTool", "assistant", "bad\0id")).rejects.toThrow("无效的工具调用")
+    await expect(handlers.get("turnFiles:reviewForTool")!(event, "other", "assistant", "same")).rejects.toThrow("无法访问")
+  })
+
+  it("reviews an expired edit captured in the result millisecond unless another call can own it", async () => {
+    const filePath = path.join(root, "actual.txt")
+    const capturedAt = reviewTime + 4000
+    addMessage("request", "assistant", 2, "edit", "actual.txt")
+    addMessage("result", "tool", 4, "edit")
+    db.prepare("UPDATE thread_messages SET content_json=? WHERE message_id='result'")
+      .run(JSON.stringify(`Successfully replaced 1 occurrence(s) in '${filePath}'`))
+    await record("actual.txt", "before\n", "after\n", "one", undefined, { call: "edit", capturedAt })
+    // The archived capture is the only evidence after the preview receipt has gone.
+    const targets = () => invoke("compactWriteTargets", [["request", "edit"]])
+    const review = () => invoke("reviewForTool", "request", "edit", true)
+    expect(await targets()).toEqual([filePath])
+    const saved = await review()
+    expect(saved).toMatchObject({ file: { path: "actual.txt" }, editPatch: [{ lines: ["-before", "+after"] }] })
+    expect(saved).not.toHaveProperty("trustedPreviewPath")
+
+    addMessage("parallel-task", "assistant", 3, "spawn", undefined, "task")
+    expect(await targets()).toEqual([null])
+    expect(await review()).toBeNull()
+    db.exec("DELETE FROM thread_messages WHERE message_id='parallel-task'")
+
+    db.exec(`WITH RECURSIVE tail(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM tail WHERE i<1000)
+      INSERT INTO thread_messages (thread_id,message_id,role,ordinal,created_at)
+      SELECT 'session','tail-' || i,'assistant',4+i,${capturedAt}+i FROM tail`)
+    expect(await targets()).toEqual([null])
+    expect(await review()).toBeNull()
+    const setCaptureTime = db.prepare(`UPDATE turn_file_capture_events
+      SET edit_counts=json_set(edit_counts,'$.capturedAt',?) WHERE thread='session' AND turn='one' AND state='recorded'`)
+    setCaptureTime.run(capturedAt - 1)
+    expect(await targets()).toEqual([filePath])
+    expect(await review()).toMatchObject({ file: { path: "actual.txt" } })
+    setCaptureTime.run(capturedAt)
+    db.exec("DELETE FROM thread_messages WHERE message_id GLOB 'tail-*'")
+
+    addMessage("another-request", "assistant", 5, "edit", "actual.txt")
+    db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='another-request'").run(capturedAt)
+    expect(await targets()).toEqual([null])
+    expect(await review()).toBeNull()
+
+    // A second capture must remain ambiguous even if only its timestamp precedes the result.
+    await record("other.txt", "old\n", "new\n", "one", undefined, { call: "edit", capturedAt: capturedAt - 1 })
+    expect(await targets()).toEqual([null])
+    expect(await review()).toBeNull()
+  })
+
+  it("recovers expired edits with the same call ID in separate turns without borrowing overlapping results", async () => {
+    addMessage("first", "assistant", 2, "reused-edit", "first-request.txt")
+    addMessage("first-result", "tool", 3, "reused-edit")
+    addMessage("guide", "user", 5)
+    addMessage("second-turn", "user", 7)
+    addMessage("second", "assistant", 8, "reused-edit", "second-request.txt")
+    addMessage("second-result", "tool", 9, "reused-edit")
+    db.exec("INSERT INTO turn_file_guidance VALUES ('session','one','guide')")
+    const setResult = db.prepare("UPDATE thread_messages SET content_json=? WHERE message_id=?")
+    const receipt = db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+      VALUES ('session','reused-edit',?,?,'edit_file','edit',?,?)`)
+    const expected: string[] = []
+    const calls = [["first", "reused-edit"], ["second", "reused-edit"]]
+    for (const [message, turn, ordinal] of [["first", "one", 2], ["second", "second-turn", 8]] as const) {
+      const file = `${message}-actual.txt`
+      const filePath = path.join(root, file)
+      const capturedAt = reviewTime + ordinal * 1000 + 250
+      await record(file, "original\n", `${message}\n`, turn, undefined, { call: "reused-edit", capturedAt })
+      setResult.run(JSON.stringify(`Successfully replaced 1 occurrence(s) in '${message}-request.txt'`), `${message}-result`)
+      receipt.run(filePath, randomUUID(), filePath, capturedAt + 100)
+      expected.push(filePath)
+    }
+
+    const clock = vi.spyOn(Date, "now").mockReturnValue(reviewTime + 24 * 60 * 60 * 1000 + 10_000)
+    try {
+      expect(await invoke("compactWriteTargets", calls)).toEqual(expected)
+      for (const [message, turn] of [["first", "one"], ["second", "second-turn"]]) {
+        const review = await invoke("reviewForTool", message, "reused-edit", true)
+        expect(review).toMatchObject({
+          turn, file: { path: `${message}-actual.txt` },
+          editPatch: [{ lines: ["-original", `+${message}`] }]
+        })
+        expect(review).not.toHaveProperty("trustedPreviewPath")
+      }
+
+      // A result within the first turn's wrapped guidance still makes it ambiguous.
+      addMessage("duplicate", "tool", 6, "reused-edit")
+      expect(await invoke("compactWriteTargets", calls)).toEqual([null, expected[1]])
+      expect(await invoke("reviewForTool", "first", "reused-edit", true)).toBe("ambiguous")
+      db.exec("DELETE FROM thread_messages WHERE message_id='duplicate'")
+
+      db.prepare("UPDATE thread_messages SET created_at=? WHERE message_id='second-result'").run(reviewTime + 2500)
+      expect(await invoke("compactWriteTargets", calls)).toEqual([null, null])
+      expect(await invoke("reviewForTool", "first", "reused-edit", true)).toBe("ambiguous")
+      expect(await invoke("reviewForTool", "second", "reused-edit", true)).toBe("ambiguous")
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it.each(["lost history access", "replaced thread", "worker failure"])(
+    "handles %s during an archived file lookup", async (outcome) => {
+      addMessage("archived-assistant", "assistant", 2, "edit", "request.txt")
+      addMessage("archived-result", "tool", 3, "edit")
+      const reply = Promise.withResolvers<Awaited<ReturnType<typeof getArchivedToolFile>>>()
+      const entered = Promise.withResolvers<void>()
+      vi.mocked(getArchivedToolFile).mockImplementationOnce(() => {
+        entered.resolve()
+        return reply.promise
+      })
+
+      const review = invoke("reviewForTool", "archived-assistant", "edit")
+      await entered.promise
+      if (outcome === "lost history access") historyAccess = false
+      if (outcome === "replaced thread") threadMetadata[THREAD_INCARNATION_METADATA_KEY] = randomUUID()
+      const expected = outcome === "lost history access"
+        ? expect(review).rejects.toThrow("无法访问此会话的文件历史") : expect(review).resolves.toBeNull()
+      if (outcome === "worker failure") reply.reject(new Error("文件历史处理超时"))
+      else reply.resolve({ root, relative: "actual.txt", id: 1, patchKey: "edit",
+        added: 1, removed: 1, netAdded: 1, netRemoved: 1 })
+      await expected
+    }
+  )
+
+  it("keeps an expired edit receipt when a detached notification reuses its call ID", async () => {
+    addMessage("foreground", "assistant", 2, "shared-edit", "request.txt")
+    addMessage("foreground-result", "tool", 3, "shared-edit")
+    db.prepare("INSERT INTO thread_graph_transcript_boundaries VALUES ('session',?,4)")
+      .run(`${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}report`)
+    addMessage("report", "assistant", 5, "shared-edit", "report.txt")
+    addMessage("report-result", "tool", 6, "shared-edit")
+    const setResult = db.prepare("UPDATE thread_messages SET content_json=? WHERE message_id=?")
+    setResult.run(JSON.stringify("Successfully replaced 1 occurrence(s) in 'request.txt'"), "foreground-result")
+    setResult.run(JSON.stringify("Successfully replaced 1 occurrence(s) in 'report.txt'"), "report-result")
+    const capturedAt = reviewTime + 2250
+    const filePath = path.join(root, "actual.txt")
+    await record("actual.txt", "before\n", "after\n", "one", undefined, { call: "shared-edit", capturedAt })
+    db.prepare(`INSERT INTO trusted_tool_file_preview_sources
+      VALUES ('session','shared-edit',?,?,'edit_file','edit',?,?)`)
+      .run(filePath, randomUUID(), filePath, capturedAt + 100)
+
+    const clock = vi.spyOn(Date, "now").mockReturnValue(reviewTime + 24 * 60 * 60 * 1000 + 10_000)
+    try {
+      expect(await invoke("compactWriteTargets", [["foreground", "shared-edit"], ["report", "shared-edit"]]))
+        .toEqual([filePath, null])
+      const review = await invoke("reviewForTool", "foreground", "shared-edit", true)
+      expect(review).toMatchObject({
+        turn: "one", file: { path: "actual.txt" }, editPatch: [{ lines: ["-before", "+after"] }]
+      })
+      expect(review).not.toHaveProperty("trustedPreviewPath")
+      expect(await invoke("reviewForTool", "report", "shared-edit", true)).toBe("ambiguous")
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("opens a detached report's verified file without borrowing the preceding user's diff", async () => {
+    addMessage("report", "assistant", 5, "report-write", "one.txt")
+    addMessage("report-result", "tool", 6, "report-write")
+    db.prepare("INSERT INTO thread_graph_transcript_boundaries VALUES ('session',?,4)")
+      .run(`${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}report`)
+    await record("one.txt", null, "foreground contents\n")
+    const filePath = path.join(root, "one.txt")
+    expect(await invoke("reviewForTool", "report", "report-write")).toBeNull()
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "report-receipt", threadId: "session", toolCallId: "report-write", toolName: "edit_file",
+      operation: "edit", filePath, updatedAt: reviewTime + 5500
+    })
+    expect(await invoke("reviewForTool", "report", "report-write")).toEqual({ trustedPreviewPath: filePath })
+    db.exec("UPDATE thread_messages SET is_error=1 WHERE message_id='report-result'")
+    expect(await invoke("reviewForTool", "report", "report-write")).toBe("ambiguous")
+  })
+
+  it("opens both saved edits when different tools finish in reverse order", async () => {
+    addMessage("assistant-a", "assistant", 2, "call-a", "a.txt")
+    addMessage("assistant-b", "assistant", 3, "call-b", "b.txt")
+    addMessage("result-b", "tool", 4, "call-b")
+    addMessage("result-a", "tool", 5, "call-a")
+    for (const file of ["a.txt", "b.txt"]) await record(file, null, "updated\n")
+    for (const suffix of ["a", "b"]) {
+      confirmEdit(`call-${suffix}`, `${suffix}.txt`, suffix === "a" ? 2 : 3)
+      expect(await invoke("reviewForTool", `assistant-${suffix}`, `call-${suffix}`)).toMatchObject({
+        turn: "one", file: { path: `${suffix}.txt` }
+      })
+    }
+  })
+
+  it("does not resolve the earlier call to the later call's only result in the same turn", async () => {
+    addMessage("earlier", "assistant", 2, "same", "one.txt")
+    addMessage("later", "assistant", 3, "same", "two.txt")
+    addMessage("result", "tool", 4, "same")
+    await record("one.txt", null, "content from other action\n")
+    await record("two.txt", null, "success\n")
+    const projections = resolveToolResultOwnership([
+      { id: "one", role: "user" },
+      { id: "earlier", role: "assistant", tool_calls: [{ id: "same", name: "edit_file" }] },
+      { id: "later", role: "assistant", tool_calls: [{ id: "same", name: "edit_file" }] },
+      { id: "result", role: "tool", tool_call_id: "same" }
+    ])
+    // The ordinary transcript exposes the first tool's file button in this sequence.
+    expect(projections.has(getWorkerToolUiKey("earlier", "same", 0))).toBe(true)
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "receipt", threadId: "session", toolCallId: "same", toolName: "edit_file",
+      operation: "edit", filePath: path.join(root, "two.txt"), updatedAt: reviewTime + 3500
+    })
+    expect(await invoke("reviewForTool", "earlier", "same")).toBe("ambiguous")
+    expect(resolveTrustedToolFilePreviewSource).not.toHaveBeenCalled()
+    expect(await invoke("reviewForTool", "later", "same")).toMatchObject({
+      turn: "one", file: { path: "two.txt" }
+    })
+  })
+
+  it.each(["earlier", "later"])("keeps both turn summaries accessible when the %s call has no matching receipt", async (completed) => {
+    addMessage("earlier", "assistant", 2, "same", "one.txt")
+    addMessage("two", "user", 4)
+    addMessage("later", "assistant", 5, "same", "two.txt")
+    addMessage("result", "tool", completed === "earlier" ? 3 : 6, "same")
+    await record("one.txt", null, "first\n")
+    await record("two.txt", null, "second\n", "two")
+    const receiptPath = path.join(root, completed === "earlier" ? "two.txt" : "one.txt")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "other-receipt", threadId: "session", toolCallId: "same", toolName: "edit_file",
+      operation: "edit", filePath: receiptPath, updatedAt: reviewTime + (completed === "earlier" ? 5500 : 2500)
+    })
+
+    expect(await invoke("reviewForTool", completed, "same")).toBeNull()
+    expect(await invoke("files", "one")).toMatchObject([{ path: "one.txt" }])
+    expect(await invoke("files", "two")).toMatchObject([{ path: "two.txt" }])
+  })
+})
+
 it("keeps review on the saved turn and opens the current path after undo", async () => {
   db.prepare("UPDATE threads SET metadata=? WHERE thread_id='session'").run(JSON.stringify(threadMetadata))
   await record("created.txt", null, "created in this turn\n")
@@ -1348,7 +2454,7 @@ it("rewinds an unborn branch when staging finishes before checkout evidence is r
   const checkout = await captureForWrite(context, name, startedAt, repository)
   expect(checkout).toMatchObject({ verified: true, context: { head: ["refs/heads/original", ""] } })
   const event = randomUUID()
-  db.prepare("INSERT INTO turn_file_capture_events VALUES ('session','one',?,'pending')").run(event)
+  db.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('session','one',?,'pending')").run(event)
   await storeObservation(db, {
     thread: "session",
     turn: "one",
@@ -2184,7 +3290,7 @@ itWithBackup("records the remaining backup when an editor saves through the comp
 
 it("blocks unfinished capture and persisted rewind intents even before a file has changed", async () => {
   await record("a", "old", "new")
-  db.exec("INSERT INTO turn_file_capture_events VALUES ('session','one','capture','pending')")
+  db.exec("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('session','one','capture','pending')")
   expect(await invoke("summaries", ["one"])).toMatchObject([
     { files: 1, unknown: 0, reverted: false, incomplete: true }
   ])

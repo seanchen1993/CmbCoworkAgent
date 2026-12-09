@@ -3,6 +3,8 @@ import type { Message } from "@langchain/langgraph-sdk"
 import type { UseStreamTransport } from "@langchain/langgraph-sdk/react"
 import { createElectronStream } from "./electron-stream"
 import { ElectronIPCTransport } from "./electron-transport"
+import { createCompactToolProjector, type CompactTurnOutcome } from "./compact-tool-projection"
+import type { Message as ChatMessage } from "../types"
 import { createStreamDataSerializer } from "../../../main/ipc/stream-data-serialization"
 import recordedProviderStream from "../../../../tests/fixtures/reused-provider-live-stream.json"
 import {
@@ -95,6 +97,481 @@ describe("Electron stream snapshot regression", () => {
     await stream.submit(null)
     expect(onError).toHaveBeenCalledOnce()
   })
+
+  it("identifies the active desktop prompt for Stop and scopes failures to their own prompt", async () => {
+    const onError = vi.fn()
+    const stream = createElectronStream({
+      threadId: "test",
+      onError,
+      transport: {
+        async stream({ config, signal }) {
+          return (async function* () {
+            if (config?.configurable?.hook_turn_id === "first") {
+              yield chunk(ai("partial", "部分回复"))
+              if (!signal?.aborted) {
+                await new Promise<void>((resolve) => {
+                  signal?.addEventListener("abort", () => resolve(), { once: true })
+                })
+              }
+            } else {
+              yield { event: "error", data: { error: "connection closed" } }
+            }
+          })()
+        }
+      }
+    })
+    const first = stream.submit(null, { trackCompactOutcome: true, config: { configurable: { hook_turn_id: "first" } } })
+    await vi.waitFor(() => expect(stream.messages[0]?.id).toBe("partial"))
+    const followUp = stream.submit(null, { trackCompactOutcome: true, config: { configurable: { hook_turn_id: "follow-up" } } })
+    expect(stream.getActiveUserMessageId()).toBe("first")
+    await stream.stop()
+    await first
+    await followUp
+    expect(onError).toHaveBeenCalledOnce()
+    expect(onError).toHaveBeenCalledWith(expect.anything(), "follow-up")
+    expect(stream.getActiveUserMessageId()).toBeUndefined()
+  })
+
+  it.each(["interrupted", "failed"] as const)(
+    "keeps the visible Goal resume prompt for a %s run without modifying its transport config",
+    async (outcome) => {
+      const onError = vi.fn()
+      let finishRun!: () => void
+      const waitForFailure = new Promise<void>((resolve) => { finishRun = resolve })
+      const transport = vi.fn<UseStreamTransport["stream"]>(async ({ signal }) =>
+        (async function* () {
+          yield chunk(ai("partial", "Goal 继续后的部分回复"))
+          if (outcome === "failed") {
+            await waitForFailure
+            yield { event: "error", data: { error: "connection closed" } }
+          } else if (!signal?.aborted) {
+            await new Promise<void>((resolve) => {
+              signal?.addEventListener("abort", () => resolve(), { once: true })
+            })
+          }
+        })()
+      )
+      const stream = createElectronStream({ threadId: "test", onError, transport: { stream: transport } })
+      const submission = stream.submit(
+        { messages: [{ type: "human", content: "/goal resume" }] },
+        {
+          trackCompactOutcome: true,
+          visibleUserMessageId: "goal-resume-prompt",
+          config: { configurable: { model_id: "test-model" } }
+        }
+      )
+      await vi.waitFor(() => expect(stream.messages[0]?.id).toBe("partial"))
+      const [request] = transport.mock.calls[0]
+      expect(request.config?.configurable).toEqual({ thread_id: "test", model_id: "test-model" })
+      expect(request).not.toHaveProperty("visibleUserMessageId")
+      expect(stream.getActiveUserMessageId()).toBe("goal-resume-prompt")
+      if (outcome === "interrupted") {
+        await stream.stop()
+        expect(onError).not.toHaveBeenCalled()
+      } else finishRun()
+      await submission
+      if (outcome === "failed") {
+        expect(onError).toHaveBeenCalledExactlyOnceWith(expect.anything(), "goal-resume-prompt")
+      }
+      expect(stream.getActiveUserMessageId()).toBeUndefined()
+    }
+  )
+
+  it.each(["interrupted", "failed"] as const)("scopes a %s desktop run to its last committed steer", async (outcome) => {
+    const transport = new ElectronIPCTransport() as unknown as {
+      convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+    }
+    const steer = (messages: unknown[]) => transport.convertToSDKEvents({
+      type: "custom", data: { type: "current_run_user_injected", messages }
+    }, "test", "normal")
+    let admitSteer!: () => void
+    const waitForSteer = new Promise<void>(resolve => { admitSteer = resolve })
+    let failRun!: () => void
+    const waitForFailure = new Promise<void>(resolve => { failRun = resolve })
+    const onError = vi.fn()
+    const stream = createElectronStream({
+      threadId: "test",
+      onError,
+      transport: {
+        async stream({ config, signal }) {
+          expect(config?.configurable?.hook_turn_id).toBe("prompt")
+          return (async function* () {
+            yield* steer([{ id: "not-injected", content: null }])
+            yield chunk(ai("before", "before steer"))
+            await waitForSteer
+            yield { event: "custom", data: { type: "user_prompt_accepted" } }
+            yield* steer([
+              { id: "guide-one", content: "first correction" },
+              { id: "guide-two", content: "second correction" },
+              { id: "invalid-tail" }
+            ])
+            yield chunk(ai("after", "after steer"))
+            if (outcome === "failed") {
+              await waitForFailure
+              yield { event: "error", data: { error: "connection closed" } }
+            } else if (!signal?.aborted) {
+              await new Promise<void>(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }))
+            }
+          })()
+        }
+      }
+    })
+    const submission = stream.submit(null, { trackCompactOutcome: true, config: { configurable: { hook_turn_id: "prompt" } } })
+    await vi.waitFor(() => expect(stream.messages.at(-1)?.id).toBe("before"))
+    expect(stream.getActiveUserMessageId()).toBe("prompt")
+    expect(stream.getActiveWorkUserMessageIds()).toBeUndefined()
+    const guidesVisibleInFrames: string[][] = []
+    const unsubscribe = stream.subscribe(() => {
+      if (stream.messages.some(message => message.id === "guide-one")) {
+        guidesVisibleInFrames.push([...(stream.getActiveWorkUserMessageIds() ?? [])])
+      }
+    })
+    admitSteer()
+    await vi.waitFor(() => expect(stream.messages.at(-1)?.id).toBe("after"))
+    unsubscribe()
+    expect(guidesVisibleInFrames.length).toBeGreaterThan(0)
+    expect(guidesVisibleInFrames.every(ids => ids.includes("prompt"))).toBe(true)
+    expect([...stream.getActiveWorkUserMessageIds()!]).toEqual(["prompt", "guide-one", "guide-two"])
+    const stoppedId = stream.getActiveUserMessageId()
+    expect(stoppedId).toBe("guide-two")
+    if (outcome === "interrupted") await expect(stream.stopWithOutcome()).resolves.toBe("guide-two")
+    else failRun()
+    await submission
+    expect(stream.getActiveWorkUserMessageIds()).toBeUndefined()
+    if (outcome === "failed") expect(onError).toHaveBeenCalledExactlyOnceWith(expect.anything(), "guide-two")
+    else expect(onError).not.toHaveBeenCalled()
+
+    const user = (id: string): ChatMessage => ({ id, role: "user", content: id, created_at: new Date(0) })
+    const work = (id: string): ChatMessage => ({
+      id, role: "assistant", content: "", tool_calls: [{ id, name: "execute", args: {} }], created_at: new Date(0)
+    })
+    const answer = (id: string): ChatMessage => ({ id, role: "assistant", content: id, created_at: new Date(0) })
+    const messages = [user("prompt"), work("work-before"), answer("before"), user("guide-one"),
+      user("guide-two"), work("work-after"), answer("after")]
+    const terminalId = outcome === "failed" ? onError.mock.calls[0][1] : stoppedId
+    const turnOutcomes = new Map<string, CompactTurnOutcome>([[terminalId, outcome]])
+    const projection = createCompactToolProjector()({
+      enabled: true, threadId: "test", messages, visibleMessageIndexes: messages.map((_, index) => index),
+      changedMessages: [], structureVersion: 1, isLoading: false, turnOutcomes
+    })!
+    expect(projection.rows.get(1)?.history).toMatchObject({ open: false, interrupted: false })
+    expect(projection.rows.get(5)?.history).toMatchObject({ open: true, interrupted: outcome === "interrupted" })
+  })
+
+  it.each([
+    { earlierOwner: "prompt", handleLocally: false },
+    { earlierOwner: "guide-one", handleLocally: true }
+  ])("keeps failed work visible when the newest guide has no reply ($earlierOwner)", async ({
+    earlierOwner, handleLocally
+  }) => {
+    const transport = new ElectronIPCTransport() as unknown as {
+      convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+    }
+    const guide = (id: string) => transport.convertToSDKEvents({
+      type: "custom", data: { type: "current_run_user_injected", messages: [{ id, content: id }] }
+    }, "test", "normal")
+    const request = { ...ai("read", ""), tool_calls: [{ id: "read", name: "read_file", args: { path: "a.txt" } }] }
+    const onError = vi.fn()
+    const onSubmitError = vi.fn()
+    const onPromptAccepted = vi.fn()
+    const stream = createElectronStream({
+      threadId: "test",
+      onError,
+      transport: {
+        async stream() {
+          return (async function* () {
+            yield { event: "custom", data: { type: "user_prompt_accepted", workspacePath: "/project" } }
+            if (earlierOwner === "guide-one") yield* guide("guide-one")
+            yield chunk(request)
+            yield chunk(ai("progress", "Work in progress"))
+            if (earlierOwner === "prompt") yield* guide("guide-one")
+            yield* guide("guide-two")
+            yield { event: "error", data: { error: "connection closed" } }
+          })()
+        }
+      }
+    })
+    await stream.submit(null, {
+      trackCompactOutcome: true,
+      config: { configurable: { hook_turn_id: "prompt" } },
+      onPromptAccepted,
+      onSubmitError: handleLocally ? onSubmitError : undefined
+    })
+    expect(onPromptAccepted).toHaveBeenCalledExactlyOnceWith("/project")
+    const callback = handleLocally ? onSubmitError : onError
+    expect(callback).toHaveBeenCalledExactlyOnceWith(expect.anything(), earlierOwner)
+    expect(handleLocally ? onError : onSubmitError).not.toHaveBeenCalled()
+
+    const prompt: ChatMessage = { id: "prompt", role: "user", content: "prompt", created_at: new Date(0) }
+    const messages: ChatMessage[] = [prompt, ...stream.messages.map((message): ChatMessage => ({
+      id: message.id!,
+      role: message.type === "human" ? "user" : "assistant",
+      content: String(message.content),
+      tool_calls: message.type === "ai" && message.id === request.id ? request.tool_calls : undefined,
+      created_at: new Date(0)
+    }))]
+    const failedUserId = callback.mock.calls[0][1]
+    const projection = createCompactToolProjector()({
+      enabled: true, threadId: "test", messages, visibleMessageIndexes: messages.map((_, index) => index),
+      changedMessages: [], structureVersion: 1, isLoading: false, failed: true,
+      turnOutcomes: new Map([[failedUserId, "failed"]])
+    })!
+    expect(projection.rows.get(messages.findIndex(message => message.id === "read"))?.history)
+      .toMatchObject({ open: true, collapsible: false })
+  })
+
+  it("drains buffered receipts before returning the stopped submission's last committed guide", async () => {
+    const onPromptAccepted = vi.fn()
+    const stream = createElectronStream({
+      threadId: "test",
+      transport: {
+        async stream({ signal, config }) {
+          return (async function* () {
+            if (config?.configurable?.hook_turn_id !== "prompt") {
+              yield chunk(ai("followup-answer", "normal followup"))
+              return
+            }
+            yield chunk(ai("partial", "before guide"))
+            if (!signal.aborted) {
+              await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+            }
+            yield { event: "custom", data: { type: "user_prompt_accepted" } }
+            yield {
+              event: "custom",
+              data: { type: "current_run_user_injected", messages: [{ id: "guide", content: "guide" }] }
+            }
+          })()
+        }
+      }
+    })
+    const running = stream.submit(null, {
+      trackCompactOutcome: true,
+      onPromptAccepted,
+      config: { configurable: { hook_turn_id: "prompt" } }
+    })
+    await vi.waitFor(() => expect(stream.messages[0]?.id).toBe("partial"))
+    const followup = stream.submit(null, { config: { configurable: { hook_turn_id: "followup" } } })
+    const stopping = stream.stopWithOutcome()
+    await expect(stopping).resolves.toBe("guide")
+    expect(onPromptAccepted).toHaveBeenCalledOnce()
+    await Promise.all([running, followup])
+    expect(stream.messages[0]?.id).toBe("followup-answer")
+  })
+
+  it.each([
+    { earlierWork: "prompt", latestWork: "none", buffered: true, stoppedId: "prompt" },
+    { earlierWork: "guide-one", latestWork: "none", buffered: true, stoppedId: "guide-one" },
+    { earlierWork: "guide-one", latestWork: "text", buffered: false, stoppedId: "guide-two" },
+    { earlierWork: "prompt", latestWork: "text", buffered: false, stoppedId: "guide-two" },
+    { earlierWork: "prompt", latestWork: "reasoning", buffered: false, stoppedId: "guide-two" },
+    { earlierWork: "prompt", latestWork: "tool", buffered: false, stoppedId: "guide-two" },
+    { earlierWork: "none", latestWork: "none", buffered: true, stoppedId: "guide-two" }
+  ])("resolves Stop from this run's visible work: $earlierWork / $latestWork / buffered=$buffered", async ({
+    earlierWork, latestWork, buffered, stoppedId
+  }) => {
+    const transport = new ElectronIPCTransport() as unknown as {
+      convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+    }
+    const convert = (event: unknown) => transport.convertToSDKEvents(event, "test", "normal")
+    const guide = (id: string) => convert({
+      type: "custom", data: { type: "current_run_user_injected", messages: [{ id, content: id }] }
+    })
+    const stream = createElectronStream({
+      threadId: "test",
+      transport: {
+        async stream({ signal }) {
+          return (async function* () {
+            yield* convert({ type: "stream", mode: "values", data: { messages: [
+              { kwargs: { type: "human", id: "old-prompt", content: "older question" } },
+              { kwargs: { type: "ai", id: "old-history", content: "not from this run" } },
+              { kwargs: { type: "human", id: "prompt", content: "current question" } }
+            ] } })
+            if (earlierWork === "prompt") yield chunk(ai("before-first-guide", "work already shown"))
+            yield* guide("guide-one")
+            if (earlierWork === "guide-one") yield chunk(ai("after-first-guide", "work already shown"))
+            const pendingStop = signal.aborted
+              ? Promise.resolve()
+              : new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+            if (buffered) await pendingStop
+            yield* guide("guide-two")
+            if (latestWork === "text") yield chunk(ai("after-last-guide", "partial"))
+            if (latestWork === "reasoning") {
+              yield* convert({
+                type: "custom",
+                data: {
+                  type: "coordinator_ai_snapshot_message",
+                  assistantMessage: { ...ai("after-last-guide", ""), reasoning: "still reviewing" }
+                }
+              })
+            }
+            if (latestWork === "tool") yield chunk(tool("after-last-guide"))
+            if (!buffered) await pendingStop
+          })()
+        }
+      }
+    })
+    const running = stream.submit(null, { trackCompactOutcome: true, config: { configurable: { hook_turn_id: "prompt" } } })
+    const beforeBufferedGuide = earlierWork === "guide-one" ? "after-first-guide" : "guide-one"
+    const frameMarker = buffered ? beforeBufferedGuide : "after-last-guide"
+    await vi.waitFor(() => expect(stream.messages.at(-1)?.id).toBe(frameMarker))
+    expect(stream.messages.some(message => message.id === "prompt")).toBe(false)
+    const stoppedBeforeGuideReply = vi.fn()
+    await expect(stream.stopWithOutcome(stoppedBeforeGuideReply)).resolves.toBe(stoppedId)
+    if (stoppedId !== "guide-two") expect(stoppedBeforeGuideReply).toHaveBeenCalledExactlyOnceWith(stoppedId, "prompt")
+    else expect(stoppedBeforeGuideReply).not.toHaveBeenCalled()
+    await running
+  })
+
+  it.each([
+    { terminal: "stop", snapshot: "full" },
+    { terminal: "switch-then-stop", snapshot: "append" },
+    { terminal: "error", snapshot: "full" },
+    { terminal: "stop", snapshot: "append" },
+    { terminal: "error", snapshot: "append" },
+    { terminal: "classic-error", snapshot: "full" }
+  ])("keeps the earlier guide's work across $snapshot values and $terminal", async ({ terminal, snapshot }) => {
+    const transport = new ElectronIPCTransport() as unknown as {
+      convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+    }
+    const convert = (event: unknown) => transport.convertToSDKEvents(event, "test", "normal")
+    const guide = (id: string) => convert({
+      type: "custom", data: { type: "current_run_user_injected", messages: [{ id, content: id }] }
+    })
+    const onError = vi.fn()
+    const stopping = terminal === "stop" || terminal === "switch-then-stop"
+    let compact = terminal !== "classic-error" && terminal !== "switch-then-stop"
+    let lastGuideDelivered = false
+    const stream = createElectronStream({
+      threadId: "test",
+      compactOutcomeEnabled: () => compact,
+      onError,
+      transport: {
+        async stream({ signal }) {
+          return (async function* () {
+            yield chunk(ai("original-work", "original work"))
+            yield* guide("guide-one")
+            yield chunk({ ...ai("guided-work", "work for the first guide"), tool_calls: [
+              { id: "read-file", name: "read_file", args: { path: "guide.txt" } }
+            ] })
+            const result = { kwargs: { type: "tool", id: "read-result", tool_call_id: "read-file", content: "tool output" } }
+            yield* convert({
+              type: "stream", mode: "values", valuesSnapshotKind: snapshot,
+              data: { messages: snapshot === "full" ? [
+                { kwargs: { type: "human", id: "prompt", content: "initial prompt" } },
+                { kwargs: { type: "ai", id: "original-work", content: "original work" } },
+                { kwargs: { type: "human", id: "guide-one", content: "prepared model input" } },
+                { kwargs: { type: "ai", id: "guided-work", content: "work for the first guide" } },
+                result
+              ] : [result] }
+            })
+            expect(stream.messages.find(message => message.id === "guide-one")?.content)
+              .toBe(snapshot === "full" ? "guide-one" : undefined)
+            yield* guide("guide-two")
+            lastGuideDelivered = true
+            if (!stopping) {
+              yield { event: "error", data: { error: "connection closed" } }
+            } else if (!signal.aborted) {
+              await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+            }
+          })()
+        }
+      }
+    })
+    const running = stream.submit(null, { trackCompactOutcome: compact, config: { configurable: { hook_turn_id: "prompt" } } })
+    if (stopping) {
+      if (!compact) {
+        await vi.waitFor(() => expect(lastGuideDelivered).toBe(true))
+        expect(stream.getActiveUserMessageId()).toBeUndefined()
+        compact = true
+        expect([...stream.getActiveWorkUserMessageIds() ?? []]).toEqual(["prompt", "guide-one", "guide-two"])
+      }
+      await vi.waitFor(() => expect(stream.getActiveUserMessageId()).toBe("guide-two"))
+      const remember = vi.fn()
+      await expect(stream.stopWithOutcome(remember)).resolves.toBe("guide-one")
+      expect(remember).toHaveBeenCalledExactlyOnceWith("guide-one", "prompt")
+      await running
+    } else if (terminal === "error") {
+      await running
+      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.anything(), "guide-one")
+    } else {
+      await running
+      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.anything())
+      expect(stream.messages.filter(message => message.type === "human").map(message => message.id))
+        .toEqual(["guide-one", "guide-two"])
+    }
+  })
+
+  it.each([
+    { originalWork: "completed", guideSnapshot: false },
+    { originalWork: "completed", guideSnapshot: true },
+    { originalWork: "not started", guideSnapshot: false },
+    { originalWork: "discarded", guideSnapshot: false }
+  ])("attributes a stop before the first guide reply ($originalWork, guide snapshot=$guideSnapshot)",
+    async ({ originalWork, guideSnapshot }) => {
+      const transport = new ElectronIPCTransport() as unknown as {
+        convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+      }
+      const convert = (event: unknown) => transport.convertToSDKEvents(event, "test", "normal")
+      const serializer = createStreamDataSerializer()
+      const initial = { kwargs: { type: "human", id: "prompt", content: "Check the readme" } }
+      const request = { kwargs: {
+        type: "ai", id: "read-request", content: "",
+        tool_calls: [{ id: "read-call", name: "read_file", args: { path: "README.md" } }]
+      } }
+      const result = { kwargs: {
+        type: "tool", id: "read-result", tool_call_id: "read-call", content: "README text"
+      } }
+      const stream = createElectronStream({
+        threadId: "test",
+        transport: {
+          async stream({ config, signal }) {
+            return (async function* () {
+              const original = config?.configurable?.hook_turn_id === "prompt"
+              yield { event: "custom", data: { type: "user_prompt_accepted" } }
+              if (original && originalWork !== "not started") {
+                yield* convert({ type: "stream", mode: "values", ...serializer("values", { messages: [initial, request] }) })
+                const appended = serializer("values", { messages: [initial, request, result] })
+                expect(appended.valuesSnapshotKind).toBe("append")
+                yield* convert({ type: "stream", mode: "values", ...appended })
+                expect(stream.messages.map(message => message.id)).toEqual(["read-result"])
+                if (originalWork === "discarded") {
+                  yield* convert({ type: "custom", data: {
+                    type: "stream_retry_reset", messages: [initial], discardedMessageIds: ["read-request", "read-result"]
+                  } })
+                }
+              }
+              const guideId = original ? "guide" : "followup-guide"
+              yield* convert({ type: "custom", data: {
+                type: "current_run_user_injected", messages: [{ id: guideId, content: "Reply in Chinese" }]
+              } })
+              if (original && guideSnapshot) {
+                const guide = { kwargs: { type: "human", id: guideId, content: "Reply in Chinese" } }
+                const projected = serializer("values", { messages: [initial, request, result, guide] })
+                expect(projected.valuesSnapshotKind).toBe("full")
+                yield* convert({ type: "stream", mode: "values", ...projected })
+                expect(stream.messages.map(message => message.id)).toEqual([guideId])
+              }
+              if (!signal.aborted) {
+                await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+              }
+            })()
+          }
+        }
+      })
+      const running = stream.submit(null, { trackCompactOutcome: true, config: { configurable: { hook_turn_id: "prompt" } } })
+      await vi.waitFor(() => expect(stream.getActiveUserMessageId()).toBe("guide"))
+      const persist = vi.fn()
+      await expect(stream.stopWithOutcome(persist)).resolves.toBe(originalWork === "completed" ? "prompt" : "guide")
+      if (originalWork === "completed") expect(persist).toHaveBeenCalledExactlyOnceWith("prompt", "prompt")
+      else expect(persist).not.toHaveBeenCalled()
+      await running
+
+      const followup = stream.submit(null, { trackCompactOutcome: true, config: { configurable: { hook_turn_id: "followup" } } })
+      await vi.waitFor(() => expect(stream.getActiveUserMessageId()).toBe("followup-guide"))
+      await expect(stream.stopWithOutcome()).resolves.toBe("followup-guide")
+      await followup
+    }
+  )
 
   it("revises authoritative interior order while leaving token deltas at the same order revision", async () => {
     const revisions: number[] = []

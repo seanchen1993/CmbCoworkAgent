@@ -35,7 +35,9 @@ const SUPPORTED_LANGS = new Set([
   "sql"
 ])
 
-function getLanguage(ext: string | undefined): string | null {
+export function getCodePreviewLanguage(filePath: string): string | null {
+  const fileName = filePath.split(/[/\\]/).pop() || filePath
+  const ext = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : undefined
   const langMap: Record<string, string> = {
     ts: "typescript",
     tsx: "tsx",
@@ -85,10 +87,7 @@ export function CodeViewer({
     restorePreviewScrollPosition(root?.querySelector("pre") ?? null, scrollPosition, { axis: "horizontal" }),
     [scrollPosition])
 
-  // Get file extension for syntax highlighting
-  const fileName = filePath.split(/[/\\]/).pop() || filePath
-  const ext = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : undefined
-  const language = useMemo(() => getLanguage(ext), [ext])
+  const language = useMemo(() => getCodePreviewLanguage(filePath), [filePath])
   const lines = useMemo(() => content.split(showLineNumbers ? /\r?\n/ : "\n"), [content, showLineNumbers])
   const shouldSoftWrap = useMemo(() => shouldSoftWrapCodePreview(lines), [lines])
   const shouldVirtualize = lines.length > VIRTUAL_SCROLL_LINE_THRESHOLD

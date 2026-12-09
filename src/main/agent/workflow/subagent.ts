@@ -130,6 +130,10 @@ export interface RunWorkflowSubagentRequest {
   label: string
   phase?: string | null
   runId: string
+  /** Native workflow launch time for identifying the captured export. */
+  runStartedAtMs?: number
+  /** Identifies this capture when a later attempt replays this agent. */
+  replayToolStreamKey?: string
   signal: AbortSignal
   /** Role system prompt resolved from the call's agentType (prepended to the
    * subagent base prompt). Undefined for the default general agent. */
@@ -202,10 +206,12 @@ export async function runWorkflowSubagent(
       kind: "workflow",
       threadId: deps.parentThreadId,
       runId: request.runId,
-      agentIndex: request.agentIndex
+      agentIndex: request.agentIndex,
+      runStartedAtMs: request.runStartedAtMs
     },
     request.label,
-    () => runWorkflowSubagentAttempts(deps, request)
+    () => runWorkflowSubagentAttempts(deps, request),
+    request.replayToolStreamKey
   )
 }
 

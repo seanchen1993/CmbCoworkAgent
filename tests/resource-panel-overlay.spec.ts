@@ -14,6 +14,8 @@ declare global {
         renderedPanelThreadId?: string | null
         btwPaneVisible?: boolean
         btwTabsVisible?: boolean
+        rightPanelCollapsed?: boolean
+        restoreThreadPreview?: boolean
       }) => void
       openOverlay: (
         mode: "preview" | "git" | "browser",
@@ -38,8 +40,10 @@ async function main(): Promise<void> {
 import { useState } from "react"
 import { createRoot } from "react-dom/client"
 import { ResourcePanelOverlay } from "./src/renderer/src/components/panels/ResourcePanelOverlay"
+import { GitChangeNotice } from "./src/renderer/src/components/git/GitChangeNotice"
 import { openResourcePanelOverlay } from "./src/renderer/src/lib/resource-panel-overlay-events"
 import { emitOpenResourcePreview } from "./src/renderer/src/lib/resource-preview-events"
+import { useAppStore } from "@/lib/store"
 
 const panelRequestListeners = new Set()
 const panelCloseRequestListeners = new Set()
@@ -82,19 +86,30 @@ function Fixture() {
     renderedMainView: "design",
     renderedPanelThreadId: null,
     btwPaneVisible: false,
-    btwTabsVisible: false
+    btwTabsVisible: false,
+    restoreThreadPreview: false
   })
   window.overlayFixture.setProps = patch => {
+    useAppStore.setState(state => ({
+      mainView: patch.renderedMainView ?? state.mainView,
+      currentThreadId: patch.renderedPanelThreadId === undefined ? state.currentThreadId : patch.renderedPanelThreadId,
+      rightPanelCollapsed: patch.rightPanelCollapsed ?? state.rightPanelCollapsed
+    }))
     setPropsState(prev => ({ ...prev, ...patch }))
   }
   return (
-    <ResourcePanelOverlay
-      isAgentFocusActive={false}
-      renderedMainView={props.renderedMainView}
-      renderedPanelThreadId={props.renderedPanelThreadId}
-      btwPaneVisible={props.btwPaneVisible}
-      btwTabsVisible={props.btwTabsVisible}
-    />
+    <>
+      <GitChangeNotice threadId="requirement-1" />
+      <ResourcePanelOverlay
+        isAgentFocusActive={false}
+        renderedMainView={props.renderedMainView}
+        renderedPanelThreadId={props.renderedPanelThreadId}
+        btwPaneVisible={props.btwPaneVisible}
+        btwTabsVisible={props.btwTabsVisible}
+        restoreThreadPreview={props.restoreThreadPreview}
+        sidebarWidth={286}
+      />
+    </>
   )
 }
 
@@ -107,10 +122,13 @@ createRoot(document.getElementById("root")).render(<Fixture />)
         name: "stub-overlay-deps",
         setup(builder) {
           builder.onResolve(
-            { filter: /^@\/(?:components\/panels\/RightPanel|lib\/(?:btw-chat|store))$/ },
+            { filter: /^@\/(?:components\/panels\/RightPanel|lib\/(?:btw-chat|store|thread-context))$/ },
             ({ path }) => ({ path, namespace: "overlay-stub" })
           )
           builder.onLoad({ filter: /.*/, namespace: "overlay-stub" }, ({ path }) => {
+            if (path.endsWith("/thread-context")) {
+              return { contents: "export const useThreadContext = () => ({ getThreadState: () => ({ workspacePath: null }) });" }
+            }
             if (path.endsWith("/RightPanel")) {
               return {
                 contents: `
@@ -153,8 +171,16 @@ export const useBtwChat = create(() => ({
               contents: `
 import { create } from "zustand"
 export const useAppStore = create(() => ({
+  mainView: "design",
+  currentThreadId: null,
   rightPanelCollapsed: false,
   rightModule: "work",
+  gitChangeNoticeEnabled: true,
+  gitChangeNoticePendingByThread: { "requirement-1": true },
+  gitWorkspaceByThread: { "requirement-1": true },
+  setGitChangeNoticePending: (id, pending) => useAppStore.setState({
+    gitChangeNoticePendingByThread: { [id]: pending }
+  }),
   setRightModule: mode => { window.overlayFixture.rightModules.push(mode) }
 }))
 `,
@@ -192,6 +218,12 @@ export const useAppStore = create(() => ({
         observeCompleted: node.dataset.observeCompleted,
         previewFile: node.dataset.previewFile
       }))
+
+    await page.getByRole("button", { name: "打开", exact: true }).click()
+    const gitDialog = page.getByRole("dialog", { name: "Git 面板" })
+    await gitDialog.waitFor({ timeout: 3000 })
+    await gitDialog.getByRole("button", { name: "关闭面板" }).click()
+    await gitDialog.waitFor({ state: "detached" })
 
     // 1. Threadless design preview + browser overlay & detach on user close / panel close request
     await page.evaluate(() =>
@@ -315,6 +347,24 @@ export const useAppStore = create(() => ({
       })),
       { detachCalls: 3, rightModules: ["browser"] }
     )
+
+    // A collapsed main panel opens the same file in the mode's own layout.
+    const drawerPanel = previewDialog.locator("[data-overlay-drawer-panel]")
+    await page.evaluate(() => {
+      window.overlayFixture.setProps({ rightPanelCollapsed: true })
+    })
+    await page.evaluate(() => window.overlayFixture.emitPreview("parent-1", "notes.md"))
+    await previewDialog.waitFor()
+    assert.equal(await previewDialog.getAttribute("data-thread-preview-split"), null)
+    assert.equal(await drawerPanel.evaluate(node => (node as HTMLElement).style.width), "720px")
+    await previewDialog.getByRole("button", { name: "关闭面板" }).click()
+    await previewDialog.waitFor({ state: "detached" })
+
+    await page.evaluate(() => window.overlayFixture.setProps({ restoreThreadPreview: true }))
+    await page.evaluate(() => window.overlayFixture.emitPreview("parent-1", "notes.md"))
+    await previewDialog.locator("[data-overlay-drawer-panel]").waitFor()
+    assert.equal(await previewDialog.getAttribute("data-thread-preview-split"), "")
+    assert.equal(await drawerPanel.evaluate(node => (node as HTMLElement).style.width), "100%")
 
     assert.deepEqual(errors, [])
   } finally {

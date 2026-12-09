@@ -1,7 +1,6 @@
 import { basename, extname, posix } from "node:path"
 import { DOMParser, type Options } from "@xmldom/xmldom"
 import type AdmZip from "adm-zip"
-import type { CellAddress } from "xlsx"
 import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGES } from "../shared/file-attachment"
 
 export interface DocumentImage {
@@ -96,7 +95,7 @@ function relatedParts(zip: AdmZip, source: string) {
 export function spreadsheetImageLabels(
   zip: AdmZip,
   images: DocumentImages,
-  encodeCell: (cell: CellAddress) => string
+  encodeCell: (cell: { r: number; c: number }) => string
 ) {
   const bySheet = new Map<string, string[]>()
   // A text-only workbook does not need its relationship tree parsed again.

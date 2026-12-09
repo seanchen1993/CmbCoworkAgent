@@ -59,7 +59,7 @@ interface ChatScrollNavigatorProps {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>
   rightPanelCollapsed: boolean
   onScrollToQuestion?: () => void
-  scrollToMessageById?: (messageId: string) => void
+  scrollToMessageById?: (messageId: string, behavior: "auto") => void
   children: (props: ChatScrollNavigatorRenderProps) => React.ReactNode
 }
 
@@ -1096,7 +1096,7 @@ export function ChatScrollNavigator({
 
       const mountedTarget = userMessageRefs.current.get(messageId)
       if (!mountedTarget && scrollToMessageByIdRef.current) {
-        scrollToMessageByIdRef.current(messageId)
+        scrollToMessageByIdRef.current(messageId, "auto")
         onScrollToQuestionRef.current?.()
         return
       }
@@ -1108,7 +1108,8 @@ export function ChatScrollNavigator({
           pendingRevealFrameRef.current = null
           const topInset = chatScrollInsets(nextViewport).top
           const targetTop = Math.max(0, getElementTopInViewport(targetElement, nextViewport) - topInset - 8)
-          nextViewport.scrollTo({ top: targetTop, behavior: "smooth" })
+          const distant = Math.abs(targetTop - nextViewport.scrollTop) > nextViewport.clientHeight
+          nextViewport.scrollTo({ top: targetTop, behavior: distant ? "auto" : "smooth" })
           onScrollToQuestionRef.current?.()
           return
         }

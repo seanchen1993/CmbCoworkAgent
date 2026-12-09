@@ -1,4 +1,5 @@
-import { ipcMain, type IpcMain } from "electron"
+import { ipcMain, type IpcMain, type IpcMainInvokeEvent } from "electron"
+import { WORKFLOW_CARD_LIMIT, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../shared/workflow-card"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { handleAutoModeAgentCancelled } from "../harness-board/auto-mode-controller"
 import { setWorkflowAgentStreamInterest, workflowRunManager } from "../agent/workflow/run-manager"
@@ -8,6 +9,7 @@ import {
   loadWorkflowRunAsync,
   markWorkflowRunInterrupted,
   readAgentToolStream,
+  readArchivedWorkflowCardRun,
   toRunSummary,
   updateWorkflowWorktreeRecord,
   updateWorkflowWorktreeRecords
@@ -28,7 +30,7 @@ import {
   mergeWorkflowWorktree,
   recoverInterruptedWorkflowWorktree
 } from "../services/git-worktree"
-import { getThreadCore } from "../db"
+import { getThreadCore, getThreadWorkflowLaunchEvidence } from "../db"
 import {
   assertWorktreeActionPayload,
   type WorkflowWorktreeActionResponse
@@ -51,6 +53,39 @@ function resolveWorkspacePath(threadId: string): string | null {
   } catch {
     return null
   }
+}
+
+function readArchivedWorkflowAttempt(value: unknown): WorkflowCardAttempt | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const { callOrdinal, receiptOrdinal, resumed } = value as Partial<WorkflowCardAttempt>
+  if (
+    typeof callOrdinal !== "number" || !Number.isSafeInteger(callOrdinal) || callOrdinal < 0 ||
+    typeof receiptOrdinal !== "number" || !Number.isSafeInteger(receiptOrdinal) || receiptOrdinal <= callOrdinal ||
+    typeof resumed !== "boolean"
+  ) return undefined
+  return { callOrdinal, receiptOrdinal, resumed }
+}
+
+function hasArchivedWorkflowLaunchEvidence(
+  threadId: string,
+  runId: string,
+  startedAtMs: number,
+  attempt: WorkflowCardAttempt
+): boolean {
+  const evidence = getThreadWorkflowLaunchEvidence(threadId, attempt.callOrdinal, attempt.receiptOrdinal)
+  if (!evidence || startedAtMs < evidence.callStartedAt || startedAtMs > evidence.receiptObservedAt ||
+      (evidence.resumeFromRunId?.trim() === runId) !== attempt.resumed) return false
+
+  const hook = evidence.receipt.indexOf("\n\n[Hook ")
+  const receipt = JSON.parse(hook < 0 ? evidence.receipt : evidence.receipt.slice(0, hook)) as
+    { status?: unknown; runId?: unknown; scriptPath?: unknown } | null
+  if (receipt?.status !== "launched" || receipt.runId !== runId || typeof receipt.scriptPath !== "string") {
+    return false
+  }
+  const path = receipt.scriptPath.split(/[/\\]/)
+  if (path.at(-1) !== `${runId}.workflow.js`) return false
+  return (path.at(-2) === "workflows" && path.at(-3) === threadId) ||
+    (path.at(-2) === threadId && path.at(-3) === "workflows" && path.at(-4) === ".cmbdevclaw")
 }
 
 /** Read-time diagnostics only; never written back into the persisted run. */
@@ -303,7 +338,11 @@ async function reconcileWorktreeRecords(
   return updated
 }
 
-export function registerWorkflowHandlers(ipc: IpcMain = ipcMain): void {
+export function registerWorkflowHandlers(
+  ipc: IpcMain = ipcMain,
+  canReadThreadHistory: (event: IpcMainInvokeEvent, threadId: string) => boolean = () => false
+): void {
+  const overviewWritebacks = new WeakMap<PersistedWorkflowRun, Promise<boolean>>()
   ipc.handle(
     "workflow:list-runs",
     async (
@@ -343,6 +382,67 @@ export function registerWorkflowHandlers(ipc: IpcMain = ipcMain): void {
     }
   )
 
+  ipc.handle("workflow:archived-cards", async (event, payload): Promise<ArchivedWorkflowCard[]> => {
+    const threadId = payload?.threadId
+    const runIds = payload?.runIds
+    const attempts: unknown = payload?.attempts
+    if (typeof threadId !== "string" || !Array.isArray(runIds) || runIds.length > WORKFLOW_CARD_LIMIT) return []
+    if (!canReadThreadHistory(event, threadId)) return []
+    if (attempts !== undefined && (!attempts || typeof attempts !== "object" || Array.isArray(attempts))) return []
+    const workspace = resolveWorkspacePath(threadId)
+    const cards: ArchivedWorkflowCard[] = []
+    if (!workspace) return cards
+    for (const runId of new Set(runIds)) {
+      if (typeof runId !== "string" || workflowRunManager.activeRunId(threadId) === runId) continue
+      const hasAttempt = attempts !== undefined && Object.hasOwn(attempts, runId)
+      const attempt = hasAttempt ? readArchivedWorkflowAttempt((attempts as Record<string, unknown>)[runId]) : undefined
+      if (hasAttempt && !attempt) continue
+      try {
+        // A failed flush can leave an older attempt on disk. The explicit detail
+        // route handles recovery; passive cards never initiate it.
+        const failed = workflowRunManager.getFlushFailedRun(runId)
+        if (failed) {
+          const writeback = payload.afterOverview === true && runIds.length === 1 && failed.threadId === threadId
+            ? overviewWritebacks.get(failed) : undefined
+          if (!writeback) continue
+          await writeback
+          if (workflowRunManager.getFlushFailedRun(runId) || workflowRunManager.activeRunId(threadId) === runId) continue
+          if (!canReadThreadHistory(event, threadId) || resolveWorkspacePath(threadId) !== workspace) return []
+        }
+        const archived = await readArchivedWorkflowCardRun(workspace, threadId, runId)
+        if (!archived || workflowRunManager.activeRunId(threadId) === runId || workflowRunManager.getFlushFailedRun(runId)) continue
+        const { run, worktreeCount } = archived
+        if (run.status === "running" || (run.resumed !== undefined && typeof run.resumed !== "boolean")) continue
+        const startedAtMs = Date.parse(run.startedAt)
+        if (!Number.isFinite(startedAtMs)) continue
+        if (run.resumed === false) {
+          if (attempt?.resumed) continue
+        } else if (!attempt || (run.resumed === true && !attempt.resumed) ||
+          !hasArchivedWorkflowLaunchEvidence(threadId, runId, startedAtMs, attempt)) continue
+        if (run.agents.some(agent =>
+          !Number.isSafeInteger(agent.index) || typeof agent.label !== "string" ||
+          (agent.phase !== null && typeof agent.phase !== "string") ||
+          !["running", "completed", "error", "cached"].includes(agent.status) ||
+          !Number.isFinite(agent.outputTokens) || typeof agent.startedAt !== "string" ||
+          (agent.endedAt !== undefined && typeof agent.endedAt !== "string") ||
+          (agent.error !== undefined && typeof agent.error !== "string")
+        )) continue
+        const agents = run.agents.map(({ index, label, phase, status, outputTokens, startedAt, endedAt, error }) => ({
+          agentIndex: index, label, phase, status, outputTokens,
+          durationMs: endedAt ? Math.max(0, Date.parse(endedAt) - Date.parse(startedAt)) || 0 : 0,
+          error
+        }))
+        cards.push({ runId, startedAtMs, resumed: run.resumed ?? attempt?.resumed, status: run.status, phases: run.phases, currentPhase: run.currentPhase,
+          agents, error: run.error, warning: run.warning, worktreeCount })
+      } catch (error) {
+        console.warn("[Workflow] Unable to read archived card", runId, error)
+      }
+    }
+    if (!canReadThreadHistory(event, threadId)) return []
+    const activeId = workflowRunManager.activeRunId(threadId)
+    return cards.filter(card => card.runId !== activeId && !workflowRunManager.getFlushFailedRun(card.runId))
+  })
+
   ipc.handle(
     "workflow:get-run",
     async (
@@ -357,7 +457,7 @@ export function registerWorkflowHandlers(ipc: IpcMain = ipcMain): void {
       if (recovered?.threadId === threadId) {
         // Retry the disk write-back (the disk may have recovered) so it isn't
         // stranded in memory until restart (#3); serve the in-memory copy regardless.
-        void workflowRunManager.retryPersistFlushFailedRun(workspacePath, threadId, runId)
+        overviewWritebacks.set(recovered, workflowRunManager.retryPersistFlushFailedRun(workspacePath, threadId, runId))
         return stripJournalForRenderer(recovered)
       }
       let run = await loadWorkflowRunAsync(workspacePath, threadId, runId)
@@ -520,8 +620,8 @@ export function registerWorkflowHandlers(ipc: IpcMain = ipcMain): void {
     "workflow:get-agent-toolstream",
     async (
       _event,
-      { threadId, runId, agentIndex }: { threadId: string; runId: string; agentIndex: number }
-    ): Promise<unknown[] | null> => {
+      { threadId, runId, agentIndex, runStartedAtMs }: { threadId: string; runId: string; agentIndex: number; runStartedAtMs?: number }
+    ): Promise<unknown[] | null | "superseded"> => {
       const workspacePath = resolveWorkspacePath(threadId)
       if (!workspacePath) return null
       // The sidecar is keyed by the COMPOSITE toolStreamKey (<callHash>_c<callIndex>), NOT the
@@ -534,12 +634,39 @@ export function registerWorkflowHandlers(ipc: IpcMain = ipcMain): void {
       // the final run.json flush failed, the agent's toolStreamKey can live ONLY in the in-memory
       // terminal state, so mapping off stale disk would miss it and return an empty stream even
       // though the sidecar was written. Fall back to disk for the normal (flushed) path.
-      const run =
-        workflowRunManager.getFlushFailedRun(runId) ??
-        (await loadWorkflowRunAsync(workspacePath, threadId, runId))
+      const readFailedRun = () => {
+        const failed = workflowRunManager.getFlushFailedRun(runId)
+        return failed?.threadId === threadId ? failed : undefined
+      }
+      const readRun = () => readFailedRun() ?? loadWorkflowRunAsync(workspacePath, threadId, runId)
+      const verifyAttempt = (run: PersistedWorkflowRun | null, expectedStart: number): true | null | "superseded" => {
+        const active = workflowRunManager.activeRunReference(threadId)
+        const sameRunActive = active?.runId === runId
+        if (sameRunActive && Date.parse(active.startedAt) !== expectedStart) return "superseded"
+        const startedAt = run ? Date.parse(run.startedAt) : NaN
+        if (!Number.isFinite(startedAt)) return null
+        if (startedAt === expectedStart) return true
+        // A resumed attempt can run while its initial write is pending recovery.
+        // Let its tab retry until the matching agent record reaches disk.
+        return sameRunActive ? null : "superseded"
+      }
+      const observed = await readRun()
+      // A terminal fallback can replace the active entry while disk is being read.
+      const run = readFailedRun() ?? observed
+      if (runStartedAtMs !== undefined) {
+        const verified = verifyAttempt(run, runStartedAtMs)
+        if (verified !== true) return verified
+      }
       const toolStreamKey = run?.agents.find((agent) => agent.index === agentIndex)?.toolStreamKey
       if (toolStreamKey === undefined) return null
-      return readAgentToolStream(workspacePath, threadId, runId, toolStreamKey)
+      const messages = await readAgentToolStream(workspacePath, threadId, runId, toolStreamKey, runStartedAtMs !== undefined ? run ?? undefined : undefined)
+      if (runStartedAtMs !== undefined) {
+        // A resume can replace the index while the sidecar waits for its writer.
+        const latest = await readRun()
+        const verified = verifyAttempt(readFailedRun() ?? latest, runStartedAtMs)
+        if (verified !== true) return verified
+      }
+      return messages
     }
   )
 

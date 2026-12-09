@@ -56,20 +56,21 @@ interface FileTabProps {
   file: OpenFile
   isActive: boolean
   onSelect: () => void
-  onClose: () => void
+  onClose: (tab: HTMLElement) => void
+  current?: "page"
 }
 
-function FileTab({ file, isActive, onSelect, onClose }: FileTabProps): React.JSX.Element {
-  const handleClose = (e: React.MouseEvent): void => {
+export function FileTab({ file, isActive, onSelect, onClose, current }: FileTabProps): React.JSX.Element {
+  const handleClose = (e: React.MouseEvent<HTMLButtonElement>): void => {
     e.stopPropagation()
-    onClose()
+    onClose(e.currentTarget.parentElement!)
   }
 
-  const handleMouseDown = (e: React.MouseEvent): void => {
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>): void => {
     // Middle click to close
     if (e.button === 1) {
       e.preventDefault()
-      onClose()
+      onClose(e.currentTarget)
     }
   }
 
@@ -86,6 +87,7 @@ function FileTab({ file, isActive, onSelect, onClose }: FileTabProps): React.JSX
     >
       <button
         type="button"
+        aria-current={current}
         onClick={onSelect}
         className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
       >

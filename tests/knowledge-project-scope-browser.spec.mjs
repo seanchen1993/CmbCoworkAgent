@@ -24,6 +24,7 @@ const bundle = await build({
     contents: `
 import React,{useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {EfficiencyGroupFilter} from './components/dashboard/EfficiencyGroupFilter';
 import {useKnowledgeOverview} from './components/dashboard/use-knowledge-overview';
 import {KnowledgeOverviewPanel} from './components/dashboard/panels/KnowledgeOverviewPanel';
 import {TooltipProvider} from './components/ui/tooltip';
@@ -33,11 +34,12 @@ qa.users=Array.from({length:45},(_,i)=>({
  totalNum:100+i*10,abandonedNum:i%7,recentNum:90-i,updateActiveNum:i%11,readActiveNum:i%13
 }));
 window.api={dashboard:{
+ overviewGroupOptions:async(rooms)=>({success:true,data:rooms.map(roomName=>({roomName,groupName:'开发组'}))}),
  knowledgeProjectStats:(range,opts)=>{qa.calls.push({kind:'projects',range,opts});return new Promise(resolve=>qa.pending.push(resolve))},
  knowledgeAccumulation:async(opts)=>{qa.calls.push({kind:'accumulation'});return {success:true,data:{totals:{totalNum:0,abandonedNum:0,activeNum:0},users:[],orgs:[],systems:[],errors:{},...(qa.orgData ? qa.orgData(opts.upperOrgLv1) : {})}}},
  knowledgeOrgGroups:async(id,opts)=>{qa.calls.push({kind:'groups',id,opts});return qa.getGroups(id)},
  knowledgeRoomPeople:async(id,opts)=>{qa.calls.push({kind:'roomPeople',id,opts});return qa.getRoomPeople(id)},
- knowledgeRecentConstraintFiles:async()=>{qa.calls.push({kind:'recent'});return {success:true,data:{fileCount:0,complete:true}}},
+ knowledgeRecentConstraintFiles:async(opts)=>{qa.calls.push({kind:'recent',opts});return {success:true,data:{fileCount:0,complete:true}}},
  knowledgeUserDetails:async(opts)=>{qa.calls.push({kind:'userDetails',opts});return qa.deferUsers ? new Promise(resolve=>qa.userPending.push(resolve)) : {success:true,data:{items:qa.users}}},
  exportExcel:async(sheets,options)=>{qa.exports.push({sheets,options});return qa.exportResult ?? {success:true}},
  cancelRequests:async()=>{}
@@ -48,8 +50,9 @@ function App(){
  const [rooms,setRooms]=useState(['A']); const [created,setCreated]=useState(false);
  const [refreshKey,setRefreshKey]=useState(0);
  qa.setRange=setRange;qa.setRooms=setRooms;qa.refresh=()=>setRefreshKey(n=>n+1);
- const data=useKnowledgeOverview(true,range,rooms,refreshKey,created);
- return <TooltipProvider><main style={{padding:24}}><KnowledgeOverviewPanel {...data} rooms={rooms} refreshKey={refreshKey} rate={null} rateLoading={false} rateError={null} createdInRangeOnly={created} onCreatedInRangeOnlyChange={setCreated}/></main></TooltipProvider>
+ const [groups,setGroups]=useState(undefined);
+ const data=useKnowledgeOverview(true,range,rooms,refreshKey,created,groups);
+ return <TooltipProvider><main style={{padding:24}}><EfficiencyGroupFilter range={range} granularity="day" overviewTab="knowledge" upperOrgLv1={rooms} value={groups??[]} onChange={setGroups} refreshKey={refreshKey}/><KnowledgeOverviewPanel selectedGroups={groups} {...data} rooms={rooms} refreshKey={refreshKey} rate={null} rateLoading={false} rateError={null} createdInRangeOnly={created} onCreatedInRangeOnlyChange={setCreated}/></main></TooltipProvider>
 }
 createRoot(document.getElementById('root')).render(<App/>);
 `
@@ -65,7 +68,9 @@ createRoot(document.getElementById('root')).render(<App/>);
 })
 const browser = await chromium.launch({
   headless: true,
-  ...(existsSync(chromium.executablePath()) ? {} : { channel: "msedge" })
+  ...(existsSync(chromium.executablePath())
+    ? {}
+    : { channel: existsSync("/Applications/Google Chrome.app") ? "chrome" : "msedge" })
 })
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
@@ -397,6 +402,24 @@ try {
   await page.evaluate(() => window.qa.setRooms(["甲室(杭州)", "乙室"]))
   await org.getByRole("button", { name: "查看甲室(杭州)" }).waitFor()
   assert.equal(await ranking.count(), 0)
+  await page.evaluate(() => window.qa.setRooms(["甲室", "乙室"]))
+  await page.getByRole("button", { name: "组筛选：全部" }).click()
+  await page.getByRole("button", { name: "乙室／开发组" }).click()
+  await page.keyboard.press("Escape")
+  const selected = [{ roomName: "乙室", groupName: "开发组" }]
+  for (const kind of ["projects", "recent", "userDetails"]) {
+    await page.waitForFunction(
+      ({ kind, groups }) =>
+        JSON.stringify(
+          window.qa.calls.filter((c) => c.kind === kind).at(-1)?.opts?.selectedGroups
+        ) === JSON.stringify(groups),
+      { kind, groups: selected }
+    )
+  }
+  await page.getByRole("button", { name: "组筛选：乙室／开发组" }).click()
+  await page.getByRole("button", { name: "全部", exact: true }).click()
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "组筛选：全部" }).waitFor()
   assert.deepEqual(errors, [])
   console.log(
     "Knowledge browser checks passed: 10-row pages, all 7 sortable columns, full/filtered export with ordering and numeric cells, export cancellation/failure, room/group/member drilldown, stale responses, scope/date isolation, search, refresh/retry and responsive layout."

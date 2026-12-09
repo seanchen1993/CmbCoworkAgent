@@ -72,6 +72,7 @@ async function main(): Promise<void> {
     write: false,
     jsx: "automatic",
     define: { "process.env.NODE_ENV": '"production"' },
+    loader: { ".svg": "dataurl" },
     alias: { "@": join(projectRoot, "src/renderer/src") },
     plugins: [
       {
@@ -256,6 +257,149 @@ async function main(): Promise<void> {
       assert.equal(await trigger.getAttribute("aria-expanded"), "true")
       await close.press("Enter")
       await drawer.waitFor({ state: "hidden" })
+    })
+    await check("compact file summary loads on expand, retries a failed read and reuses completed details", async () => {
+      if (baseline) return { skipped: true }
+      let reads = 0
+      let finishRead!: () => void
+      const heldRead = new Promise<void>(resolve => { finishRead = resolve })
+      await page.exposeFunction("readCompactSummary", async () => {
+        reads++
+        if (reads === 1) throw new Error("摘要暂时不可用")
+        await heldRead
+        return ["a.txt", "b.txt"].map((path, i) => ({ id: i + 1, path, added: 1, removed: 0, reviewable: true }))
+      })
+      await page.evaluate(() => {
+        const host = window as typeof window & { readCompactSummary: () => Promise<unknown> }
+        Object.defineProperty(window, "api", { configurable: true, value: {
+          turnFiles: { files: host.readCompactSummary, patch: async () => "--- a.txt\n+++ a.txt\n@@ -0,0 +1 @@\n+saved\n" }
+        } })
+        window.chatNavigationFixture.mountTurnTabs(undefined, false, true)
+      })
+      const open = page.getByRole("button", { name: /2 个文件已更改/, expanded: false })
+      const close = page.getByRole("button", { name: /2 个文件已更改/, expanded: true })
+      await open.waitFor()
+      assert.equal(await open.getAttribute("aria-expanded"), "false")
+      assert.equal(reads, 0)
+      const review = page.locator("[data-turn-file-card] > header").getByRole("button", { name: "查看变更", exact: true })
+      await review.click()
+      await page.getByRole("alert").filter({ hasText: "摘要暂时不可用" }).waitFor()
+      assert.equal(reads, 1, "A failed review stays visible until the user retries")
+      await close.click()
+      await open.click()
+      await page.getByLabel("正在读取文件列表").waitFor()
+      assert.equal(await page.getByRole("alert").count(), 0)
+      await close.click()
+      await open.click()
+      await page.getByLabel("正在读取文件列表").waitFor()
+      finishRead()
+      await page.getByRole("button", { name: "审查 b.txt" }).waitFor()
+      await close.click()
+      assert.equal(await page.getByRole("button", { name: "审查 b.txt" }).count(), 0)
+      await review.click()
+      await page.getByText("saved", { exact: true }).waitFor()
+      assert.equal(await open.getAttribute("aria-expanded"), "false")
+      assert.equal(reads, 2)
+      await page.evaluate(() => window.chatNavigationFixture.mountTurnTabs(undefined, false, true))
+      await open.waitFor()
+      assert.equal(reads, 2)
+      await review.click()
+      await page.getByText("saved", { exact: true }).waitFor()
+      assert.equal(await open.getAttribute("aria-expanded"), "false")
+      assert.equal(reads, 3)
+    })
+    await check("compact historical code diff uses file line numbers and preserves syntax and changed words", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", { configurable: true, value: { turnFiles: {
+          files: async () => [{ id: 1, path: "changes.ts", added: 2, removed: 2, reviewable: true }],
+          patch: async () => [
+            "--- a/changes.ts", "+++ b/changes.ts", "@@ -41,2 +41,2 @@",
+            "-/* removed opener", "+const value = 2;", " const kept = 3;",
+            "@@ -122 +122 @@", '-const label = "before";\r', '+const label = "after";',
+            "@@ -9999,2 +9999,4 @@", " const text = `", "-old", "\\ No newline at end of file", "+new", "+`;", "+", ""
+          ].join("\n")
+        } } })
+      })
+      for (const compact of [true, false]) {
+        await page.evaluate(mode => window.chatNavigationFixture.mountTurnTabs(undefined, false, mode), compact)
+        if (compact) await page.getByRole("button", { name: /2 个文件已更改/, expanded: false }).click()
+        await page.getByRole("button", { name: "审查 changes.ts", exact: true }).click()
+        const pane = page.getByRole("region", { name: "本轮差异" })
+        if (compact) {
+          await pane.getByText("新增，修改后第 122 行", { exact: true }).waitFor({ state: "attached" })
+          assert.equal(await pane.getByRole("separator", { name: "差异分段" }).count(), 2)
+          assert.equal(await pane.getByText("⋯", { exact: true }).count(), 0)
+          assert.equal(await pane.getByText("文件末尾无换行符", { exact: true }).count(), 1)
+          const bigGutter = pane.getByText("10000", { exact: true }).first()
+          assert.equal(await bigGutter.evaluate(el => getComputedStyle(el).getPropertyValue("--turn-patch-line-width").trim()), "5ch")
+          const tokens = pane.locator("pre span[style]").filter({ hasText: /^const$/ })
+          await tokens.first().waitFor()
+          assert.equal(await tokens.count(), 5)
+          assert.equal(await pane.locator("pre").last().textContent(), "")
+          const previous = pane.locator("pre").filter({ hasText: 'const label = "before"' })
+          assert.equal(await previous.textContent(), 'const label = "before";\r')
+          assert.match(await pane.locator("pre span[style]").filter({ hasText: /^new$/ }).getAttribute("style") ?? "", /string/)
+          assert(!(await tokens.first().getAttribute("style"))?.includes("comment"))
+          assert.equal(await pane.locator('pre [class~="bg-status-nominal/30"]').filter({ hasText: /^after$/ }).count(), 1)
+          assert.equal(await pane.locator('pre [class~="bg-status-critical/30"]').filter({ hasText: /^before$/ }).count(), 1)
+        } else {
+          await pane.locator('[aria-label="修改前行号"]').filter({ hasText: /^122$/ }).waitFor()
+          assert.equal(await pane.getByText("⋯", { exact: true }).count(), 2)
+          assert.equal(await pane.locator("pre span[style]").count(), 0)
+        }
+      }
+    })
+    await check("compact preview tab actions supersede a pending turn review", async () => {
+      if (baseline) return { skipped: true }
+      let pending = Promise.withResolvers<void>()
+      await page.exposeFunction("waitForPendingTurnFiles", () => pending.promise)
+      await page.evaluate(() => {
+        const host = window as typeof window & { waitForPendingTurnFiles: () => Promise<void> }
+        Object.defineProperty(window, "api", { configurable: true, value: { turnFiles: {
+          files: async (_thread: string, turn: string) => {
+            if (turn === "pending-turn") await host.waitForPendingTurnFiles()
+            return (turn === "pending-turn" ? ["pending.txt"] : ["a.txt", "b.txt"]).map((path, i) => ({
+              id: i + 1, path, added: 1, removed: 0, reviewable: true
+            }))
+          },
+          patch: async () => "--- a.txt\n+++ a.txt\n@@ -0,0 +1 @@\n+saved\n"
+        } } })
+      })
+      const selected: string[] = []
+      for (const [action, expected] of [
+        ["select", "a.txt · Diff"], ["reopen", "b.txt · Diff"],
+        ["close", "a.txt · Diff"], ["new", "新标签页"]
+      ]) {
+        pending = Promise.withResolvers<void>()
+        await page.evaluate(() => window.chatNavigationFixture.mountTurnTabs(undefined, false, true, true))
+        await page.getByRole("button", { name: /2 个文件已更改/, expanded: false }).click()
+        await page.getByRole("button", { name: "审查 a.txt", exact: true }).click()
+        await page.getByRole("button", { name: "审查 b.txt", exact: true }).click()
+        const strip = page.getByRole("tablist", { name: "文件预览标签" })
+        const active = strip.getByRole("tab", { selected: true })
+        const review = page.locator("[data-turn-file-card]").filter({ hasText: "1 个文件已更改" })
+          .getByRole("button", { name: "查看变更", exact: true })
+        const close = strip.getByRole("button", { name: "关闭 b.txt Diff", exact: true })
+        await strip.getByRole("tab", { name: "b.txt · Diff", selected: true }).waitFor()
+        if (action === "reopen") await close.click()
+        await review.click()
+        await review.and(page.locator(":disabled")).waitFor()
+        if (action === "select") await strip.getByRole("tab", { name: "a.txt · Diff" }).click()
+        if (action === "close") await close.click()
+        if (action === "new") await page.getByRole("button", { name: "在新标签页打开文件" }).click()
+        if (action === "reopen") {
+          await page.getByRole("button", { name: "标签页总览" }).click()
+          const search = page.getByRole("combobox", { name: "搜索标签页" })
+          await search.fill("b.txt")
+          await search.press("Enter")
+        }
+        await strip.getByRole("tab", { name: expected, selected: true }).waitFor()
+        pending.resolve()
+        await review.and(page.locator(":enabled")).waitFor()
+        selected.push((await active.getAttribute("aria-label"))!)
+      }
+      assert.deepEqual(selected, ["a.txt · Diff", "b.txt · Diff", "a.txt · Diff", "新标签页"])
     })
     await check("card tabs distinguish saved diffs and current files, survive a panel switch, and retain keyboard focus", async () => {
       if (baseline) return { skipped: true }

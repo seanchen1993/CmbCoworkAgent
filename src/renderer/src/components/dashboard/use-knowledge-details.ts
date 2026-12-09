@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react"
+import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
+import { useCallback, useEffect, useState } from "react"
 
 interface DetailResult<T> {
   success: boolean
@@ -12,10 +13,11 @@ export function useKnowledgeDetails<T>(
   rooms: string[],
   family: string,
   request: (rooms: string[]) => Promise<DetailResult<T>>,
-  refreshKey = 0
+  refreshKey = 0,
+  selectedGroups?: ProjectMetricGroup[]
 ) {
   const [retryKey, setRetryKey] = useState(0)
-  const key = JSON.stringify([rooms, retryKey, refreshKey])
+  const key = JSON.stringify([rooms, selectedGroups, retryKey, refreshKey])
   const [state, setState] = useState<{ key: string; data: T | null; error: string | null } | null>(
     null
   )
@@ -52,11 +54,27 @@ export function useKnowledgeDetails<T>(
   }
 }
 
-const loadPeople = (rooms: string[]) =>
-  window.api.dashboard.knowledgeUserDetails({ upperOrgLv1: rooms })
-
-export function useKnowledgePeople(rooms: string[], refreshKey: number) {
-  return useKnowledgeDetails(true, rooms, "dashboard:knowledgeUserDetails", loadPeople, refreshKey)
+export function useKnowledgePeople(
+  rooms: string[],
+  refreshKey: number,
+  selectedGroups?: ProjectMetricGroup[]
+) {
+  const loadPeople = useCallback(
+    (scope: string[]) =>
+      window.api.dashboard.knowledgeUserDetails({
+        upperOrgLv1: scope,
+        ...(selectedGroups?.length ? { selectedGroups } : {})
+      }),
+    [selectedGroups]
+  )
+  return useKnowledgeDetails(
+    true,
+    rooms,
+    "dashboard:knowledgeUserDetails",
+    loadPeople,
+    refreshKey,
+    selectedGroups
+  )
 }
 
 export type KnowledgePeopleState = ReturnType<typeof useKnowledgePeople>

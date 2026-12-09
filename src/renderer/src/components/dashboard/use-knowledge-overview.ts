@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import { useEffect, useState } from "react"
 import type {
   KnowledgeProjectStats,
@@ -14,7 +15,8 @@ export function useKnowledgeOverview(
   range: TimeRange,
   rooms: string[],
   refreshKey: number,
-  createdInRangeOnly = false
+  createdInRangeOnly = false,
+  selectedGroups?: ProjectMetricGroup[]
 ) {
   const accumulation = useKnowledgeDetails(
     enabled,
@@ -44,6 +46,7 @@ export function useKnowledgeOverview(
           JSON.parse(projectRangeKey),
           {
             upperOrgLv1: rooms,
+            ...(selectedGroups?.length ? { selectedGroups } : {}),
             createdInRangeOnly
           }
         )
@@ -63,7 +66,7 @@ export function useKnowledgeOverview(
         .cancelRequests(["dashboard:knowledgeProjectStats"])
         .catch(() => undefined)
     }
-  }, [enabled, projectRangeKey, createdInRangeOnly, rooms, refreshKey])
+  }, [enabled, projectRangeKey, createdInRangeOnly, rooms, selectedGroups, refreshKey])
 
   // Rolling 30-day metric is independent of the top date selector.
   useEffect(() => {
@@ -75,7 +78,8 @@ export function useKnowledgeOverview(
       setRecentConstraintFilesError(null)
       try {
         const result = await window.api.dashboard.knowledgeRecentConstraintFiles({
-          upperOrgLv1: rooms
+          upperOrgLv1: rooms,
+          ...(selectedGroups?.length ? { selectedGroups } : {})
         })
         if (cancelled || result.cancelled) return
         if (!result.success || !result.data)
@@ -95,7 +99,7 @@ export function useKnowledgeOverview(
         .cancelRequests(["dashboard:knowledgeRecentConstraintFiles"])
         .catch(() => undefined)
     }
-  }, [enabled, rooms, refreshKey])
+  }, [enabled, rooms, selectedGroups, refreshKey])
 
   return {
     accumulation: accumulation.data,

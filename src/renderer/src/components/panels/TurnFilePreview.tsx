@@ -1,14 +1,22 @@
-import { Activity, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
+import { Activity, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { ChevronRight, Code2, FileDiff, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Plus, X } from "lucide-react"
 import { PreviewFileIcon, TurnPreviewTabOverview } from "./TurnPreviewTabOverview"
+import { usePanelTabReorder } from "./use-panel-tab-reorder"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu"
-import { TurnFileOpenButton } from "@/components/ui/turn-file-open-button"
+import { TurnFileOpenButton, type FileOpenMenuAction } from "@/components/ui/turn-file-open-button"
 import { cn } from "@/lib/utils"
-import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
+import {
+  invalidateOpenResourcePreviewIntent,
+  isCurrentOpenResourcePreviewIntent,
+  type OpenResourcePreviewDetail,
+  type OpenResourcePreviewRequest
+} from "@/lib/resource-preview-events"
 import { resolveResourcePreviewPaths } from "@/lib/resource-preview-paths"
 import { createTurnPatchReader, TurnPatchView } from "../chat/TurnFileCard"
 import type { FileViewerReadingPosition } from "@/components/tabs/FileViewer"
 import { LazyFileViewer as FileViewer } from "@/components/tabs/lazy-file-viewer"
+import { getThreadPreview, updateThreadPreview } from "./thread-preview-memory"
+import type { OrdinaryPreviewSession } from "./RightPanel"
 
 type Patch = NonNullable<OpenResourcePreviewDetail["turnFile"]>
 type PreviewTab = {
@@ -20,7 +28,7 @@ type PreviewTab = {
   patch?: Patch
   showMarkdownSource?: boolean
   reading: FileViewerReadingPosition
-  tree: { query: string }
+  tree: { query: string; open?: boolean }
 }
 
 function tabId(tab: PreviewTab): string {
@@ -32,10 +40,10 @@ function fileName(path: string): string {
   return parts.filter(Boolean).at(-1) || path
 }
 
-function fileTab(path: string, workspace: string | null): PreviewTab {
+function fileTab(path: string, workspace: string | null, preserveCase = false): PreviewTab {
   const platform = window.electron.process.platform
   const resolved = resolveResourcePreviewPaths(path, workspace, platform, "absolute")
-  const key = platform === "win32" ? resolved.fullPath.toLowerCase() : resolved.fullPath
+  const key = platform === "win32" && !preserveCase ? resolved.fullPath.toLowerCase() : resolved.fullPath
   return {
     key: JSON.stringify(["file", key]),
     openedAt: Date.now(),
@@ -48,7 +56,9 @@ function fileTab(path: string, workspace: string | null): PreviewTab {
 
 function patchTab(path: string, patch: Patch): PreviewTab {
   return {
-    key: JSON.stringify([patch.turn, patch.id]),
+    key: JSON.stringify(patch.edit
+      ? [patch.turn, patch.id, patch.edit.messageId, patch.edit.callId]
+      : [patch.turn, patch.id]),
     openedAt: Date.now(),
     path,
     absolutePath: patch.currentPath,
@@ -58,8 +68,8 @@ function patchTab(path: string, patch: Patch): PreviewTab {
   }
 }
 
-function requestedTab(request: OpenResourcePreviewDetail, workspace: string | null): PreviewTab {
-  return request.turnFile ? patchTab(request.filePath, request.turnFile) : fileTab(request.filePath, workspace)
+function requestedTab(request: TurnPreviewRequest, workspace: string | null, preserveCase: boolean): PreviewTab {
+  return request.turnFile ? patchTab(request.filePath, request.turnFile) : fileTab(request.filePath, workspace, preserveCase)
 }
 
 function blankFileTab(): PreviewTab {
@@ -86,16 +96,27 @@ function openTab(state: TabState, tab: PreviewTab, replaceActive = false): TabSt
   return { ...state, tabs: state.tabs.map((item, i) => i === existing ? next : item), active: existing }
 }
 
-// Closing the drawer retains only tab descriptors. The thread owns their lifetime.
-export const turnFilePreviewSessions = new WeakMap<object, {
-  workspacePath: string | null; request: OpenResourcePreviewDetail; state: TabState; dormant?: true
-}>()
+export interface TurnPreviewSession {
+  workspacePath: string | null; request: TurnPreviewRequest; state: TabState; dormant?: true
+}
+
+export const turnFilePreviewSessions = new WeakMap<object, TurnPreviewSession>()
+
+export type TurnPreviewRequest = Pick<OpenResourcePreviewDetail,
+  "threadId" | "filePath" | "turnFile" | "turnFileSource" | "intentId" | "workspacePathKind">
 
 interface PreviewProps {
-  request: OpenResourcePreviewDetail
+  request: TurnPreviewRequest
   owner?: object | null
   workspacePath: string | null
   renderNavigation: (current: string | null, select: (path: string) => void, tree: { query: string }) => ReactNode
+  compact?: boolean
+  compactSessionDiff?: boolean
+  restoreThreadPreview?: boolean
+  onOpenSideFile?: (request: OpenResourcePreviewRequest) => void
+  sideFileNavigation?: { query: string; open?: boolean }
+  sideFileReading?: OrdinaryPreviewSession["reading"]
+  fileMenuActions?: readonly FileOpenMenuAction[]
   onClose: () => void
   onHide?: () => void
   onFullscreenChange?: (value: boolean) => void
@@ -104,7 +125,6 @@ interface PreviewProps {
 }
 
 const iconButton = "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background-interactive hover:text-foreground focus-visible:outline-ring"
-const previewTabSelector = "[data-preview-tab-id]"
 
 function revealPreviewTab(tab: HTMLDivElement | null) {
   const strip = tab?.parentElement
@@ -114,29 +134,6 @@ function revealPreviewTab(tab: HTMLDivElement | null) {
   else if (left + tab.offsetWidth > strip.scrollLeft + strip.clientWidth) {
     strip.scrollLeft = left + tab.offsetWidth - strip.clientWidth
   }
-}
-
-function findPreviewDropTarget(strip: HTMLElement, x: number, y: number): HTMLElement | null {
-  const hit = strip.ownerDocument.elementFromPoint(x, y)
-  if (!hit || !strip.contains(hit)) return null
-  const tab = hit.closest<HTMLElement>(previewTabSelector)
-  if (tab && strip.contains(tab)) return tab
-
-  const viewport = strip.getBoundingClientRect()
-  let nearest: HTMLElement | null = null
-  let distance = Infinity
-  for (const candidate of strip.querySelectorAll<HTMLElement>(previewTabSelector)) {
-    const bounds = candidate.getBoundingClientRect()
-    const left = Math.max(viewport.left, bounds.left)
-    const right = Math.min(viewport.right, bounds.right)
-    if (left >= right) continue
-    const offset = Math.abs(x - (left + right) / 2)
-    if (offset < distance) {
-      nearest = candidate
-      distance = offset
-    }
-  }
-  return nearest
 }
 
 const treeWidthKey = "turn-file-preview.tree-width"
@@ -222,27 +219,36 @@ function PreviewNavigation({ wide, children }: { wide: boolean; children: ReactN
 }
 
 export function TurnFilePreview({
-  request, owner, workspacePath, renderNavigation, onClose, onHide, onFullscreenChange, onReload, reloadToken = 0
+  request, owner, workspacePath, renderNavigation, restoreThreadPreview = false, compact = restoreThreadPreview, compactSessionDiff = false,
+  onOpenSideFile, sideFileReading, sideFileNavigation, fileMenuActions, onClose, onHide, onFullscreenChange, onReload, reloadToken = 0
 }: PreviewProps) {
+  const embedded = Boolean(onOpenSideFile)
+  function tabForRequest() {
+    const tab = requestedTab(request, workspacePath, embedded)
+    return sideFileReading
+      ? { ...tab, reading: sideFileReading.position ?? tab.reading, showMarkdownSource: sideFileReading.mode === "source" }
+      : tab
+  }
   const [state, setState] = useState<TabState>(() => {
-    const saved = owner && turnFilePreviewSessions.get(owner)
+    const saved = owner ? turnFilePreviewSessions.get(owner)
+      : restoreThreadPreview && !onOpenSideFile ? getThreadPreview(request.threadId)?.turn : undefined
     if (saved && saved.workspacePath === workspacePath) return saved.state
-    return { tabs: [requestedTab(request, workspacePath)], active: 0, intent: request.intentId, closed: [] }
+    return { tabs: [tabForRequest()], active: 0, intent: request.intentId, closed: [] }
   })
   if (state.intent !== request.intentId) {
-    setState({ ...openTab(state, requestedTab(request, workspacePath)), intent: request.intentId })
+    setState({ ...openTab(state, tabForRequest(), embedded), intent: request.intentId })
   }
   const selected = state.tabs[state.active]
   const [readPatch] = useState(createTurnPatchReader)
   useLayoutEffect(() => {
-    if (owner) turnFilePreviewSessions.set(owner, { workspacePath, request, state })
-  }, [owner, workspacePath, request, state])
+    const session = { workspacePath, request, state }
+    if (owner) turnFilePreviewSessions.set(owner, session)
+    else if (restoreThreadPreview && !onOpenSideFile) updateThreadPreview(request.threadId, { turn: session })
+  }, [workspacePath, request, state, onOpenSideFile, restoreThreadPreview, owner])
   const section = useRef<HTMLElement>(null)
   const activeTab = useRef<HTMLDivElement>(null)
   const tabStrip = useRef<HTMLDivElement>(null)
-  const dragListeners = useRef<AbortController | null>(null)
-  const draggedTab = useRef<string | null>(null)
-  useEffect(() => () => dragListeners.current?.abort(), [])
+  const { startTabDrag, consumeTabDragClick } = usePanelTabReorder(tabStrip, "data-preview-tab-id", reorderTabs)
   const focusActive = useRef(false)
   const focusFileSearch = useRef(false)
   useLayoutEffect(() => {
@@ -257,13 +263,24 @@ export function TurnFilePreview({
   }, [state.tabs])
   useLayoutEffect(() => revealPreviewTab(activeTab.current), [state.active, selected.key])
   const [wide, setWide] = useState(false)
-  const [treePreference, setTreePreference] = useState<boolean | null>(null)
+  const savedTree = sideFileNavigation ?? (embedded && owner ? selected.tree : undefined)
+  const defaultTreeOpen = request.filePath ? null : true
+  const [localTree, updateLocalTree] = useState<{ open: boolean | null }>({ open: defaultTreeOpen })
+  // A file selected from the tree can reuse this component with another tab's saved navigation.
+  const treePreference = savedTree ? savedTree.open ?? defaultTreeOpen : localTree.open
+  function setTreePreference(open: boolean) {
+    if (savedTree) savedTree.open = open
+    updateLocalTree({ open })
+  }
   const treePreferenceRef = useRef(treePreference)
   treePreferenceRef.current = treePreference
+  const navigationAvailable = Boolean(workspacePath) || !request.filePath
   const treeOpen = treePreference ?? wide
   const [treeVisited, setTreeVisited] = useState(false)
   if (treeOpen && !treeVisited) setTreeVisited(true)
   const [full, setFull] = useState(false)
+  const appControlsFullscreen = Boolean(onFullscreenChange)
+  useLayoutEffect(() => setFull(false), [appControlsFullscreen])
   const trigger = request.turnFile?.trigger ?? request.turnFileSource?.trigger
   const origin = useRef(trigger)
   origin.current = trigger
@@ -336,10 +353,31 @@ export function TurnFilePreview({
   const navigationLabel = treeOpen ? "收起文件导航" : "展开文件导航"
   const markdown = !patch && /\.(md|markdown|mdx)$/i.test(selected.path)
 
+  function supersedePendingPreview() {
+    if (restoreThreadPreview && !onOpenSideFile &&
+        !isCurrentOpenResourcePreviewIntent(request.threadId, request.intentId, 0)) {
+      invalidateOpenResourcePreviewIntent(request.threadId)
+    }
+  }
+
   function selectIndex(active: number) {
+    supersedePendingPreview()
     if (active !== state.active) setState({ ...state, active })
   }
-  function selectTab(tab: PreviewTab) { setState(old => openTab(old, tab)) }
+  function selectTab(tab: PreviewTab, replaceActive = false) {
+    if (onOpenSideFile) {
+      onOpenSideFile({
+        threadId: request.threadId,
+        filePath: tab.patch ? tab.path : (tab.absolutePath ?? tab.path),
+        workspacePathKind: tab.patch ? "relative" : "absolute",
+        turnFile: tab.patch,
+        turnFileSource: tab.patch ? undefined : {}
+      })
+    } else {
+      supersedePendingPreview()
+      setState(old => openTab(old, tab, replaceActive))
+    }
+  }
   function newFileTab() {
     focusFileSearch.current = true
     setTreePreference(true)
@@ -350,14 +388,15 @@ export function TurnFilePreview({
     const absolute = window.electron.process.platform === "win32"
       ? workspacePath.replace(/[/\\]$/, "") + "\\" + relative.replace(/\//g, "\\")
       : workspacePath.replace(/\/$/, "") + "/" + relative
-    const tab = fileTab(absolute, workspacePath)
+    const tab = fileTab(absolute, workspacePath, embedded)
     if (tab.key === selected.key) onReload?.()
-    else setState(old => openTab(old, tab, true))
+    else selectTab(tab, true)
     if (!wide) setTreePreference(false)
     section.current?.focus({ preventScroll: true })
   }
   function closeTabs(indexes: number[], preferred = state.active, fromOverview = false) {
     const closing = new Set(indexes)
+    if (closing.has(state.active)) supersedePendingPreview()
     const tabs = state.tabs.filter((_, i) => !closing.has(i))
     const removed = state.tabs.filter((tab, i) => tab.path && closing.has(i))
     const removedIds = new Set(removed.map(tabId))
@@ -370,6 +409,11 @@ export function TurnFilePreview({
       section.current?.focus({ preventScroll: true })
       const next = { ...state, tabs: [blankFileTab()], closed, active: 0 }
       if (owner) turnFilePreviewSessions.set(owner, { workspacePath, request, state: next })
+      else if (restoreThreadPreview) updateThreadPreview(request.threadId, {
+        panelOpen: false,
+        drawerOpen: false,
+        turn: { workspacePath, request, state: next }
+      })
       setState(next)
       if (full) onFullscreenChange?.(false)
       onClose()
@@ -380,93 +424,19 @@ export function TurnFilePreview({
     const active = Math.min(before, tabs.length - 1)
     setState({ ...state, tabs, closed, active })
   }
-  function startTabDrag(id: string, event: ReactPointerEvent<HTMLButtonElement>) {
-    const strip = tabStrip.current
-    const tab = event.currentTarget.closest<HTMLElement>(previewTabSelector)
-    if (!strip || !tab || event.button !== 0 || event.pointerType !== "mouse" || !event.isPrimary) return
-    dragListeners.current?.abort()
-    draggedTab.current = null
-    const controller = new AbortController()
-    dragListeners.current = controller
-    const { pointerId, clientX, clientY } = event
-    const options = { capture: true, signal: controller.signal }
-    let scrollTimer: number | undefined
-    let scrollDirection = 0
-    let mouseX = clientX
-    let mouseY = clientY
-    let dropTarget: HTMLElement | null = null
-    const markDropTarget = (target: HTMLElement | null) => {
-      if (dropTarget === target) return
-      if (dropTarget) delete dropTarget.dataset.dropTarget
-      dropTarget = target
-      if (target) target.dataset.dropTarget = ""
-    }
-    const updateDropTarget = () => {
-      const target = findPreviewDropTarget(strip, mouseX, mouseY)
-      markDropTarget(target === tab ? null : target)
-    }
-    const stopDrag = () => controller.abort()
-    controller.signal.addEventListener("abort", () => {
-      window.clearInterval(scrollTimer)
-      delete tab.dataset.dragging
-      markDropTarget(null)
-      dragListeners.current = null
-    }, { once: true })
-    const trackDrag = (move: PointerEvent) => {
-      if (move.pointerId !== pointerId) return
-      mouseX = move.clientX
-      mouseY = move.clientY
-      if (draggedTab.current !== id) {
-        if (Math.hypot(mouseX - clientX, mouseY - clientY) < 5) return
-        draggedTab.current = id
-        tab.dataset.dragging = ""
-      }
-      updateDropTarget()
-      const { left, right, top, bottom, width } = strip.getBoundingClientRect()
-      const edge = Math.min(24, width / 2)
-      let direction = 0
-      if (mouseY >= top && mouseY <= bottom && mouseX >= left && mouseX <= right) {
-        if (mouseX < left + edge && strip.scrollLeft > 0) direction = -1
-        else if (mouseX > right - edge && strip.scrollLeft < strip.scrollWidth - strip.clientWidth) direction = 1
-      }
-      if (direction === scrollDirection) return
-      scrollDirection = direction
-      window.clearInterval(scrollTimer)
-      if (direction) {
-        scrollTimer = window.setInterval(() => {
-          const before = strip.scrollLeft
-          strip.scrollLeft += direction * 16
-          if (before === strip.scrollLeft) window.clearInterval(scrollTimer)
-          else updateDropTarget()
-        }, 16)
-      }
-    }
-    window.addEventListener("pointermove", trackDrag, options)
-    window.addEventListener("pointerup", up => {
-      if (up.pointerId !== pointerId) return
-      trackDrag(up)
-      const to = dropTarget?.dataset.previewTabId
-      stopDrag()
-      if (up.button !== 0 || !to || to === id) return
-      setState(previous => {
-        const fromIndex = previous.tabs.findIndex(tab => tabId(tab) === id)
-        const toIndex = previous.tabs.findIndex(tab => tabId(tab) === to)
-        if (fromIndex < 0 || toIndex < 0) return previous
-        const tabs = [...previous.tabs]
-        const [tab] = tabs.splice(fromIndex, 1)
-        tabs.splice(toIndex, 0, tab)
-        return { ...previous, tabs, active: tabs.indexOf(previous.tabs[previous.active]) }
-      })
-    }, options)
-    window.addEventListener("pointercancel", cancel => { if (cancel.pointerId === pointerId) stopDrag() }, options)
-    window.addEventListener("keydown", key => {
-      if (key.key !== "Escape" || draggedTab.current !== id) return
-      key.preventDefault()
-      stopDrag()
-    }, options)
-    window.addEventListener("blur", stopDrag, { signal: controller.signal })
+  function reorderTabs(from: string, to: string) {
+    setState(previous => {
+      const fromIndex = previous.tabs.findIndex(tab => tabId(tab) === from)
+      const toIndex = previous.tabs.findIndex(tab => tabId(tab) === to)
+      if (fromIndex < 0 || toIndex < 0) return previous
+      const tabs = [...previous.tabs]
+      const [tab] = tabs.splice(fromIndex, 1)
+      tabs.splice(toIndex, 0, tab)
+      return { ...previous, tabs, active: tabs.indexOf(previous.tabs[previous.active]) }
+    })
   }
   function reopen(index: number) {
+    supersedePendingPreview()
     setState(old => {
       const tab = old.closed[index].tab
       let existing = old.tabs.findIndex(item => tabId(item) === tabId(tab))
@@ -493,7 +463,7 @@ export function TurnFilePreview({
       const label = tab.patch || (paths.get(name)?.size ?? 0) > 1 ? tab.path : name
       const turns = versions.get(tab.path)
       const version = tab.patch && turns && turns.size > 1 ? " · 差异 " + ([...turns].sort().indexOf(tab.patch.turn) + 1) : ""
-      return { label: (label || "新标签页") + version, path: tab.path, time, diff: !!tab.patch,
+      return { editLabel: tab.patch?.edit ? name + version : undefined, label: (label || "新标签页") + version, path: tab.path, time, diff: !!tab.patch,
         title: (tab.path || "新标签页") + version, showDiff: !!tab.patch && openSources.has(tab.path) }
     }
     return { open: state.tabs.map(tab => describe(tab, tab.openedAt)),
@@ -514,8 +484,8 @@ export function TurnFilePreview({
         else if (!wide && treeOpen) { setTreePreference(false); section.current?.focus({ preventScroll: true }) }
         else (onHide ?? onClose)()
       }}>
-      <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border/70 px-2">
-        <TurnPreviewTabOverview openTabs={tabInfo.open} closedTabs={tabInfo.closed} active={state.active}
+      {!onOpenSideFile && <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border/70 px-2">
+        <TurnPreviewTabOverview compact={compact} openTabs={tabInfo.open} closedTabs={tabInfo.closed} active={state.active}
           onSelect={selectIndex} onReopen={reopen} onCloseTab={i => closeTabs([i], state.active, true)} />
         <div ref={tabStrip} role="tablist" aria-label="文件预览标签"
           onWheel={event => {
@@ -543,8 +513,7 @@ export function TurnFilePreview({
                     <button type="button" role="tab" aria-selected={active} aria-label={title} title={title}
                       onPointerDown={event => startTabDrag(id, event)}
                       onClick={event => {
-                        if (event.detail > 0 && draggedTab.current === id) draggedTab.current = null
-                        else selectIndex(i)
+                        if (!consumeTabDragClick(id, event.detail)) selectIndex(i)
                       }}
                       onKeyDown={event => {
                         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
@@ -554,12 +523,26 @@ export function TurnFilePreview({
                         event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
                       }}
                       className="flex h-full min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-2 pr-1 text-sm font-medium focus-visible:outline-ring">
-                      {tabInfo.open[i].showDiff ? <FileDiff aria-hidden className="size-3.5 shrink-0 text-blue-500" /> : <PreviewFileIcon path={tab.path} />}
-                      <span dir="rtl" className="truncate text-left"><bdi dir="auto">{tabInfo.open[i].label}</bdi></span>
-                      {tab.patch && <span aria-hidden className="hidden shrink-0 rounded-full border border-border px-1 text-[10px] leading-3 text-muted-foreground @min-[112px]/tab:inline">Diff</span>}
+                      <span className={compact ? cn(
+                        "flex min-w-0 flex-1 items-center gap-1 overflow-hidden whitespace-nowrap [mask-image:linear-gradient(to_right,black_calc(100%-var(--tab-fade)-0.5rem),transparent_calc(100%-var(--tab-fade)))]",
+                        active ? "[--tab-fade:1.25rem]" : "[--tab-fade:0px] group-hover/tab:[--tab-fade:1.25rem] group-focus-within/tab:[--tab-fade:1.25rem]"
+                      ) : "contents"}>
+                        {!compact && tabInfo.open[i].showDiff
+                          ? <FileDiff aria-hidden className="size-3.5 shrink-0 text-blue-500" />
+                          : <PreviewFileIcon path={tab.path} compact={compact} />}
+                        <span dir={compact ? undefined : "rtl"} className={compact ? "shrink-0" : "truncate text-left"}>
+                          <bdi dir="auto">{(compact && tabInfo.open[i].editLabel) || tabInfo.open[i].label}</bdi>
+                        </span>
+                        {tab.patch && <span aria-hidden className={cn(
+                          "shrink-0 rounded-full border border-border px-1 text-[10px] leading-3 text-muted-foreground",
+                          !compact && "hidden @min-[112px]/tab:inline"
+                        )}>Diff</span>}
+                      </span>
                     </button>
                     <button type="button" aria-label={"关闭 " + (tab.path || "新标签页") + (tab.patch ? " Diff" : "")}
-                      className={cn(iconButton, "mr-1 size-4", !active && "opacity-0 group-hover/tab:opacity-100 group-focus-within/tab:opacity-100")}
+                      className={cn(iconButton, "size-4", compact ? "absolute right-1 top-1/2 -translate-y-1/2" : "mr-1",
+                        !active && "opacity-0 group-hover/tab:opacity-100 group-focus-within/tab:opacity-100",
+                        compact && !active && "pointer-events-none group-hover/tab:pointer-events-auto group-focus-within/tab:pointer-events-auto")}
                       onClick={() => closeTabs([i])}><X className="size-3.5" /></button>
                   </div>
                 </ContextMenuTrigger>
@@ -579,9 +562,9 @@ export function TurnFilePreview({
         <button type="button" className={iconButton} title={full ? "退出完整视图" : "进入完整视图"} aria-label={full ? "退出完整视图" : "进入完整视图"} onClick={toggleFull}>
           {full ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
         </button>
-      </div>
+      </div>}
       <div className="@container flex min-h-10 shrink-0 items-center gap-1.5 border-b border-border/70 bg-muted/20 pr-1.5">
-        {workspacePath && <div className="shrink-0 border-r border-border px-1.5">
+        {navigationAvailable && <div className="shrink-0 border-r border-border px-1.5">
           <button type="button" aria-label={navigationLabel} title={navigationLabel} aria-expanded={treeOpen}
             className={iconButton} onClick={() => setTreePreference(!treeOpen)}>
             {treeOpen ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
@@ -589,7 +572,7 @@ export function TurnFilePreview({
         </div>}
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-sm" title={selected.path}>
           {parentCrumbs && <><span dir="rtl" className="max-w-[50%] shrink truncate text-left text-muted-foreground"><bdi dir="auto">{parentCrumbs}</bdi></span><ChevronRight aria-hidden className="size-3 shrink-0 text-muted-foreground" /></>}
-          {!!selected.path && <PreviewFileIcon path={selected.path} />}
+          {!!selected.path && <PreviewFileIcon path={selected.path} compact={compact} />}
           {patch?.choices && patch.choices.length > 1 ? (
             <label className="relative flex min-w-0 items-center gap-1 rounded-sm focus-within:outline-ring">
               <span className="truncate">{pathParts.at(-1)}</span><ChevronRight aria-hidden className="size-3 shrink-0 rotate-90 text-muted-foreground" />
@@ -604,6 +587,7 @@ export function TurnFilePreview({
           value={selected.showMarkdownSource ? "source" : "preview"}
           onChange={event => {
             const showMarkdownSource = event.currentTarget.value === "source"
+            if (sideFileReading) sideFileReading.mode = showMarkdownSource ? "source" : "preview"
             setState({ ...state, tabs: state.tabs.map((tab, i) => i === state.active ? { ...tab, showMarkdownSource } : tab) })
           }}>
           <option value="preview">预览</option>
@@ -611,26 +595,26 @@ export function TurnFilePreview({
         </select>}
         {patch && livePath && allowed && <button type="button" aria-label="查看源码" title="查看源码" className={cn(iconButton, "@min-[560px]:w-auto @min-[560px]:gap-1.5 @min-[560px]:px-2")}
           onClick={() => {
-            selectTab(fileTab(livePath, workspacePath))
+            selectTab(fileTab(livePath, workspacePath, embedded))
             section.current?.focus({ preventScroll: true })
           }}><Code2 className="size-4" /><span className="hidden text-sm @min-[560px]:inline">查看源码</span></button>}
         {allowed && livePath && (
-          <TurnFileOpenButton key={selected.key} threadId={request.threadId} path={selected.path} currentPath={livePath} />
+          <TurnFileOpenButton key={selected.key} threadId={request.threadId} path={selected.path} currentPath={livePath} actions={fileMenuActions} />
         )}
       </div>
       <div className="relative flex min-h-0 flex-1">
-        {workspacePath && treeVisited && <Activity mode={treeOpen ? "visible" : "hidden"}>
+        {navigationAvailable && treeVisited && <Activity mode={treeOpen ? "visible" : "hidden"}>
           <PreviewNavigation wide={wide}>
-            {renderNavigation(allowed ? selected.path : null, selectFromTree, selected.tree)}
+            {renderNavigation(allowed ? selected.path : null, selectFromTree, sideFileNavigation ?? selected.tree)}
           </PreviewNavigation>
         </Activity>}
-        <div inert={!!workspacePath && !wide && treeOpen} className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div inert={navigationAvailable && !wide && treeOpen} className="flex min-h-0 min-w-0 flex-1 flex-col">
           {patch ? <TurnPatchView key={selected.key} thread={request.threadId} turn={patch.turn} id={patch.id} readPatch={readPatch}
-              scrollPosition={selected.reading.scroll} />
+              compactPath={compact || compactSessionDiff ? selected.path : undefined} scrollPosition={selected.reading.scroll} editSource={patch.edit} editRequestId={patch.edit ? state.intent : undefined} />
             : livePath && (!workspacePath || allowed) ? <Suspense fallback={<span role="status" className="p-3 text-sm text-muted-foreground">正在打开文件…</span>}>
               <FileViewer key={selected.key} threadId={request.threadId} filePath={livePath} workspacePathKind="absolute"
                 workspacePath={workspacePath} showSourceLineNumbers previewMode={markdown && !selected.showMarkdownSource ? "preview" : "source"}
-                readingPosition={selected.reading} reloadToken={state.intent + reloadToken} />
+                nativeWorkspacePaths readingPosition={selected.reading} reloadToken={state.intent + reloadToken} />
             </Suspense> : <p role="status" className="p-3 text-sm text-muted-foreground">{selected.path ? "此文件已不在当前工作目录中。" : "从文件目录中选择要打开的文件"}</p>}
         </div>
       </div>

@@ -81,7 +81,8 @@ export function useFloatingChatLayout(rootRef: RefObject<HTMLDivElement | null>,
       const headerRect = header?.getBoundingClientRect()
       const headerInset = headerRect ? Math.max(0, headerRect.bottom - viewport.getBoundingClientRect().top) : 0
       const { height, width } = dock.getBoundingClientRect()
-      const expanded = height > chat.clientHeight * 0.65
+      const needsOwnSpace = dock.querySelector("[data-chat-approval], [data-chat-git-change-notice]") !== null
+      const expanded = needsOwnSpace || height > chat.clientHeight * 0.65
       let flowChanged = false
       if (headerRect && owner instanceof HTMLElement) {
         const value = `${Math.ceil(headerRect.height)}px`
