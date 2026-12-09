@@ -1,8 +1,39 @@
 /** Exercise the shipping dialogs with a synthetic host and a background browser. */
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
+import { readFile } from "node:fs/promises"
+import { resolve } from "node:path"
+import { compile } from "@tailwindcss/node"
+import { Scanner } from "@tailwindcss/oxide"
 import { build } from "esbuild"
 import { chromium, type Page } from "playwright"
+
+async function checkShareLayout(page: Page) {
+  const dialog = page.getByRole("dialog")
+  const tabs = dialog.getByRole("tablist")
+  const search = dialog.getByRole("searchbox")
+  const submit = dialog.getByRole("button", { name: "查看分享内容" })
+  const bounds = () => Promise.all([dialog, tabs, search, submit].map((el) => el.boundingBox()))
+  const original = await bounds()
+  const footer = original[3]!
+  assert.ok(footer.y >= 0 && footer.y + footer.height <= page.viewportSize()!.height)
+  await search.fill("无匹配的文件或技能")
+  await dialog.getByText("没有找到匹配的技能").waitFor()
+  assert.deepEqual(await bounds(), original)
+  await search.fill("")
+  await tabs.getByRole("tab", { name: /技能/ }).focus()
+  for (const name of ["例行任务", "资料", "记忆", "连接应用", "技能"]) {
+    await page.keyboard.press("ArrowRight")
+    await tabs.getByRole("tab", { name: new RegExp(name), selected: true }).waitFor()
+    assert.deepEqual(await bounds(), original, name)
+    if (name === "例行任务" && process.env.BOT_MARKET_SCREENSHOT_DIR) {
+      await dialog.screenshot({
+        path:
+          process.env.BOT_MARKET_SCREENSHOT_DIR + "/routine-" + page.viewportSize()!.width + ".png"
+      })
+    }
+  }
+}
 
 async function checkInstallPreview(page: Page) {
   const duties = page.locator("summary").filter({ hasText: "Bot 职责" })
@@ -67,17 +98,19 @@ async function main() {
       resolveDir: process.cwd(),
       contents: [
         'import React from "react";import {createRoot} from "react-dom/client";',
+        'import {BotEditor} from "./src/renderer/src/components/bots/BotEditor";',
         'import {BotTemplateLibrary,BotTemplateShare} from "./src/renderer/src/components/bots/BotTemplates";',
         'const preview={installationId:"same",name:"代码评审助手".repeat(12),version:"1.0.0",memories:[{name:"对账经验",content:"优先核验差额"}],memoryMode:"disabled",skills:["java-review"],instructions:"评审所选 Java 文件。",files:["templates/report.md"],connections:[{key:"报表",required:true,remote:{url:"https://reports.example.test/mcp"},action:"add",approval:"report-approval"},{key:"工单",required:false,action:"reuse",remote:{url:"https://issues.example.test/mcp"}},{key:"本地浏览器",required:false,setupHint:"local-command"},{key:"个人工单",required:false,setupHint:"service-url"}],needs:[],routines:[{key:"weekly",name:"周五汇总",message:"汇总本周评审"}]};',
         'const entries=(label,n)=>Array.from({length:n},(_,i)=>({id:label+i,name:label+i,selected:i===1,reason:i===2?"仅限本机":undefined}));',
         "const state=window.fixture={pending:[],calls:[],exports:[],published:[],listCalls:0,failDraft:true,failPublish:true,fail:true};",
         "state.profileCalls=[];window.api={dashboard:{userProfiles:async(ids,options)=>{state.profileCalls.push({ids,options});if(state.directoryOffline)throw Error('mock directory offline');return {success:true,data:(state.people??[]).filter(p=>ids.includes(p.sapId))}}}};",
-        'const api={list:async()=>{state.listCalls++;return state.catalog ? [...state.catalog] : [{name:"from-market",description:"",chinese_name:"在线模板",id:"remote",user_id:"demo",version:"1.0.0"}]},download:async row=>({...preview,name:row.chinese_name,key:row.name,instructions:"逐个检查文件，并给出修复建议。",description:row.description,publisher:row.user_id,color:row.color,shape:row.shape,...state.marketDetail}),pending:async()=>{if(state.failDraft){state.failDraft=false;throw Error("测试草稿不可读")};return state.pending},releasePreview:async()=>{},refreshPreview:async()=>state.pending[0]??preview,configure:async(id,selected)=>{const p={...preview,savedConnections:selected};state.pending=[p];return p},chooseZip:async()=>preview,install:async (id,connections,accepted)=>{state.calls.push(id);state.setup={connections,accepted};if(state.fail){state.fail=false;throw Error("请连接模型后继续")};state.pending=[];return {name:"小审"}},choices:async()=>state.shareChoices??({suggestedKey:"author-kit",suggestedDescription:"代码检查",skills:entries("技能",1200),routines:entries("例行任务",300),assets:[],memories:[{name:"对账经验",content:"优先核验差额",id:"mem1",selected:false}],connectionChoices:[...entries("连接",80).map(c=>({...c,selected:false,remote:{url:"https://team.example.test/mcp"}})),{id:"GitLab",name:"GitLab",selected:false,remote:{url:"https://git.example.test/mcp"}},{id:"local",name:"本地浏览器",selected:false,setupHint:"local-command"}]}),chooseAssets:async()=>[{id:"new",name:"订单评审报告.pdf",selected:true}],reviewExport:async()=>({digest:"sample",connections:[{name:"GitLab",remote:{url:"https://git-reviewed.example.test/mcp"}},{name:"本地浏览器",setupHint:"local-command"}],files:["bot-package.json","bot/instructions.md"]}),publish:async plan=>{if(state.failPublish){state.failPublish=false;throw Error("上传失败 HTTP 400")};state.published.push(plan);return {name:"author-kit",version:"1.0.0"}},exportZip:async plan=>{state.exports.push(plan);return true}};',
-        'function App(){const [mode,set]=React.useState("read");return <><button onClick={()=>set("share")}>分享到Bots市场</button><main style={{maxWidth:1160,margin:"auto",padding:16}}><BotTemplateLibrary api={api} market onOpenBot={b=>state.opened=b.name}/></main>{mode==="share"&&<BotTemplateShare api={api} onViewMarket={item=>{state.viewed=item.name;set("read")}} bot={{id:"author",name:"小审",memoryMode:"disabled",color:"#129a8c",instructions:"职责",...state.shareBot}} onClose={()=>set("read")}/>}</>}',
+        'const api={remove:async(row)=>{state.removed=row.id;state.catalog=state.catalog.filter(item=>item.id!==row.id)},list:async()=>{state.listCalls++;return state.catalog ? [...state.catalog] : [{name:"from-market",description:"",chinese_name:"在线模板",id:"remote",user_id:"demo",version:"1.0.0"}]},download:async row=>({...preview,name:row.chinese_name,key:row.name,instructions:"逐个检查文件，并给出修复建议。",description:row.description,publisher:row.user_id,color:row.color,shape:row.shape,...state.marketDetail}),pending:async()=>{if(state.failDraft){state.failDraft=false;throw Error("测试草稿不可读")};return state.pending},releasePreview:async()=>{},refreshPreview:async()=>state.pending[0]??preview,configure:async(id,selected)=>{const p={...preview,savedConnections:selected};state.pending=[p];return p},chooseZip:async()=>preview,install:async (id,connections,accepted)=>{state.calls.push(id);state.setup={connections,accepted};if(state.fail){state.fail=false;throw Error("请连接模型后继续")};state.pending=[];return {name:"小审"}},choices:async()=>state.shareChoices??({suggestedKey:"author-kit",suggestedDescription:"代码检查",skills:entries("技能",1200),routines:entries("例行任务",300),assets:[],memories:[{name:"对账经验",content:"优先核验差额",id:"mem1",selected:false}],connectionChoices:[...entries("连接",80).map(c=>({...c,selected:false,remote:{url:"https://team.example.test/mcp"}})),{id:"GitLab",name:"GitLab",selected:false,remote:{url:"https://git.example.test/mcp"}},{id:"local",name:"本地浏览器",selected:false,setupHint:"local-command"}]}),chooseAssets:async()=>[{id:"new",name:"订单评审报告.pdf",selected:true}],reviewExport:async()=>({digest:"sample",connections:[{name:"GitLab",remote:{url:"https://git-reviewed.example.test/mcp"}},{name:"本地浏览器",setupHint:"local-command"}],files:["bot-package.json","bot/instructions.md"]}),publish:async plan=>{if(state.failPublish){state.failPublish=false;throw Error("上传失败 HTTP 400")};state.published.push(plan);return {name:"author-kit",version:"1.0.0"}},exportZip:async plan=>{state.exports.push(plan);return true}};',
+        'function App(){const [mode,set]=React.useState("read");return <><button onClick={()=>set("create")}>创建 Bot</button><button onClick={()=>set("share")}>分享到Bots市场</button><main style={{maxWidth:1160,margin:"auto",padding:16}}><BotTemplateLibrary api={api} market onOpenBot={b=>state.opened=b.name}/></main>{mode==="create"&&<BotEditor bot={null} client={{hostId:"test",templates:api}} onClose={()=>set("read")} onSaved={b=>{state.created=b.name;set("read")}}/>}{mode==="share"&&<BotTemplateShare api={api} onViewMarket={item=>{state.viewed=item.name;set("read")}} bot={{id:"author",name:"小审",memoryMode:"disabled",color:"#129a8c",instructions:"职责",...state.shareBot}} onClose={()=>set("read")}/>}</>}',
         'createRoot(document.getElementById("root")).render(<App/>);'
       ].join("\n")
     },
     bundle: true,
+    loader: { ".svg": "dataurl" },
     write: false,
     format: "iife",
     jsx: "automatic",
@@ -87,6 +120,7 @@ async function main() {
   })
   const browser = await chromium.launch({
     headless: true,
+    args: ["--disable-smooth-scrolling"],
     ...(!existsSync(chromium.executablePath()) ? { channel: "chrome" } : {})
   })
   try {
@@ -98,6 +132,20 @@ async function main() {
       errors.push(e.message)
     })
     await page.setContent('<div id="root"></div>')
+    if (process.env.BOT_MARKET_TEST_CSS) {
+      await page.addStyleTag({ path: process.env.BOT_MARKET_TEST_CSS })
+    } else {
+      const base = resolve("src/renderer/src")
+      const stylesheet = await compile(await readFile(resolve(base, "index.css"), "utf8"), {
+        base,
+        onDependency() {}
+      })
+      const classes = new Scanner({
+        sources: [{ base, pattern: "**/*.tsx", negated: false }]
+      }).scan()
+      await page.addStyleTag({ content: stylesheet.build(classes) })
+    }
+    await page.addStyleTag({ path: "src/renderer/src/components/bots/bots.css" })
     await page.addScriptTag({ content: bundle.outputFiles[0].text })
     await page.getByText("在线模板", { exact: true }).waitFor()
     await page.getByRole("alert").filter({ hasText: "本机待安装" }).waitFor()
@@ -179,14 +227,34 @@ async function main() {
       ids: ["80000001", "000001", "80000002", "000002", "80000003", "000003", "80000004", "000004"],
       options: { family: "customize-market" }
     })
+    assert.equal(await page.getByRole("button", { name: "从文件导入" }).count(), 0)
+    const marketCards = page.locator(".bot-market-card")
+    const actions = page.getByRole("button", { name: "Java 代码评审助手的更多操作" })
+    const delist = page.getByRole("menuitem", { name: "从市场下架" })
+    assert.ok(await actions.isEnabled())
+    assert.equal(await delist.count(), 0)
+    assert.equal(
+      await marketCards
+        .filter({ hasText: "周报助手" })
+        .getByRole("button", { name: /更多操作/ })
+        .count(),
+      0
+    )
     if (process.env.BOT_MARKET_SCREENSHOT_DIR) {
-      await page.addStyleTag({ path: process.env.BOT_MARKET_TEST_CSS! })
-      await page.addStyleTag({ path: "src/renderer/src/components/bots/bots.css" })
       await page.setViewportSize({ width: 1280, height: 750 })
       await page
         .locator("main")
         .screenshot({ path: process.env.BOT_MARKET_SCREENSHOT_DIR + "/bots-market-desktop.png" })
     }
+    await actions.press("ArrowDown")
+    await delist.locator(":scope:focus").waitFor()
+    if (process.env.BOT_MARKET_SCREENSHOT_DIR)
+      await page.locator("main").screenshot({
+        path: process.env.BOT_MARKET_SCREENSHOT_DIR + "/bots-market-menu.png",
+        animations: "disabled"
+      })
+    await page.keyboard.press("Escape")
+    await actions.locator(":scope:focus").waitFor()
     await card.focus()
     await page.keyboard.press("Enter")
     await page.getByRole("heading", { name: "Java 代码评审助手" }).waitFor()
@@ -207,8 +275,18 @@ async function main() {
       await page
         .locator("main")
         .screenshot({ path: process.env.BOT_MARKET_SCREENSHOT_DIR + "/bots-market-narrow.png" })
-    await page.getByRole("button", { name: "下架", exact: true }).click()
-    await page.getByRole("dialog").getByRole("button", { name: "取消" }).click()
+    await actions.press("Enter")
+    await delist.press("Enter")
+    const confirmDialog = page.getByRole("dialog", { name: "下架「Java 代码评审助手」？" })
+    await confirmDialog.getByRole("button", { name: "取消" }).locator(":scope:focus").waitFor()
+    if (process.env.BOT_MARKET_SCREENSHOT_DIR)
+      await confirmDialog.screenshot({
+        path: process.env.BOT_MARKET_SCREENSHOT_DIR + "/bots-market-confirm.png",
+        animations: "disabled"
+      })
+    await page.keyboard.press("Enter")
+    await actions.locator(":scope:focus").waitFor()
+    assert.equal(await page.evaluate(() => (window as any).fixture.removed), undefined)
     await catalogSearch.fill("无匹配项")
     await page.getByText("没有找到匹配的 Bot，可更换关键词。").waitFor()
     assert.equal(
@@ -240,7 +318,16 @@ async function main() {
     })
     await page.getByRole("button", { name: "刷新模板" }).click()
     await page.locator(".bot-market-card").getByText("80000001", { exact: true }).waitFor()
+    await page.getByRole("button", { name: /更多操作$/ }).click()
+    await delist.click()
+    await page.getByRole("dialog").getByRole("button", { name: "确认下架" }).click()
+    await page.getByText("没有找到匹配的 Bot，可更换关键词。").waitFor()
+    await catalogSearch.locator(":scope:focus").waitFor()
+    assert.equal(await page.evaluate(() => (window as any).fixture.removed), "50")
     await catalogSearch.fill("")
+    await page.getByRole("button", { name: "创建 Bot", exact: true }).click()
+    await page.getByRole("button", { name: "从模板创建", exact: true }).click()
+    assert.equal(await page.getByRole("dialog").getByRole("button", { name: /更多操作/ }).count(), 0)
     await page.getByRole("button", { name: "从文件导入" }).focus()
     await page.keyboard.press("Enter")
     assert.equal(await page.getByRole("searchbox", { name: "搜索随附资料" }).count(), 0)
@@ -258,9 +345,13 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "创建我的 Bot" }).isEnabled(), true)
     await page.getByRole("button", { name: "创建我的 Bot" }).click()
     await page.getByRole("alert").filter({ hasText: "请连接模型" }).waitFor()
-    await page.getByRole("button", { name: "返回 Bots 市场", exact: true }).click()
+    await page.getByRole("button", { name: "返回模板列表", exact: true }).click()
     await page.getByRole("button", { name: /代码评审助手/ }).click()
     assert.equal(await page.getByRole("button", { name: "创建我的 Bot" }).isEnabled(), true)
+    await page.getByRole("button", { name: "创建我的 Bot" }).click()
+    await page.getByRole("dialog").waitFor({ state: "hidden" })
+    assert.equal(await page.evaluate(() => (window as any).fixture.created), "小审")
+    await marketCards.first().locator("button[data-open-template]").click()
     await page.getByRole("button", { name: "创建我的 Bot" }).click()
     await page.getByRole("status").filter({ hasText: "已创建" }).waitFor()
     await page.getByRole("button", { name: "打开 Bot" }).click()
@@ -269,7 +360,11 @@ async function main() {
       connections: {},
       accepted: ["report-approval"]
     })
-    assert.deepEqual(await page.evaluate(() => (window as any).fixture.calls), ["same", "same"])
+    assert.deepEqual(await page.evaluate(() => (window as any).fixture.calls), [
+      "same",
+      "same",
+      "same"
+    ])
     await page.getByRole("button", { name: "分享到Bots市场" }).click()
     const dialog = page.getByRole("dialog")
     assert.equal(await dialog.getByLabel("Bot 模板标识").isVisible(), false)
@@ -380,9 +475,12 @@ async function main() {
         suggestedDescription: "评审 Java 代码并生成报告。",
         skills: [
           { id: "java-review", name: "Java 代码评审", selected: true },
-          { id: "report", name: "生成评审报告", selected: false }
+          { id: "report", name: "生成评审报告", selected: false },
+          ...["扫描重复代码", "生成回归用例", "整理变更记录", "检查接口兼容性", "核对依赖版本"].map(
+            (name) => ({ id: name, name, selected: false })
+          )
         ],
-        routines: [],
+        routines: [{ id: "weekly", name: "每周五汇总评审结果", selected: false }],
         memories: [],
         assets: [{ id: "sample", name: "代码评审报告模板.md", selected: true }],
         connectionChoices: [
@@ -411,6 +509,7 @@ async function main() {
     await page.getByRole("button", { name: "分享到Bots市场" }).click()
     await dialog.getByRole("heading", { name: "随模板分享的职责" }).waitFor()
     await dialog.getByLabel("Java 代码评审", { exact: true }).waitFor()
+    await checkShareLayout(page)
     if (process.env.BOT_MARKET_SCREENSHOT_DIR) {
       await dialog.screenshot({
         path: process.env.BOT_MARKET_SCREENSHOT_DIR + "/bot-share.png",
@@ -441,6 +540,7 @@ async function main() {
     await page.setViewportSize({ width: 390, height: 670 })
     await page.getByRole("button", { name: "分享到Bots市场" }).click()
     await dialog.getByLabel("Java 代码评审", { exact: true }).waitFor()
+    await checkShareLayout(page)
     if (process.env.BOT_MARKET_SCREENSHOT_DIR) {
       const expand = dialog.getByRole("button", { name: "展开全文" })
       await expand.focus()

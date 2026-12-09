@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import {
   Brain,
   CalendarClock,
@@ -86,7 +86,8 @@ function TemplateChoiceList<T extends TemplateChoice>({
   count,
   onChange,
   onAdd,
-  describe
+  describe,
+  children
 }: {
   section: Section
   items: T[]
@@ -94,6 +95,7 @@ function TemplateChoiceList<T extends TemplateChoice>({
   onChange: (items: T[]) => void
   onAdd?: () => void
   describe?: (item: T) => string | undefined
+  children?: ReactNode
 }) {
   const [query, setQuery] = useState("")
   const [onlySelected, setOnlySelected] = useState(false)
@@ -112,8 +114,8 @@ function TemplateChoiceList<T extends TemplateChoice>({
   const currentPage = Math.min(page, pages - 1)
   const visible = filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize)
   return (
-    <div className="overflow-hidden rounded-xl border bg-[var(--bot-elevated)]">
-      <div className="flex items-center gap-2 border-b px-3 py-2">
+    <div className="flex h-[clamp(15rem,45dvh,19.25rem)] flex-col overflow-hidden rounded-xl border bg-[var(--bot-elevated)]">
+      <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
         <label className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 focus-within:ring-1 focus-within:ring-ring">
           <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />
           <input
@@ -143,9 +145,14 @@ function TemplateChoiceList<T extends TemplateChoice>({
           仅看已选
         </button>
       </div>
+      {children && (
+        <div className="shrink-0 space-y-1 px-3 pt-2 text-xs leading-relaxed text-muted-foreground">
+          {children}
+        </div>
+      )}
       <div
         key={currentPage + "/" + query + "/" + onlySelected}
-        className="max-h-56 overflow-y-auto overscroll-contain px-2"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2"
       >
         {visible.map((item) => {
           const checked = item.selected && !item.reason
@@ -190,7 +197,7 @@ function TemplateChoiceList<T extends TemplateChoice>({
           </p>
         )}
       </div>
-      <div className="flex min-h-9 flex-wrap items-center justify-between gap-1 border-t px-3 py-1.5 text-xs text-muted-foreground">
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-1 border-t px-3 py-1.5 text-xs text-muted-foreground">
         <span>
           {query.trim() ? "找到 " : "共 "}
           {filtered.length} 项{count >= limit && " · 最多可选 " + limit + " 项"}
@@ -259,36 +266,34 @@ export function BotTemplateContents({
       </TabsList>
       {sectionKeys.map((key) => (
         <TabsContent key={key} value={key} className="mt-3">
-          {key === "memories" && (
-            <p className="mb-2 text-xs text-muted-foreground">
-              勾选想教给同事的经验。这里只显示「Bot 共享」记忆。
-            </p>
-          )}
           <TemplateChoiceList
             section={key}
             items={choices[key]}
             count={counts[key]}
             onChange={onChange[key]}
             onAdd={onAdd}
-          />
-          {key === "memories" && memoryDisabled && counts.memories > 0 && (
-            <p className="mt-2 text-xs text-muted-foreground">
-              长期记忆已关闭，安装后开启才会使用这些记忆。
-            </p>
-          )}
+          >
+            {key === "memories" && (
+              <>
+                <p>勾选想教给同事的经验。这里只显示「Bot 共享」记忆。</p>
+                {memoryDisabled && counts.memories > 0 && (
+                  <p>长期记忆已关闭，安装后开启才会使用这些记忆。</p>
+                )}
+              </>
+            )}
+          </TemplateChoiceList>
         </TabsContent>
       ))}
       <TabsContent value="connections" className="mt-3">
-        <p className="mb-2 text-xs leading-relaxed text-muted-foreground">
-          勾选要分享的应用。个人地址、登录信息和本机命令由同事在自己的电脑上配置。
-        </p>
         <TemplateChoiceList
           section="connections"
           items={connectionChoices}
           describe={(item) => item.setupHint && mcpSetupText[item.setupHint]}
           count={counts.connections}
           onChange={onConnectionsChange}
-        />
+        >
+          <p>勾选要分享的应用。个人地址、登录信息和本机命令由同事在自己的电脑上配置。</p>
+        </TemplateChoiceList>
       </TabsContent>
     </Tabs>
   )

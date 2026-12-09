@@ -77,7 +77,7 @@
   height: 112px;
 }
 @container (max-width: 390px) {
-  .bot-market-toolbar > label {
+  .bot-market-toolbar > label:has(~ button ~ button) {
     flex: 1 0 100%;
     max-width: none;
   }

@@ -51,6 +51,7 @@ const fixtures = vi.hoisted(() => ({
   root: "",
   token: "test-only",
   ystId: "test-author",
+  sapId: "synthetic",
   global: [] as string[],
   connections: [] as (McpConnectorUpsert & { id: string; enabled: boolean })[]
 }))
@@ -73,7 +74,7 @@ vi.mock("../storage", async (original) => ({
   deleteMcpConnector: (id: string) => {
     fixtures.connections = fixtures.connections.filter((c) => c.id !== id)
   },
-  getUserInfo: () => ({ sapId: "synthetic", ystId: fixtures.ystId, ystIdToken: fixtures.token })
+  getUserInfo: () => ({ sapId: fixtures.sapId, ystId: fixtures.ystId, ystIdToken: fixtures.token })
 }))
 const sample = resolve("docs/examples/bot-templates/java-reviewer-1.0.0.zip")
 let root: string, db: NativeSqliteAdapter, store: BotStore, host: LocalBotHost
@@ -108,6 +109,7 @@ vi.mock("../models/registry", async (original) => ({
 beforeEach(async () => {
   fixtures.token = "test-only"
   fixtures.ystId = "test-author"
+  fixtures.sapId = "synthetic"
   root = await fs.mkdtemp(join(tmpdir(), "bot-template-test-"))
   fixtures.global = []
   fixtures.connections = []
@@ -925,6 +927,8 @@ describe("Bot template lifecycle", () => {
     fixtures.connections = []
     await account("recipient")
     fixtures.token = "recipient"
+    fixtures.ystId = "test-recipient"
+    fixtures.sapId = "recipient-sap"
     const browser = createTemplateBrowser()
     const inspected = await browser.market(first)
     browser.release(inspected.installationId)
@@ -952,11 +956,13 @@ describe("Bot template lifecycle", () => {
     })
     await expect(removeMarket(second)).rejects.toThrow("下架")
     fixtures.token = "test-only"
+    fixtures.ystId = "test-author"
+    fixtures.sapId = "synthetic"
     await removeMarket(second)
     await expect(stageMarket(first)).rejects.toThrow("404")
     expect(host.getBot(received.id).id).toBe(received.id)
   })
-  it("allows only the author and existing market admins to delist, subject to current server permission", async () => {
+  it("checks the author or market admin in the desktop host even when the service accepts every deletion", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
     vi.stubEnv("VITE_ADMIN_YST_IDS", "first, test-moderator")
     const item = {
@@ -968,7 +974,7 @@ describe("Bot template lifecycle", () => {
       bytes: 1,
       sha256: "1".repeat(64)
     }
-    let canDelete: boolean | undefined
+    let canDelete = false
     const request = vi.fn(async (url: URL, init: RequestInit) => {
       const row = { ...item, canDelete }
       if (url.pathname.endsWith("/list/bot")) return Response.json({ type: "bot", items: [row] })
@@ -978,8 +984,9 @@ describe("Bot template lifecycle", () => {
     for (const account of ["test-author", "test-moderator"]) {
       fixtures.ystId = account
       expect((await listMarket())[0].canDelete).toBe(true)
-      await removeMarket(item)
+      await removeMarket({ ...item, canDelete: false })
     }
+    expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(2)
     canDelete = true
     fixtures.ystId = "moderator"
     expect((await listMarket())[0].canDelete).toBe(false)
@@ -988,17 +995,57 @@ describe("Bot template lifecycle", () => {
       "下架权限"
     )
     fixtures.ystId = "test-moderator"
-    canDelete = false
-    expect((await listMarket())[0].canDelete).toBe(false)
-    await expect(removeMarket(item)).rejects.toThrow("下架权限")
     vi.stubEnv("VITE_ADMIN_YST_IDS", "")
-    canDelete = true
+    expect((await listMarket())[0].canDelete).toBe(false)
     await expect(removeMarket(item)).rejects.toThrow("下架权限")
     expect(request.mock.calls.some(([, init]) => init.method === "DELETE")).toBe(false)
     fixtures.ystId = "test-author"
     await removeMarket(item)
     expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(1)
   })
+
+  it.each([
+    ["123456", "", "80123456", true],
+    ["", "80123456", "123456 ／ 作者 ／ 团队", true],
+    ["", "80654321", "another-author", true],
+    ["123456", "", "90123456", false],
+    ["123456", "", "another-author / 123456 / 团队", false]
+  ] as const)(
+    "matches exact account aliases for delisting (%s, %s, %s)",
+    async (yst, sap, owner, allowed) => {
+      vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
+      vi.stubEnv("VITE_ADMIN_YST_IDS", "654321")
+      fixtures.ystId = yst
+      fixtures.sapId = sap
+      const item = {
+        type: "bot",
+        id: "one",
+        name: "one",
+        version: "1.0.0",
+        user_id: owner,
+        canDelete: false,
+        bytes: 1,
+        sha256: "a".repeat(64)
+      }
+      const request = vi.fn(async (url: URL, init: RequestInit) =>
+        Response.json(
+          url.pathname.endsWith("/list/bot")
+            ? { type: "bot", items: [item] }
+            : init.method === "DELETE"
+              ? { message: "已下架" }
+              : item
+        )
+      )
+      vi.stubGlobal("fetch", request)
+      const [card] = await listMarket()
+      expect(card.canDelete).toBe(allowed)
+      if (allowed) await removeMarket(card)
+      else await expect(removeMarket(card)).rejects.toThrow("下架权限")
+      expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(
+        allowed ? 1 : 0
+      )
+    }
+  )
 
   it("reads catalog appearance without requiring it from older listings", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "https://market.example")

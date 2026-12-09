@@ -31,6 +31,7 @@ export interface BotMarketItem {
   version: string
   bytes: number
   sha256: string
+  /** Computed by the desktop app for the signed-in account when listing templates. */
   canDelete?: boolean
 }
 export interface TemplateRemoteMcp {

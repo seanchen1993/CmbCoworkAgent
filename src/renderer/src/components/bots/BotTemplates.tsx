@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   FileArchive,
+  PackageMinus,
   RefreshCw,
   Search,
   SlidersHorizontal
@@ -19,6 +21,12 @@ import {
   DialogHeader,
   DialogTitle
 } from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from "@/components/ui/dropdown-menu"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import type {
   BotMarketItem,
@@ -493,6 +501,54 @@ export function BotTemplateShare({
 
 const marketPageSize = 12
 
+function TemplateActions({
+  name,
+  disabled,
+  onDelist
+}: {
+  name: string
+  disabled: boolean
+  onDelist: (trigger: HTMLButtonElement) => void
+}) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const openingDialog = useRef(false)
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          ref={trigger}
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={disabled}
+          aria-label={`${name}的更多操作`}
+          title="更多操作"
+          className="absolute right-3 top-3 z-[1] rounded-full bg-background-elevated/75 text-muted-foreground hover:bg-background-elevated hover:text-foreground focus-visible:ring-foreground/50 data-[state=open]:bg-background-elevated data-[state=open]:text-foreground"
+        >
+          <Ellipsis aria-hidden className="size-[18px]" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="end"
+        onCloseAutoFocus={(event) => {
+          if (openingDialog.current) event.preventDefault()
+          openingDialog.current = false
+        }}
+      >
+        <DropdownMenuItem
+          onSelect={() => {
+            if (!trigger.current) return
+            openingDialog.current = true
+            onDelist(trigger.current)
+          }}
+        >
+          <PackageMinus aria-hidden /> 从市场下架
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 export function BotTemplateLibrary({
   api,
   onSaved,
@@ -514,6 +570,9 @@ export function BotTemplateLibrary({
     [created, setCreated] = useState<BotDefinition | null>(null),
     [confirmRemove, setConfirmRemove] = useState<BotMarketItem | null>(null)
   const [page, setPage] = useState(0)
+  const actionsTrigger = useRef<HTMLButtonElement | null>(null)
+  const searchBox = useRef<HTMLInputElement>(null)
+  const browsingMarket = market && !onSaved
   const catalogAuthors = useMemo(() => new Set(rows.map((row) => row.user_id.trim())), [rows])
   const publisher = preview?.publisher?.trim()
   const extraAuthor = publisher && !catalogAuthors.has(publisher) ? publisher : undefined
@@ -572,7 +631,7 @@ export function BotTemplateLibrary({
           onClick={leave}
         >
           <ArrowLeft size={15} />
-          {market ? "返回 Bots 市场" : "返回"}
+          {browsingMarket ? "返回 Bots 市场" : "返回模板列表"}
         </button>
         <header className="bot-market-hero border-b pb-5">
           <BotMarketCover
@@ -745,7 +804,7 @@ export function BotTemplateLibrary({
       className={market ? "bot-market-page space-y-5 py-2 text-sm" : "space-y-4 text-sm"}
       aria-label={market ? "Bots" : "Bot 模板"}
     >
-      {market && !onSaved && (
+      {browsingMarket && (
         <header>
           <h3 className="text-2xl font-semibold tracking-tight">Bots 市场</h3>
           <p className="mt-1 text-muted-foreground">用同事分享的模板创建自己的 Bot。</p>
@@ -773,6 +832,7 @@ export function BotTemplateLibrary({
             <Search className="size-4 shrink-0 text-muted-foreground" />
             <input
               type="search"
+              ref={searchBox}
               aria-label="搜索 Bot 模板"
               className="min-w-0 flex-1 bg-transparent outline-none"
               value={query}
@@ -784,19 +844,21 @@ export function BotTemplateLibrary({
             />
           </label>
         )}
-        <Button
-          disabled={busy}
-          variant="outline"
-          onClick={() =>
-            void run(async () => {
-              const p = await api.chooseZip()
-              if (p) open(p)
-            })
-          }
-        >
-          <FileArchive size={16} />
-          从文件导入
-        </Button>
+        {!browsingMarket && (
+          <Button
+            disabled={busy}
+            variant="outline"
+            onClick={() =>
+              void run(async () => {
+                const p = await api.chooseZip()
+                if (p) open(p)
+              })
+            }
+          >
+            <FileArchive size={16} />
+            从文件导入
+          </Button>
+        )}
         <Button
           aria-label="刷新模板"
           variant="ghost"
@@ -860,18 +922,18 @@ export function BotTemplateLibrary({
                       <div className="mt-auto flex items-center gap-1.5 pt-4 text-xs text-muted-foreground">
                         <UserRound size={13} className="shrink-0" />
                         {renderUploaderProfile(authors.get(r.user_id.trim()) ?? null, r.user_id)}
-                        {r.canDelete && !onSaved && (
-                          <button
-                            type="button"
-                            className="relative z-[1] ml-auto rounded px-2 py-1 hover:bg-muted hover:text-foreground"
-                            disabled={busy}
-                            onClick={() => setConfirmRemove(r)}
-                          >
-                            下架
-                          </button>
-                        )}
                       </div>
                     </div>
+                    {browsingMarket && r.canDelete && (
+                      <TemplateActions
+                        name={r.chinese_name || r.name}
+                        disabled={busy}
+                        onDelist={(trigger) => {
+                          actionsTrigger.current = trigger
+                          setConfirmRemove(r)
+                        }}
+                      />
+                    )}
                   </article>
                 ))}
             </div>
@@ -914,13 +976,22 @@ export function BotTemplateLibrary({
                 if (!next && !busy) setConfirmRemove(null)
               }}
             >
-              <DialogContent className="w-[calc(100%-32px)] max-w-sm rounded-xl">
-                <DialogHeader>
-                  <DialogTitle className="pr-6 [overflow-wrap:anywhere]">
+              <DialogContent
+                className="max-h-[85dvh] w-[calc(100%-32px)] max-w-sm overflow-y-auto rounded-xl"
+                onCloseAutoFocus={(event) => {
+                  event.preventDefault()
+                  const trigger = actionsTrigger.current
+                  const target = trigger?.isConnected ? trigger : searchBox.current
+                  target?.focus()
+                  actionsTrigger.current = null
+                }}
+              >
+                <DialogHeader className="text-left">
+                  <DialogTitle className="pr-6 leading-snug [overflow-wrap:anywhere]">
                     下架「{confirmRemove.chinese_name || confirmRemove.name}」？
                   </DialogTitle>
                   <DialogDescription>
-                    所有版本将从市场移除。已创建的 Bot 仍可使用。
+                    下架后，同事将无法从市场安装这个模板的任何版本。已创建的 Bot 可以继续使用。
                   </DialogDescription>
                 </DialogHeader>
                 <Status busy={busy} error={error} />
@@ -929,12 +1000,14 @@ export function BotTemplateLibrary({
                     autoFocus
                     disabled={busy}
                     variant="ghost"
+                    className="focus-visible:ring-foreground/50"
                     onClick={() => setConfirmRemove(null)}
                   >
                     取消
                   </Button>
                   <Button
                     disabled={busy}
+                    variant="destructive"
                     onClick={() =>
                       void run(async () => {
                         await api.remove(confirmRemove)

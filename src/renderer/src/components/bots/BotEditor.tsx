@@ -262,7 +262,7 @@ export function BotEditor({
             </div>
             {creating && client.templates && (
               <button type="button" className="mx-auto mb-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => setTemplatesOpen(true)}>
-                去 Bots 市场选模板
+                从模板创建
               </button>
             )}
             <DialogFooter className={creating ? "bot-create-footer" : undefined}>
