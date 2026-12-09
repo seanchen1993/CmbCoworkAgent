@@ -2345,7 +2345,7 @@ async function testWorkflowSubagentBubblesStructuredOutputInterruptSnapshot(): P
             parentThreadId: "thread-structured-interrupt",
             defaultModelId: "default",
             cleanupThread: async () => undefined,
-            isRetryableApiError: () => false,
+            isResumableStreamFailure: () => false,
             createRuntime: async () => ({
               stream: async () => {
                 streamCalls += 1
@@ -2402,7 +2402,7 @@ async function testWorkflowSubagentFailsFastOnUnrepairableDanglingToolCall(): Pr
           parentThreadId: "thread-structured-unrepairable-dangling",
           defaultModelId: "default",
           cleanupThread: async () => undefined,
-          isRetryableApiError: () => false,
+          isResumableStreamFailure: () => false,
           createRuntime: async () => ({
             stream: async (input: unknown) => {
               streamCalls += 1
@@ -2487,7 +2487,7 @@ async function testWorkflowSubagentFailsFastOnInvalidToolCallsDangling(): Promis
           parentThreadId: "thread-structured-invalid-tool-calls",
           defaultModelId: "default",
           cleanupThread: async () => undefined,
-          isRetryableApiError: () => false,
+          isResumableStreamFailure: () => false,
           createRuntime: async () => ({
             stream: async () => {
               streamCalls += 1
@@ -2549,7 +2549,7 @@ async function testWorkflowSubagentReturnsTextDespiteInvalidToolCallArtifact(): 
       parentThreadId: "thread-text-with-artifact",
       defaultModelId: "default",
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false,
+      isResumableStreamFailure: () => false,
       createRuntime: async () => ({
         stream: async () =>
           (async function* () {
@@ -2607,7 +2607,7 @@ async function testWorkflowSubagentFailsFastOnMixedValidAndInvalidToolCalls(): P
           parentThreadId: "thread-structured-mixed-tool-calls",
           defaultModelId: "default",
           cleanupThread: async () => undefined,
-          isRetryableApiError: () => false,
+          isResumableStreamFailure: () => false,
           createRuntime: async () => ({
             stream: async () => {
               streamCalls += 1
@@ -2681,7 +2681,7 @@ async function testWorkflowSubagentRepairsNormalizedDanglingThenNudges(): Promis
           parentThreadId: "thread-structured-normalized-dangling",
           defaultModelId: "default",
           cleanupThread: async () => undefined,
-          isRetryableApiError: () => false,
+          isResumableStreamFailure: () => false,
           createRuntime: async () => ({
             stream: async (input: unknown) => {
               streamCalls += 1
@@ -2748,7 +2748,7 @@ async function testWorkflowSubagentNudgesAfterClosedToolCall(): Promise<void> {
       parentThreadId: "thread-structured-closed-tool-call",
       defaultModelId: "default",
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false,
+      isResumableStreamFailure: () => false,
       createRuntime: async (options) => ({
         stream: async () => {
           streamCalls += 1
@@ -2834,7 +2834,7 @@ async function testWorkflowSubagentStopsAfterStructuredOutputSuccess(): Promise<
       parentThreadId: "thread-structured-stop",
       defaultModelId: "default",
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false,
+      isResumableStreamFailure: () => false,
       createRuntime: async (options) => ({
         stream: async () => {
           streamCalls += 1
@@ -2908,7 +2908,7 @@ async function testWorkflowSubagentStreamModeRequestsTokenStreaming(): Promise<v
       parentThreadId: "thread-streammode",
       defaultModelId: "default",
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false,
+      isResumableStreamFailure: () => false,
       createRuntime: async () => ({
         stream: async (_input: unknown, config: unknown) => {
           capturedModes.push((config as { streamMode?: unknown } | undefined)?.streamMode)

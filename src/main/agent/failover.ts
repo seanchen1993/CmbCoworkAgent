@@ -1,3 +1,4 @@
+import { getModelFetchError } from "../models/model-fetch-error"
 import { isModelAvailable } from "../../shared/model-catalog"
 import { getModelConfigByRef, getModelConfigs, toModelRef } from "../models/registry"
 
@@ -388,7 +389,7 @@ function getStatusCode(error: unknown): number | null {
 /** The Maodou quota responses are terminal for that account on this model. */
 export function getMaodouQuotaStatus(
   error: unknown,
-  fetchDetail?: { status: number; rawBody?: string }
+  fetchDetail: { status: number; rawBody?: string } | undefined = getModelFetchError(error)
 ): MaodouQuotaStatus | undefined {
   const status = getStatusCode(error)
   if ((status !== 434 && status !== 435) || isAbortLikeError(error)) return
@@ -541,7 +542,7 @@ function cleanProviderMessage(error: unknown): string | undefined {
  */
 export function extractErrorDetail(
   error: unknown,
-  fetchDetail?: { status?: number; requestId?: string; rawBody?: string }
+  fetchDetail: { status?: number; requestId?: string; rawBody?: string } | undefined = getModelFetchError(error)
 ): ApiErrorDetail {
   const deployUnitContextLimitError = findErrorWithCode(
     error,

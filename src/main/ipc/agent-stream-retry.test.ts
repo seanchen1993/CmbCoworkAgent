@@ -52,15 +52,12 @@ function fakeWindow(sent: unknown[]): BrowserWindow {
   } as unknown as BrowserWindow
 }
 
-it("keeps the previous candidate's HTTP error and late retry events out of the backup's diagnostics", () => {
+it("ignores late retry events from a previous model candidate", () => {
   const sent: unknown[] = []
   const window = fakeWindow(sent)
   const channel = "agent:failover-isolation"
   const primary = buildModelRetryHooks(window, channel)
-  const firstError = { status: 503, requestId: "primary-503", rawBody: "primary unavailable" }
-  primary.onFetchError?.(firstError)
   const backup = buildModelRetryHooks(window, channel)
-  primary.onFetchError?.(firstError)
   primary.onRetrySuccess?.()
   expect(sent).toHaveLength(0)
   backup.onRetry?.({ attempt: 1, maxRetries: 2, reason: "network error", delayMs: 1000 })

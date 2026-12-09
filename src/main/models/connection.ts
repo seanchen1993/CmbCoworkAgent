@@ -1,3 +1,4 @@
+import { inheritModelFetchError } from "./model-fetch-error"
 import { createHash, randomUUID } from "node:crypto"
 import {
   IDLE_ULTRA_MODEL_NAME,
@@ -149,13 +150,13 @@ export function getModelConnection(
         const responseHeaders = new Headers(response.headers)
         responseHeaders.delete("content-length")
         responseHeaders.delete("content-encoding")
-        return new Response(
+        return inheritModelFetchError(response, new Response(
           JSON.stringify({
             ...payload,
             error: { message: payload.errorMsg, code: payload.returnCode, type: "gateway_error" }
           }),
           { status: response.status, statusText: response.statusText, headers: responseHeaders }
-        )
+        ))
       } catch {
         return response
       }

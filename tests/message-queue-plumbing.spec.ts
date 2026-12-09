@@ -543,8 +543,8 @@ function testClearOnEveryRunExit(): void {
   const diagnosticCleanupBody = agentIpc.slice(diagnosticCleanupStart, diagnosticCleanupStart + 240)
   assertIncludes(
     diagnosticCleanupBody,
-    "lastFetchErrorByChannel.delete(channel)",
-    "stream diagnostic cleanup releases fetch errors"
+    "retryCandidateByChannel.delete(channel)",
+    "stream diagnostic cleanup releases the retry event owner"
   )
   assertIncludes(
     diagnosticCleanupBody,
@@ -1268,7 +1268,7 @@ function testStreamTranscriptBuffersArePhysicalRunScoped(): void {
   )
   assertIncludes(
     agentIpc,
-    "isActive() && lastFetchErrorByChannel.get(channel) === diagnostics",
+    "isActive() && retryCandidateByChannel.get(channel) === candidate",
     "model retry callbacks must own both the active run and the current model candidate"
   )
   assertIncludes(
