@@ -61,6 +61,7 @@ export function SystemSelectionDialog({
   const [epics, setEpics] = useState<Array<{ code: string; title: string }>>([])
   const [epicCode, setEpicCode] = useState("")
   const [domainLoading, setDomainLoading] = useState(false)
+  const [domainsLoaded, setDomainsLoaded] = useState(false)
   const [epicLoading, setEpicLoading] = useState(false)
   const epicRequestId = useRef(0)
   const [domainError, setDomainError] = useState("")
@@ -230,11 +231,14 @@ export function SystemSelectionDialog({
               </div>
               <div role="separator" className="border-t border-border" />
               <div>
-                <label className="mb-2 block text-sm font-semibold">系统</label>
+                <label className="mb-2 block text-sm font-semibold">选择业务系统和专题</label>
                 <Select value={domain?.id ?? ""} onOpenChange={(open) => {
                   if (!open || domains.length || domainLoading) return
                   setDomainLoading(true); setDomainError("")
-                  void listRequirementDigitalProducts().then(setDomains).catch((error) => setDomainError(error instanceof Error ? error.message : "获取系统失败")).finally(() => setDomainLoading(false))
+                  void listRequirementDigitalProducts()
+                    .then((items) => { setDomains(items); setDomainsLoaded(true) })
+                    .catch((error) => setDomainError(error instanceof Error ? error.message : "获取系统失败"))
+                    .finally(() => setDomainLoading(false))
                 }} onValueChange={(value) => {
                   const next = domains.find((item) => item.id === value) ?? null
                   setDomain(next); setEpicCode(""); setEpics([])
@@ -250,8 +254,12 @@ export function SystemSelectionDialog({
                   <SelectContent className="z-[70]">
                     {domains.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}
                     {domainLoading && <div className="px-2 py-2 text-sm text-muted-foreground">加载中...</div>}
+                    {domainsLoaded && domains.length === 0 && <div className="px-2 py-2 text-sm text-muted-foreground">暂无可选择的业务系统</div>}
                   </SelectContent>
                 </Select>
+                {domainsLoaded && domains.length === 0 && !domainError && (
+                  <p role="status" className="mt-2 text-sm text-muted-foreground">暂无可选择的业务系统，请联系负责人为你开通相关权限。</p>
+                )}
               </div>
               {domain && <div>
                 <label className="mb-2 block text-sm font-semibold">专题（可选）</label>
@@ -262,6 +270,9 @@ export function SystemSelectionDialog({
                     {epics.map((item) => <SelectItem key={item.code} value={item.code}>{item.code} · {item.title}</SelectItem>)}
                   </SelectContent>
                 </Select>
+                {!epicLoading && epics.length === 0 && !domainError && (
+                  <p role="status" className="mt-2 text-sm text-muted-foreground">暂无可选择的专题，请联系负责人为你开通相关权限；也可以不选择专题继续。</p>
+                )}
               </div>}
               {domainError && <p role="alert" className="text-sm text-destructive">{domainError}</p>}
             </div>
