@@ -591,6 +591,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const error = vi.fn()
   const bindings = {
     input: "/btw What changed?",
+    presentedDelivery: { current: undefined },
     surface: "default",
     desktopBtw: true,
     workspacePath: "/project",

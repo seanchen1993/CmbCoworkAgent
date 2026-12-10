@@ -263,19 +263,36 @@ function stripHandledAtFileMentions(
   return { cleanedMessage, textEdits }
 }
 
+/** Photos need no excerpt. Reserve space for text files before sharing the rest with documents. */
+function botMentionTextBudgets(paths: readonly string[], initialRemaining: number) {
+  const withText = paths.filter(path => !isChatImagePath(path))
+  let pending = withText.length
+  let required = withText.filter(path => !isVisualDocumentPath(path)).length
+  if (required > initialRemaining) throw new Error("附件内容已达上限，请调整附件后重试。")
+  return (path: string, remaining: number) => {
+    if (isChatImagePath(path)) return 0
+    const visualDocument = isVisualDocumentPath(path)
+    if (!visualDocument) required--
+    const fairShare = Math.floor(remaining / pending)
+    pending--
+    return Math.min(remaining - required, Math.max(visualDocument ? 0 : 1, fairShare))
+  }
+}
+
 /** Only facts enter the draft notice. Submission rereads every original under its own current grant. */
 export async function inspectDraftWorkspaceMentions(files: readonly FileAttachment[], paths: readonly string[], bot: boolean,
   inspect: (path: string, maxChars: number) => Promise<WorkspaceMentionInspection>) {
   if (paths.length + files.length > MAX_ATTACHMENT_PICKER_FILES) throw new Error("附件超过客户端处理上限")
   const inspections: WorkspaceMentionInspection[] = []
   let remaining = MAX_ATTACHMENT_TOTAL_CHARS - files.reduce((sum, file) => sum + file.content.length, 0)
-  for (const [i, path] of paths.entries()) {
+  const budgetFor = bot ? botMentionTextBudgets(paths, remaining) : undefined
+  for (const path of paths) {
     const visual = isChatImagePath(path) || isVisualDocumentPath(path)
-    if (bot && paths.length - i > remaining) throw new Error("附件内容已达上限，请调整附件后重试。")
     if (!bot && remaining <= 0 && !visual) continue
-    const result = await inspect(path, bot ? Math.floor(remaining / (paths.length - i)) : Math.max(0, remaining))
+    const budget = budgetFor?.(path, remaining) ?? Math.max(0, remaining)
+    const result = await inspect(path, budget)
     if (!bot && !visual && result.firstAuthorOffset === null) continue
-    if (!bot && visual && remaining <= 0 && !result.imageCount) throw new Error("附件内容已达上限，请调整附件后重试。")
+    if (visual && budget === 0 && !result.imageCount) throw new Error("附件内容已达上限，请调整附件后重试。")
     inspections.push(result)
     remaining -= result.chars
     const error = attachmentSourceBudgetError([...files, ...inspections])
@@ -413,13 +430,12 @@ export async function resolveAtFileAttachments(
     }
 
     if (mentionCandidates.size > 0) {
-      let pendingRetained = readWorkspaceAttachment
-        ? [...mentionCandidates.keys()].filter(path => !existingAttachmentPaths.has(path)).length
-        : 0
-      if (readWorkspaceAttachment && pendingRetained > maxAttachments - currentAttachments.length)
+      const retainedPaths = readWorkspaceAttachment ? [...mentionCandidates.entries()]
+        .filter(([key]) => !existingAttachmentPaths.has(key))
+        .map(([, candidate]) => candidate.mentionFile.workspaceFilePath) : []
+      if (retainedPaths.length > maxAttachments - currentAttachments.length)
         throw new Error(`最多只能发送 ${maxAttachments} 个附件，请调整附件后重试。`)
-      if (pendingRetained > 0 && pendingRetained > maxTotalChars - currentAttachmentChars)
-        throw new Error("附件内容已达上限，请调整附件后重试。")
+      const budgetFor = readWorkspaceAttachment ? botMentionTextBudgets(retainedPaths, maxTotalChars - currentAttachmentChars) : undefined
       for (const [pathKey, { mentionFile, sourcePaths }] of mentionCandidates) {
         // 已经作为显式附件或前序 mention 带入的文件不再重复追加。
         if (existingAttachmentPaths.has(pathKey)) {
@@ -452,25 +468,21 @@ export async function resolveAtFileAttachments(
         }
 
         const remaining = maxTotalChars - currentAttachmentChars
-        if (remaining <= 0) {
-          mentionAttachmentLimitHit = true
-          if (hasImageMention) continue
-          break
-        }
-
-        if (readWorkspaceAttachment) {
-          // Share the remaining text budget so every selected file gets an
-          // immutable receipt, even when an earlier file fills its excerpt.
-          const budget = Math.floor(remaining / pendingRetained)
+        if (readWorkspaceAttachment && budgetFor) {
+          const budget = budgetFor(mentionFile.workspaceFilePath, remaining)
           const attachment = await readWorkspaceAttachment(mentionFile.workspaceFilePath, budget)
           if (!attachment.botInputId || attachment.content.length > budget)
             throw new Error("@文件未能保存为 Bot 输入附件，请重新选择。")
-          pendingRetained -= 1
           currentAttachments.push(attachment)
           sourcePaths.forEach(path => handledMentionPaths.add(path))
           existingAttachmentPaths.add(pathKey)
           currentAttachmentChars += attachment.content.length
           continue
+        }
+        if (remaining <= 0) {
+          mentionAttachmentLimitHit = true
+          if (hasImageMention) continue
+          break
         }
 
         // 真正读取文件内容时才触发异步 IO，前面先把过滤/去重做完，尽量减少无效读取。

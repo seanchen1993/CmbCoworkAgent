@@ -52,6 +52,25 @@ export function sameDeliveryScope(left: AttachmentDeliveryScope | undefined, rig
     left.capability === right.capability && left.omittedImages === right.omittedImages
 }
 
+/** Compare what the user saw with the authoritative preflight. Group order is presentational. */
+export function sameRecipientDelivery(prior: readonly BotAttachmentRecipient[], next: readonly BotAttachmentRecipient[],
+  compareFiles = true) {
+  return prior.length === next.length && next.every(item => {
+    const saved = prior.find(entry => entry.botId === item.botId)
+    return sameDeliveryScope(saved?.scope, item.scope) && (!compareFiles ||
+      JSON.stringify(saved?.fileSummaries) === JSON.stringify(item.fileSummaries))
+  })
+}
+
+/** A changed scope can be reviewed in the submit gesture, including before a refreshed notice paints. */
+export function reviewAttachmentChange(prior: readonly BotAttachmentRecipient[] | undefined,
+  actual: BotAttachmentRecipient[], name?: (id: string) => string, compareFiles = true) {
+  if (prior ? sameRecipientDelivery(prior, actual, compareFiles) : actual.every(item => item.scope.mode === "images")) return
+  const lines = actual.flatMap(item => describeRecipientDelivery(item, name))
+  if (!window.confirm([...lines, "", "请核对当前附件发送范围。确认发送？"].join("\n")))
+    throw new Error("草稿已保留，请核对当前附件发送范围。")
+}
+
 export type DeliveryCheck = (allowTextOnly: boolean) => Promise<BotAttachmentRecipient[]>
 
 export async function inspectAttachmentDelivery(check: DeliveryCheck) {

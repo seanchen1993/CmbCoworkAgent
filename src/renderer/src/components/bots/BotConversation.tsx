@@ -514,6 +514,7 @@ export function BotConversation({
       submit,
       submitDraft,
       preflightAttachments,
+      attachmentRecipient: { id: bot.id, modelRef: bot.modelRef },
       chooseSkillTarget: !work && workDirectory && client.hostId === "local" ? draft => {
         if (draft.botExplicitSkill && !draft.botSkillTarget && !draft.handoffRequestedAt && !draft.botHandoffTarget && queue.getQueuedMessage(draft.id) === draft) setSkillDraft({ draft })
       } : undefined,
@@ -557,6 +558,7 @@ export function BotConversation({
       preflightAttachments,
       inspectWorkspaceMention,
       bot.allowedSkillNames,
+      bot.modelRef,
       reconcileDrafts,
       work?.source,
       work?.conversation?.state,

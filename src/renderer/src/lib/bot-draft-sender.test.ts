@@ -931,7 +931,10 @@ it("reconciles an A2 work rejection, preserves attachments, and re-preflights a 
   expect(updated.botInputFileIds).toEqual([input])
   expect(updated.text).toBe(before.text)
   expect(client.send).not.toHaveBeenCalled()
+  const confirm = vi.fn(() => true)
+  vi.stubGlobal("window", { confirm })
   await sender.send(updated)
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("正文和图片"))
   expect(client.preflightAttachments).toHaveBeenCalledWith({ ...destination, userText: updated.text, allowTextOnly: false, inputIds: [input] })
   expect(client.send).toHaveBeenCalledOnce()
   const request = client.send.mock.calls[0][0]

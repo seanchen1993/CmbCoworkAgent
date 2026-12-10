@@ -1,6 +1,7 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
-import { confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
+import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { AttachmentImagePreview, type DraftFigureReader } from "@/components/chat/AttachmentImagePreview"
@@ -24,7 +25,7 @@ import { botGroupQuestionHistory, botGroupQuestionReplies } from "@/lib/bot-ques
 import { botGroupActiveTasks } from "@/lib/bot-group-question"
 import { useGroupQuestions, type BotGroupPendingQuestion } from "./use-group-questions"
 import { BotMentionLabel } from "./BotMentionLabel"
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { useBotMessageEntrances } from "@/lib/use-bot-message-entrances"
 import { BotMessageEntrance } from "./BotMessageEntrance"
 import {
@@ -52,6 +53,7 @@ import {
 } from "@/components/chat/chat-presentation-context"
 import type {
   BotClient,
+  BotAttachmentRecipient,
   BotDefinition,
   BotGroup,
   BotGroupMessage,
@@ -169,6 +171,10 @@ export function BotGroupConversation({
   const draftKey = groupDraftKey(client.hostId, group.id)
   useEffect(() => useBotGroupDrafts.getState().restore(draftKey), [draftKey])
   const inputRef = useRef<BotGroupInputControl>(null)
+  const presentedDelivery = useRef<BotAttachmentRecipient[]>(undefined)
+  const onDeliveryPresented = useCallback((recipients: BotAttachmentRecipient[] | undefined) => {
+    presentedDelivery.current = recipients
+  }, [])
   const editDraft = (patch: {
     text?: string
     mentions?: BotGroupMention[]
@@ -462,8 +468,10 @@ export function BotGroupConversation({
     cancelSearchReveal()
     scrollAfterOrdinal.current = messages.at(-1)?.ordinal ?? 0
     if (anchorRef.current) returnToLatest()
-    await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients,
-      id => members.find(bot => bot.id === id)?.name ?? id))
+    const shownAtSubmit = presentedDelivery.current
+    const name = (id: string) => members.find(bot => bot.id === id)?.name ?? id
+    await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, name),
+      recipients => reviewAttachmentChange(shownAtSubmit, recipients, name))
     if (!mounted.current) return
     if (useBotGroupDrafts.getState().drafts[draftKey]?.error) scrollAfterOrdinal.current = null
     refreshRef.current()
@@ -987,6 +995,7 @@ export function BotGroupConversation({
               </div>
             )}
             <GroupComposer
+              onDeliveryPresented={onDeliveryPresented}
               client={client}
               draftKey={draftKey}
               group={group}
@@ -1070,7 +1079,15 @@ const GroupMessageMarkdown = memo(function GroupMessageMarkdown({
 
 // Keep keystroke updates local: subscribing the timeline to drafts also rerenders
 // every visible message and forces the virtual list to measure its layout.
+function useGroupDeliveryCheck(client: BotClient, requestKey: string, recipientError: string | null) {
+  return useCallback((allowTextOnly: boolean) => {
+    if (recipientError) return Promise.reject(new Error(recipientError))
+    return client.preflightAttachments({ ...JSON.parse(requestKey).request, allowTextOnly })
+  }, [client, requestKey, recipientError])
+}
+
 function GroupComposer({
+  onDeliveryPresented,
   client,
   draftKey,
   group,
@@ -1098,6 +1115,7 @@ function GroupComposer({
   send: (event: React.FormEvent) => Promise<void>
   jumpToReply: (reply: { id: string; ordinal: number }) => Promise<void>
   hasQuestions: boolean
+  onDeliveryPresented: (recipients: BotAttachmentRecipient[] | undefined) => void
 }) {
   const draft = useBotGroupDrafts((state) => state.drafts[draftKey] ?? EMPTY_GROUP_DRAFT)
   const input = draft.text
@@ -1108,17 +1126,16 @@ function GroupComposer({
   })
   const retrying = hasUnchangedGroupRequest(draft)
   const targets = mentioned.ids
-  const check = useCallback((allowTextOnly: boolean) => {
-    const recipient = groupMessageRecipients(draft.mentions, group.memberIds, {
-      targets: draft.targets, replyAuthorId: draft.replyTo?.authorBotId
-    })
-    if (recipient.error) return Promise.reject(new Error(recipient.error))
-    const leading = draft.text.length - draft.text.trimStart().length
-    return client.preflightAttachments({ groupId: group.id, userText: draft.text.trim(), allowTextOnly,
-      inputIds: draft.attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
-      targetBotIds: recipient.ids, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading }))
-    })
-  }, [client, group, draft, members])
+  const catalogPolicy = useSyncExternalStore(subscribeModelCatalog, readAttachmentModelPolicy, readAttachmentModelPolicy)
+  const memberPolicy = JSON.stringify(members.filter(bot => targets.includes(bot.id)).map(bot =>
+    [bot.id, bot.modelRef, bot.archived, bot.deleting]))
+  const leading = draft.text.length - draft.text.trimStart().length
+  const recipientError = mentioned.error
+  const requestKey = JSON.stringify({ memberPolicy, catalogPolicy, request: {
+    groupId: group.id, userText: draft.text.trim(),
+    inputIds: draft.attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
+    targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
+  const check = useGroupDeliveryCheck(client, requestKey, recipientError)
   return (
     <form
       className="bot-group-composer"
@@ -1183,7 +1200,7 @@ function GroupComposer({
           </button>
         </div>
       )}
-      {!retrying && draft.attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice check={check}
+      {!retrying && draft.attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       {draft.attachments.length > 0 && (
         <div className="flex flex-wrap gap-2 pb-2">

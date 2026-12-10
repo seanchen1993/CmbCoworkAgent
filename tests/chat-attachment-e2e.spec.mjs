@@ -554,7 +554,9 @@ async function verifyRoutedBotAttachment(page, png, requests, question, releaseW
 
 async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const title = "A2 linked excerpt draft", botName = "A2 excerpt recipient"
-  const text = "A2 saved excerpt without an original file."
+  const text = "A2 saved excerpt without an original file.".padEnd(24_000, "x")
+  const docName = "budget-mention.docx"
+  await writeFile(join(workspacePath, docName), visualDocx([png]))
   const thread = await page.evaluate(async ({ title, botName, workspacePath }) => {
     await window.api.bots.create({ name: botName, modelRef: "custom:attachment-text", instructions: "Read the existing excerpt",
       color: "#168bea", memoryMode: "disabled" })
@@ -577,7 +579,10 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   await page.getByRole("button", { name: "获取控制权", exact: true }).click()
   const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
   await dropDeliveryFiles(page, editor, [{ filename: "new.png", bytes: Array.from(png) }])
-  const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 完全跳过独立图片，省略 1 张图"]
+  await editor.fill("@budget-mention")
+  await chat.getByRole("option", { name: /budget-mention\.docx/ }).click()
+  const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 完全跳过独立图片，省略 1 张图",
+    "附件 3 · budget-mention.docx — 完全跳过纯图文档，省略 1 张图"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, editor, lines, true)
   const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>
@@ -586,8 +591,9 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.ok(request(), "The text endpoint must receive the declared excerpt")
   const users = JSON.stringify(request().messages.filter(m => m.role === "user"))
   assert.match(users, /Only extracted text is available/)
+  assert.doesNotMatch(users, /Row 2/)
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
-  console.log("Linked ordinary draft: original-free TXT and a new PNG reached the text endpoint as an excerpt and zero images")
+  console.log("Linked work: the full 24,000-character excerpt reached HTTP, and the dropped photo and workspace document omitted their images")
 }
 
 async function verifyBotTextDelivery(page, png, requests) {
@@ -697,6 +703,26 @@ async function verifyBotTextDelivery(page, png, requests) {
     await composer.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, input, [...textLines, ...visualLines], false)
   await composer.getByRole("status").filter({ hasText: textLines[2] }).first().waitFor()
+  const privateWorkspace = join(env.CMB_COWORK_AGENT_HOME, "bots", "workspaces", state.a)
+  await mkdir(privateWorkspace, { recursive: true })
+  await writeFile(join(privateWorkspace, "quota-photo.png"), png)
+  await page.getByRole("button", { name: "A2 visual", exact: true }).click()
+  const privateChat = page.locator('[data-chat-surface="bot"]')
+  const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
+  const quotaText = "A2 private full-budget document."
+  await dropDeliveryFiles(page, privateChat.getByRole("button", { name: "添加文件", exact: true }), [
+    { filename: "quota-text.txt", bytes: Array.from(Buffer.from(quotaText.padEnd(25_000, "z"))) }
+  ])
+  await privateChat.getByRole("button", { name: "移除附件 quota-text.txt" }).waitFor()
+  await privateEditor.fill("@quota-photo")
+  await privateChat.getByRole("option", { name: /quota-photo\.png/ }).click()
+  await privateChat.getByRole("status").filter({ hasText: "附件 2 · quota-photo.png — 发送独立图片" }).first().waitFor()
+  await privateEditor.press("Enter")
+  for (let i = 0; i < 900 && !matches("image-history", quotaText).length; i++)
+    await new Promise(resolve => setTimeout(resolve, 100))
+  const photoRequest = matches("image-history", quotaText)[0]?.messages.filter(m => m.role === "user").at(-1)?.content
+  assert.ok(Array.isArray(photoRequest), "A private Bot must receive the full-budget excerpt and @photo")
+  assert.equal(photoRequest.filter(part => part.type === "image_url").length, 1)
   await verifyNewChatDeliveryReview(page, png, requests)
   console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
 }
@@ -915,6 +941,32 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   assert.equal(count(), before, "pure image with no authored question remains in the composer")
   await dropDocument("authored-report.docx", report)
   await chat.getByText(/省略 20 张图/).first().waitFor()
+  const changeCapability = async visual => page.evaluate(async ({ port, visual }) => {
+    await window.api.models.setCustomConfig({ id: "attachment-text", name: "Attachment text",
+      baseUrl: "http://127.0.0.1:" + port + "/v1", model: "attachment-text", apiKey: "fixture",
+      maxTokens: 64000, maxOutputTokens: 2048, inputModalities: visual ? ["text", "image"] : ["text"] })
+  }, { port, visual })
+  const reportNotice = chat.getByRole("status").filter({ hasText: "authored-report.docx" })
+  await changeCapability(true)
+  await reportNotice.filter({ hasText: "发送文档内容和 20 张图" }).waitFor()
+  await changeCapability(false)
+  await reportNotice.filter({ hasText: "仅发送正文和表格，省略 20 张图" }).waitFor()
+  const savedDefault = await page.evaluate(async model => {
+    const previous = await window.api.models.getDefault()
+    await window.api.models.setDefault(model)
+    await window.api.routing.setMode("auto")
+    return previous
+  }, model)
+  try {
+    await reportNotice.filter({ hasText: "发送文档内容和 20 张图" }).waitFor()
+    await page.evaluate(() => window.api.routing.setMode("pinned"))
+    await reportNotice.filter({ hasText: "仅发送正文和表格，省略 20 张图" }).waitFor()
+  } finally {
+    await page.evaluate(async previous => {
+      await window.api.routing.setMode("pinned")
+      await window.api.models.setDefault(previous)
+    }, savedDefault)
+  }
   await dropDeliveryFiles(page, composer, [
     { filename: "authored-report.docx", bytes: pure }, { filename: "independent.png", bytes: Array.from(png) }
   ])
@@ -953,6 +1005,10 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   await chat.getByRole("button", { name: "Image history", exact: true }).click()
   await page.getByRole("button", { name: /Attachment text.*自定义/ }).click()
   await chat.getByRole("button", { name: "移除附件 plan-picture.png" }).click()
+  await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
+  await changeCapability(true)
+  await notice.filter({ hasText: "附件 1 · mention-plan.docx — 发送文档内容和 2 张图" }).waitFor()
+  await changeCapability(false)
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
   await composer.press("Enter")
   const sentMention = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: mentionName }).last()

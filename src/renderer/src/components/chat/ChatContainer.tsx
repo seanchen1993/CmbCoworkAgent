@@ -294,7 +294,8 @@ import { buildAttachmentMessageParts } from "../../../../shared/attachment-messa
 import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import type { AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
-import { attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
+import { reviewAttachmentChange, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -1074,6 +1075,7 @@ export interface ManagedChatTurn {
     files: Array<{ fileName: string; bytes: ArrayBuffer }>,
     maxChars: number
   ): Promise<FileAttachment[]>
+  attachmentRecipient?: Pick<BotDefinition, "id" | "modelRef">
   preflightAttachments?(files: FileAttachment[], userText: string, allowTextOnly: boolean): Promise<BotAttachmentRecipient[]>
   configureModel?(): void
   /** Bot inbox transport reuses the original durable draft queue, separate from runtime guidance. */
@@ -2266,7 +2268,8 @@ export function ChatContainer({
     surface === "harness-project" ||
     surface === "harness-feature-session" ||
     Boolean(harnessFeatureBinding)
-  const [isManagedRunSessionActive, setIsManagedRunSessionActive] = useState(false)
+  const [managedSessionModel, setManagedSessionModel] = useState<string>()
+  const isManagedRunSessionActive = managedSessionModel !== undefined
   const appNotifications = useHarnessNotifications()
   const bizRetry = appNotifications.find(
     (item) =>
@@ -2296,7 +2299,7 @@ export function ChatContainer({
   useEffect(() => {
     const runId = harnessFeatureBinding?.runId
     if (!harnessFeatureBinding || !runId || historyOnly) {
-      setIsManagedRunSessionActive(false)
+      setManagedSessionModel(undefined)
       return
     }
 
@@ -2305,10 +2308,10 @@ export function ChatContainer({
       managedRun: HarnessRunDetailViewModel["run"]["managedRun"]
     ): void => {
       if (cancelled) return
-      setIsManagedRunSessionActive(
+      setManagedSessionModel(
         managedRun?.status === "running" &&
           managedRun.runId === runId &&
-          managedRun.currentSession?.threadId === threadId
+          managedRun.currentSession?.threadId === threadId ? managedRun.modelSelection ?? "default" : undefined
       )
     }
 
@@ -2328,7 +2331,7 @@ export function ChatContainer({
       .catch((error) => {
         if (!cancelled) {
           console.warn("[ChatContainer] Failed to load managed run status:", error)
-          setIsManagedRunSessionActive(false)
+          setManagedSessionModel(undefined)
         }
       })
 
@@ -6739,6 +6742,14 @@ export function ChatContainer({
   const allowWorkspaceImages = desktopImageSurface && !managedTurn && !readOnly
   const latestModelSelection = useRef(currentModel)
   latestModelSelection.current = currentModel
+  const presentedDelivery = useRef<BotAttachmentRecipient[]>(undefined)
+  const onDeliveryPresented = useCallback((recipients: BotAttachmentRecipient[] | undefined) => {
+    presentedDelivery.current = recipients
+  }, [])
+  const modelPolicy = useSyncExternalStore(subscribeModelCatalog, readAttachmentModelPolicy, readAttachmentModelPolicy)
+  const draftEndpointPolicy = JSON.stringify([modelPolicy, managedSessionModel, managedTurn?.attachmentRecipient?.modelRef,
+    currentThread?.metadata?.botWorkModelRoutingMode, currentThread?.metadata?.model])
+  const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
   const botPreflight = managedTurn?.preflightAttachments
   const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean) => {
     if (botPreflight) return botPreflight(files, userText, allowTextOnly)
@@ -6767,7 +6778,7 @@ export function ChatContainer({
       (path, maxLength) => inspectBotMention ? inspectBotMention(path.replace(/^\//, ""), maxLength) :
         window.api.file.inspectMentionAttachment({ threadId, workspacePath, filePath: path, maxLength }, currentModel))
       .catch(error => { pending = undefined; throw error })
-  }, [attachments, mentionPathKey, workspacePath, mentionOwnerKey, inspectBotMention, threadId, currentModel, models])
+  }, [attachments, mentionPathKey, workspacePath, mentionOwnerKey, inspectBotMention, threadId, currentModel, draftEndpointPolicy])
   const previewDelivery = useCallback(async (allow: boolean) => {
     const userText = authorPresent ? "?" : ""
     if (!inspectMentionFiles) return preflightFiles(attachments, userText, allow)
@@ -6776,8 +6787,8 @@ export function ChatContainer({
     const files = [...attachments, ...inspected.map(mentionForDisplay)]
     if (!files.some(attachmentVisualCount)) return []
     const scope = planAttachmentDelivery(files, userText, inspected[0].endpoint, allow)
-    return [{ botId: "", scope, fileSummaries: summarizeAttachmentFiles(files, scope) }]
-  }, [preflightFiles, attachments, authorPresent, inspectMentionFiles])
+    return [{ botId: recipientId, scope, fileSummaries: summarizeAttachmentFiles(files, scope) }]
+  }, [preflightFiles, attachments, authorPresent, inspectMentionFiles, recipientId, draftEndpointPolicy])
   const imageDraftIdentity = currentThread && threadDraftIncarnation(currentThread)
   const imageDraftBinding = imageDraftIdentity?.token ?? imageDraftIdentity?.legacyCreatedAt
   const imageIncarnation = imageDraftIdentity && threadIncarnationKey(imageDraftIdentity)
@@ -7383,6 +7394,7 @@ export function ChatContainer({
 
   const handleSubmit = async (e: Pick<Event, "preventDefault">, defaultText = ""): Promise<void> => {
     e.preventDefault()
+    const shownAtSubmit = presentedDelivery.current
     if (ordinaryUploadPending.current === uploadDraft) {
       toast.info("附件正在读取，请稍后发送。")
       return
@@ -7961,7 +7973,8 @@ export function ChatContainer({
           deliveryPlan = await authorizeAttachmentDelivery(
             allow => preflightFiles(resolvedAttachments, authoredInput, allow), recipients =>
               chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
-              latestModelSelection.current === currentModel && confirmTextDelivery(recipients)
+              latestModelSelection.current === currentModel && confirmTextDelivery(recipients),
+            recipients => reviewAttachmentChange(shownAtSubmit, recipients)
           )
         } catch (error) {
           setError(error instanceof Error ? error.message : "附件发送范围无法确认，草稿已保留。")
@@ -7982,7 +7995,7 @@ export function ChatContainer({
         ...(deliveryPlan ? surface === "bot"
           ? { botAttachmentSubmission: { userText: authoredInput, ...deliveryPlan, ...botDraftExcerpts(resolvedAttachments) } }
           : { attachmentInputs: { files: resolvedAttachments, userText: authoredInput, allowTextOnly: deliveryPlan.allowTextOnly },
-              attachmentConsent: deliveryPlan.allowTextOnly ? deliveryScope(deliveryPlan.recipients[0].scope) : undefined }
+              attachmentConsent: deliveryScope(deliveryPlan.recipients[0].scope) }
           : {}),
         chatImages: submittedAttachmentImages(attachmentPayload ?? []),
         attachmentDisplayPrefix,
@@ -8898,7 +8911,12 @@ export function ChatContainer({
           return [{ botId: "", scope: verified, fileSummaries: verified.fileSummaries }]
         }, recipients => getQueuedMessage(queued.id) === queued && chatViewMountedRef.current &&
           currentThreadIdRef.current === threadId && (inputs.allowTextOnly &&
-          sameDeliveryScope(queued.attachmentConsent, recipients[0].scope) || confirmTextDelivery(recipients))).catch(cause => {
+          sameDeliveryScope(queued.attachmentConsent, recipients[0].scope) || confirmTextDelivery(recipients)),
+          recipients => {
+            if (queued.attachmentConsent && getQueuedMessage(queued.id) === queued && chatViewMountedRef.current &&
+                currentThreadIdRef.current === threadId)
+              reviewAttachmentChange([{ botId: "", scope: queued.attachmentConsent }], recipients, undefined, false)
+          }).catch(cause => {
           if (getQueuedMessage(queued.id) === queued) setImageQueueError(queued.id,
             cause instanceof Error ? cause.message : "附件发送范围无法确认，请保留草稿。", currentModel)
           return undefined
@@ -11645,7 +11663,7 @@ export function ChatContainer({
                 />
                 <div className="flex flex-col gap-2">
                   {composerNotice}
-                  {draftHasVisuals && <AttachmentDeliveryNotice check={previewDelivery} />}
+                  {draftHasVisuals && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery} />}
                   {botReplyActions && draftBotReplyTo && (
                     <div className="bot-group-reply-draft">
                       <button

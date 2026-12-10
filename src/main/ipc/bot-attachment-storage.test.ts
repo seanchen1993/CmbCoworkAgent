@@ -130,8 +130,8 @@ function mentionHandler(managed: boolean, name: string) {
     handle: (name: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(name, handler)
   } as unknown as IpcMain, () => host)
   const frame = {}, sender = { id: 12347, mainFrame: frame, once: vi.fn(), removeListener: vi.fn() }
-  const invoke = (id: string, path: string, senderFrame = frame, inspect = false) => handlers.get("bots:files:attach-workspace")!(
-    { sender, senderFrame } as unknown as IpcMainInvokeEvent, "local", "bot", id, path, 1000, work?.id, inspect)
+  const invoke = (id: string, path: string, senderFrame = frame, inspect = false, maxChars = 1000) => handlers.get("bots:files:attach-workspace")!(
+    { sender, senderFrame } as unknown as IpcMainInvokeEvent, "local", "bot", id, path, maxChars, work?.id, inspect)
 
   return { thread, work, retainInputFile, invoke, frame }
 }
@@ -159,6 +159,15 @@ it.each([false, true])("inspects workspace @file without creating a Bot original
   expect(doc.chars - doc.firstAuthorOffset).toBe(4)
   expect(doc).not.toHaveProperty("content")
   expect(doc).not.toHaveProperty("embeddedImages")
+  await expect(invoke(thread.thread_id, "mention-preview.docx", frame, true, 0))
+    .resolves.toMatchObject({ chars: 0, firstAuthorOffset: null, imageCount: 2 })
+  await expect(invoke(thread.thread_id, "report.txt", frame, true, 0)).rejects.toThrow("正文字数已达上限")
+  await writeFile(join(fixtures.workspace, "no-images.docx"), "plain body")
+  for (const inspect of [true, false]) {
+    await expect(invoke(thread.thread_id, "no-images.docx", frame, inspect, 0)).rejects.toThrow("正文字数已达上限")
+  }
+  await writeFile(join(fixtures.workspace, "empty.png"), "")
+  await expect(invoke(thread.thread_id, "empty.png", frame, true, 0)).rejects.toThrow("非空")
   const outside = join(fixtures.root, "outside-preview-" + managed)
   await mkdir(outside)
   await writeFile(join(outside, "secret.txt"), "outside")

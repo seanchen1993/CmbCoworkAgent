@@ -111,7 +111,7 @@ function refreshServiceWindow(): void {
   serviceWindowTimer.unref?.()
 }
 
-function notifyModelChanges(): void {
+export function notifyModelChanges(): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.send("models:changed")

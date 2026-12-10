@@ -11,6 +11,11 @@ export interface ModelCatalogSnapshot {
 let snapshot: ModelCatalogSnapshot | null = null
 let request: { generation: number; promise: Promise<ModelCatalogSnapshot> } | null = null
 let generation = 0
+let attachmentPolicy = ""
+
+export function readAttachmentModelPolicy(): string {
+  return attachmentPolicy
+}
 const listeners = new Set<() => void>()
 
 export function readModelCatalogCache(): ModelCatalogSnapshot | null {
@@ -24,6 +29,8 @@ export function subscribeModelCatalog(listener: () => void): () => void {
 
 function publish(next: ModelCatalogSnapshot): void {
   snapshot = next
+  attachmentPolicy = JSON.stringify([next.routingMode, next.defaultModelId,
+    next.models.map(model => [model.id, model.model, model.available, model.inputModalitiesDeclared, model.inputModalities])])
   for (const listener of listeners) listener()
 }
 
@@ -57,6 +64,7 @@ export function updateCachedRoutingMode(routingMode: ModelRoutingMode): void {
 
 export function resetModelCatalogCacheForTests(): void {
   snapshot = null
+  attachmentPolicy = ""
   request = null
   generation = 0
   listeners.clear()

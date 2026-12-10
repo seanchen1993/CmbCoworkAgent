@@ -526,6 +526,8 @@ export function registerBotFileHandlers(
         const filename = basename(id)
         const mime = botImageMime(id, size)
         const endpoint = host.workspaceMentionEndpoint(bot.id, work?.id)
+        if (!mime && botImageMime(id, 1))
+          throw new BotError("INVALID_INPUT", "请选择非空且不超过 5 MiB 的图片")
         if (mime) {
           validateInspection()
           return { filename, mimeType: mime, size, chars: 0, firstAuthorOffset: null, imageCount: 1, endpoint }
@@ -542,6 +544,7 @@ export function registerBotFileHandlers(
           : budget ? await readRetainedWorkspaceText(threadId, workspace, source, budget, AbortSignal.timeout(30_000))
           : undefined
         validateInspection()
+        if (maxChars === 0 && !parsed?.embeddedImageCount) throw visualOnlyBudgetError()
         const offset = parsed?.textSource?.firstAuthorOffset
         return { filename, mimeType: parsed?.mimeType ?? "application/octet-stream", size,
           chars: Math.min(maxChars, budget ? prefix.length + 2 + (parsed?.content.length ?? 0) : prefix.length),

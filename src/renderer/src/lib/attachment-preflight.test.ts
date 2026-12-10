@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery,
-  inspectAttachmentDelivery, sameDeliveryScope } from "./attachment-preflight"
+  inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
 import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 
 const text: AttachmentDeliveryScope = { version: 1, mode: "text", capability: "text", modelId: "m", omittedImages: 20 }
@@ -48,6 +48,21 @@ describe("renderer attachment delivery decisions", () => {
         "附件 1 · same.docx — 仅发送正文和表格，省略 2 张图", "附件 2 · chart.png — 完全跳过独立图片，省略 1 张图",
         "附件 3 · same.docx — 完全跳过纯图文档，省略 4 张图"])
       expect(describeRecipientDelivery(recipient[0])).toEqual(["m：" + describeDelivery(text)])
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it("requires a fresh decision when a displayed image plan becomes text-only under the same model ID", () => {
+    const prior = [{ botId: "b", scope: { ...text, mode: "images", capability: "vision", omittedImages: 0 } }] as const
+    const confirm = vi.fn(() => false)
+    vi.stubGlobal("window", { confirm })
+    try {
+      reviewAttachmentChange(recipient, recipient)
+      expect(confirm).not.toHaveBeenCalled()
+      expect(() => reviewAttachmentChange(prior, recipient)).toThrow("草稿已保留")
+      expect(() => reviewAttachmentChange(undefined, recipient)).toThrow("草稿已保留")
+      confirm.mockReturnValue(true)
+      reviewAttachmentChange(prior, recipient)
+      expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("省略 20 张图"))
     } finally { vi.unstubAllGlobals() }
   })
 

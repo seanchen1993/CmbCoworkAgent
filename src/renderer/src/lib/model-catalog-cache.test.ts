@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   invalidateModelCatalogCache,
   readModelCatalogCache,
+  readAttachmentModelPolicy,
+  updateCachedRoutingMode,
   resetModelCatalogCacheForTests,
   revalidateModelCatalog
 } from "./model-catalog-cache"
@@ -42,6 +44,23 @@ describe("application model catalog", () => {
 
     expect(getCatalog).toHaveBeenCalledTimes(1)
     expect(results.every((result) => result.defaultModelId === "model-a")).toBe(true)
+  })
+
+  it("refreshes attachment checks for routing or capability changes without rereading for equivalent catalogs", async () => {
+    const original = snapshot("same")
+    const visual = { ...original, models: [{ ...original.models[0], inputModalities: ["text", "image"] }] }
+    const getCatalog = vi.fn().mockResolvedValueOnce(original).mockResolvedValueOnce(visual)
+      .mockResolvedValueOnce({ ...visual, models: [{ ...visual.models[0], name: "Renamed" }] })
+    vi.stubGlobal("window", { api: { models: { getCatalog } } })
+    await revalidateModelCatalog(true)
+    const first = readAttachmentModelPolicy()
+    await revalidateModelCatalog(true)
+    const second = readAttachmentModelPolicy()
+    expect(second).not.toBe(first)
+    await revalidateModelCatalog(true)
+    expect(readAttachmentModelPolicy()).toBe(second)
+    updateCachedRoutingMode("auto")
+    expect(readAttachmentModelPolicy()).not.toBe(second)
   })
 
   it("does not let an invalidated request replace the latest snapshot", async () => {

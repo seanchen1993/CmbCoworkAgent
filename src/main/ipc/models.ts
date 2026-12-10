@@ -4473,6 +4473,7 @@ import {
   getModelConfigByRef,
   getModelConfigs,
   normalizeModelRef,
+  notifyModelChanges,
   resetBuiltinModelOverride,
   setDefaultModelRef,
   toModelRef,
@@ -4585,12 +4586,14 @@ export function registerModelHandlers(
 
   ipcMain.handle("models:setCustomConfig", async (_event, config: CustomModelConfig) => {
     setCustomModelConfig(config)
+    notifyModelChanges()
   })
 
   ipcMain.handle(
     "models:upsertCustomConfig",
     async (_event, config: Omit<CustomModelConfig, "id"> & { id?: string }) => {
       const id = upsertCustomModelConfig(config)
+    notifyModelChanges()
       return { id }
     }
   )
@@ -4627,6 +4630,7 @@ export function registerModelHandlers(
   ipcMain.handle("models:deleteCustomConfig", async (_event, id: string) => {
     if (!id) throw new Error("Model id is required for deletion")
     deleteCustomModelConfig(id)
+    notifyModelChanges()
   })
 
   // Get default model

@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useState } from "react"
 import { describeRecipientDelivery, inspectAttachmentDelivery, type DeliveryCheck } from "@/lib/attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 
 /** Submission and dequeue query the Host again before freezing. */
-export function AttachmentDeliveryNotice({ check, name }: {
+export function AttachmentDeliveryNotice({ check, name, onPresented }: {
+  onPresented: (recipients: BotAttachmentRecipient[] | undefined) => void
   check: DeliveryCheck
   name?: (id: string) => string
 }) {
@@ -20,6 +21,10 @@ export function AttachmentDeliveryNotice({ check, name }: {
     }, 180)
     return () => { current = false; clearTimeout(timer) }
   }, [check])
+  useLayoutEffect(() => {
+    if (state?.check === check && state.recipients) onPresented(state.recipients)
+  }, [state, check, onPresented])
+  useLayoutEffect(() => () => onPresented(undefined), [onPresented])
   return <div role="status" className="text-xs text-muted-foreground">
     {state?.check !== check ? "正在核对附件发送范围…" : state.error ||
       <>{state.recipients?.map(recipient => <div key={recipient.botId} className="whitespace-pre-line">
