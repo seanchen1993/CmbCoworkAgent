@@ -602,6 +602,8 @@ export interface BotClient {
     groupId?: string,
     workId?: string
   ): Promise<import("../file-attachment").FileAttachment[]>
+  previewFigures?(scope: import("../attachment-preview").BotPreviewScope,
+    query: import("../attachment-preview").PreviewQuery): Promise<import("../attachment-preview").PreviewFigure[]>
   readGroupMessageImages?(groupId: string, messageId: string): Promise<import("../file-attachment").DraftAttachmentImage[]>
   readAttachmentImages?(
     botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string

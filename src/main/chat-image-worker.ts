@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises"
 import sharp from "sharp"
 
 async function normalizeImage() {
-  const { bytes, extension, tempPath, includeData } = workerData
+  const { bytes, extension, tempPath, includeData, preview } = workerData
   const source = Buffer.from(bytes)
   sharp.concurrency(1)
   const decoder = sharp(source, { limitInputPixels: 16_000_000, failOn: "warning" })
@@ -22,13 +22,15 @@ async function normalizeImage() {
       if (source.toString("ascii", i + 4, i + 8) === "acTL") throw new Error("请选择静态 PNG")
     }
   }
-  for (const edge of [2048, 1536, 1024]) {
+  const edges = preview?.thumbnail ? [256, 192, 128] : preview
+    ? [2048, 1536, 1024, 768, 512, 256] : [2048, 1536, 1024]
+  for (const edge of edges) {
     const { data, info } = await decoder.clone().rotate()
       .resize(edge, edge, { fit: "inside", withoutEnlargement: true })
       .webp({ quality: 92 }).toBuffer({ resolveWithObject: true })
-    if (data.length > 2 * 1024 * 1024) continue
+    if (data.length > (preview?.maxBytes ?? 2 * 1024 * 1024)) continue
     if (tempPath) await writeFile(tempPath, data, { flag: "wx", mode: 0o600 })
-    return { width: info.width, height: info.height, ...(includeData ? { data } : {}) }
+    return { width: info.width, height: info.height, normalizedBytes: data.byteLength, ...(includeData ? { data } : {}) }
   }
   throw new Error("图片压缩后仍超过发送上限")
 }

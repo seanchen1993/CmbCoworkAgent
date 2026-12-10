@@ -132,23 +132,29 @@ it("keeps exact sent image inputs in native history across detachment without fo
     const work = store.conversations.prepare({ botId: bot.id, operationId: "image-link", conversation: ref,
       title: "Native images", goal: "Continue" })
     store.conversations.bound(bot.id, work.id, ref)
-    const file = store.retainInputFile(bot.id, { filename: "chart.png", filePath: "", content: "",
-      size: 3, mimeType: "image/png", truncated: false }, "/retained/chart.png", work.id)
-    const { attachmentModelBlocks } = buildAttachmentMessageParts([file], true)
+    const files = Array.from({ length: 256 }, (_, index) => store.retainInputFile(bot.id, {
+      filename: "chart-" + index + ".png", filePath: "", content: "",
+      size: 3, mimeType: "image/png", truncated: false
+    }, "/retained/chart-" + index + ".png", work.id)).reverse()
+    const ids = files.map(file => file.botInputId!)
+    const { attachmentModelBlocks } = buildAttachmentMessageParts(files, true)
     const task = store.enqueue({ botId: bot.id, workId: work.id, requestId: "sent", message: attachmentModelBlocks,
-      inputFileIds: [file.botInputId!] })
+      inputFileIds: ids })
     store.transition(task.id, "running")
     store.acceptDesktopImageInput(task.id)
     store.settle(task.id, "completed", null)
     setBotHistoryInputSource({ works: id => store.desktopDeliveryWorks(id), inputs: () => new Map(),
       origins: (id, incarnation, ids, nativeRow) => store.historicalMessageOrigins(id, incarnation, ids, true, nativeRow),
-      imageInput: (botId, workId, message, input) => store.desktopMessageImageInput(botId, input, message, workId) })
+      imageInputs: (botId, workId, message) => store.desktopMessageImageInputs(botId, message, workId) })
+    const queries = vi.spyOn(db, "prepare")
     const page = { messages: [{ id: "sent", role: "user", content: "Read", created_at: new Date() }] } as
       { messages: import("../types").Message[] }
     const check = async () => {
       const decorated = await decorateBotHistoryPage(ref.threadId, page, () => row)
       expect(decorated.messages[0].botHistoryInputOrigin).toEqual({ hasInputImages: true })
-      expect(historicalMessageImageInputs(ref.threadId, row, "sent").map(input => input.id)).toEqual([file.botInputId])
+      queries.mockClear()
+      expect(historicalMessageImageInputs(ref.threadId, row, "sent").map(input => input.id)).toEqual(ids)
+      expect(queries.mock.calls.length).toBeLessThan(20)
       expect(historicalMessageImageInputs(ref.threadId, row, "copied-text")).toEqual([])
       expect(historicalMessageImageInputs("other-thread", row, "sent")).toEqual([])
       expect(historicalMessageImageInputs(ref.threadId, { ...row, metadata: "{}" }, "sent")).toEqual([])
@@ -161,7 +167,7 @@ it("keeps exact sent image inputs in native history across detachment without fo
     const next = store.conversations.prepare({ botId: bot.id, operationId: "image-relink", conversation: ref,
       title: "Second work", goal: "Continue" })
     store.conversations.bound(bot.id, next.id, ref)
-    expect(() => store.desktopMessageImageInput(bot.id, file.botInputId!, "sent", next.id)).toThrow()
+    expect(() => store.desktopMessageImageInput(bot.id, ids[0], "sent", next.id)).toThrow()
     await check()
   } finally { db.close() }
 })

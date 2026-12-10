@@ -1,14 +1,20 @@
 import { createHash } from "node:crypto"
 import { beforeEach, expect, it, vi } from "vitest"
-import { readBotAttachmentImages, readBotMessageImages } from "./image-import"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { BotInputFile } from "../../shared/bots/input-files"
 
-const fixture = vi.hoisted(() => ({ decode: vi.fn(), parse: vi.fn(), close: vi.fn() }))
+import { previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages } from "./image-import"
+import { inputFileSnapshot } from "./input-files"
+
+const fixture = vi.hoisted(() => ({ decode: vi.fn(), parse: vi.fn(), close: vi.fn(), path: "" }))
 vi.mock("../chat-image-decoder", () => ({ decodePreviewImage: fixture.decode, decodeChatImage: vi.fn() }))
 vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => "/unused" }))
-vi.mock("./input-files", () => ({ inputFileSnapshot: () => ({
-  path: "/saved/report.docx", directory: "/saved",
+vi.mock("./input-files", () => ({ inputFileSnapshot: vi.fn(() => ({
+  path: fixture.path, directory: "/saved",
   digest: createHash("sha256").update(Buffer.from([1])).digest("hex")
-}) }))
+})) }))
 vi.mock("../services/stable-file-handle", () => ({
   openStableFileHandle: async () => ({ handle: { close: fixture.close } }),
   readStableFileHandleBounded: async () => Buffer.from([1])
@@ -42,6 +48,82 @@ it("bounds aggregate normalized preview bytes even when source bytes are small",
 })
 
 
+it("lists same-name originals without pixels and revalidates each selected page against the whole message", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bot-preview-page-"))
+  fixture.path = join(root, "original")
+  try {
+    writeFileSync(fixture.path, Buffer.from([1]))
+    const files = [1, 20].map((count, i) => ({ id: "doc-" + i, blockHash: "selected",
+      file: { filename: "report.docx", size: 1 }, attachment: { embeddedImageCount: count }
+    })) as BotInputFile[]
+    const lookup = () => files
+    const remember = vi.fn((file: BotInputFile, sizes: (number | null)[]) => { file.attachment!.previewImageBytes = sizes })
+    const read = (query: import("../../shared/attachment-preview").PreviewQuery) => previewBotFigures(lookup, query, remember)
+    const manifest = await read({ kind: "manifest" })
+    expect(manifest).toHaveLength(21)
+    expect(manifest.every(item => item.available && !item.url)).toBe(true)
+    expect(new Set(manifest.map(item => item.parentAttachmentId))).toEqual(new Set(files.map(file => file.id)))
+    expect(fixture.close).not.toHaveBeenCalled()
+    expect(fixture.parse).not.toHaveBeenCalled()
+    expect(fixture.decode).not.toHaveBeenCalled()
+    const ids = manifest.slice(5, 9).map(item => item.id)
+    fixture.parse.mockImplementation(async (_source, _max, _lane, { indices }: { indices: number[] }) => ({
+      documentImages: indices.filter(index => index !== 5).map(index => ({ index, extension: ".png", bytes: new ArrayBuffer(1) }))
+    }))
+    fixture.decode.mockResolvedValue({ data: Uint8Array.of(7) })
+    const page = await read({ kind: "thumbnail", ids })
+    expect(page.map(item => [item.figureIndex, item.available])).toEqual([[4, true], [5, false], [6, true], [7, true]])
+    expect(fixture.parse).toHaveBeenCalledWith(expect.anything(), 1, "bot-preview:doc-1",
+      { indices: [4, 5, 6, 7], count: 20, sources: undefined })
+    expect(fixture.decode).toHaveBeenCalledTimes(3)
+    expect(fixture.close).toHaveBeenCalledOnce()
+    const fullBytes = 1_853_454
+    fixture.decode.mockResolvedValue({ data: new Uint8Array(fullBytes) })
+    const [large] = await read({ kind: "full", ids: [ids[0]] })
+    expect(Buffer.from(large.url!.split(",")[1], "base64")).toHaveLength(fullBytes)
+    expect(files[1].attachment!.previewImageBytes![4]).toBe(fullBytes)
+    expect(fixture.decode).toHaveBeenLastCalledWith("preview.png", expect.any(ArrayBuffer),
+      { thumbnail: false, maxBytes: 2 * 1024 * 1024 })
+    files[1].attachment!.previewImageBytes = Array(20).fill(2 * 1024 * 1024)
+    await expect(read({ kind: "full", ids: [ids[0]] })).rejects.toThrow("合计")
+    expect(remember).toHaveBeenCalledOnce()
+    for (const query of [
+      { kind: "full", ids }, { kind: "thumbnail", ids: [...ids, manifest[0].id] },
+      { kind: "thumbnail", ids: [ids[0], ids[0]] }, { kind: "full", ids: ["foreign/0"] }
+    ] as const) {
+      await expect(read({ ...query, ids: [...query.ids] })).rejects.toThrow()
+    }
+    const revoked = vi.fn().mockReturnValueOnce(files).mockReturnValue([])
+    await expect(previewBotFigures(revoked, { kind: "full", ids: [ids[0]] }, remember)).rejects.toThrow("授权已变更")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it("opens only the selected original in a 256-image message and rechecks manifest authority", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bot-preview-many-"))
+  fixture.path = join(root, "original")
+  try {
+    writeFileSync(fixture.path, Buffer.from([1]))
+    const files = Array.from({ length: 256 }, (_, i) => ({
+      id: "img-" + i, blockHash: "selected", attachment: { mimeType: "image/png" },
+      file: { filename: "photo-" + i + ".png", size: 1 }
+    })) as BotInputFile[]
+    const manifest = await previewBotFigures(() => files, { kind: "manifest" }, vi.fn())
+    expect(inputFileSnapshot).toHaveBeenCalledTimes(256)
+    expect(fixture.close).not.toHaveBeenCalled()
+    vi.mocked(inputFileSnapshot).mockClear()
+    fixture.decode.mockResolvedValue({ data: Uint8Array.of(7) })
+    const [image] = await previewBotFigures(() => files, { kind: "thumbnail", ids: [manifest[193].id] }, vi.fn())
+    expect(image.available).toBe(true)
+    expect(inputFileSnapshot).toHaveBeenCalledExactlyOnceWith(files[193])
+    const revoked = vi.fn().mockReturnValueOnce(files).mockReturnValue([])
+    await expect(previewBotFigures(revoked, { kind: "manifest" }, vi.fn())).rejects.toThrow("授权已变更")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 it("shares a message preview budget across documents instead of resetting it per file", async () => {
   fixture.parse.mockResolvedValue({ documentImages: Array.from({ length: 7 }, (_, index) => ({
     index, extension: ".png", bytes: new ArrayBuffer(1)
@@ -52,6 +134,32 @@ it("shares a message preview budget across documents instead of resetting it per
   await expect(readBotMessageImages(files as never)).rejects.toThrow("图片预览合计超过客户端字节上限")
   expect(fixture.decode).toHaveBeenCalledTimes(12)
   expect(fixture.close).toHaveBeenCalledTimes(2)
+})
+
+it("allows a large single legacy selection when the other twenty small images fit the message", async () => {
+  const files = [1, 20].map((count, i) => ({ id: "doc-" + i, blockHash: "selected",
+    file: { filename: "report.docx", size: 1 }, attachment: { embeddedImageCount: count }
+  })) as BotInputFile[]
+  fixture.parse.mockImplementation(async (_source, _limit, key: string) => ({
+    documentImages: Array.from({ length: key.endsWith("doc-0") ? 1 : 20 }, (_, index) => ({
+      index, extension: ".png", bytes: new ArrayBuffer(1)
+    }))
+  }))
+  fixture.decode.mockResolvedValueOnce({ data: new Uint8Array(1_360_948) })
+    .mockResolvedValue({ data: new Uint8Array(70) })
+  const remember = vi.fn((file: BotInputFile, sizes: (number | null)[]) => { file.attachment!.previewImageBytes = sizes })
+  expect(await readBotMessageAttachmentImages(() => files, "doc-0", remember)).toHaveLength(1)
+  expect(inputFileSnapshot).toHaveBeenCalledExactlyOnceWith(files[0])
+  expect(fixture.decode).toHaveBeenCalledOnce()
+  expect(fixture.parse).toHaveBeenCalledOnce()
+  expect(files[0].attachment!.previewImageBytes).toEqual([1_360_948])
+  expect(await readBotMessageAttachmentImages(() => files, "doc-1", remember)).toHaveLength(20)
+  expect(files[1].attachment!.previewImageBytes).toEqual(Array(20).fill(70))
+  files[1].attachment!.previewImageBytes = Array(20).fill(2 * 1024 * 1024)
+  await expect(readBotMessageAttachmentImages(() => files, "doc-0", remember)).rejects.toThrow("合计")
+  const withdrawn = vi.fn().mockReturnValueOnce(files).mockReturnValue([])
+  await expect(readBotMessageAttachmentImages(withdrawn, "doc-0", remember)).rejects.toThrow("授权已变更")
+  expect(remember).toHaveBeenCalledTimes(2)
 })
 
 it("accepts the exact aggregate preview byte boundary across documents", async () => {

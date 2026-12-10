@@ -180,19 +180,30 @@ try {
     ({ url }) => {
       window.imageReads = []
       window.draftReads = []
-      window.readDraftPreview = async file => {
+      window.previewQueries = []
+      window.readDraftPreview = async (file, query) => {
         const id = file.botInputId ?? file.image?.id ?? file.embeddedImages[0].id
         window.draftReads.push(id)
         if (id === "second") return new Promise(resolve => {
-          window.finishDraftRead = filename => resolve([{ filename, url }])
+          window.finishDraftRead = () => resolve(query.ids.map(id => ({ id, url })))
         })
-        return [{ filename: file.filename, url }]
+        return query.ids.map(id => ({ id, url }))
       }
       window.api = {
         file: {
-          readMessageChatImages: async (request) => {
+          previewMessageFigures: async (request, query) => {
             window.imageReads.push(request)
-            return [{ filename: "project.png", url }]
+            window.previewQueries.push(query)
+            const doc = (parent, count) => Array.from({ length: count }, (_, i) => ({
+              parentAttachmentId: parent, group: "报告.docx", id: parent + "-" + i, figureIndex: i,
+              filename: "报告.docx · 图 " + (i + 1), available: i !== 2
+            }))
+            const manifest = [...doc("first", 1), { id: "photo", filename: "project.png", available: true },
+              ...doc("second", 20)]
+            if (location.search === "?dense" && query.kind === "manifest") return Array.from({ length: 256 },
+              (_, i) => ({ id: "single-" + i, filename: "photo-" + i, available: true }))
+            return query.kind === "manifest" ? manifest :
+              query.ids.map(id => ({ ...manifest.find(row => row.id === id), id, url }))
           }
         }
       }
@@ -213,7 +224,7 @@ try {
   await page.evaluate(() => new Promise(resolve =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
   await page.evaluate(() => window.finishDraftRead("current.png"))
-  await report.getByRole("button", { name: "预览图片 current.png", exact: true }).waitFor()
+  await report.getByRole("button", { name: "预览图片 报告.docx · 图片 1", exact: true }).waitFor()
   assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo", "second"])
   await toggle.click()
   assert.equal(await report.locator("img").count(), 0)
@@ -224,8 +235,15 @@ try {
   await toggle.click()
   await page.waitForFunction(() => window.draftReads.length === 4)
   await page.evaluate(() => window.finishDraftRead("fresh.png"))
-  await report.getByRole("button", { name: "预览图片 fresh.png", exact: true }).waitFor()
-  assert.equal(await page.getByRole("button", { name: "预览图片 stale.png" }).count(), 0)
+  await report.getByRole("button", { name: "预览图片 报告.docx · 图片 1", exact: true }).waitFor()
+  assert.equal(await report.locator("img").count(), 4)
+  await page.goto(origin + path + "?dense", { waitUntil: "domcontentloaded" })
+  await page.getByRole("button", { name: "预览图片 photo-0", exact: true }).waitFor()
+  const denseReads = () => page.evaluate(() => window.previewQueries.flatMap(query => query.ids ?? []))
+  assert.ok((await denseReads()).length < 128)
+  assert.equal((await denseReads()).includes("single-255"), false)
+  await page.getByTestId("message-image-gallery").locator(":scope > span").last().scrollIntoViewIfNeeded()
+  await page.getByRole("button", { name: "预览图片 photo-255", exact: true }).waitFor()
   for (const surface of ["default", "harness-project", "harness-feature-session"]) {
     console.log("Checking image preview for " + surface)
     await page.goto(origin + path + "?surface=" + surface, {
@@ -235,6 +253,24 @@ try {
     const conversation = page.locator("[data-surface]")
     await conversation.waitFor()
     await verifyPreview(page)
+    const queries = () => page.evaluate(() => window.previewQueries)
+    assert.deepEqual(await queries(), [{ kind: "manifest" }, { kind: "thumbnail", ids: ["photo"] }, { kind: "full", ids: ["photo"] }])
+    await page.getByRole("button", { name: /报告.docx.*含 20 张图/ }).click()
+    await page.getByText("报告.docx · 图 3（图片不可用）", { exact: true }).waitFor()
+    await page.getByRole("button", { name: "预览图片 报告.docx · 图 4" }).waitFor()
+    assert.deepEqual((await queries()).at(-1), { kind: "thumbnail", ids: ["second-0", "second-1", "second-3"] })
+    await page.getByRole("button", { name: "下一页" }).click()
+    await page.getByRole("button", { name: "预览图片 报告.docx · 图 5" }).click()
+    await page.getByRole("dialog").getByRole("img", { name: "报告.docx · 图 5" }).waitFor()
+    assert.deepEqual((await queries()).slice(-2), [
+      { kind: "thumbnail", ids: ["second-4", "second-5", "second-6", "second-7"] },
+      { kind: "full", ids: ["second-4"] }
+    ])
+    await page.keyboard.press("Escape")
+    await page.getByRole("button", { name: /报告.docx.*含 20 张图/ }).click()
+    await page.getByRole("button", { name: /报告.docx.*含 1 张图/ }).click()
+    await page.getByRole("button", { name: "预览图片 报告.docx · 图 1", exact: true }).waitFor()
+    assert.deepEqual((await queries()).at(-1), { kind: "thumbnail", ids: ["first-0"] })
     assert.equal(await conversation.getAttribute("data-workspace-images"), "true")
     assert.deepEqual(await page.evaluate(() => window.imageReads[0]), {
       threadId: "project-preview-thread",

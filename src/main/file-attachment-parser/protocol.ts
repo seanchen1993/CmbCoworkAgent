@@ -1,4 +1,5 @@
 import type { ParsedDocument } from "../file-parser"
+import type { DocumentPreviewPage } from "../document-attachment-images"
 import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
 
 export const FILE_ATTACHMENT_PARSE_CANCELLED = "FILE_ATTACHMENT_PARSE_CANCELLED"
@@ -27,7 +28,7 @@ export interface FileAttachmentParserRequest {
   requestId: number
   source: FileAttachmentParserSource
   maxLength?: number
-  includeImageBytes?: boolean
+  includeImageBytes?: boolean | DocumentPreviewPage
   cancellationBuffer: SharedArrayBuffer
 }
 

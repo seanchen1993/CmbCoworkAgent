@@ -23,7 +23,8 @@ export type HistoricalBotMessageOrigin = import("../../shared/bots/contracts").B
   imageSelection?: { botId: string; workId: string; ids: string[] }
 }
 type HistorySource = {
-  imageInput?(botId: string, workId: string, messageId: string, inputId: string): import("../../shared/bots/input-files").BotInputFile
+  rememberPreviewSizes?: import("./image-import").RememberPreviewSizes
+  imageInputs?(botId: string, workId: string, messageId: string): import("../../shared/bots/input-files").BotInputFile[]
   forkInputs?(threadId: string, ids: readonly string[]): ReadonlyMap<string, string | null>
   origins?(threadId: string, incarnation: ReturnType<typeof captureThreadIncarnation>, ids: readonly string[], row?: ThreadIncarnationRow): HistoricalBotMessageOrigin[]
   legacyRequests?(threadId: string, owners: readonly BotHistoryOwner[], ids: readonly string[]): readonly string[]
@@ -41,6 +42,11 @@ export function tracksBotInputPreparation(task: Pick<BotTask, "origin" | "mockSo
 
 /** Installed only by the existing Bot Host. This grants no execution or reading capability. */
 export function setBotHistoryInputSource(value: HistorySource | undefined): void { source = value }
+
+export const rememberHistoricalPreviewSizes: import("./image-import").RememberPreviewSizes = (file, sizes) => {
+  if (!source?.rememberPreviewSizes) throw new Error("消息附件授权已变更")
+  source.rememberPreviewSizes(file, sizes)
+}
 
 /** Reading ordinary history must not start the Bot Host or recover any tasks. */
 export function botHistoricalMessageReader(threadId: string, readRow: () => ThreadIncarnationRow | null | undefined) {
@@ -70,16 +76,19 @@ export function botHistoricalMessageReader(threadId: string, readRow: () => Thre
   }
 }
 
-/** Resolve the original desktop work receipt again when the UI actually requests its pixels. */
-export function historicalMessageImageInputs(threadId: string, row: ThreadIncarnationRow, messageId: string) {
-  const history = source
-  if (!history?.origins || !history.imageInput) return []
-  const readInput = history.imageInput
-  const entries = history.origins(threadId, captureThreadIncarnation(row), [messageId], row)
+export function historicalMessageImageSelection(threadId: string, row: ThreadIncarnationRow, messageId: string) {
+  if (!source?.origins || !source.imageInputs) return
+  const entries = source.origins(threadId, captureThreadIncarnation(row), [messageId], row)
   const matches = entries.filter(entry => entry.requestId === messageId && entry.imageSelection)
-  const selected = matches[0]?.imageSelection
-  if (matches.length !== 1 || !selected) return []
-  return selected.ids.map(id => readInput(selected.botId, selected.workId, messageId, id))
+  return matches.length === 1 ? matches[0].imageSelection : undefined
+}
+
+/** Resolve the original work and its ordered receipt again before releasing preview pixels. */
+export function historicalMessageImageInputs(threadId: string, row: ThreadIncarnationRow, messageId: string) {
+  const selected = historicalMessageImageSelection(threadId, row, messageId)
+  if (!selected || !source?.imageInputs) return []
+  const authorized = new Set(selected.ids)
+  return source.imageInputs(selected.botId, selected.workId, messageId).filter(file => authorized.has(file.id))
 }
 
 export const BOT_FORK_DELIVERY_BOUNDARY = "cmb_bot_fork_delivery_boundary"

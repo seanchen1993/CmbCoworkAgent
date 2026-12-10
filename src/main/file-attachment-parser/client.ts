@@ -1,5 +1,6 @@
 import type { Worker } from "node:worker_threads"
 import type { ParsedDocument } from "../file-parser"
+import type { DocumentPreviewPage } from "../document-attachment-images"
 import {
   FILE_ATTACHMENT_PARSE_CANCELLED,
   isBoundedParseResponse,
@@ -116,7 +117,7 @@ export class FileAttachmentParserClient {
     source: FileAttachmentParserSource,
     maxLength: number | undefined,
     latestKey: string,
-    includeImageBytes = false
+    includeImageBytes: boolean | DocumentPreviewPage = false
   ): Promise<ParsedDocument> {
     if (this.closing) throw cancelledError("File attachment parser is closing")
     const requestId = this.nextRequestId++

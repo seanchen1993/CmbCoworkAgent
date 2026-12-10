@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { Worker, type WorkerOptions } from "node:worker_threads"
@@ -22,6 +22,9 @@ const fixture = vi.hoisted(() => ({
   dataRoot: vi.fn(() => "/test-data"),
   retainImageSelection: vi.fn(),
   groupMessageImageInputs: vi.fn(),
+  desktopMessagePreviewInputs: vi.fn(),
+  rememberPreviewSizes: vi.fn(),
+  desktopAttachmentPreviewInput: vi.fn(),
   getBot: vi.fn(),
   getGroupMember: vi.fn(),
   getGroup: vi.fn(),
@@ -177,6 +180,16 @@ beforeEach(() => {
   })
 })
 
+it("preserves empty previews for authorized text-only files in old mixed messages", async () => {
+  fixture.desktopAttachmentPreviewInput.mockReturnValue({ id: "input-a", file: { filename: "a.txt", size: 12 } })
+  const read = (id: string) => register()("read-attachment-images", "bot", id, undefined, undefined, "sent")
+  expect(await read("input-a")).toEqual([])
+  expect(fixture.desktopAttachmentPreviewInput).toHaveBeenCalledWith("bot", "input-a", undefined, undefined, "sent")
+  expect(fixture.desktopMessagePreviewInputs).not.toHaveBeenCalled()
+  fixture.desktopAttachmentPreviewInput.mockImplementation(() => { throw Error("foreign") })
+  await expect(read("foreign")).rejects.toThrow("foreign")
+})
+
 it("checks the desktop window and revalidates group ownership before returning message pixels", async () => {
   const bytes = Buffer.from(await pngBytes())
   const digest = createHash("sha256").update(bytes).digest("hex")
@@ -186,8 +199,11 @@ it("checks the desktop window and revalidates group ownership before returning m
   const receipt = { id: "input-1", file, attachment: file, blockHash: "selected" }
   fixture.groupMessageImageInputs.mockReturnValue([receipt])
   fixture.stableRead.mockResolvedValue(bytes)
-  for (const source of ["subframe", "secondary"] as const)
+  for (const source of ["subframe", "secondary"] as const) {
     await expect(register(source)("read-group-message-images", "g", "msg")).rejects.toThrow()
+    await expect(register(source)("preview-figures", { kind: "group-message", groupId: "g", messageId: "msg" },
+      { kind: "manifest" })).rejects.toThrow()
+  }
   expect(fixture.groupMessageImageInputs).not.toHaveBeenCalled()
   const invoke = register()
   await expect(invoke("read-group-message-images", "g", "msg")).resolves.toEqual([
@@ -196,6 +212,39 @@ it("checks the desktop window and revalidates group ownership before returning m
   expect(fixture.groupMessageImageInputs).toHaveBeenCalledWith("g", "msg")
   fixture.groupMessageImageInputs.mockReturnValueOnce([receipt]).mockReturnValueOnce([])
   await expect(invoke("read-group-message-images", "g", "msg")).rejects.toThrow("已变更")
+})
+
+it("keeps full photo detail among 255 tiny document figures and learns the legacy receipt size", async () => {
+  const root = await mkdtemp(join(tmpdir(), "bot-full-detail-"))
+  try {
+    const width = 1240
+    const png = await sharp(randomBytes(width * width * 3), { raw: { width, height: width, channels: 3 } }).png().toBuffer()
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(png).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, "photo.png")
+    await writeFile(path, png)
+    const file = { filename: "photo.png", filePath: path, mimeType: "image/png", size: png.length }
+    const photo = { id: "photo", file, attachment: file, blockHash: "selected" }
+    const doc = { id: "doc", file: { filename: "report.docx", filePath: join(dir, "report.docx"), size: 1000 },
+      attachment: { embeddedImageCount: 255, previewImageBytes: Array(255).fill(74) }, blockHash: "selected" }
+    fixture.groupMessageImageInputs.mockReturnValue([photo, doc])
+    fixture.stableRead.mockResolvedValue(png)
+    const [preview] = await register()("preview-figures", { kind: "group-message", groupId: "g", messageId: "msg" },
+      { kind: "full", ids: ["photo/0"] }) as { url: string }[]
+    const bytes = Buffer.from(preview.url.split(",")[1], "base64")
+    const metadata = await sharp(bytes).metadata()
+    expect([metadata.width, metadata.height]).toEqual([width, width])
+    expect(bytes.length).toBeGreaterThan(1024 * 1024)
+    expect(fixture.rememberPreviewSizes).toHaveBeenCalledWith(photo, [bytes.length])
+    fixture.desktopAttachmentPreviewInput.mockReturnValue(photo)
+    fixture.desktopMessagePreviewInputs.mockReturnValue([photo, doc])
+    fixture.stableRead.mockClear()
+    const [legacy] = await register()("read-attachment-images", "bot", "photo", undefined, undefined, "sent") as
+      { filename: string; url: string }[]
+    expect(legacy).toEqual({ filename: "photo.png", url: preview.url })
+    expect(fixture.stableRead).toHaveBeenCalledOnce()
+    expect(fixture.parse).not.toHaveBeenCalled()
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 it("queues history reads before opening snapshots without taking an image send slot", async () => {

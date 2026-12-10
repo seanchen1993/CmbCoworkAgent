@@ -2357,6 +2357,10 @@ const api = {
   file: {
     readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
+    previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
+      ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
+    previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) =>
+      ipcRenderer.invoke("workspace:previewDraftFigures", request, query),
     readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>
       ipcRenderer.invoke("workspace:readMessageChatImages", request),
     updateImageOwners: (request: ChatImageOwnerRequest): Promise<void> =>

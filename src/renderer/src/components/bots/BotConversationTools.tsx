@@ -236,17 +236,15 @@ export function BotConversationTools({
     [client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
   )
   const presentUserImages = useCallback((message: Message) => {
-    const read = client.readAttachmentImages
+    const read = client.previewFigures
     if (!read || !threadId || groupId || imConversationId) return null
     const origin = taskByMessage.get(message.id)?.origin
     if (origin?.kind !== "user" || origin.imageAdmission === "withdrawn") return null
-    // Older send receipts carry all selected IDs. The reader returns [] for text-only files.
     const ids = origin.visualInputFileIds ?? origin.inputFileIds
-    return ids?.map(id => {
-      const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, id])
-      return <MessageImageGallery key={key} sourceKey={key}
-        read={() => read.call(client, botId, id, undefined, desktopWorkId, message.id)} />
-    })
+    if (!ids?.length) return null
+    const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
+    return <MessageImageGallery key={key} sourceKey={key}
+      read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} />
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
   const presentUserText = useCallback(
     (message: Message, text: string) => {

@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto"
 import { lstatSync } from "node:fs"
-import { copyFile, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises"
-import { basename, join } from "node:path"
-import { decodeChatImage } from "./chat-image-decoder"
+import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises"
+import { basename, dirname, join } from "node:path"
+import { decodeChatImage, decodePreviewImage } from "./chat-image-decoder"
+import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "./attachment-preview"
+import type { PreviewFigure, PreviewPixels, PreviewQuery } from "../shared/attachment-preview"
 import { createModelImageBlock } from "./models/image-request"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
 import { getDb, getThreadCore } from "./db"
@@ -90,7 +92,7 @@ Promise<FileAttachment> {
         throw error
       }
     }
-    const image: ChatImageRef = { id, filename: basename(name), ...result }
+    const image: ChatImageRef = { id, filename: basename(name), width: result.width, height: result.height }
     return { image, filename: image.filename, filePath: "", content: "",
       size, mimeType: "image/webp", truncated: false }
   } finally {
@@ -106,9 +108,13 @@ export async function readChatImage(threadId: string, id: string) {
 
 /** Read trusted local size, including legacy receipts without image metadata. */
 export function getChatImageSize(threadId: string, id: string): number | undefined {
+  try { return imageSizeInScope(scope(threadId), id) } catch { return undefined }
+}
+
+function imageSizeInScope(root: string, id: string): number | undefined {
   if (typeof id !== "string" || !validId.test(id)) return undefined
   try {
-    const info = lstatSync(join(scope(threadId), id + ".webp"))
+    const info = lstatSync(join(root, id + ".webp"))
     if (info.isFile() && !info.isSymbolicLink() && info.size >= 12 &&
         info.size <= MAX_STAGED_CHAT_IMAGE_BYTES) return info.size
   } catch { /* A missing historical image is represented as unavailable by the planner. */ }
@@ -126,17 +132,96 @@ export async function readDraftChatImage(threadId: string, id: string, assertCur
   return url
 }
 
-async function readPreviewImage(threadId: string, id: string): Promise<string> {
+async function readPreviewImage(threadId: string, id: string, thumbnail = false): Promise<string> {
   if (typeof id !== "string" || !validId.test(id)) throw new Error("图片引用无效")
-  const root = scope(threadId)
-  const opened = await openStableFileHandle(root, join(root, id + ".webp"))
+  const threadDirectory = basename(scope(threadId))
+  const imageRoot = join(await realpath(getCmbCoworkAgentDataRoot()), "chat-images")
+  const anchor = await lstat(imageRoot, { bigint: true })
+  const root = join(imageRoot, threadDirectory)
+  const opened = await openStableFileHandle(root, join(root, id + ".webp"), {
+    pinnedDirectory: { path: imageRoot, subpath: threadDirectory, device: anchor.dev, inode: anchor.ino },
+    rejectLeafSymlink: true
+  })
   try {
     const data = await readStableFileHandleBounded(opened, MAX_STAGED_CHAT_IMAGE_BYTES)
     if (!isStagedChatImage(data, data.length)) throw new Error("图片内容无效或超过预算")
+    if (thumbnail) {
+      const result = await decodePreviewImage("preview.webp", Uint8Array.from(data).buffer,
+        { thumbnail: true, maxBytes: 64 * 1024 })
+      if (!result.data) throw new Error("缩略图不可用")
+      return "data:image/webp;base64," + Buffer.from(result.data).toString("base64")
+    }
     return "data:image/webp;base64," + data.toString("base64")
   } finally {
-    await opened.handle.close()
+    await opened.close()
   }
+}
+
+export async function previewDraftFigures(threadId: string, query: PreviewPixels, assertCurrent: () => void) {
+  validatePreviewQuery(query)
+  if ((query.kind !== "thumbnail" && query.kind !== "full") || query.ids.some(id => !validId.test(id)))
+    throw new Error("无效的草稿图片分页")
+  return withPreviewRead(async () => {
+    const selected = query.ids.map(id => ({ id, filename: "", available: true }))
+    const check = () => {
+      assertCurrent()
+      for (const { id } of selected) assertImageInputOwner(threadId, id)
+    }
+    check()
+    const results = await readSelectedFigures(threadId, selected, query.kind === "thumbnail")
+    check()
+    return results
+  })
+}
+
+async function readSelectedFigures(threadId: string, selected: PreviewFigure[], thumbnail: boolean) {
+  const results: PreviewFigure[] = []
+  for (const item of selected) {
+    if (item.available) {
+      try {
+        results.push({ ...item, url: await readPreviewImage(threadId, item.id, thumbnail) })
+        continue
+      } catch { /* Keep the figure at its original position when a file disappears. */ }
+    }
+    results.push({ ...item, available: false })
+  }
+  return results
+}
+
+export async function previewMessageFigures(threadId: string, messageId: string, query: PreviewQuery,
+  assertCurrent: () => void) {
+  validatePreviewQuery(query)
+  const authorized = () => {
+    assertCurrent()
+    const receipt = boundChatImageReceipt(threadId, messageId)
+    if (!receipt || receipt.source === "bot") return []
+    if (receipt.images.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("预览图片数量超过上限")
+    return [...receipt.images].sort((a, b) => a.slot - b.slot).map(ref => {
+      const { id, filename, group, parentAttachmentId, figureIndex } = ref
+      return { id, filename, group, parentAttachmentId, figureIndex, available: true }
+    })
+  }
+  const manifest = (refs: PreviewFigure[]): PreviewFigure[] => {
+    let total = 0
+    const root = scope(threadId)
+    const readable = [dirname(root), root].every(path => lstatSync(path, { throwIfNoEntry: false })?.isDirectory())
+    return refs.map(ref => {
+      const size = readable ? imageSizeInScope(root, ref.id) : undefined
+      total += size ?? 0
+      if (total > MAX_MODEL_REQUEST_IMAGE_BYTES) throw new Error("图片预览总大小超过客户端资源上限")
+      return { ...ref, available: size !== undefined }
+    })
+  }
+  if (query.kind === "manifest") return manifest(authorized())
+  return withPreviewRead(async () => {
+    const before = authorized()
+    // All 256 thumbnails together fit in 16 MiB. Only a full-size read needs the sum of the originals.
+    const thumbnail = query.kind === "thumbnail"
+    const selected = selectPreviewFigures(thumbnail ? before : manifest(before), query)
+    const results = await readSelectedFigures(threadId, selected, thumbnail)
+    if (JSON.stringify(before) !== JSON.stringify(authorized())) throw new Error("图片消息已变更")
+    return results
+  })
 }
 
 /** Only the approved receipt binds stored pixels to a sent user message. */
@@ -195,7 +280,12 @@ export async function approveChatImages(threadId: string, initial: string, prepa
     if (initial.split(marker).length !== 2 || prepared.split(marker).length !== 2) continue
     if (!(await stat(join(root, image.id + ".webp"))).isFile()) throw new Error("图片已失效，请重新添加")
     assertImageInputOwner(threadId, image.id, messageId)
-    approved.push({ id: image.id, slot: image.slot, filename: image.filename, group: image.group })
+    const group = typeof image.group === "string" && image.group.length <= 512 ? image.group : undefined
+    const hasParent = group && typeof image.parentAttachmentId === "string" &&
+      validId.test(image.parentAttachmentId) && Number.isInteger(image.figureIndex) &&
+      image.figureIndex! >= 0 && image.figureIndex! < MAX_CHAT_IMAGE_REFERENCES
+    approved.push({ id: image.id, slot: image.slot, filename: image.filename, group,
+      ...(hasParent ? { parentAttachmentId: image.parentAttachmentId, figureIndex: image.figureIndex } : {}) })
   }
   return approved
 }

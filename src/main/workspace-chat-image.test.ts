@@ -86,7 +86,7 @@ describe("ordinary workspace image attachment", () => {
           mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
           size: 3,
           truncated: false,
-          documentImages: [{ index: 0, extension: ".png", bytes: new ArrayBuffer(3) }]
+          documentImages: [{ index: 0, sourceIndex: 0, extension: ".png", bytes: new ArrayBuffer(3) }]
         },
         scope
       )

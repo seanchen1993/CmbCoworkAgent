@@ -1,7 +1,9 @@
-import { BotImageImportBatch, readBotAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
+import { BotImageImportBatch, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
+import type { BotPreviewScope, PreviewQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
-import { botImageMime } from "../../shared/bots/input-files"
+import { botImageMime, botInputImageCount } from "../../shared/bots/input-files"
+
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { isSupportedFile } from "../file-parser"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
@@ -94,7 +96,7 @@ function hasLegacyParserCopyLimit(filename: string): boolean {
 }
 
 type AttachmentText = Pick<FileAttachment, "content" | "mimeType" | "truncated" |
-  "embeddedImageCount" | "visualNotice">
+  "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice">
 
 function visualOnlyBudgetError() {
   return new BotError("INVALID_INPUT", "附件正文字数已达上限，可添加图片或含图文档。")
@@ -145,17 +147,20 @@ async function retainedAttachment(input: {
         : await client.parse(source, budget, lane)
       if (discoverVisual && (document.embeddedImageCount ?? 0) !== (documentImages?.length ?? 0))
         throw new Error("文档内嵌图片读取不完整，请重新添加。")
+      const previewImageBytes: number[] = []
       if (documentImages?.length) {
         input.assertVisualInput?.()
         for (const image of documentImages) {
           try {
-            await decodeChatImage("embedded" + image.extension, image.bytes)
+            const decoded = await decodeChatImage("embedded" + image.extension, image.bytes)
+            previewImageBytes.push(decoded.normalizedBytes)
           } catch (cause) {
             throw new Error(input.filename + " 的内嵌图片无法解码，请检查原文件后重新添加。", { cause })
           }
         }
       }
-      parsed = document
+      parsed = documentImages?.length ? { ...document,
+        embeddedImageSources: documentImages.map(image => image.sourceIndex), previewImageBytes } : document
     }
     attachment = {
       ...parsed,
@@ -700,6 +705,22 @@ export function registerBotFileHandlers(
       return images
     })
   }
+  ipcMain.handle("bots:files:preview-figures", (event, hostId, scope: BotPreviewScope, query: PreviewQuery) => {
+    imageWindow(event)
+    return previewBotFigures(() => {
+      imageWindow(event)
+      const host = hostFor(hostId)
+      if (scope?.kind === "group-message")
+        return host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId))
+      const work = scope?.workId === undefined ? undefined : botIdentifier(scope.workId)
+      if (scope?.kind === "message")
+        return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work)
+      if (scope?.kind !== "draft") throw new BotError("INVALID_INPUT", "无效的附件预览来源")
+      const group = scope.groupId === undefined ? undefined : botIdentifier(scope.groupId)
+      if (group && work) throw new BotError("INVALID_INPUT", "工作与群会话不能混用")
+      return [host.desktopAttachmentPreviewInput(botIdentifier(scope.botId), botIdentifier(scope.inputId), group, work)]
+    }, query, (file, sizes) => hostFor(hostId).rememberPreviewSizes(file, sizes))
+  })
   ipcMain.handle("bots:files:read-group-message-images", async (
     event, hostId: unknown, group: unknown, message: unknown
   ) => readImagePreview(event, async () => {
@@ -726,8 +747,15 @@ export function registerBotFileHandlers(
     if (group && message) throw new BotError("INVALID_INPUT", "请通过群消息预览群图片")
     const lookup = () => host.desktopAttachmentPreviewInput(bot, inputId, group, work, message)
     const file = lookup()
+    if (message) {
+      if (!botInputImageCount(file)) return []
+      return readBotMessageAttachmentImages(() => {
+        imageWindow(event)
+        return host.desktopMessagePreviewInputs(bot, message, work)
+      }, inputId, (original, sizes) => host.rememberPreviewSizes(original, sizes))
+    }
     const images = await readBotAttachmentImages(file, "bot-attachment-preview:" + inputId)
-    if (lookup().file.filePath !== file.file.filePath)
+    if (JSON.stringify(lookup()) !== JSON.stringify(file))
       throw new BotError("CONFLICT", "附件已变更，请重新添加")
     return images
   }))

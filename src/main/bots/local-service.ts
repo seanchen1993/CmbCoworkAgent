@@ -394,7 +394,8 @@ export function getLocalBotHost(): LocalBotHost {
     setWorkConversationLookup((threadId) => host?.conversationLinks.forThread(threadId) ?? null)
     setBotHistoryInputSource({
       forkInputs: readForkInputProjections,
-      imageInput: (bot, work, message, id) => getLocalBotHost().desktopAttachmentPreviewInput(bot, id, undefined, work, message),
+      rememberPreviewSizes: (file, sizes) => getLocalBotHost().rememberPreviewSizes(file, sizes),
+      imageInputs: (bot, work, message) => getLocalBotHost().desktopMessagePreviewInputs(bot, message, work),
       legacyRequests: (...args) => host?.legacyHistoryRequests(...args) ?? [],
       origins: (threadId, incarnation, ids, row) => host?.historicalMessageOrigins(threadId, incarnation, ids, true, row) ?? [],
       works: threadId => host?.desktopDeliveryWorks(threadId) ?? [],

@@ -1,6 +1,7 @@
 import { MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
+import { DocumentImages } from "./document-attachment-images"
 import { encode } from "iconv-lite"
 import AdmZip from "adm-zip"
 import {
@@ -135,6 +136,51 @@ describe("document visuals", () => {
     expect(parsed.documentImages?.map(item => Buffer.from(item.bytes))).toEqual([image, image])
     expect(await parseFileBytes("report.docx", input)).toMatchObject({ embeddedImageCount: 2 })
     expect((await parseFileBytes("report.docx", input)).documentImages).toBeUndefined()
+    const page = await parseFileBytes("report.docx", input, undefined, { indices: [1], count: 2 })
+    expect(page.embeddedImageCount).toBe(2)
+    expect(page.documentImages?.map(item => item.index)).toEqual([1])
+  })
+
+  it("retains Word MIME admission and the accepted ordinal in legacy Bot receipts", async () => {
+    const second = Buffer.concat([image, Buffer.from([7])])
+    const zip = new AdmZip(visualDocx([image, second]))
+    const types = "[Content_Types].xml"
+    zip.updateFile(types, Buffer.from(zip.readAsText(types).replace("</Types>",
+      '<Override PartName="/word/media/p0.png" ContentType="image/PNG"/></Types>')))
+    const doc = buffer(zip.toBuffer())
+    const parsed = await parseFileBytes("case.docx", doc, undefined, true)
+    expect(parsed.content).toMatch(/Row 1【图片未读取：图片格式不支持】[\s\S]*Row 2【图 1】/)
+    expect(parsed.embeddedImageCount).toBe(1)
+    expect(Buffer.from(parsed.documentImages![0].bytes)).toEqual(second)
+    const preview = await parseFileBytes("case.docx", doc, 1, { count: 1, indices: [0] })
+    expect(Buffer.from(preview.documentImages![0].bytes)).toEqual(second)
+  })
+
+  it("opens only selected image payloads, including after an omission in a retained document", async () => {
+    const source = Array.from({ length: 20 }, (_, i) => Buffer.concat([image, Buffer.from([i])]))
+    const doc = buffer(visualDocx([null, ...source]))
+    const imported = await parseFileBytes("report.docx", doc, undefined, true)
+    const sources = imported.documentImages!.map(item => item.sourceIndex)
+    const original = DocumentImages.prototype.addAsync
+    const loads = vi.fn()
+    const spy = vi.spyOn(DocumentImages.prototype, "addAsync").mockImplementation(function (this: DocumentImages, mime, read) {
+      return original.call(this, mime, () => { loads(); return read() })
+    })
+    try {
+      for (const indices of [[4, 5, 6, 7], [18]]) {
+        loads.mockClear()
+        const result = await parseFileBytes("report.docx", doc, 1, { sources, count: 20, indices })
+        expect(result.documentImages!.map(item => Buffer.from(item.bytes))).toEqual(indices.map(i => source[i]))
+        expect(loads).toHaveBeenCalledTimes(indices.length)
+      }
+      // Historic receipts lack source ordinals. Reconstruct omissions once and reuse only the index.
+      const old = { count: 20, indices: [3] }
+      expect((await parseFileBytes("report.docx", doc, 1, old)).documentImages![0].index).toBe(3)
+      loads.mockClear()
+      const restored = await parseFileBytes("report.docx", doc, 1, old)
+      expect(Buffer.from(restored.documentImages![0].bytes)).toEqual(source[3])
+      expect(loads).toHaveBeenCalledOnce()
+    } finally { spy.mockRestore() }
   })
 
   it("accepts image-only documents, labels omissions, and reports corrupted relationships", async () => {

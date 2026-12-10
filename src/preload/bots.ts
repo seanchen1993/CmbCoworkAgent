@@ -146,6 +146,7 @@ export const localBotsApi: BotClient = {
       groupId,
       workId
     ),
+  previewFigures: (scope, query) => ipcRenderer.invoke("bots:files:preview-figures", LOCAL_BOT_HOST_ID, scope, query),
   readGroupMessageImages: (groupId, messageId) =>
     ipcRenderer.invoke("bots:files:read-group-message-images", LOCAL_BOT_HOST_ID, groupId, messageId),
   readAttachmentImages: (botId, inputId, groupId, workId, messageId) =>

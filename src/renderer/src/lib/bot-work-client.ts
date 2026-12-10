@@ -86,6 +86,15 @@ export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
       owner(botId, groupId)
       return client.attachFileBytes(botId, files, maxChars, undefined, work.id)
     },
+    ...(client.previewFigures ? {
+      previewFigures: (scope: import("../../../shared/attachment-preview").BotPreviewScope,
+        query: import("../../../shared/attachment-preview").PreviewQuery) => {
+        if (scope.kind === "group-message" || (scope.workId !== undefined && scope.workId !== work.id))
+          throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+        owner(scope.botId, scope.kind === "draft" ? scope.groupId : undefined)
+        return client.previewFigures!({ ...scope, workId: work.id }, query)
+      }
+    } : {}),
     ...(client.readAttachmentImages ? {
       readAttachmentImages: (botId: string, inputId: string, groupId?: string, requestedWorkId?: string, messageId?: string) => {
         owner(botId, groupId)

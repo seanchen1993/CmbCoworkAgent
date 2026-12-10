@@ -39,6 +39,34 @@ it("keeps a visual document's exhausted text budget when it moves to a work snap
   expect(projected).toMatchObject({ filePath: "work-snapshot.docx", content: "", embeddedImageCount: 1 })
 })
 
+it("loads each ordered Bot or group receipt list in one query and rejects mixed owners", () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  try {
+    const store = new BotStore(db)
+    const def = { instructions: "", color: "#123456", modelRef: null }
+    const a = store.create({ ...def, name: "A" }), b = store.create({ ...def, name: "B" })
+    const group = store.saveGroup({ name: "Review", memberIds: [a.id] })
+    const other = store.saveGroup({ name: "Other", memberIds: [b.id] })
+    const ids = Array.from({ length: 256 }, (_, i) =>
+      store.retainInputFile(a.id, png, "/file-" + i).botInputId!).reverse()
+    const groupIds = [0, 1, 2].map(i => store.retainGroupImage(group.id, png, "/file-" + i).botInputId!).reverse()
+    const foreign = store.retainInputFile(b.id, png, "/foreign").botInputId!
+    const foreignGroup = store.retainGroupImage(other.id, png, "/foreign").botInputId!
+    const queries = vi.spyOn(db, "prepare")
+    expect(store.desktopDraftInputFiles(ids).map(file => file.id)).toEqual(ids)
+    expect(queries).toHaveBeenCalledTimes(1)
+    queries.mockClear()
+    expect(store.groupImageInputs(group.id, groupIds).map(file => file.id)).toEqual(groupIds)
+    expect(queries).toHaveBeenCalledTimes(1)
+    expect(() => store.inputFiles(a.id, [ids[1], foreign])).toThrow("不属于当前 Bot")
+    expect(() => store.groupImageInputs(group.id, [groupIds[0], foreignGroup])).toThrow("不属于当前群聊")
+    db.run("DELETE FROM bot_input_files WHERE id=?", [ids[1]])
+    expect(() => store.desktopDraftInputFiles(ids)).toThrow("已不可用")
+  } finally {
+    db.close()
+  }
+})
+
 it("freezes group images by source group, request and selected member", () => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   try {
@@ -68,6 +96,10 @@ it("freezes group images by source group, request and selected member", () => {
     expect(store.sendGroup(req)).toBe(true)
     expect(store.groupMessages(group.id)[0]).toMatchObject({ text: "📎 diagram.png", hasInputImages: true })
     expect(store.groupMessageImageInputs(group.id, req.requestId).map(file => file.id)).toEqual([first.botInputId])
+    const [selected] = store.groupMessageImageInputs(group.id, req.requestId)
+    store.rememberPreviewSizes(selected, [137])
+    expect(store.groupMessageImageInputs(group.id, req.requestId)[0].attachment?.previewImageBytes).toEqual([137])
+    expect(() => store.rememberPreviewSizes({ ...selected, botId: other.id }, [1])).toThrow()
     expect(store.groupMessageImageInputs(other.id, req.requestId)).toEqual([])
     expect(store.groupMessageImageInputs(group.id, first.botInputId!)).toEqual([])
     expect(store.sendGroup(req, deny)).toBe(false)
@@ -106,6 +138,10 @@ it("stages only the uniquely approved version and checks the same bytes it gives
     const body = buildAttachmentMessageParts([selected]).attachmentModelBlocks
     const task = store.enqueue({ botId: bot.id, requestId: "image", message: body, inputFileIds: [file.id] })
     expect(store.desktopMessageImageInput(bot.id, file.id, "image").id).toBe(file.id)
+    expect(store.desktopMessageImageInputs(bot.id, "image").map(item => item.id)).toEqual([file.id])
+    store.rememberPreviewSizes(file, [170])
+    expect(store.desktopMessageImageInputs(bot.id, "image")[0].attachment?.previewImageBytes).toEqual([170])
+    expect(() => store.desktopMessageImageInputs(bot.id, "other-message")).toThrow()
     expect(() => store.desktopMessageImageInput(bot.id, file.id, "other-message")).toThrow()
     expect(store.messageOrigins(bot.id, ["image"])[0].origin).toMatchObject({ visualInputFileIds: [file.id] })
     const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer) => {

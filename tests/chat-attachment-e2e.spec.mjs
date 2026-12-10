@@ -7,6 +7,9 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { _electron } from "playwright"
 import sharp from "sharp"
+import { require as requireTypeScript } from "tsx/cjs/api"
+const { submittedAttachmentImages } = requireTypeScript("../src/shared/file-attachment.ts", import.meta.url)
+const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachment-message-parts.ts", import.meta.url)
 
 import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.mjs"
 const root = resolve(import.meta.dirname, "..")
@@ -27,6 +30,20 @@ env.NO_PROXY = "localhost,127.0.0.1"
 const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
 let app
 try {
+  const pluginDir = join(profile, "image-project-adapter")
+  const adapter = { id: "image-e2e", name: "Image fixture", version: "1.0.0", type: "plugin" }
+  await mkdir(join(pluginDir, "board_core"), { recursive: true })
+  await writeFile(join(pluginDir, "board_core", "board_config.json"), JSON.stringify({
+    apiVersion: 1, inspectCommands: { [process.platform]: { system_prompt_inject: "Attachment preview fixture." } }
+  }))
+  await writeFile(join(env.CMB_COWORK_AGENT_HOME, "plugins.json"),
+    JSON.stringify([{ ...adapter, path: pluginDir, enabled: true, skillCount: 0, mcpServerCount: 0 }]))
+  const projects = ["image-regression", "feature-image-regression"].map(projectId => ({
+    projectId, name: projectId, projectCode: projectId, projectDir: projectId, workspacePath: profile,
+    lifecycle: { status: "active", createAt: new Date().toISOString() }, "harness-adapter": adapter
+  }))
+  for (const project of projects) await mkdir(join(profile, project.projectDir))
+  await writeFile(join(env.CMB_COWORK_AGENT_HOME, "harness-board-projects.json"), JSON.stringify({ version: 1, projects }))
   app = await _electron.launch({
     executablePath: packaged || (process.platform === "win32"
       ? join(root, "tests/support/electron-launcher.cmd") : env.CMB_E2E_ELECTRON_BIN),
@@ -137,8 +154,8 @@ try {
   assert.match(highResolutionResult.rejected.error, /1600 万像素/)
   console.log("HTML, DOCX, XLSX, PNG, workspace mentions, image validation and queue ownership passed through Electron IPC")
   await verifyBotAttachmentPreviews(page, bytes, docx)
-  await verifySentImageHistory(page, profile, bytes)
   await verifyFeatureImageAttachments(page, profile, bytes, docx)
+  await verifySentImageHistory(page, profile, bytes)
   await verifyImageSendPresentation(app, page, result.threadId, profile, bytes)
   await verifyBotDraftComposerPreview(page, bytes)
   console.log("Attachment previews, image send, cancellation, reload, stop and workspace recovery passed")
@@ -233,7 +250,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const api = window.api
       await api.models.setCustomConfig({ id: "image-history", name: "Image history", baseUrl,
         model: "image-history", apiKey: "fixture", maxTokens: 64000, maxOutputTokens: 2048,
-        inputModalities: ["text", "image"] })
+        inputModalities: ["text", "image"], imageInputLimits: { estimatedTokensPerImage: 128 } })
       const model = "custom:image-history"
       await api.models.setDefault(model)
       await api.routing.setMode("pinned")
@@ -265,13 +282,53 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const docQuestion = "Compare the figures in this report."
     const docName = "illustrated-report.docx"
     const other = await sharp({ create: { width: 5, height: 8, channels: 3, background: "red" } }).png().toBuffer()
-    await submitDocumentImage(page, composer, composer, docName, visualDocx([bytes, other, bytes, other]), docQuestion, 4)
+    const files = [
+      { name: "text-only.html", data: Array.from(new TextEncoder().encode("<p>zero figures</p>")) },
+      { name: docName, data: Array.from(visualDocx([other])) },
+      { name: "independent.png", data: Array.from(bytes) },
+      { name: docName, data: Array.from(visualDocx(Array.from({ length: 20 }, (_, i) => i % 2 ? other : bytes))) }
+    ]
+    await submitDocuments(page, composer, composer, files, docQuestion)
     const docMessage = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: docQuestion })
-    await verifyDocumentImageGroup(page, chat, 2, docMessage, 4, [
+    await verifyDocumentImageGroup(page, chat, 2, docMessage, 20, [
       [docName + " · 图 1"],
       [docName + " · 图 4", [5, 8]]
     ])
 
+    await docMessage.getByRole("button", { name: "下一页" }).click()
+    await verifyInlineImage(page, docMessage, docName + " · 图 5")
+    await docMessage.getByRole("button", { name: /含 20 张图$/ }).click()
+    await docMessage.getByRole("button", { name: /含 1 张图$/ }).click()
+    await verifyInlineImage(page, docMessage, docName + " · 图 1", [5, 8])
+    const expectMixedRequest = async question => {
+      const deadline = Date.now() + 90_000
+      let parts
+      while (!parts && Date.now() < deadline) {
+        parts = modelRequests.map(body => body.messages?.filter(msg => msg.role === "user").at(-1)?.content)
+          .find(content => Array.isArray(content) && content.some(part => part.text?.includes(question)))
+        if (!parts) await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      assert.ok(parts, question + " must reach the isolated endpoint")
+      const text = parts.filter(part => part.type === "text").map(part => part.text).join("\n")
+      assert.match(text, /zero figures/)
+      assert.match(text, /Row 20/)
+      assert.doesNotMatch(text, /parentAttachmentId|figureIndex|previewImageBytes|embeddedImageSources/)
+      const images = parts.filter(part => part.type === "image_url")
+      const dimensions = await Promise.all(images.map(async part => {
+        const meta = await sharp(Buffer.from(part.image_url.url.split(",")[1], "base64")).metadata()
+        return [meta.width, meta.height]
+      }))
+      assert.deepEqual(dimensions, [[5, 8], [12, 6], ...Array.from({ length: 20 }, (_, i) => i % 2 ? [5, 8] : [12, 6])], question)
+    }
+    await expectMixedRequest(docQuestion)
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await page.getByText(saved.title, { exact: true }).first().click()
+    await chat.getByRole("button", { name: "滚动到第 2 次提问", exact: true }).click()
+    for (const n of [1, 20]) {
+      const restored = docMessage.getByRole("button", { name: new RegExp("含 " + n + " 张图$") })
+      await restored.waitFor()
+      assert.equal(await restored.getAttribute("aria-expanded"), "false")
+    }
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
     await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename })
@@ -294,6 +351,22 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await page.reload({ waitUntil: "domcontentloaded" })
     await openBot()
     await verifyInlineImage(page, botMessage, botFilename)
+    async function verifyBotDocuments(drop, input, row, question) {
+      await submitDocuments(page, drop, input, files, question)
+      const first = row.getByRole("button", { name: /含 1 张图$/ })
+      const second = row.getByRole("button", { name: /含 20 张图$/ })
+      await second.waitFor()
+      assert.equal(await first.getAttribute("aria-expanded"), "false")
+      await second.click()
+      await row.getByRole("button", { name: "下一页" }).click()
+      await verifyInlineImage(page, row, docName + " · 图片 5")
+      await second.click()
+      await first.click()
+      await verifyInlineImage(page, row, docName + " · 图片 1", [5, 8])
+    }
+    const botDocs = "Compare both private Bot reports."
+    await verifyBotDocuments(bot.getByRole("button", { name: "添加文件", exact: true }), botComposer,
+      bot.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: botDocs }), botDocs)
     const groupName = "Attachment Preview Group"
     const openGroup = () => page.getByRole("button", { name: groupName, exact: true }).click()
     await openGroup()
@@ -310,8 +383,14 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await page.getByText("Bots", { exact: true }).first().click()
     await openGroup()
     await verifyInlineImage(page, groupMessage, groupFilename)
-    console.log("Sent image pixels, lightbox and restored history passed in ordinary, private Bot and group chats")
+    const groupDocs = "Compare both group reports."
+    await verifyBotDocuments(groupComposer, groupComposer.getByRole("textbox"),
+      page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupDocs }), groupDocs)
+    console.log("Mixed same-name documents, pagination and full images passed in ordinary, private Bot and group chats")
+    await expectMixedRequest(botDocs)
+    await expectMixedRequest(groupDocs)
     await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
+    await verifyMixedProjectMessages(page, workspacePath, files, expectMixedRequest)
   } catch (error) {
     console.error("Image history fixture failed:", error)
     console.error("Image history fixture UI at failure:", (await page.locator("body").innerText()).slice(-3600))
@@ -342,6 +421,58 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   } finally {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
+  }
+}
+
+async function verifyMixedProjectMessages(page, workspacePath, files, expectRequest) {
+  // Drive the real preload and the same shared composer helpers used by both project surfaces.
+  const surfaces = [
+    { harnessProjectSession: { projectId: "image-regression", kind: "chat" } },
+    { harnessFeature: { projectId: "feature-image-regression", slug: "image-feature", source: "harness" } }
+  ]
+  for (const surface of surfaces) {
+    const question = "Inspect the mixed images for " + Object.keys(surface)[0]
+    const { request, attachments } = await page.evaluate(async ({ workspacePath, files, surface, question }) => {
+      const api = window.api
+      const thread = await api.threads.create({ title: question, workspacePath, model: "custom:image-history",
+        agentMode: "normal", ...surface })
+      const request = { threadId: thread.thread_id, workspacePath, messageId: crypto.randomUUID(),
+        incarnation: "uuid:" + thread.metadata.cmb_thread_incarnation }
+      const attachments = []
+      for (const file of files) {
+        const parsed = await api.file.parseBytes({ threadId: request.threadId, workspacePath,
+          fileName: file.name, bytes: Uint8Array.from(file.data).buffer })
+        if (!parsed.success) throw new Error(parsed.error)
+        attachments.push(parsed.attachment)
+      }
+      return { request, attachments }
+    }, { workspacePath, files, surface, question })
+    const message = question + buildAttachmentMessageParts(attachments).attachmentModelBlocks
+    const refs = submittedAttachmentImages(attachments)
+    await page.evaluate(({ request, message, refs }) => new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { stop(); reject(new Error("Mixed project turn timed out")) }, 90_000)
+      const stop = window.api.agent.streamAgent(request.threadId, message, undefined, event => {
+        if (event.type === "done" || event.type === "error") {
+          clearTimeout(timeout)
+          stop()
+          if (event.type === "error") reject(new Error(event.error))
+          else resolve()
+        }
+      }, "custom:image-history", "normal", false, request.messageId, refs)
+    }), { request, message, refs })
+    await expectRequest(question)
+    await page.reload({ waitUntil: "domcontentloaded" })
+    const manifest = await page.evaluate(request => window.api.file.previewMessageFigures(request, { kind: "manifest" }), request)
+    assert.deepEqual(manifest.map(item => [item.id, item.parentAttachmentId, item.figureIndex]),
+      refs.map(item => [item.id, item.parentAttachmentId, item.figureIndex]))
+    assert.equal(new Set(manifest.map(item => item.parentAttachmentId).filter(Boolean)).size, 2)
+    assert.ok(manifest.every(item => item.available && !item.url))
+    const ids = manifest.slice(6, 10).map(item => item.id)
+    const pageImages = await page.evaluate(({ request, ids }) =>
+      window.api.file.previewMessageFigures(request, { kind: "thumbnail", ids }), { request, ids })
+    assert.deepEqual(pageImages.map(item => item.id), ids)
+    assert.ok(pageImages.every(item => item.url?.startsWith("data:image/webp;base64,")))
+    console.log(Object.keys(surface)[0], "mixed HTTP content, authorized manifest and second thumbnail page passed")
   }
 }
 
@@ -539,8 +670,7 @@ async function verifyProjectImageAttachments(page, workspacePath, bytes, modelRe
 }
 
 async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
-  // This isolated profile has no installed project plugin. Seed a valid persisted
-  // workspace binding to exercise feature attachment authorization independently.
+  // Bind the fixture feature to its isolated directory through the production workspace store.
   await writeFile(
     join(env.CMB_COWORK_AGENT_HOME, "harness-board-features.v2.json"),
     JSON.stringify({
@@ -721,15 +851,16 @@ async function submitImage(page, drop, composer, filename, bytes, question, prev
   }
 }
 
-async function submitDocumentImage(page, drop, composer, filename, bytes, question, imageCount) {
-  const dataTransfer = await page.evaluateHandle(({ filename, bytes }) => {
+async function submitDocuments(page, drop, composer, files, question) {
+  const dataTransfer = await page.evaluateHandle(files => {
     const data = new DataTransfer()
-    data.items.add(new File([Uint8Array.from(bytes)], filename))
+    for (const file of files) data.items.add(new File([Uint8Array.from(file.data)], file.name))
     return data
-  }, { filename, bytes: Array.from(bytes) })
+  }, files)
   try {
     await drop.dispatchEvent("drop", { dataTransfer })
-    await page.getByRole("button", { name: `含 ${imageCount} 张图`, exact: true }).waitFor()
+    for (const count of [1, 20])
+      await page.getByRole("button", { name: `含 ${count} 张图`, exact: true }).waitFor()
     await composer.fill(question)
     await composer.press("Enter")
   } finally {
@@ -739,9 +870,17 @@ async function submitDocumentImage(page, drop, composer, filename, bytes, questi
 
 async function verifyDocumentImageGroup(page, chat, number, row, imageCount, samples) {
   await chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true }).click()
-  const toggle = row.getByRole("button", { name: `含 ${imageCount} 张图`, exact: true })
+  const toggle = row.getByRole("button", { name: new RegExp(`含 ${imageCount} 张图$`) })
   await toggle.waitFor()
+  const started = performance.now()
   await toggle.click()
+  const firstPage = toggle.locator("..").locator("img")
+  await firstPage.nth(Math.min(4, imageCount) - 1).waitFor({ state: "attached" })
+  await firstPage.evaluateAll(images => Promise.all(images.map(img => img.decode())))
+  const elapsed = Math.round(performance.now() - started)
+  const peakKiB = await app.evaluate(({ app }) => Math.max(0, ...app.getAppMetrics()
+    .filter(process => process.type === "Tab").map(process => process.memory.peakWorkingSetSize)))
+  console.log(`Document of ${imageCount} figures, first page ${elapsed} ms, renderer peak ${peakKiB} KiB`)
   for (const [filename, dimensions] of samples)
     await verifyInlineImage(page, row, filename, dimensions)
 }

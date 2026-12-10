@@ -3813,12 +3813,25 @@ export class BotStore {
   }
 
   groupImageInputs(groupId: string, ids: readonly string[]): BotInputFile[] {
-    return parseBotInputFileIds(ids).map(id => {
-      const row = this.rows("SELECT payload FROM bot_group_image_inputs WHERE group_id=? AND id=?",
-        [groupId, id])[0]
-      if (!row) throw new BotError("INVALID_INPUT", "图片不属于当前群聊")
-      return JSON.parse(String(row.payload)) as BotInputFile
-    })
+    const requested = parseBotInputFileIds(ids)
+    if (!requested.length) return []
+    const rows = this.rows(`SELECT f.payload FROM json_each(?) AS requested
+      CROSS JOIN bot_group_image_inputs f WHERE f.id=requested.value AND f.group_id=?
+      ORDER BY requested.key`, [JSON.stringify(requested), groupId])
+    if (rows.length !== requested.length) throw new BotError("INVALID_INPUT", "图片不属于当前群聊")
+    return rows.map(row => JSON.parse(String(row.payload)) as BotInputFile)
+  }
+
+  rememberPreviewSizes(file: BotInputFile, sizes: (number | null)[]) {
+    const encoded = JSON.stringify(sizes)
+    const updated = this.db.run(`UPDATE bot_input_files SET payload=json_set(payload,'$.attachment.previewImageBytes',json(?))
+      WHERE id=? AND bot_id=? AND json_extract(payload,'$.filePath')=? AND json_extract(payload,'$.blockHash')=?`,
+      [encoded, file.id, file.botId, file.file.filePath, file.blockHash!])
+    if (updated.getRowsModified()) return
+    const group = this.db.run(`UPDATE bot_group_image_inputs SET payload=json_set(payload,'$.attachment.previewImageBytes',json(?))
+      WHERE id=? AND group_id=? AND json_extract(payload,'$.file.filePath')=? AND json_extract(payload,'$.blockHash')=?`,
+      [encoded, file.id, file.botId, file.file.filePath, file.blockHash!])
+    if (!group.getRowsModified()) throw new BotError("CONFLICT", "消息附件授权已变更")
   }
 
   groupMessageImageInputs(groupId: string, messageId: string): BotInputFile[] {
@@ -3855,14 +3868,34 @@ export class BotStore {
   }
 
   private readInputFiles(ids: readonly string[], botId?: string): BotInputFile[] {
-    return parseBotInputFileIds(ids).map(id => {
-      const row = botId === undefined
-        ? this.rows("SELECT bot_id,payload FROM bot_input_files WHERE id=?", [id])[0]
-        : this.rows("SELECT bot_id,payload FROM bot_input_files WHERE id=? AND bot_id=?", [id, botId])[0]
-      if (!row) throw new BotError("INVALID_INPUT", "附件不属于当前 Bot，或原附件已不可用")
+    const requested = parseBotInputFileIds(ids)
+    if (!requested.length) return []
+    const rows = this.rows(`SELECT f.id,f.bot_id,f.payload FROM json_each(?) AS requested
+      CROSS JOIN bot_input_files f WHERE f.id=requested.value AND (? IS NULL OR f.bot_id=?)
+      ORDER BY requested.key`, [JSON.stringify(requested), botId ?? null, botId ?? null])
+    if (rows.length !== requested.length)
+      throw new BotError("INVALID_INPUT", "附件不属于当前 Bot，或原附件已不可用")
+    return rows.map(row => {
       const { attachment, blockHash, workId, ...file } = JSON.parse(String(row.payload))
-      return { id, botId: String(row.bot_id), file, ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
+      return { id: String(row.id), botId: String(row.bot_id), file, ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
     })
+  }
+
+  desktopMessageImageInputs(botId: string, messageId: string, workId?: string): BotInputFile[] {
+    const threadId = workId ? this.getWork(botId, workId).threadId : this.getBot(botId).threadId
+    const row = this.rows(`SELECT origin_json FROM bot_exchange_records WHERE bot_id=? AND thread_id=?
+      AND work_id IS ? AND request_id=? AND audience_key='desktop'
+      AND json_extract(origin_json,'$.kind')='user'
+      AND COALESCE(json_extract(origin_json,'$.imageAdmission'),'')!='withdrawn'`,
+      [botId, threadId, workId ?? null, messageId])[0]
+    if (!row) throw new BotError("NOT_FOUND", "此消息没有可预览的附件")
+    const origin = JSON.parse(String(row.origin_json))
+    const ids = parseBotInputFileIds(origin.inputFileIds ?? [])
+    const visual = new Set(parseBotInputFileIds(origin.visualInputFileIds ?? ids))
+    const files = this.inputFiles(botId, ids.filter(id => visual.has(id)))
+    if (files.some(file => file.workId !== workId && !(workId && !file.workId && origin.explicitSkill)))
+      throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
+    return files.filter(hasBotInputImages)
   }
 
   desktopMessageImageInput(botId: string, inputId: string, messageId: string, workId?: string): BotInputFile {

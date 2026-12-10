@@ -1,6 +1,6 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
-import { AttachmentImagePreview } from "@/components/chat/AttachmentImagePreview"
+import { AttachmentImagePreview, type DraftFigureReader } from "@/components/chat/AttachmentImagePreview"
 import { BotGroupMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import {
   displayedGroupMentions,
@@ -78,7 +78,7 @@ import {
   attachmentSourceBudgetError,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
-  type DraftAttachmentImage,
+
   type FileAttachment
 } from "../../../../shared/file-attachment"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -185,9 +185,9 @@ export function BotGroupConversation({
   const refreshRef = useRef<() => void>(() => {})
   const members = bots.filter((bot) => group.memberIds.includes(bot.id))
   const attachmentBotId = members.find(bot => !bot.archived && !bot.deleting)?.id
-  const readAttachmentImages = useCallback(async (file: FileAttachment) => {
+  const readAttachmentImages = useCallback<DraftFigureReader>(async (file, query) => {
     if (!attachmentBotId || !file.botInputId) return []
-    return await client.readAttachmentImages?.(attachmentBotId, file.botInputId, group.id) ?? []
+    return await client.previewFigures?.({ kind: "draft", botId: attachmentBotId, groupId: group.id, inputId: file.botInputId }, query) ?? []
   }, [attachmentBotId, client, group.id])
   const filePreviewThreadId = `group-files-${group.id}`
   const [fileWorkspace, setFileWorkspace] = useState<{
@@ -809,10 +809,10 @@ export function BotGroupConversation({
                                     </span>
                                   </button>
                                 )}
-                                {item.hasInputImages && client.readGroupMessageImages && (
+                                {item.hasInputImages && client.previewFigures && (
                                   <MessageImageGallery
                                     sourceKey={JSON.stringify([client.hostId, group.id, item.id])}
-                                    read={() => client.readGroupMessageImages!(group.id, item.id)}
+                                    read={query => client.previewFigures!({ kind: "group-message", groupId: group.id, messageId: item.id }, query)}
                                   />
                                 )}
                                 <GroupMessageMarkdown
@@ -1068,7 +1068,7 @@ function GroupComposer({
   inputRef: RefObject<BotGroupInputControl | null>
   editDraft: (patch: Parameters<ReturnType<typeof useBotGroupDrafts.getState>["edit"]>[1]) => void
   attach: (files?: File[]) => Promise<void>
-  readAttachmentImages: (file: FileAttachment) => Promise<DraftAttachmentImage[]>
+  readAttachmentImages: DraftFigureReader
   send: (event: React.FormEvent) => Promise<void>
   jumpToReply: (reply: { id: string; ordinal: number }) => Promise<void>
   hasQuestions: boolean

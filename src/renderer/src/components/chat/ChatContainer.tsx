@@ -260,6 +260,7 @@ import {
   resolveAtFileSelection
 } from "@/features/mentions/atFileAttachments"
 import { MentionFileChip } from "@/features/mentions/MentionFileChip"
+import type { PreviewFigure, PreviewPixels } from "../../../../shared/attachment-preview"
 import { AttachmentImagePreview } from "./AttachmentImagePreview"
 import { DEFAULT_IM_CHANNEL_ID } from "../../../../shared/im-gateway-contract"
 import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-events"
@@ -283,7 +284,7 @@ import {
   attachmentSourceBudgetError,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES,
-  type DraftAttachmentImage,
+
   type SelectedAttachmentFileGrant
 } from "../../../../shared/file-attachment"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -1057,7 +1058,7 @@ export interface ManagedChatTurn {
   /** Host-owned file selection; returns references to files retained in its workspace. */
   attachFiles?(maxFiles: number, maxChars: number): Promise<FileAttachment[]>
   attachWorkspaceFile?(fileId: string, maxChars: number): Promise<FileAttachment>
-  readAttachmentImages?(inputId: string): Promise<DraftAttachmentImage[]>
+  readAttachmentImages?(inputId: string, query: PreviewPixels): Promise<PreviewFigure[]>
   attachFileBytes?(
     files: Array<{ fileName: string; bytes: ArrayBuffer }>,
     maxChars: number
@@ -2934,13 +2935,10 @@ export function ChatContainer({
   const [managedAttachmentLoading, setAttachmentLoading] = useState(false)
   const managedUpload = Boolean(managedTurn)
   const readBotAttachmentImages = managedTurn?.readAttachmentImages
-  const readAttachmentImages = useCallback(async (file: FileAttachment) => {
-    if (file.botInputId) return await readBotAttachmentImages?.(file.botInputId) ?? []
+  const readAttachmentImages = useCallback(async (file: FileAttachment, query: PreviewPixels) => {
+    if (file.botInputId) return await readBotAttachmentImages?.(file.botInputId, query) ?? []
     if (managedUpload) return []
-    return Promise.all(attachmentImages(file).map(async ({ id, filename }) => ({
-      filename,
-      url: await window.api.file.readDraftChatImage({ threadId, workspacePath: workspacePath ?? null, imageId: id })
-    })))
+    return window.api.file.previewDraftFigures({ threadId, workspacePath: workspacePath ?? null }, query)
   }, [managedUpload, readBotAttachmentImages, threadId, workspacePath])
   const uploadDraft = useMemo(() => ({ threadId, workspacePath, managedUpload }),
     [threadId, workspacePath, managedUpload])
@@ -3037,7 +3035,7 @@ export function ChatContainer({
             continue
           }
           // #7: skip duplicates
-          if (!isChatImagePath(displayIdentity) && existingPaths.has(displayIdentity)) {
+          if (!isChatImagePath(displayIdentity) && !isVisualDocumentPath(displayIdentity) && existingPaths.has(displayIdentity)) {
             const dupName = displayIdentity.replace(/^.*[/\\]/, "") || displayIdentity
             setError(`文件"${dupName}"已添加，跳过重复`)
             continue
@@ -6741,7 +6739,7 @@ export function ChatContainer({
     if (!imageIncarnation || !(message.hasChatImages || message.botHistoryInputOrigin?.hasInputImages)) return null
     const request = { threadId, messageId: message.id, incarnation: imageIncarnation, workspacePath: workspacePath ?? null }
     return <MessageImageGallery sourceKey={JSON.stringify([request, desktopWorkId])}
-      read={() => window.api.file.readMessageChatImages(request)} />
+      read={query => window.api.file.previewMessageFigures(request, query)} />
   }, [
     threadId, imageIncarnation, workspacePath, surface, desktopImageSurface, managedUpload,
     desktopWorkId, linkedImageHistory, parentImagePresentation

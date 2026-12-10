@@ -14,6 +14,7 @@ import { buildAttachmentMessageParts, chatImageMarker } from "../shared/attachme
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages,
   mergeCheckpointAuthorityTranscriptMessages } from "../shared/checkpoint-transcript"
 import { threadIncarnationKey } from "../shared/thread-incarnation"
+import type { ChatImageRef } from "../shared/file-attachment"
 import {
   createChatImageMiddleware,
   estimateChatImageTokens,
@@ -40,6 +41,8 @@ import {
   pinQueuedChatImages,
   readChatImage,
   readMessageChatImages,
+  previewMessageFigures,
+  previewDraftFigures,
   stageChatImage,
   holdBotImageStage,
   sweepChatImageStorage,
@@ -47,10 +50,19 @@ import {
 } from "./chat-images"
 import * as db from "./db"
 
-const state = vi.hoisted(() => ({ path: "" }))
+const state = vi.hoisted(() => ({ path: "", linkedLeaf: "" }))
 vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>()
-  return { ...fs, copyFile: vi.fn(fs.copyFile) }
+  return {
+    ...fs,
+    copyFile: vi.fn(fs.copyFile),
+    async lstat(...args: Parameters<typeof fs.lstat>) {
+      const info = await fs.lstat(...args)
+      if (state.linkedLeaf && String(args[0]).endsWith(state.linkedLeaf))
+        Object.defineProperty(info, "isSymbolicLink", { value: () => true })
+      return info
+    }
+  }
 })
 vi.mock("./storage", async importOriginal => ({
   ...(await importOriginal<typeof import("./storage")>()),
@@ -193,6 +205,58 @@ describe("chat image input", () => {
       if (checked) throw new Error("会话已变更")
       checked = true
     })).rejects.toThrow("会话已变更")
+  })
+
+  it("keeps pixels and model blocks scoped while display grouping survives missing figures", async () => {
+    const thread = "page-authorization"
+    db.createThread(thread)
+    const png = await sharp({ create: { width: 640, height: 320, channels: 3, background: "red" } }).png().toBuffer()
+    const files: ChatImageRef[] = []
+    for (let i = 0; i < 3; i++) {
+      const file = await stageChatImage(thread, "figure.png", Uint8Array.from(png).buffer, { draftWorkspace: "" })
+      files.push(file.image!)
+    }
+    const refs = files.map((file, slot) => ({ id: file.id, slot, filename: file.filename,
+      group: "report.docx", parentAttachmentId: files[slot < 2 ? 0 : 2].id, figureIndex: slot === 1 ? 1 : 0 }))
+    const text = refs.map(chatImageMarker).join("\n")
+    const approved = await approveChatImages(thread, text, text, refs)
+    bindChatImages(thread, "grouped", text, refs, approved)
+    const legacy = refs.map(({ id, slot, filename, group }) => ({ id, slot, filename, group }))
+    bindChatImages(thread, "legacy", text, legacy, legacy)
+    const blocks = async (messageId: string) => (await materializeChatImages(thread,
+      [new HumanMessage({ id: messageId, content: text })], { source: "desktop", messageId },
+      { inputBudgetTokens: 100_000 }))[0].content
+    expect(await blocks("grouped")).toEqual(await blocks("legacy"))
+    const read = (query: import("../shared/attachment-preview").PreviewQuery) =>
+      previewMessageFigures(thread, "grouped", query, () => {})
+    const manifest = await read({ kind: "manifest" })
+    expect(manifest.map(item => item.parentAttachmentId)).toEqual(refs.map(ref => ref.parentAttachmentId))
+    expect(manifest.every(item => item.available && !item.url)).toBe(true)
+    const ids = [refs[1].id]
+    await expect(previewDraftFigures(thread, { kind: "full", ids: [...ids, ...ids] }, () => {})).rejects.toThrow()
+    await expect(previewDraftFigures("other", { kind: "full", ids }, () => {})).rejects.toThrow()
+    for (const [kind, width] of [["thumbnail", 256], ["full", 640]] as const) {
+      const [item] = await read({ kind, ids })
+      expect(item.id).toBe(ids[0])
+      expect((await sharp(Buffer.from(item.url!.split(",")[1], "base64")).metadata()).width).toBe(width)
+    }
+    // Change the leaf type after enumerating the manifest, including on Windows without symlink privileges.
+    state.linkedLeaf = ids[0] + ".webp"
+    try {
+      for (const kind of ["thumbnail", "full"] as const) {
+        const [changed] = await read({ kind, ids })
+        expect(changed.available).toBe(false)
+        expect(changed.url).toBeUndefined()
+      }
+    } finally { state.linkedLeaf = "" }
+    await expect(read({ kind: "full", ids: [crypto.randomUUID()] })).rejects.toThrow("不属于")
+    await expect(previewMessageFigures("other", "grouped", { kind: "full", ids }, () => {})).rejects.toThrow()
+    const check = vi.fn().mockImplementationOnce(() => {}).mockImplementation(() => { throw Error("revoked") })
+    await expect(previewMessageFigures(thread, "grouped", { kind: "full", ids }, check)).rejects.toThrow("revoked")
+    const missing = { ...refs[0], id: crypto.randomUUID() }
+    bindChatImages(thread, "partial", text, refs, [missing, refs[1]])
+    const partial = await previewMessageFigures(thread, "partial", { kind: "manifest" }, () => {})
+    expect(partial.map(item => [item.figureIndex, item.available])).toEqual([[0, false], [1, true]])
   })
 
   it("retains the sent image hint when a checkpoint races the durable or live user row", () => {

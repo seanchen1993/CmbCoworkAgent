@@ -26,22 +26,23 @@ export async function decodeInlineChatImage(name: string, bytes: ArrayBuffer) {
 }
 
 /** The Bot preview queue bounds the entire read, including this worker, separately from sends. */
-export function decodePreviewImage(name: string, bytes: ArrayBuffer) {
-  return runImageWorker(name, bytes, undefined, true)
+export function decodePreviewImage(name: string, bytes: ArrayBuffer, preview?: { thumbnail: boolean; maxBytes: number }) {
+  return runImageWorker(name, bytes, undefined, true, preview)
 }
 
-async function runImageWorker(name: string, bytes: ArrayBuffer, tempPath?: string, includeData = false) {
+async function runImageWorker(name: string, bytes: ArrayBuffer, tempPath?: string, includeData = false,
+  preview?: { thumbnail: boolean; maxBytes: number }) {
   const extension = extname(name).toLowerCase()
   if (!chatImageExtensions.includes(extension) || !bytes.byteLength || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
     throw new Error("图片格式或大小超限")
   const { default: launch } = await import("./chat-image-worker?nodeWorker")
   const worker = launch({
-    workerData: { bytes, extension, tempPath, includeData }, transferList: [bytes],
+    workerData: { bytes, extension, tempPath, includeData, preview }, transferList: [bytes],
     resourceLimits: { maxOldGenerationSizeMb: 128 }
   })
   const timer = setTimeout(() => void worker.terminate(), 15_000)
   try {
-    return await new Promise<{ width: number; height: number; data?: Uint8Array }>((resolve, reject) => {
+    return await new Promise<{ width: number; height: number; normalizedBytes: number; data?: Uint8Array }>((resolve, reject) => {
       worker.once("error", reject)
       worker.once("exit", () => reject(new Error("图片解析任务已结束或超时")))
       worker.once("message", value => value.error ? reject(new Error(value.error)) : resolve(value))

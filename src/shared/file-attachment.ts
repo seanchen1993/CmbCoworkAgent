@@ -64,6 +64,8 @@ export interface SubmittedChatImage {
   id: string
   filename: string
   slot: number
+  parentAttachmentId?: string
+  figureIndex?: number
   /** Parent document filename for images extracted from a document attachment. */
   group?: string
 }
@@ -154,6 +156,10 @@ export interface FileAttachment {
   image?: ChatImageRef
   embeddedImages?: ChatImageRef[]
   embeddedImageCount?: number
+  /** Source ordinals in the immutable Bot original, recorded by the main-process parser. */
+  embeddedImageSources?: number[]
+  /** Normalized byte lengths measured by the decoder for this retained Bot original. */
+  previewImageBytes?: (number | null)[]
   visualNotice?: string
   /** Bot picker receipt; ordinary attachments and message text cannot mint this identity. */
   botInputId?: string
@@ -174,7 +180,10 @@ export function attachmentImages(file: FileAttachment): readonly ChatImageRef[] 
 export function submittedAttachmentImages(files: readonly FileAttachment[]): SubmittedChatImage[] {
   return files.flatMap(file => {
     const group = file.embeddedImages?.length ? file.filename : undefined
-    return attachmentImages(file).map(({ id, filename }) => ({ id, filename, group }))
+    // The first staged figure uniquely identifies this selection across queue and reload.
+    return attachmentImages(file).map(({ id, filename }, figureIndex) => ({ id, filename, group,
+      ...(group ? { parentAttachmentId: file.embeddedImages![0].id, figureIndex } : {})
+    }))
   }).map((image, slot) => ({ ...image, slot }))
 }
 

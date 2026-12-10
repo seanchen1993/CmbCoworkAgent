@@ -39,6 +39,7 @@ function fixture() {
     "attachFiles",
     "attachFileBytes",
     "readAttachmentImages",
+    "previewFigures",
     "attachWorkspaceFile",
     "exportFile",
     "shareFile",
@@ -65,6 +66,12 @@ describe("original beta client bound to a work", () => {
     expect(() => scoped.readAttachmentImages!(work.botId, "input-fixture", undefined, "other-work"))
       .toThrow("工作会话目标不一致")
     expect(client.readAttachmentImages).toHaveBeenCalledOnce()
+    const scope = { kind: "message" as const, botId: work.botId, messageId: "history" }
+    const query = { kind: "manifest" as const }
+    await scoped.previewFigures!(scope, query)
+    expect(client.previewFigures).toHaveBeenCalledWith({ ...scope, workId: work.id }, query)
+    expect(() => scoped.previewFigures!({ ...scope, workId: "other-work" }, query)).toThrow()
+    expect(client.previewFigures).toHaveBeenCalledOnce()
   })
   it("withdraws image requests only within the exact work composer", async () => {
     const { client, scoped } = fixture()

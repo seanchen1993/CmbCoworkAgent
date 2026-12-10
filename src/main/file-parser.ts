@@ -1,15 +1,15 @@
 import * as path from "path"
+import { createHash } from "node:crypto"
 import * as chardet from "jschardet"
 import * as iconv from "iconv-lite"
 import AdmZip from "adm-zip"
-import { DocumentImages, spreadsheetImageLabels, type DocumentImage } from "./document-attachment-images"
+import { DocumentImages, spreadsheetImageLabels, type DocumentImage, type DocumentPreviewPage } from "./document-attachment-images"
 import {
   attachmentExtensions,
   attachmentFormatLabel,
   attachmentMimeTypes,
   MAX_ATTACHMENT_FILE_BYTES,
-  MAX_ATTACHMENT_FILE_NAME_LENGTH,
-  MAX_CHAT_IMAGE_REFERENCES
+  MAX_ATTACHMENT_FILE_NAME_LENGTH
 } from "../shared/file-attachment"
 
 export { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
@@ -26,6 +26,8 @@ export const MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES = 32 * 1024 * 1024
 export const MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
 
 const SUPPORTED_EXTENSIONS = new Set(attachmentExtensions)
+// Only legacy receipts with omitted candidates need an index rebuilt from their immutable original.
+const legacyPreviewIndices = new Map<string, number[]>()
 
 export function isSupportedFile(filePath: string): boolean {
   const ext = path.extname(filePath).toLowerCase()
@@ -64,7 +66,7 @@ export async function parseFileBytes(
   fileName: string,
   bytes: ArrayBuffer,
   maxLength?: number,
-  includeImageBytes = false,
+  includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false
 ): Promise<ParsedDocument> {
   if (
@@ -85,7 +87,7 @@ async function parseAttachmentBuffer(
   filename: string,
   filePath: string,
   maxLength?: number,
-  includeImageBytes = false,
+  includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false
 ): Promise<ParsedDocument> {
   if (
@@ -104,7 +106,10 @@ async function parseAttachmentBuffer(
     throw new Error(`不支持的文件类型: ${ext}，仅支持 ${attachmentFormatLabel}`)
   }
   const archive = ext === ".docx" || ext === ".xlsx" ? assertBoundedOfficeArchive(buffer) : undefined
-  const images = new DocumentImages()
+  const page = typeof includeImageBytes === "object" ? includeImageBytes : undefined
+  const legacyKey = page && !page.sources ? ext + createHash("sha256").update(buffer).digest("hex") : undefined
+  const sources = page?.sources ?? (legacyKey ? legacyPreviewIndices.get(legacyKey) : undefined)
+  const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined)
 
   let content: string
   const mimeType = attachmentMimeTypes[ext]
@@ -137,10 +142,28 @@ async function parseAttachmentBuffer(
       break
     case ".xlsx":
     case ".xls":
-      content = await parseExcel(buffer, archive && spreadsheetImageLabels(archive, images))
+      {
+        const labels = archive && spreadsheetImageLabels(archive, images)
+        content = page ? "" : await parseExcel(buffer, labels)
+      }
       break
     default:
       content = decodeTextFileAutoEncoding(buffer)
+  }
+
+  if (page) {
+    // Older receipts record only the accepted count. If any candidates were omitted, recover
+    // their exact source positions once. Never cache source bytes or carry grants across reads.
+    if (!sources && legacyKey && images.candidates !== page.count) {
+      const original = await parseAttachmentBuffer(buffer, filename, filePath, maxLength, true, allowHtmlSource)
+      const all = original.documentImages ?? []
+      if (all.length !== page.count) throw new Error("文档图片清单与原件不一致")
+      if (legacyPreviewIndices.size >= 128) legacyPreviewIndices.delete(legacyPreviewIndices.keys().next().value!)
+      legacyPreviewIndices.set(legacyKey, all.map(image => image.sourceIndex))
+      return { ...original, documentImages: all.filter(image => page.indices.includes(image.index)) }
+    }
+    return { filename, filePath, content: "", mimeType, size: buffer.byteLength, truncated: false,
+      embeddedImageCount: page.count, documentImages: images.images }
   }
 
   const limit =
@@ -161,8 +184,8 @@ async function parseAttachmentBuffer(
     mimeType,
     size: buffer.byteLength,
     truncated,
-    ...(images.images.length ? {
-      embeddedImageCount: images.images.length,
+    ...(images.count ? {
+      embeddedImageCount: images.count,
       ...(includeImageBytes ? { documentImages: images.images } : {})
     } : {}),
     ...(visualNotice ? { visualNotice } : {})
@@ -233,17 +256,8 @@ async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages
     includeEmbeddedStyleMap: false,
     convertImage: mammoth.images.imgElement(async image => {
       const supported = ["image/png", "image/jpeg", "image/webp"].includes(image.contentType)
-      let label: string
-      if (!supported) label = images.omit("图片格式不支持")
-      else if (images.images.length >= MAX_CHAT_IMAGE_REFERENCES) label = images.omit("超过客户端图片处理上限")
-      else {
-        try {
-          const bytes = await image.readAsBuffer()
-          label = images.add(image.contentType, () => bytes)
-        } catch {
-          label = images.omit("图片原件无法读取")
-        }
-      }
+      const label = supported ? await images.addAsync(image.contentType, () => image.readAsBuffer()) :
+        images.omit("图片格式不支持")
       const src = String(labels.size)
       labels.set(src, label)
       return { src }

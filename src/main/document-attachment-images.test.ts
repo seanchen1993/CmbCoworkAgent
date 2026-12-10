@@ -11,6 +11,15 @@ describe("document image admission budget", () => {
     expect(images.notice).toBeUndefined()
   })
 
+  it("skips unselected HTML and spreadsheet image loads before decoding or inflating", () => {
+    const images = new DocumentImages(new Map([[16, 12], [17, 13]]))
+    const opened: number[] = []
+    for (let i = 0; i < 20; i++)
+      images.add("image/png", () => { opened.push(i); return Buffer.from([i]) })
+    expect(opened).toEqual([16, 17])
+    expect(images.images.map(item => item.index)).toEqual([12, 13])
+  })
+
   it("rejects an empty embedded image with a distinct reason", () => {
     const images = new DocumentImages()
     images.add("image/png", () => Buffer.alloc(0))

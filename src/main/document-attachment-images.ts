@@ -6,8 +6,16 @@ import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/
 
 export interface DocumentImage {
   index: number
+  sourceIndex: number
   extension: string
   bytes: ArrayBuffer
+}
+
+/** The source ordinal counts supported candidates, including ones omitted during original admission. */
+export interface DocumentPreviewPage {
+  indices: readonly number[]
+  count: number
+  sources?: readonly number[]
 }
 
 const formats: Record<string, string> = {
@@ -20,8 +28,13 @@ export function documentImageLabel(filename: string, index: number) {
 
 export class DocumentImages {
   readonly images: DocumentImage[] = []
+  count = 0
   private totalBytes = 0
   private readonly omissions = new Set<string>()
+
+  candidates = 0
+
+  constructor(private readonly selected?: ReadonlyMap<number, number>) {}
 
   omit(reason: string) {
     this.omissions.add(reason)
@@ -32,24 +45,36 @@ export class DocumentImages {
     return this.omissions.size ? "部分文档视觉内容未读取：" + [...this.omissions].join("、") : undefined
   }
 
-  add(mime: string, load: () => Buffer): string {
+  private candidate(mime: string) {
     const extension = formats[mime.toLowerCase()]
     if (!extension) return this.omit("图片格式不支持")
-    if (this.images.length >= MAX_CHAT_IMAGE_REFERENCES) return this.omit("超过客户端图片处理上限")
-    let bytes: Buffer
-    try {
-      bytes = load()
-    } catch {
-      return this.omit("图片原件无法读取")
-    }
+    const sourceIndex = this.candidates++
+    if (this.selected && !this.selected.has(sourceIndex)) return "【附图】"
+    if (this.count >= MAX_CHAT_IMAGE_REFERENCES) return this.omit("超过客户端图片处理上限")
+    return { extension, sourceIndex }
+  }
+
+  private accept({ extension, sourceIndex }: { extension: string; sourceIndex: number }, bytes: Buffer) {
     if (!bytes.length) return this.omit("内嵌图片为空")
-    // 防御：文档 ≤ 5 MiB 时内嵌压缩图合计不可能超 5 MiB；仅在放宽文档上限或新增可解压格式时触发。
     if (bytes.length + this.totalBytes > MAX_ATTACHMENT_FILE_BYTES)
       return this.omit("内嵌图片合计超过上限")
-    const index = this.images.length
+    const index = this.selected?.get(sourceIndex) ?? this.count
+    this.count++
     this.totalBytes += bytes.length
-    this.images.push({ index, extension, bytes: Uint8Array.from(bytes).buffer })
+    this.images.push({ index, sourceIndex, extension, bytes: Uint8Array.from(bytes).buffer })
     return "【图 " + (index + 1) + "】"
+  }
+
+  add(mime: string, load: () => Buffer): string {
+    const candidate = this.candidate(mime)
+    if (typeof candidate === "string") return candidate
+    try { return this.accept(candidate, load()) } catch { return this.omit("图片原件无法读取") }
+  }
+
+  async addAsync(mime: string, load: () => Promise<Buffer>): Promise<string> {
+    const candidate = this.candidate(mime)
+    if (typeof candidate === "string") return candidate
+    try { return this.accept(candidate, await load()) } catch { return this.omit("图片原件无法读取") }
   }
 
   htmlSource(src: string): string {

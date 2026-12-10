@@ -788,9 +788,23 @@ export class LocalBotHost {
     return this.store.retainImageSelection(botId, groupId, workId, inputs)
   }
 
+  rememberPreviewSizes(file: import("../../shared/bots/input-files").BotInputFile, sizes: (number | null)[]) {
+    this.requireRunning()
+    this.store.rememberPreviewSizes(file, sizes)
+  }
+
   groupMessageImageInputs(groupId: string, messageId: string) {
     this.getGroup(groupId)
     return this.store.groupMessageImageInputs(groupId, messageId)
+  }
+
+  desktopMessagePreviewInputs(botId: string, messageId: string, workId?: string) {
+    if (workId) {
+      const work = this.getWork(botId, workId)
+      this.assertWorkNotDeleting(work)
+      if (work.source || work.audienceKey !== "desktop") throw new BotError("CONFLICT", "此工作不能预览桌面输入附件")
+    } else this.getBot(botId)
+    return this.store.desktopMessageImageInputs(botId, messageId, workId)
   }
 
   desktopAttachmentPreviewInput(botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string) {

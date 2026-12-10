@@ -1,5 +1,10 @@
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
+import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "../attachment-preview"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
+import { botPreviewFigureId, type PreviewFigure, type PreviewQuery } from "../../shared/attachment-preview"
+import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
+import { botInputImageCount, isBotImageInput } from "../../shared/bots/input-files"
+import { BotError } from "../../shared/bots/contracts"
 import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, extname, join } from "node:path"
@@ -32,16 +37,125 @@ export async function readBotImageSelection(directory: string, path: string): Pr
 }
 
 // Take one slot per entire preview before opening any snapshots. Waiting IPCs hold only their IDs.
-const previewReads = new AsyncKeyedLock({ maxWaitersTotal: 128, label: "Bot image preview" })
+export const withBotImagePreview = withPreviewRead
 
-export function withBotImagePreview<T>(read: () => Promise<T>): Promise<T> {
-  return previewReads.withKey("preview", read)
+export type RememberPreviewSizes = (file: BotInputFile, sizes: (number | null)[]) => void
+
+function accountFullPreview(files: BotInputFile[], target: { file: BotInputFile; index: number },
+  bytes: readonly number[], remember: RememberPreviewSizes) {
+  let total = 0
+  let update: (number | null)[] | undefined
+  for (const file of files) {
+    const sizes = Array.from({ length: botInputImageCount(file) }, (_, index) => {
+      const size = file.attachment?.previewImageBytes?.[index]
+      return typeof size === "number" && Number.isSafeInteger(size) && size > 0 && size <= 2 * 1024 * 1024
+        ? size : null
+    })
+    if (file.id === target.file.id) {
+      for (const [offset, length] of bytes.entries()) {
+        const index = target.index + offset
+        if (sizes[index] !== length) {
+          sizes[index] = length
+          update = sizes
+        }
+      }
+    }
+    for (const size of sizes) total += size ?? 0
+  }
+  if (total > MAX_MODEL_REQUEST_IMAGE_BYTES) throw new PreviewBudgetError()
+  // Persist the selected legacy rendition before returning it. Page changes and restarts
+  // then see the same byte lengths without opening unrelated originals.
+  if (update) remember(target.file, update)
+}
+
+function revalidatePreviewFiles(files: BotInputFile[], lookup: () => BotInputFile[]) {
+  const identity = (items: BotInputFile[]) => JSON.stringify(items.map(f => [f.id, f.botId, f.file, f.blockHash, f.workId]))
+  const current = lookup()
+  if (identity(current) !== identity(files)) throw new Error("消息附件授权已变更")
+  return current
+}
+
+const manifestReads = new AsyncKeyedLock({ maxWaitersTotal: 128, label: "Bot attachment manifest" })
+
+async function availableOriginal(path: string, expectedSize: number) {
+  const stat = await lstat(path)
+  return stat.isFile() && stat.size === expectedSize
+}
+
+export async function previewBotFigures(lookup: () => BotInputFile[], query: PreviewQuery,
+  rememberSizes: RememberPreviewSizes) {
+  validatePreviewQuery(query)
+  const perform = async () => {
+    const files = lookup()
+    const entries = new Map<string, { file: BotInputFile; index: number }>()
+    const manifest: PreviewFigure[] = []
+    for (const file of files) {
+      const count = botInputImageCount(file)
+      if (manifest.length + count > MAX_CHAT_IMAGE_REFERENCES) throw new Error("预览图片数量超过上限")
+      if (!count) continue
+      const direct = isBotImageInput(file)
+      let available = true
+      if (query.kind === "manifest") {
+        try { available = await availableOriginal(inputFileSnapshot(file).path, file.file.size) }
+        catch { available = false }
+      }
+      for (let index = 0; index < count; index++) {
+        const id = botPreviewFigureId(file.id, index)
+        entries.set(id, { file, index })
+        manifest.push({ id, available, filename: direct ? file.file.filename : file.file.filename + " · 图片 " + (index + 1),
+          ...(direct ? {} : { parentAttachmentId: file.id, group: file.file.filename, figureIndex: index }) })
+      }
+    }
+    const selected = selectPreviewFigures(manifest, query)
+    if (query.kind === "manifest") {
+      revalidatePreviewFiles(files, lookup)
+      return selected
+    }
+    const maxBytes = query.kind === "thumbnail" ? 64 * 1024 : 2 * 1024 * 1024
+    let fullSize: number | undefined
+    const result = new Map<string, PreviewFigure>()
+    for (const file of new Set(selected.map(item => entries.get(item.id)!.file))) {
+      const items = selected.filter(item => entries.get(item.id)!.file === file)
+      try {
+        const { path, directory, digest } = inputFileSnapshot(file)
+        if (!await availableOriginal(path, file.file.size)) continue
+        const bytes = await readBotImageSelection(directory, path)
+        if (bytes.byteLength !== file.file.size || createHash("sha256").update(Buffer.from(bytes)).digest("hex") !== digest)
+          continue
+        const images = isBotImageInput(file) ? [{ index: 0, extension: extname(file.file.filename), bytes }]
+          : (await (await import("../file-attachment-parser/client")).getFileAttachmentParserClient("preview")
+            .parse({ kind: "bytes", fileName: file.file.filename, bytes }, 1, "bot-preview:" + file.id,
+              { indices: items.map(item => entries.get(item.id)!.index), count: botInputImageCount(file),
+                sources: file.attachment?.embeddedImageSources })).documentImages
+        for (const item of items) {
+          const image = images?.find(image => image.index === entries.get(item.id)!.index)
+          if (!image) continue
+          try {
+            const { data } = await decodePreviewImage("preview" + image.extension, image.bytes,
+              { thumbnail: query.kind === "thumbnail", maxBytes })
+            if (data && data.byteLength <= maxBytes) {
+              if (query.kind === "full") fullSize = data.byteLength
+              result.set(item.id, { ...item, url: "data:image/webp;base64," + Buffer.from(data).toString("base64") })
+            }
+          } catch { /* Report only this figure as unavailable. */ }
+        }
+      } catch { /* Missing or changed immutable snapshot. */ }
+    }
+    const current = revalidatePreviewFiles(files, lookup)
+    if (fullSize !== undefined) accountFullPreview(current, entries.get(selected[0].id)!, [fullSize], rememberSizes)
+    return selected.map(item => result.get(item.id) ?? { ...item, available: false })
+  }
+  return query.kind === "manifest" ? manifestReads.withKey("manifest", perform) : withPreviewRead(perform)
+}
+
+class PreviewBudgetError extends Error {
+  constructor() { super("图片预览合计超过客户端字节上限") }
 }
 
 export async function readBotAttachmentImages(
   file: BotInputFile,
   lane: string,
-  budget = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
+  budget: { remainingBytes: number; decodedSizes?: number[] } = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
 ): Promise<DraftAttachmentImage[]> {
   const { filename, size } = file.file
   const direct = Boolean(botImageMime(filename, size))
@@ -52,11 +166,12 @@ export async function readBotAttachmentImages(
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   const images: DraftAttachmentImage[] = []
   const add = async (name: string, source: ArrayBuffer, label: string, group?: string) => {
-    if (budget.remainingBytes <= 0) throw new Error("图片预览合计超过客户端字节上限")
+    if (budget.remainingBytes <= 0) throw new PreviewBudgetError()
     const { data } = await decodePreviewImage(name, source)
     if (!data) throw new Error("图片预览不可用")
-    if (data.byteLength > budget.remainingBytes) throw new Error("图片预览合计超过客户端字节上限")
+    if (data.byteLength > budget.remainingBytes) throw new PreviewBudgetError()
     budget.remainingBytes -= data.byteLength
+    budget.decodedSizes?.push(data.byteLength)
     images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64"), group })
   }
   if (direct) await add(filename, bytes, filename)
@@ -77,7 +192,21 @@ export async function readBotMessageImages(files: readonly BotInputFile[]): Prom
   const budget = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
   const images: DraftAttachmentImage[] = []
   for (const file of files)
-    images.push(...await readBotAttachmentImages(file, "bot-group-preview:" + file.id, budget))
+    images.push(...await readBotAttachmentImages(file, "bot-message-preview:" + file.id, budget))
+  return images
+}
+
+/** A legacy caller requests one entire attachment. Share the same receipt byte ledger as paginated full reads. */
+export async function readBotMessageAttachmentImages(lookup: () => BotInputFile[], inputId: string,
+  rememberSizes: RememberPreviewSizes) {
+  const files = lookup()
+  const file = files.find(item => item.id === inputId)
+  if (!file) throw new BotError("NOT_FOUND", "此消息没有该图片附件")
+  const decodedSizes: number[] = []
+  const images = await readBotAttachmentImages(file, "bot-message-preview:" + file.id,
+    { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES, decodedSizes })
+  const current = revalidatePreviewFiles(files, lookup)
+  accountFullPreview(current, { file, index: 0 }, decodedSizes, rememberSizes)
   return images
 }
 
@@ -90,7 +219,7 @@ export class BotImageImportBatch {
     const filename = basename(name).replace(/[. ]+$/, "")
     const mimeType = botImageMime(filename, bytes.byteLength)
     if (!mimeType) throw new Error("请选择非空且不超过 5 MiB 的 PNG、JPEG 或 WebP 图片")
-    await decodeChatImage(filename, bytes.slice(0))
+    const { normalizedBytes } = await decodeChatImage(filename, bytes.slice(0))
     const dir = join(await managedRoot(true), randomUUID())
     const digest = createHash("sha256").update(Buffer.from(bytes)).digest("hex")
     const version = join(dir, ".bot-deliveries", digest)
@@ -100,7 +229,8 @@ export class BotImageImportBatch {
     const path = join(version, "source" + extname(filename).toLowerCase())
     await writeFile(path, Buffer.from(bytes), { flag: "wx", mode: 0o600 })
     this.addRetained(index, {
-      filename, filePath: "", mimeType, size: bytes.byteLength, content: "", truncated: false
+      filename, filePath: "", mimeType, size: bytes.byteLength, content: "", truncated: false,
+      previewImageBytes: [normalizedBytes]
     }, path)
   }
 
