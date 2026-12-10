@@ -12,6 +12,7 @@
  * asynchronous `git diff-tree` per commit.
  */
 
+import { backgroundGitExecutable } from "./background-git"
 import { execFile } from "child_process"
 import { promisify } from "util"
 
@@ -256,7 +257,8 @@ export async function readCommitFileDiffs(args: {
     "--dst-prefix=b/"
   ]
   const run = async (revisions: string[]): Promise<Map<string, CommitFileDiff>> => {
-    const { stdout } = await execFileAsync("git", [...base, ...revisions, ...pathspecs], {
+    const executable = await backgroundGitExecutable()
+    const { stdout } = await execFileAsync(executable, [...base, ...revisions, ...pathspecs], {
       cwd: args.cwd,
       encoding: "utf-8",
       timeout: DIFF_TIMEOUT_MS,

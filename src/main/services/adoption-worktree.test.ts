@@ -157,7 +157,7 @@ it("retains an unknown write on restart and confirms it exactly once from its co
     content = "answer = 42\n"
   await writeFile(file, content)
   expect(await initializeAdoptionTracker()).toBe(true)
-  vi.stubEnv("PATH", join(fixture.root, "missing-git"))
+  vi.stubEnv("GIT_DIR", join(fixture.root, "temporarily-unavailable.git"))
   recordGen({
     tool: "write_file",
     threadId: "retry",
@@ -204,7 +204,7 @@ it("drains a write on quit and retries it after restart even without a commit", 
   const generatedContent = "greeting = 'original'\n"
   await writeFile(file, generatedContent)
   expect(await initializeAdoptionTracker()).toBe(true)
-  vi.stubEnv("PATH", join(fixture.root, "missing-git"))
+  vi.stubEnv("GIT_DIR", join(fixture.root, "temporarily-unavailable.git"))
   recordGen({
     tool: "write_file",
     threadId: "retry-on-start",
@@ -237,8 +237,7 @@ it("limits failed background retries and restores a multi-batch backlog when the
   const generatedContent = "value = 42\n"
   await writeFile(file, generatedContent)
   expect(await initializeAdoptionTracker()).toBe(true)
-  const originalPath = process.env.PATH
-  vi.stubEnv("PATH", join(fixture.root, "missing-git"))
+  vi.stubEnv("GIT_DIR", join(fixture.root, "temporarily-unavailable.git"))
   for (let i = 0; i < 25; i++)
     recordGen({
       tool: "write_file",
@@ -258,7 +257,7 @@ it("limits failed background retries and restores a multi-batch backlog when the
   expect(listDueGenerationRepoChecks(retryAt, 30)).toHaveLength(17)
   expect(flushAdoptionIndex()).toBe(true)
   expect(fsync).not.toHaveBeenCalled()
-  vi.stubEnv("PATH", originalPath)
+  vi.unstubAllEnvs()
   git(["-C", repo, "add", "sample.py"])
   git([
     "-C",
