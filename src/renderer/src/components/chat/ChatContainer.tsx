@@ -12488,6 +12488,12 @@ export function ChatContainer({
                       />}
                       <UserInputRequestDialog
                         request={pendingUserInput}
+                        draft={userInputDraft}
+                        onDraftChange={
+                          pendingUserInput
+                            ? (update) => setUserInputDraft(pendingUserInput.requestId, update)
+                            : undefined
+                        }
                         onSubmit={handleUserInputSubmit}
                         onLayoutChange={handleUserInputDialogLayoutChange}
                         ownsEscape={surface === "default" || surface === "btw" ? ownsEscape : undefined}
