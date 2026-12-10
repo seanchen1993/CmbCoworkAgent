@@ -314,7 +314,7 @@ async function syncWorkspace(
     })
     return { role, status: blocked ? "paused" : "failed", message }
   } finally {
-    if (role === "read") {
+    if (role === "write") {
       previewRevisions.set(item.idKey, (previewRevisions.get(item.idKey) ?? 0) + 1)
     }
     syncingRole = null
@@ -379,13 +379,13 @@ async function listFromState(state: KnowledgeBaseState | null): Promise<Knowledg
           syncing: syncingId === item.idKey && syncingRole === entry.role
         }))
       )
-      const read = workspaces.find((entry) => entry.role === "read")!
+      const write = workspaces.find((entry) => entry.role === "write")!
       return {
         ...item,
         workspaces,
         previewRevision: previewRevisions.get(item.idKey) ?? 0,
-        localPath: read.localPath,
-        localValid: read.localValid
+        localPath: write.localPath,
+        localValid: write.localValid
       }
     })
   )
