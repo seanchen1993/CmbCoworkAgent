@@ -3,10 +3,11 @@ import { SceneGraph } from "@open-pencil/scene-graph"
 const MAX_JSON_LENGTH = 32 * 1024 * 1024
 const MAX_NODES = 50_000
 
-function encode(_key: string, value: unknown): unknown {
+function encode(_key: string, value: unknown, includeBytes = true): unknown {
   if (value instanceof Map) return { $canvasType: "map", entries: [...value] }
   if (value instanceof Set) return { $canvasType: "set", entries: [...value] }
-  if (value instanceof Uint8Array) return { $canvasType: "bytes", entries: Array.from(value) }
+  if (value instanceof Uint8Array)
+    return { $canvasType: "bytes", entries: includeBytes ? Array.from(value) : [] }
   return value
 }
 
@@ -43,7 +44,12 @@ type GraphFields = Pick<
   | "figSchemaDeflated"
 >
 
-export function exportSceneJson(graph: SceneGraph, pageId: string, revision: number): string {
+export function exportSceneJson(
+  graph: SceneGraph,
+  pageId: string,
+  revision: number,
+  budget?: { maxBytes: number; errorMessage: string }
+): string {
   const {
     rootId,
     nodes,
@@ -56,26 +62,41 @@ export function exportSceneJson(graph: SceneGraph, pageId: string, revision: num
     figKiwiVersion,
     figSchemaDeflated
   } = graph
-  const json = JSON.stringify(
-    {
-      version: 1,
-      revision,
-      pageId,
-      graph: {
-        rootId,
-        nodes,
-        images,
-        variables,
-        variableCollections,
-        documentKind,
-        documentColorSpace,
-        enabledLibraries,
-        figKiwiVersion,
-        figSchemaDeflated
-      } satisfies GraphFields
-    },
-    encode
-  )
+  const scene = {
+    version: 1,
+    revision,
+    pageId,
+    graph: {
+      rootId,
+      nodes,
+      images,
+      variables,
+      variableCollections,
+      documentKind,
+      documentColorSpace,
+      enabledLibraries,
+      figKiwiVersion,
+      figSchemaDeflated
+    } satisfies GraphFields
+  }
+  if (budget) {
+    let byteEntriesSize = 0
+    const base = JSON.stringify(scene, (key, value: unknown) => {
+      if (value instanceof Uint8Array && value.length > 0) {
+        // The base includes the brackets. Count the commas and decimal digits separately.
+        byteEntriesSize += value.length - 1
+        for (let index = 0; index < value.length; index++) {
+          const byte = value[index]
+          byteEntriesSize += byte >= 100 ? 3 : byte >= 10 ? 2 : 1
+        }
+        if (byteEntriesSize > budget.maxBytes) throw new Error(budget.errorMessage)
+      }
+      return encode(key, value, false)
+    })
+    if (new TextEncoder().encode(base).length + byteEntriesSize > budget.maxBytes)
+      throw new Error(budget.errorMessage)
+  }
+  const json = JSON.stringify(scene, encode)
   if (json.length > MAX_JSON_LENGTH) throw new Error("Scene JSON exceeds the PoC size limit")
   return json
 }

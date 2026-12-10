@@ -2,12 +2,15 @@ import { lstat, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os"
 import { basename, extname, isAbsolute, join } from "node:path"
 import { dialog, type BrowserWindow } from "electron"
+import sharp from "sharp"
 import type {
   CanvasAttachment,
   CanvasDecodeResult,
   CanvasDomCommitResult
 } from "../../../../shared/design-canvas"
+import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
 import {
+  normalizePixsoImageHash,
   PIXSO_LIMITS,
   type CanvasPixsoImportCommit,
   type CanvasPixsoImportStage,
@@ -60,6 +63,47 @@ async function readInputFile(path: string, limit: number, signal: AbortSignal) {
   }
 }
 
+const RASTER_IMAGE_EXTENSIONS = new Set(["", ".png", ".jpg", ".jpeg", ".webp", ".gif"])
+const RASTER_IMAGE_FORMATS = new Set(["png", "jpeg", "webp", "gif"])
+const FORBIDDEN_IMAGE_KEYS = new Set(["__proto__", "constructor", "prototype"])
+
+function skipPixsoEntry(path: string, key: string) {
+  return (
+    shouldSkipPackageRelativePath(path) ||
+    shouldSkipPackageRelativePath(key) ||
+    key.split("/").some((part) => part === "assets" || part.startsWith("._"))
+  )
+}
+
+function pixsoImageKey(fileName: string) {
+  const ext = extname(fileName)
+  if (!RASTER_IMAGE_EXTENSIONS.has(ext)) return null
+  const stem = ext ? fileName.slice(0, -ext.length) : fileName
+  if (!stem || stem.length > 256 || FORBIDDEN_IMAGE_KEYS.has(stem)) {
+    throw new Error("ZIP 包含无效的图片文件名")
+  }
+  return stem
+}
+
+async function validatePixsoImage(data: Buffer) {
+  checkCanvasImagePixels(data, PIXSO_LIMITS.imagePixels)
+  try {
+    const image = sharp(data, {
+      animated: true,
+      limitInputPixels: PIXSO_LIMITS.imagePixels,
+      failOn: "warning"
+    })
+    const { format } = await image.metadata()
+    if (!format || !RASTER_IMAGE_FORMATS.has(format)) throw new Error("Unsupported raster format")
+    await image
+      .raw()
+      .timeout({ seconds: PIXSO_LIMITS.timeout / 1000 })
+      .toBuffer()
+  } catch (cause) {
+    throw new Error("Pixso 图片格式无法校验或图片数据已损坏", { cause })
+  }
+}
+
 export async function readPixsoBundle(
   path: string,
   signal: AbortSignal = AbortSignal.timeout(PIXSO_LIMITS.timeout)
@@ -74,6 +118,7 @@ export async function readPixsoBundle(
     signal
   )
   let jsonBytes: Buffer = bytes
+  let images: Record<string, Uint8Array> | undefined
   if (extension === ".zip") {
     const directory = await mkdtemp(join(tmpdir(), "cmb-pixso-"))
     try {
@@ -81,27 +126,68 @@ export async function readPixsoBundle(
       await writeFile(copy, bytes, { mode: 0o600, signal })
       const paths = new Set<string>()
       let declaredBytes = 0
-      let candidate: Buffer | undefined
+      let candidate: { bytes: Buffer; imageDirectory: string } | undefined
+      const zipOptions = { strict: true, signal }
       await visitZipStreaming(
         copy,
         ZIP_LIMITS,
         async (entry) => {
-          const key = entry.relativePath.normalize("NFC").toLowerCase()
+          const key = normalizePixsoImageHash(entry.relativePath)
           if (paths.has(key)) throw new Error("ZIP 包含重复路径")
           paths.add(key)
           declaredBytes += entry.headerSize
           if (declaredBytes > PIXSO_LIMITS.expanded) throw new Error("ZIP 声明展开体积超过 128 MiB")
-          if (entry.isDirectory || shouldSkipPackageRelativePath(key)) return
+          if (entry.isDirectory || skipPixsoEntry(entry.relativePath, key)) return
           const parts = key.split("/")
-          if (parts.length > 2 || parts.includes("assets") || !key.endsWith(".json")) return
+          if (parts.length > 2 || !key.endsWith(".json")) return
+          if (parts[0] === "images" && parts[1] !== "design.json") return
           if (candidate) throw new Error("ZIP 包含多个候选 JSON，请只保留一个 Pixso 节点树")
           if (entry.headerSize > PIXSO_LIMITS.json) throw new Error("Pixso JSON 超过 8 MiB")
-          candidate = await readZipEntryBounded(entry, PIXSO_LIMITS.json, signal)
+          candidate = {
+            bytes: await readZipEntryBounded(entry, PIXSO_LIMITS.json, signal),
+            imageDirectory: parts.length === 2 ? `${parts[0]}/images/` : "images/"
+          }
         },
-        { strict: true, signal }
+        zipOptions
       )
       if (!candidate) throw new Error("ZIP 根目录或一级目录中找不到 Pixso JSON")
-      jsonBytes = candidate
+      const { imageDirectory } = candidate
+      jsonBytes = candidate.bytes
+      const matched = new Map<string, Uint8Array>()
+      let imageBytes = 0
+      await visitZipStreaming(
+        copy,
+        ZIP_LIMITS,
+        async (entry) => {
+          const key = normalizePixsoImageHash(entry.relativePath)
+          if (
+            entry.isDirectory ||
+            !key.startsWith(imageDirectory) ||
+            skipPixsoEntry(entry.relativePath, key)
+          )
+            return
+          const fileName = key.slice(imageDirectory.length)
+          if (fileName.includes("/")) return
+          const hash = pixsoImageKey(fileName)
+          if (!hash) return
+          if (matched.has(hash)) throw new Error("ZIP 包含重复的图片资源")
+          if (matched.size >= PIXSO_LIMITS.imageCount) throw new Error("Pixso 图片数量超过限制")
+          if (entry.headerSize > PIXSO_LIMITS.imageBytes)
+            throw new Error("单张 Pixso 图片超过 4 MiB")
+          imageBytes += entry.headerSize
+          if (imageBytes > PIXSO_LIMITS.imageTotalBytes)
+            throw new Error("Pixso 图片总大小超过 24 MiB")
+          const data = await readZipEntryBounded(entry, PIXSO_LIMITS.imageBytes, signal)
+          await validatePixsoImage(data)
+          signal.throwIfAborted()
+          matched.set(hash, Uint8Array.from(data))
+        },
+        zipOptions
+      )
+      if (matched.size > 0) {
+        images = Object.create(null) as Record<string, Uint8Array>
+        for (const [hashKey, data] of matched) images[hashKey] = data
+      }
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
@@ -113,7 +199,12 @@ export async function readPixsoBundle(
   } catch {
     throw new Error("Pixso JSON 必须采用 UTF-8 编码")
   }
-  return { kind: "pixso", json, title: basename(path, extname(path)).slice(0, 255) || "Pixso 设计" }
+  return {
+    kind: "pixso",
+    json,
+    title: basename(path, extname(path)).slice(0, 255) || "Pixso 设计",
+    ...(images ? { images } : {})
+  }
 }
 
 export type PixsoImportTarget = { mode: "new" } | ({ mode: "insert" } & CanvasAttachment)

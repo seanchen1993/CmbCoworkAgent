@@ -7,6 +7,7 @@ import {
   type CanvasDecoderRequest
 } from "../../../../shared/design-canvas-decoder-ipc"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
+import { normalizePixsoImageHash, PIXSO_LIMITS } from "../../../../shared/design-canvas-pixso-ipc"
 import { parseCanvasScene } from "./document-store"
 import { installCanvasEditorProtocol } from "./editor-protocol"
 
@@ -74,10 +75,33 @@ export async function decodeCanvasInView(
     const decoded = await pending.promise
     const scene = parseCanvasScene(decoded.scene)
     const images = scene.graph.images as { entries?: Array<[string, { entries: number[] }]> }
-    if (request.kind === "pixso" && images?.entries?.length)
-      throw new Error("Pixso 场景包含未预期的图片")
+    if (request.kind === "pixso") {
+      const allowed = new Map(
+        Object.entries(request.images ?? {}).map(([key, bytes]) => [
+          normalizePixsoImageHash(key),
+          bytes
+        ])
+      )
+      const seen = new Set<string>()
+      for (const [key, { entries }] of images?.entries ?? []) {
+        const hash = normalizePixsoImageHash(key)
+        const expected = allowed.get(hash)
+        if (
+          !expected ||
+          seen.has(hash) ||
+          !Array.isArray(entries) ||
+          entries.length !== expected.length ||
+          entries.some((byte, index) => byte !== expected[index])
+        )
+          throw new Error("Pixso 场景包含未预期的图片")
+        seen.add(hash)
+      }
+    }
     for (const [, { entries }] of images?.entries ?? [])
-      checkCanvasImagePixels(Uint8Array.from(entries))
+      checkCanvasImagePixels(
+        Uint8Array.from(entries),
+        request.kind === "pixso" ? PIXSO_LIMITS.imagePixels : undefined
+      )
     if (protocol.attemptedExternalUrls.length) throw new Error("设计文件包含外部请求")
     return decoded
   } finally {

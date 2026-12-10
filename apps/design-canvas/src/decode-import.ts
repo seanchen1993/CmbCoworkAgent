@@ -21,10 +21,11 @@ declare global {
 }
 
 async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult> {
-  const { graph, page, diagnostics } = restorePixsoScene(input.json, input.title)
-  const scene = exportSceneJson(graph, page.id, 0)
-  if (new TextEncoder().encode(scene).length > PIXSO_LIMITS.scene)
-    throw new Error("Pixso 画布超过 32 MiB")
+  const { graph, page, diagnostics } = restorePixsoScene(input.json, input.title, input.images)
+  const scene = exportSceneJson(graph, page.id, 0, {
+    maxBytes: PIXSO_LIMITS.scene,
+    errorMessage: "Pixso 画布超过 32 MiB"
+  })
   const roots = graph.getChildren(page.id)
   let preview: Uint8Array | undefined
   try {

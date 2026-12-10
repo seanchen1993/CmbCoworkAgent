@@ -6,6 +6,7 @@ import { join, resolve } from "node:path"
 import AdmZip from "adm-zip"
 import { build } from "esbuild"
 import { _electron, type ElectronApplication, type Page } from "playwright"
+import sharp from "sharp"
 import type { BrowserWindow } from "electron"
 import {
   CANVAS_API,
@@ -41,6 +42,12 @@ const preload = join(workspace, "preload.cjs")
 const html = join(workspace, "window.html")
 const plain = join(workspace, "纯 JSON.json")
 const zipPath = join(workspace, "Pixso 画板.zip")
+const imageZipPath = join(workspace, "Pixso 含图画板.zip")
+const embeddedHash = "69b5845008d42c4e738bf8c86a42567401c2c8ae"
+const embeddedPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+  "base64"
+)
 let app: ElectronApplication | undefined
 let page: Page
 
@@ -51,6 +58,30 @@ try {
   archive.addFile("导出/design.json", Buffer.from(json))
   archive.addFile("导出/assets/ignored.svg", Buffer.from("<svg/>"))
   archive.writeZip(zipPath)
+  const imageArchive = new AdmZip()
+  imageArchive.addFile(
+    "导出/design.json",
+    Buffer.from(
+      JSON.stringify([
+        {
+          id: "30:5013",
+          type: "RECTANGLE",
+          name: "如何科学规划养老 1",
+          width: 240,
+          height: 120,
+          fills: [
+            {
+              type: "IMAGE",
+              scaleMode: "FILL",
+              imageHash: embeddedHash
+            }
+          ]
+        }
+      ])
+    )
+  )
+  imageArchive.addFile(`导出/images/${embeddedHash}.png`, embeddedPng)
+  imageArchive.writeZip(imageZipPath)
   await writeFile(html, "<!doctype html><title>Pixso canvas test</title>")
   await writeFile(preload, await readFile(join(out, "preload/index.js")))
   await build({
@@ -135,6 +166,23 @@ try {
       await new Promise((resolve) => setTimeout(resolve, 50))
     }
     throw new Error("Pixso revision did not settle: " + revision)
+  }
+  async function assertImageDraws(nodeId: string): Promise<void> {
+    const png = await app!.evaluate(async (_electron, id) => {
+      const capture = await globalThis.pixsoHarness.host.command({
+        type: "capture_target_png",
+        nodeId: id
+      })
+      if (!("bytes" in capture)) throw new Error("Missing Pixso layer capture")
+      return Array.from(capture.bytes)
+    }, nodeId)
+    const { data, info } = await sharp(Buffer.from(png))
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true })
+    const offset =
+      (Math.floor(info.height / 2) * info.width + Math.floor(info.width / 2)) * info.channels
+    assert.deepEqual([...data.subarray(offset, offset + 4)], [0, 255, 0, 255])
   }
 
   await boot()
@@ -255,8 +303,82 @@ try {
   assert.equal(jsonCanvas.session.state.canvas?.source, "pixso_zip")
   await attach(jsonCanvas.session.id)
   assert.equal(rootCount(await revisionState(0)), rootCount(initial))
+
+  await select(imageZipPath)
+  const imageStage = await invoke<CanvasPixsoImportStage>("stagePixsoImport", {
+    mode: "new",
+    requestId: "with-images"
+  })
+  assert.equal(imageStage.rootCount, 1)
+  assert.equal(
+    imageStage.diagnostics.some((item) => item.code === "pixso-image-placeholder"),
+    false
+  )
+  const imageCanvas = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
+    "commitPixsoImport",
+    {
+      mode: "new",
+      jobId: imageStage.jobId,
+      commandId: "with-images"
+    }
+  )
+  assert.equal(imageCanvas.status, "created")
+  await attach(imageCanvas.session.id)
+  const imageInitial = await revisionState(0)
+  const restoredRect = imageInitial.nodes.find((node) => node.name === "如何科学规划养老 1")
+  assert.ok(restoredRect)
+  assert.equal(restoredRect.imageFillIndex, 0)
+  await assertImageDraws(restoredRect.id)
+  await app!.close()
+  await boot()
+  const imageLease = await attach(imageCanvas.session.id)
+  await revisionState(0)
+  const exportedImageScene = await app!.evaluate(async () => {
+    const exported = await globalThis.pixsoHarness.host.command({ type: "export_scene_json" })
+    if (!("json" in exported)) throw new Error("Missing reopened Pixso image scene")
+    return JSON.parse(exported.json)
+  })
+  const reopenedRect = (
+    exportedImageScene.graph.nodes.entries as Array<
+      [string, { name?: string; fills?: Array<{ type?: string; imageHash?: string }> }]
+    >
+  ).find(([, node]) => node.name === "如何科学规划养老 1")?.[1]
+  assert.equal(reopenedRect?.fills?.[0]?.type, "IMAGE")
+  assert.equal(reopenedRect?.fills?.[0]?.imageHash, embeddedHash)
+  const imageEntries = exportedImageScene.graph.images.entries as Array<
+    [string, { entries: number[] }]
+  >
+  assert.equal(imageEntries.length, 1)
+  assert.equal(imageEntries[0][0], embeddedHash)
+  assert.deepEqual(imageEntries[0][1].entries, Array.from(embeddedPng))
+
+  await select(imageZipPath)
+  const insertImageStage = await invoke<CanvasPixsoImportStage>("stagePixsoImport", {
+    ...imageLease,
+    mode: "insert",
+    requestId: "insert-with-images"
+  })
+  const insertedImageResult = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
+    "commitPixsoImport",
+    {
+      ...imageLease,
+      mode: "insert",
+      jobId: insertImageStage.jobId,
+      commandId: "insert-with-images",
+      baseRevision: 0
+    }
+  )
+  assert.equal(insertedImageResult.status, "inserted")
+  const afterInsert = await revisionState(1)
+  assert.equal(rootCount(afterInsert), 2)
+  const insertedRect = afterInsert.nodes.find(
+    (node) => node.parentId === afterInsert.pageId && node.id !== restoredRect.id
+  )
+  assert.ok(insertedRect)
+  await assertImageDraws(insertedRect.id)
+
   console.log(
-    "Electron Pixso ZIP, standalone JSON, editing, restart, revision conflict and undo/redo passed"
+    "Electron Pixso ZIP, embedded images, standalone JSON, editing, restart, revision conflict and undo/redo passed"
   )
 } finally {
   await app?.close().catch(() => undefined)

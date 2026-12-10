@@ -10,10 +10,12 @@ import Matrix, { type Mat3 } from "@open-pencil/scene-graph/matrix"
 import { parsePluginVectorPath } from "@open-pencil/scene-graph/parse-path"
 import { mergeVectorNetworks, validateVectorNetwork } from "@open-pencil/scene-graph/vector-network"
 import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
-import { PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
+import { checkCanvasImagePixels } from "../../../src/shared/design-canvas-image"
+import { normalizePixsoImageHash, PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
 
 type JsonRecord = Record<string, unknown>
 type Report = (code: string, message: string) => void
+type ResolveImage = (hash: unknown) => string | undefined
 const geometryLimit = 1_000_000
 const supportedNodes = [
   "FRAME",
@@ -121,7 +123,33 @@ function matrix(value: unknown): Mat3 | undefined {
   return terms ? [...terms, 0, 0, 1] : undefined
 }
 
-function paints(value: unknown, report: Report): Fill[] {
+const imageFilterKeys = [
+  "exposure",
+  "contrast",
+  "saturation",
+  "temperature",
+  "tint",
+  "highlights",
+  "shadows"
+] as const
+
+function imageFilters(value: unknown): Fill["filters"] {
+  const source = record(value)
+  const output: NonNullable<Fill["filters"]> = {}
+  let hasNonZero = false
+  for (const key of imageFilterKeys) {
+    const entry = source[key]
+    if (typeof entry !== "number" || !Number.isFinite(entry)) continue
+    const clamped = Math.max(-1, Math.min(1, entry))
+    if (clamped !== 0) {
+      output[key] = clamped
+      hasNonZero = true
+    }
+  }
+  return hasNonZero ? output : undefined
+}
+
+function paints(value: unknown, report: Report, resolveImage?: ResolveImage): Fill[] {
   return list(value).flatMap<Fill>((raw) => {
     const paint = record(raw)
     const base = {
@@ -130,6 +158,41 @@ function paints(value: unknown, report: Report): Fill[] {
       blendMode: choice(paint.blendMode, blendModes)
     }
     if (paint.type === "IMAGE") {
+      const imageHash = resolveImage?.(paint.imageHash)
+      if (imageHash) {
+        const imageScaleMode = choice(paint.scaleMode, ["FILL", "FIT", "CROP", "TILE"]) ?? "FILL"
+        const cropTerms = imageScaleMode === "CROP" ? affine(paint.imageTransform) : undefined
+        const imageTransform = cropTerms
+          ? {
+              m00: cropTerms[0],
+              m01: cropTerms[1],
+              m02: cropTerms[2],
+              m10: cropTerms[3],
+              m11: cropTerms[4],
+              m12: cropTerms[5]
+            }
+          : undefined
+        const imageRotation =
+          finite(paint.rotation) && paint.rotation !== 0 ? paint.rotation : undefined
+        const scale =
+          imageScaleMode === "TILE" && finite(paint.scalingFactor) && paint.scalingFactor > 0
+            ? paint.scalingFactor
+            : undefined
+        const filters = imageFilters(paint.filters)
+        return [
+          {
+            ...base,
+            type: "IMAGE",
+            color: { r: 1, g: 1, b: 1, a: 1 },
+            imageHash,
+            imageScaleMode,
+            ...(imageTransform ? { imageTransform } : {}),
+            ...(imageRotation !== undefined ? { imageRotation } : {}),
+            ...(scale !== undefined ? { scale } : {}),
+            ...(filters ? { filters } : {})
+          } satisfies Fill
+        ]
+      }
       report("pixso-image-placeholder", "外部图片资源未嵌入，已使用占位填充")
       return [{ ...base, type: "SOLID", color: { r: 0.78, g: 0.81, b: 0.85, a: 1 } } satisfies Fill]
     }
@@ -162,7 +225,11 @@ function paints(value: unknown, report: Report): Fill[] {
   })
 }
 
-function strokes(source: JsonRecord, report: Report): Partial<SceneNode> {
+function strokes(
+  source: JsonRecord,
+  report: Report,
+  resolveImage?: ResolveImage
+): Partial<SceneNode> {
   const strokeWeight = positive(source.strokeWeight, 1)
   const strokeAlign =
     choice(source.strokeAlign, ["INSIDE", "CENTER", "OUTSIDE"]) ??
@@ -180,7 +247,7 @@ function strokes(source: JsonRecord, report: Report): Partial<SceneNode> {
   )
   const output: Stroke[] = list(source.strokes).flatMap((raw) => {
     const stroke = record(raw)
-    return paints([stroke], report).map((paint) => ({
+    return paints([stroke], report, resolveImage).map((paint) => ({
       ...paint,
       weight: positive(stroke.weight, strokeWeight),
       align: choice(stroke.align, ["INSIDE", "CENTER", "OUTSIDE"]) ?? strokeAlign,
@@ -375,7 +442,11 @@ function textProperties(source: JsonRecord, report: Report): Partial<SceneNode> 
   }
 }
 
-function vectorNetwork(source: JsonRecord, report: Report): SceneNode["vectorNetwork"] {
+function vectorNetwork(
+  source: JsonRecord,
+  report: Report,
+  resolveImage?: ResolveImage
+): SceneNode["vectorNetwork"] {
   const raw = record(source.vectorNetwork)
   if (Array.isArray(raw.vertices) && Array.isArray(raw.segments) && raw.segments.length) {
     const vertices = raw.vertices.map((value) => {
@@ -400,20 +471,23 @@ function vectorNetwork(source: JsonRecord, report: Report): SceneNode["vectorNet
         tangentEnd: point(segment.tangentEnd)
       }
     })
-    const regions = list(raw.regions).map((value) => {
-      const region = record(value)
-      return {
-        windingRule: choice(region.windingRule, windingRules) ?? "NONZERO",
-        loops: region.loops,
-        fills: Array.isArray(region.fills) ? paints(region.fills, report) : undefined
-      }
-    })
+    const regionSources = list(raw.regions).map(record)
+    const regions = regionSources.map((region) => ({
+      windingRule: choice(region.windingRule, windingRules) ?? "NONZERO",
+      loops: region.loops
+    }))
     const network = { vertices, segments, regions }
     if (
       vertices.every((vertex) => finite(vertex.x) && finite(vertex.y)) &&
       validateVectorNetwork(network).length === 0
-    )
-      return network as NonNullable<SceneNode["vectorNetwork"]>
+    ) {
+      const validated = network as NonNullable<SceneNode["vectorNetwork"]>
+      for (const [index, region] of validated.regions.entries()) {
+        const fills = regionSources[index].fills
+        if (Array.isArray(fills)) region.fills = paints(fills, report, resolveImage)
+      }
+      return validated
+    }
     report("pixso-vector-network", "矢量网络无效，已尝试使用矢量路径")
   }
   const paths = list(source.vectorPaths).flatMap((value) => {
@@ -434,7 +508,11 @@ function vectorNetwork(source: JsonRecord, report: Report): SceneNode["vectorNet
   return paths.length ? mergeVectorNetworks(paths) : null
 }
 
-export function restorePixsoScene(json: string, title: string) {
+export function restorePixsoScene(
+  json: string,
+  title: string,
+  images?: Record<string, Uint8Array>
+) {
   if (new TextEncoder().encode(json).length > PIXSO_LIMITS.json)
     throw new Error("Pixso JSON 超过 8 MiB")
   let parsed: unknown
@@ -450,6 +528,21 @@ export function restorePixsoScene(json: string, title: string) {
   graph.updateNode(page.id, { name: title })
   const diagnostics: CanvasDiagnostic[] = []
   const seen = new Set<string>()
+  const imageLookup = new Map<string, Uint8Array>()
+  for (const [key, bytes] of Object.entries(images ?? {})) {
+    if (bytes instanceof Uint8Array) imageLookup.set(normalizePixsoImageHash(key), bytes)
+  }
+  const resolveImage: ResolveImage = (rawHash) => {
+    if (typeof rawHash !== "string" || !rawHash || rawHash.length > 256) return undefined
+    const hash = normalizePixsoImageHash(rawHash)
+    const bytes = imageLookup.get(hash)
+    if (!bytes) return undefined
+    if (!graph.images.has(hash)) {
+      checkCanvasImagePixels(bytes, PIXSO_LIMITS.imagePixels)
+      graph.images.set(hash, bytes)
+    }
+    return hash
+  }
   let visited = 0
 
   function add(
@@ -525,11 +618,11 @@ export function restorePixsoScene(json: string, title: string) {
       bottomRightRadius,
       independentCorners: !equalCorners,
       cornerSmoothing: fraction(source.cornerSmoothing, 0),
-      fills: Array.isArray(source.fills) ? paints(source.fills, report) : node.fills,
-      ...strokes(source, report),
+      fills: Array.isArray(source.fills) ? paints(source.fills, report, resolveImage) : node.fills,
+      ...strokes(source, report, resolveImage),
       effects: effects(source.effects, report),
       ...(type === "TEXT" ? textProperties(source, report) : {}),
-      ...(type === "VECTOR" ? { vectorNetwork: vectorNetwork(source, report) } : {}),
+      ...(type === "VECTOR" ? { vectorNetwork: vectorNetwork(source, report, resolveImage) } : {}),
       ...(type === "ELLIPSE" && source.arcData
         ? {
             arcData: {

@@ -3,7 +3,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import AdmZip from "adm-zip"
 import type { BrowserWindow } from "electron"
+import sharp from "sharp"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
 import { PIXSO_LIMITS } from "../../../../shared/design-canvas-pixso-ipc"
 import { CanvasPixsoImporter, readPixsoBundle } from "./pixso-import"
 
@@ -12,6 +14,10 @@ vi.mock("electron", () => ({ dialog: { showOpenDialog: pick } }))
 vi.mock("./decoder-host", () => ({ decodeCanvasInView: decode }))
 
 const json = JSON.stringify([{ id: "1:1", type: "FRAME", name: "画板", children: [] }])
+const pngA = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+  "base64"
+)
 let directory: string
 let importer: CanvasPixsoImporter
 
@@ -26,10 +32,10 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true })
 })
 
-async function zip(entries: Record<string, string>) {
+async function zip(entries: Record<string, string | Buffer>) {
   const archive = new AdmZip()
   for (const [name, contents] of Object.entries(entries))
-    archive.addFile(name, Buffer.from(contents))
+    archive.addFile(name, Buffer.isBuffer(contents) ? contents : Buffer.from(contents))
   const file = join(directory, "画板.zip")
   await writeFile(file, archive.toBuffer())
   return file
@@ -101,6 +107,96 @@ describe("Pixso bundle input", () => {
     bytes.writeUInt32LE(PIXSO_LIMITS.expanded + 1, centralDirectory + 24)
     await writeFile(declared, bytes)
     await expect(readPixsoBundle(declared)).rejects.toThrow("128 MiB")
+  })
+  it("extracts images/ next to the matched Pixso JSON and rejects invalid/duplicate/oversized images", async () => {
+    const pngB = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+      "base64"
+    )
+    const hash = "69b5845008d42c4e738bf8c86a42567401c2c8ae"
+    const wrapped = await readPixsoBundle(
+      await zip({
+        "导出/design.json": json,
+        [`导出/images/${hash.toUpperCase()}.PNG`]: pngA,
+        [`导出/images/._${hash}.png`]: "appledouble",
+        "__MACOSX/images/._corrupt.png": "appledouble",
+        "导出/images/notes.txt": "ignored text",
+        "images/unrelated.png": "not an image",
+        "other/images/oversized.png": Buffer.alloc(PIXSO_LIMITS.imageBytes + 1)
+      })
+    )
+    expect(wrapped.images?.[hash]).toEqual(Uint8Array.from(pngA))
+    expect(wrapped.images?.unrelated).toBeUndefined()
+    expect(wrapped.images?.notes).toBeUndefined()
+
+    const rootAndRaw = await readPixsoBundle(
+      await zip({
+        "._design.json": "appledouble",
+        "design.json": json,
+        [`images/${hash}`]: pngB
+      })
+    )
+    expect(rootAndRaw.images?.[hash]).toEqual(Uint8Array.from(pngB))
+
+    await expect(
+      readPixsoBundle(
+        await zip({
+          "design.json": json,
+          "images/dup.png": pngA,
+          "images/DUP.jpg": pngB
+        })
+      )
+    ).rejects.toThrow("重复的图片资源")
+
+    await expect(
+      readPixsoBundle(
+        await zip({
+          "design.json": json,
+          "images/bad.png": "not an image"
+        })
+      )
+    ).rejects.toThrow("图片格式无法校验")
+
+    const oversizedImage = Buffer.alloc(PIXSO_LIMITS.imageBytes + 1)
+    await expect(
+      readPixsoBundle(
+        await zip({
+          "design.json": json,
+          "images/big.png": oversizedImage
+        })
+      )
+    ).rejects.toThrow("4 MiB")
+
+    const tooManyImages: Record<string, string | Buffer> = { "design.json": json }
+    for (let index = 0; index <= PIXSO_LIMITS.imageCount; index++) {
+      tooManyImages[`images/img_${index}.png`] = pngA
+    }
+    await expect(readPixsoBundle(await zip(tooManyImages))).rejects.toThrow("数量超过限制")
+  })
+
+  it.each(["png", "jpeg", "webp", "gif"] as const)(
+    "validates a complete %s image",
+    async (format) => {
+      const data = await sharp({
+        create: { width: 4, height: 3, channels: 3, background: "green" }
+      })
+        .toFormat(format)
+        .toBuffer()
+      const bundle = await readPixsoBundle(
+        await zip({ "design.json": json, [`images/hash.${format}`]: data })
+      )
+      expect(bundle.images?.hash).toEqual(Uint8Array.from(data))
+    }
+  )
+
+  it("rejects a referenced PNG with a readable header and truncated image data", async () => {
+    const truncated = pngA.subarray(0, 44)
+    expect(() => checkCanvasImagePixels(truncated, PIXSO_LIMITS.imagePixels)).not.toThrow()
+    const design = JSON.stringify([
+      { id: "image", type: "RECTANGLE", fills: [{ type: "IMAGE", imageHash: "hash" }] }
+    ])
+    const archive = await zip({ "design.json": design, "images/hash.png": truncated })
+    await expect(readPixsoBundle(archive)).rejects.toThrow("图片数据已损坏")
   })
 })
 
