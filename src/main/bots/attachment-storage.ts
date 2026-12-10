@@ -24,11 +24,13 @@ export function usesManagedWorkAttachmentStorage(work?: BotWorkItem): work is Bo
       work.conversation?.origin === "existing"))
 }
 
-export function workAttachmentStorage(workspace: string, work?: BotWorkItem): string | undefined {
+export function workAttachmentStorage(workspace: string, work?: BotWorkItem, create = true): string | undefined {
   if (!usesManagedWorkAttachmentStorage(work)) return undefined
   const row = getThreadCore(work.threadId)
   if (!row) throw new Error("原任务会话不存在，无法保存资料。")
-  return createWorkAttachmentStorage(workspace, work.threadId, botAttachmentReceiptKey(work.threadId, row))
+  const key = botAttachmentReceiptKey(work.threadId, row)
+  if (!create) return join(getProjectThreadDataDirectorySync(workspace, work.threadId), "attachments", key)
+  return createWorkAttachmentStorage(workspace, work.threadId, key)
 }
 
 export type BotInputHistoryResolver = () => {

@@ -17,6 +17,10 @@ vi.mock("./bots/conversation-link-authority", async importOriginal => ({
   ...await importOriginal<typeof import("./bots/conversation-link-authority")>(), findBotWorkThreadOwner: owner
 }))
 vi.mock("./chat-images", () => ({ stageChatImage: stage }))
+vi.mock("./ordinary-attachment-delivery", () => ({
+  ordinaryAttachmentEndpoint: (_thread: string, _scope: unknown, modelId: string) => () =>
+    ({ modelId, capability: modelId === "vision" ? "vision" : "text" })
+}))
 
 describe("ordinary workspace image attachment", () => {
   let root: string
@@ -34,6 +38,18 @@ describe("ordinary workspace image attachment", () => {
     { harnessProjectSession: { projectId: "project", kind: "chat" } },
     { harnessFeature: { projectId: "project", slug: "feature" } }
   ]
+
+  it.each([{}, ...projectScopes])("inspects each authorized draft without publishing pixels %j", async project => {
+    thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ workspacePath: root, ...project }) })
+    for (const modelId of ["text", "vision"]) {
+      const result = await stageWorkspaceChatImage(request(), sender, { modelId })
+      expect(result).toEqual({ filename: "chart.png", mimeType: "image/png", size: 3, chars: 0,
+        firstAuthorOffset: null, imageCount: 1, endpoint: { modelId, capability: modelId } })
+    }
+    expect(stage).not.toHaveBeenCalled()
+    thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ workspacePath: root, remoteReadOnly: true }) })
+    await expect(stageWorkspaceChatImage(request(), sender, { modelId: "vision" })).rejects.toThrow()
+  })
 
   it.each(projectScopes)(
     "invalidates project scopes after ownership or incarnation changes %j",

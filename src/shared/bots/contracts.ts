@@ -113,7 +113,7 @@ export type BotTaskState =
   | "superseded"
   | "outcome_unknown"
 
-export type BotAttachmentReceiptStatus = "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
+export type BotAttachmentReceiptStatus = import("../attachment-delivery").AttachmentReceiptStatus
 
 export interface BotTask {
   /** Persisted owner of a consumed input receipt; not a separate execution. */
@@ -655,6 +655,8 @@ export interface BotClient {
   readAttachmentImages?(
     botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string
   ): Promise<import("../file-attachment").DraftAttachmentImage[]>
+  inspectWorkspaceMention?(botId: string, threadId: string, fileId: string, maxChars: number, workId?: string):
+    Promise<import("../file-attachment").WorkspaceMentionInspection>
   /** Retain a selected file from the exact local Bot conversation's workspace. */
   attachWorkspaceFile?(
     botId: string, threadId: string, fileId: string, maxChars: number, workId?: string

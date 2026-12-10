@@ -642,6 +642,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     "slash",
     "desktopImageSurface",
     "allowWorkspaceImages",
+    "inspectBotMention",
     "atFileMentions"
   ]
   const predicates: string[] = []

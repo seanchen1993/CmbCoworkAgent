@@ -29,6 +29,17 @@ export function isVisualDocumentPath(filename: string): boolean {
   return /\.(?:docx|xlsx|html?)$/i.test(filename)
 }
 
+/** Display-only inspection of an authorized reference. No staged image IDs or file grants. */
+export interface WorkspaceMentionInspection {
+  filename: string
+  mimeType: string
+  size: number
+  chars: number
+  firstAuthorOffset: number | null
+  imageCount: number
+  endpoint: import("./attachment-delivery").AttachmentEndpoint
+}
+
 export interface WorkspaceChatImageRequest {
   maxLength?: number
   threadId: string

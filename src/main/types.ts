@@ -236,7 +236,7 @@ export interface Message {
   /** A sent-image receipt exists; only the scoped preview IPC may read its pixels. */
   hasChatImages?: true
   attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
-  attachmentDeliveryStatus?: "pending" | "confirmed" | "rejected" | "not-attempted"
+  attachmentDeliveryStatus?: import("../shared/attachment-delivery").AttachmentReceiptStatus
   /** Added only to desktop history responses; storage and model inputs ignore it. */
   botHistoryInputOrigin?: import("../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../shared/bots/file-delivery").BotHistoryDeliveryScope

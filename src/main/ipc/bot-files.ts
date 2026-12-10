@@ -36,8 +36,8 @@ import {
 import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
 import { parseBotDeliveredFileSource, readDesktopBotDelivery, revalidateDesktopBotDelivery } from "../bots/delivery-receipt"
 import { EXTERNAL_FILE_READ_GRANT_TTL_MS, issueExternalFileReadGrant, revokeExternalFileReadGrantsForOwner } from "../services/external-file-read-tokens"
-import { requireThreadMutationLease, withThreadMutationLeaseLock, type ThreadMutationLease } from "./thread-run-mutation-lock"
-import { getWorkspaceFilePreviewClient } from "../workspace-file-preview/client"
+import { isThreadMutationLeaseCurrent, requireThreadMutationLease, withThreadMutationLeaseLock, type ThreadMutationLease } from "./thread-run-mutation-lock"
+import { readRetainedWorkspaceText } from "../workspace-mention-inspection"
 import {
   cancelWorkspaceFileScan,
   cancelWorkspaceFileScansForOwner,
@@ -240,38 +240,6 @@ async function stageSelectedAttachment(input: {
   return {
     index: input.index, attachment, snapshotReference: input.snapshotReference,
     editablePath: batch.managed ? undefined : target.path, snapshotPath: snapshot?.attachmentPath
-  }
-}
-
-function plainTextSource(content: string) {
-  const offset = content.search(/\S/)
-  return { firstAuthorOffset: offset < 0 ? null : offset }
-}
-
-async function readRetainedWorkspaceText(
-  threadId: string, root: string, path: string, budget: number, signal: AbortSignal
-): Promise<AttachmentText> {
-  const client = getWorkspaceFilePreviewClient()
-  const key = `bot-workspace-attachment:${randomUUID()}`
-  const source = { threadId, filePath: path, workspacePathKind: "absolute" as const }
-  const cancel = () => client.cancelLatest(key)
-  let content = "", offset = 0
-  signal.addEventListener("abort", cancel, { once: true })
-  try {
-    for (let i = 0; i < 64; i++) {
-      signal.throwIfAborted()
-      const { result } = await client.readText(source, root, offset, key)
-      signal.throwIfAborted()
-      const remaining = budget - content.length
-      content += result.content.slice(0, remaining)
-      if (!result.hasMore || content.length >= budget)
-        return { content, textSource: plainTextSource(content), mimeType: "text/plain", truncated: result.hasMore || result.content.length > remaining }
-      if (result.nextOffset === null || result.nextOffset <= offset) throw new Error("无法读取原文件的保存版本。")
-      offset = result.nextOffset
-    }
-    return { content, textSource: plainTextSource(content), mimeType: "text/plain", truncated: true }
-  } finally {
-    signal.removeEventListener("abort", cancel)
   }
 }
 
@@ -526,7 +494,7 @@ export function registerBotFileHandlers(
     importFiles(event, hostId, botId, groupId, maxFiles, true, maxChars, workId)
   )
   ipcMain.handle("bots:files:attach-workspace", async (event, hostId: unknown, botId: unknown,
-    threadId: unknown, value: unknown, maxChars: unknown, workId: unknown) => {
+    threadId: unknown, value: unknown, maxChars: unknown, workId: unknown, inspectOnly?: boolean) => {
     desktopWindow(event)
     const id = fileId(value)
     if (botImageMime(id, 1)) imageWindow(event)
@@ -543,6 +511,44 @@ export function registerBotFileHandlers(
     assertCanAttachWithoutText(maxChars, [id], true)
     const lease = requireThreadMutationLease(threadId)
     const { bot, workspace, work, validate } = context(hostId, botId, undefined, workId)
+    if (inspectOnly === true) return withBotImagePreview(async () => {
+      const validateInspection = () => {
+        desktopWindow(event)
+        if (!isThreadMutationLeaseCurrent(lease)) throw new BotError("CONFLICT", "工作区已更改，请重新选择附件")
+        if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
+        if (isVisualDocumentPath(id) || botImageMime(id, 1)) imageWindow(event)
+      }
+      validateInspection()
+      const source = await resolveBotWorkspaceFile(workspace, id)
+      const opened = await openStableFileHandle(workspace, source)
+      try {
+        const size = opened.size
+        const filename = basename(id)
+        const mime = botImageMime(id, size)
+        const endpoint = host.workspaceMentionEndpoint(bot.id, work?.id)
+        if (mime) {
+          validateInspection()
+          return { filename, mimeType: mime, size, chars: 0, firstAuthorOffset: null, imageCount: 1, endpoint }
+        }
+        const managed = usesManagedWorkAttachmentStorage(work)
+        const path = work ? join(workAttachmentStorage(workspace, work, false) ?? workspace, ".bot-deliveries",
+          "0".repeat(64), filename) : join(workspace, id)
+        const prefix = retainedAttachmentReference(path, managed)
+        const budget = Math.max(0, maxChars - prefix.length - 2)
+        const visual = isVisualDocumentPath(id) && size <= MAX_ATTACHMENT_FILE_BYTES
+        const parsed: AttachmentText | undefined = visual ? await getFileAttachmentParserClient("preview").parse({
+          kind: "bytes", fileName: filename, bytes: Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)).buffer
+        }, Math.max(1, budget), "bot-mention-preview:" + randomUUID(), false)
+          : budget ? await readRetainedWorkspaceText(threadId, workspace, source, budget, AbortSignal.timeout(30_000))
+          : undefined
+        validateInspection()
+        const offset = parsed?.textSource?.firstAuthorOffset
+        return { filename, mimeType: parsed?.mimeType ?? "application/octet-stream", size,
+          chars: Math.min(maxChars, budget ? prefix.length + 2 + (parsed?.content.length ?? 0) : prefix.length),
+          firstAuthorOffset: offset != null && offset < budget ? prefix.length + 2 + offset : null,
+          imageCount: parsed?.embeddedImageCount ?? 0, endpoint }
+      } finally { await opened.handle.close() }
+    })
     const controller = new AbortController()
     const cancel = () => controller.abort()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])

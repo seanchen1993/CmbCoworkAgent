@@ -4,6 +4,8 @@ import { buildAttachmentMessageParts } from "../../../../shared/attachment-messa
 import { formatTransferredBotReplyEdit } from "../../../../shared/bots/message-reply"
 import { searchWorkspaceMentionFiles } from "./at-file-mention-index"
 import {
+  inspectDraftWorkspaceMentions,
+  workspaceMentionDraftView,
   isMentionedWorkspaceFileForWorkspace,
   readBoundedWorkspaceMentionFile,
   retainMentionedWorkspaceFilesForWorkspace,
@@ -17,6 +19,34 @@ afterEach(() => {
 })
 
 describe("bounded @file attachment reads", () => {
+  it("plans workspace references alone and mixed with a dropped photo across model changes", async () => {
+    const { attachmentVisualCount, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles } =
+      await import("../../../../shared/attachment-delivery")
+    const workspace = "C:/reports"
+    const index = ["report.docx", "other.xlsx", "note.html"].map(path => ({ path, is_dir: false } as FileInfo))
+    const suggestions = await searchWorkspaceMentionFiles(index, "report", { allowImages: true })
+    const chip = toMentionedWorkspaceFile(suggestions[0], workspace)
+    const raw = "@report.docx @other.xlsx @note.html question"
+    const start = raw.indexOf("@note.html")
+    expect(workspaceMentionDraftView("", [], [chip], workspace, index, []).paths).toEqual(["/report.docx"])
+    const view = workspaceMentionDraftView(raw, [{ start, end: start + 10 }], [chip], workspace, index, [])
+    expect(view.paths.map(path => path.replace(/^\//, ""))).toEqual(["report.docx", "other.xlsx"])
+    expect(view.textEdits).toHaveLength(2)
+    const photo = { filename: "photo.png", filePath: "", size: 1, content: "", mimeType: "image/png",
+      truncated: false, image: { filename: "photo.png", id: "draft", width: 1, height: 1 } }
+    const inspect = vi.fn(async (path: string) => ({ filename: path.replace(/^\//, ""), mimeType: "application/octet-stream",
+      size: 1, chars: 20, firstAuthorOffset: 0, imageCount: 2, endpoint: { modelId: "text", capability: "text" as const } }))
+    const inspected = await inspectDraftWorkspaceMentions([photo], view.paths, false, inspect)
+    expect(inspect.mock.calls).toHaveLength(2)
+    const files = [photo, ...inspected.map(mentionForDisplay)]
+    const text = planAttachmentDelivery(files, "question", { modelId: "text", capability: "text" }, true)
+    expect(summarizeAttachmentFiles(files, text).map(file => [file.filename, file.mode, file.imageCount]))
+      .toEqual([["photo.png", "omitted", 1], ["report.docx", "text", 2], ["other.xlsx", "text", 2]])
+    const vision = planAttachmentDelivery(files, "question", { modelId: "vision", capability: "vision" })
+    expect(summarizeAttachmentFiles(files, vision).every(file => file.mode === "images")).toBe(true)
+    expect(attachmentVisualCount({ ...photo, imageCount: 0 } as typeof photo)).toBe(1)
+  })
+
   it("offers images only in the ordinary composer, reads them outside the text budget, and retains failures", async () => {
     const workspaceFiles = ["chart.PNG", "report.md", "other.gif"].map(path =>
       ({ path, name: path, is_dir: false } as FileInfo))

@@ -109,6 +109,13 @@ export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
         return client.readAttachmentImages!(botId, inputId, undefined, work.id, messageId)
       }
     } : {}),
+    ...(client.inspectWorkspaceMention ? {
+      inspectWorkspaceMention: (botId: string, threadId: string, fileId: string, maxChars: number) => {
+        owner(botId)
+        if (threadId !== work.threadId) throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+        return client.inspectWorkspaceMention!(botId, threadId, fileId, maxChars, work.id)
+      }
+    } : {}),
     ...(client.attachWorkspaceFile ? {
       attachWorkspaceFile: (botId: string, threadId: string, fileId: string, maxChars: number) => {
         owner(botId)

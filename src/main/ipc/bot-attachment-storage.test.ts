@@ -46,6 +46,10 @@ vi.mock("../file-attachment-parser/client", () => ({
     cancelLatest: vi.fn(),
     parse: async (input: { fileName: string; bytes: ArrayBuffer }) => {
       if (input.fileName === "bad.txt") throw new Error("无法解析附件")
+      if (input.fileName === "mention-preview.docx") return {
+        content: "body", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        textSource: { firstAuthorOffset: 0 }, embeddedImageCount: 2, truncated: false
+      }
       return { content: new TextDecoder().decode(input.bytes), mimeType: "text/plain", truncated: false }
     }
   })
@@ -108,6 +112,61 @@ it("publishes an import when the storage path uses a directory alias", async () 
   })
 })
 
+function mentionHandler(managed: boolean, name: string) {
+  const thread = db.createThread(`mention-thread-${name}-${managed}`, { workspacePath: fixtures.workspace })
+  const work = managed ? {
+    id: "work", botId: "bot", threadId: thread.thread_id, audienceKey: "desktop",
+    workspace: { kind: "directory", path: fixtures.workspace }
+  } as BotWorkItem : undefined
+  const retainInputFile = vi.fn<LocalBotHost["retainInputFile"]>((_bot, attachment) =>
+    ({ ...attachment, botInputId: "input-id" }))
+  const host = {
+    getWork: () => work, getBot: () => ({ id: "bot", archived: false, threadId: managed ? "main" : thread.thread_id }),
+    workspaceMentionEndpoint: () => ({ modelId: "custom:text", capability: "text" }),
+    initializeWorkThread: vi.fn(), retainInputFile
+  } as unknown as LocalBotHost
+  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
+  registerBotFileHandlers({
+    handle: (name: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(name, handler)
+  } as unknown as IpcMain, () => host)
+  const frame = {}, sender = { id: 12347, mainFrame: frame, once: vi.fn(), removeListener: vi.fn() }
+  const invoke = (id: string, path: string, senderFrame = frame, inspect = false) => handlers.get("bots:files:attach-workspace")!(
+    { sender, senderFrame } as unknown as IpcMainInvokeEvent, "local", "bot", id, path, 1000, work?.id, inspect)
+
+  return { thread, work, retainInputFile, invoke, frame }
+}
+
+it.each([false, true])("inspects workspace @file without creating a Bot original or grant (work=%s)", async managed => {
+  fixtures.workspace = join(fixtures.root, `inspect-only-${managed}`)
+  await mkdir(fixtures.workspace)
+  await writeFile(join(fixtures.workspace, "report.txt"), "x".repeat(1200))
+  const { thread, retainInputFile, invoke, frame } = mentionHandler(managed, "inspect")
+  await expect(invoke(thread.thread_id, "report.txt", {}, true)).rejects.toThrow("桌面窗口")
+  await expect(invoke("wrong-thread", "report.txt", frame, true)).rejects.toThrow("当前桌面 Bot 会话")
+  const inspection = await invoke(thread.thread_id, "report.txt", frame, true)
+  expect(inspection).toMatchObject({ filename: "report.txt", size: 1200, chars: 1000, imageCount: 0,
+    endpoint: { modelId: "custom:text", capability: "text" } })
+  expect(inspection).not.toHaveProperty("content")
+  expect(inspection).not.toHaveProperty("botInputId")
+  await expect(invoke(thread.thread_id, "../other.txt", frame, true)).rejects.toThrow("工作区文件引用")
+  expect(retainInputFile).not.toHaveBeenCalled()
+
+  expect(await readdir(fixtures.workspace)).toEqual(["report.txt"])
+  await writeFile(join(fixtures.workspace, "mention-preview.docx"), "document fixture")
+  const doc = await invoke(thread.thread_id, "mention-preview.docx", frame, true)
+  expect(doc).toMatchObject({ filename: "mention-preview.docx", imageCount: 2, endpoint: inspection.endpoint })
+  expect(doc.firstAuthorOffset).toBeGreaterThan(0)
+  expect(doc.chars - doc.firstAuthorOffset).toBe(4)
+  expect(doc).not.toHaveProperty("content")
+  expect(doc).not.toHaveProperty("embeddedImages")
+  const outside = join(fixtures.root, "outside-preview-" + managed)
+  await mkdir(outside)
+  await writeFile(join(outside, "secret.txt"), "outside")
+  await symlink(outside, join(fixtures.workspace, "alias"), process.platform === "win32" ? "junction" : "dir")
+  await expect(invoke(thread.thread_id, "alias/secret.txt", frame, true)).rejects.toThrow("链接超出")
+  expect(retainInputFile).not.toHaveBeenCalled()
+})
+
 it.each([false, true])("signs workspace @file against the original thread and keeps its selected bytes (work=%s)", async managed => {
   fixtures.workspace = join(fixtures.root, `workspace-mention-${managed}`)
   await mkdir(fixtures.workspace)
@@ -117,24 +176,7 @@ it.each([false, true])("signs workspace @file against the original thread and ke
   await writeFile(source, original)
   await writeFile(outside, "unrelated")
   await symlink(outside, join(fixtures.workspace, "outside.txt"))
-  const thread = db.createThread(`mention-thread-${managed}`, { workspacePath: fixtures.workspace })
-  const work = managed ? {
-    id: "work", botId: "bot", threadId: thread.thread_id, audienceKey: "desktop",
-    workspace: { kind: "directory", path: fixtures.workspace }
-  } as BotWorkItem : undefined
-  const retainInputFile = vi.fn<LocalBotHost["retainInputFile"]>((_bot, attachment) =>
-    ({ ...attachment, botInputId: "input-id" }))
-  const host = {
-    getWork: () => work, getBot: () => ({ id: "bot", archived: false, threadId: managed ? "main" : thread.thread_id }),
-    initializeWorkThread: vi.fn(), retainInputFile
-  } as unknown as LocalBotHost
-  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
-  registerBotFileHandlers({
-    handle: (name: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(name, handler)
-  } as unknown as IpcMain, () => host)
-  const frame = {}, sender = { id: 12347, mainFrame: frame, once: vi.fn(), removeListener: vi.fn() }
-  const invoke = (id: string, path: string, senderFrame = frame) => handlers.get("bots:files:attach-workspace")!(
-    { sender, senderFrame } as unknown as IpcMainInvokeEvent, "local", "bot", id, path, 1000, work?.id)
+  const { thread, work, retainInputFile, invoke } = mentionHandler(managed, "sign")
 
   await expect(invoke(thread.thread_id, "report.txt", {})).rejects.toThrow("桌面窗口")
   await expect(invoke("wrong-thread", "report.txt")).rejects.toThrow("当前桌面 Bot 会话")

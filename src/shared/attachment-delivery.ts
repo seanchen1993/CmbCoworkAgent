@@ -1,7 +1,8 @@
 import { buildAttachmentMessageParts } from "./attachment-message-parts"
-import { isVisualDocumentPath, type FileAttachment } from "./file-attachment"
+import { isVisualDocumentPath, type WorkspaceMentionInspection, type FileAttachment } from "./file-attachment"
 import type { ImageCapability } from "./model-catalog"
 
+export type AttachmentReceiptStatus = "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
 export type AttachmentEndpoint = { modelId: string; capability: ImageCapability }
 export type AttachmentDeliveryScope = AttachmentEndpoint & {
   version: 1
@@ -9,12 +10,23 @@ export type AttachmentDeliveryScope = AttachmentEndpoint & {
   omittedImages: number
 }
 
-export function attachmentVisualCount(file: FileAttachment): number {
+const inspectedMention = Symbol("workspace mention inspection")
+type InspectedMention = WorkspaceMentionInspection & { [inspectedMention]: true }
+type PlannableFile = FileAttachment | InspectedMention
+
+/** IPC file descriptors cannot impersonate display-only facts inside submission verification. */
+export function mentionForDisplay(inspection: WorkspaceMentionInspection): InspectedMention {
+  return { ...inspection, [inspectedMention]: true }
+}
+
+export function attachmentVisualCount(file: PlannableFile): number {
+  if (inspectedMention in file) return file.imageCount
   if (file.image || (file.botInputId && ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))) return 1
   return file.embeddedImages?.length || file.embeddedImageCount || 0
 }
 
-export function hasAuthoredAttachmentText(file: FileAttachment): boolean {
+export function hasAuthoredAttachmentText(file: PlannableFile): boolean {
+  if (inspectedMention in file) return file.firstAuthorOffset !== null && file.firstAuthorOffset < file.chars
   if (file.image || ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)) return false
   const offset = file.textSource?.firstAuthorOffset
   if (offset !== undefined)
@@ -33,26 +45,26 @@ export interface AttachmentFileSummary {
   excerptOnly?: true
 }
 
-export function summarizeAttachmentFiles(files: readonly FileAttachment[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
+export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
   return files.map((file, index) => {
     const imageCount = attachmentVisualCount(file)
-    const directImage = Boolean(file.image) || Boolean(file.botInputId &&
+    const directImage = inspectedMention in file ? /^image\//.test(file.mimeType) : Boolean(file.image) || Boolean(file.botInputId &&
       ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
     const mode = !imageCount ? "text" : scope.mode === "images" ? "images" :
       hasAuthoredAttachmentText(file) ? "text" : "omitted"
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
-      ...(file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
+      ...("originalUnavailable" in file && file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
   })
 }
 
-export function planAttachmentDelivery(files: readonly FileAttachment[], userText: string,
+export function planAttachmentDelivery(files: readonly PlannableFile[], userText: string,
   endpoint: AttachmentEndpoint, allowTextOnly = false): AttachmentDeliveryScope {
   const count = files.reduce((total, file) => total + attachmentVisualCount(file), 0)
   const visual = count > 0 && endpoint.capability === "vision"
   const scope: AttachmentDeliveryScope = { ...endpoint, version: 1,
     mode: visual ? "images" : "text", omittedImages: visual ? 0 : count }
   if (visual || !files.length) return scope
-  if (files.some(file => attachmentVisualCount(file) && isVisualDocumentPath(file.filename) && !file.textSource))
+  if (files.some(file => attachmentVisualCount(file) && isVisualDocumentPath(file.filename) && !(inspectedMention in file) && !file.textSource))
     throw new Error("旧附件缺少正文来源，请重新选择文档后发送")
   if (!userText.trim() && !files.some(hasAuthoredAttachmentText))
     throw new Error("没有可发送的正文或表格，草稿已保留。请添加问题或更换视觉模型。")

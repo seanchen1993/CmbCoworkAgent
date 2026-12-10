@@ -2099,6 +2099,11 @@ export class LocalBotHost {
     if (fresh) this.changed()
     return fresh
   }
+  workspaceMentionEndpoint(botId: string, workId?: string) {
+    this.requireRunning()
+    return this.store.attachmentEndpoint!(this.getBot(botId), workId ? this.getWork(botId, workId) : null)
+  }
+
   async preflightAttachments(input: BotAttachmentPreflight) {
     this.requireRunning()
     const row = () => {

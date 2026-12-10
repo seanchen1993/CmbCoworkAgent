@@ -697,7 +697,68 @@ async function verifyBotTextDelivery(page, png, requests) {
     await composer.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, input, [...textLines, ...visualLines], false)
   await composer.getByRole("status").filter({ hasText: textLines[2] }).first().waitFor()
+  await verifyNewChatDeliveryReview(page, png, requests)
   console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
+}
+
+async function verifyNewChatDeliveryReview(page, png, requests) {
+  const newChat = page.locator(".bot-new-chat")
+  const recipients = newChat.getByRole("combobox", { name: "选择聊天收件人" })
+  const report = { name: "first-report.docx", mimeType: "application/octet-stream",
+    buffer: visualDocx([png, png]) }
+  const selectMember = async name => {
+    await recipients.fill(name)
+    await page.getByRole("option", { name, exact: true }).click()
+  }
+  const prepare = async (question, privateBot) => {
+    await page.keyboard.press("Control+Shift+N")
+    await selectMember("A2 visual")
+    if (privateBot) {
+      await recipients.fill(privateBot)
+      await page.getByRole("option", { name: `将“${privateBot}”添加为新 Bot` }).click()
+      await newChat.getByRole("button", { name: "移除 A2 visual", exact: true }).click()
+    } else await selectMember("A2 text")
+    await newChat.getByRole("textbox", { name: "新聊天草稿" }).fill(question)
+    await newChat.locator('input[type="file"]').setInputFiles(report)
+    await newChat.getByRole("button", { name: "查看附件发送范围" }).click()
+  }
+  const calls = question => requests.filter(call => call.messages?.some(message =>
+    message.role === "user" && JSON.stringify(message.content).includes(question)))
+  const waitForCall = async (question, model) => {
+    for (let i = 0; i < 600; i++) {
+      const call = calls(question).find(item => item.model === model)
+      if (call) return call.messages.filter(m => m.role === "user").at(-1).content
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    throw new Error(`First attachment did not reach ${model}`)
+  }
+  const question = "First private report requires an authored excerpt."
+  await prepare(question, "A2 new report reviewer")
+  const profile = page.getByRole("dialog")
+  await profile.getByRole("button", { name: "更多设置" }).click()
+  await profile.getByRole("combobox", { name: "模型" }).click()
+  await page.getByRole("option", { name: "Attachment text", exact: true }).click()
+  await profile.getByRole("button", { name: "创建", exact: true }).click()
+  const chat = page.locator('[data-chat-surface="bot"]')
+  const skipped = "附件 1 · first-report.docx — 仅发送正文和表格，省略 2 张图"
+  await chat.getByRole("status").filter({ hasText: skipped }).first().waitFor()
+  assert.equal(calls(question).length, 0, "creating the Bot and inspecting the scope must keep the first input editable")
+  const input = chat.locator('textarea, [role="textbox"][contenteditable="true"]').last()
+  await input.press("Enter")
+  const privateBody = await waitForCall(question, "attachment-text")
+  assert.match(privateBody, /Row 2/)
+  assert.match(privateBody, /2 张图片未发送/)
+
+  const groupQuestion = "First group report has two delivery scopes."
+  await prepare(groupQuestion)
+  const group = page.locator(".bot-group-composer")
+  await group.getByRole("status").filter({ hasText: skipped }).first().waitFor()
+  await group.getByRole("status").filter({ hasText: "附件 1 · first-report.docx — 发送文档内容和 2 张图" }).first().waitFor()
+  assert.equal(calls(groupQuestion).length, 0, "the group must show both scopes before dispatch")
+  await group.getByRole("textbox").press("Enter")
+  assert.match(await waitForCall(groupQuestion, "attachment-text"), /2 张图片未发送/)
+  const visual = await waitForCall(groupQuestion, "image-history")
+  assert.equal(visual.filter(part => part.type === "image_url").length, 2)
 }
 
 async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, port, visionThread) {
@@ -823,6 +884,8 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
       }
     }
   }
+  const mentionName = "mention-plan.docx"
+  await writeFile(join(workspacePath, mentionName), visualDocx([png, png]))
   const title = "A2 text composer"
   const uiThread = await page.evaluate(async ({ title, workspacePath, model }) => {
     const api = window.api
@@ -878,6 +941,27 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   for (let attempt = 0; attempt < 600 && !requests.some(r => JSON.stringify(r.messages).includes("verbatim.txt")); attempt++)
     await new Promise(resolve => setTimeout(resolve, 100))
   assert.ok(requests.some(r => r.messages?.filter(m => m.role === "user").at(-1)?.content?.includes(verbatim)))
+  await composer.fill("@mention-plan")
+  await chat.getByRole("option", { name: /mention-plan\.docx/ }).click()
+  const notice = chat.getByRole("status")
+  await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
+  await dropDocument("plan-picture.png", Array.from(png))
+  await notice.filter({ hasText: "附件 2 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
+  await chat.getByRole("button", { name: "Attachment text", exact: true }).click()
+  await page.getByRole("button", { name: /Image history.*支持图片/ }).click()
+  await notice.filter({ hasText: "附件 2 · mention-plan.docx — 发送文档内容和 2 张图" }).waitFor()
+  await chat.getByRole("button", { name: "Image history", exact: true }).click()
+  await page.getByRole("button", { name: /Attachment text.*自定义/ }).click()
+  await chat.getByRole("button", { name: "移除附件 plan-picture.png" }).click()
+  await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
+  await composer.press("Enter")
+  const sentMention = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: mentionName }).last()
+  await sentMention.getByText(/端点已确认/).waitFor({ timeout: 90_000 })
+  const mentionRequests = requests.filter(request => JSON.stringify(request.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes(mentionName))
+  assert.equal(mentionRequests.length, 1)
+  assert.equal(mentionRequests[0].model, "attachment-text")
+  assert.ok(JSON.stringify(mentionRequests[0].messages).includes("2 张图片未发送"))
+  console.log("Workspace mention preview, mixed attachments, model changes and text HTTP verified")
   await verifyRejectedComposerRecovery(page, chat, composer, uiThread, workspacePath, png, requests)
   console.log("A2 text HTTP, composer, literal XML, historical projection, independent preview and receipt replay passed on all three desktop surfaces")
 }

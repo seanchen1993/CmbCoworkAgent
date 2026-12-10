@@ -366,7 +366,10 @@ describe("chat image input", () => {
       claim.owner.start()
       expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, [messageId])).toEqual(new Set([messageId]))
       expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, [messageId], messageId)).toEqual(new Set())
-      if (outcome !== "not-attempted") claim.owner.dispatching()
+      if (outcome !== "not-attempted") {
+        claim.owner.dispatching()
+        expect(getChatImageHistoryProjections(threadId, [messageId]).get(messageId)?.deliveryStatus).toBe("pending")
+      }
       if (outcome === "confirmed") claim.owner.confirmed()
       if (outcome === "rejected") claim.owner.deliveryRejected()
       claim.owner.finish(outcome === "confirmed" ? "awaiting" : "error")
@@ -385,7 +388,7 @@ describe("chat image input", () => {
       expect(getChatImageSubmissionStatus(threadId, messageId)).toBe(editable ? "rejected" : outcome === "unknown" ? "unknown" : "failed")
       expect(beginChatImageSubmission(request)).toHaveProperty("replay")
       expect(getChatImageHistoryProjections(threadId, [alias]).get(alias)?.deliveryStatus)
-        .toBe(outcome === "unknown" ? "pending" : outcome)
+        .toBe(outcome)
       const aliases = [alias, messageId]
       expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, aliases)).toEqual(new Set(outcome === "confirmed" ? [] : aliases))
       expect(await hasReadableDesktopChatImages(threadId, [alias])).toBe(outcome === "confirmed")

@@ -499,6 +499,36 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
       await page.waitForFunction(() => typeof (window as any).fixture.releaseBot === "function")
     }
+    // Before the recipient exists, review transfers the browser File and the question without dispatching.
+    await resetFixture()
+    await stageNewRecipient("Report reviewer", "Review this report", "report.docx")
+    await page.getByRole("button", { name: "查看附件发送范围" }).click()
+    const profile = page.getByRole("dialog")
+    await profile.getByRole("button", { name: "创建", exact: true }).click()
+    await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+    assert.deepEqual(await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      const target = f.threads[f.creates[0].threadId]
+      return [target.draftInput, target.draftAttachments.map((file: { filename: string }) => file.filename),
+        f.privateSent.length, target.queuedMessages.length]
+    }), ["Review this report", ["report.docx"], 0, 0])
+
+    // Enter has the same review action for a group. Its durable draft owns the attachment.
+    await resetFixture()
+    await draft.fill("Check the chart")
+    await recipients.fill("Synthetic")
+    await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "chart.png", mimeType: "image/png", buffer: Buffer.from("synthetic chart")
+    })
+    await draft.press("Enter")
+    await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+    assert.deepEqual(await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      const target = f.groupStore.getState().drafts[JSON.stringify(["synthetic", f.groups[0].id])]
+      return [target.text, target.attachments.map((file: { filename: string }) => file.filename),
+        f.sent.length, target.request]
+    }), ["Check the chart", ["chart.png"], 0, null])
     // Same-host remount: the old completion may cache its profile, but must not send old text,
     // overwrite recipients, or clear newly edited File/text. Explicit retry reuses that profile.
     await resetFixture()

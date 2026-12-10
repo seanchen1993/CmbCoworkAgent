@@ -70,7 +70,7 @@ import {
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "@/lib/bot-conversation-draft"
-import { validateNewChatFiles } from "@/lib/bot-new-chat-files"
+import { isNewChatVisualFile, validateNewChatFiles } from "@/lib/bot-new-chat-files"
 import {
   botChatRecipientKey,
   materializeBotChatRecipients,
@@ -1130,6 +1130,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     createdBot?: BotDefinition
   ) => {
     if (creatingChat.current) return
+    // Creating a dedicated Bot can finish after its original picker event.
+    // Recheck the files before consuming any first-send intent.
+    if (newChatFilesRef.current.some(isNewChatVisualFile)) send = false
     if (
       value === "recipients" &&
       newChatRecipients.some(

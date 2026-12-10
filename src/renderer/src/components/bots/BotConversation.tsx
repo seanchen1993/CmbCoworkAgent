@@ -476,6 +476,8 @@ export function BotConversation({
       botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
       userText, allowTextOnly, ...botDraftExcerpts(files)
     }), [client, bot.id, workId])
+  const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number) =>
+    client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars), [client, bot.id, threadId])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       allowedSkillNames: bot.allowedSkillNames,
@@ -530,6 +532,9 @@ export function BotConversation({
       attachFiles: (maxFiles, maxChars) => client.attachFiles(bot.id, maxFiles, maxChars),
       attachFileBytes: (files, maxChars) => client.attachFileBytes(bot.id, files, maxChars),
       ...(client.previewFigures ? { readAttachmentImages } : {}),
+      ...(client.hostId === "local" && !work?.source && client.inspectWorkspaceMention ? {
+        inspectWorkspaceMention
+      } : {}),
       ...(client.hostId === "local" && !work?.source && client.attachWorkspaceFile ? {
         attachWorkspaceFile: (fileId: string, maxChars: number) =>
           client.attachWorkspaceFile!(bot.id, threadId, fileId, maxChars)
@@ -550,6 +555,7 @@ export function BotConversation({
       work,
       bot.hostId,
       preflightAttachments,
+      inspectWorkspaceMention,
       bot.allowedSkillNames,
       reconcileDrafts,
       work?.source,

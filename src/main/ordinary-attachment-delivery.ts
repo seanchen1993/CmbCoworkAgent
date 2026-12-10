@@ -98,6 +98,24 @@ async function readLegacySource(file: FileAttachment, scope: DraftScope) {
   }
 }
 
+export async function ordinaryAttachmentEndpoint(threadId: string, scope: DraftScope, requested?: string,
+  frozen?: AttachmentDeliveryScope, managedExecution = false) {
+  const metadata = JSON.parse(scope.assertCurrent().metadata || "{}") as {
+    model?: string
+    harnessFeature?: unknown
+  }
+  const managedModels = metadata.harnessFeature
+    ? await import("./harness-board/managed-run-model")
+    : undefined
+  return () => {
+    const override = managedModels?.getManagedRunModelOverride(threadId, managedExecution)
+    return resolveAttachmentEndpoint(
+      override || frozen?.modelId || requested || metadata.model,
+      Boolean(override || frozen) || getGlobalRoutingMode() === "pinned"
+    )
+  }
+}
+
 async function prepare(
   request: AttachmentPreflightRequest,
   assertSender: () => void,
@@ -112,20 +130,7 @@ async function prepare(
   )
     throw new Error(invalid)
   const scope = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
-  const metadata = JSON.parse(scope.assertCurrent().metadata || "{}") as {
-    model?: string
-    harnessFeature?: unknown
-  }
-  const managedModels = metadata.harnessFeature
-    ? await import("./harness-board/managed-run-model")
-    : undefined
-  const currentEndpoint = () => {
-    const override = managedModels?.getManagedRunModelOverride(request.threadId, managedExecution)
-    return resolveAttachmentEndpoint(
-      override || frozen?.modelId || request.modelId || metadata.model,
-      Boolean(override || frozen) || getGlobalRoutingMode() === "pinned"
-    )
-  }
+  const currentEndpoint = await ordinaryAttachmentEndpoint(request.threadId, scope, request.modelId, frozen, managedExecution)
   const endpoint = currentEndpoint()
   const refs = submittedAttachmentImages(request.files)
   if (new Set(refs.map((ref) => ref.id)).size !== refs.length) throw new Error(invalid)

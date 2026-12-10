@@ -114,28 +114,50 @@ export async function stageOrdinaryDocument(
 }
 
 /** The submitted workspace is a consistency check. Only the stored thread root grants access. */
-export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest, assertSender: () => void) {
+export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest, assertSender: () => void): Promise<FileAttachment>
+export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest, assertSender: () => void,
+  inspect: { modelId?: string }): Promise<import("../shared/file-attachment").WorkspaceMentionInspection>
+export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest, assertSender: () => void,
+  inspect?: { modelId?: string }) {
   if (!request || typeof request.filePath !== "string" || request.filePath.length > 32_768 ||
-      !(isChatImagePath(request.filePath) || isVisualDocumentPath(request.filePath)) ||
+      (!inspect && !(isChatImagePath(request.filePath) || isVisualDocumentPath(request.filePath))) ||
       (request.maxLength !== undefined && (!Number.isSafeInteger(request.maxLength) ||
         request.maxLength < 0 || request.maxLength > 24_000)) || typeof request.workspacePath !== "string" ||
       !isAbsolute(request.workspacePath)) throw new Error("@图片请求无效")
   const { threadId, workspacePath, filePath } = request
-  const { root, assertCurrent, identity } = captureOrdinaryImageDraft(threadId, workspacePath, assertSender)
+  const scope = captureOrdinaryImageDraft(threadId, workspacePath, assertSender)
+  const { root, assertCurrent, identity } = scope
   if (!root) throw new Error("请先选择工作区")
   const { candidate } = resolveWorkspacePreviewCandidate(filePath, root, "relative")
   const opened = await openStableFileHandle(root, candidate)
   try {
+    const resolveEndpoint = inspect && await (await import("./ordinary-attachment-delivery")).ordinaryAttachmentEndpoint(threadId, scope, inspect.modelId)
+    const endpoint = resolveEndpoint?.()
+    assertCurrent()
+    if (endpoint && !isVisualDocumentPath(candidate) && !isChatImagePath(candidate)) {
+      const { readRetainedWorkspaceText } = await import("./workspace-mention-inspection")
+      const parsed = await readRetainedWorkspaceText(threadId, root, candidate, request.maxLength ?? 24_000, AbortSignal.timeout(3000))
+      assertCurrent()
+      return { filename: basename(candidate), mimeType: parsed.mimeType, size: opened.size,
+        chars: parsed.content.length, firstAuthorOffset: parsed.textSource.firstAuthorOffset, imageCount: 0, endpoint }
+    }
     const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
     assertCurrent()
     if (isVisualDocumentPath(candidate)) {
       const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
-      const parsed = await getFileAttachmentParserClient().parse({
+      const parsed = await getFileAttachmentParserClient(inspect ? "preview" : undefined).parse({
         kind: "bytes", fileName: basename(candidate), bytes: Uint8Array.from(bytes).buffer, allowHtmlSource: true
-      }, request.maxLength === 0 ? 1 : request.maxLength, "workspace-document:" + randomUUID(), true)
+      }, request.maxLength === 0 ? 1 : request.maxLength, "workspace-document:" + randomUUID(), !inspect)
       assertCurrent()
+      if (endpoint) return { filename: parsed.filename, mimeType: parsed.mimeType, size: parsed.size,
+        chars: request.maxLength === 0 ? 0 : parsed.content.length,
+        firstAuthorOffset: request.maxLength === 0 ? null : parsed.textSource?.firstAuthorOffset ?? null,
+        imageCount: parsed.embeddedImageCount ?? 0, endpoint }
       return stageOrdinaryDocument(threadId, { ...parsed, filePath: candidate }, { root, assertCurrent, identity }, request.maxLength)
     }
+    if (endpoint) return { filename: basename(candidate), mimeType: /\.png$/i.test(candidate) ? "image/png" :
+      /\.webp$/i.test(candidate) ? "image/webp" : "image/jpeg", size: bytes.length,
+      chars: 0, firstAuthorOffset: null, imageCount: 1, endpoint }
     const attachment = await stageChatImage(threadId, basename(candidate), Uint8Array.from(bytes).buffer,
       { beforePublish: assertCurrent, draftWorkspace: normalizeGitWorkspacePathKey(root) })
     assertCurrent()

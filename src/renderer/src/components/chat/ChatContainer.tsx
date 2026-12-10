@@ -255,6 +255,8 @@ import { AtFileMentionPopover } from "@/features/mentions/AtFileMentionPopover"
 import {
   readBoundedWorkspaceMentionFile,
   matchedWorkspaceMentions,
+  workspaceMentionDraftView,
+  inspectDraftWorkspaceMentions,
   retainMentionedWorkspaceFilesForWorkspace,
   resolveAtFileAttachments,
   resolveAtFileSelection
@@ -289,7 +291,7 @@ import {
 } from "../../../../shared/file-attachment"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
-import { attachmentVisualCount, compileTextAttachmentParts, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
+import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import type { AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, sameDeliveryScope } from "@/lib/attachment-preflight"
@@ -1065,6 +1067,7 @@ export interface ManagedChatTurn {
   textOnlyReason?: string
   /** Host-owned file selection; returns references to files retained in its workspace. */
   attachFiles?(maxFiles: number, maxChars: number): Promise<FileAttachment[]>
+  inspectWorkspaceMention?(fileId: string, maxChars: number): Promise<import("../../../../shared/file-attachment").WorkspaceMentionInspection>
   attachWorkspaceFile?(fileId: string, maxChars: number): Promise<FileAttachment>
   readAttachmentImages?(inputId: string, query: PreviewPixels): Promise<PreviewFigure[]>
   attachFileBytes?(
@@ -6745,9 +6748,36 @@ export function ChatContainer({
     })
     return [{ botId: "", scope: deliveryScope(result), fileSummaries: result.fileSummaries }]
   }, [botPreflight, desktopImageSurface, managedUpload, threadId, workspacePath, currentModel])
-  const previewDelivery = useCallback((allow: boolean) =>
-    preflightFiles(attachments, attachmentUserText(input, input, draftBotMentions ?? []), allow),
-    [preflightFiles, attachments, input, draftBotMentions])
+  const inspectBotMention = managedTurn?.inspectWorkspaceMention
+  const mentionView = useMemo(() => workspacePath && (allowWorkspaceImages || inspectBotMention)
+    ? workspaceMentionDraftView(input, draftBotMentions ?? [], mentionedFiles, workspacePath, workspaceFiles, attachments)
+    : { paths: [], textEdits: [] },
+    [workspacePath, allowWorkspaceImages, inspectBotMention, input, draftBotMentions, mentionedFiles, workspaceFiles, attachments])
+  const draftHasVisuals = attachments.some(attachmentVisualCount) ||
+    mentionView.paths.some(path => isChatImagePath(path) || isVisualDocumentPath(path))
+  const mentionPathKey = JSON.stringify(mentionView.paths)
+  const authorPresent = Boolean(attachmentUserText(input, input, [...mentionView.textEdits, ...(draftBotMentions ?? [])]))
+  const mentionOwner = currentThread && threadDraftIncarnation(currentThread)
+  const mentionOwnerKey = mentionOwner && threadIncarnationKey(mentionOwner)
+  const inspectMentionFiles = useMemo(() => {
+    const paths: string[] = JSON.parse(mentionPathKey)
+    if (!paths.length || !workspacePath || !mentionOwnerKey) return
+    let pending: Promise<import("../../../../shared/file-attachment").WorkspaceMentionInspection[]> | undefined
+    return () => pending ??= inspectDraftWorkspaceMentions(attachments, paths, Boolean(inspectBotMention),
+      (path, maxLength) => inspectBotMention ? inspectBotMention(path.replace(/^\//, ""), maxLength) :
+        window.api.file.inspectMentionAttachment({ threadId, workspacePath, filePath: path, maxLength }, currentModel))
+      .catch(error => { pending = undefined; throw error })
+  }, [attachments, mentionPathKey, workspacePath, mentionOwnerKey, inspectBotMention, threadId, currentModel, models])
+  const previewDelivery = useCallback(async (allow: boolean) => {
+    const userText = authorPresent ? "?" : ""
+    if (!inspectMentionFiles) return preflightFiles(attachments, userText, allow)
+    const inspected = await inspectMentionFiles()
+    if (!inspected.length) return attachments.some(attachmentVisualCount) ? preflightFiles(attachments, userText, allow) : []
+    const files = [...attachments, ...inspected.map(mentionForDisplay)]
+    if (!files.some(attachmentVisualCount)) return []
+    const scope = planAttachmentDelivery(files, userText, inspected[0].endpoint, allow)
+    return [{ botId: "", scope, fileSummaries: summarizeAttachmentFiles(files, scope) }]
+  }, [preflightFiles, attachments, authorPresent, inspectMentionFiles])
   const imageDraftIdentity = currentThread && threadDraftIncarnation(currentThread)
   const imageDraftBinding = imageDraftIdentity?.token ?? imageDraftIdentity?.legacyCreatedAt
   const imageIncarnation = imageDraftIdentity && threadIncarnationKey(imageDraftIdentity)
@@ -6786,7 +6816,7 @@ export function ChatContainer({
   }, [allowWorkspaceImages, historyOnly, restoredBotDraft, historyLoading, currentThread,
     imageDraftBinding, threadContext, workspacePath])
   const atFileMentions = useAtFileMentions({
-    allowImages: allowWorkspaceImages,
+    allowImages: allowWorkspaceImages || Boolean(inspectBotMention),
     input,
     cursorOffset: managedTurn?.mentionOptions ? botCaret : inputCaret,
     workspaceFiles,
@@ -7066,7 +7096,7 @@ export function ChatContainer({
 
     try {
       const selection = resolveAtFileSelection({
-        allowImages: allowWorkspaceImages,
+        allowImages: allowWorkspaceImages || Boolean(inspectBotMention),
         file,
         workspacePath,
         attachments: attachmentsRef.current,
@@ -7562,7 +7592,7 @@ export function ChatContainer({
         }
 
         const selectedModel = models.find((m) => m.id === currentModel)
-        if (!selectedModel && !(attachments.some(attachmentVisualCount) && !models.length)) {
+        if (!selectedModel && !(draftHasVisuals && !models.length)) {
           setError("当前线程模型不存在，请重新选择模型。")
           return
         }
@@ -11615,7 +11645,7 @@ export function ChatContainer({
                 />
                 <div className="flex flex-col gap-2">
                   {composerNotice}
-                  {attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice check={previewDelivery} />}
+                  {draftHasVisuals && <AttachmentDeliveryNotice check={previewDelivery} />}
                   {botReplyActions && draftBotReplyTo && (
                     <div className="bot-group-reply-draft">
                       <button

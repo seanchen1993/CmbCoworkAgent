@@ -2387,6 +2387,8 @@ const api = {
       ipcRenderer.invoke("workspace:updateChatImageOwners", request),
     chatImageSubmissionStatus: (request: ChatImageStatusRequest): Promise<ChatImageSubmissionStatus> =>
       ipcRenderer.invoke("workspace:chatImageSubmissionStatus", request),
+    inspectMentionAttachment: (request: WorkspaceChatImageRequest, modelId?: string) =>
+      ipcRenderer.invoke("workspace:inspectMentionAttachment", request, modelId),
     attachWorkspaceImage: (request: WorkspaceChatImageRequest): Promise<ParsedAttachment> =>
       ipcRenderer.invoke("workspace:attachChatImage", request),
     parseSelected: (

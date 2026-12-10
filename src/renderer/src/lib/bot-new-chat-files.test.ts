@@ -2,7 +2,7 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { BotDraftFileTransfer, validateNewChatFiles } from "./bot-new-chat-files"
+import { BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles } from "./bot-new-chat-files"
 
 const retained = (name: string): FileAttachment => ({
   filename: name,
@@ -14,6 +14,13 @@ const retained = (name: string): FileAttachment => ({
 })
 
 describe("new Bot chat attachment handoff", () => {
+  it("reviews the visual filename accepted by the Host and sends plain text directly", () => {
+    const file = (name: string) => new File(["input"], name)
+    expect(isNewChatVisualFile(file("report.DOCX. "))).toBe(true)
+    expect(isNewChatVisualFile(file("photo.JPEG"))).toBe(true)
+    expect(isNewChatVisualFile(file("note.txt"))).toBe(false)
+  })
+
   it("retries only failed imports, then reimports for a different recipient", async () => {
     const a = new File(["42"], "a.txt"),
       b = new File(["43"], "b.txt")

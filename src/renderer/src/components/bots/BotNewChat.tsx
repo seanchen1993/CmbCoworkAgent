@@ -1,6 +1,7 @@
 import { ArrowUp, Loader2, Plus, X } from "lucide-react"
 import { useMemo, useRef } from "react"
 import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
+import { isNewChatVisualFile } from "@/lib/bot-new-chat-files"
 import { BotChatRecipientPicker } from "./BotChatRecipientPicker"
 import { BotAvatar } from "./BotAvatar"
 import { botChatRecipientKey, type BotChatRecipient } from "@/lib/bot-chat-recipients"
@@ -38,6 +39,8 @@ export function BotNewChat({
   onClose(): void
 }) {
   const picker = useRef<HTMLInputElement>(null)
+  const reviewAttachments = files.some(isNewChatVisualFile)
+  const primaryAction = reviewAttachments ? onCommit : onSend
   const selectedIds = useMemo(
     () => recipients.flatMap((recipient) => (recipient.kind === "bot" ? [recipient.id] : [])),
     [recipients]
@@ -186,18 +189,20 @@ export function BotNewChat({
             )
               return
             event.preventDefault()
-            if (!busy && recipients.length && (draft.trim() || files.length)) onSend()
+            if (!busy && recipients.length && (draft.trim() || files.length)) primaryAction()
           }}
           rows={1}
         />
         <button
           type="button"
-          className="bot-group-send"
-          aria-label="发送新聊天消息"
+          className={reviewAttachments
+            ? "shrink-0 rounded-full bg-foreground px-3 py-2 text-xs text-background disabled:opacity-30"
+            : "bot-group-send"}
+          aria-label={reviewAttachments ? "查看附件发送范围" : "发送新聊天消息"}
           disabled={busy || !recipients.length || (!draft.trim() && !files.length)}
-          onClick={onSend}
+          onClick={primaryAction}
         >
-          <ArrowUp size={20} />
+          {reviewAttachments ? "查看附件发送范围" : <ArrowUp size={20} />}
         </button>
       </div>
     </section>

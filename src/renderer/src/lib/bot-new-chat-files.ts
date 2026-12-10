@@ -9,6 +9,12 @@ import {
   type FileAttachment
 } from "../../../shared/file-attachment"
 
+/** The new-chat picker has browser Files, before the destination can measure their image content. */
+export function isNewChatVisualFile(file: File): boolean {
+  const retainedName = file.name.replace(/[. ]+$/, "")
+  return isChatImagePath(retainedName) || isVisualDocumentPath(retainedName)
+}
+
 export function validateNewChatFiles(files: readonly File[], existingCount = 0, existingBytes = 0): void {
   if (files.length + existingCount > MAX_ATTACHMENT_PICKER_FILES)
     throw new Error(`一次最多添加 ${MAX_ATTACHMENT_PICKER_FILES} 个附件。`)
@@ -52,7 +58,7 @@ export class BotDraftFileTransfer {
     const result: FileAttachment[] = []
     for (const file of files) {
       if (!isCurrent()) throw new Error("收件人已切换，请重新选择。")
-      if (remaining === 0 && !isChatImagePath(file.name) && !isVisualDocumentPath(file.name))
+      if (remaining === 0 && !isNewChatVisualFile(file))
         throw new Error("附件正文字数已达上限，可添加图片或含图文档。")
       let attachment = this.retained.get(file)
       if (!attachment) {

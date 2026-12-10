@@ -101,7 +101,7 @@ export interface CheckpointAuthorityTranscriptMessage {
   id: string
   hasChatImages?: true
   attachmentDelivery?: import("./attachment-delivery").AttachmentDeliveryScope
-  attachmentDeliveryStatus?: "pending" | "confirmed" | "rejected" | "not-attempted"
+  attachmentDeliveryStatus?: import("./attachment-delivery").AttachmentReceiptStatus
   historical_tool_replay_id?: string
   legacy_checkpoint_replay_of?: string
   provider_source_id?: string

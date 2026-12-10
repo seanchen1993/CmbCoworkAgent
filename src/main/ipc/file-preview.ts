@@ -316,6 +316,14 @@ export function registerWorkspaceFilePreviewHandlers(
     const { stageWorkspaceChatImage } = await import("../workspace-chat-image")
     return stageWorkspaceChatImage(request, () => { assertChatAttachmentWindow(event, getMainWindow) })
   })
+  ipcMain.handle("workspace:inspectMentionAttachment", async (event, request, modelId?: string) => {
+    const assertWindow = () => { assertChatAttachmentWindow(event, getMainWindow) }
+    assertWindow()
+    if (modelId !== undefined && (typeof modelId !== "string" || modelId.length > 512)) throw new Error("无效的模型标识")
+    const { stageWorkspaceChatImage } = await import("../workspace-chat-image")
+    const { withPreviewRead } = await import("../attachment-preview")
+    return withPreviewRead(() => stageWorkspaceChatImage(request, assertWindow, { modelId }))
+  })
   ipcMain.handle("workspace:readDraftChatImage", async (event, request: DraftChatImageRequest) => {
     const assertWindow = () => assertChatAttachmentWindow(event, getMainWindow)
     assertWindow()

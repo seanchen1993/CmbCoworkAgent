@@ -788,7 +788,7 @@ export function chatImageHistoryProjection(threadId: string, messageId: string):
 }
 
 type ChatImageHistoryReceipt = Omit<ChatImageReceipt, "deliveryStatus"> & {
-  deliveryStatus?: ChatImageReceipt["deliveryStatus"] | "not-attempted"
+  deliveryStatus?: import("../shared/attachment-delivery").AttachmentReceiptStatus
 }
 
 export function getChatImageHistoryProjections(threadId: string, ids: readonly string[]) {
@@ -801,9 +801,12 @@ export function getChatImageHistoryProjections(threadId: string, ids: readonly s
     const record = parseStoredReceipt(json)
     const receipt = approvedHistory(record, current)
     const key = imageSubmissionKey(threadId, receipt?.submissionId ?? String(id))
-    const notAttempted = receipt?.attachmentDelivery && !receipt.deliveryStatus && record.phase !== "awaiting" &&
-      !pendingImageSubmissions.has(key) && !continuingImageSubmissions.has(key)
-    results.set(String(id), notAttempted ? { ...receipt, deliveryStatus: "not-attempted" } : receipt)
+    let projected: ChatImageHistoryReceipt | null = receipt
+    if (receipt?.attachmentDelivery && !pendingImageSubmissions.has(key) && !continuingImageSubmissions.has(key)) {
+      if (receipt.deliveryStatus === "pending") projected = { ...receipt, deliveryStatus: "unknown" }
+      else if (!receipt.deliveryStatus && record.phase !== "awaiting") projected = { ...receipt, deliveryStatus: "not-attempted" }
+    }
+    results.set(String(id), projected)
   }
   return results
 }

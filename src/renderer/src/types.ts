@@ -285,7 +285,7 @@ export type StreamEvent =
 export interface Message {
   id: string
   hasChatImages?: true
-  attachmentDeliveryStatus?: "pending" | "confirmed" | "rejected" | "not-attempted"
+  attachmentDeliveryStatus?: import("../../shared/attachment-delivery").AttachmentReceiptStatus
   attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   /** Verified display/edit metadata from native history, not execution authority. */
   botHistoryInputOrigin?: import("../../shared/bots/message-reply").BotHistoryInputOrigin
