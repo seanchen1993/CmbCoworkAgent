@@ -1,3 +1,4 @@
+import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
 import { create } from "zustand"
 
 import type { RequirementDesignEntry } from "./requirement-design-entry"
@@ -24,6 +25,7 @@ export type RequirementPersona = "business" | "design" | "development"
 export type RequirementUserSettings = {
   version: 1
   selectedSystemId: string | null
+  domainHistory?: RequirementDomainSelection[]
   selectedDeployUnit?: { deployUnit: string; deployUnitName: string } | null
   deployUnits?: { deployUnit: string; deployUnitName: string }[]
   deployUnitAliases?: Record<string, string>
@@ -111,6 +113,7 @@ function readSettings(storage: Storage): RequirementUserSettings {
       version: 1,
       selectedSystemId:
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
+      domainHistory: Array.isArray(current.domainHistory) ? current.domainHistory.filter((item): item is RequirementDomainSelection => !!item && typeof item === "object" && typeof item.domain?.id === "string" && typeof item.domain?.name === "string" && item.domain?.type === "DIGITAL_PRODUCT") : [],
       selectedDeployUnit: (() => {
         const unit = current.selectedDeployUnit
         return unit &&

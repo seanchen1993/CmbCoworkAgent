@@ -1,3 +1,4 @@
+import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { NewRequirementDialog } from "./NewRequirementDialog"
@@ -39,6 +40,7 @@ import {
 } from "./requirement-store"
 import { useAppStore } from "@/lib/store"
 import {
+  getRequirementSettings,
   setRequirementNavigation,
   removeRequirementRelations,
   linkRemoteFeatureToRequirement,
@@ -283,6 +285,7 @@ export function RequirementEntryView({
   const [systemChangeTarget, setSystemChangeTarget] = useState<RequirementRecord | null>(null)
   const systemChangeSavingRef = useRef(false)
   const [draftSystemId, setDraftSystemId] = useState<string | null>(null)
+  const [draftDomainSelection, setDraftDomainSelection] = useState<RequirementDomainSelection | undefined>()
   const [requirementDialogOpen, setRequirementDialogOpen] = useState(false)
   const [quickStartDialogOpen, setQuickStartDialogOpen] = useState(false)
   const [pendingDevelopmentRequirement, setPendingDevelopmentRequirement] =
@@ -573,13 +576,17 @@ export function RequirementEntryView({
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
     const selected = getSelectedRequirementSystem(selectedSystemId)
-    if (selected?.category === "发布单元" || selected?.category === "自定义") {
-      setDraftSystemId(selectedSystemId)
+    const domainSelection = selected?.category === "数字产品"
+      ? getRequirementSettings().domainHistory?.find((item) => item.domain.id === selected.id)
+      : undefined
+    setDraftDomainSelection(domainSelection)
+    if (selected && (selected.category !== "数字产品" || domainSelection)) {
+      setDraftSystemId(selected.id)
       setRequirementDialogOpen(true)
-    } else {
-      setDraftSystemId(null)
-      setSystemDialogOpen(true)
+      return
     }
+    setDraftSystemId(null)
+    setSystemDialogOpen(true)
   }
 
   const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
@@ -1095,10 +1102,11 @@ export function RequirementEntryView({
 
   const changeRequirementSystem = async (
     requirement: RequirementRecord,
-    systemId: string
+    systemId: string,
+    domainSelection?: RequirementDomainSelection
   ): Promise<void> => {
     if (systemChangeSavingRef.current) return
-    if (systemId === requirement.systemId) {
+    if (systemId === requirement.systemId && !domainSelection) {
       const systemName = getRequirementSystemName(systemId)
       setRequirements((current) =>
         current.map((item) => (item.systemId === systemId ? { ...item, system: systemName } : item))
@@ -1114,7 +1122,7 @@ export function RequirementEntryView({
       const system = getSelectedRequirementSystem(systemId)
       if (!system) throw new Error("选择的系统不存在")
       const systemName = getRequirementSystemName(systemId)
-      const result = await window.api.requirements.updateSystem({ reqId: requirement.id, systemId })
+      const result = await window.api.requirements.updateSystem({ reqId: requirement.id, systemId, domainSelection })
       if (!result.success || !result.requirement) {
         throw new Error(result.error || "更换需求系统失败")
       }
@@ -1311,7 +1319,8 @@ export function RequirementEntryView({
         <SystemSelectionDialog
           initialSystemId={draftSystemId}
           onCancel={() => setSystemDialogOpen(false)}
-          onConfirm={(systemId) => {
+          onConfirm={(systemId, domainSelection) => {
+            setDraftDomainSelection(domainSelection)
             setSelectedSystemId(systemId)
             setDraftSystemId(systemId)
             setSystemDialogOpen(false)
@@ -1321,7 +1330,7 @@ export function RequirementEntryView({
           description={
             requirementDialogOpen
               ? "切换后，本次需求将关联新的系统；已填写的内容会保留。"
-              : "选择发布单元，或输入系统名称。"
+              : "选择系统和专题、发布单元，或手动输入系统名称。"
           }
           confirmLabel={requirementDialogOpen ? "确认切换" : "确认并创建需求"}
         />
@@ -1331,8 +1340,8 @@ export function RequirementEntryView({
         <SystemSelectionDialog
           initialSystemId={systemChangeTarget.systemId}
           onCancel={() => setSystemChangeTarget(null)}
-          onConfirm={(systemId) => {
-            void changeRequirementSystem(systemChangeTarget, systemId).catch((error) =>
+          onConfirm={(systemId, domainSelection) => {
+            void changeRequirementSystem(systemChangeTarget, systemId, domainSelection).catch((error) =>
               toast.error(error instanceof Error ? error.message : "更换需求系统失败")
             )
           }}
@@ -1346,6 +1355,7 @@ export function RequirementEntryView({
         <NewRequirementDialog
           open
           system={draftSystem}
+          domainSelection={draftDomainSelection}
           initialSource={newRequirementSource}
           onChangeSystem={() => setSystemDialogOpen(true)}
           onOpenChange={setRequirementDialogOpen}

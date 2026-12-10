@@ -2,6 +2,7 @@ import { create } from "zustand"
 import type { DesignSystemInfo } from "../design/types"
 import type { HarnessDeployUnitSearchItem } from "../../../../shared/harness-board-types"
 import { getRequirementSettings, updateRequirementSettings } from "@/lib/requirement-product-store"
+import type { RequirementDomain } from "@/api/leanstar-requirements"
 import type { RequirementSourceFilter } from "./requirement-history-filter"
 
 export const ALL_REQUIREMENT_SYSTEMS_VALUE = "all"
@@ -9,7 +10,7 @@ export const ALL_REQUIREMENT_SYSTEMS_VALUE = "all"
 export type RequirementSystemInfo = DesignSystemInfo & { theme?: string; alias?: string }
 
 export function displayRequirementSystemName(system: { name: string; alias?: string }): string {
-  return system.alias ? `${system.name}（${system.alias}）` : system.name
+  return system.alias ? `（${system.alias}）${system.name}` : system.name
 }
 
 function readCustomSystems(): RequirementSystemInfo[] {
@@ -85,6 +86,7 @@ type RequirementStore = {
   setListSourceFilter: (filter: RequirementSourceFilter) => void
   setRequirementSystemOptions: (systems: Array<{ id: string; name: string }>) => void
   addCustomSystem: (name: string) => RequirementSystemInfo
+  upsertDomainSystem: (domain: RequirementDomain) => RequirementSystemInfo
   upsertDeployUnit: (unit: HarnessDeployUnitSearchItem) => void
   setDeployUnitAlias: (systemId: string, alias: string) => void
 }
@@ -172,6 +174,22 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
     const customSystems = [...readCustomSystems(), system]
     persistCustomSystems(customSystems)
     set((state) => ({ systemList: [...state.systemList, system] }))
+    return system
+  },
+  upsertDomainSystem: (domain) => {
+    const existing = useRequirementStore.getState().systemList.find((system) => system.id === domain.id)
+    if (existing && existing.name === domain.name) return existing
+    const system: RequirementSystemInfo = {
+      id: domain.id,
+      name: domain.name,
+      description: "数字产品系统",
+      category: "数字产品",
+      ownership: "user",
+      path: "",
+      theme: ""
+    }
+    persistCustomSystems([...readCustomSystems().filter((item) => item.id !== domain.id), system])
+    set((state) => ({ systemList: [...state.systemList.filter((item) => item.id !== domain.id), system] }))
     return system
   },
   upsertDeployUnit: (unit) =>

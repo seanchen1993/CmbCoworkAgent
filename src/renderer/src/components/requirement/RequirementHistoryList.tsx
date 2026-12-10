@@ -351,7 +351,10 @@ export function RequirementHistoryList({
                         item.origin !== "space" && "pr-8"
                       )}
                     >
-                      <span className="mt-0.5 inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/60">
+                      <span
+                        className="mt-0.5 inline-flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-md bg-muted/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/60"
+                        title={item.system}
+                      >
                         <span
                           aria-hidden
                           className={cn(
@@ -359,7 +362,7 @@ export function RequirementHistoryList({
                             systemTagToneClass(item.systemId)
                           )}
                         />
-                        {item.system}
+                        <span className="min-w-0 truncate">{item.system}</span>
                       </span>
                       <button
                         type="button"

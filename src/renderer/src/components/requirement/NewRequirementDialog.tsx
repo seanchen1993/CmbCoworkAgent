@@ -1,5 +1,7 @@
+import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
+  AlignLeft,
   ArrowRight,
   Brain,
   Building2,
@@ -7,6 +9,7 @@ import {
   ChevronsUpDown,
   FileText,
   History,
+  Lightbulb,
   Link,
   Loader2,
   RefreshCw,
@@ -139,6 +142,7 @@ export function NewRequirementDialog({
   open,
   onOpenChange,
   system,
+  domainSelection,
   onChangeSystem,
   initialSource = "file",
   onStartConversation
@@ -146,6 +150,7 @@ export function NewRequirementDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
   system: DesignSystemInfo
+  domainSelection?: RequirementDomainSelection
   onChangeSystem: () => void
   initialSource?: UploadSource
   onStartConversation: (
@@ -373,6 +378,7 @@ export function NewRequirementDialog({
         await createRequirementWithSkills(
           {
             systemId: system.id,
+            domainSelection,
             title: normalizedTitle,
             workDir,
             source: {
@@ -448,15 +454,18 @@ export function NewRequirementDialog({
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-5 pt-4">
           <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_3rem_minmax(0,1fr)] lg:gap-5">
             <div className="min-w-0 space-y-4">
-              <div className="rounded-xl border-[1.5px] border-primary/30 bg-primary/5 p-4">
+              <div className="rounded-xl border-[1.5px] border-primary/30 bg-background-elevated p-4">
                 <div className="flex items-center gap-3">
                   <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                     <Building2 className="size-4" />
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-muted-foreground">系统</div>
-                    <div className="truncate text-sm font-semibold text-foreground">
-                      {system.id} · {displayRequirementSystemName(system)}
+                    <div
+                      className="max-w-[320px] truncate text-sm font-semibold text-foreground"
+                      title={`${displayRequirementSystemName(system)} · ${system.id}`}
+                    >
+                      {displayRequirementSystemName(system)} · {system.id}
                     </div>
                   </div>
                   <Button
@@ -466,7 +475,7 @@ export function NewRequirementDialog({
                     disabled={saving}
                     onClick={onChangeSystem}
                   >
-                    切换发布单元
+                    切换系统
                   </Button>
                 </div>
               </div>
@@ -477,10 +486,10 @@ export function NewRequirementDialog({
                 disabled={saving}
               />
 
-              <div className="inline-flex w-fit rounded-lg bg-background-interactive p-1">
+              <div className="flex w-full rounded-lg border border-border bg-background-interactive p-1">
                 {[
-                  { id: "file" as const, label: "文件", icon: Upload },
-                  { id: "text" as const, label: "文本", icon: ArrowRight },
+                  { id: "file" as const, label: "文件", icon: FileText },
+                  { id: "text" as const, label: "文本", icon: AlignLeft },
                   { id: "link" as const, label: "链接", icon: Link }
                 ].map((item) => {
                   const Icon = item.icon
@@ -490,13 +499,13 @@ export function NewRequirementDialog({
                       type="button"
                       onClick={() => setSource(item.id)}
                       className={cn(
-                        "flex h-8 items-center gap-1.5 rounded px-3 text-sm font-semibold transition-colors",
+                        "flex h-8 min-w-0 flex-1 items-center justify-center gap-2 rounded-md px-3 text-sm font-semibold transition-colors",
                         source === item.id
-                          ? "bg-background-elevated text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
-                          : "text-muted-foreground hover:text-foreground"
+                          ? "bg-background-elevated text-primary ring-1 ring-border"
+                          : "text-muted-foreground hover:bg-background-elevated/60 hover:text-foreground"
                       )}
                     >
-                      <Icon className="size-3.5" />
+                      <Icon className="size-4 shrink-0" aria-hidden="true" />
                       {item.label}
                     </button>
                   )
@@ -506,15 +515,16 @@ export function NewRequirementDialog({
               {source === "file" ? (
                 <div className="space-y-3">
                   <RequirementFileDropzone
+                    className="min-h-32 px-4 py-4"
                     accept=".docx"
                     disabled={saving}
                     onFilesSelected={(files) => updateFile(files[0] ?? null)}
                   >
-                    <Upload className="mb-3 size-7 text-primary" />
+                    <Upload className="mb-2 size-6 text-primary" />
                     <span className="text-sm font-semibold text-foreground">
                       {file ? file.name : "拖拽文件到此处，或点击上传"}
                     </span>
-                    <span className="mt-1 text-sm text-muted-foreground">
+                    <span className="mt-1 text-xs text-muted-foreground">
                       仅支持 .docx 格式 · 请将旧版 .doc 文件另存为 .docx 后上传
                     </span>
                     {file ? (
@@ -535,7 +545,7 @@ export function NewRequirementDialog({
                   </RequirementFileDropzone>
                 </div>
               ) : source === "link" ? (
-                <div className="rounded-xl border-[1.5px] border-border bg-background-secondary p-5">
+                <div className="rounded-xl border-[1.5px] border-border bg-background-elevated p-5">
                   <div className="mb-2 flex flex-wrap items-center gap-2">
                     <label
                       className="text-sm font-semibold text-foreground"
@@ -555,12 +565,19 @@ export function NewRequirementDialog({
                       className="h-10 bg-background-elevated pl-9"
                     />
                   </div>
+                  {(browserControlState === "disabled" ||
+                    browserControlState === "error" ||
+                    browserControlState === "restart-required") && (
+                    <p className="mt-2 text-xs font-medium leading-5 text-amber-700 dark:text-amber-300">
+                      粘贴链接功能需要内置浏览器。请开启并重启 App 后再使用。
+                    </p>
+                  )}
                   <p className="mt-3 text-sm leading-5 text-muted-foreground">
                     支持 WPS、Wiki 等链接，链接信息会一起归档。
                   </p>
                 </div>
               ) : (
-                <div className="rounded-xl border-[1.5px] border-primary/25 bg-primary/5 p-5">
+                <div className="rounded-xl border-[1.5px] border-primary/25 bg-background-elevated p-5">
                   <label
                     className="mb-2 block text-sm font-semibold text-foreground"
                     htmlFor="requirement-initial-description"
@@ -580,7 +597,7 @@ export function NewRequirementDialog({
                   </p>
                 </div>
               )}
-              <div className="rounded-xl border-[1.5px] border-border bg-background-secondary p-5">
+              <div className="rounded-xl border-[1.5px] border-border bg-background-elevated p-5">
                 <label
                   className="mb-2 block text-sm font-semibold text-foreground"
                   htmlFor="requirement-title"
@@ -631,7 +648,7 @@ export function NewRequirementDialog({
                 onUrlsChange={setBackgroundUrls}
               />
               <div className="space-y-4">
-                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-background-secondary p-4 text-sm">
+                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-background-elevated p-4 text-sm">
                   <input
                     type="checkbox"
                     checked={decideWithoutQuestions}
@@ -652,7 +669,7 @@ export function NewRequirementDialog({
                     </span>
                   </span>
                 </label>
-                <section className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4">
+                <section className="rounded-xl border-[1.5px] border-border bg-background-elevated p-4">
                   <div className="mb-3 flex items-center gap-2">
                     <Sparkles className="size-4 text-primary" />
                     <h3 className="text-sm font-semibold text-foreground">已绑定技能</h3>
@@ -693,7 +710,7 @@ export function NewRequirementDialog({
                     </span>
                   </div>
                   <div className="mt-3 border-t border-border pt-3">
-                    <div className="mb-3 text-sm">选择要在当前需求中额外开启的技能（选填）</div>
+                    <div className="mb-2 text-sm font-medium">选择要在当前需求中额外开启的技能（选填）</div>
                     <Popover
                       open={skillSelectOpen}
                       onOpenChange={(nextOpen) => {
@@ -844,7 +861,7 @@ export function NewRequirementDialog({
                     <div className="mt-3 space-y-2">
                       <label
                         htmlFor="requirement-skill-instructions"
-                        className="text-sm font-medium"
+                        className="block text-sm font-medium"
                       >
                         补充提示词（选填）
                       </label>
@@ -856,8 +873,9 @@ export function NewRequirementDialog({
                         rows={3}
                         className="flex w-full resize-y rounded-md border border-input bg-background-elevated px-3 py-2 text-sm shadow-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
                       />
-                      <p className="text-xs text-muted-foreground">
-                        例如：已选择「业务知识库」技能。请先使用该技能读取相关业务资料，将产品规则和术语作为本需求的背景，再开始分析需求。
+                      <p className="flex items-start gap-1.5 text-xs leading-5 text-muted-foreground">
+                        <Lightbulb className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                        <span>示例：先用「业务知识库」技能查阅产品规则和术语，再结合这些资料分析需求。</span>
                       </p>
                     </div>
                   </div>

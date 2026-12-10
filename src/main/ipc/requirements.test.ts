@@ -62,6 +62,58 @@ afterAll(() => {
   if (tempHome && existsSync(tempHome)) rmSync(tempHome, { recursive: true, force: true })
 })
 
+describe("requirement domain index", () => {
+  it("updates the workspace index when the system or topic changes", async () => {
+    const workDir = join(tempHome, "domain-index-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const updateSystem = handlers.get("requirements:update-system")!
+    const remove = handlers.get("requirements:delete")!
+    const domain = { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" }
+    const created = (await create(null, {
+      systemId: domain.id,
+      domainSelection: { domain, epicRequirementCode: "E2604-0058" },
+      title: "系统专题索引",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string } }
+    expect(created.success, created.error).toBe(true)
+    const indexPath = join(created.requirement!.requirementPath, "index.json")
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058" })
+
+    const changedTopic = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: domain.id,
+      domainSelection: { domain, epicRequirementCode: "E2604-0060" }
+    })) as { success: boolean; error?: string }
+    expect(changedTopic.success, changedTopic.error).toBe(true)
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0060" })
+
+    const changedSystem = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: "custom-system"
+    })) as { success: boolean; error?: string }
+    expect(changedSystem.success, changedSystem.error).toBe(true)
+    expect(existsSync(indexPath)).toBe(false)
+    writeFileSync(indexPath, '{"userData":true}\n')
+    const changedAgain = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: "another-custom-system"
+    })) as { success: boolean; error?: string }
+    expect(changedAgain.success, changedAgain.error).toBe(true)
+    expect(readFileSync(indexPath, "utf-8")).toBe('{"userData":true}\n')
+
+    const conflictingSelection = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: domain.id,
+      domainSelection: { domain }
+    })) as { success: boolean; error?: string }
+    expect(conflictingSelection.success).toBe(false)
+    expect(readFileSync(indexPath, "utf-8")).toBe('{"userData":true}\n')
+    await remove(null, created.requirement!.reqId)
+  })
+})
+
 describe("requirement source preview", () => {
   it("removes unreferenced PRD assets when saving Markdown", async () => {
     const workDir = join(tempHome, "asset-cleanup-workspace")

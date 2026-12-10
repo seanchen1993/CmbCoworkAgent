@@ -87,6 +87,7 @@ export type RequirementSource = {
 
 export type RequirementIndexItem = {
   reqId: string
+  domainIndexManaged?: boolean
   allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
@@ -150,7 +151,10 @@ type SaveRequirementFilesPayload = {
   prd?: RequirementPrdPayload
 }
 
+type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
+
 type CreateRequirementPayload = {
+  domainSelection?: RequirementDomainSelection
   systemId: string
   title: string
   workDir: string
@@ -1009,6 +1013,35 @@ async function toRuntimeRequirement(item: RequirementIndexItem): Promise<Require
   }
 }
 
+async function syncRequirementDomainIndex(
+  item: RequirementIndexItem,
+  selection?: RequirementDomainSelection
+): Promise<void> {
+  const indexPath = path.join(getRequirementRoot(item), "index.json")
+  if (!selection) {
+    if (item.domainIndexManaged) await fs.rm(indexPath, { force: true })
+    item.domainIndexManaged = false
+    return
+  }
+  const { id, name, type } = selection.domain
+  if (!id?.trim() || !name?.trim() || type !== "DIGITAL_PRODUCT" || item.systemId !== id) {
+    throw new Error("选择的系统信息无效")
+  }
+  const epicRequirementCode = selection.epicRequirementCode?.trim()
+  try {
+    await fs.writeFile(indexPath, JSON.stringify({
+      domain: { id, type, name },
+      ...(epicRequirementCode ? { epicRequirementCode } : {})
+    }, null, 2) + "\n", { encoding: "utf-8", flag: item.domainIndexManaged ? "w" : "wx" })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error("需求目录已有 index.json，无法覆盖现有文件")
+    }
+    throw error
+  }
+  item.domainIndexManaged = true
+}
+
 async function createRequirement(
   payload: CreateRequirementPayload
 ): Promise<RequirementRuntimeItem> {
@@ -1138,6 +1171,7 @@ async function createRequirement(
     await fs.writeFile(path.join(sourceDirectory, BACKGROUND_LINKS_FILENAME), content, "utf-8")
   }
   await fs.mkdir(getRequirementPrdDir(item), { recursive: true })
+  if (payload.domainSelection) await syncRequirementDomainIndex(item, payload.domainSelection)
   await saveLastRequirementWorkDir(workDir)
   const list = await readRequirementIndex()
   await writeRequirementIndex([item, ...list.filter((entry) => entry.reqId !== reqId)])
@@ -1258,7 +1292,8 @@ async function renameRequirement(reqId: string, title: string): Promise<Requirem
 
 async function updateRequirementSystem(
   reqId: string,
-  systemId: string
+  systemId: string,
+  domainSelection?: RequirementDomainSelection
 ): Promise<RequirementRuntimeItem> {
   const normalizedReqId = reqId?.trim()
   const normalizedSystemId = systemId?.trim()
@@ -1266,12 +1301,13 @@ async function updateRequirementSystem(
   const list = await readRequirementIndex()
   const index = list.findIndex((item) => item.reqId === normalizedReqId)
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
-  if (list[index].systemId === normalizedSystemId) return toRuntimeRequirement(list[index])
+  if (list[index].systemId === normalizedSystemId && !domainSelection) return toRuntimeRequirement(list[index])
   const next = {
     ...list[index],
     systemId: normalizedSystemId,
     updatedAt: new Date().toISOString()
   }
+  await syncRequirementDomainIndex(next, domainSelection)
   list[index] = next
   await writeRequirementIndex(list)
   return toRuntimeRequirement(next)
@@ -1797,9 +1833,9 @@ export function registerRequirementHandlers(
   )
   ipcMain.handle(
     "requirements:update-system",
-    async (_event, { reqId, systemId }: { reqId: string; systemId: string }) => {
+    async (_event, { reqId, systemId, domainSelection }: { reqId: string; systemId: string; domainSelection?: RequirementDomainSelection }) => {
       try {
-        return { success: true, requirement: await updateRequirementSystem(reqId, systemId) }
+        return { success: true, requirement: await updateRequirementSystem(reqId, systemId, domainSelection) }
       } catch (error) {
         return {
           success: false,

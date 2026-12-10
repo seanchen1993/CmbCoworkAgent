@@ -438,3 +438,37 @@ export const leanstarRequirementsApi = {
     }
   }
 }
+
+export type RequirementDomain = { id: string; type: "DIGITAL_PRODUCT"; name: string }
+export type RequirementDomainSelection = { domain: RequirementDomain; epicRequirementCode?: string; epicRequirementTitle?: string }
+
+export async function listRequirementDigitalProducts(): Promise<RequirementDomain[]> {
+  if (import.meta.env.DEV) return [
+    { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" },
+    { id: "DP202212210013", type: "DIGITAL_PRODUCT", name: "客户服务平台" },
+    { id: "DP202212210014", type: "DIGITAL_PRODUCT", name: "数字运营平台" }
+  ]
+  const result = await request<{ returnCode?: string; errorMsg?: string; body?: { content?: Array<{ id: string; name: string }> } }>(
+    "/api/requirement/digital-products/person/page",
+    { method: "POST", body: JSON.stringify({ pageIndex: 1, pageSize: 50 }) }
+  )
+  if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取系统列表失败")
+  return (result.body?.content ?? []).map(({ id, name }) => ({ id, name, type: "DIGITAL_PRODUCT" }))
+}
+
+export async function listRequirementEpics(domain: RequirementDomain): Promise<Array<{ code: string; title: string }>> {
+  if (import.meta.env.DEV) {
+    const mock: Record<string, Array<{ code: string; title: string }>> = {
+      DP202212210012: [{ code: "E2604-0058", title: "市场W+优化2026" }],
+      DP202212210013: [{ code: "E2604-0059", title: "客户服务体验提升" }],
+      DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }]
+    }
+    return mock[domain.id] ?? []
+  }
+  const result = await request<{ returnCode?: string; errorMsg?: string; body?: { content?: Array<{ code: string; title: string }> } }>(
+    "/api/requirement/epic-requirements/page",
+    { method: "POST", body: JSON.stringify({ pageIndex: 1, pageSize: 50, domain: { id: domain.id, type: domain.type } }) }
+  )
+  if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取专题列表失败")
+  return result.body?.content ?? []
+}
