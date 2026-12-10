@@ -105,6 +105,12 @@ import { KnowledgeBaseSyncPanel } from "@/components/harness-board/KnowledgeBase
 import { useKnowledgeBases } from "@/components/harness-board/useKnowledgeBases"
 import { useKnowledgePreviews } from "@/components/harness-board/useKnowledgePreviews"
 import { KnowledgeDialog } from "@/components/harness-board/KnowledgeDialog"
+import { ProjectLoadErrorNotice } from "./ProjectLoadErrorNotice"
+import {
+  getProjectLoadError,
+  type ProjectLoadError,
+  type ProjectLoadErrorContext
+} from "@/lib/harness-ipc-error"
 import { ArtifactAccumulationButton } from "./ArtifactAccumulationButton"
 import { ManagedRunIcon } from "@/components/ui/managed-run-icon"
 import { ManagedRunHistory } from "@/components/harness-board/ManagedRunHistory"
@@ -8325,7 +8331,15 @@ export function HarnessBoardView({
   const [creatingFeatureProjectId, setCreatingFeatureProjectId] = useState<string | null>(null)
   const [updatingFeatureDeployUnits, setUpdatingFeatureDeployUnits] = useState(false)
   const [updatingPluginNames, setUpdatingPluginNames] = useState<Set<string>>(new Set())
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<ProjectLoadError | null>(null)
+  const reportLoadError = useCallback(
+    (error: unknown, context: ProjectLoadErrorContext, preserveExisting = false): void => {
+      const failure = getProjectLoadError(error, context)
+      if (!failure) return
+      setLoadError((current) => (preserveExisting && current ? current : failure))
+    },
+    []
+  )
   const [deployUnitMappings, setDeployUnitMappings] = useState<HarnessDeployUnitConfig[]>([])
   const [deployUnitMappingsLoading, setDeployUnitMappingsLoading] = useState(true)
   const [deployUnitMappingsSaving, setDeployUnitMappingsSaving] = useState(false)
@@ -8897,7 +8911,11 @@ export function HarnessBoardView({
         }
       } catch (error) {
         if (reportError && generation === detailLoadGenerationRef.current) {
-          setLoadError(cleanIpcError(error))
+          reportLoadError(error, {
+            operation: "加载项目详情",
+            channel: "harnessBoard:getProjectDetail",
+            projectId
+          })
         }
       } finally {
         if (showLoading && generation === detailLoadGenerationRef.current) {
@@ -8908,7 +8926,7 @@ export function HarnessBoardView({
         }
       }
     },
-    []
+    [reportLoadError]
   )
 
   const closeProjectDialogAdapterSession = useCallback((): void => {
@@ -9013,7 +9031,11 @@ export function HarnessBoardView({
       startTransition(() => setDetailsByProjectId(nextDetails))
     } catch (error) {
       if (generation === detailLoadGenerationRef.current) {
-        setLoadError((current) => current ?? cleanIpcError(error))
+        reportLoadError(
+          error,
+          { operation: "批量加载项目详情", channel: "harnessBoard:getProjectDetails", projectIds },
+          true
+        )
       }
     } finally {
       detailBatchInFlightRef.current = false
@@ -9029,7 +9051,7 @@ export function HarnessBoardView({
         }
       }
     }
-  }, [isOfflineHistoryOpen, scheduleProjectDetailDrain])
+  }, [isOfflineHistoryOpen, reportLoadError, scheduleProjectDetailDrain])
   drainProjectDetailQueueRef.current = () => void drainProjectDetailQueue()
 
   const queueProjectDetails = useCallback(
@@ -9126,14 +9148,17 @@ export function HarnessBoardView({
         )
       } catch (error) {
         if (requestId !== loadProjectsRequestIdRef.current) return
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "加载项目列表",
+          channel: "harnessBoard:catalogPage"
+        })
       } finally {
         if (requestId === loadProjectsRequestIdRef.current) {
           setLoadingProjects(false)
         }
       }
     },
-    [catalogQuery, pluginVersion, projectPageCursor]
+    [catalogQuery, pluginVersion, projectPageCursor, reportLoadError]
   )
 
   useEffect(() => {
@@ -9416,7 +9441,14 @@ export function HarnessBoardView({
         if (!cancelled) setRunDetail(detail)
       })
       .catch((error) => {
-        if (!cancelled) setLoadError(cleanIpcError(error))
+        if (!cancelled) {
+          reportLoadError(error, {
+            operation: "加载特性详情",
+            channel: "harnessBoard:getRunDetail",
+            projectId: selectedFeature.projectId,
+            featureSlug: selectedFeature.slug
+          })
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingRun(false)
@@ -9428,7 +9460,7 @@ export function HarnessBoardView({
         .stopWatchRefs(`run:${selectedFeature.projectId}:${selectedFeature.slug}`)
         .catch(() => undefined)
     }
-  }, [selectedFeature, selectedFeatureProjectDetail])
+  }, [reportLoadError, selectedFeature, selectedFeatureProjectDetail])
 
   useEffect(() => {
     return window.api.harnessBoard.onWatchRefsChanged((event) => {
@@ -9545,13 +9577,18 @@ export function HarnessBoardView({
           reportError: false
         })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "刷新特性详情",
+          channel: "harnessBoard:getRunDetail",
+          projectId: selectedFeature.projectId,
+          featureSlug: selectedFeature.slug
+        })
         if (options.rethrow) throw error
       } finally {
         setLoadingRun(false)
       }
     },
-    [loadProjectDetail, selectedFeature]
+    [loadProjectDetail, reportLoadError, selectedFeature]
   )
 
   const { activeSystemGroups, archivedSystemGroups } = useMemo<{
@@ -9832,12 +9869,16 @@ export function HarnessBoardView({
         }
         await loadProjects({ force: true })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "归档项目",
+          channel: "harnessBoard:archiveProject",
+          projectId: project.projectId
+        })
       } finally {
         setArchivingProjectId(null)
       }
     },
-    [archivingProjectId, loadProjects, selectedProjectId]
+    [archivingProjectId, loadProjects, reportLoadError, selectedProjectId]
   )
 
   const handleDeleteProject = useCallback(
@@ -9861,12 +9902,16 @@ export function HarnessBoardView({
         }
         await loadProjects({ force: true })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "删除项目",
+          channel: "harnessBoard:deleteProject",
+          projectId: project.projectId
+        })
       } finally {
         setDeletingProjectId(null)
       }
     },
-    [deletingProjectId, loadProjects, selectedProjectId]
+    [deletingProjectId, loadProjects, reportLoadError, selectedProjectId]
   )
 
   const handleConfirmProjectAction = useCallback((): void => {
@@ -11943,12 +11988,7 @@ export function HarnessBoardView({
 
       <ScrollArea className="min-h-0 flex-1">
         <main className="w-full space-y-7 p-2">
-          {loadError && (
-            <div className="flex items-start gap-2 rounded-xl border border-status-critical/30 bg-status-critical/10 px-4 py-3 text-sm text-status-critical shadow-sm">
-              <AlertCircle className="mt-0.5 size-4 shrink-0" />
-              <div>{loadError}</div>
-            </div>
-          )}
+          {loadError && <ProjectLoadErrorNotice error={loadError} />}
 
           <Tabs
             value={projectModeTab}

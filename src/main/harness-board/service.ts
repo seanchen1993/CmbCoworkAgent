@@ -379,7 +379,7 @@ function beginHarnessDetailRequest(scope: string): {
 }
 
 export function cancelHarnessDetailRequestScope(scope: string): void {
-  harnessDetailAbortByScope.get(scope)?.abort()
+  harnessDetailAbortByScope.get(scope)?.abort(harnessDetailCancelledError())
   harnessDetailAbortByScope.delete(scope)
   cancelHarnessCatalogScope(`${scope}:context`)
   cancelHarnessAdapterDetailScope(`${scope}:adapter`)
