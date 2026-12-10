@@ -87,6 +87,8 @@ import {
 } from "./context-summarization-middleware"
 import {
   createTurnCompletionGateMiddleware,
+  openNestedCompletionRun,
+  NESTED_COMPLETION_RUN,
   type TurnFinalDeliveryCheck,
   type TurnCompletionRecoveryCallback
 } from "./turn-completion-integrity"
@@ -2320,6 +2322,17 @@ export function wrapTaskToolWithOwnerMetadata(
       const invocationOwner = taskInvocationOwnerId(config)
       const ownerId = invocationOwner.explicit
       const shellTaskOwnerId = randomUUID()
+      const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
+      if (ownerId) {
+        soloTaskTraceManager?.startTask({
+          ownerId,
+          description:
+            typeof taskInput.description === "string" ? taskInput.description : undefined,
+          subagentType:
+            typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
+        })
+      }
+      const completionRun = openNestedCompletionRun()
       const patchedConfig = {
         ...config,
         // Only a real tool-call id may be exposed as renderer attribution.
@@ -2336,21 +2349,12 @@ export function wrapTaskToolWithOwnerMetadata(
           : {}),
         configurable: {
           ...(config?.configurable ?? {}),
+          [NESTED_COMPLETION_RUN]: completionRun.token,
           [SHELL_TASK_OWNER_CONFIG_KEY]: { id: shellTaskOwnerId },
           [ACTION_STATIONARITY_OWNER_CONFIG_KEY]: invocationOwner.stationarity,
           [SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY]: invocationOwner.stationarity,
           ...(ownerId ? { [SUBAGENT_OWNER_METADATA_KEY]: ownerId } : {})
         }
-      }
-      const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
-      if (ownerId) {
-        soloTaskTraceManager?.startTask({
-          ownerId,
-          description:
-            typeof taskInput.description === "string" ? taskInput.description : undefined,
-          subagentType:
-            typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
-        })
       }
       try {
         // Pass the ToolCall as input so the original re-derives config.toolCall.id
@@ -2384,6 +2388,8 @@ export function wrapTaskToolWithOwnerMetadata(
           )
         }
         throw error
+      } finally {
+        completionRun.close()
       }
     }
   })
@@ -3201,6 +3207,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     createFsMiddleware(),
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
+    createTurnCompletionGateMiddleware({ todoGateEnabled: false }),
     subagentToolConcurrencyMiddleware,
     ...(toolHookMiddleware ? [toolHookMiddleware] : []),
     toolErrorMiddleware,
@@ -6948,6 +6955,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
       hookTurnId
     }
 
+    const completionRun = openNestedCompletionRun()
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -7026,7 +7034,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           })
         : undefined
       const streamConfig = {
-        configurable: { thread_id: workerInput.workerThreadId },
+        configurable: { thread_id: workerInput.workerThreadId, [NESTED_COMPLETION_RUN]: completionRun.token },
         callbacks: subagentSessionCallbacks([]),
         signal: workerInput.abortSignal,
         streamMode: ["messages", "values"] as ("messages" | "values")[],
@@ -7403,6 +7411,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       workerTraceError = describeToolError(error)
       throw error
     } finally {
+      completionRun.close()
       workerValuesSnapshotAccumulator?.reset()
       clearActionStationarityTurn(workerInput.workerThreadId, workerActionStationarityTurnId)
       if (workerTracer) {

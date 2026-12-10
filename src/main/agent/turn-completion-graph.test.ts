@@ -9,6 +9,8 @@ import { z } from "zod"
 import {
   clearTurnCompletionGateState,
   createTurnCompletionGateMiddleware,
+  NESTED_COMPLETION_RUN,
+  openNestedCompletionRun,
   readTurnCompletionGateReport
 } from "./turn-completion-integrity"
 
@@ -175,6 +177,38 @@ describe("turn completion gate inside the real agent graph", () => {
     )
     expect(model.calls).toHaveLength(6)
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved?.defect).toBe("textual_tool_call")
+  })
+
+  it("recovers from think-only output before completing the parent turn", async () => {
+    const { model, final } = await runGraph([
+      scriptedAi("<think>working</think>", { finish_reason: "stop" }),
+      scriptedAi("完成", { finish_reason: "stop" })
+    ])
+    expect(model.calls).toHaveLength(2)
+    expect(final).toBe("完成")
+  })
+
+  it("isolates nested run budgets on a shared thread and rejects exhausted child results", async () => {
+    async function runChild(reply: string) {
+      const scope = openNestedCompletionRun()
+      try {
+        const model = new ScriptedChatModel([scriptedAi("<think>pending", { finish_reason: "stop" }), scriptedAi(reply, { finish_reason: "stop" })])
+        const agent = createAgent({
+          model, tools: [readFile],
+          middleware: [createTurnCompletionGateMiddleware({ maxRetries: 1 })]
+        })
+        const result = await agent.invoke({ messages: [new HumanMessage("检查")] }, {
+          configurable: { thread_id: THREAD, [NESTED_COMPLETION_RUN]: scope.token }
+        })
+        return result.messages.at(-1)?.content
+      } finally {
+        scope.close()
+      }
+    }
+    const [invalid, valid] = await Promise.allSettled([runChild("<think>still pending"), runChild("完成")])
+    expect(invalid).toMatchObject({ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("未完成") }) })
+    expect(valid).toEqual({ status: "fulfilled", value: "完成" })
+    expect(readTurnCompletionGateReport(THREAD, RUN)).toBeNull()
   })
 
   it("does not end the turn on an empty reply after a tool result", async () => {

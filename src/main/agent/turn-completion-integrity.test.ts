@@ -217,6 +217,41 @@ describe("final message inspection", () => {
     expect(inspection.defect).toBe("reasoning_only")
   })
 
+  it.each([
+    "<think>pending</think>",
+    "<think>unfinished",
+    "<think>one</think> <think>two</think>",
+    [{ type: "text", text: "<think>cross-" }, { type: "text", text: "block</think>" }]
+  ].map(content => ({ content })))("recognizes inline reasoning without an answer", ({ content }) => {
+    expect(inspectFinalAssistantMessage(aiMessage(content)).defect).toBe("reasoning_only")
+  })
+
+  it.each(["reasoning", "reasoning_content"])("recognizes reasoning in additional_kwargs.%s", key => {
+    const msg = aiMessage("", {}, { additional_kwargs: { [key]: "considering" } })
+    expect(inspectFinalAssistantMessage(msg).defect).toBe("reasoning_only")
+  })
+
+  it.each(["<think>considering</think>Done", "Use `<think>` here", "```xml\n<think>sample</think>\n```"])(
+    "accepts an actual answer or literal markup", text => {
+      expect(inspectFinalAssistantMessage(aiMessage(text)).defect).toBeNull()
+    }
+  )
+
+  it("stops a length-capped loop immediately without prompting the model to repeat it", async () => {
+    const text = "我需要继续确认文件是否已经更新。".repeat(75) + "我需要"
+    for (const content of [text, `<think>${text}</think>`]) {
+      const msg = aiMessage(content, { finish_reason: "length" })
+      expect(await runGate({ messages: [msg] })).toBeUndefined()
+      expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
+        retriesUsed: 0, unresolved: { defect: "repetitive_truncation" }
+      })
+    }
+    for (const answer of [`\`\`\`js\n${"longVariable++\n".repeat(100)}`, "| 合计 | 2 |\n".repeat(100)]) {
+      expect(inspectFinalAssistantMessage(aiMessage(answer, { finish_reason: "length" })).defect).toBe("length_truncated")
+    }
+    expect(inspectFinalAssistantMessage(aiMessage(text, { finish_reason: "stop" })).defect).toBeNull()
+  })
+
   it("flags a length-truncated answer", () => {
     const inspection = inspectFinalAssistantMessage(
       aiMessage("第一步是修改 runtime.ts，第二", { finish_reason: "length" })

@@ -42,6 +42,9 @@
 //   - Every recovery path is bounded. An exhausted budget is a terminal
 //     failure, never an infinite nag.
 
+import { randomUUID } from "node:crypto"
+import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
+import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { createMiddleware } from "langchain"
 import { TURN_COMPLETION_GATE_MARKER_PREFIX } from "../../shared/checkpoint-transcript"
@@ -50,6 +53,7 @@ import { TURN_COMPLETION_GATE_MARKER_PREFIX } from "../../shared/checkpoint-tran
 export type TurnCompletionDefect =
   | "empty_response"
   | "reasoning_only"
+  | "repetitive_truncation"
   | "length_truncated"
   | "unparsed_tool_call"
   | "textual_tool_call"
@@ -136,6 +140,15 @@ interface GateRunState {
 
 const gateStateByRun = new Map<string, GateRunState>()
 
+// Task graphs may inherit the parent's checkpoint thread. A fresh token per
+// invocation keeps concurrent children and resumed worker turns independent.
+export const NESTED_COMPLETION_RUN = "cmb_nested_completion_run"
+export function openNestedCompletionRun() {
+  const token = `nested:${randomUUID()}`
+  ensureRunState(token)
+  return { token, close: () => gateStateByRun.delete(token) }
+}
+
 function runScopedKey(threadId: string, ownerRunToken: string): string {
   return `${threadId}::${ownerRunToken}`
 }
@@ -216,8 +229,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined
 }
 
-/** Visible answer text only — reasoning/thinking blocks are excluded on
- * purpose, so a think-only reply reads as EMPTY rather than as an answer. */
+/** Extract text blocks verbatim. Interpret inline reasoning only on assistant replies. */
 export function extractVisibleText(content: unknown): string {
   if (typeof content === "string") return content
   if (!Array.isArray(content)) return ""
@@ -233,11 +245,11 @@ export function extractVisibleText(content: unknown): string {
     .join("")
 }
 
-export function extractReasoningText(message: AIMessage): string {
-  const parts: string[] = []
-  const additional = asRecord(message.additional_kwargs)
-  const reasoningContent = additional?.reasoning_content
-  if (typeof reasoningContent === "string") parts.push(reasoningContent)
+export function extractReasoningText(
+  message: AIMessage,
+  inlineReasoning = splitBotInlineReasoning(extractVisibleText(message.content)).reasoning
+): string {
+  const parts = [inlineReasoning, extractVisibleReasoning(message)]
   if (Array.isArray(message.content)) {
     for (const block of message.content) {
       const item = asRecord(block)
@@ -329,6 +341,20 @@ export function containsTextualToolCall(text: string): boolean {
   return DSML_TOOL_LINE_RE.test(dsmlProse) || DSML_TOOL_TAIL_RE.test(dsmlProse)
 }
 
+// Only reject a length-capped answer with a sustained, exact cycle at its
+// tail. A cutoff partway through a cycle still matches the shifted suffix.
+function hasRepetitiveTail(text: string): boolean {
+  const tail = text.trimEnd().slice(-768)
+  if (tail.length < 512 || !/[\p{L}\uFFFD]/u.test(tail)) return false
+  if (/^\s*(?:[|>]|[-*+] |\d+[.)] )/m.test(tail) || tail.includes("```")) return false
+  for (let period = 1; period <= Math.min(128, Math.floor(tail.length / 6)); period++) {
+    if (tail.startsWith(tail.slice(period))) {
+      return (text.match(/^[ \t]*(?:`{3,}|~{3,})/gm)?.length ?? 0) % 2 === 0
+    }
+  }
+  return false
+}
+
 export interface InspectFinalMessageOptions {
   /**
    * Whether a model that has already proven it emits finish signals should be
@@ -357,8 +383,9 @@ export function inspectFinalAssistantMessage(
     ? message.invalid_tool_calls.length
     : 0
   const rawToolCalls = countRawToolCalls(message)
-  const text = extractVisibleText(message.content).trim()
-  const reasoning = extractReasoningText(message).trim()
+  const inline = splitBotInlineReasoning(extractVisibleText(message.content))
+  const text = inline.body.trim()
+  const reasoning = extractReasoningText(message, inline.reasoning).trim()
 
   // A tool call the provider announced but never delivered in parsable form.
   // Checked before emptiness: the recovery is "re-issue the call", not "say
@@ -376,6 +403,10 @@ export function inspectFinalAssistantMessage(
       defect: "unparsed_tool_call",
       detail: `finish_reason=${finishSignal}，但没有解析出任何工具调用`
     }
+  }
+
+  if (finishSignal && TRUNCATION_FINISH_REASONS.has(finishSignal) && hasRepetitiveTail(text || reasoning)) {
+    return { defect: "repetitive_truncation", detail: "模型输出持续重复并达到长度上限，已停止自动续写。可重新尝试或切换模型" }
   }
 
   if (!text) {
@@ -424,7 +455,7 @@ export function inspectFinalAssistantMessage(
   return { defect: null, detail: "" }
 }
 
-const RECOVERY_INSTRUCTIONS: Record<TurnCompletionDefect, string> = {
+const RECOVERY_INSTRUCTIONS: Record<Exclude<TurnCompletionDefect, "repetitive_truncation">, string> = {
   empty_response:
     "你上一条回复是空的，没有任何内容。请检查已经拿到的工具结果，继续未完成的工作；如果工作确实做完了，给出完整的最终回答。",
   reasoning_only:
@@ -444,7 +475,7 @@ const RECOVERY_INSTRUCTIONS: Record<TurnCompletionDefect, string> = {
 /** The HumanMessage injected back into the graph. Prefixed with the plumbing
  * marker so no layer renders or persists it as a user message. */
 export function buildCompletionRecoveryPrompt(
-  defect: TurnCompletionDefect,
+  defect: Exclude<TurnCompletionDefect, "repetitive_truncation">,
   attempt: number,
   maxAttempts: number
 ): string {
@@ -516,8 +547,7 @@ export type TurnCompletionRecoveryCallback = (
 export type TurnFinalDeliveryCheck = (messages: readonly BaseMessage[]) => string | undefined
 
 export interface TurnCompletionGateOptions {
-  /** Physical run token; without one the gate is inert (subagent/task graphs
-   * that the IPC layer does not settle on their own). */
+  /** Foreground run settled by IPC. Nested graphs get their token through configurable. */
   ownerRunToken?: string
   maxRetries?: number
   maxTodoNudges?: number
@@ -566,15 +596,16 @@ export function createTurnCompletionGateMiddleware(
           typeof runtime.configurable?.thread_id === "string"
             ? runtime.configurable.thread_id
             : undefined
-        if (!threadId || !ownerRunToken) return undefined
+        const nestedToken = runtime.configurable?.[NESTED_COMPLETION_RUN]
+        const nested = !ownerRunToken && typeof nestedToken === "string"
+        const key = nested ? nestedToken : threadId && ownerRunToken && runScopedKey(threadId, ownerRunToken)
+        if (!key || (nested && !gateStateByRun.has(key))) return undefined
 
         const messages = Array.isArray((state as GateGraphState).messages)
           ? ((state as GateGraphState).messages as BaseMessage[])
           : []
         const lastMessage = messages.at(-1)
         if (!AIMessage.isInstance(lastMessage)) return undefined
-
-        const key = runScopedKey(threadId, ownerRunToken)
 
         // Tools were requested: the loop continues on its own. Record the finish
         // signal (a tool-call turn is the most reliable place to learn that this
@@ -603,15 +634,13 @@ export function createTurnCompletionGateMiddleware(
         }
 
         if (inspection.defect) {
-          if (runState.retriesUsed >= maxRetries) {
-            // Budget spent. END is now unavoidable (this middleware cannot fail
-            // the graph without losing the partial transcript), so record the
-            // defect instead: the IPC layer reads it and refuses to report
-            // success. That is the whole point — an unusable turn must surface
-            // as failed, not as "✅ 任务完成".
+          if (inspection.defect === "repetitive_truncation" || runState.retriesUsed >= maxRetries) {
+            // IPC settles foreground runs from this report to preserve partial output.
+            // Children have no IPC settlement; reject before returning an invalid result.
             runState.unresolved = inspection
+            if (nested) throw new Error(describeTurnCompletionFailure(runState)!)
             console.warn(
-              `[TurnCompletionGate] ${threadId} exhausted ${maxRetries} retries: ${inspection.defect} — ${inspection.detail}`
+              `[TurnCompletionGate] ${threadId} stopped after ${runState.retriesUsed} retries: ${inspection.defect} — ${inspection.detail}`
             )
             return undefined
           }
@@ -634,7 +663,7 @@ export function createTurnCompletionGateMiddleware(
             runtime.writer
           )
           return {
-            messages: [createRecoveryMessage(threadId, messages, prompt)],
+            messages: [createRecoveryMessage(threadId ?? key, messages, prompt)],
             jumpTo: "model" as const
           }
         }
@@ -643,7 +672,7 @@ export function createTurnCompletionGateMiddleware(
         // that leaves the model's OWN todo list open is the ordinary-path
         // analogue of the /goal evaluator's "continue" verdict.
         runState.unresolved = null
-        if (!todoGateEnabled) {
+        if (nested || !todoGateEnabled) {
           settleRunState(runState)
           return undefined
         }
@@ -672,7 +701,7 @@ export function createTurnCompletionGateMiddleware(
         )
         const prompt = buildTodoRecoveryPrompt(unfinished, runState.todoNudgesUsed, maxTodoNudges)
         return {
-          messages: [createRecoveryMessage(threadId, messages, prompt)],
+          messages: [createRecoveryMessage(threadId ?? key, messages, prompt)],
           jumpTo: "model" as const
         }
       }
