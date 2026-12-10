@@ -20,7 +20,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { _electron as electron, type ElectronApplication, type Page } from "playwright"
+import { _electron as electron, type ElectronApplication, type Locator, type Page } from "playwright"
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const require = createRequire(import.meta.url)
@@ -330,10 +330,23 @@ async function verifyAuthorizedPanel(
   }
   const list = page.getByRole("region", { name: "变更文件列表", exact: true })
   const preview = page.getByRole("region", { name: "文件差异预览", exact: true })
+  const splitter = page.getByRole("separator", { name: "调整 Git 文件列表宽度", exact: true })
+  const presentation = (element: Locator) => element.evaluate((el) => {
+    const style = getComputedStyle(el)
+    return [style.fontSize, style.fontWeight, style.paddingBlock, style.borderRadius, style.columnGap]
+  })
+  const panelStyles = (commit: Locator, rowButton: Locator) => Promise.all([
+    presentation(commit),
+    presentation(page.getByRole("button", { name: "刷新", exact: true })),
+    presentation(rowButton.locator("..")),
+    presentation(preview.getByTitle("tracked.txt", { exact: true }).first())
+  ])
+  const listWidth = async () => Math.round(await list.evaluate((el) => el.getBoundingClientRect().width))
   const verifyColumns = async () => {
-    const [left, right] = await Promise.all([list.boundingBox(), preview.boundingBox()])
-    assert(left && right && left.width > 0 && right.width > 0 &&
-      Math.abs(left.y - right.y) < 2 && Math.abs(left.x + left.width - right.x) < 2 &&
+    const [left, handle, right] = await Promise.all([list.boundingBox(), splitter.boundingBox(), preview.boundingBox()])
+    assert(left && handle && right && left.width > 0 && right.width > 0 &&
+      Math.abs(left.y - right.y) < 2 && Math.abs(left.x + left.width - handle.x) < 2 &&
+      Math.abs(handle.x + handle.width - right.x) < 2 &&
       Math.abs(left.height - right.height) < 2, "文件列表和差异预览左右并排且等高")
   }
   await preview.getByText("查看文件变更", { exact: true }).waitFor()
@@ -342,6 +355,10 @@ async function verifyAuthorizedPanel(
   await preview.getByText("pending in main checkout", { exact: true }).waitFor()
   await group(external).getByRole("button", { name: "查看 tracked.txt 的 diff" }).click()
   await preview.getByText("reviewed external change", { exact: true }).waitFor()
+  const aggregateStyles = await panelStyles(
+    page.getByRole("button", { name: "Commit", exact: true }),
+    group(external).getByRole("button", { name: "查看 tracked.txt 的 diff" })
+  )
   await group(linkedWorktree).getByRole("checkbox", { name: "选择文件 linked-only.txt" }).waitFor()
   await group(external).getByRole("checkbox", { name: "选择文件 tracked.txt" }).check()
   await preview.getByText("pending in main checkout", { exact: true }).waitFor({ state: "hidden" })
@@ -355,9 +372,37 @@ async function verifyAuthorizedPanel(
   await resize(initial.x - 350)
   await statusButton.getByText("新增/修改", { exact: true }).waitFor()
   await verifyColumns()
+  const defaultWide = await listWidth()
+  const grip = await splitter.boundingBox()
+  if (!grip) throw new Error("文件列表宽度调节器不可见")
+  const gripX = grip.x + grip.width / 2
+  const gripY = grip.y + grip.height / 2
+  await page.mouse.move(gripX, gripY)
+  await page.mouse.down()
+  try {
+    await page.mouse.move(gripX + 80, gripY, { steps: 8 })
+  } finally {
+    await page.mouse.up()
+  }
+  assert(Math.abs(await listWidth() - defaultWide - 80) < 2, "拖动中间分隔线可独立调宽文件列表")
+  assert(await group(external).getByRole("checkbox", { name: "选择文件 tracked.txt" }).isChecked(),
+    "拖动分隔线保留跨仓勾选")
+  await preview.getByText("reviewed external change", { exact: true }).waitFor()
+  await splitter.press("Home")
+  assert(await listWidth() === Number(await splitter.getAttribute("aria-valuemin")), "键盘可收窄至列表下限")
+  const repoToggle = group(external).getByRole("button", { name: external, exact: true })
+  assert(await repoToggle.getAttribute("title") === external &&
+    (await repoToggle.locator("span").boundingBox())!.width >= 48,
+    "最窄分栏仍显示授权仓库路径并可悬停查看全路径")
+  await splitter.press("End")
+  assert(await listWidth() === Number(await splitter.getAttribute("aria-valuemax")), "加宽列表时给预览保留空间")
+  await splitter.dblclick()
+  assert(await listWidth() === defaultWide, "双击中间分隔线恢复默认布局")
   await page.screenshot({ path: join(SCREENSHOT_DIR, "git-panel-all-repositories.png") })
   await resize(initial.x + initial.width / 2)
   await verifyColumns()
+  await splitter.press("ArrowLeft")
+  const chosenWidth = await listWidth()
   await page.getByRole("button", { name: "Commit", exact: true }).click()
   const batch = page.getByRole("dialog", { name: "全部仓库提交" })
   const checked = (repo: string) => batch.getByRole("group", { name: `仓库 ${repo}`, exact: true })
@@ -370,6 +415,10 @@ async function verifyAuthorizedPanel(
   log("PASS 面板全部仓库分别展示同名文件的 diff，并保留跨仓勾选")
   await mainOption.click()
   await file("workspace-only.txt").waitFor()
+  assert(await listWidth() === chosenWidth, "从全部仓库切换到单仓库保留分栏宽度")
+  await splitter.press("ArrowRight")
+  assert(await listWidth() === chosenWidth + 16, "单仓库支持相同的分栏调节")
+  await splitter.dblclick()
   await file("workspace-only.txt").getByText("未跟踪", { exact: true }).first().waitFor()
   await file("tracked.txt").getByText("修改", { exact: true }).first().waitFor()
   await file("external-only.txt").waitFor({ state: "hidden" })
@@ -400,7 +449,19 @@ async function verifyAuthorizedPanel(
   await file("tracked.txt").click()
   const workspaceLine = page.getByText("pending in main checkout", { exact: true })
   await workspaceLine.waitFor()
+  const singleStyles = await panelStyles(page.getByRole("button", { name: "Commit 提交" }), file("tracked.txt"))
+  assert(JSON.stringify(singleStyles) === JSON.stringify(aggregateStyles),
+    "单仓库与全部仓库的操作按钮、文件行、预览标题使用相同字号、间距和圆角")
 
+  await picker.click()
+  await page.getByRole("dialog").getByRole("button", { name: "全部仓库（工作区）", exact: true }).click()
+  await splitter.press("Home")
+  for (const path of [mainRepository, linkedWorktree]) {
+    const name = list.getByTitle(path, { exact: true })
+    await name.waitFor()
+    assert((await name.boundingBox())!.width > 12, "工作区多仓库列表收至最窄仍可辨认仓库名")
+  }
+  await splitter.dblclick()
   await picker.click()
   await externalOption.click()
   await file("external-only.txt").waitFor()

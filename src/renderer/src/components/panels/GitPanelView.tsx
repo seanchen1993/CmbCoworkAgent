@@ -5,7 +5,6 @@ import {
   AlertCircle,
   Undo2,
   GitBranch,
-  GitCommit,
   ShieldCheck,
   TriangleAlert,
   Folder,
@@ -21,8 +20,18 @@ import {
 import { cn } from "@/lib/utils"
 import { DiffDisplay } from "@/components/chat/DiffDisplay"
 import { getGitPanelChangePresentation } from "@/lib/git-panel-change-presentation"
+import {
+  GitCommitButton,
+  GitRefreshButton,
+  GitPreviewTitle,
+  panelFrame,
+  toolbarRow,
+  repositoryHeading,
+  fileRow,
+  previewHeading
+} from "./GitPanelChrome"
 import { GitPanelColumns, GitPanelEmptyPreview } from "./GitPanelColumns"
-import { GitPanelChangeBadge, GitPanelFilePreviewButton } from "./GitPanelChangeBadge"
+import { GitPanelFilePreviewButton } from "./GitPanelChangeBadge"
 import {
   getGitPanelFileOperationPaths,
   type GitPanelFileDiffSummary,
@@ -1796,7 +1805,7 @@ function GitPanelWorkspaceView({
       <div
         key={file.path}
         className={cn(
-          "flex min-w-0 items-center gap-1.5 border-t border-border/60 bg-background-elevated py-1.5 pr-2 text-xs transition-colors first:border-t-0",
+          fileRow,
           isExpanded && "bg-blue-500/5"
         )}
         style={{ paddingLeft: treeIndent }}
@@ -1877,17 +1886,9 @@ function GitPanelWorkspaceView({
 
     return (
       <div className="flex h-full min-h-0 flex-col">
-        <div className="shrink-0 border-b border-border/70 bg-muted/20 px-3 py-2">
+        <div className={previewHeading}>
           <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <GitPanelChangeBadge change={change} />
-              <span
-                className="min-w-0 truncate font-mono text-xs font-semibold text-foreground"
-                title={fullDisplayPath}
-              >
-                {displayFileName}
-              </span>
-            </div>
+            <GitPreviewTitle change={change} path={fullDisplayPath} />
             <div className="flex shrink-0 items-center gap-2">
               <OpenInIdeButton
                 filePath={file.path}
@@ -2222,7 +2223,7 @@ function GitPanelWorkspaceView({
   )
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-background-elevated">
+    <div className={panelFrame}>
       <div className="sticky top-0 z-10 shrink-0 border-b border-border/70 bg-background-elevated/90 backdrop-blur">
         {!hasGitRepo && repositoryPicker && <div className="px-2.5 pt-2">{repositoryPicker}</div>}
         <div className="bg-background-elevated px-2.5 py-2">
@@ -2308,25 +2309,17 @@ function GitPanelWorkspaceView({
                 </p>
               )}
               {hasGitRepo && (
-                <div className="mt-2 pt-2 border-t border-border/60 flex flex-wrap items-center gap-2 justify-between">
+                <div className={toolbarRow}>
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     {repositoryPicker}
                     {canShowSubmit && (
                       <div className="flex items-center gap-1">
-                        <button
+                        <GitCommitButton
                           onClick={openCommitDialog}
                           disabled={running !== null || (catalog.length < 2 && (!isDiffReady || !hasPending || (!hasMultipleRepositories && activeRepositoryCheckoutPending)))}
-                          title={isInitialDiffLoading ? "准备中..." : "Commit 提交"}
-                          aria-label={isInitialDiffLoading ? "准备中" : "Commit 提交"}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-border px-2 text-[11px]  cursor-pointer  disabled:opacity-50 disabled:cursor-not-allowed hover:bg-background-interactive hover:text-foreground transition-colors"
-                        >
-                          {isInitialDiffLoading ? (
-                            <Loader2 className="size-3.5 animate-spin" />
-                          ) : (
-                            <GitCommit className="size-3.5" />
-                          )}
-                          <span>Commit</span>
-                        </button>
+                          loading={isInitialDiffLoading}
+                          label={isInitialDiffLoading ? "准备中" : "Commit 提交"}
+                        />
                         <button
                           onClick={openPushDialog}
                           disabled={running !== null || !isDiffReady || activeRepositoryCheckoutPending}
@@ -2360,32 +2353,10 @@ function GitPanelWorkspaceView({
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <button
-                      id="git-refresh-button"
-                      onClick={() => {
-                        onReloadCatalog()
-                        void refresh({ meta: true, diff: true })
-                      }}
-                      disabled={loading}
-                      title="刷新"
-                      aria-label="刷新"
-                      className={cn(
-                        "group inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] font-medium",
-                        "border border-border/80 bg-background/60  cursor-pointer ",
-                        "active:scale-[0.97] transition-all duration-200",
-                        loading &&
-                          "border-blue-400/60 text-blue-600 dark:text-blue-400 bg-blue-50/50 dark:bg-blue-950/30",
-                        "disabled:cursor-not-allowed"
-                      )}
-                    >
-                      <RefreshCw
-                        className={cn(
-                          "size-3.5 transition-transform duration-300",
-                          loading ? "animate-spin" : "group-hover:rotate-90"
-                        )}
-                      />
-                      {loading ? "刷新中..." : "刷新"}
-                    </button>
+                    <GitRefreshButton loading={loading} disabled={loading} onClick={() => {
+                      onReloadCatalog()
+                      void refresh({ meta: true, diff: true })
+                    }} />
                     <button
                       id="git-pull-button"
                       onClick={() => {
@@ -2672,10 +2643,10 @@ function GitPanelWorkspaceView({
                         return (
                           <section
                             key={repositoryKey}
-                            className="overflow-hidden bg-background-elevated"
+                            className="@container/repo overflow-hidden bg-background-elevated"
                           >
                             {hasMultipleRepositories && group.repo && (
-                              <div className="flex items-center justify-between gap-3 border-b border-border/70 bg-blue-500/5 px-3 py-2">
+                              <div className={repositoryHeading}>
                                 <label className="inline-flex min-w-0 flex-1 items-center gap-2 text-xs font-semibold">
                                   <TreeSelectionCheckbox
                                     checked={allGroupFilesSelected}
@@ -2705,20 +2676,21 @@ function GitPanelWorkspaceView({
                                       <ChevronDown className="size-3.5" />
                                     )}
                                   </button>
-                                  <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-blue-500/25 bg-blue-500/10">
+                                  <span className="hidden size-6 shrink-0 items-center justify-center rounded-md border border-blue-500/25 bg-blue-500/10 @min-[16rem]/repo:flex">
                                     <GitBranch className="size-3.5 text-blue-700 dark:text-blue-300" />
                                   </span>
-                                  <span className="shrink-0 rounded border border-blue-500/25 bg-background/80 px-1.5 py-0.5 text-[10px] font-medium leading-none text-blue-700 dark:text-blue-300">
+                                  <span className="hidden shrink-0 rounded border border-blue-500/25 bg-background/80 px-1.5 py-0.5 text-[10px] font-medium leading-none text-blue-700 @min-[16rem]/repo:inline dark:text-blue-300">
                                     仓库
                                   </span>
                                   <span
-                                    className="truncate font-mono text-foreground"
+                                    dir="rtl"
+                                    className="min-w-0 truncate font-mono text-foreground"
                                     title={group.repo.path}
                                   >
-                                    {group.repo.displayPath}
+                                    <bdi dir="auto">{group.repo.displayPath}</bdi>
                                   </span>
                                 </label>
-                                <div className="flex shrink-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
+                                <div className="hidden shrink-0 items-center gap-2 text-[11px] font-medium text-muted-foreground @min-[14rem]/repo:flex">
                                   <span className="rounded-full border border-border/70 bg-background/80 px-2 py-0.5">
                                     {selectedInGroup.length}/{group.files.length}
                                   </span>
