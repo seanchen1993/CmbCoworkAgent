@@ -47,6 +47,7 @@ import type { PluginMetadata } from "../types"
 import type { HarnessConfigReadSnapshot } from "./service-read-snapshot"
 import { formatHarnessStageName } from "../../shared/harness-stage-bucket"
 import { normalizeHarnessAgentmdLoadStatus } from "../../shared/harness-board-types"
+import { getHarnessFeatureNameError } from "../../shared/harness-feature-name"
 import { resolveHarnessNextAction } from "../../shared/harness-run-next-action"
 import {
   cancelHarnessAdapterDetailScope,
@@ -2378,14 +2379,15 @@ function validateProjectCodeUnique(
 }
 
 function validateFeatureCreateInput(input: HarnessFeatureCreateInput): void {
-  const feature = normalizeText(input.feature).trim()
-  if (!normalizeText(input.projectId).trim() || !feature) {
+  const feature = normalizeText(input.feature)
+  if (!normalizeText(input.projectId).trim() || !feature.trim()) {
     throw new Error("Project and feature name are required")
   }
   if (feature.includes("\0")) {
     throw new Error("Feature name contains invalid characters")
   }
-  validateHarnessName(input.feature, "特性名称")
+  const nameError = getHarnessFeatureNameError(feature)
+  if (nameError) throw new Error(nameError)
 }
 
 async function resolveFeatureSelectedDeployUnits(
@@ -3620,7 +3622,8 @@ export async function updateHarnessFeatureDeployUnits(
   if (!projectId || !featureId) {
     throw new Error("Project and feature are required")
   }
-  validateHarnessName(featureId, "特性名称")
+  const nameError = getHarnessFeatureNameError(featureId)
+  if (nameError) throw new Error(nameError)
   await requireProject(projectId)
 
   const selectedDeployUnits = await resolveFeatureSelectedDeployUnits(input.selectedDeployUnits, {

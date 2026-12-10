@@ -218,6 +218,7 @@ import {
   type HarnessSessionWorkspace,
   type ManagedRunViewStatus
 } from "../../../../shared/harness-board-types"
+import { getHarnessFeatureNameError } from "../../../../shared/harness-feature-name"
 import type { KnowledgeBaseListResult } from "../../../../shared/knowledge-base-types"
 import {
   filterProjectDialogInstalledAdapters,
@@ -3401,9 +3402,8 @@ function FeatureCreateDialog({
     setIsFeatureNameComposing(false)
   }, [project?.projectId, mode])
   const editing = mode === "edit"
-  const featureNameError = isFeatureNameComposing
-    ? null
-    : getHarnessNameError("特性名称", featureName)
+  const featureNameError =
+    isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
   const selectedTemplate = selectedWorkflowTemplate(workflowConfig, workflowTemplate)
   const customWorkflowSelected = isCustomWorkflowTemplate(selectedTemplate)
   const customRequiredNodeIds = requiredWorkflowNodeIds(workflowConfig, workflowTemplate)
@@ -10140,7 +10140,7 @@ export function HarnessBoardView({
       setFeatureError("特性名称不能为空")
       return
     }
-    const featureNameError = getHarnessNameError("特性名称", feature)
+    const featureNameError = getHarnessFeatureNameError(feature)
     if (featureNameError) {
       setFeatureError(featureNameError)
       return
