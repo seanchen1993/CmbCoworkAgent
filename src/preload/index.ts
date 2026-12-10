@@ -1430,11 +1430,11 @@ const api = {
       defaultMaxOutputTokens: number
       minMaxOutputTokens: number
       maxMaxOutputTokens: number
-      defaultTemperature: number
+
       maxTemperature: number
-      defaultTopP: number
+
       maxTopP: number
-      defaultTopK: number
+
       minTopK: number
       maxTopK: number
     }> => {
@@ -1445,11 +1445,11 @@ const api = {
         defaultMaxOutputTokens: number
         minMaxOutputTokens: number
         maxMaxOutputTokens: number
-        defaultTemperature: number
+
         maxTemperature: number
-        defaultTopP: number
+
         maxTopP: number
-        defaultTopK: number
+
         minTopK: number
         maxTopK: number
       }>
@@ -1463,9 +1463,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1482,9 +1482,9 @@ const api = {
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
-          temperature: number
-          topP: number
-          topK: number
+          temperature?: number
+          topP?: number
+          topK?: number
           interleavedThinking?: boolean
           enableThinking?: boolean
           enableThinkingEffort?: boolean
@@ -1503,9 +1503,9 @@ const api = {
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
-      temperature: number
-      topP: number
-      topK: number
+      temperature?: number
+      topP?: number
+      topK?: number
       interleavedThinking?: boolean
       enableThinking?: boolean
       enableThinkingEffort?: boolean
@@ -1520,9 +1520,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1542,9 +1542,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean

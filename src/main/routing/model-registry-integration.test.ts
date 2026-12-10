@@ -57,8 +57,6 @@ const configs = vi.hoisted(() => [
 
 vi.mock("../storage", () => ({
   DEFAULT_MAX_TOKENS: 128_000,
-  DEFAULT_TOP_P: 0.95,
-  DEFAULT_TOP_K: 40,
   getGlobalRoutingMode: () => "pinned"
 }))
 

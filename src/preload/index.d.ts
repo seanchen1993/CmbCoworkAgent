@@ -1422,11 +1422,11 @@ interface CustomAPI {
       defaultMaxOutputTokens: number
       minMaxOutputTokens: number
       maxMaxOutputTokens: number
-      defaultTemperature: number
+
       maxTemperature: number
-      defaultTopP: number
+
       maxTopP: number
-      defaultTopK: number
+
       minTopK: number
       maxTopK: number
     }>
@@ -1439,9 +1439,9 @@ interface CustomAPI {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1457,9 +1457,9 @@ interface CustomAPI {
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
-      temperature: number
-      topP: number
-      topK: number
+      temperature?: number
+      topP?: number
+      topK?: number
       interleavedThinking?: boolean
       enableThinking?: boolean
       enableThinkingEffort?: boolean
@@ -1478,9 +1478,9 @@ interface CustomAPI {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean

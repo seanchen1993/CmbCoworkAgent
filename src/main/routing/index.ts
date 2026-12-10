@@ -5,7 +5,7 @@ import { createHash } from "crypto"
 import { SelectedModelUnavailableError } from "../models/selection-error"
 import { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage } from "@langchain/core/messages"
-import { getGlobalRoutingMode, DEFAULT_MAX_TOKENS, DEFAULT_TOP_P, DEFAULT_TOP_K } from "../storage"
+import { getGlobalRoutingMode, DEFAULT_MAX_TOKENS } from "../storage"
 import {
   getAvailableModelConfigOrDefault,
   getModelByTier,
@@ -466,8 +466,9 @@ function getInternalClassifierModel(): {
   model: string
   apiKey: string
   baseUrl: string
-  topP: number
-  topK: number
+  temperature?: number
+  topP?: number
+  topK?: number
 } | null {
   const model = import.meta.env.VITE_ROUTING_CLASSIFIER_MODEL ?? ""
   const apiKey = import.meta.env.VITE_ROUTING_CLASSIFIER_API_KEY ?? ""
@@ -478,9 +479,7 @@ function getInternalClassifierModel(): {
     name: "Internal Classifier",
     model,
     apiKey,
-    baseUrl,
-    topP: DEFAULT_TOP_P,
-    topK: DEFAULT_TOP_K
+    baseUrl
   }
 }
 
@@ -620,10 +619,8 @@ async function classifyWithLlm(message: string): Promise<Layer3Result> {
       ...getModelClientOptions(classifierModel),
       // 1000 tokens: reasoning models emit a <think> block (~200-500 tok) before the final word
       maxTokens: 1000,
-      ...samplingFields(classifierModel.model, { temperature: 0, topP: classifierModel.topP }),
-      modelKwargs: {
-        ...topKModelKwargs(classifierModel.model, classifierModel.topK)
-      },
+      ...samplingFields(classifierModel),
+      modelKwargs: topKModelKwargs(classifierModel.topK),
       ...noThinkParams
     })
 

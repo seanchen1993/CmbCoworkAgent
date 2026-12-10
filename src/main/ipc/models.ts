@@ -4454,11 +4454,8 @@ import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   MIN_MAX_OUTPUT_TOKENS,
   MAX_MAX_OUTPUT_TOKENS,
-  DEFAULT_TEMPERATURE,
   MAX_TEMPERATURE,
-  DEFAULT_TOP_P,
   MAX_TOP_P,
-  DEFAULT_TOP_K,
   MIN_TOP_K,
   MAX_TOP_K,
   DEFAULT_THINKING_EFFORT
@@ -4660,11 +4657,8 @@ export function registerModelHandlers(
       defaultMaxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
       minMaxOutputTokens: MIN_MAX_OUTPUT_TOKENS,
       maxMaxOutputTokens: MAX_MAX_OUTPUT_TOKENS,
-      defaultTemperature: DEFAULT_TEMPERATURE,
       maxTemperature: MAX_TEMPERATURE,
-      defaultTopP: DEFAULT_TOP_P,
       maxTopP: MAX_TOP_P,
-      defaultTopK: DEFAULT_TOP_K,
       minTopK: MIN_TOP_K,
       maxTopK: MAX_TOP_K
     }
@@ -4693,9 +4687,9 @@ export function registerModelHandlers(
       let model: string
       let apiKey: string
       let maxOutputTokens: number
-      let temperature: number
-      let topP: number
-      let topK: number
+      let temperature: number | undefined
+      let topP: number | undefined
+      let topK: number | undefined
       let enableThinking: boolean
       let enableThinkingEffort: boolean
       let thinkingEffort: ThinkingEffort
@@ -4713,9 +4707,9 @@ export function registerModelHandlers(
         apiKey = builtin ? saved.apiKey || "" : params.apiKey || saved.apiKey || ""
         maxOutputTokens =
           params.maxOutputTokens ?? saved.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
-        temperature = params.temperature ?? saved.temperature ?? DEFAULT_TEMPERATURE
-        topP = params.topP ?? saved.topP ?? DEFAULT_TOP_P
-        topK = params.topK ?? saved.topK ?? DEFAULT_TOP_K
+        temperature = "temperature" in params ? params.temperature : saved.temperature
+        topP = "topP" in params ? params.topP : saved.topP
+        topK = "topK" in params ? params.topK : saved.topK
         enableThinking = params.enableThinking ?? saved.enableThinking === true
         enableThinkingEffort = params.enableThinkingEffort ?? saved.enableThinkingEffort === true
         thinkingEffort = params.thinkingEffort ?? saved.thinkingEffort ?? DEFAULT_THINKING_EFFORT
@@ -4724,9 +4718,9 @@ export function registerModelHandlers(
         model = params.model || ""
         apiKey = params.apiKey || ""
         maxOutputTokens = params.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
-        temperature = params.temperature ?? DEFAULT_TEMPERATURE
-        topP = params.topP ?? DEFAULT_TOP_P
-        topK = params.topK ?? DEFAULT_TOP_K
+        temperature = params.temperature
+        topP = params.topP
+        topK = params.topK
         enableThinking = params.enableThinking === true
         enableThinkingEffort = params.enableThinkingEffort === true
         thinkingEffort = params.thinkingEffort ?? DEFAULT_THINKING_EFFORT
@@ -4769,7 +4763,7 @@ export function registerModelHandlers(
             max_tokens: maxOutputTokens,
             temperature,
             top_p: topP,
-            ...(topK > 0 ? { top_k: topK } : {}),
+            top_k: topK,
             chat_template_kwargs: {
               enable_thinking: enableThinking,
               ...(enableThinkingEffort ? { reasoning_effort: thinkingEffort } : {})

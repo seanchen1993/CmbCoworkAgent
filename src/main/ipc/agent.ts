@@ -5766,10 +5766,8 @@ async function judgeSkillWorthiness(
     apiKey: config.apiKey,
     ...getModelClientOptions(config, { sessionId: threadId }),
     maxTokens: config.maxOutputTokens,
-    ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-    modelKwargs: {
-      ...topKModelKwargs(config.model, config.topK)
-    }
+    ...samplingFields(config),
+    modelKwargs: topKModelKwargs(config.topK)
   })
 
   const userPrompt = `## Conversation window since last skill-evolution reset (${context.turnCount} turns)
@@ -5861,10 +5859,8 @@ Based on this conversation, generate a reusable skill. Output JSON only.`
       apiKey: config.apiKey,
       ...getModelClientOptions(config, { sessionId: threadId }),
       maxTokens: config.maxOutputTokens,
-      ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-      modelKwargs: {
-        ...topKModelKwargs(config.model, config.topK)
-      },
+      ...samplingFields(config),
+      modelKwargs: topKModelKwargs(config.topK),
       streaming: true
     })
 
@@ -10928,13 +10924,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                         apiKey: config.apiKey,
                         ...getModelClientOptions(config, { sessionId: threadId }),
                         maxTokens: config.maxOutputTokens,
-                        ...samplingFields(config.model, {
-                          temperature: config.temperature,
-                          topP: config.topP
-                        }),
-                        modelKwargs: {
-                          ...topKModelKwargs(config.model, config.topK)
-                        }
+                        ...samplingFields(config),
+                        modelKwargs: topKModelKwargs(config.topK)
                       })
                     }
 

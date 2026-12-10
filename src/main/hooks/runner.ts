@@ -842,10 +842,8 @@ function getPromptHookModel(modelId: string | undefined, timeout: number): ChatO
     maxRetries: 0,
     timeout,
     maxTokens: config.maxOutputTokens,
-    ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-    modelKwargs: {
-      ...topKModelKwargs(config.model, config.topK)
-    },
+    ...samplingFields(config),
+    modelKwargs: topKModelKwargs(config.topK),
     ...getModelClientOptions(config)
   })
 }

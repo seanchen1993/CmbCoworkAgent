@@ -56,9 +56,6 @@ import {
   getSkillEvolutionTurnThreshold as getStoredSkillEvolutionTurnThreshold,
   DEFAULT_MAX_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  DEFAULT_TEMPERATURE,
-  DEFAULT_TOP_P,
-  DEFAULT_TOP_K,
   DEFAULT_THINKING_EFFORT,
   getEnabledPluginSkillSourceMetadata,
   getEnabledPluginSkillMiddlewareSources,
@@ -5037,9 +5034,6 @@ export function getModelInstance(
     purpose === "context-compaction"
       ? Math.min(configuredMaxOutputTokens, CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS)
       : configuredMaxOutputTokens
-  const temperature = customConfig.temperature ?? DEFAULT_TEMPERATURE
-  const topP = customConfig.topP ?? DEFAULT_TOP_P
-  const topK = customConfig.topK ?? DEFAULT_TOP_K
   const thinkingEffort = customConfig.thinkingEffort ?? DEFAULT_THINKING_EFFORT
   const thinkingConfigured = customConfig.enableThinking === true
   const isDeepSeek = /deepseek/i.test(resolvedModel)
@@ -5066,13 +5060,13 @@ export function getModelInstance(
     ...(purpose === "context-compaction" ? { streaming: true } : {}),
     ...(purpose === "bot-skill-dispatch" ? { disableStreaming: true } : {}),
     maxTokens: maxOutputTokens,
-    ...samplingFields(resolvedModel, { temperature, topP }),
+    ...samplingFields(customConfig),
     // The SDK otherwise aborts the entire fetch after ten minutes, including backoff.
     timeout: MODEL_RETRY_SDK_TIMEOUT_MS,
     maxRetries: 0,
     modelKwargs: {
       parallel_tool_calls: purpose !== "bot-skill-dispatch",
-      ...topKModelKwargs(resolvedModel, topK),
+      ...topKModelKwargs(customConfig.topK),
       chat_template_kwargs: {
         enable_thinking: enableThinking,
         ...(enableThinkingEffort ? { reasoning_effort: thinkingEffort } : {})
