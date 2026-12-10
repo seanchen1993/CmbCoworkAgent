@@ -149,6 +149,12 @@ export function BotConversationTools({
     return body && BOT_ROUTINE_SILENT.startsWith(body) ? last.id : ""
   })
   const [origins, setOrigins] = useState<BotMessageOrigin[]>([])
+  // A completed router can leave the recent task window while its worker is still delivering.
+  const pendingReceiptRevision = useMemo(() => {
+    const live = new Set(tasks.map(task => task.id))
+    return origins.some(origin => origin.attachmentDeliveryStatus === "pending" && !live.has(origin.id))
+      ? workRevision : undefined
+  }, [origins, tasks, workRevision])
   const originWindow = JSON.stringify([client.hostId, botId, groupId, threadId, windowKey])
   const [loadedOriginWindow, setLoadedOriginWindow] = useState<string | null>(null)
   const [originRetry, setOriginRetry] = useState(0)
@@ -188,7 +194,7 @@ export function BotConversationTools({
     return () => {
       disposed = true
     }
-  }, [client, botId, groupId, threadId, windowKey, context, originWindow, originRetry])
+  }, [client, botId, groupId, threadId, windowKey, context, originWindow, originRetry, pendingReceiptRevision])
   const taskByMessage = useMemo(() => mergeBotMessageOrigins(origins, tasks), [tasks, origins])
   const workTitleScope = JSON.stringify([client.hostId, botId, threadId])
   const [workTitleState, setWorkTitleState] = useState<{ scope: string; titles: Map<string, string> }>()
@@ -246,7 +252,8 @@ export function BotConversationTools({
     if (!ids?.length) return null
     const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
     return <>{origin.attachmentDelivery &&
-      <div className="text-xs text-muted-foreground">{deliveryReceiptLabel(botAttachmentReceiptStatus(origin, task.state))} · {describeDelivery(origin.attachmentDelivery)}</div>}
+      <div className="text-xs text-muted-foreground">{deliveryReceiptLabel(task.attachmentDeliveryStatus ??
+        botAttachmentReceiptStatus(origin, task.state))} · {describeDelivery(origin.attachmentDelivery)}</div>}
       <MessageImageGallery key={key} sourceKey={key}
         read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} /></>
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])

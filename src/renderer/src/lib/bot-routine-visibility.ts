@@ -37,10 +37,11 @@ export function mergeBotMessageOrigins(
   const current = new Map(tasks.map((task) => [task.id, task]))
   return new Map(
     [
-      ...origins.map((origin) => ({
-        ...origin,
-        state: current.get(origin.id)?.state ?? origin.state
-      })),
+      ...origins.map((origin) => {
+        const live = current.get(origin.id)
+        return live ? { ...origin, state: live.state,
+          ...(live.attachmentDeliveryStatus ? { attachmentDeliveryStatus: live.attachmentDeliveryStatus } : {}) } : origin
+      }),
       ...tasks
     ].map((origin) => [origin.requestId, origin])
   )

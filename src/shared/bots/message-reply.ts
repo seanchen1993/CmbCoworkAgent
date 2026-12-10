@@ -1,4 +1,4 @@
-import type { BotMessageReply, BotTaskOrigin, BotTaskState } from "./contracts"
+import type { BotAttachmentReceiptStatus, BotMessageReply, BotTaskOrigin, BotTaskState } from "./contracts"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../user-input-transport"
 
 /** Trusted desktop display metadata; never part of persisted or model input. */
@@ -6,7 +6,7 @@ export type BotHistoryInputOrigin = {
   hasInputImages?: true
   attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
   attachmentDeliveryConfirmed?: true
-  attachmentDeliveryStatus?: ReturnType<typeof botAttachmentReceiptStatus>
+  attachmentDeliveryStatus?: BotAttachmentReceiptStatus
   replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role">
   explicitSkill?: import("./skill-selection").BotSkillSelection
 }
@@ -14,14 +14,16 @@ export type BotHistoryInputOrigin = {
 /** A completed skill router can still have a worker waiting to send its attachment. */
 export function botAttachmentReceiptStatus(
   origin: Extract<BotTaskOrigin, { kind: "user" }>,
-  state: BotTaskState
-): "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted" {
+  state: BotTaskState,
+  workerActive = false
+): BotAttachmentReceiptStatus {
   if (origin.attachmentDeliveryConfirmed) return "confirmed"
   if (origin.attachmentTransport === "rejected") return "rejected"
-  const active = state === "queued" || state === "running" || state === "waiting_user"
+  const active = origin.attachmentTargetTaskId ? workerActive :
+    state === "queued" || state === "running" || state === "waiting_user"
   if (origin.attachmentTransport === "unknown" ||
-      (origin.attachmentTransport === "started" && !active && !origin.explicitSkill)) return "unknown"
-  if (origin.attachmentTransport || active || origin.explicitSkill) return "pending"
+      (origin.attachmentTransport === "started" && !active)) return "unknown"
+  if (active) return "pending"
   return "not-attempted"
 }
 

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { rename } from "node:fs/promises"
 import { promises as nativeFs } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { Worker, type WorkerOptions } from "node:worker_threads"
@@ -1232,6 +1232,88 @@ describe("chat image input", () => {
     await copyBoundChatImages("parent", "child", "fork-sweep")
     await expect(readChatImage("child", refs[0].id)).resolves.toHaveProperty("image_url.url")
   })
+
+  it("forks confirmed text across missing preview pages without inheriting pixel access", async () => {
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const { submittedAttachmentImages } = await import("../shared/file-attachment")
+    const source = "sparse-source", child = "sparse-child", grandchild = "sparse-grandchild"
+    const messageId = crypto.randomUUID()
+    for (const id of [source, child, grandchild]) db.createThread(id)
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer()
+    const count = 6
+    const file = await stageOrdinaryDocument(source, {
+      filename: "report.docx", filePath: "", content: "author text", textSource: { firstAuthorOffset: 0 },
+      size: png.length * count, mimeType: "application/test", truncated: false, embeddedImageCount: count,
+      documentImages: Array.from({ length: count }, (_, index) => ({ index, sourceIndex: index,
+        extension: ".png", bytes: Uint8Array.from(png).buffer }))
+    }, captureOrdinaryImageDraft(source, null, () => {}))
+    const refs = submittedAttachmentImages([file])
+    const delivery = { version: 1, mode: "text", capability: "text", modelId: "text", omittedImages: count } as const
+    const claim = beginChatImageSubmission({ threadId: source, userMessageId: messageId, modelId: "text",
+      message: file.content, chatImages: refs, attachmentDelivery: delivery,
+      attachmentInputs: { files: [file], userText: "", allowTextOnly: false } })
+    if (!claim || !("owner" in claim)) throw Error("missing attachment admission")
+    claim.owner.accept(file.content, [])
+    claim.owner.start()
+    claim.owner.dispatching()
+    claim.owner.confirmed()
+    claim.owner.finish("success")
+    claim.owner.release()
+
+    const root = join(directory, "chat-images")
+    const leaf = refs[4].id + ".webp"
+    const relative = readdirSync(root, { encoding: "utf8", recursive: true }).find(path => path.endsWith(leaf))
+    if (!relative) throw Error("missing staged preview")
+    const path = join(root, relative)
+    const original = readFileSync(path)
+    writeFileSync(path, "corrupt")
+    await expect(copyBoundChatImages(source, child, messageId)).rejects.toThrow()
+    writeFileSync(path, original)
+    state.linkedLeaf = leaf
+    try {
+      await expect(copyBoundChatImages(source, child, messageId)).rejects.toThrow()
+    } finally { state.linkedLeaf = "" }
+    rmSync(path)
+    bindChatImages(source, "actually-delivered", "vision", [refs[4]], [refs[4]])
+    await expect(copyBoundChatImages(source, child, "actually-delivered")).rejects.toThrow()
+    expect(boundChatImageReceipt(child, "actually-delivered")).toBeUndefined()
+
+    vi.mocked(rename).mockImplementationOnce(async (...args) => {
+      await nativeFs.rename(...args)
+      db.updateThread(child, { metadata: JSON.stringify({ workspacePath: "/changed" }) })
+    })
+    await expect(copyBoundChatImages(source, child, messageId)).rejects.toThrow("会话")
+    expect(boundChatImageReceipt(child, messageId)).toBeUndefined()
+    db.updateThread(child, { metadata: "{}" })
+    await copyBoundChatImages(source, child, messageId)
+    for (const id of [child, grandchild]) {
+      const read = (query: import("../shared/attachment-preview").PreviewQuery) =>
+        previewMessageFigures(id, messageId, query, () => {})
+      const manifest = await read({ kind: "manifest" })
+      expect(manifest.map(ref => [ref.figureIndex, ref.available])).toEqual(
+        refs.map((_, index) => [index, index !== 4]))
+      expect(manifest.map(ref => ref.id)).toEqual(refs.map(ref => ref.id))
+      const firstPage = await read({ kind: "thumbnail", ids: refs.slice(0, 4).map(ref => ref.id) })
+      expect(firstPage.every(ref => ref.available && ref.url?.startsWith("data:image/"))).toBe(true)
+      const page = await read({ kind: "thumbnail", ids: refs.slice(4).map(ref => ref.id) })
+      expect(page[0].url).toBeUndefined()
+      expect(page[1].url).toMatch(/^data:image/)
+      expect(boundChatImageReceipt(id, messageId)).toMatchObject({ images: [], preparedText: file.content,
+        attachmentDelivery: delivery, deliveryStatus: "confirmed" })
+      await expect(previewDraftFigures(id, { kind: "full", ids: [refs[5].id] }, () => {})).rejects.toThrow()
+      if (id === child) {
+        // Bytes reappearing under the same name must not authorize this or a subsequent fork.
+        const otherLeaf = refs[5].id + ".webp"
+        const copied = readdirSync(root, { encoding: "utf8", recursive: true })
+          .find(entry => entry.endsWith(otherLeaf) && dirname(entry) !== dirname(relative))
+        if (!copied) throw Error("missing copied preview")
+        writeFileSync(join(root, dirname(copied), leaf), original)
+        expect((await read({ kind: "full", ids: [refs[4].id] }))[0]).toMatchObject({ available: false })
+        expect(await readMessageChatImages(child, messageId, () => {})).toHaveLength(count - 1)
+        await copyBoundChatImages(child, grandchild, messageId)
+      }
+    }
+  }, 90_000)
 
   it("sweeps a deleted parent without removing the child image", async () => {
     db.createThread("removed-parent")

@@ -202,11 +202,11 @@ export async function previewMessageFigures(threadId: string, messageId: string,
     assertCurrent()
     const receipt = boundChatImageReceipt(threadId, messageId)
     if (!receipt || receipt.source === "bot") return []
-    const refs = receipt.previewImages ?? receipt.images
+    const refs: ChatPreviewImage[] = receipt.previewImages ?? receipt.images
     if (refs.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("预览图片数量超过上限")
     return [...refs].sort((a, b) => a.slot - b.slot).map(ref => {
       const { id, filename, group, parentAttachmentId, figureIndex } = ref
-      return { id, filename, group, parentAttachmentId, figureIndex, available: true }
+      return { id, filename, group, parentAttachmentId, figureIndex, available: !ref.unavailable }
     })
   }
   const manifest = (refs: PreviewFigure[]): PreviewFigure[] => {
@@ -214,7 +214,7 @@ export async function previewMessageFigures(threadId: string, messageId: string,
     const root = scope(threadId)
     const readable = [dirname(root), root].every(path => lstatSync(path, { throwIfNoEntry: false })?.isDirectory())
     return refs.map(ref => {
-      const size = readable ? imageSizeInScope(root, ref.id) : undefined
+      const size = ref.available && readable ? imageSizeInScope(root, ref.id) : undefined
       total += size ?? 0
       if (total > MAX_MODEL_REQUEST_IMAGE_BYTES) throw new Error("图片预览总大小超过客户端资源上限")
       return { ...ref, available: size !== undefined }
@@ -240,9 +240,9 @@ export async function readMessageChatImages(
     assertCurrent()
     const receipt = boundChatImageReceipt(threadId, messageId)
     if (!receipt || receipt.source === "bot") return []
-    const refs = receipt.previewImages ?? receipt.images
+    const refs: ChatPreviewImage[] = receipt.previewImages ?? receipt.images
     if (refs.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
-    return [...refs].sort((left, right) => left.slot - right.slot)
+    return refs.filter(ref => !ref.unavailable).sort((left, right) => left.slot - right.slot)
   }
   const refs = manifest()
   if (!refs.length) return []
@@ -302,9 +302,12 @@ export async function approveChatImages(threadId: string, initial: string, prepa
   return approved
 }
 
+/** A fork keeps the figure's position even when it could not copy the source pixels. */
+type ChatPreviewImage = SubmittedChatImage & { unavailable?: true }
+
 export interface ChatImageReceipt {
   images: SubmittedChatImage[]
-  previewImages?: SubmittedChatImage[]
+  previewImages?: ChatPreviewImage[]
   deliveryStatus?: "pending" | "confirmed" | "rejected"
   attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
   preparedText?: string
@@ -489,7 +492,8 @@ async function removeUnownedImage(threadId: string, root: string, id: string) {
   const bound = db.exec(`SELECT 1 FROM chat_image_messages, json_each(
     CASE WHEN json_type(images_json) = 'array' THEN images_json
       ELSE coalesce(json_extract(images_json, '$.previewImages'), json_extract(images_json, '$.images')) END
-  ) AS image WHERE thread_id=? AND json_extract(image.value, '$.id')=? LIMIT 1`, [threadId, id])[0]?.values.length
+  ) AS image WHERE thread_id=? AND json_extract(image.value, '$.id')=?
+    AND json_extract(image.value, '$.unavailable') IS NOT 1 LIMIT 1`, [threadId, id])[0]?.values.length
   if (!bound) await rm(join(root, id + ".webp"), { force: true })
 }
 
@@ -888,21 +892,41 @@ export async function copyBoundChatImages(source: string, target: string, messag
     getDb().run("INSERT OR IGNORE INTO chat_image_messages VALUES (?, ?, ?, ?)", [target, messageId, digest, json])
     return
   }
-  const refs = receipt.previewImages ?? receipt.images
+  const refs: ChatPreviewImage[] = receipt.previewImages ?? receipt.images
   if (refs.some(ref => !validId.test(ref.id))) throw new Error("图片引用无效")
   const assertSource = captureMessageImageHistory(source, undefined, () => {}).assertCurrent
   const assertTarget = captureOrdinaryImageDraft(target, undefined, () => {}).assertCurrent
   const root = scope(target)
+  const delivered = new Set(receipt.images.map(ref => ref.id))
+  const previews: ChatPreviewImage[] = []
   // A startup sweep may run between the first copy and committing the fork's receipt.
-  const release = refs.map(ref => holdImageFile(target, root, ref.id))
+  const release: Array<() => Promise<void>> = []
   try {
     if (refs.length) await mkdir(root, { recursive: true, mode: 0o700 })
     for (const ref of refs) {
-      const data = await readStagedImage(source, ref.id)
+      assertSource()
+      assertTarget()
+      const previewOnly = receipt.attachmentDelivery && !delivered.has(ref.id)
+      if (previewOnly && ref.unavailable) {
+        previews.push(ref)
+        continue
+      }
+      let data: Buffer
+      try {
+        data = await readStagedImage(source, ref.id)
+      } catch (error) {
+        // A dangling symlink can also fail realpath with ENOENT. Only a genuinely absent
+        // preview is optional; never grant the fork access to another file under that ID.
+        if (!previewOnly || (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+            lstatSync(join(scope(source), ref.id + ".webp"), { throwIfNoEntry: false })) throw error
+        previews.push({ ...ref, unavailable: true })
+        continue
+      }
       assertSource()
       assertTarget()
       if (!(await lstat(root)).isDirectory() || !(await lstat(dirname(root))).isDirectory())
         throw new Error("分叉图片目录已变更")
+      release.push(holdImageFile(target, root, ref.id))
       const temporary = join(root, randomUUID() + ".tmp")
       const handle = await open(temporary, "wx", 0o600)
       try {
@@ -911,13 +935,14 @@ export async function copyBoundChatImages(source: string, target: string, messag
         assertTarget()
         await rename(temporary, join(root, ref.id + ".webp"))
       } finally { await rm(temporary, { force: true }) }
+      previews.push(ref)
     }
     assertSource()
     assertTarget()
     if (JSON.stringify(receipt) !== JSON.stringify(chatImageHistoryProjection(source, messageId))) throw new Error("分叉消息已变更")
-    writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, refs, receipt.attachmentDelivery]), {
+    writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, previews, receipt.attachmentDelivery]), {
       preparedText: receipt.preparedText, images: receipt.images,
-      ...(receipt.attachmentDelivery ? { previewImages: refs, attachmentDelivery: receipt.attachmentDelivery,
+      ...(receipt.attachmentDelivery ? { previewImages: previews, attachmentDelivery: receipt.attachmentDelivery,
         deliveryStatus: receipt.deliveryStatus } : {}),
       scope: currentSubmissionScope(target)
     })

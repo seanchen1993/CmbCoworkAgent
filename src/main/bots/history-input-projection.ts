@@ -67,7 +67,7 @@ export function botHistoricalMessageReader(threadId: string, readRow: () => Thre
           ...(entry.imageSelection ? { hasInputImages: true as const } : {}),
           ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
             attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed,
-            attachmentDeliveryStatus: botAttachmentReceiptStatus(origin, entry.state) } : {}),
+            attachmentDeliveryStatus: entry.attachmentDeliveryStatus ?? botAttachmentReceiptStatus(origin, entry.state) } : {}),
           ...(origin.replyTo ? { replyTo: {
             id: origin.replyTo.id, ordinal: origin.replyTo.ordinal, role: origin.replyTo.role
           } } : {}),

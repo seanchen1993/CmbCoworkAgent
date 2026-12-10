@@ -143,6 +143,7 @@ import {
 } from "./work-result-settlement"
 import {
   BOT_MESSAGE_REPLY_END,
+  botAttachmentReceiptStatus,
   isBotMessageReply,
   parseBotMessageReply,
   projectBotReplyInput
@@ -1236,6 +1237,8 @@ export class BotStore {
   }
 
   private task(row: Record<string, unknown>): BotTask {
+    const origin: BotTaskOrigin = row.origin_json ? JSON.parse(String(row.origin_json)) : { kind: "user" }
+    const state = row.state as BotTaskState
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -1247,11 +1250,10 @@ export class BotStore {
         ? {}
         : { mockSource: parseBotChannelSource(JSON.parse(String(row.mock_source_json))) }),
       message: String(row.message),
-      state: row.state as BotTaskState,
+      state,
       error: row.error == null ? null : String(row.error),
-      origin: row.origin_json
-        ? (JSON.parse(String(row.origin_json)) as BotTaskOrigin)
-        : { kind: "user" },
+      origin,
+      ...this.attachmentReceiptFields(origin, state),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at)
     }
@@ -4119,6 +4121,12 @@ export class BotStore {
       [origin.attachmentTargetTaskId]).length !== 0
   }
 
+  private attachmentReceiptFields(origin: BotTaskOrigin, state: BotTaskState) {
+    if (origin.kind !== "user" || !origin.attachmentDelivery) return {}
+    const workerActive = !origin.attachmentDeliveryConfirmed && this.awaitingSkillAttachment(origin)
+    return { attachmentDeliveryStatus: botAttachmentReceiptStatus(origin, state, workerActive) }
+  }
+
   acceptDesktopImageInput(taskId: string): void {
     this.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.imageAdmission','accepted')
       WHERE id=? AND state IN ('running','waiting_user') AND json_extract(origin_json,'$.imageAdmission')='pending'`, [taskId])
@@ -5344,7 +5352,9 @@ export class BotStore {
         const ids = origin.imageAdmission === "withdrawn" ? undefined :
           origin.inputFileIds?.filter(id => !origin.visualInputFileIds || origin.visualInputFileIds.includes(id))
         if (!origin.explicitSkill && !origin.replyTo && !ids?.length) return []
-        return [{ id: String(row.id), requestId: String(row.request_id), state: String(row.state) as BotTaskState,
+        const state = row.state as BotTaskState
+        return [{ id: String(row.id), requestId: String(row.request_id), state,
+          ...this.attachmentReceiptFields(origin, state),
           ...(ids?.length ? { imageSelection: { botId: String(row.bot_id), workId: String(row.work_id), ids } } : {}),
           origin: { kind: "user" as const,
             ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
@@ -5408,13 +5418,16 @@ export class BotStore {
     const byRequest = new Map(rows.map((row) => [String(row.request_id), row]))
     const byId = new Map(rows.map((row) => [String(row.id), row]))
     const missing = messageIds.filter(id => !byRequest.has(id) && !byId.has(aliases.get(id) ?? ""))
+    const inherited = new Map<string, BotMessageOrigin["attachmentDeliveryStatus"]>()
     const link = work?.conversation
     if (includeHistoricalEdits && missing.length && !groupId && work && !work.source && work.audienceKey === "desktop" &&
         link?.state === "bound" && link.ref.kind === "local_thread" && link.ref.threadId === threadId &&
         this.conversations.forThread(threadId)?.id === work.id && !this.workDeletionRecord(botId, work.id)) {
-      for (const item of this.historicalMessageOrigins(threadId, link.ref.incarnation, missing))
+      for (const item of this.historicalMessageOrigins(threadId, link.ref.incarnation, missing)) {
         byRequest.set(item.requestId, { id: item.id, request_id: item.requestId,
           origin_json: JSON.stringify(item.origin), state: item.state })
+        if (item.attachmentDeliveryStatus) inherited.set(item.requestId, item.attachmentDeliveryStatus)
+      }
     }
     return messageIds.flatMap((requestId) => {
       // A user can choose a request ID. Its actual receipt must never acquire a peer/routine label.
@@ -5433,7 +5446,10 @@ export class BotStore {
         !(origin.kind === "user" && (origin.replyTo || origin.explicitSkill || origin.mentions?.length || origin.inputFileIds?.length))
       )
         return []
-      return [{ id: String(row.id), requestId, state: String(row.state) as BotTaskState, origin }]
+      const state = row.state as BotTaskState
+      const receipt = inherited.has(requestId) ? { attachmentDeliveryStatus: inherited.get(requestId) } :
+        this.attachmentReceiptFields(origin, state)
+      return [{ id: String(row.id), requestId, state, origin, ...receipt }]
     })
   }
 

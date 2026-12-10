@@ -1,5 +1,8 @@
 import { DatabaseSync } from "node:sqlite"
 import { createHash } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
@@ -14,9 +17,9 @@ const report: FileAttachment = { filename: "report.docx", size: 1234, truncated:
   filePath: "", mimeType: "application/docx", content: "销售表：42 【图 1】", embeddedImageCount: 20,
   textSource: { firstAuthorOffset: 0 } }
 
-function fixture() {
-  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
-  const store = new BotStore(db)
+function fixture(clock?: () => number, path = ":memory:") {
+  const db = new NativeSqliteAdapter(new DatabaseSync(path))
+  const store = new BotStore(db, clock)
   const create = (name: string) => store.create({ name, instructions: "", color: "#112233", modelRef: null })
   const a = create("A"), b = create("B"), c = create("C")
   const group = store.saveGroup({ name: "Review", memberIds: [a.id, b.id, c.id] })
@@ -144,8 +147,15 @@ describe("frozen Bot attachment delivery", () => {
     } finally { f.db.close() }
   })
 
-  it.each(["vision", "text"] as const)("assigns the %s scope to a single worker and confirms only its HTTP receipt", mode => {
-    const f = fixture()
+  it.each([
+    ["vision", "confirmed"], ["text", "confirmed"], ["text", "not-attempted"],
+    ["text", "unknown"], ["text", "rejected"]
+  ] as const)("projects the %s skill worker's %s receipt on the original submission", (mode, outcome) => {
+    let now = 1000
+    const directory = mkdtempSync(join(tmpdir(), "skill-attachment-receipt-"))
+    const path = join(directory, "bot.sqlite")
+    const f = fixture(() => ++now, path)
+    let connection = f.db
     try {
       const store = f.store, bot = mode === "vision" ? f.a : f.b
       const file = store.retainInputFile(bot.id, report, "/private/report.docx")
@@ -184,15 +194,41 @@ describe("frozen Bot attachment delivery", () => {
       const check = { requestId: parent.requestId, messageHash: createHash("sha256")
         .update(canonicalBotMessageInput(message, undefined, ids, explicitSkill, attachmentSubmission)).digest("hex") }
       expect(store.requestReceipts(bot.id, [check])[0].state).toBe("admitting")
+      const visibleStatus = (reader: BotStore) =>
+        reader.messageOrigins(bot.id, [parent.requestId])[0]?.attachmentDeliveryStatus
+      expect(visibleStatus(store)).toBe("pending")
       store.transition(task.id, "running")
-      store.attachmentTransportEvent(task.id, "attempt")
-      expect(store.requestReceipts(bot.id, [check])[0].state).toBe("admitting")
-      store.attachmentTransportEvent(task.id, "confirmed")
-      expect(store.requestReceipts(bot.id, [check])[0].state).toBe("accepted")
-      expect(new BotStore(f.db).getTask(parent.id).origin).toMatchObject({
-        attachmentTargetTaskId: task.id, attachmentDeliveryConfirmed: true })
-      expect(store.getTask(task.id).origin).toMatchObject({ attachmentDeliveryConfirmed: true })
-    } finally { f.db.close() }
+      if (outcome !== "not-attempted") {
+        store.attachmentTransportEvent(task.id, "attempt")
+        expect(visibleStatus(store)).toBe("pending")
+      }
+      if (outcome === "confirmed") store.attachmentTransportEvent(task.id, "confirmed")
+      if (outcome === "rejected") store.attachmentTransportEvent(task.id, "rejected", 400)
+      store.transition(task.id, outcome === "confirmed" ? "completed" : "failed")
+      if (outcome === "confirmed")
+        expect(store.getTask(task.id).origin).toMatchObject({ attachmentDeliveryConfirmed: true })
+      expect(store.getTask(parent.id).attachmentDeliveryStatus).toBe(outcome)
+      expect(visibleStatus(store)).toBe(outcome)
+      connection.close()
+      connection = new NativeSqliteAdapter(new DatabaseSync(path))
+      const reopened = new BotStore(connection, () => ++now)
+      expect(visibleStatus(reopened)).toBe(outcome)
+      const receipt = outcome === "confirmed" ? "accepted" : outcome === "unknown" ? "unknown" : "rejected"
+      expect(reopened.requestReceipts(bot.id, [check])[0].state).toBe(receipt)
+      now += 32 * 86400000
+      // Fill the 100-task recent window in one transaction before exercising the real archiver.
+      connection.run(`WITH RECURSIVE later(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM later WHERE i<100)
+        INSERT INTO bot_tasks(id,bot_id,thread_id,request_id,message,state,created_at,updated_at)
+        SELECT 'later-'||i,?,?,'later-'||i,'Later','completed',?,? FROM later`,
+        [bot.id, bot.threadId, now, now])
+      reopened.pruneTaskHistory()
+      expect(connection.exec("SELECT count(*) FROM bot_exchange_archive WHERE id=?", [parent.id])[0].values[0][0]).toBe(1)
+      expect(visibleStatus(reopened)).toBe(outcome)
+      expect(reopened.requestReceipts(bot.id, [check])[0].state).toBe(receipt)
+    } finally {
+      connection.close()
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   it("checks ordered, original-free work excerpts through preflight, replay, hook admission and zero-image projection", () => {

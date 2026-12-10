@@ -113,6 +113,8 @@ export type BotTaskState =
   | "superseded"
   | "outcome_unknown"
 
+export type BotAttachmentReceiptStatus = "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
+
 export interface BotTask {
   /** Persisted owner of a consumed input receipt; not a separate execution. */
   injectedInto?: string
@@ -129,6 +131,8 @@ export interface BotTask {
   createdAt: number
   updatedAt: number
   origin: BotTaskOrigin
+  /** Host projection of the actual attachment executor, including a delegated skill worker. */
+  attachmentDeliveryStatus?: BotAttachmentReceiptStatus
 }
 
 /** Interactive turn capability only; this does not grant profile or memory-write authority. */
@@ -158,7 +162,7 @@ export interface BotExchangePage {
   before?: string
 }
 
-export type BotMessageOrigin = Pick<BotTask, "id" | "requestId" | "origin" | "state">
+export type BotMessageOrigin = Pick<BotTask, "id" | "requestId" | "origin" | "state" | "attachmentDeliveryStatus">
 
 export function botTaskStateLabel(state: BotTaskState): string {
   return {

@@ -6854,9 +6854,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         safeSendToWindow(window, channel, { type: "error", error: "旧图片提交缺少可核对的模型或图片，请核对原记录。" })
         return
       }
+      // Frozen submissions validate their structured files in verifyOrdinaryAttachmentDispatch.
+      // Only legacy requests need to recover the attachment budget from message envelopes.
       const attachmentBudgetError = runExecutionContext.source === "desktop" &&
-        chatAttachmentBudgetError(message, request.attachmentDelivery?.mode === "text" ? [] : request.chatImages ?? [])
-      if (attachmentBudgetError && !request.attachmentDelivery) {
+        !request.attachmentDelivery && !request.attachmentInputs && chatAttachmentBudgetError(message, request.chatImages ?? [])
+      if (attachmentBudgetError) {
         safeSendToWindow(window, channel, { type: "error", error: attachmentBudgetError })
         runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_budget", message: attachmentBudgetError })
         return
@@ -6886,7 +6888,6 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             return
           }
           imageAdmission = submission?.owner
-          if (attachmentBudgetError) throw new Error(attachmentBudgetError)
           if (request.attachmentInputs || request.attachmentDelivery) {
             const { verifyOrdinaryAttachmentDispatch } = await import("../ordinary-attachment-delivery")
             validateAttachmentInputs = await verifyOrdinaryAttachmentDispatch(request, initialInvokeWorkspacePath,

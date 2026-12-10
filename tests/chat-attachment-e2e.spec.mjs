@@ -716,8 +716,10 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   const surfaces = [null, { harnessProjectSession: { projectId: "image-regression", kind: "chat" } },
     { harnessFeature: { projectId: "feature-image-regression", slug: "image-feature", source: "harness" } }]
   for (const [index, surface] of surfaces.entries()) {
-    const question = "A2 text projection " + index + " " + literal
-    const prepared = await page.evaluate(async ({ model, workspacePath, visionThread, surface, report, pure, sheet, inline, question }) => {
+    const atTextLimit = index === 1
+    const sample = '<attachment filename="sample.txt" type="text/plain" size="1">\nx\n</attachment>'
+    const question = "A2 text projection " + index + " " + literal + (atTextLimit ? "\n" + sample : "")
+    const prepared = await page.evaluate(async ({ model, workspacePath, visionThread, surface, report, pure, sheet, inline, question, atTextLimit }) => {
       const api = window.api
       const thread = surface ? await api.threads.create({ title: question, workspacePath, model,
         agentMode: "normal", ...surface }) : await api.threads.get(visionThread)
@@ -733,16 +735,22 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
       const rejection = await api.file.preflightAttachmentDelivery({ threadId, workspacePath, modelId: model,
         files: [only], allowTextOnly: true, userText: "" }).then(() => "", String)
       const files = [await parse("rows.docx", report), await parse("sheet.xlsx", sheet), await parse("caption.html", inline)]
+      if (atTextLimit) {
+        const remaining = 24_000 - files.reduce((count, file) => count + file.content.length, 0)
+        files.push(await parse("notes.txt", new TextEncoder().encode("x".repeat(remaining))))
+      }
       const inputs = { files, userText: question, allowTextOnly: false }
       const { textAttachmentBlocks, fileSummaries, ...scope } = await api.file.preflightAttachmentDelivery({
         threadId, workspacePath, modelId: model, ...inputs })
       return { rejection, request, inputs, scope, fileSummaries, message: question + textAttachmentBlocks }
-    }, { model, workspacePath, visionThread, surface, report, pure, sheet, inline, question })
+    }, { model, workspacePath, visionThread, surface, report, pure, sheet, inline, question, atTextLimit })
+    if (atTextLimit) assert.equal(prepared.inputs.files.reduce((count, file) => count + file.content.length, 0), 24_000)
     assert.match(prepared.rejection, /没有可发送的正文/)
     assert.equal(prepared.scope.mode, "text")
     assert.equal(prepared.scope.omittedImages, 22)
     assert.deepEqual(prepared.fileSummaries.map(item => [item.position, item.filename, item.mode, item.imageCount]),
-      [[1, "rows.docx", "text", 20], [2, "sheet.xlsx", "text", 1], [3, "caption.html", "text", 1]])
+      [[1, "rows.docx", "text", 20], [2, "sheet.xlsx", "text", 1], [3, "caption.html", "text", 1],
+        ...(atTextLimit ? [[4, "notes.txt", "text", 0]] : [])])
     const send = (input = prepared) => page.evaluate(({ p, refs }) => new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { stop(); reject(new Error("A2 text delivery timed out")) }, 90_000)
       const stop = window.api.agent.streamAgent(p.request.threadId, p.message, undefined, event => {
@@ -761,6 +769,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
     assert.ok(users.every(message => typeof message.content === "string" &&
       !/data:image\//.test(message.content) && !message.content.replaceAll(literal, "").includes('media="image"')))
     const current = users.at(-1).content
+    if (atTextLimit) assert.ok(current.includes(sample) && current.includes(prepared.inputs.files.at(-1).content))
     for (const text of ["Row 20", "147", "A2 caption", "22 张图片未发送", literal]) assert.ok(current.includes(text), text)
     await page.reload({ waitUntil: "domcontentloaded" })
     const restored = await page.evaluate(async request => {
