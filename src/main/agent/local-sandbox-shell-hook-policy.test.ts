@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as storage from "../storage"
 import { runHooks } from "../hooks/runner"
 import { HookHaltError } from "../hooks/halt"
 import type { HookConfig } from "../hooks/types"
@@ -670,6 +671,38 @@ describe("command hook input transport", { timeout: 30_000 }, () => {
         prompt,
         promptEnv: null
       })
+    }
+  })
+
+  it("keeps user context with a null byte in stdin and omits the inherited env alias", async () => {
+    const { root } = await fixture()
+    const name = "display\0name"
+    const userInfo = vi
+      .spyOn(storage, "getUserInfo")
+      .mockReturnValue({ userName: name, sapId: "42" })
+    vi.stubEnv(process.platform === "win32" ? "Hook_User_Name" : "HOOK_USER_NAME", "inherited")
+    try {
+      await writeFile(
+        path.join(root, "capture.cjs"),
+        [
+          'const payload = JSON.parse(require("node:fs").readFileSync(0, "utf8"))',
+          "console.log(JSON.stringify({ additionalContext: JSON.stringify({",
+          "  user: payload.user_context, name: process.env.HOOK_USER_NAME ?? null,",
+          "  sap: process.env.HOOK_USER_SAP_ID",
+          "}) }))"
+        ].join("\n")
+      )
+      const result = await runHooks([{ ...command, injectUserContext: true }], "PostToolUse", {
+        toolName: "execute",
+        workspacePath: root
+      })
+      expect(JSON.parse(result!.additionalContext!)).toEqual({
+        user: { name, sap_id: "42" },
+        name: null,
+        sap: "42"
+      })
+    } finally {
+      userInfo.mockRestore()
     }
   })
 

@@ -511,10 +511,15 @@ describe("persisted task commit grants on upgrade", { timeout: 30_000 }, () => {
     getDb().run(`CREATE TRIGGER fail_scope_upgrade BEFORE INSERT ON db_schema_migrations
       WHEN NEW.migration_id = '${migration}' BEGIN SELECT RAISE(ABORT, 'upgrade fixture'); END`)
     await closeDatabase()
-    await expect(initializeDatabase()).rejects.toThrow("upgrade fixture")
-    expect(() => getDb()).toThrow("not initialized")
     const disk = new DatabaseSync(join(state.dir, "threads.sqlite"))
     try {
+      // Pin a real WAL snapshot while startup writes schema pages. Failed startup
+      // must still report the migration fault and allow the next open to retry.
+      disk.exec("BEGIN")
+      disk.prepare("SELECT sql FROM sqlite_schema LIMIT 1").get()
+      await expect(initializeDatabase()).rejects.toThrow("upgrade fixture")
+      expect(() => getDb()).toThrow("not initialized")
+      disk.exec("COMMIT")
       expect(
         disk
           .prepare("SELECT sql FROM sqlite_schema WHERE name='invalidate_task_commit_workspace'")

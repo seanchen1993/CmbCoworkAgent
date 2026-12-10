@@ -443,7 +443,13 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     initializeDatabaseSchema(opened.database, opened.recovered)
   } catch (error) {
     closeChatProjectSnapshots()
-    opened.database.close()
+    // Committed writes are already in the WAL. A checkpoint behind an active
+    // reader could delay cleanup and mask the error that made startup fail.
+    try {
+      opened.database.close({ checkpoint: false })
+    } catch (closeError) {
+      console.warn("[DB] Failed to close database after initialization error:", closeError)
+    }
     throw error
   }
   db = opened.database
