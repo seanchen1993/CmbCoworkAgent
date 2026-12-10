@@ -220,7 +220,7 @@ export function TaskAttentionInbox({
         </div>
         {onOpenAllActive && (
           <Button size="sm" variant="outline" className="mt-1 rounded-lg" onClick={onOpenAllActive}>
-            查看全部活跃
+            查看全部任务
           </Button>
         )}
       </section>
@@ -257,7 +257,7 @@ export function TaskAttentionInbox({
             正在读取待处理事项…
           </p>
         ) : (
-          <div role="listbox" aria-label="待我介入事项列表" className="min-h-0 flex-1 overflow-y-auto p-1.5 space-y-0.5">
+          <div role="listbox" aria-label="收件箱待处理列表" className="min-h-0 flex-1 overflow-y-auto p-1.5 space-y-0.5">
             {items.map(work => {
               const selected = work.id === activeWorkId
               const pill = attentionPillForWork(work, approvalKinds[work.id])

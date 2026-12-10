@@ -1,8 +1,7 @@
 import { lazy, Suspense, useMemo, type ReactNode } from "react"
-import { Inbox, Kanban, Loader2, MessageSquare } from "lucide-react"
+import { Loader2, MessageSquare } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { cn } from "@/lib/utils"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardSidebar } from "../../../../shared/bots/work"
 import { localBotClient } from "../bots/client"
@@ -10,7 +9,7 @@ import { useLocalBotsUnread } from "../bots/use-bots"
 import { BoardBotConversation } from "../bots/BoardBotConversation"
 import {
   DEFAULT_BOT_VIEW, boardPreferences, boardPreferencesPatch, boardReturnTarget, boardWorkConversation, botHubSurface, restoreBoardReturn, switchBotSurface,
-  useBotViewStore, type AttentionViewMode, type BotViewState, type HarnessBoardReturn
+  useBotViewStore, type BotViewState, type HarnessBoardReturn
 } from "../bots/view-store"
 import { BotSurfaceSwitcher } from "./BotSurfaceSwitcher"
 import { ProjectTaskBoard } from "./ProjectTaskBoard"
@@ -68,7 +67,6 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
   const deleted = Boolean(project && "archived" in project && !project.archived)
   const historyCount = useProjectActiveCount(client, project && "archived" in project ? project.projectId : undefined)
   const activeCount = project && "activeCount" in project ? project.activeCount : historyCount
-  const attentionViewMode: AttentionViewMode = view.attentionViewMode ?? "inbox"
   const projectNames = useMemo(() => {
     const names = new Map<string, string>()
     for (const item of sidebar?.projects ?? []) names.set(item.projectId, item.name)
@@ -87,39 +85,8 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
         <div className="app-drag-region h-10 shrink-0" />
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-4 pb-3">
           <h2 className="min-w-0 truncate font-semibold">{project?.name ??
-            ({ all: "全部活跃", running: "运行中", attention: "待我介入", unassigned: "无项目",
+            ({ all: "全部任务", running: "会话运行中", attention: "收件箱", unassigned: "非项目模式任务",
               project: "项目任务", archived_history: "历史项目" })[view.boardScope]}</h2>
-          {view.boardScope === "attention" && !hasProject && (
-            <div
-              role="group"
-              aria-label="待我介入视图切换"
-              className="inline-flex items-center rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
-            >
-              {([
-                { id: "inbox", label: "收件箱", icon: Inbox },
-                { id: "board", label: "看板", icon: Kanban }
-              ] as const).map(({ id, label, icon: Icon }) => {
-                const active = attentionViewMode === id
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => update({ attentionViewMode: id })}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors",
-                      active
-                        ? "bg-background text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    <Icon className="size-3.5" aria-hidden="true" />
-                    {label}
-                  </button>
-                )
-              })}
-            </div>
-          )}
           {hasProject && <Tabs value={view.boardProjectTab} onValueChange={tab => {
             if (tab === "overview" || tab === "tasks" || tab === "chat") update({ boardProjectTab: tab, selectedBoardWorkId: null })
           }}>
@@ -153,7 +120,7 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
                     update({ surface: "bots", destination, returnTarget: boardReturnTarget(current()) })
                 }}
                 onRequestBindBot={() => update({ boardProjectTab: "overview" })} />
-            : view.boardScope === "attention" && !hasProject && attentionViewMode === "inbox"
+            : view.boardScope === "attention" && !hasProject
               ? <TaskAttentionInbox
                   client={client}
                   projectNames={projectNames}
@@ -168,6 +135,7 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
                 />
               : <ProjectTaskBoard key={`${view.boardScope}:${view.boardProjectId ?? ""}`} client={client} scope={view.boardScope}
                 projectId={view.boardProjectId ?? undefined} preferences={boardPreferences(view)}
+                hideViewSettings
                 deletedProject={project && "archived" in project && !project.archived}
                 onPreferencesChange={patch => update(boardPreferencesPatch(patch))}
                 onOpenWorkThread={(work, target) => {
@@ -198,8 +166,10 @@ export function BotsHubView({ client = localBotClient(), onReturnToHarness, onOp
       preference={view.defaultSurfacePreference ?? "remember"}
       hasAttention={hasAttention}
       hasUnread={unread}
+      showClosedColumns={Boolean(view.showClosedBoardColumns)}
       onSelectSurface={surface => update(switchBotSurface(surface))}
       onChangePreference={defaultSurfacePreference => update({ defaultSurfacePreference })}
+      onToggleClosedColumns={showClosedBoardColumns => update({ showClosedBoardColumns })}
     />
   ) : undefined
   if (activeSurface === "board" && client.board) {
@@ -219,7 +189,7 @@ export function BotsHubView({ client = localBotClient(), onReturnToHarness, onOp
   const returnLabel = isHarnessReturn
     ? "返回项目模式"
     : isWorkDrilldown
-      ? "返回看板"
+      ? "返回任务视图"
       : undefined
   const showReturn = Boolean(returnLabel && (isHarnessReturn || isWorkDrilldown))
   return (

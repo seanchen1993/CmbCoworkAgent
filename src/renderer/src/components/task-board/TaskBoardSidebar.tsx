@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react"
-import { Archive, ArrowLeft, Bell, ChevronDown, ChevronRight, Circle, Folder, Play, Plus } from "lucide-react"
+import { Archive, ArrowLeft, ChevronDown, ChevronRight, Circle, Folder, Inbox, Play, Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import type { BotBoardScope, BotBoardSidebar } from "../../../../shared/bots/work"
@@ -19,9 +19,9 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwit
 }) {
   const [historyOpen, setHistoryOpen] = useState(scope === "archived_history")
   const globalItems = [
-    { scope: "all", label: "全部活跃", count: data?.allActiveCount, Icon: Circle },
-    { scope: "running", label: "运行中", count: data?.runningCount, Icon: Play },
-    { scope: "attention", label: "待我介入", count: data?.attentionCount, Icon: Bell }
+    { scope: "all", label: "全部任务", count: data?.allActiveCount, Icon: Circle },
+    { scope: "running", label: "会话运行中", count: data?.runningCount, Icon: Play },
+    { scope: "attention", label: "收件箱", count: data?.attentionCount, Icon: Inbox }
   ] as const
   const rowClass = "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted"
   return (
@@ -45,8 +45,8 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwit
         </div>
         <button type="button" aria-current={scope === "unassigned" ? "page" : undefined}
           className={cn(rowClass, "w-full", scope === "unassigned" && "bg-muted font-medium")} onClick={() => onSelect("unassigned")}>
-          <Folder className="size-4 shrink-0 text-muted-foreground" />无项目
-          {data && <span className="ml-auto tabular-nums text-muted-foreground">{data.unassignedCount}</span>}
+          <Folder className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">非项目模式任务</span>
+          {data && <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">{data.unassignedCount}</span>}
         </button>
         {data?.projects.map(project => {
           const isOpen = expanded.includes(project.projectId)

@@ -140,7 +140,7 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
     expect(migrated.hosts.explicitBoard.attentionViewMode).toBe("board")
   })
 
-  it("BotsHubView 在 attention 视图展示 [收件箱 | 看板] 切换器，默认收件箱并支持切回看板", () => {
+  it("BotsHubView 顶栏显示「任务视图 | Bots」，attention 视图更名为「收件箱」并始终纯收件箱渲染（不展示看板切换）", () => {
     const item = boardWork({
       id: "work-review",
       taskKey: "PROJ-7",
@@ -158,22 +158,23 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
       onReturnToHarness: vi.fn(),
       onOpenWorkbench: vi.fn()
     }))
-    expect(inboxHtml).toContain('aria-label="待我介入视图切换"')
+    expect(inboxHtml).toContain(">任务视图<")
+    expect(inboxHtml).toContain(">Bots<")
     expect(inboxHtml).toContain("收件箱")
-    expect(inboxHtml).toContain("看板")
+    expect(inboxHtml).not.toContain("待我介入")
+    expect(inboxHtml).not.toContain('aria-label="待我介入视图切换"')
     expect(inboxHtml).toContain('aria-label="待处理收件箱"')
     expect(inboxHtml).not.toContain('aria-label="任务看板"')
 
-    // Switch to board view
+    // Even if legacy persisted attentionViewMode is "board", attention scope renders pure inbox
     useBotViewStore.getState().update("local", { attentionViewMode: "board" })
-    const boardHtml = renderToStaticMarkup(createElement(BotsHubView, {
+    const stillInboxHtml = renderToStaticMarkup(createElement(BotsHubView, {
       client,
       onReturnToHarness: vi.fn(),
       onOpenWorkbench: vi.fn()
     }))
-    expect(boardHtml).toContain('aria-label="待我介入视图切换"')
-    expect(boardHtml).toContain('aria-label="任务看板"')
-    expect(boardHtml).not.toContain('aria-label="待处理收件箱"')
+    expect(stillInboxHtml).toContain('aria-label="待处理收件箱"')
+    expect(stillInboxHtml).not.toContain('aria-label="任务看板"')
   })
 
   it("按等待时长排序并去重，且按卡点类型生成准确胶囊，选中项移除后自动前进", () => {
@@ -333,6 +334,6 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
       onOpenAllActive: vi.fn()
     }))
     expect(emptyHtml).toContain("所有待处理事项已清空")
-    expect(emptyHtml).toContain("查看全部活跃")
+    expect(emptyHtml).toContain("查看全部任务")
   })
 })

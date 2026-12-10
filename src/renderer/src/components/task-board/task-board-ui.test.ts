@@ -323,16 +323,22 @@ describe("任务看板交互", () => {
     expect(fromHarness).toHaveBeenCalledExactlyOnceWith(started)
   })
 
-  it("默认聚焦 4 个活跃列，打开显示已结单后展示已完成和已取消列", () => {
+  it("默认聚焦 4 个活跃列，通过视图设置打开显示已完成/已取消任务后展示已完成和已取消列", () => {
     const defaultMarkup = renderToStaticMarkup(createElement(ProjectTaskBoard, {
       client, scope: "all", onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
     }))
-    expect(defaultMarkup).toContain("显示已结单")
+    expect(defaultMarkup).toContain('aria-label="视图设置"')
+    expect(defaultMarkup).not.toContain("显示已结单")
     for (const active of ["待办", "进行中", "审核中", "已阻塞"]) {
       expect(defaultMarkup).toContain(`aria-label="${active}"`)
     }
     expect(defaultMarkup).not.toContain('aria-label="已完成"')
     expect(defaultMarkup).not.toContain('aria-label="已取消"')
+
+    const hiddenToolbarSettings = renderToStaticMarkup(createElement(ProjectTaskBoard, {
+      client, scope: "all", hideViewSettings: true, onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(hiddenToolbarSettings).not.toContain('aria-label="视图设置"')
 
     const expandedMarkup = renderToStaticMarkup(createElement(ProjectTaskBoard, {
       client, scope: "all",
@@ -363,5 +369,24 @@ describe("任务看板交互", () => {
       onOpen: vi.fn()
     }))
     expect(blockedCard).toContain("border-l-status-warning")
+  })
+
+  it("卡片右上角提供更多操作菜单入口，支持直接取消与删除任务", () => {
+    const todo = boardWork({ boardStatus: "todo", title: "生成周报" })
+    const todoCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: todo, onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
+    }))
+    expect(todoCard).toContain('aria-label="更多操作 生成周报"')
+
+    const doneCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({ boardStatus: "done", title: "已完成任务" }),
+      onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
+    }))
+    expect(doneCard).toContain('aria-label="更多操作 已完成任务"')
+
+    const noActionCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: todo, onOpen: vi.fn()
+    }))
+    expect(noActionCard).not.toContain('aria-label="更多操作 生成周报"')
   })
 })

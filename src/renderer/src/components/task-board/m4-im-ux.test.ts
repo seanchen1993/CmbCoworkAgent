@@ -86,7 +86,7 @@ it("UX-② mounts project chat in both tab surfaces and preserves the return tab
   const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: config.projectId, boardProjectTab: "chat" as const }
   useBotViewStore.getState().update(client.hostId, view)
   const hub = renderToStaticMarkup(createElement(BotsHubView, { client, onOpenWorkbench: noop, onReturnToHarness: noop }))
-  for (const label of ["概览", "任务", "对话", "项目对话内容", "看板", "Bots", 'aria-label="视图启动偏好"']) expect(hub).toContain(label)
+  for (const label of ["概览", "任务", "对话", "项目对话内容", "任务视图", "Bots", "全部任务", "会话运行中", "收件箱", "非项目模式任务", 'aria-label="视图设置"']) expect(hub).toContain(label)
   for (const removed of ["切换到旧版 Bots", "Bot 会话与管理", "启用任务看板"]) expect(hub).not.toContain(removed)
   const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
     client, projectId: config.projectId, projectName: "审批项目", featureCount: 1, onOpenWork: noop, onBindBot: noop,
@@ -137,7 +137,7 @@ it("UX shows the work sync switch only for a configured project channel", () => 
   expect(drawer(config.projectId, "done")).toMatch(/同步进展到招乎.*<button[^>]+disabled=""/)
 })
 
-it("UX renders flat [看板 | Bots] switcher and ProjectZhaohuBadge states", () => {
+it("UX renders flat [任务视图 | Bots] switcher and ProjectZhaohuBadge states", () => {
   const switcher = renderToStaticMarkup(createElement(BotSurfaceSwitcher, {
     surface: "board",
     preference: "remember",
@@ -146,10 +146,10 @@ it("UX renders flat [看板 | Bots] switcher and ProjectZhaohuBadge states", () 
     onSelectSurface: noop,
     onChangePreference: noop
   }))
-  expect(switcher).toContain("看板")
+  expect(switcher).toContain("任务视图")
   expect(switcher).toContain("Bots")
-  expect(switcher).toContain('aria-label="视图启动偏好"')
-  expect(switcher).toContain('aria-label="看板有待处理事项"')
+  expect(switcher).toContain('aria-label="视图设置"')
+  expect(switcher).toContain('aria-label="任务视图有待处理事项"')
   expect(switcher).toContain('aria-label="Bots 有未读消息"')
 
   // Unconfigured project with bound bot -> 接入招乎
