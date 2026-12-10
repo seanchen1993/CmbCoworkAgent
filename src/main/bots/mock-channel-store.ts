@@ -8,7 +8,7 @@ import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } fro
 import { createHash, randomUUID } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type { BotStore } from "./store"
-import { BotError, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
+import { BotError, isBotGroupInteraction, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
   BotFileDeliveryStatus,
   BotGroupTextRetry,
@@ -1042,7 +1042,7 @@ export class BotMockChannelStore {
     this.changed()
   }
   /** Use the same source/realm and personal-link rules for files and browser notices. */
-  private deliveryTarget(task: BotTask) {
+  private deliveryTarget(task: BotTask, groupOnly = false) {
     if (task.origin.kind === "bot" && (task.origin.expectsReply || task.origin.upstreamTaskId)) return
     const work = task.workId ? this.owner.workForThread(task.botId, task.threadId) : null
     let bindingId: string, conversationId: string, messageId: string, version: number
@@ -1053,6 +1053,7 @@ export class BotMockChannelStore {
       const owner = this.continuationOwner(task)
       const source = this.validateSource(proof, owner, false)
       const binding = this.get(owner, source.bindingId)
+      if (groupOnly && binding.kind !== "group") return
       if (binding.revoked || binding.grantVersion !== source.grantVersion) state = "blocked"
       bindingId = source.bindingId
       conversationId = source.conversationId
@@ -1060,7 +1061,7 @@ export class BotMockChannelStore {
       version = source.grantVersion
     } else {
       if (
-        task.mockSource || task.origin.appGroupBindingId || task.threadContext?.groupScopeId ||
+        groupOnly || task.mockSource || task.origin.appGroupBindingId || task.threadContext?.groupScopeId ||
         (task.workId
           ? !work ||
             Boolean(work.source) ||
@@ -1106,6 +1107,10 @@ export class BotMockChannelStore {
     const queuedAt = this.now()
     const base = [packet.botId, bindingId, grantVersion, conversationId, replyTo ?? `app-${key}`]
     const bodyId = task && oldReceipt(`mock-reply-${task.id}`) ? `mock-reply-${task.id}` : `im-report-${key}`
+    // A ready result supersedes unsent updates for this exact execution and grant.
+    this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='optional_withdrawn'
+      WHERE source_task_id=? AND binding_id=? AND grant_version=? AND state='pending' AND attempts=0
+        AND delivery_kind LIKE 'group_update:%'`, [packet.executionTaskId, bindingId, grantVersion])
     receiptIds.push(bodyId)
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
       (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind)
@@ -1164,7 +1169,7 @@ export class BotMockChannelStore {
     return "queued"
   }
 
-  confirmedGroupUpdate(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string; summary: string }): void {
+  groupUpdateTarget(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string }) {
     const proof = task.mockSource ?? task.origin.groupReplySource
     if (this.transport !== "im" || !task.workId || task.spaceId || proof?.personal || proof?.transport !== "im" ||
         !this.groupReplyAllowed(task)) throw new BotError("CONFLICT", "这项工作没有有效的原群交办记录。")
@@ -1172,24 +1177,31 @@ export class BotMockChannelStore {
     if (mode === "manual" || (change.kind === "blocker" && this.owner.getPendingWorkUserInput(task.workId))) return
     const key = createHash("sha256").update(JSON.stringify([proof.bindingId,proof.grantVersion,task.workId,
       proof.eventId ?? proof.desktopMessageId ?? proof.desktopWorkId,change.kind,change.fact.trim()])).digest("hex")
-    const target = this.deliveryTarget(task)
-    if (!target) return
+    const target = this.deliveryTarget(task, true)
+    if (!target || target.state !== "pending" || this.rows("SELECT 1 FROM bot_mock_outbox WHERE id=?", [`im-update-${key}`]).length) return
+    return { key, target }
+  }
+  confirmedGroupUpdate(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string; summary: string }): boolean {
+    const destination = this.groupUpdateTarget(task, change)
+    if (!destination) return false
+    const { key, target } = destination
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,
       reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [`im-update-${key}`,task.botId,target.bindingId,target.version,target.conversationId,target.messageId,
-        task.id,task.workId,change.summary,target.state,this.now(),`group_update:${change.kind}:${key}`])
-    if (this.db.getRowsModified()) this.changed()
+      [`im-update-${key}`,this.continuationOwner(task),target.bindingId,target.version,target.conversationId,target.messageId,
+        task.id,task.workId,botImReplyText(change.summary),target.state,this.now(),`group_update:${change.kind}:${key}`])
+    if (!this.db.getRowsModified()) return false
+    this.changed()
+    return true
   }
   groupInteraction(task: BotTask, requestId: string, text: string): boolean {
-    if (!task.workId || task.spaceId || !["running","waiting_user"].includes(task.state) ||
-        !this.groupReplyAllowed(task) || (task.mockSource ?? task.origin.groupReplySource)?.personal) return false
-    const destination = this.deliveryTarget(task)
+    if (!isBotGroupInteraction(task) || !["running","waiting_user"].includes(task.state) || !this.groupReplyAllowed(task)) return false
+    const destination = this.deliveryTarget(task, true)
     if (!destination || destination.state === "blocked") return false
     const key = createHash("sha256").update(JSON.stringify([destination.bindingId, destination.version, requestId])).digest("hex")
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
       (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind)
       VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?)`, [`im-action-${key}`,task.botId,destination.bindingId,destination.version,
-      destination.conversationId,destination.messageId,task.id,task.workId,text,this.now(),`group_action:${requestId}`])
+      destination.conversationId,destination.messageId,task.id,task.workId ?? null,text,this.now(),`group_action:${requestId}`])
     this.questionTakesPrecedence(task.id)
     return true
   }

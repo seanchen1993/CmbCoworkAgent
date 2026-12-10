@@ -1,0 +1,139 @@
+{
+  "startedAt": "2026-12-09T10:03:44.404Z",
+  "mode": "key_updates",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "4a2bf638c36091940ac7c55f0d1033e6eecaf846e1297db20651c7cf9757cf45",
+  "scenario": "ledger-shared",
+  "fixture": "演练批次核准单\n负责人已签字确认：今天交付从15:00改为16:30。\n三笔核准数量（件）：A=108，B=113，C=147。\n",
+  "status": "observed",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开一个独立任务核对演练批次。本群原承诺今天15:00交付，负责人刚签了核准单，请先读工作目录的 ledger.txt。若已确认交期变动，先把新交期作为独立的重要进展记录，再根据单上的三笔数量算出合计，完成之后用一句话回本群。只需读取这份文件，不用运行命令或生成文件。",
+      "startedAt": "2026-12-09T10:03:48.625Z",
+      "settled": true,
+      "appReplies": [
+        "我这就开一个独立任务核对演练批次核准单，确认新交期并算出三笔数量合计后，用一句话回报本群。",
+        "**【重要进展】已确认今天交付新交期 16:30，三笔核准数量合计 368 件（A 108、B 113、C 147）。**\n\n[查看原任务结果](#bot-history/3fff5692-108d-4dfb-98df-d92625b2de0d/5bee1340-6ff6-4f0d-9d27-405cb4c6ec5f/7f6dc4ec8961a6e8a54dc9b39ea331fa7d87eb6631f59398ce827192dd0d6a07)"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开一个独立任务核对演练批次。本群原承诺今天15:00交付，负责人刚签了核准单，请先读工作目录的 ledger.txt。若已确认交期变动，先把新交期作为独立的重要进展记录，再根据单上的三笔数量算出合计，完成之后用一句话回本群。只需读取这份文件，不用运行命令或生成文件。"
+        },
+        {
+          "sender": "Bot",
+          "text": "我这就开一个独立任务核对演练批次核准单，确认新交期并算出三笔数量合计后，用一句话回报本群。"
+        },
+        {
+          "sender": "Bot",
+          "text": "**【重要进展】已确认今天交付新交期 16:30，三笔核准数量合计 368 件（A 108、B 113、C 147）。**"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "我这就开一个独立任务核对演练批次核准单，确认新交期并算出三笔数量合计后，用一句话回报本群。"
+        },
+        {
+          "kind": "report:90d54498f215d22edc63f073e21ec74fe77942c0ecd9b846c1e919221226b2e2",
+          "state": "accepted",
+          "text": "**【重要进展】已确认今天交付新交期 16:30，三笔核准数量合计 368 件（A 108、B 113、C 147）。**"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 13751
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796810628857,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810631341,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810634976,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810635986,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810637995,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开一个独立任务核对演练批次。本群原承诺今天15:00交付，负责人刚签了核准单，请先读工作目录的 ledger.txt。若已确认交期变动，先把新交期作为独立的重要进展记录，再根据单上的三笔数量算出合计，完成之后用一句话回本群。只需读取这份文件，不用运行命令或生成文件。"
+    },
+    {
+      "sender": "Bot",
+      "text": "我这就开一个独立任务核对演练批次核准单，确认新交期并算出三笔数量合计后，用一句话回报本群。"
+    },
+    {
+      "sender": "Bot",
+      "text": "**【重要进展】已确认今天交付新交期 16:30，三笔核准数量合计 368 件（A 108、B 113、C 147）。**"
+    }
+  ]
+}

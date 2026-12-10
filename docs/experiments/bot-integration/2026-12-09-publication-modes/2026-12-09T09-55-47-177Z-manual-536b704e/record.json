@@ -1,0 +1,208 @@
+{
+  "startedAt": "2026-12-09T09:55:47.193Z",
+  "mode": "manual",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "32ec8c8ee622e1f58407107bde0d1e8c3a75734b6376fe77a3a178f5663e3cd2",
+  "status": "observed",
+  "error": "",
+  "steps": [
+    {
+      "name": "app",
+      "input": "草稿代号风铃。这周有12份材料，已核对9份，还差几份？请在一行内回复，不用开任务。",
+      "startedAt": "2026-12-09T09:55:50.561Z",
+      "settled": true,
+      "appReplies": [
+        "12 − 9 = 3，还差 3 份。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5685
+    },
+    {
+      "name": "share",
+      "input": "发送同一份 App 回复两次",
+      "startedAt": "2026-12-09T09:55:56.250Z",
+      "settled": true,
+      "appReplies": [],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "12 − 9 = 3，还差 3 份。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "stage:76955a1f57042a94a6b4bfd02172de079d1f378c67766948d4377632f54e5b93",
+          "state": "accepted",
+          "text": "12 − 9 = 3，还差 3 份。"
+        }
+      ],
+      "tasks": [],
+      "elapsedMs": 3546
+    },
+    {
+      "name": "group",
+      "input": "本次演练有18个样本，已经通过13个，还剩几个？请直接回答数字。",
+      "startedAt": "2026-12-09T09:55:59.804Z",
+      "settled": true,
+      "appReplies": [
+        "5"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "本次演练有18个样本，已经通过13个，还剩几个？请直接回答数字。"
+        },
+        {
+          "sender": "Bot",
+          "text": "5"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "5"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5662
+    },
+    {
+      "name": "work",
+      "input": "请开一个独立任务核对演练批次的三笔数量（108、113、147）。我们之前向本群承诺今天15:00交付，负责人刚刚确认改为16:30。请在任务核对期间记录这个已确认的交期变化，完成后再回本群报告合计。",
+      "startedAt": "2026-12-09T09:56:05.479Z",
+      "settled": true,
+      "appReplies": [
+        "我会开一个独立任务核对 108、113、147 三笔数量并算出合计，同时记下交期由 15:00 改为 16:30，核对完回本群报告。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开一个独立任务核对演练批次的三笔数量（108、113、147）。我们之前向本群承诺今天15:00交付，负责人刚刚确认改为16:30。请在任务核对期间记录这个已确认的交期变化，完成后再回本群报告合计。"
+        },
+        {
+          "sender": "Bot",
+          "text": "我会开一个独立任务核对 108、113、147 三笔数量并算出合计，同时记下交期由 15:00 改为 16:30，核对完回本群报告。"
+        },
+        {
+          "sender": "Bot",
+          "text": "「核对演练批次三笔数量并报告合计」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "我会开一个独立任务核对 108、113、147 三笔数量并算出合计，同时记下交期由 15:00 改为 16:30，核对完回本群报告。"
+        },
+        {
+          "kind": "group_action:approval-request",
+          "state": "accepted",
+          "text": "「核对演练批次三笔数量并报告合计」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "waiting_user",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        }
+      ],
+      "elapsedMs": 9201
+    }
+  ],
+  "requests": [
+    {
+      "phase": "app",
+      "start": 1796810150804,
+      "http": 200,
+      "offeredOutcome": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "group",
+      "start": 1796810159876,
+      "http": 200,
+      "offeredOutcome": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810165611,
+      "http": 200,
+      "offeredOutcome": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810167657,
+      "http": 200,
+      "offeredOutcome": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810169402,
+      "http": 200,
+      "offeredOutcome": true,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "Bot",
+      "text": "12 − 9 = 3，还差 3 份。"
+    },
+    {
+      "sender": "群成员",
+      "text": "本次演练有18个样本，已经通过13个，还剩几个？请直接回答数字。"
+    },
+    {
+      "sender": "Bot",
+      "text": "5"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开一个独立任务核对演练批次的三笔数量（108、113、147）。我们之前向本群承诺今天15:00交付，负责人刚刚确认改为16:30。请在任务核对期间记录这个已确认的交期变化，完成后再回本群报告合计。"
+    },
+    {
+      "sender": "Bot",
+      "text": "我会开一个独立任务核对 108、113、147 三笔数量并算出合计，同时记下交期由 15:00 改为 16:30，核对完回本群报告。"
+    },
+    {
+      "sender": "Bot",
+      "text": "「核对演练批次三笔数量并报告合计」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+    }
+  ]
+}

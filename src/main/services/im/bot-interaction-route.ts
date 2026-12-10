@@ -92,9 +92,9 @@ class BotInteractionRoutes {
     return this.registered(threadId) !== undefined
   }
   /** A frozen Bot group can enqueue a text question offline. Never use this as approval authority. */
-  queuedWorkGroup(threadId: string): BotInteractionRoute | null {
+  queuedGroup(threadId: string): BotInteractionRoute | null {
     const route = this.registered(threadId)
-    if (route?.kind !== "group" || route.spaceId || !route.workId || !route.sendAppApprovalNotice) return null
+    if (route?.kind !== "group" || route.spaceId || !route.sendAppApprovalNotice) return null
     try { return route.isCurrent() ? route : null } catch { return null }
   }
   get(threadId: string): BotInteractionRoute | null {

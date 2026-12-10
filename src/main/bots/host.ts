@@ -177,7 +177,13 @@ export interface BotRunLease {
   release(): void
 }
 
+export interface GroupDeliveryChange {
+  kind: "deadline" | "blocker"
+  fact: string
+  remainingWork?: string
+}
 export interface BotRunPort {
+  reviewGroupUpdate?(owner: BotDefinition, change: GroupDeliveryChange, signal: AbortSignal, previousNotice?: string): Promise<string | null>
   reclaimImageInputs?(): Promise<void>
   releaseUnboundGroupFiles?(workId: string): Promise<void>
   groupWorkspaceCopy?: {
@@ -281,6 +287,9 @@ export class LocalBotHost {
       steeringReady: boolean
       browserHelp?: import("./browser").BotBrowserHelp
       workReviewCommitted?: true
+      groupUpdateReviews?: Map<string, Promise<void>>
+      lastGroupUpdate?: string
+      reportedDeadlineForWait?: boolean
       boardOutcome?: BotWorkOutcomeReport
       boardDelivered?: true
     }
@@ -2588,11 +2597,56 @@ export class LocalBotHost {
     return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, config.mainThreadId!))
   }
 
-  reportGroupDeliveryChange(taskId: string, change: { kind: "blocker" | "deadline"; fact: string }, summary: string) {
+  async reportGroupDeliveryChange(taskId: string, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
     const task = this.workToolSource(taskId)
-    if (change.kind === "deadline" || !this.runtime.pendingUserInput?.(task))
-      this.store.im.confirmedGroupUpdate(task, { ...change, summary })
-    return { recorded: true }
+    const work = this.boardLifecycle.workForSettlement(task)
+    if (work && (work.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
+      this.reportBoardOutcome(taskId, outcome)
+    const remainingWork = change.remainingWork ?? outcome.waitingOn ?? outcome.blockedReason
+    if (remainingWork && (outcome.status === "in_progress" || outcome.status === "blocked")) {
+      if (change.kind === "deadline" && outcome.waitingExternal)
+        this.active.get(taskId)!.reportedDeadlineForWait = true
+      await this.reviewGroupDeliveryChange(task, { ...change, remainingWork })
+    }
+    return { recorded: true, guidance: "Include the confirmed delivery change in the final result when ready." }
+  }
+
+  async beforeGroupQuestion(taskId: string, deadline: string | null) {
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) return
+    // The question is a fallback for this wait. An explicit outcome for the same
+    // external wait has already gone through the owner's decision.
+    const alreadyReported = run.reportedDeadlineForWait
+    run.reportedDeadlineForWait = false
+    if (deadline && !alreadyReported)
+      await this.reviewGroupDeliveryChange(this.workToolSource(taskId), {
+        kind: "deadline", fact: deadline, remainingWork: "交付需要等待群成员回答。"
+      })
+  }
+
+  private async reviewGroupDeliveryChange(task: BotTask, change: GroupDeliveryChange) {
+    const taskId = task.id
+    const run = this.active.get(taskId)!
+    if ((task.origin.kind === "work" || task.origin.kind === "schedule") && task.origin.delivery?.confirmBeforeSending) return
+    const hasQuestion = () => change.kind === "blocker" && Boolean(this.runtime.pendingUserInput?.(task))
+    const destination = !hasQuestion() && this.store.im.groupUpdateTarget(task, change)
+    const review = this.runtime.reviewGroupUpdate
+    if (destination && review) {
+      const reviews = run.groupUpdateReviews ??= new Map()
+      if (!reviews.has(destination.key)) {
+        const owner = this.store.getBot(this.store.im.continuationOwner(task))
+        const decision = async () => {
+          const message = await review(owner, change, run.controller.signal, run.lastGroupUpdate)
+          if (message && !run.controller.signal.aborted && !hasQuestion() && this.store.im.groupReplyAllowed(task) &&
+              this.store.im.confirmedGroupUpdate(task, { ...change, summary: message })) run.lastGroupUpdate = message
+        }
+        // Optional publication failure must not stop the originating work or its final report.
+        reviews.set(destination.key, decision().catch(() => {
+          console.warn("[bots] Optional group update could not be reviewed", taskId)
+        }))
+      }
+      await reviews.get(destination.key)
+    }
   }
   sendGroupInteraction(taskId: string, requestId: string, text: string) {
     return this.store.im.groupInteraction(this.store.getTask(taskId), requestId, text)
@@ -2666,7 +2720,7 @@ export class LocalBotHost {
       .find(run => run.question)
     const question = asking?.question
     if (asking && question && !question.kind && canAnswerWorkRequest(question, asking.task)) {
-      const route = botInteractionRoutes.queuedWorkGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId)
+      const route = botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId)
       const proof = asking.task.mockSource ?? asking.task.origin.groupReplySource
       const nativeBindingId = !route && !work.spaceId && proof?.transport === "im" && !proof.personal &&
         this.store.im.groupReplyAllowed(asking.task) ? proof.bindingId : undefined

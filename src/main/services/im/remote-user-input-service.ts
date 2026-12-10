@@ -569,14 +569,14 @@ export class ImRemoteUserInputService {
   private async handlePending(request: Readonly<UserInputRequest>): Promise<void> {
     const settings = this.dependencies.getSettings()
     if (request.questions.length === 0) return
-    const queue = botInteractionRoutes.queuedWorkGroup(request.threadId)
+    const queue = botInteractionRoutes.queuedGroup(request.threadId)
     if (!settings.enabled) {
       const route = queue ?? botInteractionRoutes.get(request.threadId)
       route?.onQuestionUndeliverable?.(request.requestId)
       return
     }
     const offline = !!queue && !botInteractionRoutes.available(queue)
-    const route = offline ? { ...queue, isCurrent: () => botInteractionRoutes.queuedWorkGroup(request.threadId) === queue }
+    const route = offline ? { ...queue, isCurrent: () => botInteractionRoutes.queuedGroup(request.threadId) === queue }
       : this.resolveRoute(request.threadId)
     if (!route) {
       this.dependencies.warn(
@@ -653,7 +653,7 @@ export class ImRemoteUserInputService {
         if (delivered) route.onQuestionDelivered?.(request.requestId)
         else {
           this.removeSession(request.requestId)
-          route.onQuestionUndeliverable?.(request.requestId)
+          if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
         }
         return
       }

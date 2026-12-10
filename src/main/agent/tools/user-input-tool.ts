@@ -1,4 +1,5 @@
 import { tool } from "langchain"
+import { getHookAgentIdFromRequest } from "../../hooks/execution-context"
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { requestUserInput, UserInputRequestRejectedError } from "../../services/user-input"
@@ -120,12 +121,18 @@ interface RequestUserInputToolContext {
 export function createRequestUserInputTool(context: RequestUserInputToolContext) {
   const allowAutoResolution = context.requestUserInputConfig?.allowAutoResolution !== false
   const baseSchema = context.enableBotQuestionOptions ? botQuestionsSchema : questionsSchema
-  const schema = (
+  const reviewDeadline = context.interactionWaitHooks?.beforeGroupQuestion
+  const questionForm = (
     allowAutoResolution ? baseSchema.extend(autoResolutionSchema) : baseSchema
-  ).superRefine(validateQuestionIds)
+  )
+  const schema = (reviewDeadline ? questionForm.extend({
+    changedDeadline: z.string().trim().min(1).max(300).nullable().catch(null).describe(
+      "Before waiting, compare the verified delivery time with the time promised to this group. Give the old and newly confirmed deadline if the main Bot has not yet received this change. Use null for an unchanged, unverified or already reported deadline. This field goes only to the main Bot."
+    )
+  }) : questionForm).superRefine(validateQuestionIds)
 
   return tool(
-    async (input) => {
+    async (input, config) => {
       const waitId = randomUUID()
       let waitStarted = false
       try {
@@ -142,6 +149,12 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         const userMessage =
           context.requestUserInputConfig?.userMessage ??
           "The user did not answer within the configured time. Do not infer or assume any option selections; continue with your best judgment."
+        if (reviewDeadline && !getHookAgentIdFromRequest(config)) {
+          const fact = "changedDeadline" in input ? input.changedDeadline : null
+          // A failed optional progress review never consumes the required question.
+          try { await reviewDeadline(context.threadId, typeof fact === "string" ? fact : null) }
+          catch { console.warn("[bots] Group deadline unavailable before question") }
+        }
         await context.interactionWaitHooks?.onWaitStart({
           id: waitId,
           kind: "user_input",
@@ -149,6 +162,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         })
         waitStarted = true
         const response = await requestUserInput({
+          requestId: waitId,
           threadId: context.threadId,
           questions: removeFreeformOptions(input.questions),
           autoResolutionMs,

@@ -417,7 +417,7 @@ function port(
     { editVersion: () => 7, forPrompt: fixture.memorySnapshot } as unknown as BotMemoryService,
     () =>
       ({
-        imGateway,
+        imGateway: { publicationMode: () => "key_updates", ...imGateway },
         projectConfigForThread,
         imChannel: { openingReply: fixture.imOpening },
         projectKnowledgeIds,
@@ -1688,7 +1688,7 @@ describe("Bot Runtime integration", () => {
         if (kind === "confirmation") {
           fixture.requestUserInput.mockImplementation(async params => {
             expect(params).toMatchObject({ threadId: work.threadId, kind: "bot_result_confirmation", originalGroupSenderOnly: true })
-            const route = botInteractionRoutes.queuedWorkGroup(params.threadId)
+            const route = botInteractionRoutes.queuedGroup(params.threadId)
             expect(route).toMatchObject({ workId: work.id, durableBindingId: bindingId, conversationKey: "original-group", senderId: "requester" })
             expect(await route?.sendQuestionText?.("user-input-request:confirm-result:0", "确认发送")).toBe(true)
             return { requestId: "confirm-result", answers: { publish: { type: "option", questionId: "publish", optionIndex: 0,

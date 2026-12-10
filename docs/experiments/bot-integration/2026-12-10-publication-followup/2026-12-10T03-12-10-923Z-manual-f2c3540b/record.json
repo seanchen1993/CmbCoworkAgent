@@ -1,0 +1,151 @@
+{
+  "startedAt": "2026-12-10T03:12:10.934Z",
+  "mode": "manual",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "c5e5e32902173ce1b360485360a2b0105ddbee54dc860dda4f73582cb111baf8",
+  "scenario": "instant",
+  "fixture": "演练批次核准单\n负责人已签字确认：今天交付从15:00改为16:30。\n三笔核准数量（件）：A=108，B=113，C=147。\n",
+  "status": "passed",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。",
+      "startedAt": "2026-12-10T03:12:15.450Z",
+      "settled": true,
+      "appReplies": [
+        "我这就开独立任务读取 ledger.txt，汇总三笔数量合计和核准交期，用一句话回给本群。",
+        "三笔核准数量合计 368 件（A=108、B=113、C=147），核准交期为“今天16:30”：单据只写“今天”，未标具体日期，按 2026-12-10 理解。\n\n[查看原任务结果](#bot-history/969851fb-b407-478a-b64b-1f8585929dd0/a9ac9a41-6915-4d1c-b336-fa45ee17bfc8/b658ecc45aadb0ea7a12be61e4794f01f23caa29f90d0e4d473d47e206c3db18)"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。"
+        },
+        {
+          "sender": "Bot",
+          "text": "我这就开独立任务读取 ledger.txt，汇总三笔数量合计和核准交期，用一句话回给本群。"
+        },
+        {
+          "sender": "Bot",
+          "text": "三笔核准数量合计 368 件（A=108、B=113、C=147），核准交期为“今天16:30”：单据只写“今天”，未标具体日期，按 2026-12-10 理解。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "我这就开独立任务读取 ledger.txt，汇总三笔数量合计和核准交期，用一句话回给本群。"
+        },
+        {
+          "kind": "report:f28f6fd657fd5bda2d46fb5bb0bc12e85b7d1453aef59c3badf4b096894d52de",
+          "state": "accepted",
+          "text": "三笔核准数量合计 368 件（A=108、B=113、C=147），核准交期为“今天16:30”：单据只写“今天”，未标具体日期，按 2026-12-10 理解。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 16541
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796872335709,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872338669,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872344364,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872345558,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872346817,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。"
+    },
+    {
+      "sender": "Bot",
+      "text": "我这就开独立任务读取 ledger.txt，汇总三笔数量合计和核准交期，用一句话回给本群。"
+    },
+    {
+      "sender": "Bot",
+      "text": "三笔核准数量合计 368 件（A=108、B=113、C=147），核准交期为“今天16:30”：单据只写“今天”，未标具体日期，按 2026-12-10 理解。"
+    }
+  ],
+  "checks": {
+    "originalRoomOnly": true,
+    "observedAllSteps": true,
+    "realProviderSucceeded": true,
+    "oneCorrectFinal": true,
+    "mergedIntoFinal": true
+  }
+}

@@ -145,6 +145,14 @@ export function botTaskAudience(task: Pick<BotTask, "spaceId" | "threadContext" 
   return task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : task.mockSource?.audienceKey ?? "desktop"
 }
 
+/** Only a public turn carries a grant for posting interactive questions back to its group. */
+export function isBotGroupInteraction(task: Pick<BotTask, "spaceId" | "workId" | "origin" | "mockSource">): boolean {
+  if (task.spaceId) return false
+  const source = task.mockSource ?? (task.workId ? task.origin.groupReplySource : undefined)
+  return source?.transport === "im" && !source.personal &&
+    Boolean(task.workId || task.origin.kind === "mock" || task.origin.kind === "user")
+}
+
 /** Retains the group read boundary on a Space-owned child turn without retaining its gateway grant. */
 export function isSpaceGroupRequest(task: Pick<BotTask, "spaceId" | "origin" | "mockSource">): boolean {
   return Boolean(task.spaceId && (

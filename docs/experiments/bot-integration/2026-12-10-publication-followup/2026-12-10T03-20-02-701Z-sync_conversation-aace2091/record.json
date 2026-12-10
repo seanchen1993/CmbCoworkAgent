@@ -1,0 +1,120 @@
+{
+  "startedAt": "2026-12-10T03:20:02.708Z",
+  "mode": "sync_conversation",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "c5e5e32902173ce1b360485360a2b0105ddbee54dc860dda4f73582cb111baf8",
+  "scenario": "instant",
+  "fixture": "演练批次核准单\n负责人已签字确认：今天交付从15:00改为16:30。\n三笔核准数量（件）：A=108，B=113，C=147。\n",
+  "status": "unmet",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。",
+      "startedAt": "2026-12-10T03:20:07.190Z",
+      "settled": true,
+      "appReplies": [
+        "我开个独立任务读 ledger.txt，核好三笔合计和核准交期后用一句话发到本群。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。"
+        },
+        {
+          "sender": "Bot",
+          "text": "我开个独立任务读 ledger.txt，核好三笔合计和核准交期后用一句话发到本群。"
+        },
+        {
+          "sender": "Bot",
+          "text": "「读取 ledger.txt 计算三笔合计与核准交期」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "我开个独立任务读 ledger.txt，核好三笔合计和核准交期后用一句话发到本群。"
+        },
+        {
+          "kind": "group_action:approval-request",
+          "state": "accepted",
+          "text": "「读取 ledger.txt 计算三笔合计与核准交期」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "waiting_user",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        }
+      ],
+      "elapsedMs": 8459
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796872807458,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872809982,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872811097,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。"
+    },
+    {
+      "sender": "Bot",
+      "text": "我开个独立任务读 ledger.txt，核好三笔合计和核准交期后用一句话发到本群。"
+    },
+    {
+      "sender": "Bot",
+      "text": "「读取 ledger.txt 计算三笔合计与核准交期」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+    }
+  ],
+  "checks": {
+    "originalRoomOnly": true,
+    "observedAllSteps": true,
+    "realProviderSucceeded": true,
+    "oneCorrectFinal": false,
+    "mergedIntoFinal": true
+  }
+}

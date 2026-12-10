@@ -79,7 +79,7 @@ function fixture(
   concurrency = 2,
   workRuntimeStatus?: BotRunPort["workRuntimeStatus"],
   routinePublisher?: BotRunPort["scheduleObservationPublication"],
-  contexts?: Pick<BotRunPort,"withContextTransition" | "validateContextProject" | "availableProjectPage" | "availableProjects" | "privateChatHistory" | "privateChatBoundary" | "groupWorkspaceCopy" | "boardProjects" | "prepareProjectMainThread" | "pendingUserInput" | "subscribeWorkQuestionChanges" | "bindWorkUserInputResponse">
+  contexts?: Pick<BotRunPort,"reviewGroupUpdate" | "withContextTransition" | "validateContextProject" | "availableProjectPage" | "availableProjects" | "privateChatHistory" | "privateChatBoundary" | "groupWorkspaceCopy" | "boardProjects" | "prepareProjectMainThread" | "pendingUserInput" | "subscribeWorkQuestionChanges" | "bindWorkUserInputResponse">
 ) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:")),
     store = new BotStore(db)
@@ -5416,6 +5416,42 @@ describe("desktop messages to a Zhaohu group", () => {
       f.host.sendImConversation(f.bot.id, id, "explicit", "发给群成员")
       await eventually(() => f.client.submitReply.mock.calls.length === expected + 2)
       expect(f.errors).toEqual([])
+    }
+  )
+  it.each(["accept", "decline", "manual", "withdraw", "ready", "error"] as const)(
+    "lets the owning Bot review a verified intermediate fact once (%s)", async variant => {
+      const change = { kind: "deadline" as const, fact: "交期改为九点", remainingWork: "仍在等待账单" }
+      const workerText = "核查内部记录，已修改交期"
+      const publicText = "交期已改为九点。"
+      let reviewed = false
+      let bindingId = ""
+      const reviewGroupUpdate = vi.fn<NonNullable<BotRunPort["reviewGroupUpdate"]>>(async () => {
+        if (variant === "withdraw") f.host.setGroupPublicationMode(f.bot.id, bindingId, "manual")
+        if (variant === "error") throw Error("model unavailable")
+        return variant === "decline" ? null : publicText
+      })
+      const f = fixture(async (task, host) => {
+        if (task.origin.kind === "mock") {
+          await host.createWork({ botId: task.botId, operationId: "check", title: "核账", goal: "核账" },
+            { taskId: task.id, key: "check", callId: "check" })
+        } else if (task.origin.kind === "work") {
+          const outcome = { summary: workerText, waitingExternal: variant !== "ready", status: variant === "ready" ? "complete_request" as const : "in_progress" as const }
+          await Promise.all([host.reportGroupDeliveryChange(task.id, change, outcome), host.reportGroupDeliveryChange(task.id, change, outcome)])
+          if (variant !== "ready") await host.beforeGroupQuestion(task.id, "核准交期已调整为九点。")
+          reviewed = true
+        }
+        return { state: "completed", result: "已核对" }
+      }, undefined, undefined, undefined, undefined, 2, undefined, undefined, { reviewGroupUpdate })
+      const group = await f.binding()
+      bindingId = botImScopeId("realm", "owner", group.id)
+      if (variant === "manual") f.host.setGroupPublicationMode(f.bot.id, bindingId, "manual")
+      await f.service.receive(f.event(group, "assignment", "核对账单"))
+      await eventually(() => reviewed)
+      expect(reviewGroupUpdate).toHaveBeenCalledTimes(["ready", "manual"].includes(variant) ? 0 : 1)
+      if (reviewGroupUpdate.mock.calls.length)
+        expect(reviewGroupUpdate).toHaveBeenCalledWith(expect.objectContaining({ id: f.bot.id }), change, expect.any(AbortSignal), undefined)
+      const messages = f.db.exec("SELECT text FROM bot_im_outbox WHERE delivery_kind LIKE 'group_update:%'").flatMap(p => p.values)
+      expect(messages).toEqual(variant === "accept" ? [[publicText]] : [])
     }
   )
   it.each(["key_updates", "sync_conversation", "manual"] as const)(

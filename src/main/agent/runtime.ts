@@ -5428,6 +5428,8 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** Only original group work may offer its owner a verified deadline before it waits. */
+  beforeGroupQuestion?(threadId: string, changedDeadline: string | null): Promise<void>
   /** The request is registered and visible to the UI. */
   onApprovalPending?(request: ApprovalRequest): void
   onWaitStart(event: RuntimeInteractionWaitEvent): void | Promise<void>

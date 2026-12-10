@@ -586,7 +586,7 @@ export class ImRemoteApprovalService {
 
   private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<void> {
     const settings = this.dependencies.getSettings()
-    const group = botInteractionRoutes.queuedWorkGroup(registration.threadId)
+    const group = botInteractionRoutes.queuedGroup(registration.threadId)
     if (!settings.enabled || !settings.remoteApprovalEnabled || (group && !botInteractionRoutes.available(group))) {
       group?.sendAppApprovalNotice?.(registration.request.id)
       return

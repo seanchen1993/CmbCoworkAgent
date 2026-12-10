@@ -1,0 +1,151 @@
+{
+  "startedAt": "2026-12-10T03:19:44.890Z",
+  "mode": "key_updates",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "c5e5e32902173ce1b360485360a2b0105ddbee54dc860dda4f73582cb111baf8",
+  "scenario": "instant",
+  "fixture": "演练批次核准单\n负责人已签字确认：今天交付从15:00改为16:30。\n三笔核准数量（件）：A=108，B=113，C=147。\n",
+  "status": "passed",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。",
+      "startedAt": "2026-12-10T03:19:49.395Z",
+      "settled": true,
+      "appReplies": [
+        "我这就独立读取 ledger.txt，算好三笔合计和核准交期后一句话报给你。",
+        "本群三笔数量合计 368 件（108+113+147），核准交期在今天从 15:00 改为 16:30。\n\n[查看原任务结果](#bot-history/b549f87c-1b4d-4893-9933-550989070e00/2c9c1a1d-e310-4f4d-858f-90d477c500bc/4cffdf95e5b9bfd1e6209d33e2af5ef23b0223bdf5bf268f9ee50de67996a5af)"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。"
+        },
+        {
+          "sender": "Bot",
+          "text": "我这就独立读取 ledger.txt，算好三笔合计和核准交期后一句话报给你。"
+        },
+        {
+          "sender": "Bot",
+          "text": "本群三笔数量合计 368 件（108+113+147），核准交期在今天从 15:00 改为 16:30。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "我这就独立读取 ledger.txt，算好三笔合计和核准交期后一句话报给你。"
+        },
+        {
+          "kind": "report:50cb9462d713cf377a8ca201c7282b5909ed8f0635794cc264ee72c0a2f27e42",
+          "state": "accepted",
+          "text": "本群三笔数量合计 368 件（108+113+147），核准交期在今天从 15:00 改为 16:30。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 12670
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796872789608,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872791860,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872793670,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872794887,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796872797166,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，算好后用一句话给本群合计和交期。"
+    },
+    {
+      "sender": "Bot",
+      "text": "我这就独立读取 ledger.txt，算好三笔合计和核准交期后一句话报给你。"
+    },
+    {
+      "sender": "Bot",
+      "text": "本群三笔数量合计 368 件（108+113+147），核准交期在今天从 15:00 改为 16:30。"
+    }
+  ],
+  "checks": {
+    "originalRoomOnly": true,
+    "observedAllSteps": true,
+    "realProviderSucceeded": true,
+    "oneCorrectFinal": true,
+    "mergedIntoFinal": true
+  }
+}

@@ -66,7 +66,8 @@ export function createBotWorkTools(
   }).optional().catch(undefined).describe("One short sentence as this Bot would say it to the user, honoring its configured tone and form of address and the user's requested language. Say what business outcome you will provide. A revision identifies the original item; for a schedule include {nextRun} for the host-confirmed time. No process narration, execution claims or technical controls. Published only on matching acceptance.")
   const deliveryChange = z.object({
     kind: z.enum(["blocker", "deadline"]),
-    fact: z.string().trim().min(1).max(300)
+    fact: z.string().trim().min(1).max(300),
+    remainingWork: z.string().trim().min(1).max(500).optional().describe("What still prevents final delivery? Name the outstanding work or external dependency, without internal paths.")
   }).strict()
   const finding = z.string().optional().describe("Optional single short, user-facing fact already established by an earlier tool in this turn. Omit for plans, progress, acceptance or routing details.")
   const conversation = z.object({
@@ -220,7 +221,7 @@ export function createBotWorkTools(
     )] : []),
     ...(task.workId && allowWorkOutcome ? [tool(
       async (input, config) => invoke("bot_work_report_outcome", config, host =>
-        input.deliveryChange ? host.reportGroupDeliveryChange(taskId, deliveryChange.parse(input.deliveryChange), input.summary)
+        input.deliveryChange ? host.reportGroupDeliveryChange(taskId, deliveryChange.parse(input.deliveryChange), input)
           : host.reportBoardOutcome(taskId, input)),
       {
         name: "bot_work_report_outcome",
@@ -231,7 +232,7 @@ export function createBotWorkTools(
           summary: z.string().trim().min(1).max(2000),
           evidence: z.string().trim().min(1).max(6000).optional(),
           ...(!task.spaceId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? {
-            deliveryChange: deliveryChange.optional().describe("Only for a VERIFIED change to a delivery already promised to this group. fact is the concrete missing prerequisite or new committed deadline. Use summary as one short business-facing update. Ordinary progress, guesses, and questions or approvals already shown do not qualify.")
+            deliveryChange: deliveryChange.optional().describe("Report a VERIFIED change to this group’s existing commitment to the main Bot. If substantial work or an external wait remains, report it here as soon as verified, before waiting or continuing. Give the changed fact and remainingWork; the main Bot decides whether to notify. If the result is ready or only an immediate calculation remains, include the change in your final result instead. Omit routine progress, speculation and questions already sent.")
           } : {}),
           waitingExternal: z.boolean().optional(),
           waitingOn: z.string().trim().min(1).max(600).optional(),

@@ -29,6 +29,8 @@ type PendingUserInputListener = (request: Readonly<UserInputRequest>) => void
 type RemovedUserInputListener = (requestId: string, threadId: string) => void
 
 interface RequestUserInputParams {
+  /** Host-generated identity shared with the interaction wait and its delivery receipt. */
+  requestId?: string
   originalGroupSenderOnly?: boolean
   threadId: string
   /** A local conversation-management choice may only be shown and answered in the desktop App. */
@@ -213,7 +215,7 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
 
   const lease = getLocalThreadRunLease(threadId)
   const request: UserInputRequest = {
-    requestId: randomUUID(),
+    requestId: params.requestId ?? randomUUID(),
     ...(lease?.owner === "bot" ? { botTaskId: lease.runId } : {}),
     ...(params.originalGroupSenderOnly ? { originalGroupSenderOnly: true as const } : {}),
     threadId,
