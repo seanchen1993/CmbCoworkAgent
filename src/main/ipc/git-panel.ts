@@ -12,7 +12,12 @@ import { withoutGitRepositoryOverrides } from "../services/git-environment"
 import { getGitRootForPath, resolveGitOperationPath } from "../services/git-repository-discovery"
 import { prepareGitPanelWrite, type GitPanelWritePreparation } from "../services/git-worktree-write-gate"
 import type { GitCommitHistoryRecord } from "../../shared/git-commit-history"
-import type { GitPanelOperationOptions } from "../../shared/git-panel-repository"
+import {
+  getGitPanelFileOperationPaths,
+  isGitPanelConflictXY,
+  type GitPanelFileStatus
+} from "../../shared/git-panel-change-metadata"
+import type { GitPanelOperationOptions, GitPanelRejectOptions } from "../../shared/git-panel-repository"
 import { openStableWritableFileHandle } from "../services/stable-file-handle"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
 
@@ -37,12 +42,11 @@ const GIT_BASE_ENV: NodeJS.ProcessEnv = {
 const GIT_SPAWN_OPTIONS = { windowsHide: true } as const
 
 type GitCommitHistoryByProject = Record<string, GitCommitHistoryRecord[]>
-type GitPanelFileStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-
 interface GitPanelChangedFile {
   path: string
   previousPath?: string
   status: GitPanelFileStatus
+  xy: string
 }
 
 interface ExecFileError extends Error {
@@ -691,11 +695,12 @@ function parsePorcelainPathEntries(output: string): GitPanelChangedFile[] {
         files.push({
           path: normalizeGitRelativePath(rawPath),
           previousPath: normalizeGitRelativePath(entries[i + 1] || ""),
+          xy: status,
           status: fileStatus
         })
         i += 1
       } else {
-        files.push({ path: normalizeGitRelativePath(rawPath), status: fileStatus })
+        files.push({ path: normalizeGitRelativePath(rawPath), xy: status, status: fileStatus })
       }
     }
     return files
@@ -721,6 +726,7 @@ function parsePorcelainPathEntries(output: string): GitPanelChangedFile[] {
         {
           path: normalizeGitRelativePath(rawPath),
           previousPath: previousPath ? normalizeGitRelativePath(previousPath) : undefined,
+          xy: status,
           status: getGitPanelFileStatus(status)
         }
       ]
@@ -819,11 +825,15 @@ async function runStatusPorcelainForPathspecs(
     "--untracked-files=all",
     "-z"
   ]
+  const batches = chunkGitPathspecs([...baseArgs, "--no-renames"], paths)
+  // Git can pair identical blobs differently for each pathspec subset. Use
+  // per-path index states in batches and let one repository scan identify pairs.
+  const renameFlags = batches.length > 1 ? ["--no-renames"] : []
 
   try {
-    for (const chunk of chunkGitPathspecs(baseArgs, paths)) {
+    for (const chunk of batches) {
       outputs.push(
-        await runGit(worktreePath, [...baseArgs, "--", ...chunk], {
+        await runGit(worktreePath, [...baseArgs, ...renameFlags, "--", ...chunk], {
           silent: true,
           timeoutMs: 15_000
         })
@@ -839,9 +849,9 @@ async function runStatusPorcelainForPathspecs(
       "--untracked-files=all"
     ]
     outputs.length = 0
-    for (const chunk of chunkGitPathspecs(fallbackArgs, paths)) {
+    for (const chunk of batches) {
       outputs.push(
-        await runGit(worktreePath, [...fallbackArgs, "--", ...chunk], {
+        await runGit(worktreePath, [...fallbackArgs, ...renameFlags, "--", ...chunk], {
           silent: true,
           timeoutMs: 15_000
         })
@@ -849,33 +859,49 @@ async function runStatusPorcelainForPathspecs(
     }
   }
 
-  const byPath = new Map<string, GitPanelChangedFile>()
-  for (const entry of outputs.flatMap(parsePorcelainPathEntries)) {
-    if (entry.path) byPath.set(normalizeGitRelativePath(entry.path), entry)
-    if (entry.previousPath) byPath.set(normalizeGitRelativePath(entry.previousPath), entry)
+  const entries = uniqueChangedEntries(outputs.flatMap(parsePorcelainPathEntries))
+  if (outputs.length < 2) return entries
+
+  // A pathspec boundary can split one staged rename into a deletion and an
+  // addition. Recover selected pairs before planning writes to either name.
+  const deletions = new Map<string, GitPanelChangedFile>()
+  const additions = new Map<string, GitPanelChangedFile>()
+  for (const entry of entries) {
+    if (entry.xy[0] === "D") deletions.set(entry.path, entry)
+    if (entry.xy[0] === "A") additions.set(entry.path, entry)
   }
-  return Array.from(new Set(byPath.values()))
+  if (!deletions.size || !additions.size) return entries
+  const trackedStatus = await runGit(
+    worktreePath, ["status", "--porcelain", "--untracked-files=no", "-z", "--", "."],
+    { silent: true, timeoutMs: 15_000 }
+  )
+  const selected = new Set(entries)
+  for (const rename of parsePorcelainPathEntries(trackedStatus)) {
+    if (rename.xy[0] !== "R" || !rename.previousPath) continue
+    const source = deletions.get(rename.previousPath)
+    const destination = additions.get(rename.path)
+    if (!source || !destination) continue
+    selected.delete(source)
+    selected.delete(destination)
+    selected.add(rename)
+  }
+  return [...selected]
 }
 
 function changedEntryMatchesPathspec(entry: GitPanelChangedFile, pathspec: string): boolean {
   const normalizedPathspec = normalizeGitRelativePath(pathspec)
   if (!normalizedPathspec) return false
   if (normalizedPathspec === ".") return true
-  const entryPaths = [entry.path, entry.previousPath]
-    .map((entryPath) => normalizeGitRelativePath(entryPath || ""))
-    .filter(Boolean)
+  const entryPaths = getGitPanelFileOperationPaths(entry).map(normalizeGitRelativePath)
   return entryPaths.some(
     (entryPath) =>
       entryPath === normalizedPathspec || entryPath.startsWith(`${normalizedPathspec}/`)
   )
 }
 
-function mergeChangedEntries(
-  first: GitPanelChangedFile[],
-  second: GitPanelChangedFile[]
-): GitPanelChangedFile[] {
+function uniqueChangedEntries(entries: GitPanelChangedFile[]): GitPanelChangedFile[] {
   const byKey = new Map<string, GitPanelChangedFile>()
-  for (const entry of [...first, ...second]) {
+  for (const entry of entries) {
     byKey.set(
       [
         normalizeGitRelativePath(entry.path),
@@ -1059,20 +1085,6 @@ async function restorePathsToHead(
   if (options?.threadId) logGitTimestamp(options.threadId, "进入 checkout fallback 完成")
 }
 
-async function resetPathsFromIndex(
-  worktreePath: string,
-  targetPaths: string[],
-  options?: { skipNormalize?: boolean }
-): Promise<void> {
-  const paths = options?.skipNormalize
-    ? normalizeGitPathspecList(targetPaths)
-    : await normalizeExecutablePathspecs(worktreePath, targetPaths)
-  if (paths.length === 0) return
-  await runGitWithChunkedLiteralPathspecs(worktreePath, ["reset", "HEAD"], paths, {
-    silent: true
-  }).catch(() => {})
-}
-
 async function runWithConcurrency<T>(
   items: T[],
   limit: number,
@@ -1123,7 +1135,7 @@ async function cleanUntrackedPaths(
       remainingPaths,
       GIT_PANEL_REJECT_FS_CONCURRENCY,
       async (targetPath) => {
-        await rm(path.join(worktreePath, targetPath), { force: true, recursive: true })
+        await rm(path.join(worktreePath, targetPath), { force: true })
       }
     )
   } catch (error) {
@@ -1144,7 +1156,9 @@ async function cleanUntrackedPaths(
   }
 }
 
-async function assertRejectPathSafe(worktreePath: string, relPath: string): Promise<void> {
+async function assertRejectPathSafe(
+  worktreePath: string, relPath: string, options?: { fileOnly: boolean }
+): Promise<void> {
   if (normalizeGitRelativePath(relPath) === ".") {
     const current = await lstat(worktreePath).catch(() => null)
     if (current?.isSymbolicLink()) {
@@ -1156,27 +1170,47 @@ async function assertRejectPathSafe(worktreePath: string, relPath: string): Prom
   const targetPath = resolveWorktreeRelativeCandidate(worktreePath, relPath)
   if (!targetPath) throw new Error(`非法文件路径：${relPath}`)
   const absPath = path.join(worktreePath, targetPath)
-  const current = await lstat(absPath).catch(() => null)
+  const current = await lstat(absPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  if (options?.fileOnly && current?.isDirectory()) {
+    throw new Error(`文件位置已有目录，请先移开目录再回退：${targetPath}`)
+  }
   if (current?.isSymbolicLink()) {
     throw new Error(`不能回退符号链接文件：${targetPath}`)
   }
 }
 
-function buildRejectPlan(entries: GitPanelChangedFile[]): {
+interface GitPanelRejectPlan {
   restoreTargets: string[]
   cleanTargets: string[]
   touchedTargets: string[]
-} {
+}
+
+async function buildRejectPlan(
+  gitRoot: string,
+  entries: GitPanelChangedFile[]
+): Promise<GitPanelRejectPlan> {
   const restoreTargets = new Set<string>()
   const cleanTargets = new Set<string>()
   const touchedTargets = new Set<string>()
+  const conflictPaths = entries
+    .filter((entry) => isGitPanelConflictXY(entry.xy))
+    .map((entry) => entry.path)
+  const trackedConflicts = await getHeadBlobPaths(gitRoot, "HEAD", conflictPaths)
 
   for (const entry of entries) {
     const currentPath = normalizeGitRelativePath(entry.path)
     const previousPath = entry.previousPath ? normalizeGitRelativePath(entry.previousPath) : ""
     if (!currentPath) continue
-    touchedTargets.add(currentPath)
-    if (previousPath) touchedTargets.add(previousPath)
+    for (const path of getGitPanelFileOperationPaths(entry)) touchedTargets.add(path)
+
+    if (isGitPanelConflictXY(entry.xy)) {
+      const targets = trackedConflicts.has(currentPath) ? restoreTargets : cleanTargets
+      targets.add(currentPath)
+      continue
+    }
 
     if (entry.status === "renamed") {
       if (previousPath) restoreTargets.add(previousPath)
@@ -1184,7 +1218,11 @@ function buildRejectPlan(entries: GitPanelChangedFile[]): {
       continue
     }
 
-    if (entry.status === "added" || entry.status === "untracked" || entry.status === "copied") {
+    // A staged addition has no HEAD version, including AD when its working file is gone.
+    if (
+      entry.xy[0] === "A" || entry.status === "added" ||
+      entry.status === "untracked" || entry.status === "copied"
+    ) {
       cleanTargets.add(currentPath)
       continue
     }
@@ -1194,7 +1232,9 @@ function buildRejectPlan(entries: GitPanelChangedFile[]): {
 
   return {
     restoreTargets: Array.from(restoreTargets),
-    cleanTargets: Array.from(cleanTargets),
+    // A staged deletion and its untracked replacement have the same path.
+    // Restoring its HEAD version must also remove it from the cleanup list.
+    cleanTargets: Array.from(cleanTargets).filter((path) => !restoreTargets.has(path)),
     touchedTargets: Array.from(touchedTargets)
   }
 }
@@ -1311,34 +1351,17 @@ async function resolvePanelWriteTarget(
 
 async function buildAuthorizedRejectPlan(
   target: PanelWriteTarget, entries: GitPanelChangedFile[], files: string[]
-): Promise<ReturnType<typeof buildRejectPlan>> {
+): Promise<GitPanelRejectPlan> {
   const selected = new Set(files.map((file) =>
     path.relative(target.gitRoot, path.join(target.worktreePath, file)).split(path.sep).join("/")
   ))
-  const touchedTargets = [...new Set(entries.flatMap((entry) =>
-    entry.status === "renamed" && entry.previousPath ? [entry.previousPath, entry.path] : [entry.path]
-  ))]
+  const touchedTargets = [...new Set(entries.flatMap(getGitPanelFileOperationPaths))]
   if (touchedTargets.some((file) => !selected.has(file))) {
     throw new Error("回退范围已变化，请刷新后重新确认")
   }
   // A staged deletion and an untracked replacement can name the very same file.
   // HEAD determines whether discard must restore that file or remove it.
-  const tracked = new Set<string>()
-  if (target.head) {
-    const chunks = await runGitWithChunkedLiteralPathspecs(
-      target.gitRoot, ["ls-tree", "-z", target.head], touchedTargets, { silent: true }
-    )
-    for (const chunk of chunks) {
-      for (const entry of chunk.split("\0")) {
-        if (!entry) continue
-        const tab = entry.indexOf("\t")
-        if (tab < 0 || !entry.slice(0, tab).includes(" blob ")) {
-          throw new Error("请选择可逐个回退的文件")
-        }
-        tracked.add(entry.slice(tab + 1))
-      }
-    }
-  }
+  const tracked = await getHeadBlobPaths(target.gitRoot, target.head, touchedTargets)
   return {
     restoreTargets: touchedTargets.filter((file) => tracked.has(file)),
     cleanTargets: touchedTargets.filter((file) => !tracked.has(file)),
@@ -1346,11 +1369,58 @@ async function buildAuthorizedRejectPlan(
   }
 }
 
-// These paths are new to HEAD (including rename destinations). Unstage each
-// literal entry before removing its file, including in an unborn repository.
-async function discardAuthorizedNewFiles(root: string, files: string[]): Promise<void> {
-  if (!files.length) return
+async function getHeadBlobPaths(
+  gitRoot: string, head: string | undefined, paths: string[]
+): Promise<Set<string>> {
+  const tracked = new Set<string>()
+  if (!head || !paths.length) return tracked
+  const chunks = await runGitWithChunkedLiteralPathspecs(
+    gitRoot, ["ls-tree", "-z", head], paths, { silent: true }
+  )
+  for (const chunk of chunks) {
+    for (const entry of chunk.split("\0")) {
+      if (!entry) continue
+      const tab = entry.indexOf("\t")
+      if (tab < 0 || !entry.slice(0, tab).includes(" blob ")) {
+        throw new Error("请选择可逐个回退的文件")
+      }
+      tracked.add(entry.slice(tab + 1))
+    }
+  }
+  return tracked
+}
+
+// These paths are new to HEAD (including rename destinations). Unstage them before
+// deleting any file. This also works on an unborn branch and propagates index lock failures.
+async function unstageNewPaths(root: string, files: string[]): Promise<void> {
   await runGitWithChunkedLiteralPathspecs(root, ["rm", "--cached", "-f", "--ignore-unmatch"], files)
+}
+
+async function findCaseRenameDestinations(root: string, plan: GitPanelRejectPlan): Promise<string[]> {
+  const restored = new Map(plan.restoreTargets.map(file => [file.toLowerCase(), file]))
+  const candidates: string[] = []
+  for (const file of plan.cleanTargets) {
+    const original = restored.get(file.toLowerCase())
+    if (!original || original === file) continue
+    const fromDir = path.dirname(original)
+    const toDir = path.dirname(file)
+    if (fromDir !== toDir) {
+      const dirs = await Promise.all([fromDir, toDir].map(async dir =>
+        lstat(path.join(root, dir), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null
+          throw error
+        })
+      ))
+      if (dirs[0] && dirs[1] && dirs[0].dev === dirs[1].dev && dirs[0].ino === dirs[1].ino) {
+        throw new Error("父目录也发生了大小写改名，请先恢复目录名再回退文件")
+      }
+    }
+    candidates.push(file)
+  }
+  return candidates
+}
+
+async function discardAuthorizedNewFiles(root: string, files: string[]): Promise<void> {
   await runWithConcurrency(files, GIT_PANEL_REJECT_FS_CONCURRENCY, async (file) => {
     await assertExactRejectTarget(root, file)
     try {
@@ -1364,7 +1434,7 @@ async function discardAuthorizedNewFiles(root: string, files: string[]): Promise
 async function rejectWorktreePaths(params: {
   threadId: string
   filePaths?: string[]
-  options?: GitPanelOperationOptions
+  options?: GitPanelRejectOptions
   event: IpcMainInvokeEvent
   access?: ExternalPanelAccess
 }): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> {
@@ -1393,12 +1463,13 @@ async function rejectWorktreePaths(params: {
     const worktreePath = target.worktreePath
     const gitRoot = target.gitRoot
     const external = options?.panelRepository === true
-    if (external) assertExactPanelFiles(worktreePath, filePaths)
+    const exactPaths = external || options?.repositoryRelativePaths === true
+    if (exactPaths) assertExactPanelFiles(worktreePath, filePaths)
     releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
     const explicitSelections = hasExplicitSelection
       ? (filePaths || [])
           .map((rawPath) => {
-            if (external) return { rawPath, primaryPath: rawPath, basenameFallbackPath: null }
+            if (exactPaths) return { rawPath, primaryPath: rawPath, basenameFallbackPath: null }
             const primaryPath = explicitPathToWorktreeRelativePath(
               workspacePath,
               worktreePath,
@@ -1434,7 +1505,7 @@ async function rejectWorktreePaths(params: {
     )
 
     for (const targetPath of targetPaths) {
-      await assertRejectPathSafe(worktreePath, targetPath)
+      await assertRejectPathSafe(worktreePath, targetPath, { fileOnly: exactPaths })
       if (external) await assertExactRejectTarget(worktreePath, targetPath)
     }
 
@@ -1462,7 +1533,7 @@ async function rejectWorktreePaths(params: {
         }
         const fallbackEntries = await runStatusPorcelainForPathspecs(worktreePath, fallbackTargets)
         if (fallbackEntries.length > 0) {
-          changedEntries = mergeChangedEntries(changedEntries, fallbackEntries)
+          changedEntries = uniqueChangedEntries([...changedEntries, ...fallbackEntries])
           targetPaths = normalizeGitPathspecList([...targetPaths, ...fallbackTargets])
           logGitStep(
             threadId,
@@ -1484,7 +1555,7 @@ async function rejectWorktreePaths(params: {
 
     const plan = external
       ? await buildAuthorizedRejectPlan(target, changedEntries, targetPaths)
-      : buildRejectPlan(changedEntries)
+      : await buildRejectPlan(gitRoot, changedEntries)
     logGitStep(
       threadId,
       "reject_all",
@@ -1492,7 +1563,21 @@ async function rejectWorktreePaths(params: {
     )
     logGitTimestamp(threadId, "安全检查开始")
     for (const targetPath of [...plan.restoreTargets, ...plan.cleanTargets]) {
-      await assertRejectPathSafe(gitRoot, targetPath)
+      await assertRejectPathSafe(gitRoot, targetPath, { fileOnly: true })
+    }
+    const caseRenames = await findCaseRenameDestinations(gitRoot, plan)
+    const renameSources = changedEntries.flatMap(entry =>
+      entry.status === "renamed" && entry.previousPath ? [entry.previousPath] : []
+    )
+    if (renameSources.length) {
+      // A path expanded from a rename may have been reused since the user opened the panel.
+      // Include ignored files, while letting Git distinguish a case-only rename on Windows.
+      const untracked = await runGitWithChunkedLiteralPathspecs(
+        gitRoot, ["ls-files", "--others", "-z"], renameSources, { silent: true }
+      )
+      if (untracked.some(output => output.length > 0)) {
+        throw new Error("改名前的路径已有新文件，请先移开该文件或刷新后分别回退")
+      }
     }
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
@@ -1504,11 +1589,24 @@ async function rejectWorktreePaths(params: {
       `restore 完成：${plan.restoreTargets.length} 个文件，耗时 ${formatDurationMs(restoreStartedAt)}`
     )
     const cleanStartedAt = Date.now()
+    await unstageNewPaths(gitRoot, plan.cleanTargets)
+    let filesToDelete = plan.cleanTargets
+    if (caseRenames.length) {
+      // On a case-insensitive volume the restored name and the cleanup name can
+      // refer to one file. Only delete the latter if Git sees that exact directory
+      // entry as untracked after restoring HEAD and removing the destination index entry.
+      const result = await runGitWithChunkedLiteralPathspecs(
+        gitRoot, ["-c", "core.ignorecase=false", "ls-files", "--others", "-z"], caseRenames,
+        { silent: true }
+      )
+      const untracked = new Set(result.flatMap(chunk => chunk.split("\0")))
+      const candidates = new Set(caseRenames)
+      filesToDelete = filesToDelete.filter(file => !candidates.has(file) || untracked.has(file))
+    }
     if (external) {
-      await discardAuthorizedNewFiles(gitRoot, plan.cleanTargets)
+      await discardAuthorizedNewFiles(gitRoot, filesToDelete)
     } else {
-      await resetPathsFromIndex(gitRoot, plan.cleanTargets, { skipNormalize: true })
-      await cleanUntrackedPaths(gitRoot, plan.cleanTargets, { skipNormalize: true })
+      await cleanUntrackedPaths(gitRoot, filesToDelete, { skipNormalize: true })
     }
     logGitStep(
       threadId,
@@ -1547,7 +1645,8 @@ async function rejectWorktreePaths(params: {
     }
 
     logGitStep(threadId, "reject_all", `回退总耗时 ${formatDurationMs(startedAt)}`)
-    return { success: true, revertedFileCount: changedEntries.length }
+    const revertedFileCount = new Set(changedEntries.map((entry) => entry.path)).size
+    return { success: true, revertedFileCount }
   } finally {
     releaseWrite?.()
     preparation.dispose()
@@ -1838,7 +1937,7 @@ export function registerGitPanelHandlers(ipcMain: IpcMain, access?: ExternalPane
         threadId,
         filePaths,
         options
-      }: { threadId: string; filePaths?: string[]; options?: GitPanelOperationOptions }
+      }: { threadId: string; filePaths?: string[]; options?: GitPanelRejectOptions }
     ) => {
       try {
         logGitStep(threadId, "reject_all", `开始回退，选择文件数：${filePaths?.length ?? "全部"}`)

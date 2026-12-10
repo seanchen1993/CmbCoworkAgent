@@ -7,19 +7,27 @@ export function GitPanelRepositoryPicker({
   repositories,
   selected,
   onSelect,
-  onOpen
+  onOpen,
+  onSelectAll,
+  allSelected = false
 }: {
   repositories: GitPanelRepository[]
   selected: GitPanelRepository | null
   onSelect: (repository: GitPanelRepository | null) => void
   onOpen: () => void
+  onSelectAll?: () => void
+  allSelected?: boolean
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const select = (repository: GitPanelRepository | null) => {
     setOpen(false)
     onSelect(repository)
   }
-  const label = selected?.path ?? "全部仓库"
+  const workspaceOnly =
+    Boolean(onSelectAll) && repositories.filter((repo) => repo.source === "workspace").length > 1
+  const label = allSelected
+    ? "全部仓库"
+    : (selected?.path ?? (workspaceOnly ? "全部仓库（工作区）" : "全部仓库"))
   return (
     <Popover
       open={open}
@@ -42,14 +50,31 @@ export function GitPanelRepositoryPicker({
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[min(440px,calc(100vw_-_2rem))] p-1">
         <div className="max-h-72 overflow-y-auto">
-          {repositories.filter((repository) => repository.source === "workspace").length > 1 && (
+          <button
+            type="button"
+            aria-pressed={allSelected || (!selected && !workspaceOnly)}
+            onClick={() => {
+              setOpen(false)
+              if (onSelectAll) onSelectAll()
+              else onSelect(null)
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-muted/50"
+          >
+            <span className="w-4">
+              {(allSelected || (!selected && !workspaceOnly)) && <Check className="size-4" />}
+            </span>
+            全部仓库
+          </button>
+          {workspaceOnly && (
             <button
               type="button"
-              aria-pressed={!selected}
+              aria-pressed={!allSelected && !selected}
               onClick={() => select(null)}
               className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-muted/50"
             >
-              <span className="w-4">{!selected && <Check className="size-4" />}</span>
+              <span className="w-4">
+                {!allSelected && !selected && <Check className="size-4" />}
+              </span>
               全部仓库（工作区）
             </button>
           )}
@@ -58,12 +83,12 @@ export function GitPanelRepositoryPicker({
               key={repository.path}
               title={repository.path}
               type="button"
-              aria-pressed={selected?.path === repository.path}
+              aria-pressed={!allSelected && selected?.path === repository.path}
               onClick={() => select(repository)}
               className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-muted/50"
             >
               <span className="w-4 shrink-0">
-                {selected?.path === repository.path && <Check className="size-4" />}
+                {!allSelected && selected?.path === repository.path && <Check className="size-4" />}
               </span>
               <span className="min-w-0">
                 <span className="block break-all font-mono">{repository.path}</span>
