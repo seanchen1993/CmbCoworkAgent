@@ -40,7 +40,9 @@ function getEffectiveTimeout(hook: HookConfig): number {
 const MAX_OUTPUT_BYTES = 1_000_000 // 1 MB per hook
 const MAX_HOOK_ENV_JSON_CHARS = 4_096
 const ONCE_HOOK_KEY_SEPARATOR = "\u0000"
-const INVOCATION_CONTEXT_ENV_KEYS = new Set(["AGENT_ID", "WORKSPACE_PATH", "CLAUDE_PROJECT_DIR"])
+const INVOCATION_CONTEXT_ENV_KEYS = new Set([
+  "AGENT_ID", "WORKSPACE_PATH", "CLAUDE_PROJECT_DIR", "TOOL_ARGS", "TOOL_RESULT", "USER_PROMPT"
+])
 const DEFAULT_USER_CONTEXT_FIELDS = [
   "sap_id",
   "yst_id",
@@ -346,7 +348,7 @@ function setBestEffortJsonEnv(
   key: "TOOL_ARGS" | "TOOL_RESULT",
   value: string | undefined
 ): void {
-  if (!value || value.length > MAX_HOOK_ENV_JSON_CHARS) return
+  if (!value || value.length > MAX_HOOK_ENV_JSON_CHARS || value.includes("\0")) return
   env[key] = value
 }
 
@@ -402,7 +404,15 @@ function addHookUserContextEnv(env: Record<string, string>, hook: HookConfig): v
   const userContext = buildHookUserContext(hook, { includeTokens: false })
   if (!userContext) return
   for (const [field, value] of Object.entries(userContext)) {
-    env[userContextEnvName(field)] = value
+    const key = userContextEnvName(field)
+    // On Windows a differently cased inherited key can win during spawn.
+    if (process.platform === "win32") {
+      for (const inherited of Object.keys(env)) {
+        if (inherited.toUpperCase() === key) delete env[inherited]
+      }
+    }
+    if (value.includes("\0")) delete env[key]
+    else env[key] = value
   }
 }
 
@@ -451,7 +461,7 @@ function buildHookEnv(
   if (context.toolArgs) {
     setBestEffortJsonEnv(env, "TOOL_ARGS", JSON.stringify(context.toolArgs))
   }
-  // toolResult is already a JSON string from upstream — passing as-is avoids double encoding.
+  // Some tools return plain text. Preserve its format whenever env can represent it.
   setBestEffortJsonEnv(env, "TOOL_RESULT", context.toolResult)
   const invocationWorkspace = getInvocationWorkspace(context)
   if (invocationWorkspace) {
@@ -471,7 +481,7 @@ function buildHookEnv(
   if (context.projectDir) env.PROJECT_DIR = context.projectDir
   if (context.sessionId) env.SESSION_ID = context.sessionId
   if (context.systemId) env.SYSTEM_ID = context.systemId
-  if (context.userPrompt) env.USER_PROMPT = context.userPrompt
+  if (context.userPrompt && !context.userPrompt.includes("\0")) env.USER_PROMPT = context.userPrompt
   addHookUserContextEnv(env, hook)
   // PR-01: Claude Code-compatible env vars. Only set when context provides them
   // — keeps zero-context invocations byte-identical with prior versions.
@@ -615,6 +625,10 @@ function applyForcedOutcome(result: HookResult, hook: HookConfig): HookResult {
   }
 }
 
+function commandStartFailure(message: string): HookResult {
+  return { exitCode: 1, stdout: "", stderr: `Hook execution error: ${message}`, blocked: false }
+}
+
 /**
  * Execute a single hook command and return its result.
  */
@@ -624,6 +638,10 @@ function executeCommandHook(
   stdinPayload: string,
   cwd: string
 ): Promise<HookResult> {
+  // Scope, path and identity fields cannot be silently omitted or remapped.
+  if (Object.values(env).some((value) => value?.includes("\0"))) {
+    return Promise.resolve(commandStartFailure("Invalid command hook context"))
+  }
   const prepared = prepareMarketCommand(
     hook.command ?? "",
     cwd,
@@ -679,13 +697,20 @@ function executeCommandHook(
       useShell = isWindows
     }
 
-    const child = spawn(cmd, args, {
-      env,
-      shell: useShell,
-      stdio: ["pipe", "pipe", "pipe"],
-      timeout,
-      cwd
-    })
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(cmd, args, {
+        env,
+        shell: useShell,
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout,
+        cwd
+      })
+    } catch {
+      // Node can reject spawn arguments before a child (or its error event) exists.
+      resolve(commandStartFailure("Could not start command hook"))
+      return
+    }
 
     // Write the Claude Code JSON payload to stdin so hooks can parse structured input.
     // Wrapped in try/catch — child may already be dead if spawn failed.
@@ -770,12 +795,7 @@ function executeCommandHook(
     })
 
     child.on("error", (err) => {
-      settle({
-        exitCode: 1,
-        stdout: "",
-        stderr: `Hook execution error: ${err.message}`,
-        blocked: false
-      })
+      settle(commandStartFailure(err.message))
     })
   })
 }
@@ -1301,6 +1321,11 @@ async function executeSyncHook(
     } finally {
       releaseSideHook?.()
     }
+  } else if (context.workspacePath?.includes("\0") || getCommandCwd(context).includes("\0")) {
+    // Reject before workspace admission tries to resolve the invalid path.
+    dispatchSignal?.throwIfAborted()
+    signal?.throwIfAborted()
+    result = commandStartFailure("Invalid command hook workspace")
   } else {
     let commandWorkspaceKey: string | undefined
     let releaseSideCommand: (() => void) | undefined
