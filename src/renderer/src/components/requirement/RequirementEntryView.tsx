@@ -1,5 +1,5 @@
 import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import { NewRequirementDialog } from "./NewRequirementDialog"
 import type { UploadSource } from "./NewRequirementDialog"
@@ -63,7 +63,7 @@ import {
 import {
   leanstarRequirementsApi,
   type ProductRequirement,
-  type NamespaceTreeNode,
+  type KanbanTroopNode,
   type RichComponent
 } from "@/api/leanstar-requirements"
 import {
@@ -207,6 +207,15 @@ function fromRequirementSpaceItem(
   }
 }
 
+function leafTroops(roots: KanbanTroopNode[]): KanbanTroopNode[] {
+  const visit = (nodes: KanbanTroopNode[]): KanbanTroopNode[] =>
+    nodes.flatMap((node) => {
+      const children = node.subOrganizationWithSpaces ?? []
+      return children.length ? visit(children) : node.deptCode ? [node] : []
+    })
+  return roots.flatMap((root) => visit(root.subOrganizationWithSpaces ?? []))
+}
+
 export function RequirementEntryView({
   onListVisibilityChange
 }: {
@@ -250,7 +259,8 @@ export function RequirementEntryView({
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
   const spaceTreeAttemptRef = useRef(false)
-  const [spaceNamespaces, setSpaceNamespaces] = useState<NamespaceTreeNode[]>([])
+  const [spaceOrganizationTree, setSpaceOrganizationTree] = useState<KanbanTroopNode[]>([])
+  const spaceNamespaces = useMemo(() => leafTroops(spaceOrganizationTree), [spaceOrganizationTree])
   const [selectedSpaceOrgId, setSelectedSpaceOrgId] = useState("")
   const [spaceTreeLoading, setSpaceTreeLoading] = useState(false)
 
@@ -285,7 +295,9 @@ export function RequirementEntryView({
   const [systemChangeTarget, setSystemChangeTarget] = useState<RequirementRecord | null>(null)
   const systemChangeSavingRef = useRef(false)
   const [draftSystemId, setDraftSystemId] = useState<string | null>(null)
-  const [draftDomainSelection, setDraftDomainSelection] = useState<RequirementDomainSelection | undefined>()
+  const [draftDomainSelection, setDraftDomainSelection] = useState<
+    RequirementDomainSelection | undefined
+  >()
   const [requirementDialogOpen, setRequirementDialogOpen] = useState(false)
   const [quickStartDialogOpen, setQuickStartDialogOpen] = useState(false)
   const [pendingDevelopmentRequirement, setPendingDevelopmentRequirement] =
@@ -434,26 +446,18 @@ export function RequirementEntryView({
     let cancelled = false
     setSpaceTreeLoading(true)
     void leanstarRequirementsApi
-      .getNamespaceTree(currentUser?.id === "current-user" ? "" : currentUser?.id)
+      .getKanbanTroops(currentUser?.id === "current-user" ? "" : currentUser?.id)
       .then((tree) => {
         if (cancelled) return
-        const accessible: NamespaceTreeNode[] = []
-        const visit = (nodes: NamespaceTreeNode[]): void => {
-          for (const node of nodes) {
-            if (node.accessible && node.devopsOrgId) accessible.push(node)
-            visit(node.children ?? [])
-          }
-        }
-        for (const root of tree.namespaceTreeList ?? []) visit(root.children ?? [])
-        setSpaceNamespaces(accessible)
+        const roots = tree.kanbanUserOrgList ?? []
+        const accessible = leafTroops(roots)
+        setSpaceOrganizationTree(roots)
         setSelectedSpaceOrgId((current) =>
-          accessible.some((node) => node.devopsOrgId === current)
+          accessible.some((node) => node.deptCode === current)
             ? current
             : ((
-                accessible.find(
-                  (node) => (node.originOrgId ?? node.devopsOrgId) === currentUserOriginOrgId
-                ) ?? accessible[0]
-              )?.devopsOrgId ?? "")
+                accessible.find((node) => node.deptCode === currentUserOriginOrgId) ?? accessible[0]
+              )?.deptCode ?? "")
         )
       })
       .catch((error: unknown) => {
@@ -487,11 +491,9 @@ export function RequirementEntryView({
     )
       return
     requirementSpaceLoadedRef.current = true
-    const selectedNamespace = spaceNamespaces.find(
-      (node) => node.devopsOrgId === selectedSpaceOrgId
-    )
-    const implementGroupDevopsOrgId = selectedNamespace?.devopsOrgId ?? ""
-    const spaceOrgName = selectedNamespace?.pathName.split("/").pop() || currentUserOrgName
+    const selectedNamespace = spaceNamespaces.find((node) => node.deptCode === selectedSpaceOrgId)
+    const implementGroupDevopsOrgId = selectedNamespace?.deptCode ?? ""
+    const spaceOrgName = selectedNamespace?.name || currentUserOrgName
     if (!implementGroupDevopsOrgId) {
       requirementSpaceLoadedRef.current = false
       return
@@ -576,9 +578,10 @@ export function RequirementEntryView({
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
     const selected = getSelectedRequirementSystem(selectedSystemId)
-    const domainSelection = selected?.category === "数字产品"
-      ? getRequirementSettings().domainHistory?.find((item) => item.domain.id === selected.id)
-      : undefined
+    const domainSelection =
+      selected?.category === "数字产品"
+        ? getRequirementSettings().domainHistory?.find((item) => item.domain.id === selected.id)
+        : undefined
     setDraftDomainSelection(domainSelection)
     if (selected && (selected.category !== "数字产品" || domainSelection)) {
       setDraftSystemId(selected.id)
@@ -1122,7 +1125,11 @@ export function RequirementEntryView({
       const system = getSelectedRequirementSystem(systemId)
       if (!system) throw new Error("选择的系统不存在")
       const systemName = getRequirementSystemName(systemId)
-      const result = await window.api.requirements.updateSystem({ reqId: requirement.id, systemId, domainSelection })
+      const result = await window.api.requirements.updateSystem({
+        reqId: requirement.id,
+        systemId,
+        domainSelection
+      })
       if (!result.success || !result.requirement) {
         throw new Error(result.error || "更换需求系统失败")
       }
@@ -1173,10 +1180,11 @@ export function RequirementEntryView({
             setRequirementSpacePage(0)
             setRequirementSpaceKeywords(keywords)
           }}
-          spaceOrgLocked={spaceNamespaces.some(
-            (node) => (node.originOrgId ?? node.devopsOrgId) === currentUserOriginOrgId
-          )}
+          spaceOrgLocked={
+            spaceNamespaces.length === 1 && spaceNamespaces[0].deptCode === currentUserOriginOrgId
+          }
           spaceNamespaces={spaceNamespaces}
+          spaceOrganizationTree={spaceOrganizationTree}
           selectedSpaceOrgId={selectedSpaceOrgId}
           onSelectSpaceOrgId={(id) => {
             requirementSpaceLoadedRef.current = false
@@ -1341,8 +1349,8 @@ export function RequirementEntryView({
           initialSystemId={systemChangeTarget.systemId}
           onCancel={() => setSystemChangeTarget(null)}
           onConfirm={(systemId, domainSelection) => {
-            void changeRequirementSystem(systemChangeTarget, systemId, domainSelection).catch((error) =>
-              toast.error(error instanceof Error ? error.message : "更换需求系统失败")
+            void changeRequirementSystem(systemChangeTarget, systemId, domainSelection).catch(
+              (error) => toast.error(error instanceof Error ? error.message : "更换需求系统失败")
             )
           }}
           title="更换系统"

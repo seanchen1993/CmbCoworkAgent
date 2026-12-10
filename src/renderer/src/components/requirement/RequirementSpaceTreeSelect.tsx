@@ -1,106 +1,106 @@
 import { useState } from "react"
-import { Check, ChevronDown, Search } from "lucide-react"
+import { Check, ChevronDown, Layers3 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import type { NamespaceTreeNode } from "@/api/leanstar-requirements"
-
-function spaceOptionParts(node: NamespaceTreeNode): { name: string; orgPath: string } {
-  const segments = node.pathName.split("/").filter(Boolean)
-  return { name: segments.pop() || node.devopsOrgId, orgPath: segments.join("/") }
-}
+import type { KanbanTroopNode } from "@/api/leanstar-requirements"
 
 export function RequirementSpaceTreeSelect({
   namespaces,
+  organizationTree,
   selectedOrgId,
   loading,
   onSelect
 }: {
-  namespaces: NamespaceTreeNode[]
+  namespaces: KanbanTroopNode[]
+  organizationTree: KanbanTroopNode[]
   selectedOrgId: string
   loading: boolean
   onSelect: (id: string) => void
 }): React.JSX.Element {
-  const [spaceSelectOpen, setSpaceSelectOpen] = useState(false)
-  const [spaceQuery, setSpaceQuery] = useState("")
-  const selectedSpaceName = namespaces
-    .find((node) => node.devopsOrgId === selectedOrgId)
-    ?.pathName.split("/")
-    .pop()
-  const filteredSpaceNamespaces = namespaces.filter((node) =>
-    node.pathName.toLocaleLowerCase().includes(spaceQuery.trim().toLocaleLowerCase())
-  )
+  const [open, setOpen] = useState(false)
+  const selected = namespaces.find((node) => node.deptCode === selectedOrgId)
+
+  const renderNodes = (nodes: KanbanTroopNode[], depth: number): React.JSX.Element[] =>
+    nodes.map((node) => {
+      const children = node.subOrganizationWithSpaces ?? []
+      const isLeaf = children.length === 0
+      return isLeaf ? (
+        <button
+          key={node.deptCode}
+          type="button"
+          role="treeitem"
+          aria-level={depth + 1}
+          aria-selected={selectedOrgId === node.deptCode}
+          title={`${node.name}（${node.pathName}）`}
+          onClick={() => {
+            onSelect(node.deptCode)
+            setOpen(false)
+          }}
+          className={`group flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs outline-none transition-colors ${selectedOrgId === node.deptCode ? "bg-primary/10 text-foreground hover:bg-primary/15 focus:bg-primary/15" : "text-foreground hover:bg-muted focus:bg-muted"}`}
+        >
+          <span className="flex min-w-0 items-start gap-2">
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${selectedOrgId === node.deptCode ? "bg-primary" : "bg-muted-foreground/40"}`}
+            />
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className="truncate font-medium">{node.name}</span>
+              <span
+                className={`truncate text-[10px] ${selectedOrgId === node.deptCode ? "text-foreground/70" : "text-muted-foreground"}`}
+              >
+                （{node.pathName}）
+              </span>
+            </span>
+          </span>
+          {selectedOrgId === node.deptCode && <Check className="size-3.5 shrink-0 text-primary" />}
+        </button>
+      ) : (
+        <div key={node.deptCode} role="treeitem" aria-level={depth + 1} aria-expanded="true">
+          <div
+            className={`flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium ${depth === 0 ? "bg-muted/60 text-foreground" : "text-muted-foreground"}`}
+          >
+            <ChevronDown className="size-3 shrink-0 opacity-60" />
+            <span className="truncate" title={node.pathName}>
+              {node.name}
+            </span>
+          </div>
+          <div role="group" className="ml-3.5 border-l border-border/70 pl-2">
+            {renderNodes(children, depth + 1)}
+          </div>
+        </div>
+      )
+    })
+
   return (
-    <Popover
-      open={spaceSelectOpen}
-      onOpenChange={(open) => {
-        setSpaceSelectOpen(open)
-        if (!open) setSpaceQuery("")
-      }}
-    >
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
           role="combobox"
-          aria-expanded={spaceSelectOpen}
-          aria-controls="requirement-space-options"
+          aria-expanded={open}
+          aria-controls="requirement-space-tree"
           aria-label="需求列表空间筛选"
           disabled={!namespaces.length}
-          className="flex h-8 w-[180px] items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium shadow-none transition-colors hover:border-primary focus:border-primary focus:outline-none disabled:opacity-50"
+          className="flex h-8 w-[200px] items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium transition-colors hover:border-primary focus:border-primary focus:outline-none disabled:opacity-50"
         >
-          <span className="min-w-0 flex-1 truncate text-left" title={selectedSpaceName}>
-            {selectedSpaceName || (loading ? "加载空间中..." : "暂无可访问空间")}
+          <Layers3 className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate text-left" title={selected?.pathName}>
+            {selected?.name || (loading ? "加载空间中..." : "暂无可访问空间")}
           </span>
           <ChevronDown className="size-3.5 shrink-0 opacity-50" />
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-[360px] p-1.5">
-        <div className="relative mb-1.5">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input
-            autoFocus
-            type="search"
-            value={spaceQuery}
-            onChange={(event) => setSpaceQuery(event.target.value)}
-            placeholder="搜索空间"
-            aria-label="搜索需求空间"
-            className="h-8 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:border-primary"
-          />
+      <PopoverContent align="start" className="w-[360px] p-2 shadow-lg">
+        <div className="border-b border-border px-2 pb-2.5 pt-1">
+          <div className="text-xs font-semibold text-foreground">选择组织</div>
+          <div className="mt-0.5 text-[11px] text-muted-foreground">仅可选择最末级的组</div>
         </div>
-        <div id="requirement-space-options" role="listbox" className="max-h-64 overflow-y-auto">
-          {filteredSpaceNamespaces.map((node) => {
-            const { name, orgPath } = spaceOptionParts(node)
-            return (
-              <button
-                key={node.devopsOrgId}
-                type="button"
-                role="option"
-                aria-selected={selectedOrgId === node.devopsOrgId}
-                onClick={() => {
-                  onSelect(node.devopsOrgId)
-                  setSpaceSelectOpen(false)
-                  setSpaceQuery("")
-                }}
-                className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs outline-none hover:bg-accent focus:bg-accent"
-              >
-                <span
-                  className="flex min-w-0 flex-1 items-baseline"
-                  title={orgPath ? `${name}（${orgPath}）` : name}
-                >
-                  <span className="max-w-[45%] shrink-0 truncate font-medium">{name}</span>
-                  {orgPath && (
-                    <span className="min-w-0 truncate text-muted-foreground">（{orgPath}）</span>
-                  )}
-                </span>
-                {selectedOrgId === node.devopsOrgId ? (
-                  <Check className="size-3.5 shrink-0" />
-                ) : null}
-              </button>
-            )
-          })}
-          {filteredSpaceNamespaces.length === 0 && (
-            <div className="px-2 py-4 text-center text-xs text-muted-foreground">
-              没有匹配的空间
-            </div>
-          )}
+        <div
+          id="requirement-space-tree"
+          role="tree"
+          aria-label="需求空间组织"
+          aria-multiselectable="false"
+          className="mt-1 max-h-80 space-y-0.5 overflow-y-auto pr-1"
+        >
+          {renderNodes(organizationTree, 0)}
         </div>
       </PopoverContent>
     </Popover>

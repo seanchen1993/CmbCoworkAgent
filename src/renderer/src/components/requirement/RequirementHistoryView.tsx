@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
-import type { NamespaceTreeNode } from "@/api/leanstar-requirements"
+import type { KanbanTroopNode } from "@/api/leanstar-requirements"
 import { RequirementHistoryList } from "./RequirementHistoryList"
 import { RequirementSpaceList } from "./RequirementSpaceList"
 import { RequirementSpaceTreeSelect } from "./RequirementSpaceTreeSelect"
@@ -35,6 +35,7 @@ export function RequirementHistoryView({
   onSearchQueryChange,
   spaceOrgLocked,
   spaceNamespaces,
+  spaceOrganizationTree,
   selectedSpaceOrgId,
   onSelectSpaceOrgId,
   requirementSpaceTotal,
@@ -62,7 +63,8 @@ export function RequirementHistoryView({
   requirementSpaceError: string | null
   onSearchQueryChange: (keywords: string) => void
   spaceOrgLocked: boolean
-  spaceNamespaces: NamespaceTreeNode[]
+  spaceNamespaces: KanbanTroopNode[]
+  spaceOrganizationTree: KanbanTroopNode[]
   selectedSpaceOrgId: string
   onSelectSpaceOrgId: (id: string) => void
   requirementSpaceTotal: number
@@ -185,6 +187,7 @@ export function RequirementHistoryView({
               {sourceFilter === "space" && !spaceOrgLocked && (
                 <RequirementSpaceTreeSelect
                   namespaces={spaceNamespaces}
+                  organizationTree={spaceOrganizationTree}
                   selectedOrgId={selectedSpaceOrgId}
                   loading={requirementSpaceLoading}
                   onSelect={onSelectSpaceOrgId}

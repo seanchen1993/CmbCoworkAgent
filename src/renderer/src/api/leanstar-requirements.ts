@@ -5,6 +5,7 @@ import {
   REQUIREMENT_SPACE_MOCK_DETAIL,
   REQUIREMENT_SPACE_MOCK_DOCUMENT,
   REQUIREMENT_SPACE_MOCK_ENABLED,
+  REQUIREMENT_SPACE_MOCK_KANBAN_TREE,
   REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE,
   REQUIREMENT_SPACE_MOCK_ITEMS,
   getRequirementSpaceMockItem
@@ -122,6 +123,13 @@ export type NamespaceTreeNode = {
   children?: NamespaceTreeNode[]
 }
 
+export type KanbanTroopNode = {
+  name: string
+  pathName: string
+  deptCode: string
+  subOrganizationWithSpaces?: KanbanTroopNode[]
+}
+
 type PageResponse<T> = {
   content?: T[]
   total?: number
@@ -159,6 +167,14 @@ type MultimodalComponentResponse = {
 type NamespaceTreeResponse = {
   namespaceTreeList?: NamespaceTreeNode[]
 }
+
+type KanbanTroopsResponse = { kanbanUserOrgList?: KanbanTroopNode[] }
+
+const DELIVERY_PLANNING_BASE_URL =
+  import.meta.env.VITE_DELIVERY_PLANNING_BASE_URL?.trim().replace(/\/$/, "") || ""
+const KANBAN_TROOPS_PATH =
+  "/delivery-planning/leanstar-api/kanban/kanban/troops/hierarchic/v2?type=KANBAN"
+const KANBAN_TROOPS_CACHE_PREFIX = "leanstar:kanban-troops:v1:"
 
 const NAMESPACE_TREE_CACHE_PREFIX = "leanstar:namespace-tree:v1:"
 
@@ -205,15 +221,19 @@ async function getToken(): Promise<string> {
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = await getToken()
-  if (!LEANSTAR_GATEWAY_URL) throw new Error("未配置 Leanstar 网关地址")
-  const response = await fetch(`${LEANSTAR_GATEWAY_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      ...(init.headers || {})
+  if (!LEANSTAR_GATEWAY_URL && !path.startsWith("https://"))
+    throw new Error("未配置 Leanstar 网关地址")
+  const response = await fetch(
+    path.startsWith("https://") ? path : `${LEANSTAR_GATEWAY_URL}${path}`,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        ...(init.headers || {})
+      }
     }
-  })
+  )
 
   if (!response.ok) {
     const message = await response.text().catch(() => "")
@@ -240,6 +260,41 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
 }
 
 export const leanstarRequirementsApi = {
+  getKanbanTroops(userId = ""): Promise<KanbanTroopsResponse> {
+    if (REQUIREMENT_SPACE_MOCK_ENABLED) {
+      return Promise.resolve({ kanbanUserOrgList: REQUIREMENT_SPACE_MOCK_KANBAN_TREE })
+    }
+    if (!DELIVERY_PLANNING_BASE_URL) return Promise.reject(new Error("未配置交付规划服务地址"))
+    if (userId && typeof window !== "undefined") {
+      try {
+        const cached = window.localStorage.getItem(`${KANBAN_TROOPS_CACHE_PREFIX}${userId}`)
+        if (cached) {
+          const parsed = JSON.parse(cached) as KanbanTroopsResponse
+          if (Array.isArray(parsed?.kanbanUserOrgList)) return Promise.resolve(parsed)
+        }
+      } catch {
+        // Invalid or unavailable storage does not prevent loading the organizations.
+      }
+    }
+    return request<KanbanTroopsResponse>(`${DELIVERY_PLANNING_BASE_URL}${KANBAN_TROOPS_PATH}`).then(
+      (result) => {
+        if (!Array.isArray(result.kanbanUserOrgList)) {
+          throw new Error("组织列表返回数据无效")
+        }
+        if (userId && typeof window !== "undefined") {
+          try {
+            window.localStorage.setItem(
+              `${KANBAN_TROOPS_CACHE_PREFIX}${userId}`,
+              JSON.stringify(result)
+            )
+          } catch {
+            // Storage may be unavailable or full.
+          }
+        }
+        return result
+      }
+    )
+  },
   listProductRequirements(
     domainId: string,
     domainType: string
@@ -264,8 +319,9 @@ export const leanstarRequirementsApi = {
     keywords = ""
   ): Promise<PageResponse<ProductRequirement>> {
     if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
-      const items = (
-        implementGroupDevopsOrgId === "mock-org-001" ? REQUIREMENT_SPACE_MOCK_ITEMS : []
+      const groupIndex = Number(implementGroupDevopsOrgId.slice("mock-org-".length)) - 1
+      const items = REQUIREMENT_SPACE_MOCK_ITEMS.filter(
+        (_, index) => index % 8 === groupIndex
       ).filter((item) => {
         const ownerId = typeof item.owner === "string" ? item.owner : (item.owner?.id ?? "")
         return `${item.code} ${item.title} ${item.ownerName ?? ""} ${item.ownerSapId ?? ""} ${ownerId}`
@@ -440,23 +496,34 @@ export const leanstarRequirementsApi = {
 }
 
 export type RequirementDomain = { id: string; type: "DIGITAL_PRODUCT"; name: string }
-export type RequirementDomainSelection = { domain: RequirementDomain; epicRequirementCode?: string; epicRequirementTitle?: string }
+export type RequirementDomainSelection = {
+  domain: RequirementDomain
+  epicRequirementCode?: string
+  epicRequirementTitle?: string
+}
 
 export async function listRequirementDigitalProducts(): Promise<RequirementDomain[]> {
-  if (import.meta.env.DEV) return [
-    { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" },
-    { id: "DP202212210013", type: "DIGITAL_PRODUCT", name: "客户服务平台" },
-    { id: "DP202212210014", type: "DIGITAL_PRODUCT", name: "数字运营平台" }
-  ]
-  const result = await request<{ returnCode?: string; errorMsg?: string; body?: { content?: Array<{ id: string; name: string }> } }>(
-    "/api/requirement/digital-products/person/page",
-    { method: "POST", body: JSON.stringify({ pageIndex: 1, pageSize: 50 }) }
-  )
+  if (import.meta.env.DEV)
+    return [
+      { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" },
+      { id: "DP202212210013", type: "DIGITAL_PRODUCT", name: "客户服务平台" },
+      { id: "DP202212210014", type: "DIGITAL_PRODUCT", name: "数字运营平台" }
+    ]
+  const result = await request<{
+    returnCode?: string
+    errorMsg?: string
+    body?: { content?: Array<{ id: string; name: string }> }
+  }>("/api/requirement/digital-products/person/page", {
+    method: "POST",
+    body: JSON.stringify({ pageIndex: 1, pageSize: 50 })
+  })
   if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取系统列表失败")
   return (result.body?.content ?? []).map(({ id, name }) => ({ id, name, type: "DIGITAL_PRODUCT" }))
 }
 
-export async function listRequirementEpics(domain: RequirementDomain): Promise<Array<{ code: string; title: string }>> {
+export async function listRequirementEpics(
+  domain: RequirementDomain
+): Promise<Array<{ code: string; title: string }>> {
   if (import.meta.env.DEV) {
     const mock: Record<string, Array<{ code: string; title: string }>> = {
       DP202212210012: [{ code: "E2604-0058", title: "市场W+优化2026" }],
@@ -465,10 +532,18 @@ export async function listRequirementEpics(domain: RequirementDomain): Promise<A
     }
     return mock[domain.id] ?? []
   }
-  const result = await request<{ returnCode?: string; errorMsg?: string; body?: { content?: Array<{ code: string; title: string }> } }>(
-    "/api/requirement/epic-requirements/page",
-    { method: "POST", body: JSON.stringify({ pageIndex: 1, pageSize: 50, domain: { id: domain.id, type: domain.type } }) }
-  )
+  const result = await request<{
+    returnCode?: string
+    errorMsg?: string
+    body?: { content?: Array<{ code: string; title: string }> }
+  }>("/api/requirement/epic-requirements/page", {
+    method: "POST",
+    body: JSON.stringify({
+      pageIndex: 1,
+      pageSize: 50,
+      domain: { id: domain.id, type: domain.type }
+    })
+  })
   if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取专题列表失败")
   return result.body?.content ?? []
 }

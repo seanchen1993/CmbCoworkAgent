@@ -1,4 +1,5 @@
 import type {
+  KanbanTroopNode,
   NamespaceTreeNode,
   ProductRequirement,
   RequirementDetail,
@@ -8,6 +9,86 @@ import type {
 
 export const REQUIREMENT_SPACE_MOCK_ENABLED = import.meta.env.DEV
 export const REQUIREMENT_SPACE_MOCK_CODE = "MOCK-SPACE-001"
+
+type MockTroopInput = { name: string; deptCode: string; children?: MockTroopInput[] }
+
+function mockTroop(
+  { name, deptCode, children = [] }: MockTroopInput,
+  parentPath = ""
+): KanbanTroopNode {
+  const pathName = parentPath ? `${parentPath}/${name}` : name
+  return {
+    name,
+    pathName,
+    deptCode,
+    subOrganizationWithSpaces: children.map((child) => mockTroop(child, pathName))
+  }
+}
+
+export const REQUIREMENT_SPACE_MOCK_KANBAN_TREE: KanbanTroopNode[] = [
+  mockTroop({
+    name: "示例机构",
+    deptCode: "mock-root",
+    children: [
+      {
+        name: "示例总行",
+        deptCode: "mock-head-office",
+        children: [
+          {
+            name: "示例部门",
+            deptCode: "mock-department",
+            children: [
+              {
+                name: "示例中心",
+                deptCode: "mock-center",
+                children: [
+                  {
+                    name: "甲团队",
+                    deptCode: "mock-team-001",
+                    children: [
+                      {
+                        name: "甲室",
+                        deptCode: "mock-room-001",
+                        children: [
+                          { name: "甲一组", deptCode: "mock-org-001" },
+                          { name: "甲二组", deptCode: "mock-org-002" },
+                          { name: "甲三组", deptCode: "mock-org-003" },
+                          { name: "甲四组", deptCode: "mock-org-004" }
+                        ]
+                      },
+                      {
+                        name: "乙室",
+                        deptCode: "mock-room-002",
+                        children: [
+                          { name: "乙一组", deptCode: "mock-org-005" },
+                          { name: "乙二组", deptCode: "mock-org-006" }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    name: "乙团队",
+                    deptCode: "mock-team-002",
+                    children: [
+                      {
+                        name: "丙室",
+                        deptCode: "mock-room-003",
+                        children: [
+                          { name: "丙一组", deptCode: "mock-org-007" },
+                          { name: "丙二组", deptCode: "mock-org-008" }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  })
+]
 
 export const REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE: NamespaceTreeNode[] = [
   {
