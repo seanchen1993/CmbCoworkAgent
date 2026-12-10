@@ -133,6 +133,7 @@ const modelsWithObservedFinishSignal = new Set<string>()
 
 interface GateRunState {
   retriesUsed: number
+  truncationRetryUsed: boolean
   todoNudgesUsed: number
   unresolved: TurnCompletionInspection | null
   unfinishedTodos: string[]
@@ -166,6 +167,7 @@ function runScopedKey(threadId: string, ownerRunToken: string): string {
  */
 function settleRunState(state: GateRunState): void {
   state.retriesUsed = 0
+  state.truncationRetryUsed = false
   state.todoNudgesUsed = 0
   state.unresolved = null
   state.unfinishedTodos = []
@@ -176,6 +178,7 @@ function ensureRunState(key: string): GateRunState {
   if (existing) return existing
   const created: GateRunState = {
     retriesUsed: 0,
+    truncationRetryUsed: false,
     todoNudgesUsed: 0,
     unresolved: null,
     unfinishedTodos: []
@@ -634,7 +637,14 @@ export function createTurnCompletionGateMiddleware(
         }
 
         if (inspection.defect) {
-          if (inspection.defect === "repetitive_truncation" || runState.retriesUsed >= maxRetries) {
+          // A length-capped reply may be classified as reasoning-only or an unparsed call.
+          // All recoveries triggered by that finish signal share a single chance.
+          const truncated = TRUNCATION_FINISH_REASONS.has(readFinishSignal(lastMessage) ?? "")
+          if (
+            inspection.defect === "repetitive_truncation" ||
+            runState.retriesUsed >= maxRetries ||
+            (truncated && runState.truncationRetryUsed)
+          ) {
             // IPC settles foreground runs from this report to preserve partial output.
             // Children have no IPC settlement; reject before returning an invalid result.
             runState.unresolved = inspection
@@ -645,20 +655,23 @@ export function createTurnCompletionGateMiddleware(
             return undefined
           }
           runState.retriesUsed += 1
+          if (truncated) runState.truncationRetryUsed = true
           runState.unresolved = null
+          const attempt = truncated ? 1 : runState.retriesUsed
+          const maxAttempts = truncated ? 1 : maxRetries
           const prompt = [
-            buildCompletionRecoveryPrompt(inspection.defect, runState.retriesUsed, maxRetries),
+            buildCompletionRecoveryPrompt(inspection.defect, attempt, maxAttempts),
             ...(deliveryReminder ? [deliveryReminder] : [])
           ].join("\n\n")
           console.warn(
-            `[TurnCompletionGate] ${threadId} retry ${runState.retriesUsed}/${maxRetries}: ${inspection.defect} — ${inspection.detail}`
+            `[TurnCompletionGate] ${threadId} retry ${attempt}/${maxAttempts}: ${inspection.defect} — ${inspection.detail}`
           )
           onRecovery?.(
             {
               kind: "defect",
               detail: inspection.detail,
-              attempt: runState.retriesUsed,
-              maxAttempts: maxRetries
+              attempt,
+              maxAttempts
             },
             runtime.writer
           )

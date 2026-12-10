@@ -464,6 +464,30 @@ describe("gate: reported reproductions", () => {
 })
 
 describe("gate: bounded retries", () => {
+  it("shares the truncation chance across defect types and restores it after a clean end", async () => {
+    const empty = { messages: [aiMessage("", { finish_reason: "stop" })] }
+    const thinking = { messages: [aiMessage("<think>还在推理", { finish_reason: "length" })] }
+    const cutoff = { messages: [aiMessage("写到一半", { stop_reason: "max_tokens" })] }
+    expect(injectedHumanText(await runGate(empty))).toContain("1/5")
+    expect(injectedHumanText(await runGate(thinking))).toContain("1/1")
+    expect(injectedHumanText(await runGate(empty))).toContain("3/5")
+    expect(await runGate(cutoff)).toBeUndefined()
+    expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
+      retriesUsed: 3, unresolved: { defect: "length_truncated" }
+    })
+
+    await runGate({ messages: [aiMessage("完成", { finish_reason: "stop" })] })
+    expect(injectedHumanText(await runGate(cutoff))).toContain("1/1")
+  })
+
+  it("cannot use the truncation chance after the overall budget is exhausted", async () => {
+    const options = { maxRetries: 1 }
+    await runGate({ messages: [aiMessage("", { finish_reason: "stop" })] }, options)
+    expect(await runGate({ messages: [aiMessage("半句", { finish_reason: "length" })] }, options))
+      .toBeUndefined()
+    expect(readTurnCompletionGateReport(THREAD, RUN)?.retriesUsed).toBe(1)
+  })
+
   it("stops retrying and records the defect so the turn cannot report success", async () => {
     const empty = { messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) }
 

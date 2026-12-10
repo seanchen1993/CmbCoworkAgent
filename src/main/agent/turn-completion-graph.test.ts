@@ -127,14 +127,14 @@ describe("turn completion gate inside the real agent graph", () => {
       scriptedAi("Truncated draft", { finish_reason: "length" }),
       scriptedAi("Recovered answer", { finish_reason: "stop" })
     ])
-    const notice = { type: "model_retry", retryKind: "completion_gate" }
     const agent = createAgent({
       model,
       tools: [],
       middleware: [
         createTurnCompletionGateMiddleware({
           ownerRunToken: RUN,
-          onRecovery: (_input, writeToStream) => writeToStream?.(notice)
+          onRecovery: ({ attempt, maxAttempts }, writeToStream) =>
+            writeToStream?.({ type: "model_retry", retryKind: "completion_gate", attempt, maxAttempts })
         })
       ]
     })
@@ -149,7 +149,23 @@ describe("turn completion gate inside the real agent graph", () => {
         observed.push(data[0].content)
       }
     }
-    expect(observed).toEqual(["Truncated draft", notice, "Recovered answer"])
+    expect(observed).toEqual([
+      "Truncated draft",
+      { type: "model_retry", retryKind: "completion_gate", attempt: 1, maxAttempts: 1 },
+      "Recovered answer"
+    ])
+  })
+
+  it("ends incomplete after a second length cutoff without a third model call", async () => {
+    const { model } = await runGraph([
+      scriptedAi("First part", { finish_reason: "length" }),
+      scriptedAi("Second part", { finish_reason: "length" })
+    ])
+    expect(model.calls).toHaveLength(2)
+    expect(String(model.calls[1].at(-1)?.content)).toContain("1/1")
+    expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
+      retriesUsed: 1, unresolved: { defect: "length_truncated" }
+    })
   })
 
   it("recovers a leaked DSML tail and executes only the subsequent structured tool call", async () => {
