@@ -29,6 +29,8 @@ import {
   prepareKnowledgeDeposition,
   refreshKnowledgeBases,
   refreshKnowledgeBasesInBackground,
+  resolveArtifactArchiveWorkspace,
+  resolveKnowledgeGitWorkspace,
   resolveProjectKnowledgeBases,
   startKnowledgeBaseManager,
   stopKnowledgeBaseManager,
@@ -57,7 +59,8 @@ const item = {
   ownerName: "",
   repoUrl: "https://git.example.test/main.git",
   sshUrl: null,
-  gitRef: "main"
+  gitRef: "main",
+  knowledgeType: 0 as const
 }
 
 beforeEach(async () => {
@@ -180,6 +183,7 @@ it("syncs three development libraries without a cloud request and resolves indep
     },
     {
       idKey: "hello-world-master",
+      knowledgeType: 1,
       repoUrl: "https://github.com/octocat/Hello-World.git",
       gitRef: "master",
       type: "public",
@@ -203,6 +207,13 @@ it("syncs three development libraries without a cloud request and resolves indep
   expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(6)
   const ids = ["test-agents-main", "test-agents-main-2"]
   await expect(assertSelectableKnowledgeBaseIds(ids)).resolves.toEqual(ids)
+  await expect(assertSelectableKnowledgeBaseIds(["hello-world-master"])).rejects.toThrow("请选择代码知识库")
+  await expect(resolveProjectKnowledgeBases(["hello-world-master"])).resolves.toEqual([])
+  await expect(prepareKnowledgeDeposition(["hello-world-master"])).rejects.toThrow("只能用于产物归档")
+  const archivePath = knowledgeDirectory("hello-world-master", "write")
+  await expect(resolveArtifactArchiveWorkspace("hello-world-master")).resolves.toBe(archivePath)
+  await expect(resolveKnowledgeGitWorkspace("hello-world-master", true)).resolves.toBe(archivePath)
+  await expect(resolveArtifactArchiveWorkspace(ids[0])).rejects.toThrow("请选择产物归档知识库")
   await expect(resolveProjectKnowledgeBases(ids)).resolves.toEqual([
     { id: ids[0], name: "测试知识库", path: knowledgeDirectory(ids[0], "read") },
     { id: ids[1], name: "测试知识库 2", path: knowledgeDirectory(ids[1], "read") }

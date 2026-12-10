@@ -15,6 +15,7 @@ export interface GitPanelSnapshot {
 export interface GitPanelOperationOptions extends GitPanelSnapshot {
   worktreePath?: string
   panelRepository?: boolean
+  knowledgeBaseId?: string
 }
 
 export interface GitPanelPushOptions extends GitPanelOperationOptions {

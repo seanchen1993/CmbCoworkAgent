@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { HarnessDeployUnitMapping, HarnessRunNode } from "../../shared/harness-board-types"
+import type { KnowledgeBaseType } from "../../shared/knowledge-base-types"
 
 const state = vi.hoisted(() => ({
   root: `/tmp/harness-binding-review-${process.pid}-${Date.now()}`,
@@ -10,6 +12,10 @@ const state = vi.hoisted(() => ({
   partialCatalog: false,
   projectExists: true,
   artifactConfig: undefined as unknown,
+  archiveCommand: undefined as string | undefined,
+  sapId: "001234" as string | undefined,
+  selectedDeployUnits: [] as HarnessDeployUnitMapping[],
+  runNodes: [] as HarnessRunNode[],
   sessionContextCommand: "",
   supportedDeployUnits: ["legacy-unit"],
   knowledgeBaseIds: ["bound-knowledge"],
@@ -20,7 +26,8 @@ const state = vi.hoisted(() => ({
 }))
 vi.mock("../storage", () => ({
   getOpenworkDir: () => state.root,
-  getPlugins: () => [{ id: "plugin", name: "plugin", path: state.root }]
+  getPlugins: () => [{ id: "plugin", name: "plugin", path: state.root }],
+  getUserInfo: () => ({ sapId: state.sapId })
 }))
 vi.mock("./notifications", () => ({ harnessNotifications: {} }))
 vi.mock("./managed-run-store", () => ({ managedRunStore: { getLatestRun: () => undefined } }))
@@ -43,7 +50,7 @@ vi.mock("./catalog-client", () => ({
             plugin: { id: "plugin", name: "plugin", path: state.root },
             leanToken: "test-token",
             projectDirectoryExists: true,
-            selectedDeployUnits: [],
+            selectedDeployUnits: state.selectedDeployUnits,
             sessionContextInjectionSource: state.sessionContextCommand ? "plugin" : "cmbdevclaw",
             configSnapshot: {
               error: null,
@@ -55,6 +62,7 @@ vi.mock("./catalog-client", () => ({
                   [process.platform]: {
                     project_status: `${process.execPath} --version`,
                     feature_status: state.featureCommand ?? `${process.execPath} --version`,
+                    archive_artifacts: state.archiveCommand,
                     system_prompt_inject: "workspace=${sessionWorkspacePath}",
                     session_context_inject: state.sessionContextCommand
                   }
@@ -80,7 +88,7 @@ vi.mock("./adapter-detail-client", () => ({
     }
     return {
       workflow: { nodes: [], states: [] },
-      run: { slug: "f", title: "Feature", nodes: [], watchRefs: [], hookLogRefs: [] }
+      run: { slug: "f", title: "Feature", nodes: state.runNodes, watchRefs: [], hookLogRefs: [] }
     }
   },
   parseHarnessAdapterDetailBatchInWorker: async () => {
@@ -102,6 +110,8 @@ import {
   updateHarnessFeatureDeployUnits,
   buildHarnessFeatureAgentContext,
   archiveHarnessProject,
+  archiveHarnessArtifacts,
+  getHarnessArchiveArtifactsOptions,
   getHarnessProjectDetail,
   prepareHarnessKnowledgeDeposition,
   getHarnessProjectPublicAgentmdDeployUnits,
@@ -138,6 +148,10 @@ beforeEach(async () => {
   state.partialCatalog = false
   state.projectExists = true
   state.artifactConfig = undefined
+  state.archiveCommand = undefined
+  state.sapId = "001234"
+  state.runNodes = []
+  state.selectedDeployUnits = []
   state.sessionContextCommand = ""
   state.supportedDeployUnits = ["legacy-unit"]
   state.knowledgeBaseIds = ["bound-knowledge"]
@@ -218,12 +232,19 @@ describe("public system constraint indicators", () => {
     })
 
   const saveLibraries = async (
-    libraries: Array<{ id: string; read?: string; write?: string; available?: boolean }>
+    libraries: Array<{
+      id: string
+      read?: string
+      write?: string
+      available?: boolean
+      knowledgeType?: KnowledgeBaseType
+    }>
   ): Promise<void> => {
     const saved = mergeCloudKnowledgeState(
       null,
-      libraries.map(({ id }) => ({
+      libraries.map(({ id, knowledgeType = 0 }) => ({
         idKey: id,
+        knowledgeType,
         name: id,
         description: "",
         ownerId: "",
@@ -246,6 +267,227 @@ describe("public system constraint indicators", () => {
     }
     await writeKnowledgeState(saved)
   }
+
+  it("passes confirmed archive selections to the plugin and reports its specific errors", async () => {
+    await saveLibraries([{ id: "unbound", knowledgeType: 1 }, { id: "code" }])
+    const project = join(state.root, "project")
+    await mkdir(project, { recursive: true })
+    const path = "产物 说明.md"
+    await writeFile(join(project, path), "spec")
+    state.runNodes = [
+      {
+        id: "draft",
+        label: "Draft",
+        nodeStatus: "unknown",
+        status: { label: "Draft", uiKind: "unknown" },
+        hooks: [],
+        artifacts: [
+          {
+            id: "spec",
+            artifactLabel: "需求说明",
+            artifactType: "file",
+            artifactStatus: "generated",
+            path,
+            paths: [path, "missing.md"],
+            required: false,
+            status: { label: "已生成", uiKind: "done" }
+          }
+        ]
+      }
+    ]
+    const bound = {
+      deployUnitIdMapping: "bound",
+      deployUnitId: "bound",
+      localRepoPath: join(state.root, "saved")
+    }
+    state.selectedDeployUnits = [bound]
+    const added = {
+      deployUnitIdMapping: "added",
+      deployUnitId: "added",
+      localRepoPath: join(state.root, "first"),
+      description: "额外发布单元"
+    }
+    await writeFile(
+      join(state.root, DEPLOY_UNIT_V2_FILE),
+      JSON.stringify({
+        version: 2,
+        mappings: [
+          { ...bound, repositoryPaths: [{ pathId: "first", localRepoPath: project }] },
+          {
+            ...added,
+            repositoryPaths: [
+              { pathId: "first", localRepoPath: added.localRepoPath },
+              { pathId: "second", localRepoPath: project }
+            ]
+          }
+        ]
+      })
+    )
+    await writeFile(
+      join(state.root, "archive.cjs"),
+      `
+      const fs = require("node:fs");
+      if (fs.existsSync("archive-args.json")) {
+        console.log(JSON.stringify({ success: false, error: "该特性已归档" }));
+        process.exitCode = 1;
+      } else {
+        fs.writeFileSync("archive-args.json", JSON.stringify(process.argv.slice(2)));
+        console.log(JSON.stringify({ success: true }));
+      }
+    `
+    )
+    await rm(join(state.root, "archive-args.json"), { force: true })
+    state.archiveCommand = [
+      `"${process.execPath}"`,
+      '"${pluginPath}/archive.cjs"',
+      "${artifactPaths}",
+      "${knowledgeWritePath}",
+      "${projectName}",
+      "${sapId}",
+      "${feature}",
+      "--selected-deployUnit",
+      "${selectedDeployUnits}"
+    ].join(" ")
+    expect(await getHarnessArchiveArtifactsOptions("p", "f")).toEqual({
+      artifacts: [{ path, label: "需求说明" }],
+      deployUnits: [bound, added],
+      defaultDeployUnitIds: ["bound"]
+    })
+    const input = {
+      projectId: "p",
+      slug: "f",
+      knowledgeBaseId: "unbound",
+      artifactPaths: [path],
+      deployUnitIds: ["bound", "added"]
+    }
+    await expect(
+      archiveHarnessArtifacts({ ...input, artifactPaths: ["other.md"] })
+    ).rejects.toThrow("所选产物已变化")
+    await expect(
+      archiveHarnessArtifacts({ ...input, knowledgeBaseId: "code" })
+    ).rejects.toThrow("请选择产物归档知识库")
+    const writePath = knowledgeDirectory("unbound", "write")
+    await expect(archiveHarnessArtifacts(input)).resolves.toEqual({ writePath })
+    const cli: string[] = JSON.parse(await readFile(join(state.root, "archive-args.json"), "utf8"))
+    expect(JSON.parse(cli[0])).toEqual([await realpath(join(project, path))])
+    expect(cli.slice(1, 6)).toEqual([writePath, "project", "001234", "f", "--selected-deployUnit"])
+    expect(JSON.parse(cli[6])).toEqual([bound, added])
+    await expect(archiveHarnessArtifacts(input)).rejects.toThrow("该特性已归档")
+    await expect(readFile(join(writePath, "archive-input.json"))).rejects.toMatchObject({
+      code: "ENOENT"
+    })
+    await rm(join(state.root, "archive-args.json"))
+
+    state.sapId = undefined
+    vi.stubEnv("DEV", false)
+    await expect(archiveHarnessArtifacts(input)).rejects.toThrow("无法获取当前用户的 sapId")
+    vi.stubEnv("DEV", true)
+    await expect(archiveHarnessArtifacts({ ...input, deployUnitIds: [] })).resolves.toEqual({
+      writePath
+    })
+    const emptyCli: string[] = JSON.parse(
+      await readFile(join(state.root, "archive-args.json"), "utf8")
+    )
+    expect(emptyCli[3]).toBe("800000")
+    expect(JSON.parse(emptyCli[6])).toEqual([])
+  })
+
+  it.each([{ deployUnitIds: [] }, { deployUnitIds: ["unit-a", "unit-b"] }])(
+    "archives files and directories internally when the plugin command is absent (%j)",
+    async ({ deployUnitIds }) => {
+      await saveLibraries([{ id: "unbound", knowledgeType: 1 }])
+      const project = join(state.root, "project")
+      const directory = join(project, "材料")
+      await mkdir(directory, { recursive: true })
+      await writeFile(join(project, "说明.md"), "spec")
+      await writeFile(join(directory, "附件.md"), "attachment")
+      state.runNodes = [
+        {
+          id: "draft",
+          label: "Draft",
+          nodeStatus: "unknown",
+          status: { label: "Draft", uiKind: "unknown" },
+          hooks: [],
+          artifacts: [
+            {
+              id: "spec",
+              artifactLabel: "需求",
+              artifactType: "unknown",
+              artifactStatus: "generated",
+              path: null,
+              paths: ["说明.md", "材料"],
+              required: false,
+              status: { label: "已生成", uiKind: "done" }
+            }
+          ]
+        }
+      ]
+      state.selectedDeployUnits = deployUnitIds.map((id) => ({
+        deployUnitId: id,
+        deployUnitIdMapping: id,
+        localRepoPath: project
+      }))
+      const input = {
+        projectId: "p",
+        slug: "f",
+        knowledgeBaseId: "unbound",
+        artifactPaths: ["说明.md", "材料"],
+        deployUnitIds
+      }
+      const writePath = knowledgeDirectory("unbound", "write")
+      const groups = deployUnitIds.length ? deployUnitIds : ["common"]
+      const existingAgents = join(writePath, groups[0], "Agents.md")
+      await mkdir(join(writePath, groups[0]))
+      await writeFile(existingAgents, "# 已有约束")
+
+      const linkPath = join(directory, "链接")
+      await symlink(project, linkPath, "junction")
+      try {
+        await expect(archiveHarnessArtifacts(input)).rejects.toThrow("产物包含链接")
+        await expect(readFile(existingAgents, "utf8")).resolves.toBe("# 已有约束")
+        await expect(readFile(join(writePath, "archive-input.json"))).rejects.toMatchObject({
+          code: "ENOENT"
+        })
+      } finally {
+        await rm(linkPath)
+      }
+
+      expect((await getHarnessArchiveArtifactsOptions("p", "f")).artifacts).toEqual([
+        { path: "说明.md", label: "需求" },
+        { path: "材料", label: "需求" }
+      ])
+      await expect(archiveHarnessArtifacts(input)).resolves.toEqual({ writePath })
+      for (const unit of groups) {
+        const folder = join(writePath, unit, "project_project_001234", "f")
+        await expect(readFile(join(folder, "说明.md"), "utf8")).resolves.toBe("spec")
+        await expect(readFile(join(folder, "材料", "附件.md"), "utf8")).resolves.toBe("attachment")
+        const prefix = unit === groups[0] ? "# 已有约束\n" : ""
+        const relativeFolder = `${unit}/project_project_001234/f`
+        await expect(readFile(join(writePath, unit, "Agents.md"), "utf8")).resolves.toBe(
+          prefix +
+            `- ${relativeFolder}/说明.md: project_的文档\n` +
+            `- ${relativeFolder}/材料: project_的文档\n`
+        )
+      }
+      const recorded: unknown = JSON.parse(
+        await readFile(join(writePath, "archive-input.json"), "utf8")
+      )
+      expect(recorded).toEqual([
+        {
+          artifactPaths: [await realpath(join(project, "说明.md")), await realpath(directory)],
+          knowledgeWritePath: writePath,
+          projectCode: "project",
+          projectName: "project",
+          sapId: "001234",
+          feature: "f",
+          selectedDeployUnits: state.selectedDeployUnits
+        }
+      ])
+      await expect(archiveHarnessArtifacts({ ...input, deployUnitIds: [] })).rejects.toThrow(
+        "该特性已归档"
+      )
+    }
+  )
 
   it("keeps the configured deploy units for legacy injection commands", async () => {
     state.sessionContextCommand = "inject"
@@ -496,7 +738,8 @@ describe("plugin workspace placeholder", () => {
       ownerName: "",
       repoUrl: "https://example.test/repo.git",
       sshUrl: null,
-      gitRef: "main"
+      gitRef: "main",
+      knowledgeType: 0 as const
     }))
     const saved = mergeCloudKnowledgeState(null, libraries)
     for (const item of saved.knowledgeBases) {

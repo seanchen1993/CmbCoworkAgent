@@ -2477,6 +2477,80 @@ async function resolveThreadWorkspaceContext(
   }
 }
 
+async function resolveKnowledgeGitContext(
+  knowledgeBaseId: string
+): ReturnType<typeof resolveThreadWorkspaceContext> {
+  const workspacePath = await resolveKnowledgeGitWorkspace(knowledgeBaseId)
+  const gitRoot = await getGitRoot(workspacePath)
+  if (!gitRoot || (await fs.realpath(gitRoot)) !== (await fs.realpath(workspacePath))) {
+    throw new Error("沉淀工作区不是有效的 Git 仓库")
+  }
+  return {
+    metadata: {},
+    workspacePath,
+    isWorktree: false,
+    isGitRepo: true,
+    worktreeBaseCommit: null,
+    worktreeBranch: null,
+    repositories: [
+      {
+        repoPath: workspacePath,
+        gitRoot,
+        workspaceRelativePath: ".",
+        displayPath: ".",
+        isWorkspaceRoot: true
+      }
+    ]
+  }
+}
+
+async function commitKnowledgeGitFiles(
+  knowledgeBaseId: string,
+  message: string,
+  filePaths: string[] | undefined
+): Promise<{ success: boolean; error?: string }> {
+  if (typeof message !== "string" || !/^\S+ #comment \S[\s\S]* #CMBDevClaw$/.test(message.trim())) {
+    return { success: false, error: "请选择任务卡片并填写提交说明" }
+  }
+  if (
+    !Array.isArray(filePaths) ||
+    !filePaths.length ||
+    filePaths.some((file) => typeof file !== "string" || !file.trim())
+  ) {
+    return { success: false, error: "请选择要提交的文件" }
+  }
+  const preparation = prepareGitPanelWrite()
+  let releaseWrite: (() => void) | undefined
+  try {
+    const context = await resolveKnowledgeGitContext(knowledgeBaseId)
+    const target = await resolveGitOperationTarget(context)
+    if ("error" in target) return { success: false, error: target.error }
+    const workspacePath = target.worktreePath
+    releaseWrite = await reserveGitPanelWrite(workspacePath, preparation)
+    await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
+    const selected = await resolveSelectedChangedFilesForGitOps(workspacePath, filePaths)
+    if (!selected.length) return { success: false, error: "没有需要提交的改动" }
+    await stageFilesForCommit(workspacePath, selected)
+    await runGitWithLiteralPathspecs(workspacePath, ["commit", "-m", message], selected)
+    const [commitSha, branch] = await Promise.all([
+      getHeadCommitCached(workspacePath, { silent: true, forceRefresh: true }).catch(() => null),
+      readCurrentBranch(workspacePath, true).catch(() => null)
+    ])
+    void recordGitCommitHistoryAsync({
+      workspacePath,
+      branch,
+      commitSha: commitSha || undefined,
+      fullMessage: message
+    }).catch((error) => console.warn("[GitPanel] failed to record commit history:", error))
+    return { success: true }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "提交失败" }
+  } finally {
+    releaseWrite?.()
+    preparation.dispose()
+  }
+}
+
 async function resolveGitOperationTarget(
   context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>>,
   requestedWorktreePath?: string | null
@@ -4627,7 +4701,10 @@ import {
   DEFAULT_THINKING_EFFORT
 } from "../storage"
 import { builtinRobotManager } from "../services/im/manager"
-import { refreshKnowledgeBasesInBackground } from "../services/knowledge-base-manager"
+import {
+  refreshKnowledgeBasesInBackground,
+  resolveKnowledgeGitWorkspace
+} from "../services/knowledge-base-manager"
 import type { BuiltinModelOverride, CustomModelConfig, ThinkingEffort } from "../storage"
 import {
   getBuiltinModelPublicConfigs,
@@ -6158,11 +6235,20 @@ export function registerModelHandlers(
           includePushability?: boolean
         }
       }
-    ) =>
-      gitReadRequestCoordinator.run(event.sender, "panel",
-        options?.panelRepository && options.includePushability ? "push-preview" : "meta", threadId, async () => {
+    ) => {
+      const knowledgeBaseId = options?.knowledgeBaseId
+      const family = knowledgeBaseId === undefined ? "panel" : "knowledge-panel"
+      const scope = options?.panelRepository && options.includePushability ? "push-preview" : "meta"
+      return gitReadRequestCoordinator.run(event.sender, family, scope, knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (knowledgeBaseId !== undefined) {
+            context = await resolveKnowledgeGitContext(knowledgeBaseId)
+            return await buildGitPanelMetaState(threadId, context, {
+              ...options,
+              worktreePath: context.workspacePath ?? undefined
+            })
+          }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
             return await withAuthorizedGitPanelRead(
@@ -6188,6 +6274,7 @@ export function registerModelHandlers(
           })
         }
       })
+    }
   )
 
   ipcMain.handle(
@@ -6209,13 +6296,25 @@ export function registerModelHandlers(
         }
       }
     ) => {
+      const knowledgeBaseId = options?.knowledgeBaseId
       const family =
-        !options?.panelRepository && (options?.includeCommitTarget || options?.commitBindingVersion)
-          ? "commit-preview"
-          : "panel"
-      return gitReadRequestCoordinator.run(event.sender, family, "diffs", threadId, async () => {
+        knowledgeBaseId !== undefined
+          ? "knowledge-panel"
+          : !options?.panelRepository && (options?.includeCommitTarget || options?.commitBindingVersion)
+            ? "commit-preview"
+            : "panel"
+      return gitReadRequestCoordinator.run(event.sender, family, "diffs", knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (knowledgeBaseId !== undefined) {
+            context = await resolveKnowledgeGitContext(knowledgeBaseId)
+            return await buildGitPanelDiffState(threadId, context, {
+              ...options,
+              worktreePath: context.workspacePath ?? undefined,
+              commitBindingVersion: undefined,
+              includeCommitTarget: false
+            })
+          }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
             return await withAuthorizedGitPanelRead(
@@ -6261,13 +6360,22 @@ export function registerModelHandlers(
         }
       }
     ) => {
+      const knowledgeBaseId = options?.knowledgeBaseId
       const family =
-        !options?.panelRepository && (options?.commitPreviewRevision || options?.commitBindingVersion)
-          ? "commit-preview"
-          : "panel"
-      return gitReadRequestCoordinator.run(event.sender, family, "file-diff", threadId, async () => {
+        knowledgeBaseId !== undefined
+          ? "knowledge-panel"
+          : !options?.panelRepository && (options?.commitPreviewRevision || options?.commitBindingVersion)
+            ? "commit-preview"
+            : "panel"
+      return gitReadRequestCoordinator.run(event.sender, family, "file-diff", knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (knowledgeBaseId !== undefined) {
+            context = await resolveKnowledgeGitContext(knowledgeBaseId)
+            return await buildGitPanelFileDiffState(threadId, context, filePath, {
+              worktreePath: context.workspacePath ?? undefined
+            })
+          }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
             return await withAuthorizedGitPanelRead(
@@ -6483,6 +6591,7 @@ export function registerModelHandlers(
   ipcMain.handle("workspace:cancelGitPanelReads", (event, family?: GitReadFamily): void => {
     const selectedFamily: GitReadFamily | undefined =
       family === "panel" ||
+      family === "knowledge-panel" ||
       family === "changed-summary" ||
       family === "summary" ||
       family === "workspace-probe"
@@ -6508,6 +6617,9 @@ export function registerModelHandlers(
         options?: GitPanelCommitOptions
       }
     ) => {
+      if (options?.knowledgeBaseId !== undefined) {
+        return commitKnowledgeGitFiles(options.knowledgeBaseId, message, filePaths)
+      }
       const manualSelection = options?.manualCommitSelection === true
       const preparation = prepareGitPanelWrite(options?.panelRepository || manualSelection ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
@@ -6823,19 +6935,28 @@ export function registerModelHandlers(
       { threadId, options }: { threadId: string; options?: GitPanelPushOptions }
     ) => {
       logGitStep(threadId, "push", "开始推送流程")
+      const knowledgeBaseId = options?.knowledgeBaseId
       const request = options?.pushRequest
       if (request !== undefined && (!trustedTaskRenderer(event) || !isGitPushRequest(request))) {
         return { success: false, error: "请在桌面任务窗口重新发起推送" }
       }
       const approvalId = options?.approvalRequestId
       if (approvalId !== undefined && (typeof approvalId !== "string" || !approvalId ||
-          !trustedTaskRenderer(event) || !request || options?.panelRepository)) {
+          !trustedTaskRenderer(event) || !request || options?.panelRepository || knowledgeBaseId !== undefined)) {
         return { success: false, kind: "stale", error: "当前推送审批无效" }
       }
       const sender = event.sender
-      const owner = JSON.stringify([sender.id, threadId, approvalId ? ["approval", approvalId] : options?.panelRepository
-        ? ["authorized", options.panelBindingVersion, options.panelRevision]
-        : "workspace"])
+      const owner = JSON.stringify([
+        sender.id,
+        threadId,
+        knowledgeBaseId !== undefined
+          ? ["knowledge", knowledgeBaseId]
+          : approvalId
+            ? ["approval", approvalId]
+            : options?.panelRepository
+              ? ["authorized", options.panelBindingVersion, options.panelRevision]
+              : "workspace"
+      ])
       const operationId = request?.operationId ?? randomUUID()
       const key = JSON.stringify([sender.id, threadId, operationId])
       if (cancelPushes.has(key)) return { success: false, kind: "busy", error: "推送正在进行" }
@@ -6856,19 +6977,26 @@ export function registerModelHandlers(
       sender.once("render-process-gone", invalidateSender)
       sender.once("did-navigate", invalidateSender)
       const steps: PushStepResult[] = []
-      const preparation = prepareGitPanelWrite(options?.panelRepository ? "exclusive-panel" : "panel")
+      const preparation = prepareGitPanelWrite(
+        knowledgeBaseId === undefined && options?.panelRepository ? "exclusive-panel" : "panel"
+      )
       let releaseWrite: (() => void) | undefined
       try {
-        const authorized = options?.panelRepository
+        const authorized = knowledgeBaseId === undefined && options?.panelRepository
           ? await resolveAuthorizedGitPanelWrite(threadId, options, trustedTaskRenderer(event))
           : undefined
-        const context = authorized?.context ?? await resolveThreadWorkspaceContext(threadId)
+        const context = knowledgeBaseId === undefined
+          ? authorized?.context ?? await resolveThreadWorkspaceContext(threadId)
+          : await resolveKnowledgeGitContext(knowledgeBaseId)
         if (!context.workspacePath || !context.isGitRepo) {
           logGitStep(threadId, "push", "失败：当前任务不在 Git 仓库中")
           steps.push({ step: "final", status: "failed", detail: "当前任务不在 Git 仓库中" })
           return { success: false, error: "当前任务不在 Git 仓库中", steps }
         }
-        const target = authorized ?? await resolveGitOperationTarget(context, options?.worktreePath)
+        const target = authorized ?? await resolveGitOperationTarget(
+          context,
+          knowledgeBaseId === undefined ? options?.worktreePath : undefined
+        )
         if ("error" in target) {
           logGitStep(threadId, "push", `失败：${target.error}`)
           steps.push({ step: "final", status: "failed", detail: target.error })
@@ -6876,7 +7004,13 @@ export function registerModelHandlers(
         }
         const worktreePath = target.worktreePath
         releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
+        if (knowledgeBaseId !== undefined) {
+          await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
+        }
         const currentBranch = await readCurrentBranch(worktreePath, true)
+        if (knowledgeBaseId !== undefined && !currentBranch) {
+          return { success: false, error: "沉淀工作区未检出分支，无法推送", steps }
+        }
         if (authorized && (!currentBranch || authorized.branchRef !== `refs/heads/${currentBranch}` || !authorized.head)) {
           throw new Error("请选择已有提交的本地分支后再推送")
         }
@@ -6905,7 +7039,7 @@ export function registerModelHandlers(
         // checkout advances after confirmation or origin has custom push refspecs.
         const retryId = request?.retryId
         const backgroundOwner = backgroundGitPushOwner(threadId)
-        const backgroundArgs = !authorized && !approvalId && retryId
+        const backgroundArgs = knowledgeBaseId === undefined && !authorized && !approvalId && retryId
           ? await getGitPushRetryArgs(backgroundOwner, worktreePath, retryId)
           : undefined
         // A background auto-commit uses Git's configured push. When its first
@@ -6950,7 +7084,12 @@ export function registerModelHandlers(
           }
           assertActive()
           if (request && !trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口重新发起推送")
-          if (authorized) await authorized.assertCurrent()
+          if (knowledgeBaseId !== undefined) {
+            const workspace = await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
+            if (path.relative(worktreePath, await fs.realpath(workspace))) {
+              throw new Error("沉淀工作区已变化，请刷新后重新推送")
+            }
+          } else if (authorized) await authorized.assertCurrent()
           else if (approvalId || retryId || request?.mode || phase === "verify") {
             const current = await resolveThreadWorkspaceContext(threadId)
             const checked = await resolveGitOperationTarget(current, worktreePath)
@@ -6973,6 +7112,7 @@ export function registerModelHandlers(
           parentHwnd: request?.mode === "system" ? gitPushParentHwnd(event) : undefined,
           assertCurrent,
           onPrepared: async (publication) => {
+            if (knowledgeBaseId !== undefined) return
             prepared = {
               commitShas: await collectPublishedCommitShas(worktreePath, publication).catch(() => []),
               branch: publication.destination.slice("refs/heads/".length),
@@ -7000,6 +7140,9 @@ export function registerModelHandlers(
         steps.push({ step: "push", status: "ok", detail: `${pushLabel} 成功` })
 
         steps.push({ step: "final", status: "ok", detail: "推送成功" })
+        if (knowledgeBaseId !== undefined) {
+          return { success: true, autoCommitted: false, steps }
+        }
         notifyWorkspaceFilesChanged(threadId, worktreePath, "meta")
         if (
           context.workspacePath &&

@@ -208,6 +208,8 @@ import type {
   HarnessRunArtifactGrantRefreshInput,
   HarnessRunArtifactGrantRefreshResult,
   HarnessRunArtifactRevealInput,
+  HarnessArchiveArtifactsInput,
+  HarnessArchiveArtifactsOptions,
   HarnessRunArtifactRevealResult,
   HarnessDeployUnitMapping,
   HarnessDeployUnitConfig,
@@ -1763,7 +1765,7 @@ interface CustomAPI {
       changedFiles: number
     }>
     cancelGitPanelReads: (
-      family?: "panel" | "changed-summary" | "summary" | "workspace-probe"
+      family?: "panel" | "knowledge-panel" | "changed-summary" | "summary" | "workspace-probe"
     ) => Promise<void>
     isGit: (
       folderPath: string,
@@ -3491,6 +3493,11 @@ interface CustomAPI {
     ) => Promise<Record<string, HarnessProjectDetailViewModel>>
     stopWatchRefs: (scopeKey?: string) => Promise<void>
     getRunDetail: (projectId: string, slug: string) => Promise<HarnessRunDetailViewModel>
+    getArchiveArtifactsOptions: (
+      projectId: string,
+      slug: string
+    ) => Promise<HarnessArchiveArtifactsOptions>
+    archiveArtifacts: (input: HarnessArchiveArtifactsInput) => Promise<{ writePath: string }>
     refreshRunArtifactGrant: (
       input: HarnessRunArtifactGrantRefreshInput
     ) => Promise<HarnessRunArtifactGrantRefreshResult>

@@ -328,17 +328,35 @@ function formatGitPanelErrorMessage(message: string): string {
 }
 
 interface GitPanelViewProps {
-  threadId: string
+  threadId?: string
+  knowledgeBaseId?: string
+  pushDialogContainer?: HTMLElement | null
   workspacePath: string | null
   initialGitContext?: ThreadGitContext | null
   onOpenFileFolder?: (filePath: string, repositoryPath?: string) => void
 }
 
 export function GitPanelView(props: GitPanelViewProps): React.JSX.Element {
-  return <TaskGitPanel key={JSON.stringify([props.threadId, props.workspacePath])} {...props} />
+  if (props.knowledgeBaseId !== undefined) {
+    const panelId = `knowledge:${props.knowledgeBaseId}`
+    return (
+      <GitPanelWorkspaceView
+        key={JSON.stringify([panelId, props.workspacePath])}
+        {...props}
+        threadId={panelId}
+      />
+    )
+  }
+  return (
+    <TaskGitPanel
+      key={JSON.stringify([props.threadId, props.workspacePath])}
+      {...props}
+      threadId={props.threadId ?? ""}
+    />
+  )
 }
 
-function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
+function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JSX.Element {
   const { threadId } = props
   const [catalog, setCatalog] = useState<GitPanelRepository[]>([])
   const [catalogError, setCatalogError] = useState("")
@@ -428,30 +446,34 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
 
 function GitPanelWorkspaceView({
   threadId,
+  knowledgeBaseId,
+  pushDialogContainer,
   workspacePath,
   initialGitContext,
   authorizedRepository,
   onOpenFileFolder,
-  catalog,
+  catalog = [],
   onReloadCatalog,
   onOpenMultiCommit,
   onSelectAll,
   onSelectRepository,
   initialRepositoryPath
 }: GitPanelViewProps & {
-  catalog: GitPanelRepository[]
-  onReloadCatalog: () => void
-  onOpenMultiCommit: (draft: MultiRepositoryCommitDraft) => void
-  onSelectAll: () => void
-  onSelectRepository: (repository: GitPanelRepository | null) => void
+  threadId: string
+  catalog?: GitPanelRepository[]
+  onReloadCatalog?: () => void
+  onOpenMultiCommit?: (draft: MultiRepositoryCommitDraft) => void
+  onSelectAll?: () => void
+  onSelectRepository?: (repository: GitPanelRepository | null) => void
   initialRepositoryPath?: string
   authorizedRepository?: GitPanelRepository
 }): React.JSX.Element {
   const authorizedPath = authorizedRepository?.path
   const readTarget = useCallback((repo?: GitRepositoryInfo | null) => {
+    if (knowledgeBaseId !== undefined) return { knowledgeBaseId }
     if (authorizedPath) return { worktreePath: authorizedPath, panelRepository: true as const }
     return repo ? { worktreePath: repo.path } : undefined
-  }, [authorizedPath])
+  }, [authorizedPath, knowledgeBaseId])
   const writeTarget = useCallback((repo?: GitRepositoryInfo | null, state?: GitPanelSnapshot | null): GitPanelOperationOptions | undefined => {
     const target = readTarget(repo)
     if (!authorizedPath) return target
@@ -463,7 +485,7 @@ function GitPanelWorkspaceView({
   const commitSnapshot = useRef<GitPanelSnapshot>({})
   const rejectSnapshot = useRef<GitPanelSnapshot>({})
   const rejectRepositoryPath = useRef<string | null>(null)
-  const showCustomizeView = useAppStore((state) => state.showCustomizeView)
+  const showCustomizeView = useAppStore((state) => !knowledgeBaseId && state.showCustomizeView)
   const metaRequestIdRef = useRef(0)
   const diffRequestIdRef = useRef(0)
   const fileDiffRequestIdRef = useRef(0)
@@ -589,6 +611,11 @@ function GitPanelWorkspaceView({
     }
   }, [threadId])
 
+  useEffect(() => {
+    if (knowledgeBaseId === undefined) return
+    return () => { void window.api.workspace.cancelGitPanelReads("knowledge-panel").catch(() => {}) }
+  }, [knowledgeBaseId])
+
   const showToast = useCallback((text: string, variant: "success" | "error" = "success"): void => {
     const displayText = variant === "error" ? formatGitPanelErrorMessage(text) : text
     if (variant === "success") {
@@ -610,7 +637,7 @@ function GitPanelWorkspaceView({
         fileRefreshTimerRef.current = null
       }
       // 设置覆盖期间只合并查询需求，返回后补刷新；继续接收共享文件通知。
-      if (useAppStore.getState().showCustomizeView || diffLoadingPathRef.current) {
+      if ((!knowledgeBaseId && useAppStore.getState().showCustomizeView) || diffLoadingPathRef.current) {
         pendingRefreshRef.current = { meta: shouldRefreshMeta, diff: shouldRefreshDiff }
         return
       }
@@ -699,7 +726,7 @@ function GitPanelWorkspaceView({
 
       await Promise.allSettled(tasks)
     },
-    [threadId, showToast, readTarget, authorizedPath]
+    [threadId, showToast, readTarget, authorizedPath, knowledgeBaseId]
   )
 
   useEffect(() => {
@@ -716,7 +743,7 @@ function GitPanelWorkspaceView({
     pendingRefreshRef.current = { meta: meta || Boolean(pendingRefreshRef.current?.meta), diff: true }
     if (fileRefreshTimerRef.current) clearTimeout(fileRefreshTimerRef.current)
     fileRefreshTimerRef.current = null
-    if (useAppStore.getState().showCustomizeView) return
+    if (!knowledgeBaseId && useAppStore.getState().showCustomizeView) return
     const timer = setTimeout(async () => {
       while (fileRefreshTimerRef.current === timer) {
         const checkout = pendingGitCheckouts(panelRootsRef.current ?? (workspacePath ? [workspacePath] : []))
@@ -728,7 +755,7 @@ function GitPanelWorkspaceView({
       void refresh({ meta: false, diff: false })
     }, delay)
     fileRefreshTimerRef.current = timer
-  }, [refresh, workspacePath])
+  }, [knowledgeBaseId, refresh, workspacePath])
 
   const repositoryRoots = metaState?.taskId === threadId ? metaState.repositoryRoots : undefined
   const repositories = useMemo(() => diffState?.repositories ?? [], [diffState?.repositories])
@@ -1065,7 +1092,7 @@ function GitPanelWorkspaceView({
     setCommitMetaState(null)
     void window.api.workspace
       .getGitPanelMeta(threadId, {
-        worktreePath: commitRepository.path,
+        ...readTarget(commitRepository),
         includeSummary: false,
         includePushability: false
       })
@@ -1098,7 +1125,7 @@ function GitPanelWorkspaceView({
           setCommitMetaLoading(false)
         }
       })
-  }, [commitRepository, showToast, submitAction, threadId])
+  }, [commitRepository, readTarget, showToast, submitAction, threadId])
 
   useEffect(() => {
     if (submitAction !== "commit" || !threadId) return
@@ -1129,7 +1156,7 @@ function GitPanelWorkspaceView({
         !threadId ||
         !filePath ||
         hasCheckoutRefresh(operationScope.current.diffPendingRoots, repo) ||
-        useAppStore.getState().showCustomizeView ||
+        (!knowledgeBaseId && useAppStore.getState().showCustomizeView) ||
         diffLoadingPathRef.current === filePath
       ) return
         const requestFileDiffId = ++fileDiffRequestIdRef.current
@@ -1188,7 +1215,7 @@ function GitPanelWorkspaceView({
         }
       }
     },
-    [threadId, repositories, refresh, readTarget]
+    [threadId, knowledgeBaseId, repositories, refresh, readTarget]
   )
 
   const toggleFileExpanded = useCallback(
@@ -1261,7 +1288,7 @@ function GitPanelWorkspaceView({
   )
 
   useEffect(() => {
-    if (!threadId) return
+    if (!threadId || knowledgeBaseId) return
     const cleanup = window.api.workspace.onFilesChanged((data) => {
       if (!data.threadIds.includes(threadId)) return
       const changedWorkspacePath = data.literalWorkspacePath ?? data.workspacePath
@@ -1273,7 +1300,7 @@ function GitPanelWorkspaceView({
       if (rejectInFlightRef.current || Date.now() < suppressFileChangeRefreshUntilRef.current) {
         return
       }
-      if (authorizedPath && data.changeType === "meta") onReloadCatalog()
+      if (authorizedPath && data.changeType === "meta") onReloadCatalog?.()
       schedulePanelRefresh(data.changeType === "meta", PANEL_REFRESH_DEBOUNCE_MS)
     })
     return () => {
@@ -1281,7 +1308,7 @@ function GitPanelWorkspaceView({
       fileRefreshTimerRef.current = null
       cleanup()
     }
-  }, [authorizedPath, onReloadCatalog, threadId, workspacePath, schedulePanelRefresh])
+  }, [authorizedPath, knowledgeBaseId, onReloadCatalog, threadId, workspacePath, schedulePanelRefresh])
 
   const captureOperation = useCallback((repository?: GitRepositoryInfo | null) => {
     const scope = operationScope.current
@@ -1514,7 +1541,7 @@ function GitPanelWorkspaceView({
           if (!operation.finishedInCurrentCheckout(result.warning || "提交成功", true)) return
           if (result.warning) toast.warning(result.warning)
           else showToast("提交成功", "success")
-          insertLog("commit成功")
+          if (!knowledgeBaseId) insertLog("commit成功")
           // Remember the card actually committed with for this workspace.
           persistWorkspaceCard(commitCardNumber.trim())
         } else {
@@ -1529,7 +1556,7 @@ function GitPanelWorkspaceView({
           if (!result.success) throw new Error(result.error || "推送失败")
           if (!operation.finishedInCurrentCheckout("推送成功", true)) return
           showToast("推送成功", "success")
-          insertLog("push成功")
+          if (!knowledgeBaseId) insertLog("push成功")
         }
         resetCommitForm()
         setSubmitAction(null)
@@ -1558,6 +1585,7 @@ function GitPanelWorkspaceView({
       captureOperation,
       threadId,
       workspacePath,
+      knowledgeBaseId,
       commitCardNumber,
       pushMetaState,
       writeTarget,
@@ -1799,7 +1827,7 @@ function GitPanelWorkspaceView({
     const treeIndent = treeRow ? 8 + treeRow.depth * 18 : 8
     const ignoreKey = `${repo?.path ?? WORKSPACE_REPOSITORY_KEY}:file:${repo ? stripRepositoryPrefix(file.path, repo) : file.path}`
     const isIgnoring = ignoringPath === ignoreKey
-    const showGitignoreAction = canShowGitignoreAction(fullDisplayPath, file.status)
+    const showGitignoreAction = !knowledgeBaseId && canShowGitignoreAction(fullDisplayPath, file.status)
 
     return (
       <div
@@ -1882,7 +1910,7 @@ function GitPanelWorkspaceView({
     const showPathChange = change.pathChange && previousDisplayPath
     const ignoreKey = `${repo?.path ?? WORKSPACE_REPOSITORY_KEY}:file:${repo ? stripRepositoryPrefix(file.path, repo) : file.path}`
     const isIgnoring = ignoringPath === ignoreKey
-    const showGitignoreAction = canShowGitignoreAction(fullDisplayPath, file.status)
+    const showGitignoreAction = !knowledgeBaseId && canShowGitignoreAction(fullDisplayPath, file.status)
 
     return (
       <div className="flex h-full min-h-0 flex-col">
@@ -1934,107 +1962,109 @@ function GitPanelWorkspaceView({
                   }}
                 />
               )}
-              <Popover
-                open={pendingRevertFile?.path === file.path}
-                onOpenChange={(open) => {
-                  if (revertingFilePath) return
-                  setPendingRevertFile(open ? { ...file, ...panelWriteSnapshot(diffState) } : null)
-                }}
-              >
-                <PopoverAnchor asChild>
-                  <span className="inline-flex">
-                    <IconPopoverButton
-                      icon={
-                        <Undo2
-                          className={cn(
-                            "size-3",
-                            revertingFilePath === file.path && "animate-spin"
-                          )}
-                        />
-                      }
-                      popoverContent="回退文件"
-                      aria-label={revertingFilePath === file.path ? "回退中" : "回退文件"}
-                      align="end"
-                      stopPropagation
-                      disabled={hasPendingCheckout(pendingCheckoutRoots, repo) || Boolean(revertingFilePath && revertingFilePath !== file.path)}
-                      className={cn(
-                        revertingFilePath === file.path && "opacity-80",
-                        revertingFilePath &&
-                          revertingFilePath !== file.path &&
-                          "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted-foreground"
-                      )}
-                      onClick={() => setPendingRevertFile({ ...file, ...panelWriteSnapshot(diffState) })}
-                    />
-                  </span>
-                </PopoverAnchor>
-                <PopoverContent
-                  align="end"
-                  sideOffset={6}
-                  className="w-72 p-3"
-                  onClick={(event) => event.stopPropagation()}
-                  onOpenAutoFocus={(event) => event.preventDefault()}
-                  onCloseAutoFocus={(event) => event.preventDefault()}
+              {!knowledgeBaseId && (
+                <Popover
+                  open={pendingRevertFile?.path === file.path}
+                  onOpenChange={(open) => {
+                    if (revertingFilePath) return
+                    setPendingRevertFile(open ? { ...file, ...panelWriteSnapshot(diffState) } : null)
+                  }}
                 >
-                  <div className="space-y-3">
-                    <div className="space-y-1">
-                      <div className="text-xs font-semibold text-foreground">确认回退文件</div>
-                      <p className="text-xs leading-5 text-muted-foreground">
-                        回退会回退全部变更，不会回退到大模型的上一次修改，请确认是否回退。
-                      </p>
-                    </div>
-                    <div className="rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 text-[11px]">
-                      <div className="mb-1 text-muted-foreground">目标文件</div>
-                      <div className="truncate font-mono text-foreground" title={fullDisplayPath}>
-                        {fullDisplayPath}
-                      </div>
-                      {previousDisplayPath && (
-                        <div
-                          className="mt-1 truncate font-mono text-muted-foreground"
-                          title={previousDisplayPath}
-                        >
-                          {previousDisplayPath}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={Boolean(revertingFilePath)}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          setPendingRevertFile(null)
-                        }}
-                      >
-                        取消
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        size="sm"
-                        disabled={hasPendingCheckout(pendingCheckoutRoots, repo) || Boolean(revertingFilePath)}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          confirmPendingRevertFile()
-                        }}
-                      >
-                        {revertingFilePath === file.path ? (
-                          <>
-                            <Loader2 className="size-3.5 animate-spin" />
-                            回退中...
-                          </>
-                        ) : (
-                          <>
-                            <Undo2 className="size-3.5" />
-                            确认回退
-                          </>
+                  <PopoverAnchor asChild>
+                    <span className="inline-flex">
+                      <IconPopoverButton
+                        icon={
+                          <Undo2
+                            className={cn(
+                              "size-3",
+                              revertingFilePath === file.path && "animate-spin"
+                            )}
+                          />
+                        }
+                        popoverContent="回退文件"
+                        aria-label={revertingFilePath === file.path ? "回退中" : "回退文件"}
+                        align="end"
+                        stopPropagation
+                        disabled={hasPendingCheckout(pendingCheckoutRoots, repo) || Boolean(revertingFilePath && revertingFilePath !== file.path)}
+                        className={cn(
+                          revertingFilePath === file.path && "opacity-80",
+                          revertingFilePath &&
+                            revertingFilePath !== file.path &&
+                            "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted-foreground"
                         )}
-                      </Button>
+                        onClick={() => setPendingRevertFile({ ...file, ...panelWriteSnapshot(diffState) })}
+                      />
+                    </span>
+                  </PopoverAnchor>
+                  <PopoverContent
+                    align="end"
+                    sideOffset={6}
+                    className="w-72 p-3"
+                    onClick={(event) => event.stopPropagation()}
+                    onOpenAutoFocus={(event) => event.preventDefault()}
+                    onCloseAutoFocus={(event) => event.preventDefault()}
+                  >
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <div className="text-xs font-semibold text-foreground">确认回退文件</div>
+                        <p className="text-xs leading-5 text-muted-foreground">
+                          回退会回退全部变更，不会回退到大模型的上一次修改，请确认是否回退。
+                        </p>
+                      </div>
+                      <div className="rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 text-[11px]">
+                        <div className="mb-1 text-muted-foreground">目标文件</div>
+                        <div className="truncate font-mono text-foreground" title={fullDisplayPath}>
+                          {fullDisplayPath}
+                        </div>
+                        {previousDisplayPath && (
+                          <div
+                            className="mt-1 truncate font-mono text-muted-foreground"
+                            title={previousDisplayPath}
+                          >
+                            {previousDisplayPath}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={Boolean(revertingFilePath)}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            setPendingRevertFile(null)
+                          }}
+                        >
+                          取消
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          disabled={hasPendingCheckout(pendingCheckoutRoots, repo) || Boolean(revertingFilePath)}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            confirmPendingRevertFile()
+                          }}
+                        >
+                          {revertingFilePath === file.path ? (
+                            <>
+                              <Loader2 className="size-3.5 animate-spin" />
+                              回退中...
+                            </>
+                          ) : (
+                            <>
+                              <Undo2 className="size-3.5" />
+                              确认回退
+                            </>
+                          )}
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                </PopoverContent>
-              </Popover>
+                  </PopoverContent>
+                </Popover>
+              )}
             </div>
           </div>
           {change.detail && (
@@ -2134,7 +2164,7 @@ function GitPanelWorkspaceView({
     const treeIndent = 8 + row.depth * 18
     const ignoreKey = `${repo?.path ?? WORKSPACE_REPOSITORY_KEY}:directory:${row.fullPath}`
     const isIgnoring = ignoringPath === ignoreKey
-    const showGitignoreAction = row.files.some((file) =>
+    const showGitignoreAction = !knowledgeBaseId && row.files.some((file) =>
       canShowGitignoreAction(file.path, file.status)
     )
 
@@ -2211,11 +2241,11 @@ function GitPanelWorkspaceView({
   const pickedWorkspace = workspaceRepositories.find((repository) =>
     isSameGitWorkspacePath(repository.path, activeRepositoryPath)) ??
     (workspaceRepositories.length === 1 ? workspaceRepositories[0] : null)
-  const repositoryPicker = pickerRepositories.length > 0 && (
+  const repositoryPicker = !knowledgeBaseId && pickerRepositories.length > 0 && (
     <GitPanelRepositoryPicker repositories={pickerRepositories} selected={authorizedRepository ?? pickedWorkspace}
       onSelectAll={catalog.length ? onSelectAll : undefined}
-      onOpen={onReloadCatalog} onSelect={(repository) => {
-        onSelectRepository(repository)
+      onOpen={() => onReloadCatalog?.()} onSelect={(repository) => {
+        onSelectRepository?.(repository)
         if (repository?.source !== "authorized") {
           selectActiveRepository(repository?.path ?? ALL_REPOSITORIES_VALUE)
         }
@@ -2299,7 +2329,7 @@ function GitPanelWorkspaceView({
                   </Badge>
                 )}
               </div>
-              {hasGitRepo && (
+              {hasGitRepo && !knowledgeBaseId && (
                 <p className="mt-1.5 text-xs text-muted-foreground leading-5">
                   {hasMultipleRepositories
                     ? "可在“全部仓库”中跨仓勾选文件提交。选择“全部仓库（工作区）”可逐仓拉取，选中具体仓库可推送或回退。"
@@ -2354,34 +2384,36 @@ function GitPanelWorkspaceView({
 
                   <div className="flex items-center gap-2">
                     <GitRefreshButton loading={loading} disabled={loading} onClick={() => {
-                      onReloadCatalog()
+                      onReloadCatalog?.()
                       void refresh({ meta: true, diff: true })
                     }} />
-                    <button
-                      id="git-pull-button"
-                      onClick={() => {
-                        void runPull()
-                      }}
-                      disabled={pulling || loading || unresolvedRepository || checkoutRefreshPending || activeRepositoryCheckoutPending}
-                      title={activeRepositoryCheckoutPending ? "目标仓库正在切换分支" : "Pull 远端代码"}
-                      aria-label="Pull 远端代码"
-                      className={cn(
-                        "group inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] font-medium",
-                        "border border-border/80 bg-background/60  cursor-pointer ",
-                        "active:scale-[0.97] transition-all duration-200",
-                        pulling &&
-                          "border-blue-400/60 text-blue-600 dark:text-blue-400 bg-blue-50/50 dark:bg-blue-950/30",
-                        "disabled:cursor-not-allowed"
-                      )}
-                    >
-                      <ArrowDown
+                    {!knowledgeBaseId && (
+                      <button
+                        id="git-pull-button"
+                        onClick={() => {
+                          void runPull()
+                        }}
+                        disabled={pulling || loading || unresolvedRepository || checkoutRefreshPending || activeRepositoryCheckoutPending}
+                        title={activeRepositoryCheckoutPending ? "目标仓库正在切换分支" : "Pull 远端代码"}
+                        aria-label="Pull 远端代码"
                         className={cn(
-                          "size-3.5 transition-transform duration-300",
-                          pulling ? "animate-bounce" : "group-hover:translate-y-0.5"
+                          "group inline-flex items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] font-medium",
+                          "border border-border/80 bg-background/60  cursor-pointer ",
+                          "active:scale-[0.97] transition-all duration-200",
+                          pulling &&
+                            "border-blue-400/60 text-blue-600 dark:text-blue-400 bg-blue-50/50 dark:bg-blue-950/30",
+                          "disabled:cursor-not-allowed"
                         )}
-                      />
-                      {pulling ? "拉取中..." : "Pull"}
-                    </button>
+                      >
+                        <ArrowDown
+                          className={cn(
+                            "size-3.5 transition-transform duration-300",
+                            pulling ? "animate-bounce" : "group-hover:translate-y-0.5"
+                          )}
+                        />
+                        {pulling ? "拉取中..." : "Pull"}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -2465,7 +2497,7 @@ function GitPanelWorkspaceView({
                 {skippedDirs.length > 0 && (
                   <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs leading-5 text-amber-700 dark:text-amber-300">
                     <div className="font-medium">
-                      已跳过未加入 .gitignore 的大目录；建议加入 .gitignore 文件长期隐藏
+                      {knowledgeBaseId ? "已跳过未跟踪的大目录" : "已跳过未加入 .gitignore 的大目录；建议加入 .gitignore 文件长期隐藏"}
                     </div>
                     <div className="mt-1 space-y-1">
                       {skippedDirItems.map((item) => {
@@ -2478,29 +2510,31 @@ function GitPanelWorkspaceView({
                             <span className="min-w-0 truncate font-mono" title={item.dir}>
                               {item.displayPath}
                             </span>
-                            <IconPopoverButton
-                              icon={
-                                isIgnoring ? (
-                                  <Loader2 className="size-3 animate-spin" />
-                                ) : (
-                                  <EyeOff className="size-3" />
-                                )
-                              }
-                              popoverContent="加入 .gitignore"
-                              aria-label={`将目录 ${item.dir} 加入 .gitignore`}
-                              align="end"
-                              stopPropagation
-                              disabled={hasPendingCheckout(pendingCheckoutRoots, item.repo) || Boolean(ignoringPath && !isIgnoring)}
-                              className={cn(
-                                "shrink-0 text-amber-700 hover:bg-amber-500/15 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200",
-                                ignoringPath &&
-                                  !isIgnoring &&
-                                  "cursor-not-allowed opacity-40 hover:bg-transparent"
-                              )}
-                              onClick={() => {
-                                void handleAddGitignoreEntry(item.dir, "directory", item.repo)
-                              }}
-                            />
+                            {!knowledgeBaseId && (
+                              <IconPopoverButton
+                                icon={
+                                  isIgnoring ? (
+                                    <Loader2 className="size-3 animate-spin" />
+                                  ) : (
+                                    <EyeOff className="size-3" />
+                                  )
+                                }
+                                popoverContent="加入 .gitignore"
+                                aria-label={`将目录 ${item.dir} 加入 .gitignore`}
+                                align="end"
+                                stopPropagation
+                                disabled={hasPendingCheckout(pendingCheckoutRoots, item.repo) || Boolean(ignoringPath && !isIgnoring)}
+                                className={cn(
+                                  "shrink-0 text-amber-700 hover:bg-amber-500/15 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200",
+                                  ignoringPath &&
+                                    !isIgnoring &&
+                                    "cursor-not-allowed opacity-40 hover:bg-transparent"
+                                )}
+                                onClick={() => {
+                                  void handleAddGitignoreEntry(item.dir, "directory", item.repo)
+                                }}
+                              />
+                            )}
                           </div>
                         )
                       })}
@@ -2734,7 +2768,7 @@ function GitPanelWorkspaceView({
         currentRepositoryLabel={authorizedPath ?? pickedWorkspace?.path ?? workspacePath ?? undefined}
         onSelectAllRepositories={catalog.length > 1 ? () => {
           setSubmitAction(null)
-          onOpenMultiCommit({ cardNumber: commitCardNumber, commitType, commitMessage, history: commitHistory })
+          onOpenMultiCommit?.({ cardNumber: commitCardNumber, commitType, commitMessage, history: commitHistory })
         } : undefined}
         repositoryPath={commitRepositoryPath}
         repositoryLoading={commitMetaLoading}
@@ -2782,6 +2816,7 @@ function GitPanelWorkspaceView({
         }}
       />
       <GitPushDialog
+        container={pushDialogContainer}
         open={!checkoutRefreshPending && submitAction === "push"}
         running={running === "push"}
         submitDisabled={activeRepositoryCheckoutPending || Boolean(authorizedPath && !pushMetaState?.panelRevision)}

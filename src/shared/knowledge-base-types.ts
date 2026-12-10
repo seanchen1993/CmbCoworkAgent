@@ -1,4 +1,5 @@
 export type KnowledgeBaseVisibility = "visible" | "unavailable"
+export type KnowledgeBaseType = 0 | 1
 export type KnowledgeWorkspaceRole = "read" | "write"
 export type KnowledgeWorkspaceStatus = "not_downloaded" | "success" | "failed" | "blocked"
 
@@ -11,6 +12,7 @@ export interface KnowledgeWorkspaceState {
 export interface KnowledgeBaseStateItem {
   idKey: string
   type: "public"
+  knowledgeType: KnowledgeBaseType
   name: string
   description: string
   ownerId: string

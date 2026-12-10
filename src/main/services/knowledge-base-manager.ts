@@ -4,6 +4,7 @@ import type {
   KnowledgeBaseState,
   KnowledgeBaseStateItem,
   KnowledgeBaseSyncResult,
+  KnowledgeBaseType,
   KnowledgeDepositionWorkspace,
   KnowledgeWorkspaceRole,
   KnowledgeWorkspaceState,
@@ -150,6 +151,7 @@ async function queryCloudKnowledgeBases(): Promise<ReturnType<typeof parseCloudK
             },
             {
               idKey: "hello-world-master",
+              knowledgeType: 1,
               name: "Hello World 测试知识库",
               description: "外网多知识库调试",
               repoUrl: "https://github.com/octocat/Hello-World.git",
@@ -490,7 +492,8 @@ export async function resolveProjectKnowledgeBases(
   for (const id of new Set(ids.map((id) => id.trim()).filter(Boolean))) {
     const item = state?.knowledgeBases.find((entry) => entry.idKey === id)
     if (
-      item?.workspaces.find((entry) => entry.role === "read")?.status === "success" &&
+      item?.knowledgeType === 0 &&
+      item.workspaces.find((entry) => entry.role === "read")?.status === "success" &&
       (await isValidKnowledgeDirectory(id, "read"))
     ) {
       result.push({ id: item.idKey, name: item.name, path: knowledgeDirectory(id, "read") })
@@ -508,12 +511,34 @@ export async function resolveKnowledgeDepositionPath(
   const id = targetId ?? ids[0]
   if (!ids.includes(id)) throw new Error("所选知识库未绑定到当前项目")
   const item = (await readKnowledgeState())?.knowledgeBases.find((entry) => entry.idKey === id)
-  if (!item || !(await isValidKnowledgeDirectory(id, "write"))) {
+  if (item?.knowledgeType === 1) throw new Error("所选知识库只能用于产物归档")
+  return resolveKnowledgeWritePath(item)
+}
+
+async function resolveKnowledgeWritePath(item: KnowledgeBaseStateItem | undefined): Promise<string> {
+  if (!item || !(await isValidKnowledgeDirectory(item.idKey, "write"))) {
     throw new Error("知识沉淀工作区不可用，请前往公共系统约束 Tab 下载或处理")
   }
-  const path = knowledgeDirectory(id, "write")
+  const path = knowledgeDirectory(item.idKey, "write")
   if (isKnowledgeDirectoryBusy(path)) throw new Error("知识库正在同步或删除，请稍后再发起沉淀会话")
   return path
+}
+
+export async function resolveKnowledgeGitWorkspace(idKey: string, writing = false): Promise<string> {
+  if (typeof idKey !== "string" || !idKey.trim()) throw new Error("未选择知识库")
+  const item = (await readKnowledgeState())?.knowledgeBases.find((entry) => entry.idKey === idKey)
+  if (item?.visibility !== "visible") throw new Error("该知识库当前不可用")
+  const workspacePath = await resolveKnowledgeWritePath(item)
+  if (writing && isKnowledgeDirectoryInUse(workspacePath)) {
+    throw new Error("沉淀会话正在使用该工作区，请在会话结束后提交")
+  }
+  return workspacePath
+}
+
+export async function resolveArtifactArchiveWorkspace(idKey: string): Promise<string> {
+  const item = (await readKnowledgeState())?.knowledgeBases.find((entry) => entry.idKey === idKey)
+  await assertSelectableKnowledgeBase(item, 1)
+  return resolveKnowledgeWritePath(item)
 }
 
 export async function prepareKnowledgeDeposition(
@@ -542,16 +567,26 @@ export async function assertSelectableKnowledgeBaseIds(
   for (const id of normalized) {
     if (preservedIds.includes(id)) continue
     const selected = state?.knowledgeBases.find((item) => item.idKey === id)
-    if (
-      !selected ||
-      selected.visibility !== "visible" ||
-      selected.workspaces.find((entry) => entry.role === "read")?.status !== "success" ||
-      !(await isValidKnowledgeDirectory(id, "read"))
-    ) {
-      throw new Error("所选知识库当前不可用，请刷新知识库列表后重试")
-    }
+    await assertSelectableKnowledgeBase(selected, 0)
   }
   return normalized
+}
+
+async function assertSelectableKnowledgeBase(
+  item: KnowledgeBaseStateItem | undefined,
+  knowledgeType: KnowledgeBaseType
+): Promise<void> {
+  if (
+    !item ||
+    item.visibility !== "visible" ||
+    item.workspaces.find((entry) => entry.role === "read")?.status !== "success" ||
+    !(await isValidKnowledgeDirectory(item.idKey, "read"))
+  ) {
+    throw new Error("所选知识库当前不可用，请刷新知识库列表后重试")
+  }
+  if (item.knowledgeType !== knowledgeType) {
+    throw new Error(knowledgeType === 1 ? "请选择产物归档知识库" : "请选择代码知识库")
+  }
 }
 
 function runBackgroundRefresh(): void {

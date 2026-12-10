@@ -693,7 +693,7 @@ export function KnowledgeDialog({
         {knowledgeBaseIds.length > 1 && (
           <KnowledgeDepositionTarget
             items={knowledgeBaseIds.flatMap((id) =>
-              knowledgeBases.filter((item) => item.idKey === id)
+              knowledgeBases.filter((item) => item.idKey === id && item.knowledgeType === 0)
             )}
             value={targetId}
             disabled={submitting}

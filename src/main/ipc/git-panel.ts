@@ -5,6 +5,7 @@ import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile, rm, st
 import * as path from "path"
 import { promisify } from "util"
 import { getThreadCore } from "../db"
+import { resolveKnowledgeGitWorkspace } from "../services/knowledge-base-manager"
 import { mutateLatestThreadMetadata, parseThreadMetadata } from "../services/thread-metadata"
 import { getOpenworkDir } from "../storage"
 import { CMBDEVCLAW_INTERNAL_GIT_ENV } from "../services/git-hook-service"
@@ -1439,33 +1440,58 @@ async function rejectWorktreePaths(params: {
   access?: ExternalPanelAccess
 }): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> {
   const { threadId, filePaths, options } = params
+  const knowledgeBaseId = options?.knowledgeBaseId
   const startedAt = Date.now()
   const hasExplicitSelection = Array.isArray(filePaths)
-  const preparation = prepareGitPanelWrite(options?.panelRepository ? "exclusive-panel" : "panel")
+  const external = knowledgeBaseId === undefined && options?.panelRepository === true
+  const preparation = prepareGitPanelWrite(external ? "exclusive-panel" : "panel")
   let releaseWrite: (() => void) | undefined
   try {
-    const entryThread = getThreadCore(threadId)
-    if (!entryThread) return { success: false, error: "任务不存在" }
-    const expectedThreadIncarnation = captureThreadIncarnation(entryThread)
-    const context = await getThreadWorkspaceContext(threadId)
-    if (!matchesThreadIncarnation(getThreadCore(threadId), expectedThreadIncarnation)) {
-      return { success: false, error: "任务已被替换，忽略过期的回退请求" }
+    if (
+      knowledgeBaseId !== undefined &&
+      (!hasExplicitSelection ||
+        filePaths.length === 0 ||
+        filePaths.some((filePath) => typeof filePath !== "string" || !filePath.trim()))
+    ) {
+      return { success: false, error: "请选择要回退的文件" }
     }
-    if (!context.workspacePath) {
-      return { success: false, error: "当前任务不在 Git 仓库中" }
-    }
-    const workspacePath = context.workspacePath
-    const capturedGitMetadataIdentity = getGitMetadataIdentity(context.metadata)
 
-    const target = await resolvePanelWriteTarget(workspacePath, threadId, params.event, options, params.access)
+    let expectedThreadIncarnation: ReturnType<typeof captureThreadIncarnation> | undefined
+    let capturedGitMetadataIdentity: GitMetadataIdentity | undefined
+    let workspacePath: string
+    if (knowledgeBaseId === undefined) {
+      const entryThread = getThreadCore(threadId)
+      if (!entryThread) return { success: false, error: "任务不存在" }
+      expectedThreadIncarnation = captureThreadIncarnation(entryThread)
+      const context = await getThreadWorkspaceContext(threadId)
+      if (!matchesThreadIncarnation(getThreadCore(threadId), expectedThreadIncarnation)) {
+        return { success: false, error: "任务已被替换，忽略过期的回退请求" }
+      }
+      if (!context.workspacePath) {
+        return { success: false, error: "当前任务不在 Git 仓库中" }
+      }
+      workspacePath = context.workspacePath
+      capturedGitMetadataIdentity = getGitMetadataIdentity(context.metadata)
+    } else {
+      workspacePath = await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
+    }
+
+    const target: PanelWriteTarget | { error: string } = knowledgeBaseId === undefined
+      ? await resolvePanelWriteTarget(workspacePath, threadId, params.event, options, params.access)
+      : await resolveGitOperationPath(workspacePath)
     if ("error" in target) return { success: false, error: target.error }
 
     const worktreePath = target.worktreePath
     const gitRoot = target.gitRoot
-    const external = options?.panelRepository === true
+    if (knowledgeBaseId !== undefined && (await realpath(gitRoot)) !== (await realpath(workspacePath))) {
+      return { success: false, error: "沉淀工作区不是有效的 Git 仓库" }
+    }
     const exactPaths = external || options?.repositoryRelativePaths === true
     if (exactPaths) assertExactPanelFiles(worktreePath, filePaths)
     releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
+    if (knowledgeBaseId !== undefined) {
+      await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
+    }
     const explicitSelections = hasExplicitSelection
       ? (filePaths || [])
           .map((rawPath) => {
@@ -1479,7 +1505,10 @@ async function rejectWorktreePaths(params: {
             return {
               rawPath,
               primaryPath,
-              basenameFallbackPath: getBasenameFallbackPath(worktreePath, rawPath, primaryPath)
+              basenameFallbackPath:
+                knowledgeBaseId === undefined
+                  ? getBasenameFallbackPath(worktreePath, rawPath, primaryPath)
+                  : null
             }
           })
           .filter(
@@ -1614,6 +1643,9 @@ async function rejectWorktreePaths(params: {
       `clean 完成：${plan.cleanTargets.length} 个文件，耗时 ${formatDurationMs(cleanStartedAt)}`
     )
 
+    if (knowledgeBaseId !== undefined) {
+      return { success: true, revertedFileCount: changedEntries.length }
+    }
     const touchedTargets = plan.touchedTargets.length > 0 ? plan.touchedTargets : targetPaths
     const convertedTouchedTargets =
       path.resolve(gitRoot) === path.resolve(worktreePath)
@@ -1629,7 +1661,10 @@ async function rejectWorktreePaths(params: {
     const latestMetadata = parseThreadMetadata(latestThread?.metadata)
     const latestGitMetadataIdentity = getGitMetadataIdentity(latestMetadata)
     if (
-      !external && matchesThreadIncarnation(latestThread, expectedThreadIncarnation) &&
+      !external &&
+      expectedThreadIncarnation &&
+      capturedGitMetadataIdentity &&
+      matchesThreadIncarnation(latestThread, expectedThreadIncarnation) &&
       gitMetadataIdentityEquals(latestGitMetadataIdentity, capturedGitMetadataIdentity)
     ) {
       mutateLatestThreadMetadata(threadId, (current) => {
@@ -1987,12 +2022,15 @@ export function registerGitPanelHandlers(ipcMain: IpcMain, access?: ExternalPane
     "git-panel:getCommitHistory",
     async (event, { threadId, options }: { threadId: string; options?: GitPanelOperationOptions }) => {
       try {
-        if (options?.panelRepository) {
+        const knowledgeBaseId = options?.knowledgeBaseId
+        if (knowledgeBaseId === undefined && options?.panelRepository) {
           if (!access) throw new Error("请在桌面任务窗口查看授权仓库")
           const history = await access.readHistory(event, threadId, options.worktreePath)
           return { success: true, ...history }
         }
-        const workspacePath = getThreadWorkspacePath(threadId)
+        const workspacePath = knowledgeBaseId !== undefined
+          ? await resolveKnowledgeGitWorkspace(knowledgeBaseId)
+          : getThreadWorkspacePath(threadId)
         if (!workspacePath) {
           return {
             success: false,
