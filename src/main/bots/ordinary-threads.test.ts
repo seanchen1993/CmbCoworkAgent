@@ -207,7 +207,7 @@ describe("ordinary desktop conversation discovery and reading", () => {
   it("excludes a denied desktop delivery from ordinary and newly linked Bot history reads and searches", async () => {
     const f = setupHistoryNavigation()
     try {
-      const ref = create("desktop-before-bot-link")
+      const ref = create("desktop-before-bot-link", { workspacePath: directory })
       db.upsertThreadMessages(ref.threadId, [message("unsent", "Omitted report document"), message("ordinary", "Continue work")])
       db.getDb().run("INSERT INTO chat_image_messages VALUES (?, ?, ?, ?)", [ref.threadId, "unsent", "v4:test",
         JSON.stringify({ deliveryStatus: "rejected", phase: "failed", images: [] })])
