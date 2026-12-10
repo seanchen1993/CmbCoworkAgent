@@ -73,6 +73,7 @@ try {
     import { createRoot } from "react-dom/client"
     import "/src/renderer/src/index.css"
     import { MessageImageGallery } from "/src/renderer/src/components/chat/MessageImageGallery.tsx"
+    import { AttachmentImagePreview } from "/src/renderer/src/components/chat/AttachmentImagePreview.tsx"
     import { MessageBubble } from "/src/renderer/src/components/chat/MessageBubble.tsx"
     import { ChatUserImagePresentationContext } from "/src/renderer/src/components/chat/chat-presentation-context.ts"
     import type { Message } from "/src/renderer/src/types.ts"
@@ -109,7 +110,19 @@ try {
         {mounted && <Conversation key={surface + readOnly} surface={surface} readOnly={readOnly} />}
       </main>
     }
-    createRoot(document.querySelector("#root")).render(<Fixture />)
+    const draftFiles = [
+      { filename: "报告.docx", embeddedImages: [{ id: "first" }] },
+      { filename: "报告.docx", botInputId: "second", embeddedImageCount: 20 },
+      { filename: "photo.png", image: { id: "photo" } }
+    ]
+    function DraftFixture() {
+      return draftFiles.map((file, index) => <section key={index} data-draft={index}>
+        <AttachmentImagePreview attachment={file} read={window.readDraftPreview} />
+      </section>)
+    }
+    createRoot(document.querySelector("#root")).render(
+      location.search === "?draft" ? <DraftFixture /> : <Fixture />
+    )
   `
   )
   server = await createServer({
@@ -163,6 +176,15 @@ try {
   await page.addInitScript(
     ({ url }) => {
       window.imageReads = []
+      window.draftReads = []
+      window.readDraftPreview = async file => {
+        const id = file.botInputId ?? file.image?.id ?? file.embeddedImages[0].id
+        window.draftReads.push(id)
+        if (id === "second") return new Promise(resolve => {
+          window.finishDraftRead = filename => resolve([{ filename, url }])
+        })
+        return [{ filename: file.filename, url }]
+      }
       window.api = {
         file: {
           readMessageChatImages: async (request) => {
@@ -176,6 +198,31 @@ try {
   )
   const origin = server.resolvedUrls.local[0]
   const path = relative(root, join(fixture, "index.html")).replaceAll("\\", "/")
+  await page.goto(origin + path + "?draft", { waitUntil: "domcontentloaded", timeout: 90_000 })
+  const report = page.locator('[data-draft="1"]')
+  const toggle = report.getByRole("button", { name: "含 20 张图", exact: true })
+  await page.getByRole("button", { name: "预览图片 photo.png", exact: true }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo"])
+  await toggle.click()
+  await page.waitForFunction(() => window.draftReads.length === 2)
+  await toggle.click()
+  await toggle.click()
+  await page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await page.evaluate(() => window.finishDraftRead("current.png"))
+  await report.getByRole("button", { name: "预览图片 current.png", exact: true }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo", "second"])
+  await toggle.click()
+  assert.equal(await report.locator("img").count(), 0)
+  await toggle.click()
+  await page.waitForFunction(() => window.draftReads.length === 3)
+  await toggle.click()
+  await page.evaluate(() => window.finishDraftRead("stale.png"))
+  await toggle.click()
+  await page.waitForFunction(() => window.draftReads.length === 4)
+  await page.evaluate(() => window.finishDraftRead("fresh.png"))
+  await report.getByRole("button", { name: "预览图片 fresh.png", exact: true }).waitFor()
+  assert.equal(await page.getByRole("button", { name: "预览图片 stale.png" }).count(), 0)
   for (const surface of ["default", "harness-project", "harness-feature-session"]) {
     console.log("Checking image preview for " + surface)
     await page.goto(origin + path + "?surface=" + surface, {
