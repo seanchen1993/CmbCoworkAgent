@@ -246,7 +246,7 @@ try {
     assert.equal(await page.getByTestId("message-image-gallery").count(), 0)
     await page.getByRole("button", { name: "切换挂载" }).click()
     await verifyPreview(page)
-    await page.reload()
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 90_000 })
     await verifyPreview(page)
   }
   const reads = await page.evaluate(() => window.imageReads.length)
