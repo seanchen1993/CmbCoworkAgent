@@ -40,11 +40,12 @@ beforeEach(() => {
         child.emit("close")
         return
       }
-      if (request.action === "capture" && holdCapture) return
+      const capture = request.action === "capture" || request.action === "capture-png"
+      if (capture && holdCapture) return
       const value =
         request.action === "create"
           ? { targetId: pages[created++].targetId }
-          : request.action === "capture"
+          : capture
             ? captureValue
             : "Native title"
       queueMicrotask(() => child.emit("message", { id: request.id, value }))
@@ -189,6 +190,24 @@ describe("Electron Bot browser native capture RPC", () => {
       "owned-1",
       "owned-2"
     ])
+  })
+
+  it("serializes previews and attachment captures on the same native page without mixing encodings", async () => {
+    engine = await startElectronBotBrowser("/synthetic-profile")
+    const page = await engine.createPage()
+    holdCapture = true
+    child.send.mockClear()
+    const preview = engine.capturePage(page)
+    const attachment = engine.capturePage(page, "png")
+    const nextPreview = engine.capturePage(page)
+    const coalesced = engine.capturePage(page)
+    for (const [index, action] of ["capture", "capture-png", "capture"].entries()) {
+      await vi.waitFor(() => expect(child.send).toHaveBeenCalledTimes(index + 1))
+      const [request] = child.send.mock.calls[index]
+      expect(request).toMatchObject({ action, targetId: "owned-1" })
+      child.emit("message", { id: request.id, value: Buffer.from(String(index)).toString("base64") })
+    }
+    expect((await Promise.all([preview, attachment, nextPreview, coalesced])).map(b => b.toString())).toEqual(["0", "1", "2", "2"])
   })
 
   it("rejects invalid or empty capture replies and logs only a fixed failure classification", async () => {

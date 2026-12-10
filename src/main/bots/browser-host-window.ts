@@ -33,7 +33,8 @@ input{flex:1;min-width:60px;padding:0 10px}#return{background:#222;color:white;b
 /** Trusted chrome and untrusted web content occupy separate WebContents. */
 export class BotBrowserWindow extends BaseWindow {
   readonly webContents: WebContents
-  readonly toolbar: WebContentsView
+  toolbar?: WebContentsView
+  private readonly page: WebContentsView
   private generation?: number
   private instruction?: string
 
@@ -58,37 +59,14 @@ export class BotBrowserWindow extends BaseWindow {
       }
     })
     this.webContents = page.webContents
-    this.toolbar = new WebContentsView({
-      webPreferences: {
-        partition: "bot-browser-toolbar",
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        preload: join(__dirname, "bot-browser-toolbar-preload.js")
-      }
-    })
+    this.page = page
     this.contentView.addChildView(page)
-    this.contentView.addChildView(this.toolbar)
-    const layout = () => {
-      const [width, height] = this.getContentSize()
-      this.toolbar.setBounds({ x: 0, y: 0, width, height: toolbarHeight })
-      page.setBounds({ x: 0, y: toolbarHeight, width, height: Math.max(0, height - toolbarHeight) })
-    }
-    this.on("resize", layout)
-    layout()
+    this.on("resize", () => this.layout())
+    this.layout()
     this.setMenuBarVisibility(false)
-    this.toolbar.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
-    this.toolbar.webContents.on("will-navigate", (event) => event.preventDefault())
-    this.toolbar.webContents.on("did-finish-load", () => this.updateToolbar())
-    void this.toolbar.webContents
-      .loadURL("data:text/html;charset=utf-8," + encodeURIComponent(toolbarHtml))
-      .catch(() => {
-        if (!this.isDestroyed()) this.destroy()
-      })
     this.webContents.on("before-input-event", (event, input) => {
       if (
-        input.type === "keyDown" &&
+        this.toolbar && input.type === "keyDown" &&
         (input.control || input.meta) &&
         input.key.toLowerCase() === "l"
       ) {
@@ -107,9 +85,37 @@ export class BotBrowserWindow extends BaseWindow {
       if (!this.isDestroyed()) this.destroy()
     })
     this.once("closed", () => {
-      if (!this.toolbar.webContents.isDestroyed()) this.toolbar.webContents.close()
+      if (this.toolbar && !this.toolbar.webContents.isDestroyed()) this.toolbar.webContents.close()
       if (!this.webContents.isDestroyed()) this.webContents.close()
     })
+  }
+
+  private layout(): void {
+    const [width, height] = this.getContentSize()
+    this.toolbar?.setBounds({ x: 0, y: 0, width, height: toolbarHeight })
+    // Keep the site's viewport stable when the user takes over.
+    this.page.setBounds({ x: 0, y: toolbarHeight, width, height: Math.max(0, height - toolbarHeight) })
+  }
+
+  private createToolbar(): void {
+    const toolbar = new WebContentsView({
+      webPreferences: {
+        partition: "bot-browser-toolbar",
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        preload: join(__dirname, "bot-browser-toolbar-preload.js")
+      }
+    })
+    this.toolbar = toolbar
+    this.contentView.addChildView(toolbar)
+    this.layout()
+    toolbar.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+    toolbar.webContents.on("will-navigate", (event) => event.preventDefault())
+    toolbar.webContents.on("did-finish-load", () => this.updateToolbar())
+    void toolbar.webContents.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(toolbarHtml))
+      .catch(() => { if (!this.isDestroyed()) this.destroy() })
   }
 
   loadURL(url: string) {
@@ -119,6 +125,7 @@ export class BotBrowserWindow extends BaseWindow {
   setControl(generation?: number, instruction?: string) {
     this.generation = generation
     this.instruction = instruction
+    if (generation !== undefined && !this.toolbar) this.createToolbar()
     this.updateToolbar()
   }
 
@@ -126,7 +133,7 @@ export class BotBrowserWindow extends BaseWindow {
     if (
       this.isDestroyed() ||
       this.webContents.isDestroyed() ||
-      this.toolbar.webContents.isDestroyed()
+      !this.toolbar || this.toolbar.webContents.isDestroyed()
     )
       return
     this.setTitle(this.webContents.getTitle() || "CMBDevClaw · Bot 浏览器")

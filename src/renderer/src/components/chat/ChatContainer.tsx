@@ -1,3 +1,4 @@
+import { isBotSkill } from "../../../../shared/bots/skill-selection"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { prepareBtwComposerFocus } from "@/lib/btw-composer-focus"
@@ -2062,10 +2063,11 @@ export function ChatContainer({
     const scoped = managedTurn?.templateSkills?.length
       ? [...catalogSkills.filter(s=>!managedTurn.templateSkills!.some(t=>t.name===s.name)),...managedTurn.templateSkills.map(s=>({...s,description:"Bot 模板技能",version:"",source:"user" as const}))]
       : catalogSkills
-    if (allowed == null) return scoped
+    const available = surface === "bot" ? scoped.filter(isBotSkill) : scoped
+    if (allowed == null) return available
     const names = new Set(allowed)
-    return scoped.filter((skill) => names.has(skill.name))
-  }, [catalogSkills, managedTurn?.allowedSkillNames, managedTurn?.templateSkills])
+    return available.filter((skill) => names.has(skill.name))
+  }, [catalogSkills, managedTurn?.allowedSkillNames, managedTurn?.templateSkills, surface])
   const [skillsLoading, setSkillsLoading] = useState(initialSkillCatalogState.loading)
   const [skillsHarnessProjectId, setSkillsHarnessProjectId] = useState<string | null>(
     initialSkillCatalogState.resolvedProjectId

@@ -145,6 +145,99 @@ afterEach(async () => {
 })
 
 describe("Bot browser ownership and control", () => {
+  it("exports only the explicitly owned viewport PNG and leaves no attachment after a failed capture", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    await expect(service.act("a", { action: "screenshot" }, signal())).rejects.toThrow("pageId")
+    expect(launch).not.toHaveBeenCalled()
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const capture = vi.mocked((await launch.mock.results[0].value as BotBrowserEngine).capturePage)
+    await expect(service.act("b", { action: "screenshot", pageId }, signal())).rejects.toThrow("不属于此 Bot")
+    expect(capture).not.toHaveBeenCalled()
+    const fileLock = vi.fn((operation: () => Promise<string>) => operation())
+    const shot = () => service.act("a", { action: "screenshot", pageId }, signal(), undefined, fileLock)
+    capture.mockResolvedValueOnce(Buffer.from("not a PNG"))
+    await expect(shot()).rejects.toThrow("PNG")
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jqasAAAAASUVORK5CYII=", "base64")
+    capture.mockImplementationOnce(async () => {
+      context.entries[0].address = "https://example.test/changed"
+      return png
+    })
+    await expect(shot()).rejects.toThrow("已跳转")
+    expect(readdirSync(directory)).toEqual([])
+    capture.mockResolvedValueOnce(png)
+    const receipt = JSON.parse(await shot())
+    expect(fileLock).toHaveBeenCalledTimes(3)
+    expect(capture).toHaveBeenLastCalledWith(context.entries[0], "png")
+    expect(receipt).toEqual({ pageId, file: expect.stringMatching(/^网页截图-[\da-f-]+\.png$/), mimeType: "image/png", size: png.length })
+    expect(readdirSync(directory)).toEqual([receipt.file])
+    expect(readFileSync(join(directory, receipt.file))).toEqual(png)
+  })
+
+  it("waits for a retiring host and preserves the last page during a human login", async () => {
+    const closing = deferred()
+    vi.useFakeTimers()
+    try {
+      const observe = async () => JSON.parse(await service.act("a", { action: "observe" }, signal()))
+      const closePage = (pageId: string) => service.act("a", { action: "close", pageId }, signal())
+      const { pageId } = await observe()
+      const engine = await launch.mock.results[0].value as BotBrowserEngine
+      const close = vi.spyOn(engine, "close").mockImplementationOnce(() => closing.promise)
+      await service.takeOver("a", pageId, "请完成登录")
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect((await service.preview("a", pageId)).control).toBe("human")
+      expect(close).not.toHaveBeenCalled()
+      await service.giveBack("a")
+      await closePage(pageId)
+      await vi.advanceTimersByTimeAsync(29_000)
+      const second = await observe()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(close).not.toHaveBeenCalled()
+      await closePage(second.pageId)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect((await service.preview("a")).pages).toHaveLength(0)
+      const reopened = observe()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(launch).toHaveBeenCalledTimes(1)
+      closing.resolve()
+      const third = await reopened
+      expect(launch).toHaveBeenCalledTimes(2)
+      expect(third.pageId).not.toBe(second.pageId)
+      await expect(service.act("a", { action: "screenshot", pageId }, signal())).rejects.toThrow("已关闭")
+    } finally {
+      closing.resolve()
+      vi.useRealTimers()
+    }
+  })
+
+  it("releases the empty host only after its outstanding download has settled", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const engine = await launch.mock.results[0].value as BotBrowserEngine
+    const close = vi.spyOn(engine, "close")
+    const started = deferred(), finish = deferred(), deleted = deferred()
+    vi.useFakeTimers()
+    try {
+      context.entries[0].emit("download", {
+        suggestedFilename: () => "invoice.txt",
+        saveAs: async (target: string) => { started.resolve(); await finish.promise; writeFileSync(target, "fixture") },
+        delete: async () => { deleted.resolve() },
+        cancel: async () => { finish.resolve() }
+      })
+      await started.promise
+      await service.act("a", { action: "close", pageId }, signal())
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(close).not.toHaveBeenCalled()
+      finish.resolve()
+      await deleted.promise
+      await vi.advanceTimersByTimeAsync(30_001)
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      finish.resolve()
+      vi.useRealTimers()
+    }
+  })
+
   it("reads WPS only in its owned page, and respects human control before reading", async () => {
     const a = JSON.parse(await service.act("a", { action: "observe" }, signal()))
     const b = JSON.parse(await service.act("b", { action: "observe" }, signal()))
@@ -376,6 +469,7 @@ describe("Bot browser ownership and control", () => {
       page.emit("dialogclosed", dialog)
       await vi.advanceTimersByTimeAsync(30_000)
       expect(page.closed).toBe(true)
+      await vi.advanceTimersByTimeAsync(30_000) // last page closed: let the idle host retire
       expect(vi.getTimerCount()).toBe(0)
       expect(page.listenerCount("dialogclosed")).toBe(1) // only ownership tracking remains
     } finally { run.mockRestore(); vi.useRealTimers() }
@@ -406,6 +500,7 @@ describe("Bot browser ownership and control", () => {
         expect(page.closed).toBe(false)
         await vi.advanceTimersByTimeAsync(1)
         expect(page.closed).toBe(true)
+        await vi.advanceTimersByTimeAsync(30_000) // last page closed: let the idle host retire
         expect(vi.getTimerCount()).toBe(0)
       } finally { run.mockRestore(); vi.useRealTimers() }
     }

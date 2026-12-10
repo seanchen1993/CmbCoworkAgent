@@ -122,6 +122,27 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true })
 })
 describe("Bot template lifecycle", () => {
+  it("keeps workbench recording available in ordinary chats and out of Bot runs and shares, including saved choices", async () => {
+    const reserved = "devclaw-in-app-browser"
+    const names = [reserved, "weekly-review"]
+    const dir = join(root, "skills")
+    for (const name of names) {
+      await fs.mkdir(join(dir, name), { recursive: true })
+      await fs.writeFile(join(dir, name, "SKILL.md"), `---\nname: ${name}\ndescription: fixture\n---\nRead the weekly report.`)
+    }
+    fixtures.global = [dir]
+    const bot = store.create({ name: "Bot", color: "#111111", modelRef: null, instructions: "", allowedSkillNames: names })
+    const ref = { name: reserved, path: join(dir, reserved, "SKILL.md") }
+    expect(await validateExplicitSkillReference(ref)).toBeNull()
+    expect((await choices(host, bot.id)).skills.map(skill => skill.name)).toEqual(["weekly-review"])
+    await withBotTemplate(bot, async () => {
+      expect(await validateExplicitSkillReference(ref, undefined, names)).toContain("当前可用范围")
+      await expect(resolveNamedBotSkill({ name: reserved }, names)).rejects.toThrow("当前 Bot 的可用范围")
+      expect((await resolveNamedBotSkill({ name: "weekly-review" }, names)).name).toBe("weekly-review")
+    })
+    expect(await validateExplicitSkillReference(ref)).toBeNull()
+  })
+
   it("publishes only reviewed shared memories and installs independent, editable copies", async () => {
     const author = store.create({
       name: "作者",

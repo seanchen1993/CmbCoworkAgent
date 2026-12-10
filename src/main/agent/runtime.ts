@@ -1,5 +1,6 @@
 import { getMcpConnectors } from "../storage"
-import { templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
+import { isBotSkill } from "../../shared/bots/skill-selection"
+import { isBotRuntime, templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
@@ -745,6 +746,7 @@ const BOT_BROWSER_ACTIONS = new Set([
   "fill",
   "press",
   "scroll",
+  "screenshot",
   "close",
   "upload",
   "dialog",
@@ -6276,15 +6278,22 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
   const sessionAllowedSkillNames = allowedSkillNames
   const includeTemplateSkill = templateSkillFilter()
   const allowedSkillRootDirs =
-    sessionAllowedSkillNames === undefined && !includeTemplateSkill
+    sessionAllowedSkillNames === undefined && (!includeTemplateSkill || includeTemplateSkill === isBotSkill)
       ? undefined
       : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames, includeTemplateSkill)
   const skillLifecycleSources = [...skillLifecycleRootSources, ...pluginSkillSourceMetadata]
-  backend.setHiddenSkillDirs(getDisabledSkillDirs())
-  backend.setAllowedSkillNames(sessionAllowedSkillNames)
+  const hiddenSkillDirs = [...getDisabledSkillDirs()]
+  // Reuse the lifecycle inventory so an unrestricted Bot never needs a second disk scan.
+  const visibleSkill = includeTemplateSkill && ((skill: { name: string; rootDir: string }) => {
+    if (includeTemplateSkill(skill)) return true
+    hiddenSkillDirs.push(skill.rootDir)
+    return false
+  })
   backend.setSkillLifecycleRegistry(
-    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources, undefined, includeTemplateSkill) : undefined
+    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources, undefined, visibleSkill) : undefined
   )
+  backend.setHiddenSkillDirs(hiddenSkillDirs)
+  backend.setAllowedSkillNames(sessionAllowedSkillNames)
   console.log("[Runtime] All skills sources combined:", allSkillsSources)
   console.log("[Runtime] All skills sources count:", allSkillsSources.length)
   console.log("[Runtime] Skills sources:", skillsSources, "Plugin skills:", pluginSkillsSources)
@@ -6475,7 +6484,7 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
     console.warn("[Runtime] Failed to check LSP config:", e)
   }
 
-  if (!disableMcpTools && !isConstrainedCoordinatorWorker) {
+  if (!disableMcpTools && !isConstrainedCoordinatorWorker && !isBotRuntime() && !options.botCommunication) {
     extraTools.push(
       ...(await createInAppBrowserAgentTools(allMcpTools, {
         workspacePath,

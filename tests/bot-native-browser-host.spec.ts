@@ -23,7 +23,8 @@ const { app, nativeImage } = require('electron');
 app.setPath('userData', ${JSON.stringify(join(root, "parent-profile"))});
 app.on('window-all-closed', () => {});
 app.whenReady().then(async () => {
-  const { startElectronBotBrowser, BotBrowserService, BrowserService, syncBotBrowserProfile, BotBrowserWindow, showBotBrowserWindow } = require(${JSON.stringify(resolve(process.env.BOT_TEST_APP_OUT ?? "out", "main/bots-browser-e2e.js"))});
+  const api = require(${JSON.stringify(resolve(process.env.BOT_TEST_APP_OUT ?? "out", "main/bots-browser-e2e.js"))});
+  const { startElectronBotBrowser, BotBrowserService, BrowserService, syncBotBrowserProfile, BotBrowserWindow, showBotBrowserWindow } = api;
   const foregroundWindow = new BotBrowserWindow();
   showBotBrowserWindow(foregroundWindow);
   await new Promise(resolve => setTimeout(resolve, 100));
@@ -268,6 +269,7 @@ app.whenReady().then(async () => {
     console.log('BOT_NATIVE_DIALOG_CLOSE_PASS: accept/dismiss/alert, preview, return, input and same-page HTML5 drag');
     await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/bot-browser-automation-journey.mjs")).href)})).default(service, engine, fixtureUrl, workspace);
     await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/bot-browser-wps-journey.mjs")).href)})).default(service, engine, BrowserService, syncBotBrowserProfile);
+    await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/bot-browser-capture-journey.mjs")).href)})).default(api, service, fixtureUrl, workspace);
     // Do not wait for Chromium's periodic cookie flush before closing the host.
     await service.act('a', { action: 'navigate', url: fixtureUrl + '/login' }, new AbortController().signal);
     await service.close();

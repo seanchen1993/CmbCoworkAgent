@@ -26,7 +26,7 @@ import {
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
-import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
+import { isBotSkill, type BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botTaskPreview } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
@@ -201,6 +201,7 @@ export function BotConversation({
     return () => { live = false }
   }, [bot.id, bot.templateSource?.digest, client.templates])
   const validateSkill = useCallback(async (selection: BotSkillSelection): Promise<boolean> => {
+    if (!isBotSkill(selection)) throw new Error("浏览网页请直接告诉 Bot，它会交给独立任务处理。")
     if (bot.templateSource && client.templates) {
       const own = await client.templates.catalog(bot.id)
       if (own.some(s => s.path === selection.path && s.name === selection.name))

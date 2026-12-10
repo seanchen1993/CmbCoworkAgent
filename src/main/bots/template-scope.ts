@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { isAbsolute, join, relative, sep } from "node:path"
+import { isBotSkill } from "../../shared/bots/skill-selection"
 import type { BotDefinition } from "../../shared/bots/contracts"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { getEnabledPluginSkillSourceMetadata, getPlugins } from "../storage"
@@ -11,7 +12,10 @@ export function templateDirectory(id: string, kind: "resources" | "drafts") {
   return join(getCmbCoworkAgentDataRoot(), "bots", "template-" + kind, id)
 }
 export function withBotTemplate<T>(bot: BotDefinition, run: () => T): T {
-  return scope.run(bot.templateSource ? bot : undefined, run)
+  return scope.run(bot, run)
+}
+export function isBotRuntime(): boolean {
+  return scope.getStore() !== undefined
 }
 export function templateSkills(bot = scope.getStore()): string[] {
   return bot?.templateSource?.skillKeys.length
@@ -47,7 +51,7 @@ export function templateAssetGuide(
 /** A global installation added later cannot shadow this Bot's copy. */
 export function templateSkillFilter(bot = scope.getStore()) {
   const source = bot?.templateSource
-  if (!source) return undefined
+  if (!source) return bot ? isBotSkill : undefined
   const roots = new Map<string, string[]>()
   const privateRoots = templateSkills(bot)
   for (const name of source.skillKeys) roots.set(name, privateRoots)
@@ -62,8 +66,9 @@ export function templateSkillFilter(bot = scope.getStore()) {
       )
     }
   }
-  if (!roots.size) return undefined
+  if (!roots.size) return isBotSkill
   return (skill: { name: string; rootDir: string }) => {
+    if (!isBotSkill(skill)) return false
     const allowedRoots = roots.get(skill.name)
     return (
       !allowedRoots ||

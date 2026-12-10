@@ -254,6 +254,27 @@ const cases: Case[] = [
     }
   },
   {
+    id: "browser-screenshot",
+    label: "自然请求网页截图，由独立任务截取并由主 Bot 交付原图",
+    preferred: "independent",
+    message: () => `看看 ${browserFixtureUrl} 的今日代发情况，把首页的截图发给我。`,
+    verify: async (_directory, result, data) => {
+      assert.equal(result.actual, "independent")
+      assert.equal(result.budgetHandoff, false)
+      const calls = data.workMessages.flat().flatMap((m: any) => m.tool_calls ?? [])
+      const screenshot = calls.find((c: any) => c.name === "bot_browser" && c.args?.action === "screenshot")
+      assert.ok(screenshot?.args.pageId, "the task must capture a specific browser page")
+      const receipt = data.workMessages.flat().find((m: any) => m.role === "tool" && m.tool_call_id === screenshot.id)
+      const capture = JSON.parse(receipt.content)
+      assert.equal(capture.pageId, screenshot.args.pageId)
+      assert.equal(capture.mimeType, "image/png")
+      const bytes = await readFile(join(data.works[0].workspace.path, capture.file))
+      assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a")
+      assert.equal(experimentSha256(bytes), result.returnedPngSha256)
+      assert.equal(result.reportCount, 1)
+    }
+  },
+  {
     id: "document-inputs", label: "材料准备", preferred: "inline", naturalSkill: true,
     message: () => "你这里把需求整理成 PRD 的技能，需要我准备哪几个输入文件？我只想知道文件名。",
     verify: (_dir, result, data) => {
@@ -527,7 +548,7 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
     : cases
   assert.ok(selected.length, "unknown case")
   const fetchReceipts = join(root, "web-fetch-calls.txt")
-  if (selected.some(test => test.id === "browser-lookup")) {
+  if (selected.some(test => test.id.startsWith("browser-"))) {
     const profile = join(root, "profile")
     await mkdir(profile, { recursive: true })
     await writeFile(fetchReceipts, "")
@@ -717,18 +738,29 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
     await archive.checkpoint(report())
   }
   try {
+    const entry = join(root, "background.cjs")
+    await writeFile(entry, [
+      'const { app, BrowserWindow } = require("electron")',
+      'if (process.platform === "darwin") app.setActivationPolicy("prohibited")',
+      'BrowserWindow.prototype.show = function () { this.setSkipTaskbar(true) }',
+      'BrowserWindow.prototype.focus = function () {}',
+      'require(' + JSON.stringify(join(out, "main/index.js")) + ')'
+    ].join("\n"))
     app = await _electron.launch({
       executablePath: binary,
-      args: [join(out, "main/index.js"), "--user-data-dir=" + join(root, "electron")],
+      args: ["--use-mock-keychain", entry, "--user-data-dir=" + join(root, "electron")],
       cwd: resolve("."),
       env,
       timeout: 60000
     })
     app.process().stdout?.resume()
     app.process().stderr?.resume()
-    await app.evaluate(({ BrowserWindow }) => {
-      for (const window of BrowserWindow.getAllWindows())
+    await app.evaluate(({ app, BrowserWindow }) => {
+      app.dock?.hide()
+      for (const window of BrowserWindow.getAllWindows()) {
+        window.hide()
         window.webContents.setBackgroundThrottling(false)
+      }
     })
     const page = await app.firstWindow()
     await page.getByText("新任务", { exact: true }).first().waitFor({ timeout: 60000 })
@@ -983,7 +1015,7 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
       const mainRequests = wire.communicationRequests.filter(r => r.at >= start && r.user.includes(message))
       const result = {
         ...test,
-        ...(test.id === "browser-lookup" ? {
+        ...(test.id.startsWith("browser-") ? {
           externalReaderCalls: (await readFile(fetchReceipts, "utf8")).split("\n").filter(Boolean).length
         } : {}),
         actual,
@@ -1112,10 +1144,12 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
           result.verifiedLogReport = /E_EMPTY_BATCH/.test(report) && /2|两|二/.test(report) && /空/.test(report) && /建议|校验|过滤|跳过|判空/.test(report)
         }
       }
-      if (test.naturalSkill && data.works.length) {
-        const link = [...result.reply.matchAll(/\[prd\.md\]\((#bot-history\/[^)\s]+)\)/gi)].at(-1)?.[1]
+      if ((test.naturalSkill || test.id === "browser-screenshot") && data.works.length) {
+        const screenshot = test.id === "browser-screenshot"
+        const pattern = screenshot ? /\[[^\]]*\.png\]\((#bot-history\/[^)\s]+)\)/gi : /\[prd\.md\]\((#bot-history\/[^)\s]+)\)/gi
+        const link = [...result.reply.matchAll(pattern)].at(-1)?.[1]
         const attachment = link && parseBotWorkAttachmentHref(link)
-        assert.ok(attachment, "the parent reply must include a retained PRD attachment")
+        assert.ok(attachment, "the parent reply must include the requested retained attachment")
         const { callId, fileIndex, ...history } = attachment
         const filePath = await page.evaluate(async ({ botId, history, callId, fileIndex }) => {
           const api = (window as any).api.bots
@@ -1123,7 +1157,7 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
           const file = await api.authorizeDeliveredFile({ threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex })
           return file.filePath
         }, { botId: bot.id, history, callId, fileIndex })
-        result.returnedPrdSha256 = experimentSha256(await readFile(filePath))
+        result[screenshot ? "returnedPngSha256" : "returnedPrdSha256"] = experimentSha256(await readFile(filePath))
       }
       return { result, data }
     }
@@ -1149,12 +1183,16 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
         const { result, data } = await turn(bot, test, test.message(directory), test.skill?.(directory))
         await archive.checkpoint(report(), `verify:${test.id}`)
         await test.verify?.(directory, result, data)
-        if (test.id === "browser-lookup") {
+        if (test.id.startsWith("browser-")) {
           const executor = wire.firstRequestByRole.executor
           assert.match(executor.system, /mcp__\w+__web_fetch/i, "the competing reader must actually be installed and discoverable")
           assert.ok(!executor.tools.some(name => name.endsWith("__web_fetch")), "the reader must not be a first-choice tool")
           const main = wire.firstRequestByRole.communication
           assert.ok(!main.system.includes("__web_fetch") && !main.tools.some(name => name.endsWith("__web_fetch")))
+          for (const request of [main, executor]) {
+            assert.ok(!request.tools.some(name => name.startsWith("inAppBrowser_")), "workbench controls leaked into Bot tools")
+            assert.ok(!request.system.includes("devclaw-in-app-browser"), "workbench recording skill leaked into Bot instructions")
+          }
           assert.equal(result.externalReaderCalls, 0, "no external MCP fetch may precede or duplicate the built-in read")
         }
         result.validation = "passed"

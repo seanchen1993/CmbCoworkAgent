@@ -5,11 +5,12 @@ import {
   subscribeSkillCatalogInvalidation,
   type SkillCatalogSnapshot
 } from "@/lib/app-catalog-cache"
+import { isBotSkill } from "../../../../shared/bots/skill-selection"
 import { isSkillDisabled } from "@/lib/skill-ids"
 
 /** Names survive template export/import; installed sources and global enablement remain host-owned. */
 export function BotSkillSelect({
-  value,
+  value: saved,
   onChange,
   disabled,
   hostId,
@@ -23,6 +24,7 @@ export function BotSkillSelect({
   templates?: import("../../../../shared/bots/templates").BotTemplateClient
   hostId: string
 }) {
+  const value = useMemo(() => saved?.filter(name => isBotSkill({ name })) ?? saved, [saved])
   const id = useId()
   const selecting = value != null
   const pluginVersion = useAppStore((state) => state.pluginVersion)
@@ -72,7 +74,7 @@ export function BotSkillSelect({
     for (const name of value ?? []) {
       if (!names.has(name)) names.set(name, { available: false, description: "" })
     }
-    return [...names].sort(([a], [b]) => a.localeCompare(b))
+    return [...names].filter(([name]) => isBotSkill({ name })).sort(([a], [b]) => a.localeCompare(b))
   }, [catalog, value, bundled])
   const selected = new Set(value ?? [])
   return (

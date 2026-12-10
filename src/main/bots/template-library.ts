@@ -37,6 +37,7 @@ import {
   writeZipFromDirectoryStreaming,
   extractZipStreaming
 } from "../services/design/streaming-zip"
+import { isBotSkill } from "../../shared/bots/skill-selection"
 import { templateDirectory, templateSkillFilter, templateSkills } from "./template-scope"
 import {
   digest,
@@ -119,7 +120,7 @@ export async function scopedCatalog(bot: BotDefinition) {
       )
     }
   }
-  return (await Promise.all(owned)).flat().map((s) => ({ name: s.name, path: s.skillMdPath }))
+  return (await Promise.all(owned)).flat().filter(isBotSkill).map((s) => ({ name: s.name, path: s.skillMdPath }))
 }
 async function skillChoices(bot: BotDefinition): Promise<CatalogSkill[]> {
   const roots = [...(await getEnabledSkillsSources()), ...templateSkills(bot)].map((dir) => ({

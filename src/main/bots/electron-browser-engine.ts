@@ -136,6 +136,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       | "hide"
       | "get-title"
       | "get-state"
+      | "capture-png"
       | "capture"
       | "is-content",
     targetId?: string,
@@ -239,7 +240,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
     }
     if (closed) throw new Error("Bot 浏览器未连接")
     const identities = new WeakMap<Page, string>()
-    const captures = new WeakMap<Page, Promise<Buffer>>()
+    const captures = new WeakMap<Page, { format: "preview" | "png"; promise: Promise<Buffer> }>()
     const targetOf = async (page: Page): Promise<string> => {
       const cached = identities.get(page)
       if (cached) return cached
@@ -282,12 +283,16 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
           canGoForward: boolean
         }
       },
-      capturePage(page) {
-        const pendingCapture = captures.get(page)
-        if (pendingCapture) return pendingCapture
+      capturePage(page, format = "preview") {
+        const previous = captures.get(page)
+        if (previous?.format === format) return previous.promise
         const capture = (async () => {
           try {
-            const value = await call("capture", await targetOf(page), undefined, 5000)
+            // Electron can capture one frame per target at a time. A preview and a file need different encodings.
+            if (previous) await previous.promise.catch(() => {})
+            const value = await call(
+              format === "png" ? "capture-png" : "capture", await targetOf(page), undefined, 5000
+            )
             if (typeof value !== "string" || !value || value.length > 24 * 1024 * 1024)
               throw new Error("Bot 浏览器截图数据无效")
             const image = Buffer.from(value, "base64")
@@ -302,11 +307,14 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
                 : error instanceof Error && error.message === "Bot 浏览器截图为空"
                   ? "empty"
                   : "unavailable"
-            console.warn("[BotBrowser] Native preview capture failed:", reason)
+            console.warn(format === "png" ? "[BotBrowser] PNG capture failed:" : "[BotBrowser] Native preview capture failed:", reason)
             throw error
           }
-        })().finally(() => captures.delete(page))
-        captures.set(page, capture)
+        })()
+        captures.set(page, { format, promise: capture })
+        void capture.finally(() => {
+          if (captures.get(page)?.promise === capture) captures.delete(page)
+        }).catch(() => {})
         return capture
       },
       async show(page, generation, instruction) {

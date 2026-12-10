@@ -113,9 +113,8 @@ function createGate(
       | undefined
       | ((
           id: string,
-          enabled?: boolean,
-          browser?: boolean,
-          workflowThreadId?: string
+          shellMonitors?: WeakSet<object>,
+          options?: { userInputWithoutToolLock?: boolean; botBrowserToolsOwnFileLock?: boolean; workflowThreadId?: string }
         ) => Middleware),
     withFileLock: undefined as
       | undefined
@@ -123,7 +122,7 @@ function createGate(
   }
   runInNewContext(compiled, context)
   const forQueue = (id: string, workflowThreadId?: string): Middleware =>
-    context.createGate!(id, userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId)
+    context.createGate!(id, undefined, { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId })
   return Object.assign(forQueue(queueId, options.workflowThreadId), {
     withFileLock: (operation: () => Promise<unknown>) => context.withFileLock!(queueId, operation),
     forQueue

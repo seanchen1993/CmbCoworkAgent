@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, realpath, rename, rm } from "node:fs/promises"
+import { lstat, mkdir, realpath, rename, rm, open } from "node:fs/promises"
 import { basename, join } from "node:path"
 import type { BrowserContext, Page, Locator, Dialog, Download } from "playwright"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
@@ -30,6 +30,7 @@ export interface BotBrowserAction {
     | "fill"
     | "press"
     | "scroll"
+    | "screenshot"
     | "close"
     | "upload"
     | "dialog"
@@ -84,7 +85,7 @@ interface OwnedPage {
   downloads: Array<{ file: string; state: "saving" | "saved" | "failed" }>
 }
 
-export type BotBrowserUploadLock = (operation: () => Promise<string>) => Promise<string>
+export type BotBrowserFileLock = (operation: () => Promise<string>) => Promise<string>
 export interface BotBrowserHelp {
   generation: number
   instruction: string
@@ -139,18 +140,63 @@ export class BotBrowserService {
   private withScopeLock<T>(botId: string, operation: () => Promise<T>): Promise<T> {
     // Include scopes whose first page is still being created in deletion barriers.
     this.scopeGeneration(botId)
-    return this.lock.withKey(`scope:${botId}`, operation)
+    this.cancelIdleRelease()
+    this.activeOperations++
+    return this.lock.withKey(`scope:${botId}`, operation).finally(() => {
+      this.activeOperations--
+      this.scheduleIdleRelease()
+    })
   }
   private stopping = false
+  private idleTimer?: ReturnType<typeof setTimeout>
+  private releasing?: Promise<void>
+  private activeOperations = 0
   private readonly returned = new Set<() => void>()
   private readonly downloads = new Map<Download, Promise<void>>()
   constructor(
     private readonly startEngine: () => Promise<BotBrowserEngine>,
     private readonly workspace?: (botId: string) => string,
-    private readonly personalAudience?: (viewer: string, scope: string) => boolean
+    private readonly personalAudience?: (viewer: string, scope: string) => boolean,
+    private readonly idleTimeoutMs = 30_000
   ) {}
 
+  private cancelIdleRelease(): void {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = undefined
+  }
+
+  private isIdle(): boolean {
+    return !!this.engine && !this.stopping && !this.starting && !this.creating &&
+      !this.activeOperations && !this.pages.size && !this.downloads.size && !this.human
+  }
+
+  private scheduleIdleRelease(): void {
+    if (this.idleTimer || !this.isIdle()) return
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (this.isIdle()) void this.releaseEngine().catch(() =>
+        console.warn("[BotBrowser] Idle browser did not shut down cleanly")
+      )
+    }, this.idleTimeoutMs)
+    this.idleTimer.unref?.()
+  }
+
+  // Detach synchronously. A new task waits for the old process to release its profile.
+  private releaseEngine(): Promise<void> {
+    const engine = this.engine
+    if (!engine) return this.releasing ?? Promise.resolve()
+    this.engine = undefined
+    this.context = undefined
+    const release = Promise.resolve().then(() => engine.close()).finally(() => {
+      if (this.releasing === release) this.releasing = undefined
+    })
+    this.releasing = release
+    return release
+  }
+
   private async start(): Promise<BrowserContext> {
+    this.cancelIdleRelease()
+    if (this.releasing) await this.releasing
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.context) return this.context
     if (this.starting) return this.starting
@@ -220,13 +266,12 @@ export class BotBrowserService {
         stopHidden()
         stopToolbar?.()
         if (this.context !== context) return
-        this.context = undefined
-        this.engine = undefined
+        this.cancelIdleRelease()
+        void this.releaseEngine().catch(() => {})
         this.pages.clear()
         this.human = null
         this.generation++
         this.scopeGenerations.clear()
-        void engine.close().catch(() => {})
         for (const wake of this.returned) wake()
       })
       context.on("page", (page) => {
@@ -237,6 +282,7 @@ export class BotBrowserService {
             if (engine.isContentPage && !(await engine.isContentPage(page))) return
             // Parent-created targets register their exact owner before the human-tab fallback.
             if (!opener) await this.creating?.catch(() => undefined)
+            if (this.context !== context) return
             if ([...this.pages.values()].some((item) => item.page === page)) return
             const owner = opener
               ? [...this.pages.values()].find((item) => item.page === opener)?.botId
@@ -253,6 +299,7 @@ export class BotBrowserService {
       return await pending
     } finally {
       if (this.starting === pending) this.starting = undefined
+      this.scheduleIdleRelease()
     }
   }
 
@@ -277,6 +324,7 @@ export class BotBrowserService {
       downloads: [],
       automation: new OwnedPageAutomation(page)
     }
+    this.cancelIdleRelease()
     this.pages.set(entry.id, entry)
     page.on("close", () => {
       if (this.pages.get(entry.id) !== entry) return
@@ -289,6 +337,7 @@ export class BotBrowserService {
         this.human = null
         for (const wake of this.returned) wake()
       }
+      this.scheduleIdleRelease()
     })
     page.on("popup", (popup) => {
       if (
@@ -319,9 +368,10 @@ export class BotBrowserService {
         void download.cancel().catch(() => {})
         return
       }
-      const pending = this.saveDownload(entry, download).finally(() =>
+      const pending = this.saveDownload(entry, download).finally(() => {
         this.downloads.delete(download)
-      )
+        this.scheduleIdleRelease()
+      })
       this.downloads.set(download, pending)
     })
     return entry
@@ -395,6 +445,7 @@ export class BotBrowserService {
       return await creating
     } finally {
       if (this.creating === creating) this.creating = undefined
+      this.scheduleIdleRelease()
     }
   }
 
@@ -495,11 +546,13 @@ export class BotBrowserService {
     action: BotBrowserAction,
     signal: AbortSignal,
     waiting: (active: boolean) => void = () => {},
-    withUploadFileLock?: BotBrowserUploadLock,
+    withBrowserFileLock?: BotBrowserFileLock,
     helpChanged?: (active: boolean, help: BotBrowserHelp) => void,
     resolveRetainedUpload?: BotRetainedUploadResolver
   ): Promise<string> {
     signal.throwIfAborted()
+    if (action.action === "screenshot" && !action.pageId?.trim())
+      throw new BotError("INVALID_INPUT", "请先观察要截图的任务网页，使用它的 pageId 截图")
     if (action.action === "fill" && typeof action.text !== "string")
       throw new BotError(
         "INVALID_INPUT",
@@ -541,7 +594,7 @@ export class BotBrowserService {
       // Reuse the existing abortable control wait. After return, observe instead of replaying input.
       return this.act(
         botId, { action: "observe", pageId: entry.id }, signal, waiting,
-        withUploadFileLock, helpChanged
+        withBrowserFileLock, helpChanged
       )
     }
     if (this.human?.botId === botId) {
@@ -625,9 +678,9 @@ export class BotBrowserService {
     }
     const generation = this.scopeGeneration(botId)
     this.check(signal, generation, botId)
-    if (action.action === "upload" && withUploadFileLock) {
-      // Keep file → browser lock order. Human waits return fresh evidence without uploading.
-      return withUploadFileLock(() => {
+    if ((action.action === "upload" || action.action === "screenshot") && withBrowserFileLock) {
+      // Acquire file access before the browser for both uploads and screenshot writes.
+      return withBrowserFileLock(() => {
         this.check(signal, generation, botId)
         return this.act(botId, action, signal, waiting, undefined, helpChanged, resolveRetainedUpload)
       })
@@ -674,6 +727,37 @@ export class BotBrowserService {
             dialog: { type: entry.dialog.type(), message: entry.dialog.message() },
             note: "A dialog is blocking the page. Use dialog action only as authorized by the user's task."
           })
+        }
+        if (action.action === "screenshot") {
+          if (!this.workspace) throw new BotError("CONFLICT", "当前任务的工作目录不可用")
+          const directory = await realpath(this.workspace(botId))
+          check()
+          const url = page.url()
+          const image = await this.engine!.capturePage(page, "png")
+          check()
+          if (page.url() !== url) throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
+          if (image.length < 24 || image.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
+            throw new BotError("CONFLICT", "未取得网页 PNG，请重新截图")
+          const file = `网页截图-${randomUUID()}.png`
+          const temporary = join(directory, `.${file}.part`)
+          const destination = join(directory, file)
+          const handle = await open(temporary, "wx", 0o600)
+          let published = false
+          try {
+            try {
+              await handle.writeFile(image)
+            } finally {
+              await handle.close()
+            }
+            check()
+            await rename(temporary, destination)
+            published = true
+            check()
+            return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length })
+          } catch (error) {
+            await rm(published ? destination : temporary, { force: true }).catch(() => {})
+            throw error
+          }
         }
         if (action.action === "dialog") {
           const dialog = entry.dialog
@@ -1030,6 +1114,7 @@ export class BotBrowserService {
       if (this.human === claim) {
         this.human = null
         for (const wake of this.returned) wake()
+        this.scheduleIdleRelease()
       }
       throw error
     }
@@ -1065,6 +1150,7 @@ export class BotBrowserService {
         if (entry.botId === botId) entry.automation.invalidate()
       this.scopeGenerations.set(botId, ++this.generation)
       for (const wake of this.returned) wake()
+      this.scheduleIdleRelease()
     }
   }
   async navigateAsHuman(
@@ -1212,6 +1298,7 @@ export class BotBrowserService {
   }
   async close(): Promise<void> {
     this.stopping = true
+    this.cancelIdleRelease()
     this.generation++
     this.human = null
     for (const wake of this.returned) wake()
@@ -1219,7 +1306,7 @@ export class BotBrowserService {
     await Promise.all(
       [...this.downloads.keys()].map((download) => download.cancel().catch(() => {}))
     )
-    await this.engine?.close()
+    await this.releaseEngine()
     await Promise.allSettled(this.downloads.values())
     this.pages.clear()
   }

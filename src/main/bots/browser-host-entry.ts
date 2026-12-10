@@ -91,7 +91,7 @@ else {
         )
         ipcMain.handle("bot-browser-toolbar-action", async (event, input: unknown) => {
           const owned = [...targets.entries()].find(
-            ([, target]) => target.window.toolbar.webContents === event.sender
+            ([, target]) => target.window.toolbar?.webContents === event.sender
           )
           if (
             !owned ||
@@ -184,13 +184,14 @@ else {
                 action === "show" ||
                 action === "get-title" ||
                 action === "get-state" ||
-                action === "capture") &&
+                action === "capture" ||
+                action === "capture-png") &&
               typeof targetId === "string"
             ) {
               const target = targets.get(targetId)
               const window = target?.window
               if (!window || window.isDestroyed()) throw new Error("浏览器页面已关闭")
-              if (action === "capture") {
+              if (action === "capture" || action === "capture-png") {
                 // A parent's RPC timeout cannot cancel Electron's native capture promise.
                 if (target!.capturing) throw new Error("Bot 浏览器正在截图，请稍候")
                 const contents = window.webContents
@@ -212,12 +213,12 @@ else {
                     })
                   ])
                   if (image.isEmpty()) throw new Error("Bot 浏览器截图为空")
-                  const preview =
-                    image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image
-                  const jpeg = preview.toJPEG(60)
-                  if (!jpeg.length) throw new Error("Bot 浏览器截图为空")
-                  if (jpeg.length > 18 * 1024 * 1024) throw new Error("Bot 浏览器截图过大")
-                  return jpeg.toString("base64")
+                  const bytes = action === "capture-png"
+                    ? image.toPNG()
+                    : (image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image).toJPEG(60)
+                  if (!bytes.length) throw new Error("Bot 浏览器截图为空")
+                  if (bytes.length > 18 * 1024 * 1024) throw new Error("Bot 浏览器截图过大")
+                  return bytes.toString("base64")
                 } finally {
                   clearTimeout(timer)
                   if (!contents.isDestroyed()) contents.setBackgroundThrottling(throttled)
