@@ -440,7 +440,11 @@ export function NewRequirementDialog({
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !saving && onOpenChange(nextOpen)}>
-      <DialogContent className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0 sm:max-w-[1100px]">
+      <DialogContent
+        onPointerDownOutside={(event) => event.preventDefault()}
+        onEscapeKeyDown={(event) => event.preventDefault()}
+        className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0 sm:max-w-[1100px]"
+      >
         <DialogHeader>
           <div className="px-6 pt-5">
             <DialogTitle>

@@ -146,7 +146,11 @@ export function SystemSelectionDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onCancel()}>
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-2xl">
+      <DialogContent
+        onPointerDownOutside={(event) => event.preventDefault()}
+        onEscapeKeyDown={(event) => event.preventDefault()}
+        className="gap-0 overflow-hidden p-0 sm:max-w-2xl"
+      >
         <DialogHeader>
           <div className="px-6 pt-5">
             <DialogTitle>{title}</DialogTitle>
