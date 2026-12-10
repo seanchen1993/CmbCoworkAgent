@@ -30,7 +30,7 @@ export interface BotRequestCheck {
 export interface BotRequestReceipt {
   requestId: string
   /** Acceptance is independent of execution success. No other conversation's data is returned. */
-  state: "accepted" | "conflict" | "absent" | "rejected" | "queued" | "admitting" | "withdrawn"
+  state: "accepted" | "conflict" | "absent" | "rejected" | "queued" | "admitting" | "withdrawn" | "unknown"
 }
 export const BOT_AVATAR_SHAPES = [
   "circle",
@@ -174,6 +174,34 @@ export function botTaskStateLabel(state: BotTaskState): string {
   }[state]
 }
 
+export interface BotAttachmentRecipient {
+  fileSummaries?: import("../attachment-delivery").AttachmentFileSummary[]
+  botId: string
+  scope: import("../attachment-delivery").AttachmentDeliveryScope
+}
+
+export interface BotAttachmentSubmission {
+  userText: string
+  allowTextOnly?: boolean
+  recipients: BotAttachmentRecipient[]
+}
+
+export interface BotAttachmentPreflight {
+  botId?: string
+  workId?: string
+  groupId?: string
+  targetBotIds?: string[]
+  inputIds: string[]
+  userText: string
+  mentions?: BotGroupMention[]
+  allowTextOnly?: boolean
+}
+
+export interface BotAttachmentDelivery extends BotAttachmentRecipient {
+  status: "pending" | "running" | "succeeded" | "failed" | "unknown"
+  attempt: number
+}
+
 export type BotTaskOrigin =
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
@@ -190,12 +218,20 @@ export type BotTaskOrigin =
       /** Host receipt from this submission's actual prompt preparation. */
       allowedInputFileIds?: string[]
       imageAdmission?: "pending" | "accepted" | "withdrawn"
+      attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
+      attachmentSubmission?: BotAttachmentSubmission
+      attachmentDeliveryConfirmed?: true
+      attachmentTargetTaskId?: string
+      attachmentTransport?: "started" | "unknown" | "rejected"
       explicitSkill?: import("./skill-selection").BotSkillSelection
     }
   | { kind: "introduction" }
   | {
       kind: "work"
       sourceTaskId: string
+      /** The worker owns the actual model request for the desktop skill router's frozen submission. */
+      attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
+      attachmentDeliveryConfirmed?: true
       /** Present on new dispatches; their message is the actual Bot-authored instruction. */
       dispatch?: "create" | "follow_up" | "repair"
       /** Host-owned original execution request for a bounded automatic repair. */
@@ -279,7 +315,9 @@ export type BotTaskOrigin =
       fixedReminder?: import("./schedule-observation").BotScheduledFixedReminder
     }
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
-  | { kind: "group"; groupId: string; messageId: string }
+  | { kind: "group"; groupId: string; messageId: string
+      groupInputFiles?: true; allowedInputFileIds?: string[]; attachmentAccessRevoked?: true
+      attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope; attachmentDeliveryConfirmed?: true }
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
   return (
@@ -331,6 +369,7 @@ export interface BotGroupMessage {
   exchange?: { taskId: string; botId: string }
   files?: BotDeliveredFile[]
   hasInputImages?: true
+  attachmentDeliveries?: BotAttachmentDelivery[]
   /** A group transcript entry; answers are read from the exact original Runtime receipt. */
   question?: {
     taskId: string
@@ -354,6 +393,7 @@ export type BotMessageMention = Omit<BotGroupMention, "botId"> &
     | { kind: "group"; groupId: string; groupSource?: "app" | "zhaohu"; botId?: never }
   )
 export interface SendBotGroupMessageInput {
+  attachmentSubmission?: BotAttachmentSubmission
   inputImageIds?: string[]
   groupId: string
   requestId: string
@@ -418,6 +458,7 @@ export interface BotSchedule extends BotScheduleInput {
 }
 
 export interface SendBotMessageInput {
+  attachmentSubmission?: BotAttachmentSubmission
   /** Older desktop drafts retained this run ID. Never replay them as new task turns. */
   supplementRunId?: string
   botId: string
@@ -696,6 +737,9 @@ export interface BotClient {
   removeGroup(groupId: string, expectedVersion: number): Promise<void>
   groupMessages(groupId: string, cursor?: BotGroupHistoryCursor): Promise<BotGroupMessage[]>
   sendGroup(input: SendBotGroupMessageInput): Promise<void>
+  preflightAttachments(input: BotAttachmentPreflight): Promise<BotAttachmentRecipient[]>
+  queryGroupAttachmentSubmission(groupId: string, requestId: string): Promise<"accepted" | "absent">
+  retryGroupAttachment(groupId: string, messageId: string, botId: string, attempt: number): Promise<void>
   create(input: CreateBotInput): Promise<BotDefinition>
   update(input: UpdateBotInput): Promise<BotDefinition>
   remove(botId: string, expectedVersion: number): Promise<void>

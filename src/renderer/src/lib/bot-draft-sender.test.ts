@@ -148,6 +148,30 @@ function fixture() {
 }
 
 describe("Bot sends through the original durable draft queue", () => {
+  it("keeps the original zero-image submission when a restarted transport has an unknown result", async () => {
+    const f = fixture()
+    const scope = { version: 1, mode: "text", modelId: "text-only", capability: "text", omittedImages: 20 } as const
+    const submission = { userText: "核对附件", recipients: [{ botId: "bot-1", scope }] }
+    f.patch({ botInputFileIds: ["input-85a20833-5f39-4c99-bace-77f20d5d2955"], botAttachmentSubmission: submission })
+    const send = vi.fn<BotClient["send"]>(async input => ({
+      ...input, id: "t", state: "queued", origin: { kind: "user", imageAdmission: "pending", inputFileIds: input.inputFileIds,
+        attachmentSubmission: input.attachmentSubmission, attachmentDelivery: scope }
+    }) as BotTask)
+    const requestReceipts = vi.fn<BotClient["requestReceipts"]>(async (_bot, checks) =>
+      checks.map(check => ({ requestId: check.requestId, state: "unknown" as const })))
+    const preflightAttachments = vi.fn().mockResolvedValue(submission.recipients)
+    const sender = () => new BotDraftSender({ send, requestReceipts, preflightAttachments }, "bot-1", f.queue, f.report, f.changed)
+    await sender().send(f.draft())
+    expect(send.mock.calls[0][0].attachmentSubmission).toEqual(submission)
+    f.reload()
+    await sender().send(f.draft())
+    await sender().discard(f.draft())
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(preflightAttachments).toHaveBeenCalledTimes(1)
+    expect(f.draft().id).toBe("request-1")
+    expect(f.report).toHaveBeenLastCalledWith(expect.stringContaining("待核对"))
+  })
+
   it("retains an exact host-queued visual request until it is admitted or explicitly withdrawn", async () => {
     const f = fixture()
     let state: BotRequestReceipt["state"] = "queued"
@@ -880,6 +904,40 @@ describe("Bot sends through the original durable draft queue", () => {
     expect(sender.sending.size).toBe(0)
     expect(f.changed).toHaveBeenCalledTimes(2)
   })
+})
+
+it("reconciles an A2 work rejection, preserves attachments, and re-preflights a changed model under a new ID", async () => {
+  const f = fixture()
+  const destination = { botId: "bot-1", workId: "work-1" }
+  const input = "input-00000000-0000-0000-0000-000000000001"
+  const scope = { version: 1, mode: "text", modelId: "old", capability: "text", omittedImages: 1 } as const
+  f.patch({ botHandoffTarget: { ...destination, runId: "finished-run" }, handoffRequestedAt: new Date(1200),
+    botInputFileIds: [input], botAttachmentSubmission: { userText: f.draft().text, allowTextOnly: true,
+      recipients: [{ botId: destination.botId, scope }] } })
+  const before = f.draft()
+  const vision = { ...scope, mode: "images", capability: "vision", modelId: "new", omittedImages: 0 } as const
+  const next = { botId: destination.botId, scope: vision }
+  const client = { send: vi.fn(async input => ({ ...input, id: "task-reissued", state: "queued",
+      origin: { kind: "user", inputFileIds: input.inputFileIds, attachmentSubmission: input.attachmentSubmission } } as BotTask)),
+    requestReceipts: vi.fn(async () => [{ requestId: before.id, state: "rejected" as const }]),
+    preflightAttachments: vi.fn(async () => [{ ...next, fileSummaries: [] }]) }
+  const sender = new BotDraftSender(client, destination.botId, f.queue, f.report, f.changed, () => 2000, destination)
+  await sender.reconcile([before])
+  f.reload()
+  const updated = f.draft()
+  expect(updated.id).not.toBe(before.id)
+  expect(updated.botHandoffTarget).toEqual(destination)
+  expect(updated.handoffRequestedAt).toBeUndefined()
+  expect(updated.botInputFileIds).toEqual([input])
+  expect(updated.text).toBe(before.text)
+  expect(client.send).not.toHaveBeenCalled()
+  await sender.send(updated)
+  expect(client.preflightAttachments).toHaveBeenCalledWith({ ...destination, userText: updated.text, allowTextOnly: false, inputIds: [input] })
+  expect(client.send).toHaveBeenCalledOnce()
+  const request = client.send.mock.calls[0][0]
+  expect(request.requestId).toBe(updated.id)
+  expect(request.supplementRunId).toBeUndefined()
+  expect(request.attachmentSubmission).toEqual({ userText: updated.text, allowTextOnly: false, recipients: [next] })
 })
 
 it("keeps a rejected image draft editable under a fresh request identity", async () => {

@@ -1,5 +1,6 @@
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
+import { describeDelivery } from "@/lib/attachment-preflight"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { BotHistorySources } from "./BotHistorySources"
 import { BotWorkInstruction } from "./BotWorkInstruction"
@@ -243,8 +244,10 @@ export function BotConversationTools({
     const ids = origin.visualInputFileIds ?? origin.inputFileIds
     if (!ids?.length) return null
     const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
-    return <MessageImageGallery key={key} sourceKey={key}
-      read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} />
+    return <>{origin.attachmentDelivery &&
+      <div className="text-xs text-muted-foreground">{origin.attachmentDeliveryConfirmed ? "端点已确认" : origin.attachmentTransport === "rejected" ? "投递已拒绝" : "投递范围待确认"} · {describeDelivery(origin.attachmentDelivery)}</div>}
+      <MessageImageGallery key={key} sourceKey={key}
+        read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} /></>
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
   const presentUserText = useCallback(
     (message: Message, text: string) => {

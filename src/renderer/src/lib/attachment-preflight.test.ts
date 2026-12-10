@@ -1,0 +1,75 @@
+import { describe, expect, it, vi } from "vitest"
+import { attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery,
+  inspectAttachmentDelivery, sameDeliveryScope } from "./attachment-preflight"
+import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
+
+const text: AttachmentDeliveryScope = { version: 1, mode: "text", capability: "text", modelId: "m", omittedImages: 20 }
+const recipient = [{ botId: "b", scope: text }]
+
+describe("renderer attachment delivery decisions", () => {
+  it("requires consent before sending text-only to an undeclared endpoint", async () => {
+    const check = vi.fn(async (allow: boolean) => {
+      if (!allow) throw new Error("模型未声明图片能力")
+      return recipient
+    })
+    const cancel = vi.fn(() => false)
+    await expect(authorizeAttachmentDelivery(check, cancel)).rejects.toThrow("草稿已保留")
+    expect(cancel).toHaveBeenCalledWith(recipient)
+    await expect(authorizeAttachmentDelivery(check, () => true)).resolves.toEqual({ recipients: recipient, allowTextOnly: true })
+    expect(check.mock.calls).toEqual([[false], [true], [false], [true]])
+  })
+  it("does not prompt for text documents already authorized, or offer an empty send", async () => {
+    const confirm = vi.fn(() => true)
+    await expect(authorizeAttachmentDelivery(async () => recipient, confirm)).resolves.toMatchObject({ allowTextOnly: false })
+    await expect(authorizeAttachmentDelivery(async () => { throw Error("无正文") }, confirm)).rejects.toThrow("无正文")
+    expect(confirm).not.toHaveBeenCalled()
+  })
+  it("shows each actual file decision per endpoint and freezes only the delivery scope", async () => {
+    const doc = { filename: "same.docx", mimeType: "application/docx", filePath: "", size: 2, truncated: false,
+      content: "Row 2", embeddedImageCount: 2, textSource: { firstAuthorOffset: 0 } }
+    const files = [doc, { ...doc, filename: "chart.png", mimeType: "image/png", botInputId: "input-1",
+      embeddedImageCount: 0, content: "" }, { ...doc, embeddedImageCount: 4, textSource: { firstAuthorOffset: null } }]
+    const textScope = { ...text, omittedImages: 7 }
+    const vision = { ...text, modelId: "vision", mode: "images", capability: "vision", omittedImages: 0 } as const
+    const recipients = [{ botId: "a", scope: vision, fileSummaries: summarizeAttachmentFiles(files, vision) },
+      { botId: "b", scope: textScope, fileSummaries: summarizeAttachmentFiles(files, textScope) }]
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal("window", { confirm })
+    try {
+      const planned = await authorizeAttachmentDelivery(async yes => {
+        if (!yes) throw Error("confirm mixed delivery")
+        return recipients
+      }, value => confirmTextDelivery(value, id => id.toUpperCase()))
+      expect(planned).toEqual({ allowTextOnly: true, recipients: [{ botId: "a", scope: vision }, { botId: "b", scope: textScope }] })
+      const lines = (confirm.mock.calls[0] as unknown as [string])[0].split("\n")
+      expect(lines.slice(0, 4)).toEqual(["A：正文和图片", "附件 1 · same.docx — 发送文档内容和 2 张图",
+        "附件 2 · chart.png — 发送独立图片", "附件 3 · same.docx — 发送文档内容和 4 张图"])
+      expect(lines.slice(4, 8)).toEqual(["B：" + describeDelivery(textScope),
+        "附件 1 · same.docx — 仅发送正文和表格，省略 2 张图", "附件 2 · chart.png — 完全跳过独立图片，省略 1 张图",
+        "附件 3 · same.docx — 完全跳过纯图文档，省略 4 张图"])
+      expect(describeRecipientDelivery(recipient[0])).toEqual(["m：" + describeDelivery(text)])
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it("distinguishes an unsent budget failure, HTTP refusal, uncertain handoff, and endpoint confirmation", () => {
+    expect((["not-attempted", "rejected", "pending", "confirmed"] as const).map(deliveryReceiptLabel))
+      .toEqual(["未向端点发送", "投递已拒绝", "投递范围待确认", "端点已确认"])
+  })
+
+  it("does not count resolved file labels or selected recipient names as authored text", () => {
+    const tokens = [{start: 0, end: 5}, {start: 6, end: 8}]
+    expect(attachmentUserText("@file @A", "file @A", tokens)).toBe("")
+    expect(attachmentUserText("@file @A ?", "file @A ?", tokens)).toBe("file @A ?")
+    expect(attachmentUserText("截图.png", "截图.png", [])).toBe("截图.png")
+  })
+  it("only freezes public scope fields and distinguishes unavailable and undeclared capability", async () => {
+    const result = { ...text, textAttachmentBlocks: "\n\n<attachment>excerpt</attachment>" }
+    expect(deliveryScope(result)).toEqual(text)
+    expect(sameDeliveryScope(text, result)).toBe(true)
+    expect(sameDeliveryScope(text, { ...text, capability: "undeclared" })).toBe(false)
+    expect(describeDelivery(text)).toContain("0 张图")
+    expect(describeDelivery({ ...text, capability: "catalog-unavailable" })).toContain("目录暂不可读")
+    expect(describeDelivery({ ...text, capability: "undeclared" })).toContain("未声明")
+    await expect(inspectAttachmentDelivery(async () => recipient)).resolves.toEqual({ recipients: recipient, allowTextOnly: false })
+  })
+})

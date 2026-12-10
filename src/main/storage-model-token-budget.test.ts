@@ -76,6 +76,20 @@ describe("stored model token budgets", () => {
     })
   })
 
+  it("retains the distinction between a legacy text default, declared text, and a failed catalog read", async () => {
+    const storage = await import("./storage")
+    const path = join(storage.getOpenworkDir(), "custom-models.json")
+    const legacy = { id: "old", name: "old", baseUrl: "https://example.test/v1", model: "old", inputModalities: ["text"] }
+    await writeFile(path, JSON.stringify([legacy]))
+    expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(false)
+    storage.upsertCustomModelConfig({ ...legacy, inputModalities: ["text"] })
+    expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(true)
+    await writeFile(path, "{")
+    expect(() => storage.getCustomModelConfigs(true)).toThrow()
+    await writeFile(path, JSON.stringify([legacy]))
+    expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(false)
+  })
+
   it("round trips optional image limits through persisted and public model projections", async () => {
     const storage = await import("./storage")
     const imageInputLimits = {

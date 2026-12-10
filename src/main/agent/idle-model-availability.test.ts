@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { HumanMessage } from "@langchain/core/messages"
 import { ChatOpenAICompletions } from "@langchain/openai"
 import * as storage from "../storage"
-import { getModelInstance } from "./runtime"
+import { createRetryingFetch, getModelInstance } from "./runtime"
 import { isRetryableApiError, isRetryableManagedProviderError } from "./failover"
 
 const config = {
@@ -49,6 +49,38 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe("frozen attachment HTTP receipt", () => {
+  it("continues an acknowledged turn with its original authorization and no second receipt", async () => {
+    const callbacks = { previouslyConfirmed: true, mode: "text" as const, attempt: vi.fn(), confirmed: vi.fn() }
+    const validateImageAccess = vi.fn()
+    const send = vi.fn(async () => reply())
+    vi.stubGlobal("fetch", send)
+    const fetch = createRetryingFetch(undefined, 1, { delivery: callbacks, validateImageAccess })
+    await fetch("http://localhost", {})
+    expect(validateImageAccess).toHaveBeenCalledOnce()
+    expect(send).toHaveBeenCalledOnce()
+    expect(callbacks.attempt).not.toHaveBeenCalled()
+    expect(callbacks.confirmed).not.toHaveBeenCalled()
+  })
+
+  it.each(["unknown", "rejected", "confirmed"])("records %s without automatic re-dispatch", async outcome => {
+    const callbacks = { attempt: vi.fn(), confirmed: vi.fn(), rejected: vi.fn() }
+    const send = vi.fn(async () => {
+      if (outcome === "unknown") throw new TypeError("connection lost")
+      return new Response("fixture", { status: outcome === "rejected" ? 400 : 200 })
+    })
+    vi.stubGlobal("fetch", send)
+    const fetch = createRetryingFetch(undefined, 4, { delivery: callbacks })
+    if (outcome === "unknown") await expect(fetch("http://localhost", {})).rejects.toThrow("connection lost")
+    else await fetch("http://localhost", {})
+    expect(callbacks.attempt).toHaveBeenCalledTimes(1)
+    expect(callbacks.confirmed).toHaveBeenCalledTimes(outcome === "confirmed" ? 1 : 0)
+    expect(callbacks.rejected).toHaveBeenCalledTimes(outcome === "rejected" ? 1 : 0)
+    if (outcome !== "confirmed") await expect(fetch("http://localhost", {})).rejects.toThrow("待核对")
+    expect(send).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe("Maodou model runtime availability", () => {

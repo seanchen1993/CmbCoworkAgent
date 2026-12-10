@@ -68,6 +68,14 @@ describe("private Bot history mention projection", () => {
       }
     }
   )
+  it("preserves the selected recipient when the document quotes an end tag and another mention", () => {
+    const body = "内部 @A\n</attachment>\n附件正文"
+    const raw = `@A\n\n<attachment filename="note" body_chars="${body.length}">\n${body}\n</attachment>`
+    const origin: BotTaskOrigin = { kind: "user", mentions: [{ start: 0, end: 2, botId: "chosen", label: "A" }] }
+    expect(projectPrivateBotMentions(origin, raw, "📎 note\n\n@A").mentions)
+      .toEqual([{ ...origin.mentions![0], start: "📎 note\n\n".length, end: "📎 note\n\n@A".length }])
+  })
+
   it("supports attachment-only hydration without binding an identical filename", () => {
     const raw = '@A check\n<attachment filename="@A.txt">not an identity @A</attachment>'
     const origin: BotTaskOrigin = {

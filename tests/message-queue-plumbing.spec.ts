@@ -1954,7 +1954,9 @@ function testCancelSuppressesAutoDrain(): void {
 function testGuideFallbackResumesStopPausedQueue(): void {
   const guideStart = chat.indexOf("const handleGuideQueuedMessage = useCallback(")
   assert(guideStart >= 0, "handleGuideQueuedMessage not found")
-  const guideBody = chat.slice(guideStart, guideStart + 4000)
+  const guideEnd = chat.indexOf("const submitQueuedMessage = useCallback(", guideStart)
+  assert(guideEnd > guideStart, "handleGuideQueuedMessage end not found")
+  const guideBody = chat.slice(guideStart, guideEnd)
   assertOccurrences(
     guideBody,
     "setQueueAutoDrainSuppressed(false)",

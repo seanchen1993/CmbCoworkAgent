@@ -38,6 +38,15 @@ const savedDraft = botDraftContentSchema.extend({
       id: identifier,
       text: z.string().max(30_000),
       targets: z.string().max(4096),
+      attachmentSubmission: z.object({
+        userText: z.string().max(30_000),
+        allowTextOnly: z.boolean().optional(),
+        recipients: z.array(z.object({ botId: identifier, scope: z.object({
+          version: z.literal(1), mode: z.enum(["images", "text"]), modelId: z.string().min(1),
+          capability: z.enum(["vision", "text", "undeclared", "catalog-unavailable"]),
+          omittedImages: z.number().int().nonnegative()
+        }) })).max(8)
+      }).optional(),
       inputImageIds: z.array(identifier).max(MAX_ATTACHMENT_PICKER_FILES).optional(),
       mentions: z.string().max(64_000).optional(),
       replyToId: identifier.optional(),

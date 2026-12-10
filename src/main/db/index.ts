@@ -495,6 +495,12 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     )
   `)
   db.run(`
+    CREATE TABLE IF NOT EXISTS chat_attachment_parser_key (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      secret BLOB NOT NULL
+    )
+  `)
+  db.run(`
     CREATE TABLE IF NOT EXISTS chat_image_input_owners (
       thread_id TEXT NOT NULL,
       message_id TEXT NOT NULL,

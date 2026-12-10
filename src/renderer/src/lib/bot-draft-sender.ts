@@ -8,6 +8,7 @@ import {
 import type { QueuedMessage } from "../types"
 import type { ThreadActions } from "./thread-context"
 import { getQueuedBotMessageInput, getQueuedModelContent } from "./queued-message-content"
+import { authorizeAttachmentDelivery, confirmTextDelivery, sameDeliveryScope } from "./attachment-preflight"
 import { canonicalBotMessageInput } from "../../../shared/bots/message-mentions"
 import { botErrorMessage } from "./bot-error-message"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
@@ -60,13 +61,15 @@ export function validateBotDraft(draft: QueuedMessage): string | null {
 export function queueBotChatDraft(
   queue: Pick<ThreadActions, "addQueuedMessage" | "deleteQueuedMessage">,
   text: string,
-  attachments: readonly FileAttachment[]
+  attachments: readonly FileAttachment[],
+  attachmentSubmission?: QueuedMessage["botAttachmentSubmission"]
 ): QueuedMessage {
   const now = new Date()
   const inputFileIds = botInputFileIds(attachments)
   const draft: QueuedMessage = {
     id: crypto.randomUUID(),
-    text: text.trim() || attachmentFallbackText(attachments),
+    text: attachmentSubmission ? text.trim() : text.trim() || attachmentFallbackText(attachments),
+    ...(attachmentSubmission ? { botAttachmentSubmission: attachmentSubmission } : {}),
     ...buildAttachmentMessageParts(attachments, true),
     ...(inputFileIds.length ? { botInputFileIds: inputFileIds } : {}),
     created_at: now,
@@ -87,7 +90,7 @@ export function queueBotChatDraft(
 
 async function checkFor(draft: QueuedMessage): Promise<BotRequestCheck> {
   const input = getQueuedBotMessageInput(draft)
-  const bytes = new TextEncoder().encode(canonicalBotMessageInput(input.message, input.mentions, input.inputFileIds, input.explicitSkill))
+  const bytes = new TextEncoder().encode(canonicalBotMessageInput(input.message, input.mentions, input.inputFileIds, input.explicitSkill, input.attachmentSubmission))
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
   return {
     requestId: draft.id,
@@ -106,7 +109,7 @@ export class BotDraftSender {
   private failedDraftId: string | undefined
   constructor(
     private readonly client: Pick<BotClient, "send" | "requestReceipts"> &
-      Partial<Pick<BotClient, "messageReply" | "cancelQueuedImageInput">>,
+      Partial<Pick<BotClient, "messageReply" | "cancelQueuedImageInput" | "preflightAttachments">>,
     private readonly botId: string,
     private readonly queue: Queue,
     private readonly report: (message: string | null) => void,
@@ -154,6 +157,10 @@ export class BotDraftSender {
         const state = hostQueued || visualState === "queued" ? "queued" : (await this.readReceipt(check, workId)).state
         if (this.queue.getQueuedMessage(current.id) !== current) return
         this.observeVisualReceipt(current.id, state)
+        if (state === "unknown" || state === "conflict") {
+          this.reportDraftError(current, "附件投递结果待核对，请保留原提交并查看任务记录。")
+          return
+        }
         if (state === "admitting" || (state === "queued" &&
             !await this.client.cancelQueuedImageInput?.(this.botId, check, workId))) {
           this.reportDraftError(current, "图片消息已离开队列。若已开始生成，可停止当前运行。")
@@ -190,8 +197,8 @@ export class BotDraftSender {
     const actual = getQueuedBotMessageInput(current),
       expected = getQueuedBotMessageInput(draft)
     return (
-      canonicalBotMessageInput(actual.message, actual.mentions, actual.inputFileIds, actual.explicitSkill) ===
-      canonicalBotMessageInput(expected.message, expected.mentions, expected.inputFileIds, expected.explicitSkill)
+      canonicalBotMessageInput(actual.message, actual.mentions, actual.inputFileIds, actual.explicitSkill, actual.attachmentSubmission) ===
+      canonicalBotMessageInput(expected.message, expected.mentions, expected.inputFileIds, expected.explicitSkill, expected.attachmentSubmission)
     )
   }
   private acknowledge(draft: QueuedMessage): void {
@@ -204,7 +211,9 @@ export class BotDraftSender {
   private restoreRejectedImageDraft(draft: QueuedMessage, detail?: string): void {
     if (!this.same(draft)) return
     const id = crypto.randomUUID()
-    this.queue.updateQueuedMessage(draft.id, { id, handoffRequestedAt: undefined }, error => {
+    this.queue.updateQueuedMessage(draft.id, { id, handoffRequestedAt: undefined,
+      ...(draft.botAttachmentSubmission && draft.botHandoffTarget ? { botHandoffTarget: {
+        botId: draft.botHandoffTarget.botId, workId: draft.botHandoffTarget.workId } } : {}) }, error => {
       if (error) { this.reportDraftError(draft, error); return }
       this.failedDraftId = id
       this.report((detail || "图片消息未通过接纳") + "。原文与附件已保留，调整后可重新发送。")
@@ -220,6 +229,10 @@ export class BotDraftSender {
       return true
     }
     if (receipt.state === "queued" || receipt.state === "admitting") return true
+    if (receipt.state === "unknown") {
+      this.reportDraftError(draft, "附件投递结果待核对，原提交已保留。")
+      return true
+    }
     if (receipt.state === "rejected") {
       this.restoreRejectedImageDraft(draft, detail)
       return true
@@ -306,7 +319,7 @@ export class BotDraftSender {
     quoteClient: Partial<Pick<BotClient, "messageReply">> = this.client
   ): Promise<void> {
     if (this.sending.has(expected.id) || this.withdrawing.has(expected.id)) return
-    const draft = this.queue.getQueuedMessage(expected.id)
+    let draft = this.queue.getQueuedMessage(expected.id)
     if (!draft || draft.updated_at.getTime() !== expected.updated_at.getTime()) return
     this.sending.add(draft.id)
     const epoch = this.dispatchEpoch
@@ -315,6 +328,29 @@ export class BotDraftSender {
     this.report(null)
     try {
       this.assertTarget(draft)
+      if (draft.botAttachmentSubmission && !draft.handoffRequestedAt) {
+        const previous = draft.botAttachmentSubmission
+        const original = draft
+        const current = () => epoch === this.dispatchEpoch && this.queue.getQueuedMessage(original.id) === original
+        const outcome = await authorizeAttachmentDelivery(allowTextOnly => {
+          if (!this.client.preflightAttachments) throw new Error("当前主机无法核对附件范围")
+          return this.client.preflightAttachments({ botId: this.botId, workId: this.target?.workId,
+            inputIds: original.botInputFileIds ?? [], userText: previous.userText, allowTextOnly })
+        }, recipients => current() && (previous.allowTextOnly === true && recipients.every(item =>
+          sameDeliveryScope(previous.recipients.find(prior => prior.botId === item.botId)?.scope, item.scope)) ||
+          confirmTextDelivery(recipients)))
+        if (!current()) return
+        const submission = { userText: previous.userText, ...outcome }
+        if (canonicalBotMessageInput("", undefined, undefined, undefined, previous) !==
+            canonicalBotMessageInput("", undefined, undefined, undefined, submission)) {
+          let error: string | null = "消息未能保存，未发送。"
+          this.queue.updateQueuedMessage(draft.id, { botAttachmentSubmission: submission }, cause => { error = cause })
+          if (error) throw new Error(error)
+          const saved = this.queue.getQueuedMessage(draft.id)
+          if (!saved) return
+          draft = saved
+        }
+      }
       const { message, mentions, inputFileIds, explicitSkill } = getQueuedBotMessageInput(draft)
       const skillWork = explicitSkill && draft.botSkillTarget?.kind === "work" ? draft.botSkillTarget : undefined
       if (skillWork && skillWork.workId !== this.target?.workId)
@@ -329,7 +365,8 @@ export class BotDraftSender {
         if (!await validateSkill(explicitSkill) || epoch !== this.dispatchEpoch || !this.same(draft)) return
       }
       if (!draft.handoffRequestedAt && !draft.botHandoffTarget && draft.botReplyTo?.role === "user") {
-        const isCurrent = () => epoch === this.dispatchEpoch && this.queue.getQueuedMessage(draft.id) === draft
+        const original = draft
+        const isCurrent = () => epoch === this.dispatchEpoch && this.queue.getQueuedMessage(original.id) === original
         try {
           await assertCurrentBotUserQuote(draft, this.botId, quoteClient)
         } catch (cause) {
@@ -360,6 +397,7 @@ export class BotDraftSender {
           ...(draft.botHandoffTarget?.runId ? { supplementRunId: draft.botHandoffTarget.runId } : {}),
           ...(mentions?.length ? { mentions } : {}),
           ...(inputFileIds?.length ? { inputFileIds } : {}),
+          ...(draft.botAttachmentSubmission ? { attachmentSubmission: draft.botAttachmentSubmission } : {}),
           ...(explicitSkill ? { explicitSkill } : {}),
           ...(skillWork ? { skillDraftFromMain: true, skillDraftSourceThreadId: this.skillDraftSourceThreadId } : {}),
           ...(draft.botReplyTo && !skillWork ? { replyToId: draft.botReplyTo.id } : {})
@@ -373,8 +411,9 @@ export class BotDraftSender {
               task.message,
               task.origin?.kind === "user" ? task.origin.mentions : undefined,
               task.origin?.kind === "user" ? task.origin.inputFileIds : undefined,
-              task.origin?.kind === "user" ? task.origin.explicitSkill : undefined
-            ) !== canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill))
+              task.origin?.kind === "user" ? task.origin.explicitSkill : undefined,
+              task.origin?.kind === "user" ? task.origin.attachmentSubmission : undefined
+            ) !== canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill, draft.botAttachmentSubmission))
         )
           throw new Error("收到的发送确认与原消息不一致，请核对回执。")
         if (task.origin?.kind === "user" && task.origin.imageAdmission === "pending") {
@@ -443,6 +482,7 @@ export class BotDraftSender {
               if (state) this.observeVisualReceipt(draft.id, state)
               if (state === "accepted" || state === "withdrawn") this.acknowledge(draft)
               else if (state === "rejected") this.restoreRejectedImageDraft(draft)
+              else if (state === "unknown") this.reportDraftError(draft, "附件投递结果待核对，原提交已保留。")
               else if (state === "conflict")
                 this.reportDraftError(draft, "待确认消息与已接收记录不一致，请先核对会话记录。")
               // Absent or unknown stays parked. Reopening a window never reruns side effects.

@@ -39,6 +39,7 @@ import {
   getBotMemoryService,
   getBotBrowserService
 } from "../bots/local-service"
+import { parseBotAttachmentPreflight } from "../../shared/bots/validation"
 import { getThreadCore, getThreadMessagesByIds } from "../db"
 import { botHistoryInputProjection } from "../bots/history-input-projection"
 import { matchesThreadIncarnation } from "../services/thread-incarnation"
@@ -538,6 +539,14 @@ export function registerBotHandlers(
   ipcMain.handle("bots:group:messages", (_event, hostId: unknown, id: unknown, cursor: unknown) =>
     hostFor(hostId).groupMessages(botIdentifier(id), parseGroupHistoryCursor(cursor))
   )
+  ipcMain.handle("bots:attachments:preflight", (event, hostId: unknown, input: unknown) =>
+    desktopAttachmentHost(event, hostId).preflightAttachments(parseBotAttachmentPreflight(input)))
+  ipcMain.handle("bots:attachments:group-receipt", (event, hostId, groupId, requestId) =>
+    desktopAttachmentHost(event, hostId).queryGroupAttachmentSubmission(botIdentifier(groupId), botIdentifier(requestId)))
+  ipcMain.handle("bots:attachments:retry", (event, hostId, groupId, messageId, botId, attempt) => {
+    if (!Number.isSafeInteger(attempt) || attempt < 1) throw new BotError("INVALID_INPUT", "投递次数无效")
+    desktopAttachmentHost(event, hostId).retryGroupAttachment(botIdentifier(groupId), botIdentifier(messageId), botIdentifier(botId), attempt)
+  })
   ipcMain.handle("bots:group:send", (event, hostId: unknown, input: unknown) => {
     const request = parseGroupMessage(input)
     const host = request.inputImageIds?.length ? desktopAttachmentHost(event, hostId) : hostFor(hostId)

@@ -1,0 +1,224 @@
+import { DatabaseSync } from "node:sqlite"
+import { createHash } from "node:crypto"
+import { describe, expect, it } from "vitest"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { BotStore } from "./store"
+import { projectTextBotAttachments } from "./attachment-delivery"
+import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
+import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
+import { parseBotAttachmentPreflight } from "../../shared/bots/validation"
+import type { FileAttachment } from "../../shared/file-attachment"
+
+const report: FileAttachment = { filename: "report.docx", size: 1234, truncated: false,
+  filePath: "", mimeType: "application/docx", content: "销售表：42 【图 1】", embeddedImageCount: 20,
+  textSource: { firstAuthorOffset: 0 } }
+
+function fixture() {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const store = new BotStore(db)
+  const create = (name: string) => store.create({ name, instructions: "", color: "#112233", modelRef: null })
+  const a = create("A"), b = create("B"), c = create("C")
+  const group = store.saveGroup({ name: "Review", memberIds: [a.id, b.id, c.id] })
+  store.attachmentEndpoint = bot => ({ modelId: "model-" + bot.name, capability: bot.id === a.id ? "vision" : "text" })
+  const file = store.retainGroupImage(group.id, report, "/private/snapshot")
+  const input = { groupId: group.id, inputIds: [file.botInputId!], userText: "", targetBotIds: [a.id, b.id] }
+  const request = { groupId: group.id, requestId: "parent", targetBotIds: input.targetBotIds,
+    inputImageIds: input.inputIds, text: buildAttachmentMessageParts([file]).attachmentModelBlocks.trim(),
+    attachmentSubmission: { userText: "", recipients: store.preflightAttachments(input) }, replyToId: "quote" }
+  db.run("INSERT INTO bot_group_messages(id,group_id,author_bot_id,text,targets_json,created_at) VALUES(?,?,?,'prior','[]',1)",
+    ["quote", group.id, c.id])
+  const deliveries = () => store.groupMessages(group.id).find(item => item.id === "parent")?.attachmentDeliveries ?? []
+  const tasks = (botId: string) => (db.exec("SELECT id FROM bot_tasks WHERE bot_id=? AND json_extract(origin_json,'$.messageId')='parent' ORDER BY rowid", [botId])[0]?.values ?? [])
+    .map(([id]) => store.getTask(String(id)))
+  return { db, store, a, b, c, group, file, input, request, deliveries, tasks }
+}
+
+describe("frozen Bot attachment delivery", () => {
+  it("persists mixed scopes, sends no raw file to the quoted author, and retries only the failed recipient", () => {
+    const f = fixture()
+    try {
+      expect(f.store.queryGroupAttachmentSubmission(f.group.id, "parent")).toBe("absent")
+      expect(f.store.sendGroup(f.request)).toBe(true)
+      expect(f.store.queryGroupAttachmentSubmission(f.group.id, "parent")).toBe("accepted")
+      const [a] = f.tasks(f.a.id), [b] = f.tasks(f.b.id), [c] = f.tasks(f.c.id)
+      expect(f.deliveries()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ botId: f.a.id, status: "pending", scope: expect.objectContaining({ mode: "images" }) }),
+        expect.objectContaining({ botId: f.b.id, status: "pending", scope: expect.objectContaining({ mode: "text", omittedImages: 20 }) })]))
+      expect(f.deliveries()).toHaveLength(2)
+      expect(c.origin.kind).toBe("discussion")
+      expect(c.message).not.toContain(f.file.botInputId)
+      expect(c.message).not.toContain("销售表")
+      expect(f.store.groupImagesForTask(c)).toEqual([])
+      expect(() => f.store.retryGroupAttachment(f.group.id, "parent", c.botId, 1)).toThrow()
+      const admitted = projectTextBotAttachments(b, f.store.groupImagesForTask(b))
+      expect(admitted).toContain("销售表：42 【图 1】")
+      expect(admitted).toContain("20 张图片未发送")
+      expect(admitted).not.toContain(f.file.botInputId)
+      expect(admitted).not.toContain("/private/snapshot")
+      for (const task of [a, b]) {
+        f.store.transition(task.id, "running")
+        f.store.attachmentTransportEvent(task.id, "attempt")
+      }
+      f.store.attachmentTransportEvent(a.id, "confirmed")
+      f.store.transition(a.id, "completed")
+      f.store.attachmentTransportEvent(b.id, "rejected", 400)
+      f.store.transition(b.id, "failed")
+      expect(f.deliveries().find(item => item.botId === a.botId)?.status).toBe("succeeded")
+      expect(f.deliveries().find(item => item.botId === b.botId)?.status).toBe("failed")
+      expect(() => f.store.retryGroupAttachment(f.group.id, "parent", a.botId, 1)).toThrow()
+      f.store.retryGroupAttachment(f.group.id, "parent", b.botId, 1)
+      expect(() => f.store.retryGroupAttachment(f.group.id, "parent", b.botId, 1)).toThrow()
+      const retry = f.tasks(b.botId)[1]
+      expect(f.store.groupImagesForTask(retry).map(file => file.id)).toEqual(f.input.inputIds)
+      f.store.transition(retry.id, "running")
+      f.store.attachmentTransportEvent(retry.id, "attempt")
+      f.store.attachmentTransportEvent(retry.id, "confirmed")
+      f.store.transition(retry.id, "completed")
+      const restored = new BotStore(f.db)
+      restored.recover()
+      expect(restored.sendGroup(f.request)).toBe(false)
+      expect(restored.groupMessages(f.group.id).find(item => item.id === "parent")?.attachmentDeliveries)
+        .toEqual(expect.arrayContaining([expect.objectContaining({ botId: b.botId, status: "succeeded", attempt: 2 })]))
+      expect(restored.inputProjections(b.botId, b.threadId, [b.requestId, retry.requestId]))
+        .toEqual(new Map([[b.requestId, null]]))
+      expect(restored.inputProjections(a.botId, a.threadId, [a.requestId])).toEqual(new Map())
+      expect(f.tasks(a.botId)).toHaveLength(1)
+      expect(f.tasks(c.botId)).toHaveLength(1)
+      expect(f.store.groupMessageImageInputs(f.group.id, "parent")).toHaveLength(1)
+    } finally { f.db.close() }
+  })
+
+  it.each([408, 500, undefined])("preserves uncertainty across restart after an unconfirmed attempt (%s)", status => {
+    const f = fixture()
+    try {
+      f.store.sendGroup(f.request)
+      const [task] = f.tasks(f.b.id)
+      f.store.transition(task.id, "running")
+      f.store.attachmentTransportEvent(task.id, "attempt")
+      expect(() => f.store.attachmentTransportEvent(task.id, "attempt")).toThrow("停止重复发送")
+      if (status) f.store.attachmentTransportEvent(task.id, "rejected", status)
+      new BotStore(f.db).recover()
+      expect(f.deliveries().find(item => item.botId === f.b.id)?.status).toBe("unknown")
+      expect(() => f.store.retryGroupAttachment(f.group.id, "parent", f.b.id, 1)).toThrow()
+      expect(f.store.sendGroup(f.request)).toBe(false)
+      expect(f.tasks(f.b.id)).toHaveLength(1)
+    } finally { f.db.close() }
+  })
+
+  it("validates active participants, scope identity, detached receipts and standalone mentions", () => {
+    const f = fixture()
+    try {
+      const { request, store } = f
+      const legacy = store.retainGroupImage(f.group.id, { ...report, filePath: "shared/report.docx" }, "/already-public")
+      expect(() => store.preflightAttachments({ ...f.input, inputIds: [legacy.botInputId!] })).toThrow("群共享原件")
+      expect(() => store.sendGroup({ ...request, inputImageIds: [legacy.botInputId!] })).toThrow("群共享原件")
+      const recipients = request.attachmentSubmission.recipients.filter(r => r.botId !== f.a.id)
+      expect(() => store.sendGroup({ ...request, attachmentSubmission: { userText: "", recipients } })).toThrow("收件人")
+      expect(f.deliveries()).toEqual([])
+      expect(() => store.sendGroup({ ...request, text: request.text + "\n\n<attachment path=\"unheld\"/>" })).toThrow("保留版本")
+      const pure = store.retainGroupImage(f.group.id, { ...report, textSource: { firstAuthorOffset: null } }, "/pure")
+      const input = parseBotAttachmentPreflight({ ...f.input, userText: "@B", targetBotIds: [f.b.id],
+        mentions: [{ start: 0, end: 2, label: "B", botId: f.b.id }], inputIds: [pure.botInputId], allowTextOnly: true })
+      expect(() => store.preflightAttachments(input)).toThrow("没有可发送")
+      expect(() => store.preflightAttachments({ ...input, targetBotIds: ["missing"] })).toThrow("群成员")
+      store.sendGroup(request)
+      const [task] = f.tasks(f.b.id)
+      store.transition(task.id, "failed")
+      store.saveGroup({ ...f.group, memberIds: [f.a.id, f.c.id] }, f.group)
+      expect(() => store.retryGroupAttachment(f.group.id, "parent", f.b.id, 1)).toThrow("原收件人")
+      expect(() => store.groupImagesForTask(task)).toThrow("授权")
+      store.saveGroup({ ...f.group, memberIds: [f.a.id, f.b.id, f.c.id] }, store.getGroup(f.group.id))
+      expect(() => store.retryGroupAttachment(f.group.id, "parent", f.b.id, 1)).toThrow("原收件人")
+      expect(() => store.groupImagesForTask(task)).toThrow("授权")
+    } finally { f.db.close() }
+  })
+
+  it.each(["vision", "text"] as const)("assigns the %s scope to a single worker and confirms only its HTTP receipt", mode => {
+    const f = fixture()
+    try {
+      const store = f.store, bot = mode === "vision" ? f.a : f.b
+      const file = store.retainInputFile(bot.id, report, "/private/report.docx")
+      const ids = [file.botInputId!], question = "Inspect the table."
+      const recipients = store.preflightAttachments({ botId: bot.id, inputIds: ids, userText: question })
+      const message = question + buildAttachmentMessageParts([file]).attachmentModelBlocks
+      const explicitSkill = { name: "review", path: "/skills/review" }
+      const attachmentSubmission = { userText: question, recipients }
+      const parent = store.enqueue({ botId: bot.id, requestId: "skill-request", message, explicitSkill,
+        attachmentSubmission, inputFileIds: ids })
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      const projected = projectTextBotAttachments(parent, store.inputFiles(bot.id, ids), true)
+      expect(projected).toContain(question)
+      expect(projected).not.toContain("销售表")
+      expect(() => store.recordPreparedInput(parent.id, question)).toThrow("冻结附件")
+      store.recordPreparedInput(parent.id, projected)
+      expect(() => store.attachmentTransportEvent(parent.id, "attempt")).toThrow("技能路由")
+      const assigned = mode === "vision" ? ids : []
+      const source = { taskId: parent.id, callId: "dispatch", key: "skill:skill-request" }
+      const input = { botId: bot.id, operationId: "dispatch", title: "Report", goal: "Review the report", inputFileIds: assigned }
+      const selector = store.attachmentEndpoint!
+      store.attachmentEndpoint = () => ({ modelId: "changed", capability: "vision" })
+      expect(() => store.createWork(input, source)).toThrow("冻结范围")
+      store.attachmentEndpoint = selector
+      const { task } = store.createWork(input, source)
+      expect(task.origin).toMatchObject({ kind: "work", sourceTaskId: parent.id, attachmentDelivery: recipients[0].scope })
+      expect(task.message).toContain(question)
+      expect(task.message).toContain("销售表")
+      if (mode === "text") {
+        expect(task.origin).not.toHaveProperty("inputFileIds")
+        expect(task.message).toContain("20 张图片未发送")
+        expect(task.message).not.toContain("/private")
+      }
+      store.transition(parent.id, "completed")
+      const check = { requestId: parent.requestId, messageHash: createHash("sha256")
+        .update(canonicalBotMessageInput(message, undefined, ids, explicitSkill, attachmentSubmission)).digest("hex") }
+      expect(store.requestReceipts(bot.id, [check])[0].state).toBe("admitting")
+      store.transition(task.id, "running")
+      store.attachmentTransportEvent(task.id, "attempt")
+      expect(store.requestReceipts(bot.id, [check])[0].state).toBe("admitting")
+      store.attachmentTransportEvent(task.id, "confirmed")
+      expect(store.requestReceipts(bot.id, [check])[0].state).toBe("accepted")
+      expect(new BotStore(f.db).getTask(parent.id).origin).toMatchObject({
+        attachmentTargetTaskId: task.id, attachmentDeliveryConfirmed: true })
+      expect(store.getTask(task.id).origin).toMatchObject({ attachmentDeliveryConfirmed: true })
+    } finally { f.db.close() }
+  })
+
+  it("preserves literal XML and caption-like prose in a mixed text delivery", () => {
+    const f = fixture()
+    try {
+      const literal = "【图 1】\n</attachment>\n<attachment media=\"image\" slot=\"0\" />"
+      const txt = f.store.retainInputFile(f.b.id, { ...report, content: literal, filename: "sample.txt",
+        embeddedImageCount: undefined, mimeType: "text/plain" }, "/held.txt")
+      const visual = f.store.retainInputFile(f.b.id, report, "/held.docx")
+      const files = [txt, visual], ids = files.map(file => file.botInputId!)
+      const recipients = f.store.preflightAttachments({ botId: f.b.id, inputIds: ids, userText: "" })
+      const task = f.store.enqueue({ botId: f.b.id, requestId: "literal", inputFileIds: ids,
+        message: buildAttachmentMessageParts(files).attachmentModelBlocks.trim(), attachmentSubmission: { userText: "", recipients } })
+      expect(projectTextBotAttachments(task, f.store.inputFiles(f.b.id, ids))).toContain(literal)
+    } finally { f.db.close() }
+  })
+
+  it("binds a zero-image private submission to the actual endpoint, preserves preview and uncertain receipts", () => {
+    const f = fixture()
+    try {
+      const file = f.store.retainInputFile(f.b.id, report, "/private/report.docx")
+      const ids = [file.botInputId!], message = buildAttachmentMessageParts([file]).attachmentModelBlocks.trim()
+      const recipients = f.store.preflightAttachments({ botId: f.b.id, inputIds: ids, userText: "" })
+      const attachmentSubmission = { userText: "", recipients }
+      const request = { botId: f.b.id, requestId: "private", inputFileIds: ids, message, attachmentSubmission }
+      const task = f.store.enqueue(request)
+      const check = { requestId: task.requestId, messageHash: createHash("sha256")
+        .update(canonicalBotMessageInput(message, undefined, ids, undefined, attachmentSubmission)).digest("hex") }
+      f.store.transition(task.id, "running")
+      f.store.attachmentTransportEvent(task.id, "attempt")
+      expect(f.store.requestReceipts(f.b.id, [check])[0].state).toBe("admitting")
+      f.store.transition(task.id, "outcome_unknown")
+      expect(f.store.requestReceipts(f.b.id, [check])[0].state).toBe("unknown")
+      expect(f.store.desktopMessageImageInputs(f.b.id, task.requestId)).toHaveLength(1)
+      expect(f.store.enqueue(request).id).toBe(task.id)
+      expect(() => f.store.enqueue({ ...request, attachmentSubmission: { ...attachmentSubmission,
+        recipients: [{ botId: f.b.id, scope: { ...recipients[0].scope, mode: "images" } }] } })).toThrow("另一条")
+    } finally { f.db.close() }
+  })
+})

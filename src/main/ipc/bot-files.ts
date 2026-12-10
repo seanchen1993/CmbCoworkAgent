@@ -79,6 +79,7 @@ type StagedAttachment = {
   editablePath?: string
   snapshotPath?: string
   snapshotReference?: boolean
+
 }
 
 function finalSnapshotReference(attachment: FileAttachment, filePath: string, managed: boolean) {
@@ -87,7 +88,9 @@ function finalSnapshotReference(attachment: FileAttachment, filePath: string, ma
   const actual = retainedAttachmentReference(filePath, managed)
   const content = attachment.content.startsWith(reference)
     ? actual + attachment.content.slice(reference.length) : actual.slice(0, attachment.content.length)
-  return { ...attachment, filePath, content }
+  const offset = attachment.textSource?.firstAuthorOffset
+  return { ...attachment, filePath, content, ...(offset != null
+    ? { textSource: { firstAuthorOffset: offset + actual.length - reference.length } } : {}) }
 }
 
 // Existing composer formats reject an oversized picker copy before publication.
@@ -96,7 +99,7 @@ function hasLegacyParserCopyLimit(filename: string): boolean {
 }
 
 type AttachmentText = Pick<FileAttachment, "content" | "mimeType" | "truncated" |
-  "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice">
+  "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice" | "textSource">
 
 function visualOnlyBudgetError() {
   return new BotError("INVALID_INPUT", "附件正文字数已达上限，可添加图片或含图文档。")
@@ -118,20 +121,23 @@ async function retainedAttachment(input: {
   maxChars: number
   owner: number
   managed?: boolean
+  privateGroupInput?: boolean
   assertVisualInput?: () => void
   visualOnly?: boolean
 } & ({ readBytes: () => Promise<ArrayBuffer> } | { readText: (maxChars: number) => Promise<AttachmentText> })): Promise<FileAttachment> {
-  const reference = retainedAttachmentReference(input.target.id, input.managed)
+  const reference = input.privateGroupInput ? "" : retainedAttachmentReference(input.target.id, input.managed)
+  const prefix = reference ? reference + "\n\n" : ""
   const imageMime = botImageMime(input.filename, input.size)
   let attachment: FileAttachment = {
     filename: input.filename,
     filePath: input.target.id,
     content: reference,
+    textSource: { firstAuthorOffset: null },
     mimeType: imageMime ?? "application/octet-stream",
     size: input.size,
     truncated: false
   }
-  const budget = Math.max(0, input.maxChars - reference.length - 2)
+  const budget = Math.max(0, input.maxChars - prefix.length)
   const canParse = input.size <= MAX_ATTACHMENT_FILE_BYTES && isSupportedFile(input.filename)
   const discoverVisual = Boolean(input.assertVisualInput && canParse && isVisualDocumentPath(input.filename))
   if (!imageMime && (discoverVisual || (budget > 0 && ("readText" in input || canParse)))) {
@@ -167,7 +173,10 @@ async function retainedAttachment(input: {
       filename: input.filename,
       filePath: input.target.id,
       size: input.size,
-      content: budget ? reference + "\n\n" + parsed.content : reference
+      content: budget ? prefix + parsed.content : reference,
+      textSource: { firstAuthorOffset: parsed.textSource?.firstAuthorOffset != null &&
+          parsed.textSource.firstAuthorOffset < budget
+        ? prefix.length + parsed.textSource.firstAuthorOffset : null }
     }
   }
   if (input.visualOnly && !imageMime && !attachment.embeddedImageCount) throw visualOnlyBudgetError()
@@ -200,7 +209,7 @@ async function stageSelectedAttachment(input: {
     ? join(batch.storage, ".bot-deliveries", "0".repeat(64), basename(target.path)) : target.id
   if ("path" in source) {
     const parsesContent = input.visualOnly || (hasLegacyParserCopyLimit(name) &&
-      input.maxChars > retainedAttachmentReference(referencePath, batch.managed).length + 2)
+      input.maxChars > (input.group ? 0 : retainedAttachmentReference(referencePath, batch.managed).length + 2))
     if (parsesContent)
       await copyBotFile(dirname(source.path), source.path, target.path, undefined, MAX_ATTACHMENT_FILE_BYTES)
     else await copyBotFile(dirname(source.path), source.path, target.path)
@@ -208,15 +217,16 @@ async function stageSelectedAttachment(input: {
 
   const signal = new AbortController().signal
   const retainSnapshot = () => snapshotBotDeliveryFile(batch.staging, target.path, signal)
-  let snapshot = input.retain ? await retainSnapshot() : undefined
+  const snapshot = input.retain ? await retainSnapshot() : undefined
   const path = input.snapshotReference && snapshot
     ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : target.id
   const opened = await openStableFileHandle(batch.staging, snapshot?.attachmentPath ?? target.path)
   let attachment: FileAttachment
+
   try {
     attachment = await retainedAttachment({
       target: { id: path, path }, filename, size: opened.size, maxChars: input.maxChars,
-      owner: input.owner, managed: batch.managed, visualOnly: input.visualOnly,
+      owner: input.owner, managed: batch.managed, visualOnly: input.visualOnly, privateGroupInput: input.group,
       assertVisualInput: input.assertVisualInput,
       readBytes: async () => Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)).buffer
     })
@@ -224,11 +234,18 @@ async function stageSelectedAttachment(input: {
     await opened.handle.close().catch(() => undefined)
   }
   input.assertCurrent()
-  if (input.group && attachment.embeddedImageCount) snapshot = await retainSnapshot()
+  if (input.group) return { index: input.index, snapshotPath: snapshot!.attachmentPath,
+    attachment: { ...attachment, filePath: "" } }
+
   return {
     index: input.index, attachment, snapshotReference: input.snapshotReference,
     editablePath: batch.managed ? undefined : target.path, snapshotPath: snapshot?.attachmentPath
   }
+}
+
+function plainTextSource(content: string) {
+  const offset = content.search(/\S/)
+  return { firstAuthorOffset: offset < 0 ? null : offset }
 }
 
 async function readRetainedWorkspaceText(
@@ -248,11 +265,11 @@ async function readRetainedWorkspaceText(
       const remaining = budget - content.length
       content += result.content.slice(0, remaining)
       if (!result.hasMore || content.length >= budget)
-        return { content, mimeType: "text/plain", truncated: result.hasMore || result.content.length > remaining }
+        return { content, textSource: plainTextSource(content), mimeType: "text/plain", truncated: result.hasMore || result.content.length > remaining }
       if (result.nextOffset === null || result.nextOffset <= offset) throw new Error("无法读取原文件的保存版本。")
       offset = result.nextOffset
     }
-    return { content, mimeType: "text/plain", truncated: true }
+    return { content, textSource: plainTextSource(content), mimeType: "text/plain", truncated: true }
   } finally {
     signal.removeEventListener("abort", cancel)
   }
@@ -471,10 +488,12 @@ export function registerBotFileHandlers(
       if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
     }
     let remainingChars = maxChars
-    const retain = group === undefined && !work?.source
+    const retain = !work?.source
     const images = new BotImageImportBatch()
     try {
-      return await withAttachmentStorage(retain ? work : undefined, workspace, validate, async batch => {
+      const storage = group && selected.filePaths.some(source => !botImageMime(source, 1))
+        ? await images.createSelectionDirectory() : workspace
+      return await withAttachmentStorage(retain ? work : undefined, storage, validate, async batch => {
         const staged: StagedAttachment[] = []
         for (const [index, source] of selected.filePaths.entries()) {
           if (!work?.source && botImageMime(source, 1)) {
@@ -630,13 +649,15 @@ export function registerBotFileHandlers(
         imageWindow(event)
       attachCleanup(event)
       let remainingChars = maxChars
-      const retain = group === undefined && !work?.source
+      const retain = !work?.source
       const assertCurrent = () => {
         if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
       }
       const images = new BotImageImportBatch()
       try {
-        return await withAttachmentStorage(retain ? work : undefined, workspace, validate, async batch => {
+        const storage = group && files.some(file => !botImageMime(file.fileName.replace(/[. ]+$/, ""), file.bytes.byteLength))
+          ? await images.createSelectionDirectory() : workspace
+        return await withAttachmentStorage(retain ? work : undefined, storage, validate, async batch => {
           const staged: StagedAttachment[] = []
           for (const [index, { fileName, bytes }] of files.entries()) {
             const imageName = fileName.replace(/[. ]+$/, "")

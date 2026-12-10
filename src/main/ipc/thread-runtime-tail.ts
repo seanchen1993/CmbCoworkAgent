@@ -1,4 +1,4 @@
-import { getChatImageHistoryProjections } from "../chat-images"
+import { getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } from "../chat-images"
 import type { BaseMessage } from "@langchain/core/messages"
 import type { CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import {
@@ -261,6 +261,7 @@ export async function getDurableRuntimeTail(
   options: {
     excludeMessageIds?: readonly string[]
     excludeMessages?: readonly Pick<Message, "id" | "role">[]
+    activeAttachmentMessageId?: string
     /** Set only after invoke replacement proves every predecessor settled. */
     allowBoundedCheckpointRecovery?: boolean
     /** Opt-in managed input decisions; visible rows and checkpoint identity stay intact. */
@@ -310,13 +311,12 @@ export async function getDurableRuntimeTail(
     transcript.visibleMessages,
     options
   )
-  const inputProjections = options.userInputProjections?.(
-    persistedTail.filter(message => message.role === "user").map(message => message.id)
-  )
-  const images = getChatImageHistoryProjections(threadId,
-    persistedTail.filter(message => message.role === "user").map(message => message.id))
+  const userIds = persistedTail.filter(message => message.role === "user").map(message => message.id)
+  const inputProjections = options.userInputProjections?.(userIds)
+  const images = getChatImageHistoryProjections(threadId, userIds)
+  const blocked = getUnconfirmedDesktopAttachmentMessageIds(threadId, userIds, options.activeAttachmentMessageId)
   const acceptedTail = persistedTail.filter(message =>
-    message.role !== "user" || (images.get(message.id) !== null &&
+    message.role !== "user" || (!blocked.has(message.id) && images.get(message.id) !== null &&
     (!inputProjections?.has(message.id) || Boolean(inputProjections.get(message.id)))))
   return {
     checkpointTuple,
@@ -334,6 +334,7 @@ export async function getDurableRuntimeTail(
         if (projected && receipt && receipt.source !== "bot" && typeof content !== "string") {
           if (receipt.preparedText !== undefined) projected.content = receipt.preparedText
           if (receipt.images.length) projected.additional_kwargs.cmb_chat_images = receipt.images
+          if (receipt.attachmentDelivery) projected.additional_kwargs.cmb_attachment_delivery = receipt.attachmentDelivery
         }
         return projected
       })

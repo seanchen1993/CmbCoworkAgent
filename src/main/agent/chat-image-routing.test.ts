@@ -47,6 +47,15 @@ it("honors an unexpired failover preference, checking credentials and image capa
   expect((await resolveStandardTurnRouting({ ...input, continuation: "resume" })).orderedModelIds).toEqual(["custom:a"])
 })
 
+it.each([undefined, "resume", "interrupt"] as const)("keeps the frozen endpoint on %s despite visual history", async continuation => {
+  const attachmentDelivery = { version: 1, modelId: "custom:text", capability: "text", mode: "text",
+    omittedImages: 20 } as const
+  const route = await resolveStandardTurnRouting({ ...input, continuation, attachmentDelivery, historyImages: true })
+  expect(route.orderedModelIds).toEqual(["custom:text"])
+  await expect(resolveStandardTurnRouting({ ...input, attachmentDelivery: { ...attachmentDelivery, mode: "images" } }))
+    .rejects.toThrow("视觉能力")
+})
+
 it("keeps an explicit or managed pin regardless of continuity", async () => {
   expect((await resolveStandardTurnRouting({ ...input, routingMode: "pinned" })).orderedModelIds).toEqual(["custom:a"])
   state.managed = "custom:text"

@@ -24,6 +24,12 @@ export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
       if (receipt.threadId !== work.threadId) throw new BotError("CONFLICT", "工作会话回执不一致")
       return receipt
     },
+    preflightAttachments: (input) => {
+      owner(input.botId ?? "", input.groupId)
+      if (input.workId !== undefined && input.workId !== work.id)
+        throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+      return client.preflightAttachments({ ...input, workId: work.id })
+    },
     send: async (input) => {
       owner(input.botId)
       if (input.workId && input.workId !== work.id)

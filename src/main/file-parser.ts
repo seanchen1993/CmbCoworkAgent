@@ -112,6 +112,7 @@ async function parseAttachmentBuffer(
   const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined)
 
   let content: string
+  const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
   const mimeType = attachmentMimeTypes[ext]
   const isLineBased = [".csv", ".xls", ".xlsx", ".jsonl", ".log", ".tsv"].includes(ext)
   switch (ext) {
@@ -130,25 +131,27 @@ async function parseAttachmentBuffer(
         encoding = declared && iconv.encodingExists(declared) ? declared : detectEncoding(buffer)
       }
       const source = iconv.decode(buffer, encoding)
-      content = extractHtmlText(source, src => images.htmlSource(src))
+      content = extractHtmlText(source, src => images.htmlSource(src), textSource)
       if (!content.trim()) {
         if (!allowHtmlSource) throw new Error("HTML 缺少静态正文，可用 @文件 分析源码")
         content = source
+        textSource.firstAuthorOffset = source.search(/\S/u)
       }
       break
     }
     case ".docx":
-      content = await parseDocx(buffer, archive!, images)
+      content = await parseDocx(buffer, archive!, images, textSource)
       break
     case ".xlsx":
     case ".xls":
       {
         const labels = archive && spreadsheetImageLabels(archive, images)
-        content = page ? "" : await parseExcel(buffer, labels)
+        content = page ? "" : await parseExcel(buffer, textSource, labels)
       }
       break
     default:
       content = decodeTextFileAutoEncoding(buffer)
+      textSource.firstAuthorOffset = content.search(/\S/u)
   }
 
   if (page) {
@@ -177,10 +180,16 @@ async function parseAttachmentBuffer(
     images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
   ].filter(Boolean).join(" ")
 
+  const retainedAuthor = textSource.firstAuthorOffset !== null && textSource.firstAuthorOffset >= 0 &&
+    textSource.firstAuthorOffset < finalContent.length ? textSource.firstAuthorOffset : null
+  if (!images.count && images.notice && retainedAuthor === null)
+    throw new Error("文档没有可用正文或图片。" + images.notice)
+
   return {
     filename,
     filePath,
     content: finalContent,
+    textSource: { firstAuthorOffset: retainedAuthor },
     mimeType,
     size: buffer.byteLength,
     truncated,
@@ -247,7 +256,8 @@ function decodeTextFileAutoEncoding(buffer: Buffer): string {
 // Format-specific parsers
 // ---------------------------------------------------------------------------
 
-async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages): Promise<string> {
+async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages,
+  textSource: NonNullable<FileAttachment["textSource"]>): Promise<string> {
   const mammoth = await import("mammoth")
   const { extractHtmlText } = await import("./html-attachment")
   const labels = new Map<string, string>()
@@ -271,11 +281,25 @@ async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages
     images.omit("页眉或页脚中的图片")
   if (doc.messages.some(message => /image|blip/i.test(message.message)))
     images.omit("部分 Word 图片原件无法读取")
-  const text = extractHtmlText(doc.value, src => labels.get(src) ?? images.omit("图片原件无法读取"))
+  const text = extractHtmlText(doc.value, src => labels.get(src) ?? images.omit("图片原件无法读取"), textSource)
   return text || images.notice || ""
 }
 
-async function parseExcel(buffer: Buffer, imageLabels?: ReadonlyMap<string, string[]>): Promise<string> {
+/** Locate an actual cell value in SheetJS CSV. Quotes and delimiters outside a field are layout. */
+function firstCellValue(csv: string) {
+  let quoted = false
+  for (let i = 0; i < csv.length; i++) {
+    const char = csv[i]
+    if (char === '"') {
+      if (quoted && csv[i + 1] === '"') return i + 1
+      quoted = !quoted
+    } else if ((quoted || char !== ",") && /\S/u.test(char)) return i
+  }
+  return -1
+}
+
+async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment["textSource"]>,
+  imageLabels?: ReadonlyMap<string, string[]>): Promise<string> {
   const XLSX = await import("xlsx")
   const workbook = XLSX.read(buffer, { type: "buffer" })
 
@@ -285,7 +309,13 @@ async function parseExcel(buffer: Buffer, imageLabels?: ReadonlyMap<string, stri
     const csv = XLSX.utils.sheet_to_csv(sheet)
     const labels = imageLabels?.get(sheetName) ?? []
     if (csv.trim() || labels.length) {
-      parts.push([ "## Sheet: " + sheetName, csv, ...labels ].filter(Boolean).join("\n"))
+      const heading = "## Sheet: " + sheetName
+      if (textSource.firstAuthorOffset === null) {
+        const first = firstCellValue(csv)
+        if (first >= 0) textSource.firstAuthorOffset =
+          parts.reduce((length, part) => length + part.length + 2, 0) + heading.length + 1 + first
+      }
+      parts.push([heading, csv, ...labels].filter(Boolean).join("\n"))
     }
   }
 

@@ -1,4 +1,8 @@
-import { eligibleChatImageModels } from "../models/image-candidates"
+import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
+import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
+import { getThreadCore } from "../db"
+import { botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
+import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
 import { botPublicationLease } from "./work-result-settlement"
@@ -19,7 +23,8 @@ import type {
   BotWorkUnlinkInput
 } from "../../shared/bots/thread-history"
 import type { AgentRunTerminal } from "../agent/agent-run-service"
-import { pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles } from "./input-files"
+import { inputFileSnapshot, pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles } from "./input-files"
+import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { hashBotFile } from "./file-copy"
 import type { BotHistoricalDeliveryReference, BotHistoricalDeliveryUse } from "./delivery-receipt"
 import {
@@ -35,7 +40,7 @@ import { botHistoryInputProjection } from "./history-input-projection"
 import { localWorkConversationRef } from "./conversation-link-validation"
 import type { ThreadIncarnationRow } from "../services/thread-incarnation"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
-import type { FileAttachment } from "../../shared/file-attachment"
+import { MAX_ATTACHMENT_TOTAL_BYTES, type FileAttachment } from "../../shared/file-attachment"
 import type {
   BotWorkHistoryInput,
   BotWorkHistoryPort,
@@ -272,6 +277,15 @@ export class LocalBotHost {
       (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16)
     )
       throw new Error("Invalid Bot concurrency")
+    store.attachmentEndpoint = (bot, work) => {
+      const metadata = work?.conversation ? JSON.parse(getThreadCore(work.threadId)?.metadata || "{}") : undefined
+      const selected = work?.conversation ? botWorkFollowsGlobalModel(metadata) ? undefined : metadata.model : bot.modelRef
+      const fallback = selected ? undefined : getAvailableModelConfigOrDefault()
+      const requested = selected || (fallback ? toModelRef(fallback) : undefined)
+      const pinned = (work?.conversation ? botWorkModelRoutingMode(metadata) === "pinned" : !!bot.modelRef) ||
+        getGlobalRoutingMode() === "pinned"
+      return resolveAttachmentEndpoint(requested, pinned)
+    }
     store.recover()
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
     const unsubscribeAvailable = runtime.onAvailable(() => { this.admissionExcluded = undefined; this.wake() })
@@ -832,12 +846,73 @@ export class LocalBotHost {
     return this.store.inputFiles(task.botId,
       task.origin.kind === "user" || task.origin.kind === "work" ? task.origin.inputFileIds ?? [] : [])
   }
+  private runningGroupInputTask(taskId: string) {
+    this.requireRunning()
+    const task = this.store.getTask(taskId), run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted || task.state !== "running" || task.mockSource ||
+        task.origin.kind !== "group" || !task.origin.groupInputFiles)
+      throw new BotError("CONFLICT", "此运行没有群附件授权")
+    return task
+  }
+
+  recordGroupInputAccess(taskId: string, body: string) {
+    this.store.recordGroupInputAccess(this.runningGroupInputTask(taskId), body)
+  }
+
+  async readGroupInput(taskId: string, inputId: string, offset: number, encoding: "utf8" | "base64") {
+    const lookup = () => this.store.groupOriginalForTask(this.runningGroupInputTask(taskId), inputId)
+    const file = lookup()
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > file.file.size ||
+        (encoding !== "utf8" && encoding !== "base64"))
+      throw new BotError("INVALID_INPUT", "无效的原件分页参数")
+    const { path, directory, digest } = inputFileSnapshot(file)
+    const opened = await openStableFileHandle(directory, path)
+    try {
+      const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_TOTAL_BYTES)
+      if (bytes.length !== file.file.size || createHash("sha256").update(bytes).digest("hex") !== digest)
+        throw new BotError("CONFLICT", "群附件原件已变化，请重新选择")
+      lookup()
+      let end = Math.min(offset + 12_000, bytes.length)
+      if (encoding === "utf8") {
+        if ((bytes[offset] & 0xc0) === 0x80) throw new BotError("INVALID_INPUT", "请使用上一页的 nextOffset 读取")
+        while (end > offset && (bytes[end] & 0xc0) === 0x80) end--
+        if (end === offset && end < bytes.length) throw new BotError("INVALID_INPUT", "二进制文件请使用 base64 读取")
+      }
+      return { filename: file.file.filename, size: bytes.length, encoding, offset,
+        content: bytes.subarray(offset, end).toString(encoding), nextOffset: end < bytes.length ? end : null }
+    } finally { await opened.handle.close() }
+  }
+
+  validateFrozenAttachmentAccess(taskId: string) {
+    this.requireRunning()
+    const task = this.store.getTask(taskId), run = this.active.get(taskId)
+    const bot = this.store.getBot(task.botId)
+    if (!run || run.controller.signal.aborted || bot.deleting || bot.archived || task.mockSource || !botFrozenScope(task))
+      throw new BotError("CONFLICT", "附件任务授权已失效")
+    if (task.origin.kind === "group") return this.store.groupImagesForTask(task)
+    this.workToolSource(taskId)
+    if (task.workId) {
+      const work = this.store.getWork(task.botId, task.workId)
+      this.assertWorkNotDeleting(work)
+      if (work.source || work.audienceKey !== "desktop" || (work.conversation && work.conversation.state !== "bound"))
+        throw new BotError("CONFLICT", "附件工作授权已失效")
+    }
+    if (task.origin.kind === "work" && task.origin.attachmentDelivery) {
+      const parent = this.store.getTask(task.origin.sourceTaskId)
+      if (parent.botId !== task.botId || parent.origin.kind !== "user" || parent.origin.attachmentTargetTaskId !== taskId ||
+          !parent.origin.attachmentDelivery || !parent.origin.allowedInputFileIds)
+        throw new BotError("CONFLICT", "原任务的技能附件授权已失效")
+      return [...this.store.inputFiles(parent.botId, parent.origin.inputFileIds ?? []), ...this.inputFilesForTask(taskId)]
+    }
+    return this.inputFilesForTask(taskId)
+  }
   imagesForRunningTask(taskId: string) {
     this.requireRunning()
     const active = this.active.get(taskId)
     if (!active || active.controller.signal.aborted) throw new BotError("CONFLICT", "图片所属任务已停止")
     const task = this.store.getTask(taskId)
     if (task.mockSource) throw new BotError("CONFLICT", "此来源不支持桌面图片")
+    if (botFrozenScope(task)?.mode === "text") return []
     if (task.origin.kind === "group") return this.store.groupImagesForTask(task)
     this.workToolSource(taskId)
     if (task.origin.kind !== "user" && task.origin.kind !== "work") return []
@@ -2020,6 +2095,40 @@ export class LocalBotHost {
     if (fresh) this.changed()
     return fresh
   }
+  async preflightAttachments(input: BotAttachmentPreflight) {
+    this.requireRunning()
+    const row = () => {
+      const work = input.botId && input.workId ? this.getWork(input.botId, input.workId) : undefined
+      return work?.conversation ? getThreadCore(work.threadId) ?? undefined : undefined
+    }
+    const { files } = this.store.preflightAttachmentSources(input, row())
+    for (const file of files) {
+      if (file.attachment?.textSource) continue
+      let source
+      try { source = await recoverBotTextSource(file) }
+      catch { throw new BotError("CONFLICT", "旧附件正文来源无法核对，请重新选择") }
+      if (source) {
+        this.requireRunning()
+        this.store.preflightAttachmentSources(input, row())
+        this.store.rememberAttachmentTextSource(file, source, !!input.groupId)
+      }
+    }
+    return this.store.preflightAttachments(input, row())
+  }
+  queryGroupAttachmentSubmission(groupId: string, requestId: string) {
+    this.requireRunning()
+    return this.store.queryGroupAttachmentSubmission(groupId, requestId)
+  }
+  retryGroupAttachment(groupId: string, messageId: string, botId: string, attempt: number) {
+    this.requireRunning()
+    this.store.retryGroupAttachment(groupId, messageId, botId, attempt)
+    this.changed()
+    this.wake()
+  }
+  attachmentTransportEvent(taskId: string, event: "attempt" | "confirmed" | "rejected", httpStatus?: number) {
+    this.store.attachmentTransportEvent(taskId, event, httpStatus)
+    this.changed()
+  }
   sendGroup(input: SendBotGroupMessageInput): void {
     this.requireRunning()
     const obsolete = this.store.groupDiscussionTask(input.groupId, input.requestId)
@@ -2680,7 +2789,8 @@ export class LocalBotHost {
             throw new BotError("CONFLICT", "图片消息已取消发送。")
           if ((current.origin.kind === "user" && current.origin.imageAdmission === "accepted") ||
               current.state === "queued") resolve(current)
-          else if (current.state === "running" || current.state === "waiting_user") return
+          else if (current.state === "running" || current.state === "waiting_user" ||
+              (current.origin.kind === "user" && this.store.awaitingSkillAttachment(current.origin))) return
           else throw new BotError("CONFLICT", current.error || "图片消息未通过接纳，草稿已保留。")
         } catch (error) { reject(error) }
         this.waitingImageInputs.delete(check)
@@ -2764,7 +2874,7 @@ export class LocalBotHost {
   private steerUserMessage(task: BotTask): void {
     // Automatic results wait for the conversation lease. Never inject or yield
     // the active user turn, even when its runtime is ready to accept steer.
-    if (task.origin.kind === "work_result") return
+    if (task.origin.kind === "work_result" || botFrozenScope(task) || (task.origin.kind === "group" && task.origin.groupInputFiles)) return
     if (task.origin.kind === "user" && task.origin.explicitSkill) return
     const controlToken = task.workId ? this.store.workDispatchToken(task.id) : "bot"
     if (controlToken === null) return

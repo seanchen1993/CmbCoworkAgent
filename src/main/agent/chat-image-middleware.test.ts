@@ -1,4 +1,4 @@
-import { HumanMessage, SystemMessage } from "@langchain/core/messages"
+import { HumanMessage, SystemMessage, ToolMessage } from "@langchain/core/messages"
 import { countTokensApproximately, tool } from "langchain"
 import { z } from "zod"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -10,7 +10,9 @@ const mocks = vi.hoisted(() => ({ receipt: vi.fn(), read: vi.fn(), size: vi.fn()
 vi.mock("../chat-images", () => ({
   boundChatImageReceipt: mocks.receipt,
   readChatImage: mocks.read,
-  getChatImageSize: mocks.size
+  getChatImageSize: mocks.size,
+  getUnconfirmedDesktopAttachmentMessageIds: (_thread: string, ids: string[], active?: string) =>
+    new Set(ids.filter(id => id.startsWith("blocked") && id !== active))
 }))
 
 const ref = { id: "image", filename: "chart.png", slot: 0 }
@@ -64,6 +66,62 @@ describe("shared image selection for estimates and requests", () => {
     const result = await materializeChatImages("thread", messages, scope)
     expect(result[0].content).toContain("table chart.png（历史图片不可用）")
     expect(Array.isArray(result[1].content)).toBe(true)
+  })
+
+  it("drops the rejected checkpoint input on a recipient retry without changing the recorded history", async () => {
+    const before = [new HumanMessage({ id: "rejected", content: "table" }),
+      new HumanMessage({ id: "current-attempt", content: "table" })]
+    const result = await materializeChatImages("thread", before, undefined, { textOnly: true,
+      botHistory: { currentId: "current-attempt", projections: ids => new Map(ids.map(id => [id, null])) } })
+    expect(result.map(message => message.id)).toEqual(["current-attempt"])
+    expect(before).toHaveLength(2)
+  })
+
+  it("excludes entire unconfirmed desktop turns from requests and estimates while preserving the checkpoint", async () => {
+    const messages = [turn("blocked-old"), new HumanMessage({ id: "blocked-text", content: "unsent body" }),
+      turn("accepted"), turn("blocked-current")]
+    const original = JSON.stringify(messages)
+    const scope = { source: "desktop" as const, messageId: "blocked-current" }
+    const options = { desktopHistory: { currentId: scope.messageId } }
+    expect(estimateChatImageTokens("thread", messages, scope, options)).toEqual([
+      0, 0, ESTIMATED_TOKENS_PER_CHAT_IMAGE, ESTIMATED_TOKENS_PER_CHAT_IMAGE
+    ])
+    for (const textOnly of [true, false]) {
+      const result = await materializeChatImages("thread", messages, scope, { ...options, textOnly })
+      expect(result.map(item => item.id)).toEqual(["accepted", "blocked-current"])
+    }
+    expect(JSON.stringify(messages)).toBe(original)
+  })
+
+  it("projects only recorded markers and structured pixels out of text requests", async () => {
+    const literal = '<attachment filename="example.png" media="image" slot="8" />'
+    mocks.receipt.mockImplementation((_thread, id) => id === "sent" ? { images: [ref] } : undefined)
+    const messages = [new HumanMessage({ id: "sent", content: literal + chatImageMarker(ref),
+      additional_kwargs: { cmb_chat_images: [ref] } }), new HumanMessage({ id: "literal", content: literal }),
+      new HumanMessage({ content: [{ type: "text", text: "table 317" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] })]
+    const before = JSON.stringify(messages)
+    const result = await materializeChatImages("thread", messages, undefined, { textOnly: true })
+    expect(result.map(item => item.content)).toEqual([literal + "chart.png（历史图片未随本次请求发送）", literal, "table 317"])
+    expect(result[0].additional_kwargs.cmb_chat_images).toBeUndefined()
+    expect(JSON.stringify(messages)).toBe(before)
+    expect(mocks.read).not.toHaveBeenCalled()
+    expect(mocks.size).not.toHaveBeenCalled()
+    const vision = await materializeChatImages("thread", [messages[1]], { source: "desktop" })
+    expect(vision[0].content).toBe(literal)
+  })
+
+  it("keeps the tool reply and its call ID when projecting MCP image results for a text endpoint", async () => {
+    const tool = new ToolMessage({ id: "tool", tool_call_id: "call-1", content: [
+      { type: "text", text: "表格 101" }, { type: "image", source_type: "base64", data: "aW1n", mime_type: "image/png" }
+    ] })
+    const [historical] = await materializeChatImages("thread", [tool], undefined, { textOnly: true })
+    expect(historical).toMatchObject({ tool_call_id: "call-1", content: [
+      { type: "text", text: "表格 101" }, { type: "text", text: "（历史图片未随本次请求发送）" }
+    ] })
+    expect(ToolMessage.isInstance(historical)).toBe(true)
+    expect(tool.content).toHaveLength(2)
+    expect(JSON.stringify(tool.content)).toContain("aW1n")
   })
 
   it("degrades missing historical pixels without reallocating the planned budget", async () => {

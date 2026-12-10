@@ -30,6 +30,9 @@ env.NO_PROXY = "localhost,127.0.0.1"
 const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
 let app
 try {
+  const skillDir = join(env.CMB_COWORK_AGENT_HOME, "skills", "attachment-report")
+  await mkdir(skillDir, { recursive: true })
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: attachment-report\ndescription: Inspect fixture reports.\n---\nDescribe the supplied report.")
   const pluginDir = join(profile, "image-project-adapter")
   const adapter = { id: "image-e2e", name: "Image fixture", version: "1.0.0", type: "plugin" }
   await mkdir(join(pluginDir, "board_core"), { recursive: true })
@@ -215,20 +218,47 @@ async function verifyBotAttachmentPreviews(page, bytes, docx) {
 async function verifySentImageHistory(page, workspacePath, bytes) {
   const answer = "Image history fixture completed."
   let receivedImage = false
+  let rejectFirstTextRecipient = true
   const modelRequests = []
+  const skillQuestion = "A2 selected skill attachment inspection"
+  let releaseSkillWorker
+  const skillWorkerGate = new Promise(resolve => { releaseSkillWorker = resolve })
   const server = createServer(async (request, response) => {
     try {
       let raw = ""
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
       modelRequests.push(body)
+      if (JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes("A2 rejected desktop input")) {
+        response.writeHead(400, { "content-type": "application/json" })
+        response.end(JSON.stringify({ error: { message: "Fixture rejects the desktop attachment" } }))
+        return
+      }
+      if (rejectFirstTextRecipient && body.model === "attachment-text" && raw.includes("A2 mixed recipient report")) {
+        rejectFirstTextRecipient = false
+        response.writeHead(400, { "content-type": "application/json" })
+        response.end(JSON.stringify({ error: { message: "Fixture rejects the first text delivery" } }))
+        return
+      }
       receivedImage ||= body.messages?.some(message => Array.isArray(message.content) &&
         message.content.some(part => part.type === "image_url" &&
           part.image_url.url.startsWith("data:image/webp;base64,")))
+      const skillTurn = request.url?.startsWith("/routed/v1/") && body.model === "routed-attachment"
+      const dispatch = skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch"
+      if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
+        await skillWorkerGate
+      // A group participant may end its task with (pass); this fixture asks for no public artifact.
+      const content = raw.includes("A2 mixed recipient report") ? "(pass)" : answer
       const base = { id: "inline-image-reply", created: 1, model: body.model }
+      const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
+        name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
+          kind: "new", text: "I will inspect the selected report." } }) } }
+      const message = dispatch ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content }
+      const finishReason = dispatch ? "tool_calls" : "stop"
       if (body.stream) {
         response.writeHead(200, { "Content-Type": "text/event-stream" })
-        for (const [delta, finish] of [[{ role: "assistant", content: answer }, null], [{}, "stop"]]) {
+        const chunk = dispatch ? { ...message, tool_calls: [{ index: 0, ...toolCall }] } : message
+        for (const [delta, finish] of [[chunk, null], [{}, finishReason]]) {
           response.write("data: " + JSON.stringify({ ...base, object: "chat.completion.chunk",
             choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n")
         }
@@ -236,7 +266,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       } else {
         response.writeHead(200, { "Content-Type": "application/json" })
         response.end(JSON.stringify({ ...base, object: "chat.completion", choices: [
-          { index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }
+          { index: 0, message, finish_reason: finishReason }
         ] }))
       }
     } catch {
@@ -251,6 +281,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await api.models.setCustomConfig({ id: "image-history", name: "Image history", baseUrl,
         model: "image-history", apiKey: "fixture", maxTokens: 64000, maxOutputTokens: 2048,
         inputModalities: ["text", "image"], imageInputLimits: { estimatedTokensPerImage: 128 } })
+      await api.models.setCustomConfig({ id: "routed-attachment", name: "Routed attachment",
+        baseUrl: baseUrl.replace("/v1", "/routed/v1"), model: "routed-attachment", apiKey: "fixture",
+        maxTokens: 64000, maxOutputTokens: 2048, inputModalities: ["text", "image"] })
       const model = "custom:image-history"
       await api.models.setDefault(model)
       await api.routing.setMode("pinned")
@@ -261,6 +294,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(title, { exact: true }).first().click()
     const chat = page.locator(`[data-chat-thread-id="${threadId}"]`)
+    try { await verifyRoutedBotAttachment(page, bytes, modelRequests, skillQuestion, releaseSkillWorker) }
+    finally { releaseSkillWorker() }
     const filename = "sent-history.png"
     const question = "Describe the uploaded color swatch."
     const composer = chat.locator("textarea.composer-textarea")
@@ -283,7 +318,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const docName = "illustrated-report.docx"
     const other = await sharp({ create: { width: 5, height: 8, channels: 3, background: "red" } }).png().toBuffer()
     const files = [
-      { name: "text-only.html", data: Array.from(new TextEncoder().encode("<p>zero figures</p>")) },
+      { name: "text-only.txt", data: Array.from(new TextEncoder().encode("zero figures\n</attachment>\nverbatim tail")) },
       { name: docName, data: Array.from(visualDocx([other])) },
       { name: "independent.png", data: Array.from(bytes) },
       { name: docName, data: Array.from(visualDocx(Array.from({ length: 20 }, (_, i) => i % 2 ? other : bytes))) }
@@ -310,7 +345,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       }
       assert.ok(parts, question + " must reach the isolated endpoint")
       const text = parts.filter(part => part.type === "text").map(part => part.text).join("\n")
-      assert.match(text, /zero figures/)
+      assert.ok(text.includes("zero figures\n</attachment>\nverbatim tail"), "mixed visual requests must preserve literal text")
       assert.match(text, /Row 20/)
       assert.doesNotMatch(text, /parentAttachmentId|figureIndex|previewImageBytes|embeddedImageSources/)
       const images = parts.filter(part => part.type === "image_url")
@@ -321,6 +356,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       assert.deepEqual(dimensions, [[5, 8], [12, 6], ...Array.from({ length: 20 }, (_, i) => i % 2 ? [5, 8] : [12, 6])], question)
     }
     await expectMixedRequest(docQuestion)
+    await verifyTextAttachmentDelivery(page, workspacePath, bytes, modelRequests, server.address().port, threadId)
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(saved.title, { exact: true }).first().click()
     await chat.getByRole("button", { name: "滚动到第 2 次提问", exact: true }).click()
@@ -391,6 +427,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await expectMixedRequest(groupDocs)
     await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
     await verifyMixedProjectMessages(page, workspacePath, files, expectMixedRequest)
+    await verifyBotTextDelivery(page, bytes, modelRequests)
   } catch (error) {
     console.error("Image history fixture failed:", error)
     console.error("Image history fixture UI at failure:", (await page.locator("body").innerText()).slice(-3600))
@@ -422,6 +459,421 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
+}
+
+async function dropDeliveryFiles(page, drop, files) {
+  const transfer = await page.evaluateHandle(files => {
+    const data = new DataTransfer()
+    for (const { filename, bytes } of files)
+      data.items.add(new File([Uint8Array.from(bytes)], filename))
+    return data
+  }, files)
+  try { await drop.dispatchEvent("drop", { dataTransfer: transfer }) } finally { await transfer.dispose() }
+}
+
+async function checkDeliveryConfirmation(page, composer, expected, accept) {
+  const response = page.waitForEvent("dialog", { timeout: 10_000 }).then(async dialog => {
+    const message = dialog.message()
+    if (accept) await dialog.accept()
+    else await dialog.dismiss()
+    return message
+  })
+  const [message] = await Promise.all([response, composer.press("Enter")])
+  for (const line of expected) assert.ok(message.includes(line), message)
+}
+
+async function verifyRoutedBotAttachment(page, png, requests, question, releaseWorker) {
+  const state = await page.evaluate(async photo => {
+    const api = window.api.bots
+    const bot = await api.create({ name: "A2 skill routing", modelRef: "custom:routed-attachment",
+      instructions: "Inspect the image with the selected skill", color: "#168bea", memoryMode: "disabled" })
+    const [file] = await api.attachFileBytes(bot.id, [{ fileName: "routed.png", bytes: Uint8Array.from(photo).buffer }], 1000)
+    const { name, path } = (await window.api.skills.list()).find(s => s.name === "attachment-report")
+    return { botId: bot.id, file, skill: { name, path }, requestId: crypto.randomUUID() }
+  }, Array.from(png))
+  const message = question + buildAttachmentMessageParts([state.file], true).attachmentModelBlocks
+  const sending = page.evaluate(async ({ state, question, message }) => {
+    const api = window.api.bots, ids = [state.file.botInputId]
+    const recipients = (await api.preflightAttachments({ botId: state.botId, inputIds: ids, userText: question }))
+      .map(({ botId, scope }) => ({ botId, scope }))
+    return api.send({ botId: state.botId, requestId: state.requestId, message, inputFileIds: ids,
+      explicitSkill: state.skill, attachmentSubmission: { userText: question, recipients } })
+  }, { state, question, message })
+  let error
+  void sending.catch(reason => { error = reason })
+  const started = Date.now()
+  let routed, worker
+  do {
+    if (error) throw error
+    const taskState = await page.evaluate(async ({ botId, requestId }) => {
+      const tasks = (await window.api.bots.snapshot()).tasks.filter(task => task.botId === botId)
+      const routed = tasks.find(task => task.requestId === requestId)
+      return { routed, worker: tasks.find(task => task.id === routed?.origin.attachmentTargetTaskId) }
+    }, state)
+    routed = taskState.routed
+    worker = taskState.worker
+    if (worker && requests.some(body => body.model === "routed-attachment" && body.messages.some(m =>
+      m.role === "user" && Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))) break
+    await new Promise(resolve => setTimeout(resolve, 100))
+  } while (Date.now() - started < 45_000)
+  assert.ok(worker, JSON.stringify({ routed }))
+  const relevant = requests.filter(body => body.model === "routed-attachment")
+  const routers = relevant.filter(body => body.tool_choice?.function?.name === "bot_skill_dispatch")
+  assert.equal(routers.length, 1)
+  assert.doesNotMatch(JSON.stringify(routers[0].messages.filter(m => m.role === "user")), /data:image\/|image_url/)
+  assert.equal(worker.origin.sourceTaskId, routed.id)
+  assert.equal(routed.requestId, state.requestId)
+  assert.equal(routed.origin.attachmentDeliveryConfirmed, undefined)
+  assert.equal(worker.origin.attachmentDelivery.modelId, "custom:routed-attachment")
+  const visuals = relevant.filter(body => body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
+  assert.equal(visuals.length, 1)
+  assert.equal(visuals[0].model, "routed-attachment")
+  assert.ok(JSON.stringify(visuals[0].messages).includes(question), "Original question missing from the routed worker request")
+  releaseWorker()
+  assert.equal((await sending).requestId, state.requestId)
+  await page.waitForFunction(async ({ botId, requestId }) => {
+    const tasks = (await window.api.bots.snapshot()).tasks.filter(task => task.botId === botId)
+    const parent = tasks.find(task => task.requestId === requestId)
+    return parent?.origin.attachmentDeliveryConfirmed &&
+      tasks.find(task => task.id === parent.origin.attachmentTargetTaskId)?.origin.attachmentDeliveryConfirmed
+  }, state, { timeout: 30_000 })
+  console.log("A2 selected-skill dispatcher sent no pixels and the worker's HTTP response confirmed the original submission")
+}
+
+async function verifyBotTextDelivery(page, png, requests) {
+  const start = requests.length
+  const groupQuestion = "A2 mixed recipient report"
+  const privateQuestion = "A2 private report"
+  const state = await page.evaluate(async data => {
+    const api = window.api.bots
+    const make = (name, modelRef) => api.create({ name, modelRef, instructions: "Read the synthetic table",
+      color: "#168bea", memoryMode: "disabled" })
+    const a = await make("A2 visual", "custom:image-history")
+    const b = await make("A2 text", "custom:attachment-text")
+    const group = await api.saveGroup({ name: "A2 mixed", memberIds: [a.id, b.id] })
+    const upload = (botId, groupId) => api.attachFileBytes(botId,
+      [{ fileName: "report.docx", bytes: Uint8Array.from(data).buffer }], 1000, groupId)
+    return { a: a.id, b: b.id, group: group.id, groupFiles: await upload(a.id, group.id),
+      privateFiles: await upload(b.id), groupRequestId: crypto.randomUUID(), privateRequestId: crypto.randomUUID() }
+  }, Array.from(visualDocx([png, png])))
+  const groupIds = state.groupFiles.map(f => f.botInputId)
+  const privateIds = state.privateFiles.map(f => f.botInputId)
+  const groupBody = groupQuestion + buildAttachmentMessageParts(state.groupFiles, true).attachmentModelBlocks
+  const privateBody = privateQuestion + buildAttachmentMessageParts(state.privateFiles, true).attachmentModelBlocks
+  const scopes = await page.evaluate(async ({ state, groupIds, privateIds, groupBody, privateBody, groupQuestion, privateQuestion }) => {
+    const api = window.api.bots
+    const privateTarget = { botId: state.b, inputIds: privateIds, userText: privateQuestion }
+    const freezeRecipients = result => result.map(({ botId, scope }) => ({ botId, scope }))
+    const one = freezeRecipients(await api.preflightAttachments(privateTarget))
+    await api.send({ botId: state.b, message: privateBody, requestId: state.privateRequestId, inputFileIds: privateIds,
+      attachmentSubmission: { userText: privateQuestion, recipients: one } })
+    const targets = { groupId: state.group, targetBotIds: [state.a, state.b] }
+    const recipients = freezeRecipients(await api.preflightAttachments({ ...targets, inputIds: groupIds, userText: groupQuestion }))
+    await api.sendGroup({ ...targets, requestId: state.groupRequestId, text: groupBody, inputImageIds: groupIds,
+      attachmentSubmission: { userText: groupQuestion, recipients } })
+    return recipients
+  }, { state, groupIds, privateIds, groupBody, privateBody, groupQuestion, privateQuestion })
+  assert.equal(scopes.find(r => r.botId === state.a)?.scope.mode, "images")
+  assert.equal(scopes.find(r => r.botId === state.b)?.scope.mode, "text")
+  const wait = async (a, b) => {
+    const deadline = Date.now() + 90_000
+    let statuses
+    do {
+      statuses = await page.evaluate(async state => {
+        const rows = await window.api.bots.groupMessages(state.group)
+        return rows.find(row => row.id === state.groupRequestId)?.attachmentDeliveries
+      }, state)
+      if (statuses?.find(r => r.botId === state.a)?.status === a && statuses?.find(r => r.botId === state.b)?.status === b) return
+      await new Promise(resolve => setTimeout(resolve, 150))
+    } while (Date.now() < deadline)
+    assert.fail("Timed out waiting for frozen recipient receipts " + JSON.stringify(statuses))
+  }
+  await wait("succeeded", "failed")
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await wait("succeeded", "failed")
+  await page.evaluate(s => window.api.bots.retryGroupAttachment(s.group, s.groupRequestId, s.b, 1), state)
+  await wait("succeeded", "succeeded")
+  // Count initial delivery requests independently from subsequent tool and completion-gate continuations.
+  const matches = (model, question) => requests.slice(start).filter(body => body.model === model &&
+    JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes(question))
+  const visual = matches("image-history", groupQuestion)
+  assert.equal(visual.length, 1, JSON.stringify(requests.slice(start).map(body => ({
+    model: body.model, user: body.messages?.filter(m => m.role === "user").map(m => ({
+      question: JSON.stringify(m.content).includes(groupQuestion), prefix: JSON.stringify(m.content).slice(0, 110),
+      pixels: Array.isArray(m.content) ? m.content.filter(p => p.type === "image_url").length : 0
+    }))
+  }))))
+  assert.equal(visual[0].messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(p => p.type === "image_url").length, 2)
+  for (const [question, count] of [[privateQuestion, 1], [groupQuestion, 2]]) {
+    const matching = matches("attachment-text", question)
+    assert.equal(matching.length, count)
+    for (const request of matching) {
+      const users = request.messages.filter(m => m.role === "user")
+      assert.doesNotMatch(JSON.stringify(users), /data:image\/|image_url|media=\\"image\\"/)
+      assert.equal(users.filter(m => JSON.stringify(m.content).includes(question)).length, 1)
+      assert.match(JSON.stringify(users), /Row 2/)
+      assert.match(JSON.stringify(users), /2 张图片未发送/)
+    }
+  }
+  await page.getByText("Bots", { exact: true }).first().click()
+  await page.getByRole("button", { name: "A2 mixed", exact: true }).click()
+  const composer = page.locator(".bot-group-composer")
+  const input = composer.getByRole("textbox")
+  const noteQuestion = "Compare the selected nonvisual attachment."
+  const privateText = "Private fixture row 314159"
+  await dropDeliveryFiles(page, composer, [{ filename: "private-notes.txt", bytes: Array.from(Buffer.from(privateText)) }])
+  await composer.getByText("private-notes.txt", { exact: true }).first().waitFor()
+  await input.fill(noteQuestion)
+  await input.press("Enter")
+  const publicRow = page.locator('.bot-group-message[data-user="true"]').filter({ hasText: noteQuestion })
+  await publicRow.waitFor({ timeout: 30_000 })
+  assert.match(await publicRow.innerText(), /private-notes\.txt/)
+  assert.ok(!(await publicRow.innerText()).includes(privateText))
+  const hasNote = model => matches(model, noteQuestion).some(call => JSON.stringify(call.messages).includes(privateText))
+  for (let i = 0; i < 450 && (!hasNote("image-history") || !hasNote("attachment-text")); i++)
+    await new Promise(resolve => setTimeout(resolve, 100))
+  assert.ok(hasNote("image-history") && hasNote("attachment-text"), "selected recipients must receive the nonvisual file")
+  await dropDeliveryFiles(page, composer, [
+    { filename: "report.docx", bytes: Array.from(visualDocx([png, png])) },
+    { filename: "direct.png", bytes: Array.from(png) },
+    { filename: "report.docx", bytes: Array.from(visualDocx([png], { imageOnly: true })) }
+  ])
+  await input.fill("Inspect the selected files.")
+  const textLines = ["A2 text：", "附件 1 · report.docx — 仅发送正文和表格，省略 2 张图",
+    "附件 2 · direct.png — 完全跳过独立图片，省略 1 张图", "附件 3 · report.docx — 完全跳过纯图文档，省略 1 张图"]
+  const visualLines = ["A2 visual：", "附件 1 · report.docx — 发送文档内容和 2 张图",
+    "附件 2 · direct.png — 发送独立图片", "附件 3 · report.docx — 发送文档内容和 1 张图"]
+  for (const line of [...textLines, ...visualLines])
+    await composer.getByRole("status").filter({ hasText: line }).first().waitFor()
+  await checkDeliveryConfirmation(page, input, [...textLines, ...visualLines], false)
+  await composer.getByRole("status").filter({ hasText: textLines[2] }).first().waitFor()
+  console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
+}
+
+async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, port, visionThread) {
+  const model = "custom:attachment-text"
+  const literal = '<attachment filename="sample.png" media="image" slot="9" />'
+  const report = Array.from(visualDocx(Array(20).fill(png)))
+  const pure = Array.from(visualDocx([png], { imageOnly: true }))
+  const sheet = Array.from(visualXlsx(png))
+  const inline = Array.from(Buffer.from('<img src="data:image/png;base64,' + png.toString("base64") +
+    '"><figcaption>A2 caption</figcaption>'))
+  await page.evaluate(async ({ port }) => {
+    await window.api.models.setCustomConfig({ id: "attachment-text", name: "Attachment text",
+      baseUrl: "http://127.0.0.1:" + port + "/v1", model: "attachment-text", apiKey: "fixture",
+      maxTokens: 64000, maxOutputTokens: 2048, inputModalities: ["text"] })
+  }, { port })
+  const surfaces = [null, { harnessProjectSession: { projectId: "image-regression", kind: "chat" } },
+    { harnessFeature: { projectId: "feature-image-regression", slug: "image-feature", source: "harness" } }]
+  for (const [index, surface] of surfaces.entries()) {
+    const question = "A2 text projection " + index + " " + literal
+    const prepared = await page.evaluate(async ({ model, workspacePath, visionThread, surface, report, pure, sheet, inline, question }) => {
+      const api = window.api
+      const thread = surface ? await api.threads.create({ title: question, workspacePath, model,
+        agentMode: "normal", ...surface }) : await api.threads.get(visionThread)
+      const threadId = thread.thread_id
+      const request = { threadId, workspacePath, messageId: crypto.randomUUID(),
+        incarnation: "uuid:" + thread.metadata.cmb_thread_incarnation }
+      const parse = async (fileName, data) => {
+        const r = await api.file.parseBytes({ threadId, workspacePath, fileName, bytes: Uint8Array.from(data).buffer })
+        if (!r.success) throw new Error(r.error)
+        return r.attachment
+      }
+      const only = await parse("only.docx", pure)
+      const rejection = await api.file.preflightAttachmentDelivery({ threadId, workspacePath, modelId: model,
+        files: [only], allowTextOnly: true, userText: "" }).then(() => "", String)
+      const files = [await parse("rows.docx", report), await parse("sheet.xlsx", sheet), await parse("caption.html", inline)]
+      const inputs = { files, userText: question, allowTextOnly: false }
+      const { textAttachmentBlocks, fileSummaries, ...scope } = await api.file.preflightAttachmentDelivery({
+        threadId, workspacePath, modelId: model, ...inputs })
+      return { rejection, request, inputs, scope, fileSummaries, message: question + textAttachmentBlocks }
+    }, { model, workspacePath, visionThread, surface, report, pure, sheet, inline, question })
+    assert.match(prepared.rejection, /没有可发送的正文/)
+    assert.equal(prepared.scope.mode, "text")
+    assert.equal(prepared.scope.omittedImages, 22)
+    assert.deepEqual(prepared.fileSummaries.map(item => [item.position, item.filename, item.mode, item.imageCount]),
+      [[1, "rows.docx", "text", 20], [2, "sheet.xlsx", "text", 1], [3, "caption.html", "text", 1]])
+    const send = (input = prepared) => page.evaluate(({ p, refs }) => new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { stop(); reject(new Error("A2 text delivery timed out")) }, 90_000)
+      const stop = window.api.agent.streamAgent(p.request.threadId, p.message, undefined, event => {
+        if (event.type !== "done" && event.type !== "error") return
+        clearTimeout(timeout)
+        stop()
+        if (event.type === "error") reject(new Error(event.error))
+        else resolve()
+      }, p.scope.modelId, "normal", false, p.request.messageId, refs, p.scope, p.inputs)
+    }), { p: input, refs: submittedAttachmentImages(input.inputs.files) })
+    await send()
+    const matching = () => requests.filter(body => body.model === "attachment-text" && body.messages?.some(message =>
+      message.role === "user" && typeof message.content === "string" && message.content.includes(question)))
+    assert.equal(matching().length, 1)
+    const users = matching()[0].messages.filter(message => message.role === "user")
+    assert.ok(users.every(message => typeof message.content === "string" &&
+      !/data:image\//.test(message.content) && !message.content.replaceAll(literal, "").includes('media="image"')))
+    const current = users.at(-1).content
+    for (const text of ["Row 20", "147", "A2 caption", "22 张图片未发送", literal]) assert.ok(current.includes(text), text)
+    await page.reload({ waitUntil: "domcontentloaded" })
+    const restored = await page.evaluate(async request => {
+      const api = window.api
+      const history = await api.threads.getMessagesPage(request.threadId)
+      const manifest = await api.file.previewMessageFigures(request, { kind: "manifest" })
+      const page = await api.file.previewMessageFigures(request, { kind: "thumbnail", ids: manifest.slice(0, 4).map(ref => ref.id) })
+      const message = history.messages.find(message => message.id === request.messageId)
+      return { count: manifest.length, pixels: page.every(item => item.url?.startsWith("data:image/webp;")),
+        scope: message?.attachmentDelivery, status: message?.attachmentDeliveryStatus }
+    }, prepared.request)
+    assert.deepEqual(restored, { count: 22, pixels: true, scope: prepared.scope, status: "confirmed" })
+    await send()
+    assert.equal(matching().length, 1, "replaying a confirmed submission must reuse its original receipt")
+    if (index === 0) {
+      const rejected = "A2 rejected desktop input"
+      const nextInput = await page.evaluate(async ({ request, rejected, inline, model }) => {
+        const { threadId, workspacePath } = request
+        const parsed = await window.api.file.parseBytes({ threadId, workspacePath, fileName: "rejected.html",
+          bytes: Uint8Array.from(inline).buffer })
+        if (!parsed.success) throw new Error(parsed.error)
+        const inputs = { files: [parsed.attachment], userText: rejected, allowTextOnly: false }
+        const { textAttachmentBlocks, fileSummaries, ...scope } = await window.api.file.preflightAttachmentDelivery({
+          threadId, workspacePath, modelId: model, ...inputs })
+        if (fileSummaries?.length !== 1 || fileSummaries[0].mode !== "text") throw new Error("Expected one document with text-only delivery")
+        return { request: { ...request, messageId: crypto.randomUUID() }, message: rejected + textAttachmentBlocks, inputs, scope }
+      }, { request: prepared.request, rejected, inline, model })
+      const rejection = await send(nextInput).then(() => "", String)
+      assert.ok(rejection, "fixture must reject the request")
+      assert.ok(requests.some(call => JSON.stringify(call.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes(rejected)), rejection)
+      for (const selected of [model, "custom:image-history"]) {
+        const next = "A2 check historical projection for " + selected
+        await page.evaluate(({ threadId, selected, next }) => new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => { stop(); reject(new Error("Projection timed out")) }, 90_000)
+          const stop = window.api.agent.streamAgent(threadId, next, undefined, event => {
+            if (event.type !== "done" && event.type !== "error") return
+            clearTimeout(timeout)
+            stop()
+            if (event.type === "error") reject(new Error(event.error))
+            else resolve()
+          }, selected, "normal", false, crypto.randomUUID())
+        }), { threadId: prepared.request.threadId, selected, next })
+        const call = requests.find(body => body.model === selected.slice(7) && body.messages?.some(m =>
+          m.role === "user" && typeof m.content === "string" && m.content.includes(next)))
+        assert.ok(call)
+        assert.ok(!call.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(rejected)))
+        const history = call.messages.find(m => m.role === "user" && JSON.stringify(m.content).includes(question.split(literal)[0]))
+        assert.equal(typeof history?.content, "string", "preview-only report must never acquire pixels on later turns")
+        if (selected === model) assert.ok(call.messages.every(m => !Array.isArray(m.content) ||
+          !m.content.some(part => part.type === "image_url")))
+      }
+    }
+  }
+  const title = "A2 text composer"
+  const uiThread = await page.evaluate(async ({ title, workspacePath, model }) => {
+    const api = window.api
+    const thread = await api.threads.create({ title, workspacePath, model, agentMode: "normal" })
+    await api.workspace.set(thread.thread_id, workspacePath)
+    return thread.thread_id
+  }, { title, workspacePath, model })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText(title, { exact: true }).first().click()
+  const chat = page.locator(`[data-chat-thread-id="${uiThread}"]`)
+  const composer = chat.locator("textarea.composer-textarea")
+  async function dropDocument(filename, bytes) {
+    const data = await page.evaluateHandle(({ filename, bytes }) => {
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([Uint8Array.from(bytes)], filename))
+      return transfer
+    }, { filename, bytes })
+    try { await composer.dispatchEvent("drop", { dataTransfer: data }) } finally { await data.dispose() }
+  }
+  await dropDocument("only.docx", pure)
+  await chat.getByText(/没有可发送的正文或表格/).first().waitFor()
+  const count = () => requests.filter(r => r.model === "attachment-text").length
+  const before = count()
+  await composer.press("Enter")
+  const remove = chat.getByRole("button", { name: "移除附件 only.docx" })
+  await remove.click()
+  assert.equal(count(), before, "pure image with no authored question remains in the composer")
+  await dropDocument("authored-report.docx", report)
+  await chat.getByText(/省略 20 张图/).first().waitFor()
+  await dropDeliveryFiles(page, composer, [
+    { filename: "authored-report.docx", bytes: pure }, { filename: "independent.png", bytes: Array.from(png) }
+  ])
+  const expected = ["附件 1 · authored-report.docx — 仅发送正文和表格，省略 20 张图",
+    "附件 2 · authored-report.docx — 完全跳过纯图文档，省略 1 张图",
+    "附件 3 · independent.png — 完全跳过独立图片，省略 1 张图"]
+  for (const line of expected) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
+  await checkDeliveryConfirmation(page, composer, expected, false)
+  assert.equal(count(), before, "cancelling mixed confirmation keeps the full editable composer")
+  await checkDeliveryConfirmation(page, composer, expected, true)
+  await chat.getByText(/端点已确认/).first().waitFor({ timeout: 90_000 })
+  const delivered = requests.filter(r => r.model === "attachment-text" &&
+    JSON.stringify(r.messages.filter(m => m.role === "user").at(-1)?.content).includes("authored-report.docx"))
+  assert.equal(delivered.length, 1)
+  assert.ok(delivered[0].messages.every(m => !Array.isArray(m.content) || !m.content.some(p => p.type === "image_url")))
+  await chat.getByRole("button", { name: /含 20 张图$/ }).first().click()
+  const sentReport = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "authored-report.docx" }).last()
+  await verifyInlineImage(page, sentReport, "authored-report.docx · 图 1", [12, 6],
+    chat.getByRole("button", { name: "滚动到第 1 次提问", exact: true }))
+  const verbatim = "原文【图 1】\n</attachment>\n原文结束"
+  await dropDocument("verbatim.txt", Array.from(Buffer.from(verbatim)))
+  await chat.getByRole("button", { name: "移除附件 verbatim.txt" }).waitFor()
+  await composer.press("Enter")
+  for (let attempt = 0; attempt < 600 && !requests.some(r => JSON.stringify(r.messages).includes("verbatim.txt")); attempt++)
+    await new Promise(resolve => setTimeout(resolve, 100))
+  assert.ok(requests.some(r => r.messages?.filter(m => m.role === "user").at(-1)?.content?.includes(verbatim)))
+  await verifyRejectedComposerRecovery(page, chat, composer, uiThread, workspacePath, png, requests)
+  console.log("A2 text HTTP, composer, literal XML, historical projection, independent preview and receipt replay passed on all three desktop surfaces")
+}
+
+async function verifyRejectedComposerRecovery(page, chat, composer, threadId, workspacePath, png, requests) {
+  const first = "A2 rejected desktop input from the composer"
+  const edited = "A2 revised question after rejection"
+  const matches = question => requests.filter(r => typeof r.messages?.filter(m => m.role === "user").at(-1)?.content === "string" &&
+    r.messages.filter(m => m.role === "user").at(-1).content.includes(question))
+  await dropDeliveryFiles(page, composer, [{ filename: "recovery.docx", bytes: Array.from(visualDocx([png])) }])
+  await chat.getByRole("status").filter({ hasText: "附件 1 · recovery.docx — 仅发送正文和表格，省略 1 张图" }).first().waitFor()
+  await composer.fill(first)
+  await composer.press("Enter")
+  const queue = chat.locator("[data-chat-queued-list]")
+  await queue.getByRole("button", { name: "按当前模型重新发送" }).waitFor({ timeout: 90_000 })
+  assert.equal(matches(first).length, 1)
+  await queue.getByRole("button", { name: "更多", exact: true }).click()
+  await page.getByRole("button", { name: "编辑消息", exact: true }).click()
+  assert.equal(await queue.getByRole("textbox").inputValue(), first)
+  await queue.getByRole("textbox").fill(edited)
+  await queue.getByRole("button", { name: "保存", exact: true }).click()
+  const deadline = Date.now() + 90_000
+  let n = 0, submitted
+  do {
+    submitted = await page.evaluate(async threadId => {
+      const { messages } = await window.api.threads.getMessagesPage(threadId)
+      return messages.filter(m => m.role === "user").map(m => ({ content: m.content, status: m.attachmentDeliveryStatus }))
+    }, threadId)
+    n = submitted.findIndex(m => JSON.stringify(m.content).includes(edited) && m.status === "confirmed") + 1
+    if (!n) await new Promise(resolve => setTimeout(resolve, 150))
+  } while (!n && Date.now() < deadline)
+  assert.ok(n, JSON.stringify({ editedRequests: matches(edited).length, users: submitted.map(m =>
+    ({ edited: JSON.stringify(m.content).includes(edited), status: m.status })) }))
+  await chat.getByRole("button", { name: `滚动到第 ${n} 次提问`, exact: true }).click()
+  const row = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: edited })
+  await row.getByText(/端点已确认/).waitFor({ timeout: 90_000 })
+  assert.equal(matches(first).length, 1)
+  assert.equal(matches(edited).length, 1)
+  assert.ok(matches(edited)[0].messages.filter(m => m.role === "user").at(-1).content.includes("Row 1"))
+  const entries = await page.evaluate(async ({ threadId, workspacePath, first, edited }) => {
+    const api = window.api
+    const { messages } = await api.threads.getMessagesPage(threadId)
+    const thread = await api.threads.get(threadId)
+    return Promise.all([first, edited].map(async text => {
+      const entry = messages.find(m => m.role === "user" && typeof m.content === "string" && m.content.includes(text))
+      if (!entry) throw Error("Missing submitted turn " + text)
+      const figures = await api.file.previewMessageFigures({ threadId, workspacePath, messageId: entry.id,
+        incarnation: "uuid:" + thread.metadata.cmb_thread_incarnation }, { kind: "manifest" })
+      return { id: entry.id, status: entry.attachmentDeliveryStatus, images: figures.map(ref => ref.id) }
+    }))
+  }, { threadId, workspacePath, first, edited })
+  assert.notEqual(entries[0].id, entries[1].id)
+  assert.deepEqual(entries.map(item => item.status), ["rejected", "confirmed"])
+  assert.equal(entries[1].images.length, 1)
+  assert.deepEqual(entries[0].images, entries[1].images)
 }
 
 async function verifyMixedProjectMessages(page, workspacePath, files, expectRequest) {
@@ -769,7 +1221,12 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
 }
 
 async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename }) {
-  const openQuestionImage = (number, row, name) => verifyQuestionImage(page, chat, number, row, name)
+  const openQuestionImage = async (number, row, name) => {
+    const marker = number === "latest" ? chat.locator("[data-chat-scroll-marker]").last()
+      : chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
+    await verifyInlineImage(page, row, name, [12, 6], marker)
+    return row.getAttribute("data-chat-message-id")
+  }
   const waitForIdle = () => page.waitForFunction(async id =>
     (await window.api.threads.get(id)).status === "idle", threadId, { timeout: 90_000 })
   const link = page.getByRole("button", { name: "关联为 Bot 任务", exact: true })
@@ -800,18 +1257,18 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     return tasks.length > 0 && tasks.every(task => !["queued", "running", "waiting_user"].includes(task.state))
   }, threadId, { timeout: 90_000 })
   await waitForIdle()
-  await openQuestionImage(3, workMessage, workFilename)
+  await openQuestionImage("latest", workMessage, workFilename)
   await more.click()
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
   await page.getByRole("button", { name: "确认解除", exact: true }).click()
   await link.waitFor()
-  await openQuestionImage(3, workMessage, workFilename)
+  await openQuestionImage("latest", workMessage, workFilename)
   await page.reload({ waitUntil: "domcontentloaded" })
   const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
   await page.getByText(saved.title, { exact: true }).first().click()
   const ids = [
     await openQuestionImage(1, message, filename),
-    await openQuestionImage(3, workMessage, workFilename)
+    await openQuestionImage("latest", workMessage, workFilename)
   ]
   assert.ok(ids.every(Boolean))
   const foreignResults = await page.evaluate(async ({ ids, workspacePath }) => {
@@ -829,7 +1286,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   assert.deepEqual(foreignResults, [0, 0], "another thread cannot read these messages' image receipts")
   await associate("New work on the same conversation")
   await openQuestionImage(1, message, filename)
-  await openQuestionImage(3, workMessage, workFilename)
+  await openQuestionImage("latest", workMessage, workFilename)
   console.log("Ordinary and work images survived link, unlink, reload and reassociation with cross-thread isolation")
 }
 

@@ -945,7 +945,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
       coordinatorInternalNotification,
       userMessageId,
       managedAutoSendRunId,
-      payload.config?.configurable?.chat_images as import("../../../shared/file-attachment").SubmittedChatImage[] | undefined
+      payload.config?.configurable?.chat_images as import("../../../shared/file-attachment").SubmittedChatImage[] | undefined,
+      payload.config?.configurable?.attachment_delivery as import("../../../shared/attachment-delivery").AttachmentDeliveryScope | undefined,
+      payload.config?.configurable?.attachment_inputs as import("../../../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs | undefined
     )
   }
 
@@ -1514,7 +1516,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
     coordinatorInternalNotification = false,
     userMessageId?: string,
     managedAutoSendRunId?: string,
-    chatImages?: import("../../../shared/file-attachment").SubmittedChatImage[]
+    chatImages?: import("../../../shared/file-attachment").SubmittedChatImage[],
+    attachmentDelivery?: import("../../../shared/attachment-delivery").AttachmentDeliveryScope,
+    attachmentInputs?: import("../../../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
   ): AsyncGenerator<StreamEvent> {
     // Create a queue to buffer events from IPC
     const eventQueue = new CursorQueue<QueuedStreamEvent>()
@@ -1593,6 +1597,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
     }
     this.deferredStreamEventSink = enqueueStreamEvent
 
+    const attachmentArgs: [images?: typeof chatImages, delivery?: typeof attachmentDelivery, inputs?: typeof attachmentInputs] =
+      attachmentDelivery ? [chatImages, attachmentDelivery, attachmentInputs] : chatImages?.length ? [chatImages] : []
     const subscribeToIPCEvents = (onEvent: (ipcEvent: AgentIPCEvent) => void): (() => void) =>
       managedAutoSendRunId
         ? window.api.agent.observeManagedAutoSendStream(managedAutoSendRunId, onEvent)
@@ -1605,7 +1611,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
             agentMode,
             coordinatorInternalNotification,
             userMessageId,
-            ...(chatImages?.length ? [chatImages] as const : [])
+            ...attachmentArgs
           )
     const cleanup = subscribeToIPCEvents((ipcEvent) => {
       if (terminalReceived) return

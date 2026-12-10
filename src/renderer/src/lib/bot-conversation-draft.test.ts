@@ -126,7 +126,9 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   }
   const original = open(row, "/original")
   const images = [1, 2, 3, 4].map(index => ({ ...image, image: { ...image.image, id: `10000000-2000-4000-8000-00000000012${index}` } }))
-  original.session.publish({ draftInput: "compare", draftAttachments: [file, ...images] })
+  const report = { ...file, filename: "signed.docx", textSource: { firstAuthorOffset: 0 }, sourceSeal: "main-issued-proof",
+    embeddedImageCount: 1, embeddedImages: [image.image] }
+  original.session.publish({ draftInput: "compare", draftAttachments: [report, ...images] })
   original.close()
   expect(values.size).toBe(1)
   expect(original.errors).toEqual([])
@@ -137,7 +139,7 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   expect(recreated.session.state().draftAttachments).toEqual([])
   recreated.close()
   const recovered = open(row, "/original")
-  expect(recovered.session.state().draftAttachments).toEqual([file, ...images])
+  expect(recovered.session.state().draftAttachments).toEqual([report, ...images])
   expect(recovered.session.state().draftInput).toBe("compare")
   recovered.session.publish({ draftAttachments: [], draftInput: "" })
   expect(values.size).toBe(0)

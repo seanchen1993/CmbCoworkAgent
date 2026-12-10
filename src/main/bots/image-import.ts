@@ -220,18 +220,29 @@ export class BotImageImportBatch {
     const mimeType = botImageMime(filename, bytes.byteLength)
     if (!mimeType) throw new Error("请选择非空且不超过 5 MiB 的 PNG、JPEG 或 WebP 图片")
     const { normalizedBytes } = await decodeChatImage(filename, bytes.slice(0))
+    await this.addManaged(index, { filename, filePath: "", mimeType, size: bytes.byteLength,
+      content: "", truncated: false, textSource: { firstAuthorOffset: null }, previewImageBytes: [normalizedBytes] }, bytes)
+  }
+
+  /** Staging and originals have the same private owner throughout an import. */
+  async createSelectionDirectory() {
     const dir = join(await managedRoot(true), randomUUID())
-    const digest = createHash("sha256").update(Buffer.from(bytes)).digest("hex")
-    const version = join(dir, ".bot-deliveries", digest)
     active.add(dir)
     this.directories.push(dir)
+    await mkdir(dir, { mode: 0o700 })
+    return dir
+  }
+
+  private async addManaged(index: number, attachment: FileAttachment, bytes: ArrayBuffer) {
+    if (bytes.byteLength !== attachment.size || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
+      throw new BotError("INVALID_INPUT", "原件大小已变化，请重选附件")
+    const dir = await this.createSelectionDirectory()
+    const digest = createHash("sha256").update(Buffer.from(bytes)).digest("hex")
+    const version = join(dir, ".bot-deliveries", digest)
     await mkdir(version, { recursive: true, mode: 0o700 })
-    const path = join(version, "source" + extname(filename).toLowerCase())
+    const path = join(version, "source" + extname(attachment.filename).toLowerCase())
     await writeFile(path, Buffer.from(bytes), { flag: "wx", mode: 0o600 })
-    this.addRetained(index, {
-      filename, filePath: "", mimeType, size: bytes.byteLength, content: "", truncated: false,
-      previewImageBytes: [normalizedBytes]
-    }, path)
+    this.addRetained(index, attachment, path)
   }
 
   addRetained(index: number, attachment: FileAttachment, path: string) {

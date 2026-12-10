@@ -34,9 +34,31 @@ describe("durable group drafts", () => {
     size: 12,
     truncated: false
   }
+  it("retains the same plain-file identities and selected recipient through an ACK retry", async () => {
+    const py = { ...file, filename: "script.py", filePath: "", content: "", mimeType: "application/octet-stream",
+      botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    const note = { ...file, filename: "notes.txt", filePath: "", content: "excerpt", mimeType: "text/plain",
+      botInputId: "input-00000000-0000-0000-0000-000000000002" }
+    const sendGroup = vi.fn().mockRejectedValueOnce(Error("ACK lost")).mockResolvedValue(undefined)
+    const preflightAttachments = vi.fn()
+    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "Read the originals", attachments: [py, note], targets: ["a"] })
+    await sendGroupDraft(client, group)
+    const original = sendGroup.mock.calls[0][0]
+    expect(original).toMatchObject({ inputImageIds: [py.botInputId, note.botInputId], targetBotIds: ["a"] })
+    expect(original.attachmentSubmission).toBeUndefined()
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(key)
+    await sendGroupDraft(client, group)
+    expect(sendGroup.mock.calls[1][0]).toEqual(original)
+    expect(preflightAttachments).not.toHaveBeenCalled()
+  })
+
   it("restores the frozen ordered group image receipts and targets after ACK loss", async () => {
     const sendGroup = vi.fn().mockRejectedValueOnce(new Error("ACK lost")).mockResolvedValue(undefined)
-    const client = { hostId: "local", sendGroup } as unknown as BotClient
+    const recipients = [{ botId: "a", scope: { version: 1, mode: "images", modelId: "vision", capability: "vision", omittedImages: 0 } }]
+    const preflightAttachments = vi.fn().mockResolvedValueOnce(recipients)
+    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
     const images = [1, 2, 3, 4].map(i => ({
       ...file, filename: "same.png", filePath: "", mimeType: "image/png",
       botInputId: `input-00000000-0000-0000-0000-00000000000${i}`
@@ -44,11 +66,111 @@ describe("durable group drafts", () => {
     useBotGroupDrafts.getState().edit(key, { text: "compare", attachments: images, targets: ["a"] })
     await sendGroupDraft(client, group)
     const sent = sendGroup.mock.calls[0][0]
-    expect(sent).toMatchObject({ inputImageIds: images.map(image => image.botInputId), targetBotIds: ["a"] })
+    expect(sent).toMatchObject({ inputImageIds: images.map(image => image.botInputId), targetBotIds: ["a"],
+      attachmentSubmission: { userText: "compare", recipients } })
     useBotGroupDrafts.setState({ drafts: {} })
     useBotGroupDrafts.getState().restore(key)
     await sendGroupDraft(client, group)
     expect(sendGroup.mock.calls[1][0]).toEqual(sent)
+    expect(preflightAttachments).toHaveBeenCalledTimes(1)
+  })
+
+  it("persists pathless retained group documents, a direct image and text across ACK loss", async () => {
+    const first = { ...file, filename: "same.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      filePath: "", content: "第一份图注", textSource: { firstAuthorOffset: 0 }, embeddedImageCount: 1,
+      botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    const files = [
+      { ...file, filename: "text-only.html", filePath: "", mimeType: "text/html", botInputId: "input-00000000-0000-0000-0000-000000000002" },
+      first,
+      { ...file, filename: "independent.png", filePath: "", mimeType: "image/png", content: "",
+        botInputId: "input-00000000-0000-0000-0000-000000000003" },
+      { ...first, content: "第二份图注", embeddedImageCount: 20, botInputId: "input-00000000-0000-0000-0000-000000000004" }
+    ]
+    const recipients = [{ botId: "a", scope: { version: 1, mode: "images", modelId: "vision", capability: "vision", omittedImages: 0 } }]
+    const sendGroup = vi.fn().mockRejectedValueOnce(Error("lost ACK")).mockResolvedValue(undefined)
+    const preflightAttachments = vi.fn().mockResolvedValue(recipients)
+    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "Compare both group reports.", attachments: files, targets: ["a"] })
+    expect(useBotGroupDrafts.getState().drafts[key].storageError).toBeNull()
+    await sendGroupDraft(client, group)
+    const sent = sendGroup.mock.calls[0][0]
+    expect(sent.inputImageIds).toEqual(files.map(file => file.botInputId))
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(key)
+    expect(useBotGroupDrafts.getState().drafts[key].attachments).toEqual(files)
+    await sendGroupDraft(client, group)
+    expect(sendGroup.mock.calls[1][0]).toEqual(sent)
+    expect(preflightAttachments).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([undefined, "invalid-id"])("requires a valid retained input ID for a pathless group document (%s)", botInputId => {
+    const input = { ...file, filePath: "", botInputId }
+    useBotGroupDrafts.getState().edit(key, { attachments: [input] })
+    expect(useBotGroupDrafts.getState().drafts[key].storageError).toContain("暂未保存")
+    expect(values.size).toBe(0)
+  })
+
+  it("retains all members and files until mixed direct-image delivery is explicitly confirmed", async () => {
+    const image = { ...file, filename: "chart.png", filePath: "", mimeType: "image/png",
+      botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    const recipients = [
+      { botId: "a", scope: { version: 1, mode: "images", modelId: "vision", capability: "vision", omittedImages: 0 } },
+      { botId: "b", scope: { version: 1, mode: "text", modelId: "text", capability: "text", omittedImages: 1 } }
+    ]
+    const sendGroup = vi.fn().mockResolvedValue(undefined)
+    const preflightAttachments = vi.fn(async (input) => {
+      if (!input.allowTextOnly) throw Error("请确认")
+      return recipients.map(target => ({ ...target, fileSummaries: [{ position: 1, kind: "image",
+        mode: target.botId === "a" ? "images" : "omitted", filename: "chart.png", imageCount: 1 }] }))
+    })
+    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "compare", attachments: [image],
+      targets: ["a", "b"], replyTo: { id: "source", ordinal: 1, text: "quote", authorBotId: "c" } })
+    const groupWithQuote = { ...group, memberIds: ["a", "b", "c"] }
+    await sendGroupDraft(client, groupWithQuote, () => false)
+    expect(sendGroup).not.toHaveBeenCalled()
+    expect(useBotGroupDrafts.getState().drafts[key]).toMatchObject({ text: "compare", attachments: [image], request: null })
+    const confirmation = vi.fn(() => true)
+    await sendGroupDraft(client, groupWithQuote, confirmation)
+    expect(confirmation).toHaveBeenCalledWith([expect.objectContaining({ fileSummaries: [expect.objectContaining({ mode: "images" })] }),
+      expect.objectContaining({ fileSummaries: [expect.objectContaining({ mode: "omitted" })] })])
+    expect(sendGroup.mock.calls[0][0].attachmentSubmission.recipients).toEqual(recipients)
+    expect(sendGroup.mock.calls[0][0]).toMatchObject({
+      targetBotIds: ["a", "b"], replyToId: "source", attachmentSubmission: { userText: "compare", allowTextOnly: true, recipients }
+    })
+  })
+
+  it("checks an uncertain parent's ID before a changed visual draft can create another submission", async () => {
+    const first = { ...file, filename: "old.png", mimeType: "image/png", botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    const later = { ...first, filename: "new.png", botInputId: "input-00000000-0000-0000-0000-000000000002" }
+    const recipients = [{ botId: "a", scope: { version: 1, mode: "images", modelId: "v", capability: "vision", omittedImages: 0 } }]
+    const preflightAttachments = vi.fn().mockResolvedValue(recipients)
+    const queryGroupAttachmentSubmission = vi.fn().mockResolvedValue("accepted")
+    const sendGroup = vi.fn().mockRejectedValueOnce(Error("ack lost")).mockResolvedValue(undefined)
+    const client = { hostId: "local", sendGroup, preflightAttachments, queryGroupAttachmentSubmission } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "first", attachments: [first], targets: ["a"] })
+    await sendGroupDraft(client, group)
+    const original = sendGroup.mock.calls[0][0]
+    useBotGroupDrafts.getState().edit(key, { text: "later", attachments: [first, later] })
+    await sendGroupDraft(client, group)
+    expect(queryGroupAttachmentSubmission).toHaveBeenCalledWith(group.id, original.requestId)
+    expect(sendGroup.mock.calls[1][0]).toEqual(original)
+    expect(preflightAttachments).toHaveBeenCalledTimes(1)
+    expect(useBotGroupDrafts.getState().drafts[key]).toMatchObject({ text: "later", attachments: [later], request: null })
+  })
+
+  it("discards stale preflight results when the selected recipients change", async () => {
+    const image = { ...file, filename: "chart.png", mimeType: "image/png", botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    let finish!: (value: unknown[]) => void
+    const sendGroup = vi.fn()
+    const client = { hostId: "local", sendGroup, preflightAttachments: () => new Promise(resolve => { finish = resolve }) } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "review", attachments: [image], targets: ["a"] })
+    const pending = sendGroupDraft(client, group)
+    useBotGroupDrafts.getState().edit(key, { targets: ["b"] })
+    finish([{ botId: "a", scope: { version: 1, mode: "images", capability: "vision", modelId: "v", omittedImages: 0 } }])
+    await pending
+    expect(sendGroup).not.toHaveBeenCalled()
+    expect(useBotGroupDrafts.getState().drafts[key].request).toBeNull()
   })
 
   it("restores reply metadata and retries the same quote without dropping text, files or recipients", async () => {

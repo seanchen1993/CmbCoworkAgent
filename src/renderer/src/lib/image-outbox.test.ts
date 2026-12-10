@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { QueuedMessage } from "../types"
 import type { ChatImageSubmissionStatus } from "../../../shared/file-attachment"
-import { claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, runFrozenImageOutbox } from "./image-outbox"
+import { claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, replaceEditableImageOutbox, runFrozenImageOutbox } from "./image-outbox"
 
 const ref = { id: "4b48c1c3-066f-43cf-af84-b4050459db25", filename: "chart.png", slot: 0 }
 const composer = { draftInput: "请分析图表", draftAttachments: [{
@@ -91,6 +91,89 @@ describe("ordinary image outbox", () => {
     await runFrozenImageOutbox(JSON.parse(JSON.stringify(entry)), operations)
     expect(send).toHaveBeenCalledTimes(1)
   })
+
+  it("reconciles text-only scope without detaching local preview after a lost ACK", async () => {
+    const scope = { version: 1, mode: "text", capability: "text", modelId: "text", omittedImages: 1 } as const
+    const request = { ...frozen, modelId: "text", message: "作者正文（1 张图片未发送）", attachmentDelivery: scope }
+    const pending = { ...entry, imageDelivery: { ...entry.imageDelivery!, frozen: request },
+      attachmentInputs: { files: composer.draftAttachments, userText: "作者正文", allowTextOnly: true } }
+    let status: ChatImageSubmissionStatus = "missing"
+    const send = vi.fn(async () => { status = "succeeded"; throw Error("lost ACK") })
+    const finish = vi.fn()
+    const operations = { status: async () => status, send, finish }
+    await runFrozenImageOutbox(pending, operations)
+    const reopened: QueuedMessage = JSON.parse(JSON.stringify(pending))
+    await runFrozenImageOutbox(reopened, operations)
+    expect(send).toHaveBeenCalledExactlyOnceWith(request, pending.id)
+    expect(reopened.chatImages).toEqual([ref])
+    expect(finish).toHaveBeenCalledWith(false)
+  })
+
+  const scoped: QueuedMessage = { ...entry, attachmentInputs: { files: composer.draftAttachments,
+    userText: entry.text, allowTextOnly: false }, imageDelivery: { ...entry.imageDelivery!, frozen: { ...frozen,
+    attachmentDelivery: { version: 1, modelId: "old-vision", mode: "images", capability: "vision", omittedImages: 0 } } } }
+
+  function recovery(status: ChatImageSubmissionStatus) {
+    return { status: vi.fn(async () => status), current: vi.fn(() => true), pin: vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined),
+      unpin: vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined),
+      replace: vi.fn<(entry: QueuedMessage) => string | null>().mockReturnValue(null) }
+  }
+
+  it.each(["missing", "rejected"] as const)("retains all local images and uses a fresh ID when editing a frozen %s turn", async status => {
+    const io = recovery(status)
+    const updated = { ...scoped, modelId: "new-model", text: "edited",
+      attachmentInputs: { ...scoped.attachmentInputs!, userText: "edited" } }
+    expect(await replaceEditableImageOutbox(scoped, updated, false, io)).toBe(true)
+    const saved = io.replace.mock.calls[0][0]
+    expect(saved.id).not.toBe(scoped.id)
+    expect(saved).toMatchObject({ modelId: "new-model", text: "edited", attachmentInputs: updated.attachmentInputs,
+      chatImages: [ref], imageDelivery: { ...scoped.imageDelivery, frozen: undefined } })
+    expect(io.pin).toHaveBeenCalledWith(saved.id)
+    expect(io.unpin).toHaveBeenCalledWith(scoped.id)
+  })
+
+  it.each(["unknown", "pending", "running", "failed", "succeeded"] as const)(
+    "keeps the ID, the draft and its image owner intact for %s", async status => {
+      const io = recovery(status)
+      await expect(replaceEditableImageOutbox(scoped, scoped, true, io)).rejects.toThrow("核对")
+      expect(io.pin).not.toHaveBeenCalled()
+      expect(io.replace).not.toHaveBeenCalled()
+      expect(io.unpin).not.toHaveBeenCalled()
+    })
+
+  it("rolls back only the new owner after stale edits or persistence errors", async () => {
+    for (const stale of [true, false]) {
+      const io = recovery("rejected")
+      io.current.mockReturnValueOnce(true).mockReturnValue(!stale)
+      io.replace.mockReturnValue("storage full")
+      const pending = replaceEditableImageOutbox(scoped, scoped, true, io)
+      if (stale) expect(await pending).toBe(false)
+      else await expect(pending).rejects.toThrow("storage full")
+      const id = io.pin.mock.calls[0][0]
+      expect(id).not.toBe(scoped.id)
+      expect(io.unpin).toHaveBeenCalledExactlyOnceWith(id)
+    }
+  })
+
+  it("allows an unsubmitted editable legacy draft to retain its ID", async () => {
+    const io = recovery("missing")
+    const original = { ...entry, imageDelivery: { ...entry.imageDelivery!, frozen: undefined } }
+    expect(await replaceEditableImageOutbox(original, original, false, io)).toBe(true)
+    expect(io.replace.mock.calls[0][0].id).toBe(entry.id)
+    expect(io.pin).not.toHaveBeenCalled()
+    expect(io.unpin).not.toHaveBeenCalled()
+  })
+
+  it.each(["unknown", "rejected", "failed"] as const)(
+    "uses the durable %s outcome after a provider exception and never automatically reissues it", async status => {
+      const after = vi.fn<() => Promise<ChatImageSubmissionStatus>>().mockResolvedValueOnce("missing").mockResolvedValue(status)
+      const io = { status: after, send: vi.fn(async () => { throw Error("transport failed") }), finish: vi.fn() }
+      expect(await runFrozenImageOutbox(scoped, io)).toBe(status)
+      expect(await runFrozenImageOutbox(structuredClone(scoped), io)).toBe(status)
+      expect(io.send).toHaveBeenCalledOnce()
+      if (status === "failed") expect(io.finish).toHaveBeenCalledWith(true)
+      else expect(io.finish).not.toHaveBeenCalled()
+    })
 
   it("continues to reconcile a known running receipt after the submitting stream is lost", async () => {
     const status = vi.fn<() => Promise<ChatImageSubmissionStatus>>()

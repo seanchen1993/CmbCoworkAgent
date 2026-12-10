@@ -675,7 +675,9 @@ const api = {
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
-      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
     ): (() => void) => {
       const ambientChannel = command
         ? `agent:stream:${threadId}`
@@ -709,7 +711,8 @@ const api = {
           agentMode,
           coordinatorInternalNotification,
           userMessageId,
-          chatImages
+          chatImages,
+          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : {})
         })
       }
 
@@ -1449,6 +1452,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1468,6 +1473,8 @@ const api = {
           name: string
           baseUrl: string
           model: string
+          inputModalities?: ("text" | "image")[]
+          inputModalitiesDeclared?: boolean
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
@@ -1489,6 +1496,8 @@ const api = {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1506,6 +1515,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1528,6 +1539,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1577,6 +1590,8 @@ const api = {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1592,6 +1607,7 @@ const api = {
       return ipcRenderer.invoke("models:setCustomConfig", config) as Promise<void>
     },
     upsertCustomConfig: (config: {
+      inputModalitiesDeclared?: boolean
       inputModalities?: ("text" | "image")[]
       id?: string
       name: string
@@ -2359,6 +2375,8 @@ const api = {
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
     previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
       ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
+    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) =>
+      ipcRenderer.invoke("workspace:preflightAttachmentDelivery", request),
     previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) =>
       ipcRenderer.invoke("workspace:previewDraftFigures", request, query),
     readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>

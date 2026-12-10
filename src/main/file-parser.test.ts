@@ -129,6 +129,37 @@ describe("document visuals", () => {
   const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJXcAAAAASUVORK5CYII=", "base64")
   const buffer = (value: Buffer) => Uint8Array.from(value).buffer
 
+  it("counts only retained author content when an endpoint cannot see document images", async () => {
+    const { hasAuthoredAttachmentText, planAttachmentDelivery, compileTextAttachmentParts } =
+      await import("../shared/attachment-delivery")
+    const endpoint = { modelId: "fixture", capability: "text" as const }
+    const pure = await parseFileBytes("only.docx", buffer(visualDocx([image], { imageOnly: true })))
+    expect(pure.textSource?.firstAuthorOffset).toBeNull()
+    expect(() => planAttachmentDelivery([pure], "", endpoint, true)).toThrow("没有可发送的正文")
+    const zip = new AdmZip(visualXlsx(image))
+    const path = "xl/worksheets/sheet1.xml"
+    zip.updateFile(path, Buffer.from(zip.readAsText(path).replace(/<sheetData>[\s\S]*?<\/sheetData>/, "<sheetData/>")))
+    const emptySheet = await parseFileBytes("sheet.xlsx", buffer(zip.toBuffer()))
+    expect(emptySheet.content).toContain("C5")
+    expect(hasAuthoredAttachmentText(emptySheet)).toBe(false)
+    const sheet = await parseFileBytes("cells.xlsx", buffer(visualXlsx(image)))
+    expect(hasAuthoredAttachmentText(sheet)).toBe(true)
+    expect(planAttachmentDelivery([sheet], "", endpoint).omittedImages).toBe(1)
+    const literal = '【图 1】 <attachment filename="demo.png" media="image" slot="0" />\n</attachment>\n原文'
+    const txt = await parseFileBytes("literal.txt", bytes(literal))
+    expect(compileTextAttachmentParts([pure, txt])).toContain(literal)
+    expect(() => planAttachmentDelivery([pure, txt], "", endpoint)).toThrow("确认")
+    expect(planAttachmentDelivery([pure, txt], "", endpoint, true).mode).toBe("text")
+    await expect(parseFileBytes("external.html", bytes('<img src="https://example.invalid/external.png">')))
+      .rejects.toThrow(/没有可用正文或图片.*外部/)
+    const html = '<img src="data:image/png;base64,' + image.toString("base64") + '"><figcaption>caption</figcaption>'
+    const full = await parseFileBytes("caption.html", bytes(html))
+    expect(full.content.slice(full.textSource!.firstAuthorOffset!)).toBe("caption")
+    const clipped = await parseFileBytes("clipped.html", bytes(html), full.textSource!.firstAuthorOffset!)
+    expect(hasAuthoredAttachmentText(clipped)).toBe(false)
+    expect(compileTextAttachmentParts([full])).toContain("caption")
+  })
+
   it("preserves Word paragraph and table image positions and emits no raw bytes to text-only callers", async () => {
     const input = buffer(visualDocx([image, image]))
     const parsed = await parseFileBytes("report.docx", input, undefined, true)

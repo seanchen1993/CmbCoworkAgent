@@ -1,3 +1,4 @@
+import { maskFramedAttachmentBodies } from "../../../shared/user-attachment-display"
 import { isGoalClearAlias, splitGoalTransportPayload } from "../../../shared/goal-slash"
 import { parseSkillUseBlock } from "../skill-lifecycle/marker"
 import type { GoalContext } from "./types"
@@ -55,7 +56,7 @@ function extractAttachmentNames(payload: string): string[] {
 }
 
 export function extractGoalTransportAttachmentNames(payload: string): string[] {
-  return extractAttachmentNames(payload)
+  return extractAttachmentNames(maskFramedAttachmentBodies(payload))
 }
 
 function extractSkillName(payload: string): string | null {
@@ -64,8 +65,9 @@ function extractSkillName(payload: string): string | null {
 }
 
 function buildTransportContextSummary(payload: string): string | null {
-  const attachmentNames = extractAttachmentNames(payload)
-  const skillName = extractSkillName(payload)
+  const transport = maskFramedAttachmentBodies(payload)
+  const attachmentNames = extractAttachmentNames(transport)
+  const skillName = extractSkillName(transport)
   const parts: string[] = []
   if (attachmentNames.length > 0) {
     parts.push(`附件：${attachmentNames.join("、")}`)

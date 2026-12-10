@@ -54,6 +54,7 @@ interface CustomConfig {
   topKInput: string
   imageInputLimitsForm: ImageInputLimitsForm
   imageInput: boolean
+  inputDeclared: boolean
   interleavedThinking: boolean
   enableThinking: boolean
   enableThinkingEffort: boolean
@@ -95,6 +96,7 @@ interface CustomModelItem {
   topK: number
   imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
+  inputModalitiesDeclared?: boolean
   interleavedThinking?: boolean
   enableThinking?: boolean
   enableThinkingEffort?: boolean
@@ -184,6 +186,7 @@ function emptyConfig(limits: TokenLimits): CustomConfig {
     topPInput: String(limits.defaultTopP),
     topKInput: String(limits.defaultTopK),
     imageInput: false,
+    inputDeclared: false,
     imageInputLimitsForm: imageInputLimitsToForm(),
     interleavedThinking: false,
     enableThinking: false,
@@ -211,6 +214,7 @@ function configFromItem(item: CustomModelItem, limits: TokenLimits): CustomConfi
     topPInput: String(item.topP ?? limits.defaultTopP),
     topKInput: String(item.topK ?? limits.defaultTopK),
     imageInput: item.inputModalities?.includes("image") === true,
+    inputDeclared: item.inputModalitiesDeclared ?? Boolean(item.inputModalities?.includes("image")),
     imageInputLimitsForm: imageInputLimitsToForm(item.imageInputLimits),
     interleavedThinking:
       defaultInterleavedThinkingForModel(item.model) && (item.interleavedThinking ?? true),
@@ -624,7 +628,7 @@ export function CustomModelDialog({
       } else {
         const result = await window.api.models.upsertCustomConfig({
           id: config.id,
-          inputModalities: config.imageInput ? ["text", "image"] : ["text"],
+          inputModalities: config.imageInput ? ["text", "image"] : config.inputDeclared ? ["text"] : undefined,
           imageInputLimits: parsedImageLimits.limits,
           name: config.name.trim(),
           baseUrl: config.baseUrl.trim(),
@@ -990,12 +994,15 @@ export function CustomModelDialog({
 
               {config.source === "custom" && (
                 <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={config.imageInput}
-                    onChange={(event) => setConfig({ ...config, imageInput: event.target.checked })}
-                  />
-                  此端点支持图片输入
+                  端点输入能力
+                  <select value={config.imageInput ? "vision" : config.inputDeclared ? "text" : "undeclared"}
+                    className="rounded border bg-background px-2 py-1"
+                    onChange={event => setConfig({ ...config, imageInput: event.target.value === "vision",
+                      inputDeclared: event.target.value !== "undeclared" })}>
+                    <option value="undeclared">未声明</option>
+                    <option value="text">仅文字</option>
+                    <option value="vision">文字和图片</option>
+                  </select>
                 </label>
               )}
 

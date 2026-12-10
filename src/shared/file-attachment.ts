@@ -160,6 +160,12 @@ export interface FileAttachment {
   embeddedImageSources?: number[]
   /** Normalized byte lengths measured by the decoder for this retained Bot original. */
   previewImageBytes?: (number | null)[]
+  /** First non-whitespace author character in the parser output. Null means only generated content survived. */
+  textSource?: { firstAuthorOffset: number | null }
+  /** An immutable Bot receipt written before length-delimited attachment text. */
+  legacyBotEnvelope?: true
+  /** Opaque desktop proof binding parser evidence and figure order to the selected thread. */
+  sourceSeal?: string
   visualNotice?: string
   /** Bot picker receipt; ordinary attachments and message text cannot mint this identity. */
   botInputId?: string

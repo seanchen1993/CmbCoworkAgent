@@ -6,20 +6,23 @@ function decodeAttachmentFilename(value: string): string {
     .replace(/&quot;/g, '"')
 }
 
-/** Project the transport payload in a user message to the text mounted by the chat bubble. */
-export function projectUserAttachmentContent(content: string): {
-  text: string
-  incomplete: boolean
-} {
-  if (!content.includes("<attachment ")) return { text: content, incomplete: false }
+/** A length-delimited text body may itself contain a literal closing tag. */
+export function declaredAttachmentClosingStart(content: string, openingEnd: number, attrs: string): number | undefined {
+  const length = / body_chars="(\d+)"$/.exec(attrs)
+  if (!length) return
+  const end = openingEnd + 2 + Number(length[1])
+  return content[openingEnd + 1] === "\n" && Number.isSafeInteger(end) && content.startsWith("\n</attachment>", end) ? end + 1 : -1
+}
 
-  const fileNames: string[] = []
-  let incomplete = false
+export function attachmentClosingStart(content: string, openingEnd: number, attrs: string): number {
+  return declaredAttachmentClosingStart(content, openingEnd, attrs) ?? content.indexOf("</attachment>", openingEnd + 1)
+}
+
+/** Walk top-level envelopes once. Generated bodies may contain complete example envelopes. */
+export function* userAttachmentSpans(content: string) {
   const opener = /<attachment\s+filename="([^"]*)"/g
   const close = "</attachment>"
-  const textParts: string[] = []
   const lastTagEnd = content.lastIndexOf(">")
-  let end = 0
   let match: RegExpExecArray | null
   while ((match = opener.exec(content))) {
     if (opener.lastIndex > lastTagEnd) break
@@ -27,12 +30,42 @@ export function projectUserAttachmentContent(content: string): {
     let lastAttribute = openingEnd - 1
     while (lastAttribute >= opener.lastIndex && /\s/.test(content[lastAttribute])) lastAttribute -= 1
     const selfClosing = lastAttribute >= opener.lastIndex && content[lastAttribute] === "/"
-    const closingStart = selfClosing ? -1 : content.indexOf(close, openingEnd + 1)
-    fileNames.push(`📎 ${decodeAttachmentFilename(match[1])}`)
-    textParts.push(content.slice(end, match.index))
-    incomplete = !selfClosing && closingStart < 0
-    end = selfClosing ? openingEnd + 1 : incomplete ? content.length : closingStart + close.length
+    const attrs = content.slice(opener.lastIndex, openingEnd)
+    const declared = selfClosing ? undefined : declaredAttachmentClosingStart(content, openingEnd, attrs)
+    const closingStart = selfClosing ? -1 : declared ?? content.indexOf(close, openingEnd + 1)
+    const incomplete = !selfClosing && closingStart < 0
+    const end = selfClosing ? openingEnd + 1 : incomplete ? content.length : closingStart + close.length
+    yield { start: match.index, end, openingEnd, closingStart, filename: match[1], attrs, incomplete, selfClosing, framed: declared !== undefined }
     opener.lastIndex = end
+  }
+}
+
+/** Keep legacy command parsing offsets while hiding tags quoted inside length-framed attachments. */
+export function maskFramedAttachmentBodies(content: string): string {
+  if (!content.includes(' body_chars="')) return content
+  const chunks: string[] = []
+  let end = 0
+  for (const span of userAttachmentSpans(content)) {
+    if (!span.framed || span.incomplete) continue
+    const start = span.openingEnd + 2
+    const bodyEnd = span.closingStart - 1
+    chunks.push(content.slice(end, start), " ".repeat(bodyEnd - start))
+    end = bodyEnd
+  }
+  return chunks.length ? chunks.join("") + content.slice(end) : content
+}
+
+/** Project the transport payload in a user message to the text mounted by the chat bubble. */
+export function projectUserAttachmentContent(content: string): { text: string; incomplete: boolean } {
+  if (!content.includes("<attachment ")) return { text: content, incomplete: false }
+  const fileNames: string[] = []
+  const textParts: string[] = []
+  let end = 0, incomplete = false
+  for (const span of userAttachmentSpans(content)) {
+    fileNames.push(`📎 ${decodeAttachmentFilename(span.filename)}`)
+    textParts.push(content.slice(end, span.start))
+    end = span.end
+    incomplete = span.incomplete
   }
   textParts.push(content.slice(end))
   const textOnly = textParts.join("").trim()

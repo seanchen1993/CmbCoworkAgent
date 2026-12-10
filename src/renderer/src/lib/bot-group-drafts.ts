@@ -1,3 +1,6 @@
+import { attachmentVisualCount } from "../../../shared/attachment-delivery"
+import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
+import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
 import {
   rebaseGroupMentions,
@@ -28,6 +31,7 @@ interface GroupDraft {
     text: string
     targets: string
     inputImageIds?: string[]
+    attachmentSubmission?: SendBotGroupMessageInput["attachmentSubmission"]
     mentions?: string
     replyToId?: string
     revision: number
@@ -136,11 +140,26 @@ export function hasUnchangedGroupRequest(draft: Pick<GroupDraft, "request" | "re
 }
 
 /** Keep the in-flight lock and retry identity outside the mounted conversation. */
-export async function sendGroupDraft(client: BotClient, group: BotGroup): Promise<void> {
+export async function sendGroupDraft(client: BotClient, group: BotGroup,
+  confirm: (recipients: BotAttachmentRecipient[]) => boolean = confirmTextDelivery,
+  showPlan?: (recipients: BotAttachmentRecipient[]) => void): Promise<void> {
   const key = groupDraftKey(client.hostId, group.id)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   if (draft.sending) return
-  const retry = hasUnchangedGroupRequest(draft) ? draft.request : null
+  let retry = hasUnchangedGroupRequest(draft) ? draft.request : null
+  if (!retry && draft.request?.inputImageIds?.length) {
+    // An edit changes the semantic request. Settle the earlier parent before allocating an ID.
+    try {
+      const previous = await client.queryGroupAttachmentSubmission(group.id, draft.request.id)
+      if (useBotGroupDrafts.getState().drafts[key] !== draft) return
+      if (previous === "accepted") retry = draft.request
+    } catch (cause) {
+      useBotGroupDrafts.setState(state => state.drafts[key] !== draft ? state : {
+        drafts: { ...state.drafts, [key]: { ...draft, error: botErrorMessage(cause, "原群消息结果待核对，草稿已保留。") } }
+      })
+      return
+    }
+  }
   let request: NonNullable<GroupDraft["request"]>
   let input: SendBotGroupMessageInput
   if (retry) {
@@ -150,6 +169,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
       input = parseGroupMessage({
         groupId: group.id,
         requestId: request.id,
+        ...(request.attachmentSubmission ? { attachmentSubmission: request.attachmentSubmission } : {}),
         text: request.text,
         targetBotIds: JSON.parse(request.targets),
         ...(request.inputImageIds?.length ? { inputImageIds: request.inputImageIds } : {}),
@@ -167,8 +187,9 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
       return
     }
   } else {
+    const visual = draft.attachments.some(attachmentVisualCount)
     const text =
-      `${draft.text.trim() || attachmentFallbackText(draft.attachments)}${buildAttachmentMessageParts(draft.attachments).attachmentModelBlocks}`.trim()
+      `${draft.text.trim() || (visual ? "" : attachmentFallbackText(draft.attachments))}${buildAttachmentMessageParts(draft.attachments).attachmentModelBlocks}`.trim()
     const mentions = validGroupMentions(draft.text, draft.mentions)
     const recipients = groupMessageRecipients(mentions, group.memberIds, {
       targets: draft.targets,
@@ -198,7 +219,28 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
       end: mention.end - leading
     }))
     const inputImageIds = draft.attachments.flatMap(file => file.botInputId ? [file.botInputId] : [])
+    let attachmentSubmission: SendBotGroupMessageInput["attachmentSubmission"]
+    if (visual) {
+      try {
+        const userText = draft.text.trim()
+        const check = (allowTextOnly: boolean) => client.preflightAttachments({
+          groupId: group.id, inputIds: inputImageIds, userText, targetBotIds, mentions: sentMentions, allowTextOnly
+        })
+        const outcome = await authorizeAttachmentDelivery(check, recipients =>
+          useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), recipients => {
+            if (useBotGroupDrafts.getState().drafts[key] === draft) showPlan?.(recipients)
+          })
+        if (useBotGroupDrafts.getState().drafts[key] !== draft) return
+        attachmentSubmission = { userText, recipients: outcome.recipients, ...(outcome.allowTextOnly ? { allowTextOnly: true } : {}) }
+      } catch (cause) {
+        useBotGroupDrafts.setState(state => state.drafts[key] !== draft ? state : {
+          drafts: { ...state.drafts, [key]: { ...draft, error: botErrorMessage(cause) } }
+        })
+        return
+      }
+    }
     request = {
+      ...(attachmentSubmission ? { attachmentSubmission } : {}),
       ...(inputImageIds.length ? { inputImageIds } : {}),
       id: crypto.randomUUID(),
       text,
@@ -210,6 +252,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
     input = {
       groupId: group.id,
       requestId: request.id,
+      ...(attachmentSubmission ? { attachmentSubmission } : {}),
       ...(inputImageIds.length ? { inputImageIds } : {}),
       text,
       targetBotIds,
@@ -246,9 +289,9 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
           replyTo: !error && current.revision === request.revision ? null : current.replyTo,
           attachments: error
             ? current.attachments
-            : current.attachments.filter(
-                (file) => !draft.attachments.some(sent => botAttachmentIdentity(sent) === botAttachmentIdentity(file))
-              ),
+            : current.attachments.filter(file => request.inputImageIds?.length
+                ? !file.botInputId || !request.inputImageIds?.includes(file.botInputId)
+                : !draft.attachments.some(sent => botAttachmentIdentity(sent) === botAttachmentIdentity(file))),
           request: error ? request : null
         })
       }

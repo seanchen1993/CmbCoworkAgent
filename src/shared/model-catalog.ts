@@ -7,6 +7,17 @@ export function modelInputModalities(value: unknown): ModelInputModality[] {
   return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"]
 }
 
+export type ImageCapability = "vision" | "text" | "undeclared" | "catalog-unavailable"
+
+export function declaredImageCapability(config?: {
+  inputModalities?: readonly string[]
+  inputModalitiesDeclared?: boolean
+} | null): ImageCapability {
+  if (config?.inputModalities?.includes("image")) return "vision"
+  if (config?.inputModalitiesDeclared !== false && config?.inputModalities?.includes("text")) return "text"
+  return "undeclared"
+}
+
 export type ModelTier = "premium" | "economy"
 export type ModelThinkingEffort = "low" | "high" | "max"
 export type ModelTransport = "idle-gateway"

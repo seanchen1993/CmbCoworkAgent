@@ -210,7 +210,7 @@ export function BotConversation({
       }
       if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
       setError(null)
-      const { message, inputFileIds, explicitSkill, mentions } = getQueuedBotWorkCreationInput(draft)
+      const { message, inputFileIds, explicitSkill, mentions, attachmentSubmission } = getQueuedBotWorkCreationInput(draft)
       if (message.length > 30_000) throw new Error("新任务的交办正文不能超过 30000 字符。")
       const workspace: BotWorkWorkspaceRequest | undefined = "projectId" in target
         ? { kind: "project", projectId: target.projectId }
@@ -243,6 +243,7 @@ export function BotConversation({
       if (!committed) return
       const result = await client.works.create({
         botId: bot.id, operationId: draft.id, title: target.title, goal: message, inputFileIds, explicitSkill,
+        ...(attachmentSubmission ? { attachmentSubmission } : {}),
         ...(mentions?.length ? { mentions } : {}),
         ...(workspace ? { workspace } : {})
       })
@@ -469,6 +470,11 @@ export function BotConversation({
   }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation])
   const readAttachmentImages = useCallback(async (inputId: string, query: import("../../../../shared/attachment-preview").PreviewPixels) =>
     await client.previewFigures?.({ kind: "draft", botId: bot.id, inputId }, query) ?? [], [bot.id, client])
+  const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
+    (files, userText, allowTextOnly) => client.preflightAttachments({
+      botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
+      userText, allowTextOnly
+    }), [client, bot.id, workId])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       allowedSkillNames: bot.allowedSkillNames,
@@ -504,6 +510,7 @@ export function BotConversation({
         : {}),
       submit,
       submitDraft,
+      preflightAttachments,
       chooseSkillTarget: !work && workDirectory && client.hostId === "local" ? draft => {
         if (draft.botExplicitSkill && !draft.botSkillTarget && !draft.handoffRequestedAt && !draft.botHandoffTarget && queue.getQueuedMessage(draft.id) === draft) setSkillDraft({ draft })
       } : undefined,
@@ -541,6 +548,7 @@ export function BotConversation({
       mentionGroups,
       work,
       bot.hostId,
+      preflightAttachments,
       bot.allowedSkillNames,
       reconcileDrafts,
       work?.source,

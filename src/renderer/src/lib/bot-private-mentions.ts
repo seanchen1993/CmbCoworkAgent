@@ -2,7 +2,7 @@ import type { BotMessageMention, BotTaskOrigin } from "../../../shared/bots/cont
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { parseBotMessageReply } from "../../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../../shared/user-input-transport"
-import { cleanUserAttachmentContentForDisplay } from "../../../shared/user-attachment-display"
+import { cleanUserAttachmentContentForDisplay, userAttachmentSpans } from "../../../shared/user-attachment-display"
 import { parseSkillUseBlock } from "../features/slash-commands/skill-marker"
 import { parseUserVisibleBuiltinBrowserContent } from "../features/builtin-browser/chat-integration"
 
@@ -25,12 +25,10 @@ function remove(projection: Projection, start: number, end: number): Projection 
 function cleanAttachments(projection: Projection): Projection | null {
   const cleaned = cleanUserAttachmentContentForDisplay(projection.text)
   if (cleaned === projection.text) return projection
-  const matches = [
-    ...projection.text.matchAll(/<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g)
-  ]
+  const matches = Array.from(userAttachmentSpans(projection.text))
   let current: Projection | null = projection
   for (const match of matches.reverse()) {
-    current = remove(current!, match.index!, match.index! + match[0].length)
+    current = remove(current!, match.start, match.end)
     if (!current) return null
   }
   const leading = current.text.length - current.text.trimStart().length

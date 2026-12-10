@@ -1108,6 +1108,25 @@ interface ThreadContextValue {
 // Best-effort: the in-memory ThreadState.queuedMessages is authoritative; this
 // only survives reloads/view-switches. Keyed by threadId.
 
+function restoreAttachmentDeliveries(messages: Message[], durable: Message[]): Message[] {
+  const records = new Map(durable.flatMap(message => message.role === "user" && message.attachmentDelivery
+    ? [[message.id, message] as const] : []))
+  if (!records.size) return messages
+  return messages.map(message => {
+    const record = records.get(message.id)
+    return record && message.role === "user" ? { ...message, hasChatImages: true,
+      attachmentDelivery: record.attachmentDelivery, attachmentDeliveryStatus: record.attachmentDeliveryStatus } : message
+  })
+}
+
+function isDisplayDeliveryScope(raw: unknown): raw is NonNullable<Message["attachmentDelivery"]> {
+  if (!raw || typeof raw !== "object") return false
+  const value = raw as Partial<NonNullable<Message["attachmentDelivery"]>>
+  return value.version === 1 && typeof value.modelId === "string" &&
+    (value.mode === "images" || value.mode === "text") && Number.isSafeInteger(value.omittedImages) &&
+    ["vision", "text", "undeclared", "catalog-unavailable"].includes(value.capability ?? "")
+}
+
 function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
   if (!raw || typeof raw !== "object") return null
   const item = raw as Partial<QueuedMessage>
@@ -1137,6 +1156,9 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
     // Preserve the original request identity even when a restored reference is
     // malformed; the Bot sender rejects it instead of silently dropping files.
     ...(item.botInputFileIds !== undefined ? { botInputFileIds: item.botInputFileIds } : {}),
+    ...(item.botAttachmentSubmission ? { botAttachmentSubmission: item.botAttachmentSubmission } : {}),
+    ...(item.attachmentInputs ? { attachmentInputs: item.attachmentInputs,
+      attachmentConsent: item.attachmentConsent } : {}),
     ...(Array.isArray(item.chatImages) ? { chatImages: item.chatImages } : {}),
     ...(item.imageDelivery && typeof item.imageDelivery.workspacePath === "string" &&
       typeof item.imageDelivery.incarnation === "string" && typeof item.imageDelivery.source === "string"
@@ -3078,7 +3100,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           fallbackReloadBoundaryMessageIds: durableBoundaryIds,
           requireReloadableGap: true
         })
-        const ordered = boundedWindow.messages
+        const ordered = restoreAttachmentDeliveries(boundedWindow.messages, persistedMessages)
         const queuedMessages = removeQueuedMessagesById(state.queuedMessages, requiredMessageIdSet)
         if (queuedMessages !== state.queuedMessages) {
           persistQueuedMessages(threadId, queuedMessages)
@@ -7065,6 +7087,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                   role,
                   content,
                   ...(role === "user" && additionalKwargs?.cmb_chat_images_source !== "bot" &&
+                    isDisplayDeliveryScope(additionalKwargs?.cmb_attachment_delivery)
+                    ? { attachmentDelivery: additionalKwargs.cmb_attachment_delivery, hasChatImages: true as const } : {}),
+                  ...(role === "user" && additionalKwargs?.cmb_chat_images_source !== "bot" &&
                     Array.isArray(additionalKwargs?.cmb_chat_images) && additionalKwargs.cmb_chat_images.length
                     ? { hasChatImages: true as const } : {}),
                   ...providerTuple,
@@ -7242,6 +7267,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         checkpointMessagesLoaded
       )
       delete hydrationAttempt.botNotices
+      hydratedTranscriptMessages = restoreAttachmentDeliveries(hydratedTranscriptMessages, visiblePersistedThreadMessages)
       const botHistoryOrigins = new Map(visiblePersistedThreadMessages.flatMap(message =>
         message.role === "user" && message.botHistoryInputOrigin ? [[message.id, message.botHistoryInputOrigin] as const] : []))
       if (botHistoryOrigins.size) hydratedTranscriptMessages = hydratedTranscriptMessages.map(message =>

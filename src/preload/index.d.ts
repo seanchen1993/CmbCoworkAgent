@@ -1131,7 +1131,9 @@ interface CustomAPI {
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
-      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
     ) => () => void
     interrupt: (
       threadId: string,
@@ -1431,6 +1433,7 @@ interface CustomAPI {
         baseUrl: string
         model: string
         inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
@@ -1451,6 +1454,7 @@ interface CustomAPI {
       baseUrl: string
       model: string
       inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       imageInputLimits?: ImageInputLimits
       hasApiKey: boolean
       maxTokens: number
@@ -1474,6 +1478,7 @@ interface CustomAPI {
         baseUrl: string
         model: string
         inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
@@ -1515,6 +1520,7 @@ interface CustomAPI {
       baseUrl: string
       model: string
       inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
@@ -1535,6 +1541,7 @@ interface CustomAPI {
       baseUrl: string
       model: string
       inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
@@ -1894,6 +1901,7 @@ interface CustomAPI {
   file: {
     readDraftChatImage: (request: DraftChatImageRequest) => Promise<string>
     previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
+    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => Promise<import("../shared/ordinary-attachment-delivery").AttachmentPreflightResult>
     previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
     readMessageChatImages: (request: ChatImageStatusRequest) => Promise<DraftAttachmentImage[]>
     attachWorkspaceImage: (request: WorkspaceChatImageRequest) => Promise<ParsedAttachment>

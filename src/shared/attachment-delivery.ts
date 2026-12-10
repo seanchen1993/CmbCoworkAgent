@@ -1,0 +1,80 @@
+import { buildAttachmentMessageParts } from "./attachment-message-parts"
+import { isVisualDocumentPath, type FileAttachment } from "./file-attachment"
+import type { ImageCapability } from "./model-catalog"
+
+export type AttachmentEndpoint = { modelId: string; capability: ImageCapability }
+export type AttachmentDeliveryScope = AttachmentEndpoint & {
+  version: 1
+  mode: "images" | "text"
+  omittedImages: number
+}
+
+export function attachmentVisualCount(file: FileAttachment): number {
+  if (file.image || (file.botInputId && ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))) return 1
+  return file.embeddedImages?.length || file.embeddedImageCount || 0
+}
+
+export function hasAuthoredAttachmentText(file: FileAttachment): boolean {
+  if (file.image || ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)) return false
+  const offset = file.textSource?.firstAuthorOffset
+  if (offset !== undefined)
+    return offset !== null && Number.isSafeInteger(offset) && offset >= 0 && offset < file.content.length
+  // Plain text did not acquire any generated headings or image labels in older versions.
+  return !isVisualDocumentPath(file.filename) && !/\.xls$/i.test(file.filename) && Boolean(file.content.trim())
+}
+
+/** For authorized preflight display only. Positions distinguish same-name submissions. */
+export interface AttachmentFileSummary {
+  position: number
+  filename: string
+  kind: "image" | "document"
+  mode: "images" | "text" | "omitted"
+  imageCount: number
+}
+
+export function summarizeAttachmentFiles(files: readonly FileAttachment[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
+  return files.map((file, index) => {
+    const imageCount = attachmentVisualCount(file)
+    const directImage = Boolean(file.image) || Boolean(file.botInputId &&
+      ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
+    const mode = !imageCount ? "text" : scope.mode === "images" ? "images" :
+      hasAuthoredAttachmentText(file) ? "text" : "omitted"
+    return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount }
+  })
+}
+
+export function planAttachmentDelivery(files: readonly FileAttachment[], userText: string,
+  endpoint: AttachmentEndpoint, allowTextOnly = false): AttachmentDeliveryScope {
+  const count = files.reduce((total, file) => total + attachmentVisualCount(file), 0)
+  const visual = count > 0 && endpoint.capability === "vision"
+  const scope: AttachmentDeliveryScope = { ...endpoint, version: 1,
+    mode: visual ? "images" : "text", omittedImages: visual ? 0 : count }
+  if (visual || !files.length) return scope
+  if (files.some(file => attachmentVisualCount(file) && isVisualDocumentPath(file.filename) && !file.textSource))
+    throw new Error("旧附件缺少正文来源，请重新选择文档后发送")
+  if (!userText.trim() && !files.some(hasAuthoredAttachmentText))
+    throw new Error("没有可发送的正文或表格，草稿已保留。请添加问题或更换视觉模型。")
+  if (!count) return scope
+  const reason = endpoint.capability === "text" ? "当前模型仅支持文字" :
+    endpoint.capability === "catalog-unavailable" ? "模型目录暂不可读，图片能力未确认" : "模型未声明图片能力"
+  if (!allowTextOnly && (endpoint.capability !== "text" ||
+    files.some(file => attachmentVisualCount(file) > 0 && !hasAuthoredAttachmentText(file))))
+    throw new Error(reason + "。请确认仅发送文字和可读附件，或保留草稿。")
+  return scope
+}
+
+/** Compile without generating slots. Author text, including marker-shaped examples, stays literal. */
+export function compileTextAttachmentParts(files: readonly FileAttachment[], forBot = false): string {
+  const readable: FileAttachment[] = []
+  let omitted = 0
+  for (const file of files) {
+    const count = attachmentVisualCount(file)
+    omitted += count
+    if (!count) { readable.push(file); continue }
+    if (hasAuthoredAttachmentText(file)) {
+      readable.push({ ...file, image: undefined, embeddedImages: undefined, botInputId: undefined, filePath: "" })
+    }
+  }
+  const blocks = buildAttachmentMessageParts(readable, forBot, true).attachmentModelBlocks
+  return blocks + (omitted ? "\n\n（本次仅发送文字和可读附件，" + omitted + " 张图片未发送。）" : "")
+}

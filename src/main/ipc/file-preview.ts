@@ -327,6 +327,12 @@ export function registerWorkspaceFilePreviewHandlers(
     const { withPreviewRead } = await import("../attachment-preview")
     return withPreviewRead(() => readDraftChatImage(request.threadId, request.imageId, assertCurrent))
   })
+  ipcMain.handle("workspace:preflightAttachmentDelivery", async (event, request: import("../../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => {
+    const assertWindow = () => { assertChatAttachmentWindow(event, getMainWindow) }
+    assertWindow()
+    const { preflightOrdinaryAttachmentDelivery } = await import("../ordinary-attachment-delivery")
+    return preflightOrdinaryAttachmentDelivery(request, assertWindow)
+  })
   ipcMain.handle("workspace:previewDraftFigures", async (event, request: Omit<DraftChatImageRequest, "imageId">, query: PreviewPixels) => {
     const assertWindow = () => assertChatAttachmentWindow(event, getMainWindow)
     assertWindow()
@@ -399,7 +405,7 @@ export function registerWorkspaceFilePreviewHandlers(
     if (request.incarnation !== undefined && request.incarnation !== threadIncarnationKey(identity))
       throw new Error("图片所属会话已变更")
     if (request.action === "pin") {
-      if (request.previousMessageId && getChatImageSubmissionStatus(request.threadId, request.previousMessageId) !== "rejected")
+      if (request.previousMessageId && !["missing", "rejected"].includes(getChatImageSubmissionStatus(request.threadId, request.previousMessageId)))
         throw new Error("原消息尚未明确拒收，请先核对记录")
       return pinQueuedChatImages(request.threadId, root, request.messageId, request.ids, request.previousMessageId)
     }

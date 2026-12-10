@@ -1,4 +1,6 @@
-import { toModelRef } from "../models/registry"
+import { getModelConfigByRef, toModelRef } from "../models/registry"
+import { declaredImageCapability, isModelAvailable } from "../../shared/model-catalog"
+import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { isDesktopChatImageScope } from "./chat-image-middleware"
 import { resolve } from "node:path"
@@ -758,6 +760,8 @@ export async function prepareStandardUserPrompt({
 
 export interface StandardTurnRoutingInput {
   requiresImages?: boolean
+  historyImages?: boolean
+  attachmentDelivery?: AttachmentDeliveryScope
   taskSource: RoutingContext["taskSource"]
   message?: string
   threadId: string
@@ -778,22 +782,40 @@ export async function resolveStandardTurnRouting(
   input: StandardTurnRoutingInput
 ): Promise<PreparedStandardTurnRouting> {
   const managedModelId = getManagedRunModelOverride(input.threadId, input.managedExecution)
-  if (input.requiresImages) {
+  const frozen = input.attachmentDelivery
+  if (frozen) {
+    const selected = getModelConfigByRef(frozen.modelId)
+    if (!isModelAvailable(selected) || toModelRef(selected) !== frozen.modelId ||
+        (managedModelId && managedModelId !== frozen.modelId &&
+        getModelConfigByRef(managedModelId)?.ref !== selected.ref))
+      throw new Error("原投递模型不可用，请先核对已冻结的提交")
+    if (frozen.mode === "images" && declaredImageCapability(selected) !== "vision")
+      throw new Error("原投递模型的视觉能力已改变，请先核对已冻结的提交")
+    const effectiveModelId = toModelRef(selected)
+    const primaryTier = selected.tier ?? "premium"
+    return { effectiveModelId, primaryTier, orderedModelIds: [effectiveModelId], result: {
+      resolvedModelId: effectiveModelId, resolvedTier: primaryTier, routeReason: "attachment-delivery",
+      fallbackChain: [], layer: "pinned"
+    } }
+  }
+  if (input.requiresImages || input.historyImages) {
     const pinned = Boolean(managedModelId) || (input.routingMode ?? getGlobalRoutingMode()) === "pinned"
     const eligible = eligibleChatImageModels(managedModelId || input.requestedModelId, pinned)
     const continuity = !pinned && input.taskSource === "chat" && input.threadId
       ? resolveImageRoutingContinuity(input.threadId, input.continuation,
         new Set(eligible.filter(config => config != null).map(toModelRef))) : undefined
     const first = (continuity && eligible.find(config => config && toModelRef(config) === continuity.modelId)) || eligible[0]
-    if (!first) throw new Error("当前没有可用的视觉模型，请切换到支持图片输入的模型")
-    const effectiveModelId = toModelRef(first)
-    const primaryTier = first.tier ?? "premium"
-    const orderedModelIds = [...new Set([first, ...eligible].flatMap(config =>
-      config && (config === first || config.tier !== "economy") ? [toModelRef(config)] : []))]
-    return { effectiveModelId, primaryTier, orderedModelIds, result: {
-      resolvedModelId: effectiveModelId, resolvedTier: primaryTier, routeReason: continuity?.reason ?? "image-input",
-      fallbackChain: orderedModelIds.slice(1), layer: pinned ? "pinned" : continuity ? "thread" : "layer1"
-    } }
+    if (first) {
+      const effectiveModelId = toModelRef(first)
+      const primaryTier = first.tier ?? "premium"
+      const orderedModelIds = [...new Set([first, ...eligible].flatMap(config =>
+        config && (config === first || config.tier !== "economy") ? [toModelRef(config)] : []))]
+      return { effectiveModelId, primaryTier, orderedModelIds, result: {
+        resolvedModelId: effectiveModelId, resolvedTier: primaryTier, routeReason: continuity?.reason ?? "image-input",
+        fallbackChain: orderedModelIds.slice(1), layer: pinned ? "pinned" : continuity ? "thread" : "layer1"
+      } }
+    }
+    if (input.requiresImages) throw new Error("当前没有可用的视觉模型，请切换到支持图片输入的模型")
   }
   if (managedModelId) {
     return {

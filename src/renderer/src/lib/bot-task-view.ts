@@ -1,4 +1,4 @@
-import { cleanUserAttachmentContentForDisplay } from "../../../shared/user-attachment-display"
+import { cleanUserAttachmentContentForDisplay, maskFramedAttachmentBodies } from "../../../shared/user-attachment-display"
 import { parseBotMessageReply } from "../../../shared/bots/message-reply"
 import { botTaskGroupId, type BotDefinition, type BotTask } from "../../../shared/bots/contracts"
 import { projectVisibleChatSearchContent } from "../../../shared/chat-search-visible-content"
@@ -48,6 +48,7 @@ export function botTaskPreview(task: BotTask): string {
   if (task.origin.kind === "user" && task.origin.replyTo)
     text = parseBotMessageReply(text)?.message ?? text
   if (task.origin.kind === "user") {
+    text = maskFramedAttachmentBodies(text)
     text = stripSkillUseBlockForDisplay(text)?.rest ?? text
     // Snapshots are bounded before reaching the UI: their final attachment may be partial.
     const opening = text.lastIndexOf("<attachment ")

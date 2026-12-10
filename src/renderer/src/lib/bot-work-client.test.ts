@@ -26,6 +26,7 @@ function fixture() {
     "send",
     "open",
     "requestReceipts",
+    "preflightAttachments",
     "cancelQueuedImageInput",
     "messageReply",
     "messageReactions",
@@ -59,6 +60,14 @@ function fixture() {
   return { client, scoped: botWorkClient(client, work) }
 }
 describe("original beta client bound to a work", () => {
+  it("preflights receipts for the bound work and rejects another work or group", async () => {
+    const { client, scoped } = fixture()
+    const input = { botId: work.botId, inputIds: ["input"], userText: "review" }
+    await scoped.preflightAttachments(input)
+    expect(client.preflightAttachments).toHaveBeenCalledWith({ ...input, workId: work.id })
+    expect(() => scoped.preflightAttachments({ ...input, groupId: "foreign" })).toThrow("工作会话目标不一致")
+    expect(() => scoped.preflightAttachments({ ...input, workId: "foreign" })).toThrow("工作会话目标不一致")
+  })
   it("reads a picker image preview only within the bound work", async () => {
     const { client, scoped } = fixture()
     await scoped.readAttachmentImages!(work.botId, "input-fixture")

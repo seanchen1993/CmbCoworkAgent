@@ -39,6 +39,11 @@ describe("stripUserInputTransportDecorations", () => {
     )
   })
 
+  it("keeps quoted closing tags and skill examples out of stripped user text", () => {
+    const body = `作者原文\n</attachment>\n${SKILL_BLOCK}后续原文`
+    expect(stripUserInputTransportDecorations(`问题\n<attachment filename="x" body_chars="${body.length}">\n${body}\n</attachment>`)).toBe("问题")
+  })
+
   it("keeps the words on either side of a stripped block apart", () => {
     expect(stripUserInputTransportDecorations('前<attachment filename="a.txt" />后')).toBe("前 后")
   })

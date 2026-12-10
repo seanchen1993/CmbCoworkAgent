@@ -6686,6 +6686,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
     // run reaches it as an unexplained "no reply".
     let terminalReported = false
     let imageAdmission: ChatImageAdmission | undefined
+    let validateAttachmentInputs: (() => void) | undefined
     let imageRunSignal: AbortSignal | undefined
     let imageAwaitingContinuation: boolean | undefined = false
     const imageWasStopped = () => (imageRunSignal && userStoppedDesktopSignals.has(imageRunSignal)) ||
@@ -6849,19 +6850,20 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         return
       }
       const attachmentBudgetError = runExecutionContext.source === "desktop" &&
-        chatAttachmentBudgetError(message, request.chatImages ?? [])
-      if (attachmentBudgetError) {
+        chatAttachmentBudgetError(message, request.attachmentDelivery?.mode === "text" ? [] : request.chatImages ?? [])
+      if (attachmentBudgetError && !request.attachmentDelivery) {
         safeSendToWindow(window, channel, { type: "error", error: attachmentBudgetError })
         runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_budget", message: attachmentBudgetError })
         return
       }
-      if (request.chatImages?.length && (runExecutionContext.source !== "desktop" ||
+      if ((request.chatImages?.length || request.attachmentDelivery || request.attachmentInputs) &&
+        (!initialInvokeThread || runExecutionContext.source !== "desktop" ||
         initialInvokeMetadata.botHostId === "local" || isManagedTransportWindow(window))) {
         safeSendToWindow(window, channel, { type: "error", error: "当前入口无法提交桌面图片" })
         return
       }
       if (initialInvokeThread && runExecutionContext.source === "desktop" &&
-        (userMessageId || request.chatImages?.length)) {
+        (userMessageId || request.chatImages?.length || request.attachmentDelivery || request.attachmentInputs)) {
         try {
           const { beginChatImageSubmission, getChatImageSubmissionStatus } = await import("../chat-images")
           const submission = beginChatImageSubmission(request)
@@ -6879,6 +6881,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             return
           }
           imageAdmission = submission?.owner
+          if (attachmentBudgetError) throw new Error(attachmentBudgetError)
+          if (request.attachmentInputs || request.attachmentDelivery) {
+            const { verifyOrdinaryAttachmentDispatch } = await import("../ordinary-attachment-delivery")
+            validateAttachmentInputs = await verifyOrdinaryAttachmentDispatch(request, initialInvokeWorkspacePath,
+              () => runExecutionContext.validateChatDocument?.(), imageAdmission?.recovered)
+          }
           if (imageAdmission && imageWasStopped()) {
             imageAdmission.finish("cancelled")
             safeSendToWindow(window, channel, { type: "done" })
@@ -8796,7 +8804,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             effectiveMessage = imageAdmission.recovered.preparedText!
             approvedImages = imageAdmission.recovered.images
           } else if (imageAdmission) {
-            approvedImages = await approveChatImages(threadId, message, submittedImagePrompt ?? "", request.chatImages, userMessageId)
+            approvedImages = request.attachmentDelivery?.mode === "text" ? [] :
+              await approveChatImages(threadId, message, submittedImagePrompt ?? "", request.chatImages, userMessageId,
+                request.attachmentDelivery?.mode === "images")
             if (approvedImages.some(ref => effectiveMessage.split(chatImageMarker(ref)).length !== 2))
               throw new Error("获准的图片标记丢失或重复，请重新添加")
           } else if (submittedImagePrompt !== undefined && runExecutionContext.prepareBotChatImages) {
@@ -8823,18 +8833,22 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const hasHistoryImages = (allowDesktopImages && await durableTailRequiresImages(threadId, durableRuntimeTail)) ||
             resumingBotImages
-          if (request.chatImages?.length && !approvedImages.length &&
+          if (!request.attachmentDelivery && request.chatImages?.length && !approvedImages.length &&
             !effectiveMessage.replace(/<attachment\b[^>]*media="image"[^>]*\/>/g, "").trim()) {
             throw new Error("输入处理后没有可提交的内容")
           }
-          const imageRouting = approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
-            taskSource: "chat", threadId, requiresImages: true, managedExecution,
+          const frozenAttachment = runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentDelivery :
+            allowDesktopImages ? request.attachmentDelivery : undefined
+          const imageRouting = frozenAttachment || approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
+            taskSource: "chat", threadId, requiresImages: Boolean(approvedImages.length || resumingBotImages),
+            historyImages: hasHistoryImages, attachmentDelivery: frozenAttachment, managedExecution,
             continuation: resumingBotImages ? "resume" : undefined,
             requestedModelId: modelId || parsedThreadMetadata.modelId,
             routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
           }) : undefined
           throwIfInvokeAborted()
           if (imageAdmission || (allowDesktopImages && hasHistoryImages)) runExecutionContext.validateChatDocument?.()
+          validateAttachmentInputs?.()
           imageAdmission?.accept(effectiveMessage, approvedImages)
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
@@ -9181,6 +9195,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   }
                 })
 
+          if (request.attachmentDelivery && userHumanMessage)
+            userHumanMessage.additional_kwargs.cmb_attachment_delivery = request.attachmentDelivery
           if (approvedImages.length && userHumanMessage) {
             userHumanMessage.additional_kwargs.cmb_chat_images = approvedImages
             if (runExecutionContext.source === "bot")
@@ -9276,14 +9292,29 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
+              attachmentDelivery: frozenAttachment,
+              botHistory: runExecutionContext.source === "bot" && runExecutionContext.persistedUserInputProjections
+                ? { currentId: userMessageId, projections: runExecutionContext.persistedUserInputProjections } : undefined,
+              ...(runExecutionContext.source === "bot" ? {
+                onAttachmentDeliveryAttempt: runExecutionContext.onBotAttachmentDeliveryAttempt,
+                onAttachmentDeliveryConfirmed: runExecutionContext.onBotAttachmentDeliveryConfirmed,
+                onAttachmentDeliveryRejected: runExecutionContext.onBotAttachmentDeliveryRejected
+              } : {}),
+              desktopHistory: runExecutionContext.source !== "bot" && metadata.botHostId !== "local"
+                ? { currentId: allowDesktopImages ? userMessageId : undefined } : undefined,
               chatImageMessageScope: allowDesktopImages ? {
-                source: "desktop", messageId: approvedImages.length ? userMessageId : undefined
+                source: "desktop", messageId: frozenAttachment || approvedImages.length ? userMessageId : undefined
               } :
-                runExecutionContext.source === "bot" && (approvedImages.length || resumingBotImages) ? {
+                runExecutionContext.source === "bot" && (frozenAttachment || approvedImages.length || resumingBotImages) ? {
                   messageId: resumingBotImages ? botResumeMessageId : userMessageId,
                   validateAccess: runExecutionContext.validateBotChatImageAccess
                 } : undefined,
               validateChatDocument: allowDesktopImages ? runExecutionContext.validateChatDocument : undefined,
+              ...(imageAdmission && request.attachmentDelivery ? {
+                onAttachmentDeliveryAttempt: () => imageAdmission!.dispatching(),
+                onAttachmentDeliveryConfirmed: () => imageAdmission!.confirmed(),
+                onAttachmentDeliveryRejected: () => imageAdmission!.deliveryRejected()
+              } : {}),
               outputStyle: getRequestedOutputStyle(metadata),
               currentRunMessageQueueOwnerToken: runToken,
               onPrimaryModelRequestState:
@@ -12216,21 +12247,26 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         try {
           const requestedModelIdResume = modelId || (metadata.model as string | undefined)
           const resumeRow = getThreadCore(threadId)
+          const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
           const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
+            activeAttachmentMessageId: imageOriginId,
             userInputProjections: resumeRow ? botHistoryInputProjection(threadId, resumeRow) : undefined
           })
-          const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
           const exactResumeImageId = imageOriginId &&
             checkpointDesktopImageMessageIds(resumeDurableRuntimeTail.checkpointTuple?.checkpoint).includes(imageOriginId)
             ? imageOriginId : undefined
-          if (metadata.botHostId !== "local" && imageOriginId &&
-              getCheckpointUserMessageIndex(resumeDurableRuntimeTail.checkpointTuple?.checkpoint, imageOriginId) >= 0) {
+          const checkpointAttachmentId = metadata.botHostId !== "local" && imageOriginId &&
+            getCheckpointUserMessageIndex(resumeDurableRuntimeTail.checkpointTuple?.checkpoint, imageOriginId) >= 0 ? imageOriginId : undefined
+          if (checkpointAttachmentId) {
             const { trackContinuedChatImageSubmission } = await import("../chat-images")
-            releaseResumeImage = trackContinuedChatImageSubmission(threadId, imageOriginId)
-            if (releaseResumeImage) resumeImageMessageId = imageOriginId
+            releaseResumeImage = trackContinuedChatImageSubmission(threadId, checkpointAttachmentId)
+            if (releaseResumeImage) resumeImageMessageId = checkpointAttachmentId
           }
+          const deliveryResume = checkpointAttachmentId
+            ? (await import("../chat-images")).continuedChatAttachmentDelivery(threadId, checkpointAttachmentId) : undefined
           const preparedResumeRouting = await resolveStandardTurnRouting({
-            requiresImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, resumeDurableRuntimeTail),
+            attachmentDelivery: deliveryResume?.attachmentDelivery,
+            historyImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, resumeDurableRuntimeTail),
             taskSource: "chat",
             threadId,
             continuation: "resume",
@@ -12295,8 +12331,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
+              ...deliveryResume,
+              desktopHistory: metadata.botHostId === "local" ? undefined : { currentId: imageOriginId },
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
-                source: "desktop", messageId: exactResumeImageId
+                source: "desktop", messageId: deliveryResume ? checkpointAttachmentId : exactResumeImageId
               },
               validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,
@@ -13425,19 +13463,23 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       physicalStreamRunSetupGuard.handoff()
       pendingPhysicalStreamRunSetupGuard = undefined
       try {
-        const interruptTail = await getDurableRuntimeTail(threadId)
         const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
+        const interruptTail = await getDurableRuntimeTail(threadId, { activeAttachmentMessageId: imageOriginId })
         const exactInterruptImageId = imageOriginId &&
           checkpointDesktopImageMessageIds(interruptTail.checkpointTuple?.checkpoint).includes(imageOriginId)
           ? imageOriginId : undefined
-        if (metadata.botHostId !== "local" && imageOriginId &&
-            getCheckpointUserMessageIndex(interruptTail.checkpointTuple?.checkpoint, imageOriginId) >= 0) {
+        const checkpointAttachmentId = metadata.botHostId !== "local" && imageOriginId &&
+          getCheckpointUserMessageIndex(interruptTail.checkpointTuple?.checkpoint, imageOriginId) >= 0 ? imageOriginId : undefined
+        if (checkpointAttachmentId) {
           const { trackContinuedChatImageSubmission } = await import("../chat-images")
-          releaseInterruptImage = trackContinuedChatImageSubmission(threadId, imageOriginId)
-          if (releaseInterruptImage) interruptImageMessageId = imageOriginId
+          releaseInterruptImage = trackContinuedChatImageSubmission(threadId, checkpointAttachmentId)
+          if (releaseInterruptImage) interruptImageMessageId = checkpointAttachmentId
         }
+        const deliveryInterrupt = checkpointAttachmentId
+          ? (await import("../chat-images")).continuedChatAttachmentDelivery(threadId, checkpointAttachmentId) : undefined
         const preparedInterruptRouting = await resolveStandardTurnRouting({
-          requiresImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, interruptTail),
+          attachmentDelivery: deliveryInterrupt?.attachmentDelivery,
+          historyImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, interruptTail),
           taskSource: "chat",
           threadId,
           continuation: "interrupt",
@@ -13486,8 +13528,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: interruptSubagentLifecycle.callbacks,
+              ...deliveryInterrupt,
+              desktopHistory: metadata.botHostId === "local" ? undefined : { currentId: imageOriginId },
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
-                source: "desktop", messageId: exactInterruptImageId
+                source: "desktop", messageId: deliveryInterrupt ? checkpointAttachmentId : exactInterruptImageId
               },
             validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,

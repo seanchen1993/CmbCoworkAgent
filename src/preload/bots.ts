@@ -204,6 +204,11 @@ export const localBotsApi: BotClient = {
   groupMessages: (id, cursor) =>
     ipcRenderer.invoke("bots:group:messages", LOCAL_BOT_HOST_ID, id, cursor),
   sendGroup: (input) => ipcRenderer.invoke("bots:group:send", LOCAL_BOT_HOST_ID, input),
+  preflightAttachments: (input) => ipcRenderer.invoke("bots:attachments:preflight", LOCAL_BOT_HOST_ID, input),
+  queryGroupAttachmentSubmission: (groupId, requestId) =>
+    ipcRenderer.invoke("bots:attachments:group-receipt", LOCAL_BOT_HOST_ID, groupId, requestId),
+  retryGroupAttachment: (groupId, messageId, botId, attempt) =>
+    ipcRenderer.invoke("bots:attachments:retry", LOCAL_BOT_HOST_ID, groupId, messageId, botId, attempt),
   open: (id, workId) => ipcRenderer.invoke("bots:open", LOCAL_BOT_HOST_ID, id, workId),
   listMemory: (id, groupId) =>
     ipcRenderer.invoke("bots:memory:list", LOCAL_BOT_HOST_ID, id, groupId),

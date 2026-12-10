@@ -1615,6 +1615,7 @@ export async function syncSkillsToClaudeDir(workDir: string): Promise<void> {
 
 // Custom model configurations stored as JSON in ~/.cmbcoworkagent/custom-models.json
 export interface CustomModelConfig {
+  inputModalitiesDeclared?: boolean
   imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id: string
@@ -1693,6 +1694,7 @@ export type ThinkingEffort = "low" | "high" | "max"
 export const DEFAULT_THINKING_EFFORT: ThinkingEffort = "high"
 
 export interface CustomModelPublicConfig {
+  inputModalitiesDeclared?: boolean
   imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id: string
@@ -1713,6 +1715,7 @@ export interface CustomModelPublicConfig {
 }
 
 interface StoredCustomModelRecord {
+  inputModalitiesDeclared?: boolean
   imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id: string
@@ -2253,20 +2256,13 @@ function cloneStoredCustomModels(items: StoredCustomModelRecord[]): StoredCustom
   return items.map((item) => ({ ...item }))
 }
 
-function readCustomModelsRaw(): StoredCustomModelRecord[] {
-  if (customModelsRawCache) return cloneStoredCustomModels(customModelsRawCache)
+function readCustomModelsRaw(strict = false): StoredCustomModelRecord[] {
+  if (!strict && customModelsRawCache) return cloneStoredCustomModels(customModelsRawCache)
   getOpenworkDir()
-  if (!existsSync(CUSTOM_MODELS_FILE)) {
-    customModelsRawCache = []
-    return []
-  }
   try {
     const content = readFileSync(CUSTOM_MODELS_FILE, "utf-8")
     const parsed = JSON.parse(content) as unknown
-    if (!Array.isArray(parsed)) {
-      customModelsRawCache = []
-      return []
-    }
+    if (!Array.isArray(parsed)) throw new Error("模型目录格式无效")
     customModelsRawCache = parsed.filter(
       (item): item is StoredCustomModelRecord =>
         !!item &&
@@ -2277,8 +2273,9 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
         typeof (item as { model?: unknown }).model === "string"
     )
     return cloneStoredCustomModels(customModelsRawCache)
-  } catch {
-    customModelsRawCache = []
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return []
+    if (strict) throw error
     return []
   }
 }
@@ -2335,6 +2332,15 @@ function migrateLegacyCustomModel(): void {
   }
 }
 
+// Before declaration provenance was stored, even a missing field was written as ["text"].
+function storedModalities(record: StoredCustomModelRecord) {
+  return {
+    inputModalities: modelInputModalities(record.inputModalities),
+    inputModalitiesDeclared: record.inputModalities?.includes("image") === true ||
+      record.inputModalitiesDeclared === true
+  }
+}
+
 function toPublicConfig(
   config: StoredCustomModelRecord,
   env?: Record<string, string>
@@ -2349,7 +2355,7 @@ function toPublicConfig(
     name: config.name || config.model,
     baseUrl: config.baseUrl,
     model: config.model,
-    inputModalities: modelInputModalities(config.inputModalities),
+    ...storedModalities(config),
     imageInputLimits: normalizeImageInputLimits(config.imageInputLimits),
     hasApiKey: !!getCustomModelApiKey(config.id, env),
     maxTokens: tokenBudget.maxTokens,
@@ -2369,10 +2375,10 @@ function toPublicConfig(
   }
 }
 
-export function getCustomModelConfigs(): CustomModelConfig[] {
+export function getCustomModelConfigs(strict = false): CustomModelConfig[] {
   migrateLegacyCustomModel()
   const env = parseEnvFile()
-  return readCustomModelsRaw().map((item) => {
+  return readCustomModelsRaw(strict).map((item) => {
     const tokenBudget = normalizeStoredModelTokenBudget(item.maxTokens, item.maxOutputTokens)
     const enableThinking = resolveEnableThinkingSetting(
       item.enableThinking,
@@ -2383,7 +2389,7 @@ export function getCustomModelConfigs(): CustomModelConfig[] {
       name: item.name || item.model,
       baseUrl: item.baseUrl,
       model: item.model,
-      inputModalities: modelInputModalities(item.inputModalities),
+      ...storedModalities(item),
       imageInputLimits: normalizeImageInputLimits(item.imageInputLimits),
       apiKey: getCustomModelApiKey(item.id, env),
       maxTokens: tokenBudget.maxTokens,
@@ -2418,7 +2424,7 @@ export function getCustomModelConfigById(id: string): CustomModelConfig | null {
     name: record.name || record.model,
     baseUrl: record.baseUrl,
     model: record.model,
-    inputModalities: modelInputModalities(record.inputModalities),
+    ...storedModalities(record),
     imageInputLimits: normalizeImageInputLimits(record.imageInputLimits),
     apiKey: getCustomModelApiKey(record.id),
     maxTokens: tokenBudget.maxTokens,
@@ -2496,6 +2502,8 @@ export function upsertCustomModelConfig(
     baseUrl: validatedBaseUrl,
     model: normalizedModel,
     inputModalities: modelInputModalities(config.inputModalities),
+    inputModalitiesDeclared: config.inputModalitiesDeclared !== false && Array.isArray(config.inputModalities) &&
+      (config.inputModalities.includes("text") || config.inputModalities.includes("image")),
     imageInputLimits: normalizeImageInputLimits(config.imageInputLimits),
     maxTokens: validatedMaxTokens,
     maxOutputTokens: validatedMaxOutputTokens,

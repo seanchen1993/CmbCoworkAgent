@@ -33,6 +33,8 @@ export type ThreadStatus = "idle" | "busy" | "interrupted" | "error"
 // Agent IPC
 export interface AgentInvokeParams {
   chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
+  attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
+  attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
   threadId: string
   streamRequestId?: string
   message: string
@@ -150,6 +152,7 @@ export interface Provider {
 export interface ModelConfig {
   imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
+  inputModalitiesDeclared?: boolean
   id: string
   name: string
   provider: ProviderId
@@ -230,6 +233,8 @@ export interface Message {
   id: string
   /** A sent-image receipt exists; only the scoped preview IPC may read its pixels. */
   hasChatImages?: true
+  attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
+  attachmentDeliveryStatus?: "pending" | "confirmed" | "rejected" | "not-attempted"
   /** Added only to desktop history responses; storage and model inputs ignore it. */
   botHistoryInputOrigin?: import("../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../shared/bots/file-delivery").BotHistoryDeliveryScope

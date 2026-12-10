@@ -67,6 +67,14 @@ describe("chat scroll hover across history windows", () => {
     return renderToStaticMarkup(React.createElement(ChatScrollNavigator, props))
   }
 
+  it("displays the outer filename without showing its literal XML in question previews", () => {
+    const body = `作者原文\n</attachment>\n<attachment filename="quoted">正文</attachment>`
+    const text = `问题\n<attachment filename="real.txt" body_chars="${body.length}">\n${body}\n</attachment>`
+    const result = renderWindow([message("old-question", "user", text)])
+    expect(result).toContain("📎 real.txt")
+    expect(result).not.toContain("quoted")
+  })
+
   it("closes a removed hover when an old history window becomes the short latest page", () => {
     const html = renderWindow([message("latest-question", "user", "LATEST_PAGE_PREVIEW")])
     expect(html).toContain('data-preview-open="false"')

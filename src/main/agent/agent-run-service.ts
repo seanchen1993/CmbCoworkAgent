@@ -225,6 +225,10 @@ export interface AgentRunExecutionContext {
     memoryUserText?: string
     extraSystemPrompt?: string
   } | undefined
+  botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  onBotAttachmentDeliveryConfirmed?: () => void
+  onBotAttachmentDeliveryAttempt?: () => void
+  onBotAttachmentDeliveryRejected?: (status: number) => void
   /** Main-process Bot admission only. Resolve the Hook-approved submission against its input receipts. */
   prepareBotChatImages?: (submittedBody: string, signal: AbortSignal) =>
     Promise<import("../../shared/file-attachment").SubmittedChatImage[]>

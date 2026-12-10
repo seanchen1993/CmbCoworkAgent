@@ -1,7 +1,31 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { IPCEvent, StreamEvent } from "../../../types"
 import { buildMessageSameRoleDuplicateId } from "../../../shared/message-role-collision"
 import { ElectronIPCTransport } from "./electron-transport"
+
+it("sends the original preview manifest and separate zero-image scope through agent.streamAgent", async () => {
+  const scope = { version: 1, modelId: "text", capability: "text", mode: "text", omittedImages: 1 }
+  const images = [{ id: "preview", filename: "photo.png", slot: 0 }]
+  const inputs = { files: [], userText: "review", allowTextOnly: true }
+  const streamAgent = vi.fn((...args: unknown[]) => {
+    ;(args[3] as (event: unknown) => void)({ type: "done", data: {} })
+    return () => {}
+  })
+  vi.stubGlobal("window", { api: { agent: { streamAgent } } })
+  try {
+    const transport = new ElectronIPCTransport()
+    const result = await transport.stream({
+      input: { messages: [{ type: "human", content: "review" }] },
+      config: { configurable: { thread_id: "thread", model_id: "text", hook_turn_id: "submission",
+        chat_images: images, attachment_delivery: scope, attachment_inputs: inputs } },
+      context: undefined, command: undefined, signal: new AbortController().signal
+    })
+    for await (const event of result) {
+      if (event.event === "done") break
+    }
+    expect(streamAgent.mock.calls[0].slice(7)).toEqual(["submission", images, scope, inputs])
+  } finally { vi.unstubAllGlobals() }
+})
 
 function createTransport() {
   const transport = new ElectronIPCTransport()

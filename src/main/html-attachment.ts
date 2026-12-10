@@ -37,7 +37,8 @@ function cellSpan(node: Element, name: string): number {
   return Math.max(1, span)
 }
 
-export function extractHtmlText(source: string, image?: (src: string) => string): string {
+export function extractHtmlText(source: string, image?: (src: string) => string,
+  origin?: { firstAuthorOffset: number | null }): string {
   const doc = parse(source)
   const html = doc.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "html")
   if (!html) return ""
@@ -52,6 +53,14 @@ export function extractHtmlText(source: string, image?: (src: string) => string)
   const separators = new WeakMap<Node, string>()
   let generatedColumns = 0
   let hasBodyText = false
+  let authorPrefix: string | undefined
+  const appendAuthor = (value: string) => {
+    const start = value.search(/\S/u)
+    if (origin && start >= 0 && authorPrefix === undefined)
+      authorPrefix = parts.join("") + value.slice(0, start)
+    parts.push(value)
+    if (start >= 0) hasBodyText = true
+  }
   while (stack.length) {
     const node = stack.pop()!
     if (typeof node === "string") {
@@ -62,14 +71,15 @@ export function extractHtmlText(source: string, image?: (src: string) => string)
       if (node.parentNode && "tagName" in node.parentNode &&
         tableContainers.has(node.parentNode.tagName) &&
         !node.value.trim()) continue
-      parts.push(node.value)
-      if (node.value.trim()) hasBodyText = true
+      appendAuthor(node.value)
     }
     if (!("childNodes" in node)) continue
     const tag = "tagName" in node ? node.tagName : ""
     if (hidden.has(tag)) continue
     if (image && "tagName" in node && tag === "img") {
       parts.push(image(attribute(node, "src") ?? ""))
+      const alternative = attribute(node, "alt")?.trim()
+      if (alternative) { parts.push(" "); appendAuthor(alternative) }
       hasBodyText = true
     }
     if (image && (tag === "svg" || tag === "canvas")) {
@@ -109,6 +119,11 @@ export function extractHtmlText(source: string, image?: (src: string) => string)
   if (!hasBodyText) return ""
   const heading = title?.childNodes
     .flatMap(node => "value" in node ? [node.value] : []).join("").trim()
-  return (heading ? heading + "\n" : "") + parts.join("").replace(/[ ]+\n/g, "\n")
+  const normalize = (value: string) => value.replace(/[ ]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n").replace(/^[\r\n ]+|[\r\n ]+$/g, "")
+  // Normalizing through the first author character accounts for leading whitespace and layout
+  // separators without testing rendered labels against the author's own text.
+  if (origin) origin.firstAuthorOffset = heading ? 0 : authorPrefix === undefined ? null :
+    normalize(authorPrefix + "x").length - 1
+  return (heading ? heading + "\n" : "") + normalize(parts.join(""))
 }

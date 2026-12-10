@@ -67,7 +67,7 @@ const ordinaryImageFile = z.object({
 })
 const ordinaryImageDraft = draftFields.extend({
   attachments: z.array(z.union([ordinaryImageFile, botDraftContentSchema.shape.attachments.element
-    .safeExtend({ embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
+    .safeExtend({ sourceSeal: z.string().max(256).optional(), embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 

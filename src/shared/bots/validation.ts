@@ -36,6 +36,49 @@ function identifiers(input: unknown, allowEmpty = false): string[] {
     throw new BotError("INVALID_INPUT", "Bot 成员不能重复")
   return result
 }
+function attachmentUserText(value: unknown): string {
+  if (typeof value !== "string" || value.length > 64000 || value.includes("\0"))
+    throw new BotError("INVALID_INPUT", "附件问题格式无效")
+  return value.trim()
+}
+
+function parseBotAttachmentSubmission(value: unknown): import("./contracts").BotAttachmentSubmission {
+  const input = record(value)
+  if (!Array.isArray(input.recipients) || input.recipients.length < 1 || input.recipients.length > 8 ||
+      (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
+    throw new BotError("INVALID_INPUT", "附件投递范围无效")
+  const recipients = input.recipients.map(value => {
+    const recipient = record(value)
+    const scope = record(recipient.scope)
+    if (scope.version !== 1 || !["images", "text"].includes(String(scope.mode)) ||
+        !["vision", "text", "undeclared", "catalog-unavailable"].includes(String(scope.capability)) ||
+        !Number.isSafeInteger(scope.omittedImages) || Number(scope.omittedImages) < 0 ||
+        typeof scope.modelId !== "string" || scope.modelId.length > 512)
+      throw new BotError("INVALID_INPUT", "附件发送范围无效")
+    return { botId: botIdentifier(recipient.botId), scope: { version: 1 as const,
+      modelId: scope.modelId, mode: scope.mode as "text" | "images",
+      capability: scope.capability as import("../model-catalog").ImageCapability,
+      omittedImages: Number(scope.omittedImages) } }
+  }).sort((a, b) => a.botId.localeCompare(b.botId))
+  identifiers(recipients.map(r => r.botId))
+  return { userText: attachmentUserText(input.userText), ...(input.allowTextOnly ? { allowTextOnly: true } : {}), recipients }
+}
+
+export function parseBotAttachmentPreflight(value: unknown): import("./contracts").BotAttachmentPreflight {
+  const input = record(value)
+  const inputIds = parseBotInputFileIds(input.inputIds)
+  if (!inputIds.length || Boolean(input.botId) === Boolean(input.groupId) ||
+      (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
+    throw new BotError("INVALID_INPUT", "附件预检目标无效")
+  const userText = attachmentUserText(input.userText)
+  const common = { inputIds, userText, ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
+  if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
+    ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }
+  const checked = parseGroupMessage({ groupId: input.groupId, targetBotIds: input.targetBotIds,
+    mentions: input.mentions, requestId: "attachment-preflight", text: userText || "附件" })
+  return { ...common, groupId: checked.groupId, targetBotIds: checked.targetBotIds, mentions: checked.mentions }
+}
+
 export function parseGroup(input: unknown, allowEmptyMembers = false): BotGroupInput {
   const item = record(input)
   return {
@@ -77,6 +120,7 @@ export function parseGroupMessage(input: unknown): SendBotGroupMessageInput {
       throw new BotError("INVALID_INPUT", "收件人与已选择的群提及不一致")
   }
   return {
+    ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(item.inputImageIds !== undefined ? { inputImageIds: parseBotInputFileIds(item.inputImageIds) } : {}),
     groupId: botIdentifier(item.groupId),
     requestId: botIdentifier(item.requestId),
@@ -207,6 +251,7 @@ export function parseSendBotMessage(input: unknown): SendBotMessageInput {
   return {
     botId: botIdentifier(item.botId),
     requestId: botIdentifier(item.requestId),
+    ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(item.supplementRunId == null ? {} : { supplementRunId: botIdentifier(item.supplementRunId) }),
     message,
     ...(item.workId == null ? {} : { workId: botIdentifier(item.workId) }),
@@ -379,7 +424,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
   if (
     Object.keys(item).some(
       (key) =>
-        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId"].includes(key)
+        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "attachmentSubmission"].includes(key)
     )
   )
     throw new BotError("INVALID_INPUT", "工作参数包含不支持字段")
@@ -403,6 +448,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
     ...(item.imConversationId === undefined ? {} : { imConversationId: botIdentifier(item.imConversationId) }),
     ...(Array.isArray(ids) ? { contextMessageIds: ids.map(botIdentifier) } : {}),
     ...(item.inputFileIds === undefined ? {} : { inputFileIds: parseBotInputFileIds(item.inputFileIds) }),
+    ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(explicitSkill ? { explicitSkill } : {}),
     ...(mentions.length ? { mentions } : {}),
     ...(item.workspace === undefined ? {} : { workspace: parseBotWorkWorkspace(item.workspace) })

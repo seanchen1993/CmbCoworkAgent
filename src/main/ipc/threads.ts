@@ -1,4 +1,5 @@
 import { captureImageScopeCleanup } from "../chat-images"
+import { attachmentClosingStart } from "../../shared/user-attachment-display"
 import { readChatProject, type ChatProjectChange, type ChatProject } from "../../shared/chat-project"
 import { saveWorkspaceProject } from "../db/chat-project"
 import { notifyChatProjectEdit } from "../services/chat-project-reporter"
@@ -2612,17 +2613,20 @@ function sanitizeAttachmentContent(content: string): {
   attachments: ExportAttachment[]
 } {
   const attachments: ExportAttachment[] = []
-  const cleaned = content
-    .replace(
-      /<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g,
-      (_match, encodedName: string) => {
-        attachments.push({ filename: decodeXmlAttribute(encodedName) })
-        return ""
-      }
-    )
-    .trim()
-
-  return { content: cleaned, attachments }
+  const opener = /<attachment\s+filename="([^"]*)"([^>]*)>/g
+  const text: string[] = []
+  let end = 0
+  for (let match = opener.exec(content); match; match = opener.exec(content)) {
+    if (match[2].trimEnd().endsWith("/")) continue
+    const close = attachmentClosingStart(content, opener.lastIndex - 1, match[2])
+    if (close < 0) break
+    text.push(content.slice(end, match.index))
+    attachments.push({ filename: decodeXmlAttribute(match[1]) })
+    end = close + "</attachment>".length
+    opener.lastIndex = end
+  }
+  text.push(content.slice(end))
+  return { content: text.join("").trim(), attachments }
 }
 
 function safeFileName(value: string): string {
@@ -3275,8 +3279,10 @@ export function registerThreadHandlers(
       if (receipts.size) {
         page = { ...page, messages: page.messages.map(message => {
           const receipt = message.role === "user" ? receipts.get(message.id) : undefined
-          return receipt?.images.length && receipt.source !== "bot"
-            ? { ...message, hasChatImages: true as const } : message
+          if (!receipt || receipt.source === "bot") return message
+          return { ...message, ...((receipt.previewImages ?? receipt.images).length ? { hasChatImages: true as const } : {}),
+            ...(receipt.attachmentDelivery ? { attachmentDelivery: receipt.attachmentDelivery,
+              attachmentDeliveryStatus: receipt.deliveryStatus } : {}) }
         }) }
       }
     } catch (error) {

@@ -192,6 +192,15 @@ it("shows only original visible user text and attachment names in recent work", 
   expect(preview).not.toMatch(/CMBDEVCLAW|attachment|private-dir|12\.50/)
 })
 
+it("ignores nested document examples when projecting a work preview", () => {
+  const current = task("outer-doc", { kind: "user" })
+  const body = `记录\n</attachment>\n<attachment filename="example">fake</attachment>`
+  current.message = `问题\n<attachment filename="actual.txt" body_chars="${body.length}">\n${body}\n</attachment>`
+  const preview = botTaskPreview(current)
+  expect(preview).toContain("actual.txt")
+  expect(preview).not.toMatch(/example|fake/)
+})
+
 it("hides the partial final attachment in a bounded snapshot without reading its body", () => {
   const current = task("bounded", { kind: "user" })
   current.message = (

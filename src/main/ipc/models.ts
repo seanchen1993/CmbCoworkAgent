@@ -4513,6 +4513,7 @@ function toRendererModelConfig(config: ReturnType<typeof getModelConfigs>[number
     model: config.model,
     description: config.baseUrl,
     inputModalities: config.inputModalities ?? ["text"],
+    inputModalitiesDeclared: config.inputModalitiesDeclared ?? Boolean(config.inputModalities),
     imageInputLimits: config.imageInputLimits,
     available: isModelAvailable(config),
     selectable: isModelSelectable(config),
@@ -6985,7 +6986,7 @@ export function registerModelHandlers(
   const validAttachmentMaxLength = (maxLength: unknown): maxLength is number | undefined =>
     maxLength === undefined ||
     (Number.isSafeInteger(maxLength) &&
-      (maxLength as number) > 0 &&
+      (maxLength as number) >= 0 &&
       (maxLength as number) <= 24_000)
 
   // Parse only a file capability returned by the main-process native picker.
@@ -7012,7 +7013,7 @@ export function registerModelHandlers(
         ) {
           return { success: false, error: "无效的附件解析请求" }
         }
-        const visualExtension = isVisualDocumentPath(request.filePath)
+        const visualExtension = isVisualDocumentPath(request.filePath) || /\.xls$/i.test(request.filePath)
         const imageScope = (request.threadId && visualExtension) ||
           chatImageExtensions.includes(path.extname(request.filePath).toLowerCase())
           ? (await import("../workspace-chat-image")).captureOrdinaryImageDraft(request.threadId ?? "", request.workspacePath, assertSender)
@@ -7054,13 +7055,13 @@ export function registerModelHandlers(
               fileName: path.basename(opened.filePath),
               bytes: payload
             },
-            request.maxLength,
+            request.maxLength === 0 ? 1 : request.maxLength,
             attachmentParseLatestKey(event.sender.id), Boolean(imageScope)
           )
           attachment.filePath = opened.filePath
           assertSender()
           const { stageOrdinaryDocument } = await import("../workspace-chat-image")
-          return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope) }
+          return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope, request.maxLength) }
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7189,17 +7190,17 @@ export function registerModelHandlers(
           return { success: true, attachment }
         }
         const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("../workspace-chat-image")
-        const imageScope = request.threadId && isVisualDocumentPath(request.fileName)
+        const imageScope = request.threadId && (isVisualDocumentPath(request.fileName) || /\.xls$/i.test(request.fileName))
           ? captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
           : undefined
         attachAttachmentParserCleanup(event)
         const attachment = await getFileAttachmentParserClient().parse(
           { kind: "bytes", fileName: path.basename(request.fileName), bytes: request.bytes },
-          request.maxLength,
+          request.maxLength === 0 ? 1 : request.maxLength,
           attachmentParseLatestKey(event.sender.id), Boolean(imageScope)
         )
         assertSender()
-        return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope) }
+        return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope, request.maxLength) }
       } catch (e) {
         return {
           success: false,

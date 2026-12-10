@@ -76,6 +76,8 @@ import {
   materializeBotChatRecipients,
   type BotChatRecipient
 } from "@/lib/bot-chat-recipients"
+import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
+import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
 import { BotStorefrontIcon } from "./BotStorefrontIcon"
 import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../shared/bots/contracts"
@@ -1204,7 +1206,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         if (send) {
           // Ownership passes to the existing persistent group draft before any network call.
           clearNewChatDraft()
-          await sendGroupDraft(client, group)
+          const label = (id: string) => (preparedMembers ?? snapshot?.bots)?.find(bot => bot.id === id)?.name ?? id
+          await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, label), recipients =>
+            toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")))
         }
         if (attempt !== newChatAttempt.current) return
         setGroupId(group.id)
@@ -1239,11 +1243,12 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           bot.threadId
         )
         if (restoreError) throw new Error(restoreError)
+        const selectedFiles = newChatFilesRef.current
         const attachments = await newChatTransfer.current.retain(
           client,
           bot.id,
           undefined,
-          newChatFilesRef.current,
+          selectedFiles,
           send ? [] : threadContext.getThreadState(bot.threadId).draftAttachments,
           () => attempt === newChatAttempt.current
         )
@@ -1256,7 +1261,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             BOT_REQUEST_RECEIPT_LIMIT
           )
             throw new Error("待发送消息过多，请先处理已有消息。")
-          const draft = queueBotChatDraft(actions, text, attachments)
+          const delivery = attachments.some(attachmentVisualCount)
+            ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
+                botId: bot.id, inputIds: attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
+                userText: text.trim(), allowTextOnly
+              }), confirmTextDelivery) : undefined
+          if (attempt !== newChatAttempt.current || text !== newChatDraftRef.current || selectedFiles !== newChatFilesRef.current) return
+          const draft = queueBotChatDraft(actions, text, attachments, delivery ? { userText: text.trim(), ...delivery } : undefined)
           clearNewChatDraft()
           await new BotDraftSender(
             client,

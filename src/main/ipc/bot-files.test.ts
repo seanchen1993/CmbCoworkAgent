@@ -2,7 +2,7 @@ import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_FILE_BYTES } from "../../sh
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, join } from "node:path"
+import { join } from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -333,13 +333,15 @@ it("keeps picker, mixed group selection and unreferenced original cleanup in the
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-it("retains group document images at zero text budget through the picker and drop", async () => {
+it("retains group document images outside the shared workspace through the picker and drop", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-private-group-document-"))
+  fixture.dataRoot.mockReturnValue(dir)
+  await useRealFileStorage()
+  try {
   const png = await pngBytes()
-  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/report.docx"] })
-  fixture.destination.mockImplementation(async (root, input: string) => {
-    const name = basename(input)
-    return { id: "shared/" + name, path: root + "/shared/" + name }
-  })
+  const selected = join(dir, "report.docx")
+  await writeFile(selected, Buffer.from([1, 2]))
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: [selected] })
   fixture.retainImageSelection.mockImplementation((_bot, _group, _work, inputs) =>
     inputs.map(({ attachment }: { attachment: FileAttachment }) => ({
       ...attachment, botInputId: "input-document-test"
@@ -370,6 +372,15 @@ it("retains group document images at zero text budget through the picker and dro
   fixture.parse.mockResolvedValueOnce({ content: "", mimeType: "application/docx", truncated: false })
   await expect(call("attach-bytes", "a", [document], 0, "g")).rejects.toThrow("正文字数已达上限")
   expect(fixture.retainImageSelection).toHaveBeenCalledTimes(3)
+  const snapshots = fixture.retainImageSelection.mock.calls.flatMap(([, , , inputs]) =>
+    inputs as { path: string; attachment: FileAttachment }[])
+  for (const item of snapshots.filter(item => item.attachment.embeddedImageCount)) {
+    expect(item.path.startsWith(join(dir, "bot-image-inputs"))).toBe(true)
+    expect(item.attachment.filePath).toBe("")
+    expect(await readFile(item.path)).toEqual(Buffer.from([1, 2]))
+  }
+  expect(fixture.publishEditable.mock.calls.some(([, , path]) => String(path).endsWith("report.docx"))).toBe(false)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
 it("checks the actual decoder before publishing any group visuals from a bad batch", async () => {
@@ -460,17 +471,24 @@ it.each([
     expect(fixture.publishSnapshot).not.toHaveBeenCalled()
     expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 
-    fixture.publishSnapshot.mockRejectedValueOnce(new Error("Version storage temporarily unavailable"))
+    if (groupId) fixture.retainImageSelection.mockImplementationOnce(() => { throw new Error("Version storage temporarily unavailable") })
+    else fixture.publishSnapshot.mockRejectedValueOnce(new Error("Version storage temporarily unavailable"))
     await expect(call("attach-bytes", "a", [first], 0, groupId)).rejects.toThrow("Version storage")
     expect(await readdir(join(workspace, "shared"))).toEqual([])
     expect(await readFile(existing)).toEqual(Buffer.from(first.bytes))
-    expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+    if (groupId) expect(await readdir(join(dir, "bot-image-inputs"))).toEqual([])
+    else expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 
     const [committed] = await call("attach-bytes", "a", [first], 0, groupId) as FileAttachment[]
     expect(committed).toMatchObject({ filename: first.fileName, embeddedImageCount: 1, content: "" })
-    const editable = join(workspace, committed.filePath)
-    expect(await readFile(editable)).toEqual(Buffer.from(first.bytes))
-    await writeFile(editable, "edited after attachment")
+    if (groupId) {
+      expect(committed.filePath).toBe("")
+      expect(await readdir(join(workspace, "shared"))).toEqual([])
+    } else {
+      const editable = join(workspace, committed.filePath)
+      expect(await readFile(editable)).toEqual(Buffer.from(first.bytes))
+      await writeFile(editable, "edited after attachment")
+    }
     expect(await readFile(existing)).toEqual(Buffer.from(first.bytes))
     if (scope === "group" && ingress === "drop") {
       const selected = [
@@ -813,28 +831,47 @@ describe("Bot file IPC group scope", () => {
   })
 
   it("binds picked and dropped composer attachments to the group and rejects membership changes before copying", async () => {
-    const call = register()
-    const picked = (await call("attach", "a", 3, 500, "g")) as Array<{ filePath: string }>
-    expect(picked[0].filePath).toBe("shared/copy.md")
-    expect(fixture.destination).toHaveBeenCalledWith("/group/.staging", "/selected/report.md")
-    const bytes = new TextEncoder().encode("synthetic").buffer
-    const dropped = (await call(
-      "attach-bytes",
-      "a",
-      [{ fileName: "data.csv", bytes }],
-      500,
-      "g"
-    )) as Array<{ filePath: string }>
-    expect(dropped[0].filePath).toBe("shared/copy.md")
-    expect(fixture.copyBytes).toHaveBeenCalledWith("/group/.staging/shared/copy.md", bytes)
-    expect(fixture.snapshot).not.toHaveBeenCalled()
-    expect(fixture.retainInputFile).not.toHaveBeenCalled()
-    fixture.copy.mockClear()
-    fixture.getGroupMember.mockImplementation(() => {
-      throw new Error("Not a member")
-    })
-    await expect(call("attach", "a", 3, 500, "g")).rejects.toThrow("Not a member")
-    expect(fixture.copy).not.toHaveBeenCalled()
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "bot-private-mixed-group-")))
+    try {
+      await useRealFileStorage()
+      const groupRoot = join(dir, "group-workspace")
+      await mkdir(groupRoot)
+      fixture.prepare.mockReturnValue(groupRoot)
+      fixture.dataRoot.mockReturnValue(dir)
+      const source = join(dir, "notes.txt")
+      await writeFile(source, "Recipient-only notes")
+      fixture.open.mockResolvedValue({ canceled: false, filePaths: [source] })
+      fixture.parse.mockImplementation(async ({ fileName, bytes }) => {
+        expect(await readdir(groupRoot, { recursive: true })).toEqual([])
+        return { filename: fileName, content: Buffer.from(bytes).toString(), mimeType: "text/plain",
+          truncated: false, textSource: { firstAuthorOffset: 0 } }
+      })
+      const call = register()
+      const picked = await call("attach", "a", 3, 500, "g") as FileAttachment[]
+      const bytes = new TextEncoder().encode("Recipient-only table").buffer
+      const dropped = await call("attach-bytes", "a", [
+        { fileName: "photo.png", bytes: await pngBytes() }, { fileName: "table.docx", bytes },
+        { fileName: "notes.txt", bytes }], 500, "g") as FileAttachment[]
+      expect([...picked, ...dropped].every(f => f.filePath === "")).toBe(true)
+      expect(picked[0].content).toBe("Recipient-only notes")
+      expect(dropped.map(f => f.filename)).toEqual(["photo.png", "table.docx", "notes.txt"])
+      expect(dropped[1].content).toBe("Recipient-only table")
+      expect(await readdir(groupRoot, { recursive: true })).toEqual([])
+      for (const [, group, , inputs] of fixture.retainImageSelection.mock.calls) {
+        expect(group).toBe("g")
+        for (const input of inputs) {
+          expect(input.path.startsWith(join(dir, "bot-image-inputs"))).toBe(true)
+          expect((await readFile(input.path)).length).toBeGreaterThan(0)
+        }
+      }
+      expect(fixture.publishEditable).not.toHaveBeenCalled()
+      const [shared] = await call("import", "a", "g") as string[]
+      expect(await readFile(join(groupRoot, shared), "utf8")).toBe("Recipient-only notes")
+      fixture.copy.mockClear()
+      fixture.getGroupMember.mockImplementation(() => { throw new Error("Not a member") })
+      await expect(call("attach", "a", 3, 500, "g")).rejects.toThrow("Not a member")
+      expect(fixture.copy).not.toHaveBeenCalled()
+    } finally { await rm(dir, { recursive: true, force: true }) }
   })
   it("enforces the composer capacity before copying any selected file", async () => {
     const call = register()

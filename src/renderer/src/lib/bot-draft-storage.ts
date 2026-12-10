@@ -42,12 +42,13 @@ export const botDraftContentSchema = z.object({
         mimeType: z.string().max(256),
         size: z.number().int().nonnegative(),
         truncated: z.boolean(),
+        textSource: z.object({ firstAuthorOffset: z.number().int().nonnegative().nullable() }).optional(),
         embeddedImageCount: z.number().int().min(1).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
         visualNotice: z.string().max(1024).optional(),
         botInputId: z.string().regex(BOT_INPUT_FILE_ID_PATTERN).optional(),
         originalUnavailable: z.literal(true).optional()
-      }).refine(file => Boolean(file.filePath || (file.botInputId &&
-        ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))))
+      // The Host retains originals for all private group inputs under their stable IDs.
+      }).refine(file => Boolean(file.filePath || file.botInputId))
     )
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })

@@ -39,6 +39,37 @@ export async function parkImageOutbox(operations: {
   return false
 }
 
+/** Move preview ownership before publishing an editable replacement. Never replay a rejected ID. */
+export async function replaceEditableImageOutbox(
+  original: QueuedMessage, updated: QueuedMessage, requireRejection: boolean, operations: {
+    status: () => Promise<ChatImageSubmissionStatus>
+    current: () => boolean
+    pin: (id: string) => Promise<void>
+    unpin: (id: string) => Promise<void>
+    replace: (entry: QueuedMessage) => string | null
+  }
+): Promise<boolean> {
+  if (!original.imageDelivery) return false
+  const status = await operations.status()
+  if (status !== "rejected" && (requireRejection || status !== "missing"))
+    throw new Error("原提交已进入处理或结果待核对，请先查看会话记录。")
+  if (!operations.current()) return false
+  const fresh = status === "rejected" || Boolean(original.imageDelivery.frozen?.attachmentDelivery)
+  const id = fresh ? crypto.randomUUID() : original.id
+  if (fresh) await operations.pin(id)
+  let committed = false
+  try {
+    if (!operations.current()) return false
+    const error = operations.replace({ ...updated, id, updated_at: new Date(),
+      imageDelivery: { ...original.imageDelivery, frozen: undefined } })
+    if (error) throw new Error(error)
+    committed = true
+  } finally {
+    if (fresh) await operations.unpin(committed ? original.id : id)
+  }
+  return true
+}
+
 /** The durable state wins even when the renderer lost the ACK or the stream threw. */
 export async function runFrozenImageOutbox(entry: QueuedMessage, operations: {
   status: () => Promise<ChatImageSubmissionStatus>
@@ -55,6 +86,7 @@ export async function runFrozenImageOutbox(entry: QueuedMessage, operations: {
       await operations.send(frozen, entry.id)
     } catch (error) {
       status = await operations.status()
+      if (status === "unknown" || status === "rejected") return status
       if (imageDeliveryAction(status) !== "finish" && !isActiveImageReceipt(status)) throw error
     }
     if (!isActiveImageReceipt(status) && imageDeliveryAction(status) !== "finish")

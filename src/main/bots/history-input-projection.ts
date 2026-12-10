@@ -65,6 +65,8 @@ export function botHistoricalMessageReader(threadId: string, readRow: () => Thre
         const origin = entry.origin
         if (origin.kind === "user") origins.set(entry.requestId, {
           ...(entry.imageSelection ? { hasInputImages: true as const } : {}),
+          ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
+            attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed } : {}),
           ...(origin.replyTo ? { replyTo: {
             id: origin.replyTo.id, ordinal: origin.replyTo.ordinal, role: origin.replyTo.role
           } } : {}),
@@ -283,11 +285,12 @@ export function clearBotWorkInputHistory(
         [row.request_id, row.bot_id, createHash("sha256").update(canonicalBotMessageInput(String(row.message),
           origin.kind === "user" ? origin.mentions : undefined,
           origin.kind === "user" ? origin.inputFileIds : undefined,
-          origin.kind === "user" ? origin.explicitSkill : undefined)).digest("hex"), row.updated_at, row.work_id,
+          origin.kind === "user" ? origin.explicitSkill : undefined,
+          origin.kind === "user" ? origin.attachmentSubmission : undefined)).digest("hex"), row.updated_at, row.work_id,
           row.mock_source_json])
       db.run(`UPDATE bot_tasks SET message='',prepared_input=NULL,input_preparation_required=0,error=NULL,
         origin_json=json_remove(origin_json,'$.replyTo','$.explicitSkill','$.mentions','$.inputFileIds',
-          '$.visualInputFileIds','$.allowedInputFileIds')
+          '$.visualInputFileIds','$.allowedInputFileIds','$.attachmentSubmission','$.attachmentDelivery')
         WHERE id=?`, [row.id])
     }
   } finally { warm.free() }

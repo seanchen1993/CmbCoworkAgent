@@ -56,6 +56,7 @@ export interface TruncateArgsSettings {
 
 export interface CmbSummarizationMiddlewareOptions {
   chatImageMessageScope?: import("./chat-image-middleware").ChatImageMessageScope
+  projectSummaryHistory?: (messages: BaseMessage[]) => BaseMessage[]
   /** Application estimates for the selected outbound images, indexed by message. */
   getImageTokenEstimates?: (messages: BaseMessage[], context?: ChatImageRequestContext) => number[]
   model: string | BaseChatModel | BaseLanguageModel
@@ -860,7 +861,7 @@ export function renderConversationHistoryMessages(
   return renderMessagesAsSummaryXml(prepareHistoryArchiveMessages(archived))
 }
 
-function renderSummaryTranscript(messages: BaseMessage[]): string {
+function renderSummaryRequest(messages: BaseMessage[]): string {
   return renderMessagesAsSummaryXml(
     prepareSummaryModelRequest(prepareStructuredSummaryMessages(messages))
   )
@@ -1081,6 +1082,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
   // Recovery selection belongs to one invocation, including nested asynchronous
   // compaction attempts. Concurrent and subsequent turns must not inherit it.
   const imageRequestContexts = new AsyncLocalStorage<ChatImageRequestContext>()
+  const renderSummaryTranscript = (messages: BaseMessage[]) =>
+    renderSummaryRequest(options.projectSummaryHistory?.(messages) ?? messages)
   const {
     model,
     fallbackModel,

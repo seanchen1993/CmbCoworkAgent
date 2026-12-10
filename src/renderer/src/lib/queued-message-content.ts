@@ -1,5 +1,6 @@
 import type { QueuedMessage, SkillMetadata } from "@/types"
 import { formatBotMessageReply } from "../../../shared/bots/message-reply"
+import { userAttachmentSpans } from "../../../shared/user-attachment-display"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../../shared/user-input-transport"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import type { BotMessageMention } from "../../../shared/bots/contracts"
@@ -58,6 +59,7 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
   mentions?: BotMessageMention[]
   inputFileIds?: string[]
   explicitSkill?: QueuedMessage["botExplicitSkill"]
+  attachmentSubmission?: QueuedMessage["botAttachmentSubmission"]
 } {
   const explicitSkill = draft.botExplicitSkill
   const transport = explicitSkill
@@ -68,7 +70,8 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
   const inputFileIds = parseBotInputFileIds(draft.botInputFileIds)
   const fields = {
     ...(inputFileIds.length ? { inputFileIds } : {}),
-    ...(explicitSkill ? { explicitSkill } : {})
+    ...(explicitSkill ? { explicitSkill } : {}),
+    ...(draft.botAttachmentSubmission ? { attachmentSubmission: draft.botAttachmentSubmission } : {})
   }
   if (!selected.length) return { message, ...fields }
   const prefix = draft.builtinBrowser ? BOT_BROWSER_PROMPT_PREFIX : ""
@@ -89,12 +92,16 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
 export function getQueuedBotWorkCreationInput(draft: QueuedMessage): ReturnType<typeof getQueuedBotMessageInput> {
   const input = getQueuedBotMessageInput({ ...draft, attachmentModelBlocks: undefined })
   const ids = input.inputFileIds ?? []
-  // The composer escapes closing tags in file contents. Only inspect each block's
-  // opening header and compare it to the separate picker receipts, never derive a receipt from the text.
-  const blocks = (draft.attachmentModelBlocks ?? "").trim().split("\n</attachment>")
-  const trailing = blocks.pop()
-  if (trailing || blocks.length !== ids.length || (!blocks.length && draft.attachmentDisplayPrefix?.trim()) ||
-      blocks.some((block, i) => /^\s*<attachment filename="[^"]*" input_id="([^"]+)"(?=\s)/.exec(block)?.[1] !== ids[i]))
+  const source = draft.attachmentModelBlocks ?? ""
+  const spans = Array.from(userAttachmentSpans(source))
+  let end = 0
+  const invalid = spans.some((span, i) => {
+    const extra = source.slice(end, span.start).trim()
+    end = span.end
+    return Boolean(extra || span.incomplete || span.selfClosing ||
+      /^ input_id="([^"]+)"(?=\s)/.exec(span.attrs)?.[1] !== ids[i])
+  })
+  if (invalid || spans.length !== ids.length || source.slice(end).trim() || (!spans.length && draft.attachmentDisplayPrefix?.trim()))
     throw new Error("原草稿已保留。请在输入框重新选择附件，再交办新任务。")
   return input
 }

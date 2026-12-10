@@ -393,12 +393,10 @@ export async function resolveAtFileAttachments(
         const visualDocument = isVisualDocumentPath(mentionFile.workspaceFilePath)
         if (allowImages && readWorkspaceImage && (isChatImagePath(mentionFile.workspaceFilePath) || visualDocument)) {
           const remaining = maxTotalChars - currentAttachmentChars
-          const parsed = await readWorkspaceImage(mentionFile.workspaceFilePath, Math.max(1, remaining))
+          const parsed = await readWorkspaceImage(mentionFile.workspaceFilePath, Math.max(0, remaining))
           if (remaining <= 0 && visualDocument && !attachmentImages(parsed).length)
             throw new Error("附件内容已达上限，请调整附件后重试。")
-          const attachment = remaining <= 0 && parsed.content.length
-            ? { ...parsed, content: "", truncated: true }
-            : parsed
+          const attachment = parsed
           if (!visualDocument && !attachment.image) throw new Error("@图片读取失败，请重新选择。")
           currentAttachmentChars += attachment.content.length
           if (attachment.visualNotice) warningMessage = attachment.visualNotice
@@ -459,6 +457,7 @@ export async function resolveAtFileAttachments(
           filename: mentionFile.filename,
           filePath: mentionFile.absolutePath,
           content,
+          textSource: { firstAuthorOffset: /\S/.exec(content)?.index ?? null },
           mimeType: "text/plain",
           size: readResult.size ?? content.length,
           truncated

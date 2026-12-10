@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from "node:crypto"
 import { lstatSync } from "node:fs"
-import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises"
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { decodeChatImage, decodePreviewImage } from "./chat-image-decoder"
 import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "./attachment-preview"
 import type { PreviewFigure, PreviewPixels, PreviewQuery } from "../shared/attachment-preview"
 import { createModelImageBlock } from "./models/image-request"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
+import { captureMessageImageHistory, captureOrdinaryImageDraft } from "./workspace-chat-image"
 import { getDb, getThreadCore } from "./db"
 import { captureThreadIncarnation, type ThreadIncarnationRow } from "./services/thread-incarnation"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import type { AgentInvokeParams } from "./types"
+import { validateOrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
 import { chatImageMarker } from "../shared/attachment-message-parts"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { threadIncarnationKey } from "../shared/thread-incarnation"
@@ -132,7 +134,7 @@ export async function readDraftChatImage(threadId: string, id: string, assertCur
   return url
 }
 
-async function readPreviewImage(threadId: string, id: string, thumbnail = false): Promise<string> {
+async function readStagedImage(threadId: string, id: string): Promise<Buffer> {
   if (typeof id !== "string" || !validId.test(id)) throw new Error("图片引用无效")
   const threadDirectory = basename(scope(threadId))
   const imageRoot = join(await realpath(getCmbCoworkAgentDataRoot()), "chat-images")
@@ -145,16 +147,21 @@ async function readPreviewImage(threadId: string, id: string, thumbnail = false)
   try {
     const data = await readStableFileHandleBounded(opened, MAX_STAGED_CHAT_IMAGE_BYTES)
     if (!isStagedChatImage(data, data.length)) throw new Error("图片内容无效或超过预算")
-    if (thumbnail) {
-      const result = await decodePreviewImage("preview.webp", Uint8Array.from(data).buffer,
-        { thumbnail: true, maxBytes: 64 * 1024 })
-      if (!result.data) throw new Error("缩略图不可用")
-      return "data:image/webp;base64," + Buffer.from(result.data).toString("base64")
-    }
-    return "data:image/webp;base64," + data.toString("base64")
+    return data
   } finally {
     await opened.close()
   }
+}
+
+async function readPreviewImage(threadId: string, id: string, thumbnail = false): Promise<string> {
+  const data = await readStagedImage(threadId, id)
+  if (thumbnail) {
+    const result = await decodePreviewImage("preview.webp", Uint8Array.from(data).buffer,
+      { thumbnail: true, maxBytes: 64 * 1024 })
+    if (!result.data) throw new Error("缩略图不可用")
+    return "data:image/webp;base64," + Buffer.from(result.data).toString("base64")
+  }
+  return "data:image/webp;base64," + data.toString("base64")
 }
 
 export async function previewDraftFigures(threadId: string, query: PreviewPixels, assertCurrent: () => void) {
@@ -195,8 +202,9 @@ export async function previewMessageFigures(threadId: string, messageId: string,
     assertCurrent()
     const receipt = boundChatImageReceipt(threadId, messageId)
     if (!receipt || receipt.source === "bot") return []
-    if (receipt.images.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("预览图片数量超过上限")
-    return [...receipt.images].sort((a, b) => a.slot - b.slot).map(ref => {
+    const refs = receipt.previewImages ?? receipt.images
+    if (refs.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("预览图片数量超过上限")
+    return [...refs].sort((a, b) => a.slot - b.slot).map(ref => {
       const { id, filename, group, parentAttachmentId, figureIndex } = ref
       return { id, filename, group, parentAttachmentId, figureIndex, available: true }
     })
@@ -232,8 +240,9 @@ export async function readMessageChatImages(
     assertCurrent()
     const receipt = boundChatImageReceipt(threadId, messageId)
     if (!receipt || receipt.source === "bot") return []
-    if (receipt.images.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
-    return [...receipt.images].sort((left, right) => left.slot - right.slot)
+    const refs = receipt.previewImages ?? receipt.images
+    if (refs.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
+    return [...refs].sort((left, right) => left.slot - right.slot)
   }
   const refs = manifest()
   if (!refs.length) return []
@@ -263,7 +272,7 @@ export async function readMessageChatImages(
 
 /** Match only the selected sidecar entries still present once after submit hooks. */
 export async function approveChatImages(threadId: string, initial: string, prepared: string,
-  images: SubmittedChatImage[] | undefined, messageId?: string): Promise<SubmittedChatImage[]> {
+  images: SubmittedChatImage[] | undefined, messageId?: string, requireAll = false): Promise<SubmittedChatImage[]> {
   if (!images?.length) return []
   if (!Array.isArray(images) || images.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
   const ids = new Set<string>()
@@ -277,7 +286,10 @@ export async function approveChatImages(threadId: string, initial: string, prepa
     ids.add(image.id)
     slots.add(image.slot)
     const marker = chatImageMarker(image)
-    if (initial.split(marker).length !== 2 || prepared.split(marker).length !== 2) continue
+    if (initial.split(marker).length !== 2 || prepared.split(marker).length !== 2) {
+      if (requireAll) throw new Error("输入处理改变了已确认的图片范围，请编辑后重新发送")
+      continue
+    }
     if (!(await stat(join(root, image.id + ".webp"))).isFile()) throw new Error("图片已失效，请重新添加")
     assertImageInputOwner(threadId, image.id, messageId)
     const group = typeof image.group === "string" && image.group.length <= 512 ? image.group : undefined
@@ -292,6 +304,9 @@ export async function approveChatImages(threadId: string, initial: string, prepa
 
 export interface ChatImageReceipt {
   images: SubmittedChatImage[]
+  previewImages?: SubmittedChatImage[]
+  deliveryStatus?: "pending" | "confirmed" | "rejected"
+  attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
   preparedText?: string
   source?: "bot"
   submissionId?: string
@@ -354,7 +369,7 @@ function storedImageSubmission(threadId: string, messageId: string, bySubmission
   return { digest: String(row[0]), ...parseStoredReceipt(row[1]) }
 }
 
-function writeImageReceipt(threadId: string, messageId: string, digest: string, receipt: ChatImageReceipt) {
+function writeImageReceipt(threadId: string, messageId: string, digest: string, receipt: ChatImageReceipt & { scope?: SubmissionScope }) {
   const prior = storedImageSubmission(threadId, messageId)
   if (prior) {
     if (prior.digest !== digest) throw new Error("同一消息已提交不同内容或图片")
@@ -391,7 +406,7 @@ function imageSubmissionKey(threadId: string, submissionId: string): string {
   return JSON.stringify([threadId, submissionId])
 }
 
-function assertImageInputOwner(threadId: string, id: string, messageId?: string) {
+export function assertImageInputOwner(threadId: string, id: string, messageId?: string) {
   const row = getThreadCore(threadId)
   if (!row) throw new Error("会话已关闭")
   const workspace = (JSON.parse(row.metadata || "{}") as { workspacePath?: string }).workspacePath
@@ -402,20 +417,39 @@ function assertImageInputOwner(threadId: string, id: string, messageId?: string)
 }
 
 export function pinQueuedChatImages(threadId: string, workspace: string | null, messageId: string, ids: string[], previousMessageId = "") {
-  if (!validId.test(messageId) || !Array.isArray(ids) || !ids.length || ids.length > MAX_CHAT_IMAGE_REFERENCES ||
+  if (!validId.test(messageId) || previousMessageId === messageId ||
+      (previousMessageId && !validId.test(previousMessageId)) || !Array.isArray(ids) || !ids.length || ids.length > MAX_CHAT_IMAGE_REFERENCES ||
       new Set(ids).size !== ids.length || ids.some(id => typeof id !== "string" || !validId.test(id)))
     throw new Error("图片队列引用无效")
   const db = getDb(), key = normalizeGitWorkspacePathKey(workspace ?? "")
+  const previous = previousMessageId ? storedImageSubmission(threadId, previousMessageId, true) : undefined
+  if (previous?.digest.startsWith("v4:") && (previousMessageId === messageId ||
+      !matchesSubmissionScope(previous.scope, currentSubmissionScope(threadId)) ||
+      getChatImageSubmissionStatus(threadId, previousMessageId) !== "rejected"))
+    throw new Error("原附件提交尚不可编辑，请核对投递状态")
+  if (previous?.digest.startsWith("v4:") && storedImageSubmission(threadId, messageId, true))
+    throw new Error("请使用新的附件消息标识")
   const existing = db.exec("SELECT asset_id FROM chat_image_input_owners WHERE thread_id=? AND workspace_key=? AND message_id=?",
     [threadId, key, messageId])[0]?.values ?? []
   if (existing.length) {
     if (existing.length === ids.length && existing.every(([id]) => ids.includes(String(id)))) return
     throw new Error("队列消息图片已变更")
   }
+  if (previousMessageId && !previous && db.exec("SELECT COUNT(*) FROM chat_image_input_owners " +
+    "WHERE thread_id=? AND workspace_key=? AND message_id=?", [threadId, key, previousMessageId])[0]?.values[0][0] !== ids.length)
+    throw new Error("原队列图片已变更")
   const args = [threadId, key, previousMessageId, JSON.stringify(ids)]
   const source = "FROM chat_image_input_owners WHERE thread_id=? AND workspace_key=? AND message_id=? AND asset_id IN (SELECT value FROM json_each(?))"
-  if (db.exec("SELECT count(*) " + source, args)[0]?.values[0][0] !== ids.length)
-    throw new Error("图片已失效，请重新添加")
+  if (db.exec("SELECT count(*) " + source, args)[0]?.values[0][0] !== ids.length) {
+    // Admission transfers queue pins to the durable preview receipt before HTTP starts.
+    const previews = previous?.receipt.previewImages
+    if (!previous?.digest.startsWith("v4:") || !previous.receipt.attachmentDelivery || !previews || previews.length !== ids.length ||
+        previews.some((ref, index) => ref.id !== ids[index]) || previous.scope?.workspace !== key)
+      throw new Error("图片已失效，请重新添加")
+    db.run("INSERT INTO chat_image_input_owners SELECT ?, ?, value, ? FROM json_each(?)",
+      [threadId, messageId, key, JSON.stringify(ids)])
+    return
+  }
   db.run("INSERT OR IGNORE INTO chat_image_input_owners SELECT thread_id, ?, asset_id, workspace_key " +
     source, [messageId, ...args])
 }
@@ -441,7 +475,7 @@ export async function abandonOldWorkspaceChatImages(threadId: string, workspace:
     throw new Error("请在当前工作区取消图片发送")
   const record = storedImageSubmission(threadId, messageId, true)
   const key = imageSubmissionKey(threadId, record?.receipt.submissionId ?? messageId)
-  if (pendingImageSubmissions.has(key) || continuingImageSubmissions.has(key))
+  if (record?.receipt.deliveryStatus === "pending" || pendingImageSubmissions.has(key) || continuingImageSubmissions.has(key))
     throw new Error("原图片消息已进入处理，请回到原工作区查看")
   await unpinQueuedChatImages(threadId, messageId, workspace)
 }
@@ -453,7 +487,8 @@ async function removeUnownedImage(threadId: string, root: string, id: string) {
   if (owners || publishingImages.has(join(root, id + ".webp")) || heldImageFiles.has(join(root, id + ".webp")) || [...pendingImageSubmissions.values()].some(item =>
     item.threadId === threadId && item.assetIds.includes(id))) return
   const bound = db.exec(`SELECT 1 FROM chat_image_messages, json_each(
-    CASE WHEN json_type(images_json) = 'array' THEN images_json ELSE json_extract(images_json, '$.images') END
+    CASE WHEN json_type(images_json) = 'array' THEN images_json
+      ELSE coalesce(json_extract(images_json, '$.previewImages'), json_extract(images_json, '$.images')) END
   ) AS image WHERE thread_id=? AND json_extract(image.value, '$.id')=? LIMIT 1`, [threadId, id])[0]?.values.length
   if (!bound) await rm(join(root, id + ".webp"), { force: true })
 }
@@ -472,6 +507,19 @@ export function getChatImageSubmissionStatus(threadId: string, messageId: string
   if (record.phase && !matchesSubmissionScope(record.scope, currentSubmissionScope(threadId))) return "unknown"
   const key = imageSubmissionKey(threadId, record.receipt.submissionId ?? messageId)
   const active = pendingImageSubmissions.has(key)
+  const executing = active || continuingImageSubmissions.has(key)
+  if (record.receipt.deliveryStatus === "pending") return executing ? "running" : "unknown"
+  if (record.receipt.deliveryStatus === "rejected") return executing ? "running" : "rejected"
+  if (record.digest.startsWith("v4:") && !record.receipt.deliveryStatus &&
+      record.phase !== "awaiting" && record.phase !== "cancelled") {
+    if (!executing) return "rejected"
+    if (record.phase === "failed" || record.phase === "succeeded" || record.phase === "rejected") return "pending"
+  }
+  if (!executing) {
+    // A lost final graph/renderer acknowledgement cannot invalidate the provider's durable receipt.
+    if (record.receipt.deliveryStatus === "confirmed" && (record.phase === "running" || record.phase === "accepted"))
+      return "succeeded"
+  }
   if (record.phase === "reserved") return active ? "pending" : "unknown"
   // Acceptance can precede graph startup by asynchronous runtime setup. Only a
   // released accepted receipt is eligible for a recovery submission.
@@ -489,6 +537,38 @@ function resumableImageReceipt(threadId: string, messageId: string) {
   if ((record?.phase !== "running" && record?.phase !== "awaiting") || !record.receipt.submissionId ||
       !matchesSubmissionScope(record.scope, currentSubmissionScope(threadId))) return
   return { id: record.receipt.submissionId, phase: record.phase }
+}
+
+/** Checkpoint continuations can finish the first provider submission only while its receipt proves no attempt. */
+export function continuedChatAttachmentDelivery(threadId: string, messageId: string) {
+  const record = storedImageSubmission(threadId, messageId, true)
+  const delivery = record?.receipt.attachmentDelivery
+  if (!record || !delivery || record.receipt.source === "bot") return
+  if (!matchesSubmissionScope(record.scope, currentSubmissionScope(threadId))) throw new Error("附件投递归属已变更")
+  const { assertCurrent } = captureOrdinaryImageDraft(threadId, undefined, () => {})
+  if (record.receipt.deliveryStatus === "confirmed")
+    return { attachmentDelivery: delivery, attachmentDeliveryPreviouslyConfirmed: true as const }
+  if (record.receipt.deliveryStatus === "pending") throw new Error("附件请求的结果待核对，不能自动重发")
+  if (record.receipt.deliveryStatus === "rejected") throw new Error("原附件投递已被拒绝，请作为新消息提交")
+  const original = record.receipt.submissionId
+  if (!original || record.phase !== "awaiting")
+    throw new Error("原附件消息无法恢复投递")
+  const update = (previous: string | null, next: NonNullable<ChatImageReceipt["deliveryStatus"]>) => {
+    assertCurrent()
+    if (!matchesSubmissionScope(record.scope, currentSubmissionScope(threadId))) throw new Error("附件投递归属已变更")
+    const db = getDb()
+    db.run(`UPDATE chat_image_messages SET images_json=json_set(images_json,'$.deliveryStatus',?)
+      WHERE thread_id=? AND request_digest=? AND json_extract(images_json,'$.submissionId')=?
+      AND json_extract(images_json,'$.phase') IN ('accepted','awaiting','running')
+      AND json_extract(images_json,'$.deliveryStatus') IS ?`, [next, threadId, record.digest, original, previous])
+    if (db.getRowsModified() !== 1) throw new Error("附件投递状态已变更，请核对原消息")
+  }
+  return { attachmentDelivery: delivery, attachmentDeliveryPreviouslyConfirmed: false as const,
+    onAttachmentDeliveryAttempt: () => update(null, "pending"),
+    onAttachmentDeliveryConfirmed: () => update("pending", "confirmed"),
+    onAttachmentDeliveryRejected: (status: number) => {
+      if (status >= 400 && status < 500 && status !== 408) update("pending", "rejected")
+    } }
 }
 
 export function trackContinuedChatImageSubmission(threadId: string, messageId: string): (() => void) | undefined {
@@ -515,6 +595,9 @@ export function settleContinuedChatImageSubmission(threadId: string, messageId: 
 
 export interface ChatImageAdmission {
   recovered?: ChatImageReceipt
+  dispatching(): void
+  confirmed(): void
+  deliveryRejected(): void
   beginHook(): void
   reject(): void
   accept(preparedText: string, images: SubmittedChatImage[]): void
@@ -531,13 +614,16 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
   const { threadId, userMessageId, message, chatImages = [] } = request
   if (!Array.isArray(chatImages) || chatImages.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
   if (!userMessageId?.trim()) {
-    if (chatImages.length) throw new Error("图片消息缺少提交标识")
+    if (chatImages.length || request.attachmentDelivery || request.attachmentInputs) throw new Error("图片消息缺少提交标识")
     return
   }
   const stored = storedImageSubmission(threadId, userMessageId, true)
   const key = imageSubmissionKey(threadId, userMessageId)
   const pending = pendingImageSubmissions.get(key)
-  if (!chatImages.length && !stored && !pending) return
+  const delivery = request.attachmentDelivery
+  if (Boolean(delivery) !== Boolean(request.attachmentInputs)) throw new Error("附件提交缺少冻结范围或来源")
+  if (!chatImages.length && !delivery && !stored && !pending) return
+  if (request.attachmentInputs) validateOrdinaryAttachmentInputs(request.attachmentInputs)
   const refs = chatImages.map(ref => {
     if (!ref || typeof ref.id !== "string" || !validId.test(ref.id) ||
       typeof ref.filename !== "string" || ref.filename.length > 512 ||
@@ -548,11 +634,17 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
   if (!sourceScope) throw new Error("图片消息所属会话已关闭")
   const fingerprint = [message, refs, request.modelId ?? null, request.agentMode ?? null,
     Boolean(request.managedExecution), Boolean(request.coordinatorInternalNotification)]
-  const digest = "v3:" + submissionDigest([...fingerprint, sourceScope.workspace, sourceScope.incarnation])
+  const scoped = [...fingerprint, sourceScope.workspace, sourceScope.incarnation]
+  const digest = delivery ? "v4:" + submissionDigest([...scoped, delivery.version, delivery.mode,
+    delivery.modelId, delivery.capability, delivery.omittedImages, request.attachmentInputs?.userText,
+    request.attachmentInputs?.allowTextOnly, request.attachmentInputs?.files.map(file => [file.filename, file.filePath,
+      file.mimeType, file.size, file.truncated, file.content, file.sourceSeal, file.textSource?.firstAuthorOffset]),
+    chatImages.map(ref => [ref.group, ref.parentAttachmentId, ref.figureIndex])])
+    : "v3:" + submissionDigest(scoped)
   if (stored) {
     if (stored.scope && !matchesSubmissionScope(stored.scope, sourceScope))
       throw new Error("图片消息所属工作区或会话已变更，请回到原工作区核对")
-    const expected = stored.digest.startsWith("v3:") ? digest : stored.digest.startsWith("v2:")
+    const expected = delivery || stored.digest.startsWith("v4:") || stored.digest.startsWith("v3:") ? digest : stored.digest.startsWith("v2:")
       ? "v2:" + submissionDigest(fingerprint) : submissionDigest([message, chatImages])
     if (stored.digest !== expected) throw new Error("同一消息已提交不同内容或图片")
   }
@@ -560,7 +652,7 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
     if (pending.digest !== digest) throw new Error("同一消息已提交不同内容或图片")
     return { replay: pending.outcome }
   }
-  if (stored && (stored.phase !== "accepted" || !matchesSubmissionScope(stored.scope, sourceScope))) {
+  if (stored && (delivery || stored.receipt.deliveryStatus || stored.phase !== "accepted" || !matchesSubmissionScope(stored.scope, sourceScope))) {
     return { replay: Promise.resolve(stored.receipt) }
   }
 
@@ -584,13 +676,25 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
       throw new Error("图片消息所属工作区或会话已变更")
     const payload = { ...(receipt ?? approved ?? { submissionId: userMessageId, images: [] }), scope: sourceScope, phase: next }
     db.run(`UPDATE chat_image_messages SET images_json=? WHERE thread_id=? AND request_digest=?
-      AND json_extract(images_json, '$.submissionId')=? AND json_extract(images_json, '$.phase')=?`,
-      [JSON.stringify(payload), threadId, digest, userMessageId!, phase])
+      AND json_extract(images_json, '$.submissionId')=? AND json_extract(images_json, '$.phase')=?
+      AND json_extract(images_json, '$.deliveryStatus') IS ?`,
+      [JSON.stringify(payload), threadId, digest, userMessageId!, phase, approved?.deliveryStatus ?? null])
     if (db.getRowsModified() !== 1) throw new Error("图片消息接纳状态已变更，请刷新会话")
     phase = next
   }
+  function recordDelivery(next: NonNullable<ChatImageReceipt["deliveryStatus"]>) {
+    if (!approved || !delivery) throw new Error("附件投递尚未接纳")
+    if (next === "pending" && approved.deliveryStatus) throw new Error("附件请求已发起，请先核对原消息")
+    if (next !== "pending" && approved.deliveryStatus !== "pending") throw new Error("附件投递状态已变更")
+    const receipt = { ...approved, deliveryStatus: next }
+    transition(phase, receipt)
+    approved = receipt
+  }
   return { owner: {
     recovered,
+    dispatching() { recordDelivery("pending") },
+    confirmed() { recordDelivery("confirmed") },
+    deliveryRejected() { recordDelivery("rejected") },
     beginHook() {
       if (!matchesSubmissionScope(sourceScope, currentSubmissionScope(threadId)))
         throw new Error("图片消息所属工作区或会话已变更")
@@ -604,8 +708,14 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
         return
       }
       if (phase !== "reserved") throw new Error("图片消息所属会话已变更")
-      for (const image of images) assertImageInputOwner(threadId, image.id, userMessageId)
-      const receipt = { submissionId: userMessageId, preparedText, images }
+      if (delivery?.mode === "text" && images.length) throw new Error("文字投递禁止发送图片")
+      if (delivery?.mode === "images" && (images.length !== chatImages.length ||
+          images.some((image, i) => image.id !== chatImages[i].id || image.slot !== chatImages[i].slot)))
+        throw new Error("已确认的图片范围不完整，请编辑后重新发送")
+      for (const image of delivery ? chatImages : images) assertImageInputOwner(threadId, image.id, userMessageId)
+      const receipt: ChatImageReceipt = { submissionId: userMessageId, preparedText, images,
+        ...(delivery ? { previewImages: chatImages.map(({ id, filename, slot, group, parentAttachmentId, figureIndex }) =>
+          ({ id, filename, slot, group, parentAttachmentId, figureIndex })), attachmentDelivery: delivery } : {}) }
       db.run("SAVEPOINT accept_chat_image_submission")
       try {
         transition("accepted", receipt)
@@ -673,27 +783,70 @@ export function chatImageHistoryProjection(threadId: string, messageId: string):
   return record && approvedHistory(record, currentSubmissionScope(threadId))
 }
 
+type ChatImageHistoryReceipt = Omit<ChatImageReceipt, "deliveryStatus"> & {
+  deliveryStatus?: ChatImageReceipt["deliveryStatus"] | "not-attempted"
+}
+
 export function getChatImageHistoryProjections(threadId: string, ids: readonly string[]) {
-  const results = new Map<string, ChatImageReceipt | null>()
+  const results = new Map<string, ChatImageHistoryReceipt | null>()
   if (!ids.length) return results
   const rows = getDb().exec(`SELECT message_id, images_json FROM chat_image_messages
     WHERE thread_id=? AND message_id IN (SELECT value FROM json_each(?))`, [threadId, JSON.stringify(ids)])[0]?.values ?? []
   const current = rows.length ? currentSubmissionScope(threadId) : undefined
   for (const [id, json] of rows) {
-    results.set(String(id), approvedHistory(parseStoredReceipt(json), current))
+    const record = parseStoredReceipt(json)
+    const receipt = approvedHistory(record, current)
+    const key = imageSubmissionKey(threadId, receipt?.submissionId ?? String(id))
+    const notAttempted = receipt?.attachmentDelivery && !receipt.deliveryStatus && record.phase !== "awaiting" &&
+      !pendingImageSubmissions.has(key) && !continuingImageSubmissions.has(key)
+    results.set(String(id), notAttempted ? { ...receipt, deliveryStatus: "not-attempted" } : receipt)
   }
   return results
+}
+
+/** Submission IDs survive the renderer replacing an optimistic display message ID. */
+export function chatImageSubmissionReceipt(threadId: string, submissionId: string): ChatImageReceipt | undefined {
+  const record = storedImageSubmission(threadId, submissionId, true)
+  return (record && approvedHistory(record, currentSubmissionScope(threadId))) ?? undefined
 }
 
 export function boundChatImageReceipt(threadId: string, messageId: string): ChatImageReceipt | undefined {
   return chatImageHistoryProjection(threadId, messageId) ?? undefined
 }
 
+/** Preview ownership survives rejected/ambiguous submissions. Only confirmed input enters later model history. */
+export function getUnconfirmedDesktopAttachmentMessageIds(threadId: string, messageIds: readonly string[],
+  activeMessageId?: string): Set<string> {
+  const blocked = new Set<string>()
+  if (!messageIds.length) return blocked
+  const requested = new Set(messageIds)
+  const rows = getDb().exec(`WITH wanted(id) AS (SELECT value FROM json_each(?))
+    SELECT message_id, request_digest, images_json FROM chat_image_messages
+    WHERE thread_id=? AND (message_id IN (SELECT id FROM wanted)
+      OR json_extract(images_json,'$.submissionId') IN (SELECT id FROM wanted))
+    AND (request_digest LIKE 'v4:%' OR request_digest LIKE 'omitted:%'
+      OR json_type(images_json,'$.attachmentDelivery')='object')`,
+    [JSON.stringify([...requested]), threadId])[0]?.values ?? []
+  const current = rows.length ? currentSubmissionScope(threadId) : undefined
+  for (const [id, , json] of rows) {
+    const { receipt, phase, scope } = parseStoredReceipt(json)
+    if (receipt.source === "bot") continue
+    const aliases = [String(id), ...(receipt.submissionId ? [receipt.submissionId] : [])]
+    const active = activeMessageId !== undefined && aliases.includes(activeMessageId)
+    if (matchesSubmissionScope(scope, current) && (receipt.deliveryStatus === "confirmed" ||
+        (active && receipt.deliveryStatus !== "rejected" && ["accepted", "awaiting", "running"].includes(phase ?? "")))) continue
+    for (const alias of aliases) if (requested.has(alias)) blocked.add(alias)
+  }
+  return blocked
+}
+
 /** A stale checkpoint declaration does not require an image-capable model. */
-export async function hasReadableDesktopChatImages(threadId: string, messageIds: readonly string[]): Promise<boolean> {
+export async function hasReadableDesktopChatImages(threadId: string, messageIds: readonly string[], activeMessageId?: string): Promise<boolean> {
   if (!messageIds.length) return false
   const root = scope(threadId)
+  const blocked = getUnconfirmedDesktopAttachmentMessageIds(threadId, messageIds, activeMessageId)
   for (const messageId of messageIds) {
+    if (blocked.has(messageId)) continue
     const receipt = boundChatImageReceipt(threadId, messageId)
     if (!receipt || receipt.source === "bot") continue
     for (const ref of receipt.images) {
@@ -735,20 +888,38 @@ export async function copyBoundChatImages(source: string, target: string, messag
     getDb().run("INSERT OR IGNORE INTO chat_image_messages VALUES (?, ?, ?, ?)", [target, messageId, digest, json])
     return
   }
-  const refs = receipt.images
+  const refs = receipt.previewImages ?? receipt.images
   if (refs.some(ref => !validId.test(ref.id))) throw new Error("图片引用无效")
+  const assertSource = captureMessageImageHistory(source, undefined, () => {}).assertCurrent
+  const assertTarget = captureOrdinaryImageDraft(target, undefined, () => {}).assertCurrent
   const root = scope(target)
-  const sourceRoot = scope(source)
   // A startup sweep may run between the first copy and committing the fork's receipt.
   const release = refs.map(ref => holdImageFile(target, root, ref.id))
   try {
     if (refs.length) await mkdir(root, { recursive: true, mode: 0o700 })
     for (const ref of refs) {
-      await copyFile(join(sourceRoot, ref.id + ".webp"), join(root, ref.id + ".webp"))
+      const data = await readStagedImage(source, ref.id)
+      assertSource()
+      assertTarget()
+      if (!(await lstat(root)).isDirectory() || !(await lstat(dirname(root))).isDirectory())
+        throw new Error("分叉图片目录已变更")
+      const temporary = join(root, randomUUID() + ".tmp")
+      const handle = await open(temporary, "wx", 0o600)
+      try {
+        try { await handle.writeFile(data) } finally { await handle.close() }
+        assertSource()
+        assertTarget()
+        await rename(temporary, join(root, ref.id + ".webp"))
+      } finally { await rm(temporary, { force: true }) }
     }
-    if (scope(target) !== root || scope(source) !== sourceRoot) throw new Error("分叉会话已变更")
-    writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, refs]), {
-      preparedText: receipt.preparedText, images: refs
+    assertSource()
+    assertTarget()
+    if (JSON.stringify(receipt) !== JSON.stringify(chatImageHistoryProjection(source, messageId))) throw new Error("分叉消息已变更")
+    writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, refs, receipt.attachmentDelivery]), {
+      preparedText: receipt.preparedText, images: receipt.images,
+      ...(receipt.attachmentDelivery ? { previewImages: refs, attachmentDelivery: receipt.attachmentDelivery,
+        deliveryStatus: receipt.deliveryStatus } : {}),
+      scope: currentSubmissionScope(target)
     })
   } finally {
     await Promise.all(release.map(finish => finish()))

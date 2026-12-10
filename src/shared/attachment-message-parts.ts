@@ -1,6 +1,8 @@
 import type { FileAttachment, SubmittedChatImage } from "./file-attachment"
 import { submittedAttachmentImages, MAX_CHAT_IMAGE_REFERENCES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "./file-attachment"
 
+import { declaredAttachmentClosingStart } from "./user-attachment-display"
+
 const escXml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 
@@ -16,11 +18,12 @@ export function chatAttachmentBudgetError(message: string, images: number | read
   const markers = new Set(typeof images === "number" ? [] : images.map(image => "\n" + chatImageMarker(image)))
   let files = typeof images === "number" ? images : images.length
   let chars = 0
-  const opener = /<attachment filename="[^"]*"(?: input_id="[^"]*")?(?: path="[^"]*")? type="[^"]*" size="\d+"(?: truncated="true")?>\n/g
+  const opener = /<attachment filename="[^"]*"(?: input_id="[^"]*")?(?: path="[^"]*")? type="[^"]*" size="\d+"(?: truncated="true")?(?: body_chars="\d+")?>\n/g
   const closing = "\n</attachment>"
   let match = opener.exec(message)
   while (match) {
-    const end = message.indexOf(closing, opener.lastIndex)
+    const declared = declaredAttachmentClosingStart(message, opener.lastIndex - 2, match[0].slice(0, -2))
+    const end = declared === undefined || declared < 0 ? message.indexOf(closing, opener.lastIndex) : declared - 1
     if (end < 0) break
     files++
     let content = message.slice(opener.lastIndex, end)
@@ -40,7 +43,7 @@ export function chatAttachmentBudgetError(message: string, images: number | read
 }
 
 /** Extracted from the original composer; queued, private and group sends share the same wire format. */
-export function buildAttachmentMessageParts(attachments: readonly FileAttachment[], forBot = false): {
+export function buildAttachmentMessageParts(attachments: readonly FileAttachment[], forBot = false, preserveLiteralXml?: boolean): {
   attachmentModelBlocks: string
   attachmentDisplayPrefix: string
 } {
@@ -57,8 +60,11 @@ export function buildAttachmentMessageParts(attachments: readonly FileAttachment
         const pathAttr = !originalUnavailable && att.filePath ? ` path="${escXml(att.filePath)}"` : ""
         const inputAttr = att.botInputId ? ` input_id="${escXml(att.botInputId)}"` : ""
         const notice = originalUnavailable ? "Only extracted text is available. The original file version was not retained.\n\n" : ""
-        const safeContent = att.content.replace(/<\/attachment>/gi, "< /attachment>")
-        return `\n\n<attachment filename="${escXml(att.filename)}"${inputAttr}${pathAttr} type="${att.mimeType}" size="${att.size}"${truncAttr}>\n${notice}${safeContent}${imageBlocks}\n</attachment>`
+        // Retained legacy Bot inputs authenticate the exact bytes produced before source tracking.
+        const literalXml = (preserveLiteralXml ?? (att.textSource !== undefined && !att.legacyBotEnvelope)) && /<\/attachment>/i.test(att.content)
+        const body = notice + (literalXml ? att.content : att.content.replace(/<\/attachment>/gi, "< /attachment>")) + imageBlocks
+        const length = literalXml ? ` body_chars="${body.length}"` : ""
+        return `\n\n<attachment filename="${escXml(att.filename)}"${inputAttr}${pathAttr} type="${att.mimeType}" size="${att.size}"${truncAttr}${length}>\n${body}\n</attachment>`
       })
       .join(""),
     attachmentDisplayPrefix: attachments.map((att) => `📎 ${att.filename}`).join("\n")

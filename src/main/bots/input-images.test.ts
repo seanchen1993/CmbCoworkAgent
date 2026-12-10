@@ -13,6 +13,7 @@ import { BotStore } from "./store"
 import { MAX_CHAT_IMAGE_REFERENCES, attachmentFallbackText } from "../../shared/file-attachment"
 import { botBoundImageIds, isBotImageInput, prepareBotInputImages } from "./input-images"
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
+import { recoverBotTextSource } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
 
@@ -75,12 +76,13 @@ it("freezes group images by source group, request and selected member", () => {
     const a = store.create({ ...def, name: "A" }), b = store.create({ ...def, name: "B" })
     const group = store.saveGroup({ name: "Review", memberIds: [a.id, b.id] })
     const other = store.saveGroup({ name: "Other", memberIds: [b.id] })
-    const first = store.retainGroupImage(group.id, png, "/host-snapshot")
+    const privatePng = { ...png, filePath: "" }
+    const first = store.retainGroupImage(group.id, privatePng, "/host-snapshot")
     const second = store.retainGroupImage(other.id, png, "/other-snapshot")
     const text = buildAttachmentMessageParts([first]).attachmentModelBlocks.trim()
     const req = { groupId: group.id, requestId: "review-image", text, targetBotIds: [a.id],
       inputImageIds: [first.botInputId!] }
-    const doc = store.retainGroupImage(group.id, { ...png, filename: "report.docx",
+    const doc = store.retainGroupImage(group.id, { ...privatePng, filename: "report.docx",
       mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       embeddedImageCount: MAX_CHAT_IMAGE_REFERENCES }, "/group-doc")
     const overBudget = buildAttachmentMessageParts([first, doc], true).attachmentModelBlocks
@@ -274,6 +276,40 @@ vi.mock("../file-attachment-parser/client", () => ({
     cancelLatest: () => undefined
   })
 }))
+
+it.each(["legacy.docx", "literal.html"])("recovers author offsets without changing the immutable legacy receipt for %s", async filename => {
+  const root = await mkdtemp(join(tmpdir(), "bot-legacy-text-source-"))
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  try {
+    const bytes = filename === "legacy.docx" ? visualDocx([Buffer.from("img")]) :
+      Buffer.from("<p>first</p><p>&lt;/attachment&gt;</p><p>last</p>")
+    const digest = createHash("sha256").update(bytes).digest("hex")
+    const dir = join(root, ".bot-deliveries", digest)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, filename)
+    await writeFile(path, bytes)
+    const parsed = await parseFileBytes(filename, Uint8Array.from(bytes).buffer)
+    if (filename === "literal.html") expect(parsed.content).toContain("</attachment>")
+    const reference = `Original file retained in your workspace: ${JSON.stringify(filename)}.\n\n`
+    const store = new BotStore(db), bot = store.create({ name: "Legacy", modelRef: null, color: "#112233", instructions: "" })
+    const file = store.retainInputFile(bot.id, { ...parsed, textSource: undefined, filePath: filename,
+      content: reference + parsed.content }, path)
+    const [receipt] = store.inputFiles(bot.id, [file.botInputId!])
+    const recovered = await recoverBotTextSource(receipt)
+    expect(parsed.textSource?.firstAuthorOffset).toEqual(expect.any(Number))
+    expect(recovered).toEqual({ firstAuthorOffset: parsed.textSource!.firstAuthorOffset! + reference.length })
+    store.rememberAttachmentTextSource(receipt, recovered!, false)
+    const restored = store.inputFiles(bot.id, [receipt.id])[0]
+    expect(restored.attachment?.textSource).toEqual(recovered)
+    expect(inputAttachmentHash(restored.attachment!)).toBe(receipt.blockHash)
+    expect(buildAttachmentMessageParts([restored.attachment!], true)).toEqual(buildAttachmentMessageParts([file], true))
+    await writeFile(path, "different")
+    await expect(recoverBotTextSource(receipt)).rejects.toThrow("已变化")
+  } finally {
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 it("extracts ordered pixels from the authorized immutable Word version and binds their resume identities", async () => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))

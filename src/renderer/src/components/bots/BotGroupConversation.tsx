@@ -1,4 +1,7 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
+import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
+import { confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { AttachmentImagePreview, type DraftFigureReader } from "@/components/chat/AttachmentImagePreview"
 import { BotGroupMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
@@ -183,7 +186,8 @@ export function BotGroupConversation({
   }, [exchange])
   const [older, setOlder] = useState(true)
   const refreshRef = useRef<() => void>(() => {})
-  const members = bots.filter((bot) => group.memberIds.includes(bot.id))
+  const retryingDeliveries = useRef(new Set<string>())
+  const members = useMemo(() => bots.filter(bot => group.memberIds.includes(bot.id)), [bots, group.memberIds])
   const attachmentBotId = members.find(bot => !bot.archived && !bot.deleting)?.id
   const readAttachmentImages = useCallback<DraftFigureReader>(async (file, query) => {
     if (!attachmentBotId || !file.botInputId) return []
@@ -325,7 +329,7 @@ export function BotGroupConversation({
               const loaded = new Set(previous.messages.map((item) => item.id))
               return mergeGroupHistory(previous, [
                 ...result.page,
-                ...result.questions.filter((item) => loaded.has(item.id))
+                ...result.updates.filter((item) => loaded.has(item.id))
               ])
             })
             setError(null)
@@ -458,7 +462,8 @@ export function BotGroupConversation({
     cancelSearchReveal()
     scrollAfterOrdinal.current = messages.at(-1)?.ordinal ?? 0
     if (anchorRef.current) returnToLatest()
-    await sendGroupDraft(client, group)
+    await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients,
+      id => members.find(bot => bot.id === id)?.name ?? id))
     if (!mounted.current) return
     if (useBotGroupDrafts.getState().drafts[draftKey]?.error) scrollAfterOrdinal.current = null
     refreshRef.current()
@@ -809,7 +814,25 @@ export function BotGroupConversation({
                                     </span>
                                   </button>
                                 )}
-                                {item.hasInputImages && client.previewFigures && (
+                                {item.attachmentDeliveries?.map(delivery =>
+                                  <div key={delivery.botId} className="text-xs text-muted-foreground">
+                                    {bots.find(bot => bot.id === delivery.botId)?.name ?? delivery.botId} · {describeDelivery(delivery.scope)} · {
+                                      { pending: "待派发", running: "执行中", succeeded: "已确认", failed: "明确失败", unknown: "结果待核对" }[delivery.status]}
+                                    {delivery.attempt > 1 && ` · 第 ${delivery.attempt} 次尝试`}
+                                    {delivery.status === "failed" && members.some(member => member.id === delivery.botId &&
+                                      !member.archived && !member.deleting) && <button type="button" className="ml-2 underline"
+                                      onClick={async () => {
+                                        const key = JSON.stringify([group.id, item.id, delivery.botId, delivery.attempt])
+                                        if (retryingDeliveries.current.has(key)) return
+                                        retryingDeliveries.current.add(key)
+                                        try {
+                                          await client.retryGroupAttachment(group.id, item.id, delivery.botId, delivery.attempt)
+                                          refreshRef.current()
+                                        } catch (cause) { setError(botErrorMessage(cause)) }
+                                        finally { retryingDeliveries.current.delete(key) }
+                                      }}>重试此收件人</button>}
+                                  </div>)}
+                                {(item.hasInputImages || Boolean(item.attachmentDeliveries?.length)) && client.previewFigures && (
                                   <MessageImageGallery
                                     sourceKey={JSON.stringify([client.hostId, group.id, item.id])}
                                     read={query => client.previewFigures!({ kind: "group-message", groupId: group.id, messageId: item.id }, query)}
@@ -964,6 +987,7 @@ export function BotGroupConversation({
               </div>
             )}
             <GroupComposer
+              client={client}
               draftKey={draftKey}
               group={group}
               members={members}
@@ -1047,6 +1071,7 @@ const GroupMessageMarkdown = memo(function GroupMessageMarkdown({
 // Keep keystroke updates local: subscribing the timeline to drafts also rerenders
 // every visible message and forces the virtual list to measure its layout.
 function GroupComposer({
+  client,
   draftKey,
   group,
   members,
@@ -1060,6 +1085,7 @@ function GroupComposer({
   jumpToReply,
   hasQuestions
 }: {
+  client: BotClient
   draftKey: string
   group: BotGroup
   members: BotDefinition[]
@@ -1082,6 +1108,17 @@ function GroupComposer({
   })
   const retrying = hasUnchangedGroupRequest(draft)
   const targets = mentioned.ids
+  const check = useCallback((allowTextOnly: boolean) => {
+    const recipient = groupMessageRecipients(draft.mentions, group.memberIds, {
+      targets: draft.targets, replyAuthorId: draft.replyTo?.authorBotId
+    })
+    if (recipient.error) return Promise.reject(new Error(recipient.error))
+    const leading = draft.text.length - draft.text.trimStart().length
+    return client.preflightAttachments({ groupId: group.id, userText: draft.text.trim(), allowTextOnly,
+      inputIds: draft.attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
+      targetBotIds: recipient.ids, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading }))
+    })
+  }, [client, group, draft, members])
   return (
     <form
       className="bot-group-composer"
@@ -1146,6 +1183,8 @@ function GroupComposer({
           </button>
         </div>
       )}
+      {!retrying && draft.attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice check={check}
+        name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       {draft.attachments.length > 0 && (
         <div className="flex flex-wrap gap-2 pb-2">
           {draft.attachments.map((file) => (

@@ -383,7 +383,7 @@ export function createBotWorkTools(
           }
           signal.throwIfAborted()
           if (schedule) {
-            if (inputFileIds.length || contextMessageIds.length)
+            if (inputFileIds.length || contextMessageIds.length || (admitted.origin.kind === "user" && admitted.origin.attachmentDelivery))
               throw new Error("定时执行需要可重复读取的输入，请提供工作目录中的文件或长期有效的链接。尚未保存日程。")
             const { afterSeconds, ...timing } = schedule
             if (afterSeconds !== undefined && (timing.frequency !== "once" || timing.runAt !== undefined ||

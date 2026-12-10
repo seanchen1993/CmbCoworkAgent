@@ -1,5 +1,6 @@
 import { parseSkillUseBlock } from "@/features/slash-commands/skill-marker"
 import { stripBuiltinBrowserPrompt } from "@/features/builtin-browser/chat-integration"
+import { maskFramedAttachmentBodies } from "../../../../shared/user-attachment-display"
 import { readBtwReferences } from "../../../../shared/btw-references"
 import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import type { Message } from "@/types"
@@ -304,7 +305,7 @@ function getMessageText(content: Message["content"]): string {
 }
 
 function getQuestionPreview(content: Message["content"], sideComposer: boolean): string {
-  let body = getMessageText(content)
+  let body = maskFramedAttachmentBodies(getMessageText(content))
   if (sideComposer && typeof content === "string") {
     const visible = stripBuiltinBrowserPrompt(parseSkillUseBlock(body)?.rest ?? body)
     const parsed = readBtwReferences(visible)

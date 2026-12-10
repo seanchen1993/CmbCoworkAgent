@@ -100,6 +100,8 @@ export interface CompletedToolReplayObservation {
 export interface CheckpointAuthorityTranscriptMessage {
   id: string
   hasChatImages?: true
+  attachmentDelivery?: import("./attachment-delivery").AttachmentDeliveryScope
+  attachmentDeliveryStatus?: "pending" | "confirmed" | "rejected" | "not-attempted"
   historical_tool_replay_id?: string
   legacy_checkpoint_replay_of?: string
   provider_source_id?: string
@@ -263,6 +265,8 @@ export function mergeCheckpointAuthorityTranscriptMessage<
     ...base,
     ...(base.role === "user" && incoming.role === "user" && base.id === incoming.id &&
       incoming.hasChatImages ? { hasChatImages: true } : {}),
+    ...(base.role === "user" && incoming.role === "user" && base.id === incoming.id && incoming.attachmentDelivery
+      ? { attachmentDelivery: incoming.attachmentDelivery, attachmentDeliveryStatus: incoming.attachmentDeliveryStatus } : {}),
     ...(reasoning ? { reasoning } : {}),
     content: checkpointClearsToolCallContent
       ? base.content

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
-import { copyFile } from "node:fs/promises"
+import { rename } from "node:fs/promises"
 import { promises as nativeFs } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -32,11 +32,13 @@ import {
   copyBoundChatImages,
   captureDesktopImageAccess,
   getChatImageHistoryProjections,
+  getUnconfirmedDesktopAttachmentMessageIds,
   getChatImageSize,
   getChatImageSubmissionStatus,
   hasReadableDesktopChatImages,
   settleContinuedChatImageSubmission,
   trackContinuedChatImageSubmission,
+  continuedChatAttachmentDelivery,
   discardChatDraftImage,
   pinQueuedChatImages,
   readChatImage,
@@ -55,7 +57,7 @@ vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>()
   return {
     ...fs,
-    copyFile: vi.fn(fs.copyFile),
+    rename: vi.fn(fs.rename),
     async lstat(...args: Parameters<typeof fs.lstat>) {
       const info = await fs.lstat(...args)
       if (state.linkedLeaf && String(args[0]).endsWith(state.linkedLeaf))
@@ -110,6 +112,306 @@ describe("chat image input", () => {
     if (!first || !("owner" in first)) throw new Error("missing original claim")
     return { input, owner: first.owner }
   }
+
+  it.each([
+    { name: "ordinary", metadata: {}, count: 20 },
+    { name: "project-chat", metadata: { harnessProjectSession: { projectId: "p", kind: "chat" } }, count: 1 },
+    { name: "project-feature", metadata: { harnessFeature: { projectId: "p", slug: "feature" } }, count: 1 }
+  ])("persists zero delivered pixels and authorized previews through replay and fork ($name)", async ({ name, metadata, count }) => {
+    const { preflightOrdinaryAttachmentDelivery, verifyOrdinaryAttachmentDispatch } = await import("./ordinary-attachment-delivery")
+    const { captureOrdinaryImageDraft, captureMessageImageHistory, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const { submittedAttachmentImages } = await import("../shared/file-attachment")
+    const candidates = await import("./models/image-candidates")
+    const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint")
+      .mockReturnValue({ modelId: "custom:plain", capability: "text" })
+    const threadId = "a2-" + name, fork = threadId + "-fork", messageId = crypto.randomUUID()
+    db.createThread(threadId, metadata)
+    db.createThread(fork, metadata)
+    const assertSender = () => {}
+    try {
+      const scope = captureOrdinaryImageDraft(threadId, null, assertSender)
+      const pixels = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer()
+      const file = await stageOrdinaryDocument(threadId, {
+        filename: "report.docx", filePath: "", content: "正文 【图 1】", textSource: { firstAuthorOffset: 0 },
+        size: pixels.length * count, mimeType: "application/test", truncated: false, embeddedImageCount: count,
+        documentImages: Array.from({ length: count }, (_, i) => ({ index: i, sourceIndex: i,
+          extension: ".png", bytes: Uint8Array.from(pixels).buffer }))
+      }, scope)
+      const inputs = { files: [file], userText: "", allowTextOnly: false }
+      const preflight = { ...inputs, threadId, workspacePath: null, modelId: "custom:plain" }
+      const checked = await preflightOrdinaryAttachmentDelivery(preflight, assertSender)
+      const { textAttachmentBlocks, fileSummaries, ...attachmentDelivery } = checked
+      expect(fileSummaries).toEqual([expect.objectContaining({ filename: "report.docx", imageCount: count })])
+      expect(attachmentDelivery).toMatchObject({ mode: "text", omittedImages: count })
+      expect(textAttachmentBlocks).toContain("正文 【图 1】")
+      expect(textAttachmentBlocks).not.toContain('media="image"')
+      await expect(preflightOrdinaryAttachmentDelivery({ ...preflight, files: [{ ...file,
+        content: "替换正文" }] }, assertSender)).rejects.toThrow()
+      await expect(preflightOrdinaryAttachmentDelivery({ ...preflight, threadId: fork }, assertSender)).rejects.toThrow()
+      const chatImages = submittedAttachmentImages([file])
+      const request = { threadId, userMessageId: messageId, modelId: checked.modelId, message: textAttachmentBlocks!,
+        chatImages, attachmentInputs: inputs, attachmentDelivery }
+      await expect(verifyOrdinaryAttachmentDispatch({ ...request, attachmentInputs: { ...inputs, userText: "正文" } },
+        undefined, assertSender)).rejects.toThrow()
+      await expect(verifyOrdinaryAttachmentDispatch({ ...request, chatImages: [] }, undefined, assertSender)).rejects.toThrow()
+      pinQueuedChatImages(threadId, null, messageId, chatImages.map(x => x.id))
+      for (const ref of chatImages) await discardChatDraftImage(threadId, null, ref.id)
+      const admission = beginChatImageSubmission(request)
+      if (!admission || !("owner" in admission)) throw new Error("missing claim")
+      const authorize = await verifyOrdinaryAttachmentDispatch(request, undefined, assertSender)
+      authorize!()
+      admission.owner.accept(request.message, [])
+      admission.owner.start()
+      const bodies: string[] = []
+      const server = createServer(async (request, response) => {
+        let body = ""
+        for await (const chunk of request) body += chunk.toString()
+        bodies.push(body)
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify({ model: "sample", choices: [
+          { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }
+        ] }))
+      })
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      try {
+        const address = server.address()
+        if (!address || typeof address === "string") throw new Error("unexpected loopback address")
+        const { getModelInstance } = await import("./agent/runtime")
+        const model = getModelInstance({ id: "plain", model: "sample", apiKey: "fixture",
+          baseUrl: "http://127.0.0.1:" + address.port + "/v1", inputModalities: ["text"] }, undefined, 2,
+        "agent", undefined, assertSender, { mode: "text", attempt: () => {
+          admission.owner.dispatching()
+          expect(boundChatImageReceipt(threadId, messageId)?.deliveryStatus).toBe("pending")
+          expect(() => admission.owner.dispatching()).toThrow()
+        }, confirmed: admission.owner.confirmed })
+        await model.invoke(await materializeChatImages(threadId,
+          [new HumanMessage({ id: messageId, content: request.message })], "desktop", { textOnly: true }))
+        expect(bodies).toHaveLength(1)
+        expect(bodies[0]).toContain("正文 【图 1】")
+        expect(bodies[0]).toContain(count + " 张图片未发送")
+        expect(bodies[0]).not.toMatch(/image_url|data:image|media=\\"image/)
+      } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
+      // Simulate losing the final acknowledgement after confirmed HTTP and before the graph reports success.
+      if (name !== "ordinary") admission.owner.finish("success")
+      admission.owner.release()
+      if (name === "ordinary") {
+        await db.closeDatabase()
+        await db.initializeDatabase()
+      }
+      await sweepChatImageStorage()
+      expect(getChatImageSubmissionStatus(threadId, messageId)).toBe("succeeded")
+      expect(continuedChatAttachmentDelivery(threadId, messageId)).toEqual({ attachmentDelivery,
+        attachmentDeliveryPreviouslyConfirmed: true })
+      expect(boundChatImages(threadId, messageId)).toEqual([])
+      expect(await hasReadableDesktopChatImages(threadId, [messageId])).toBe(false)
+      const replay = beginChatImageSubmission(request)
+      expect(replay && "replay" in replay).toBe(true)
+      expect(() => beginChatImageSubmission({ ...request, attachmentDelivery: { ...attachmentDelivery, mode: "images" } })).toThrow()
+      expect(() => beginChatImageSubmission({ ...request, attachmentInputs: undefined, attachmentDelivery: undefined })).toThrow()
+      const preview = captureMessageImageHistory(threadId, null, assertSender)
+      const manifest = await previewMessageFigures(threadId, messageId, { kind: "manifest" }, preview.assertCurrent)
+      expect(manifest).toHaveLength(count)
+      expect(manifest.every(ref => ref.available)).toBe(true)
+      expect(await previewMessageFigures(threadId, messageId, { kind: "thumbnail", ids: [manifest[0].id] },
+        preview.assertCurrent)).toEqual([expect.objectContaining({ url: expect.stringMatching(/^data:image/) })])
+      await copyBoundChatImages(threadId, fork, messageId)
+      db.deleteThread(threadId)
+      await sweepChatImageStorage()
+      await expect(previewMessageFigures(threadId, messageId, { kind: "manifest" }, preview.assertCurrent)).rejects.toThrow()
+      expect((await previewMessageFigures(fork, messageId, { kind: "manifest" }, assertSender)).every(ref => ref.available)).toBe(true)
+      expect(boundChatImageReceipt(fork, messageId)).toMatchObject({ attachmentDelivery, images: [], deliveryStatus: "confirmed" })
+    } finally {
+      endpoint.mockRestore()
+      db.deleteThread(threadId)
+      db.deleteThread(fork)
+    }
+  }, 90_000)
+
+  it("restores legacy source evidence only from matching authorized workspace bytes", async () => {
+    const { parseFileBytes } = await import("./file-parser")
+    const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
+    const { preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const candidates = await import("./models/image-candidates")
+    const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint").mockReturnValue({ modelId: "custom:plain", capability: "text" })
+    const parser = vi.spyOn(getFileAttachmentParserClient(), "parse").mockImplementation(async (source, maxLength) =>
+      parseFileBytes(source.fileName, source.bytes, maxLength, false, source.allowHtmlSource))
+    const threadId = "legacy-evidence", workspace = join(directory, "workspace")
+    await nativeFs.mkdir(workspace)
+    db.createThread(threadId, { workspacePath: workspace })
+    try {
+      const pixels = await sharp({ create: { width: 2, height: 2, channels: 3, background: "cyan" } }).png().toBuffer()
+      const html = Buffer.from('<img src="data:image/png;base64,' + pixels.toString("base64") + '"><figcaption>原图注</figcaption>')
+      const filePath = join(workspace, "figure.html")
+      await nativeFs.writeFile(filePath, html)
+      const parsed = await parseFileBytes("figure.html", Uint8Array.from(html).buffer, undefined, true)
+      const file = await stageOrdinaryDocument(threadId, { ...parsed, filePath },
+        captureOrdinaryImageDraft(threadId, workspace, () => {}))
+      const legacy = { ...file, textSource: undefined, sourceSeal: undefined }
+      const request = { threadId, workspacePath: workspace, modelId: "custom:plain", files: [legacy], userText: "", allowTextOnly: false }
+      expect((await preflightOrdinaryAttachmentDelivery(request, () => {})).textAttachmentBlocks).toContain("原图注")
+      expect(parser).toHaveBeenCalledTimes(1)
+      await expect(preflightOrdinaryAttachmentDelivery({ ...request, files: [{ ...legacy, filePath: join(directory, "figure.html") }] },
+        () => {})).rejects.toThrow("重新选择")
+      expect(parser).toHaveBeenCalledTimes(1)
+      await nativeFs.writeFile(filePath, Buffer.from(html.toString().replace("原图注", "新图注")))
+      await expect(preflightOrdinaryAttachmentDelivery(request, () => {})).rejects.toThrow("重新选择")
+      expect(parser).toHaveBeenCalledTimes(2)
+    } finally {
+      parser.mockRestore()
+      endpoint.mockRestore()
+      db.deleteThread(threadId)
+    }
+  }, 30_000)
+
+  it.each(["unknown", "rejected"] as const)("retains a distinct provider result after %s and refuses replay", result => {
+    const file = { filename: "report.png", content: "", filePath: "", mimeType: "image/webp",
+      size: 10, truncated: false, image: { ...request.chatImages[0], width: 1, height: 1 } }
+    const input = { ...request, userMessageId: crypto.randomUUID(), attachmentInputs: {
+      files: [file], userText: "question", allowTextOnly: true }, attachmentDelivery: {
+      version: 1 as const, mode: "text" as const, modelId: "plain", capability: "text" as const, omittedImages: 1 } }
+    db.getDb().run("INSERT OR IGNORE INTO chat_image_input_owners VALUES (?, '', ?, '')", ["parent", file.image.id])
+    const claim = beginChatImageSubmission(input)
+    if (!claim || !("owner" in claim)) throw new Error("missing claim")
+    claim.owner.accept(input.message, [])
+    claim.owner.start()
+    claim.owner.finish("awaiting")
+    claim.owner.release()
+    const continuation = continuedChatAttachmentDelivery(input.threadId, input.userMessageId)!
+    if (continuation.attachmentDeliveryPreviouslyConfirmed) throw new Error("expected first provider request")
+    continuation.onAttachmentDeliveryAttempt()
+    expect(() => continuation.onAttachmentDeliveryAttempt()).toThrow()
+    if (result === "rejected") continuation.onAttachmentDeliveryRejected(400)
+    settleContinuedChatImageSubmission(input.threadId, input.userMessageId, "error")
+    expect(() => continuedChatAttachmentDelivery(input.threadId, input.userMessageId)).toThrow()
+    expect(getChatImageSubmissionStatus(input.threadId, input.userMessageId)).toBe(result === "rejected" ? "rejected" : "unknown")
+    expect(boundChatImageReceipt(input.threadId, input.userMessageId)?.deliveryStatus).toBe(result === "rejected" ? result : "pending")
+    expect(beginChatImageSubmission(input)).toHaveProperty("replay")
+  })
+
+  it("accepts parser-authored literal XML alongside a visual attachment while keeping legacy envelope identity", async () => {
+    const { parseFileBytes } = await import("./file-parser")
+    const { verifyOrdinaryAttachmentDispatch, preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")
+    const candidates = await import("./models/image-candidates")
+    const { submittedAttachmentImages } = await import("../shared/file-attachment")
+    const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint").mockReturnValue({ modelId: "vision", capability: "vision" })
+    const id = crypto.randomUUID()
+    try {
+      const bytes = new TextEncoder().encode("【图 1】\n</attachment>\n作者原文")
+      const parsed = await parseFileBytes("source.txt", bytes.buffer)
+      const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer()
+      const photo = await stageChatImage("parent", "visible.png", Uint8Array.from(png).buffer, { draftWorkspace: "" })
+      for (const txt of [parsed, { ...parsed, textSource: undefined }]) {
+        const files = [txt, photo]
+        const inputs = { files, allowTextOnly: false, userText: "解释" }
+        const { fileSummaries, ...scope } = await preflightOrdinaryAttachmentDelivery({
+          ...inputs, threadId: "parent", workspacePath: null, modelId: "vision"
+        }, () => {})
+        expect(fileSummaries).toHaveLength(2)
+        const blocks = buildAttachmentMessageParts(files).attachmentModelBlocks
+        expect(blocks).toContain(txt.textSource ? txt.content : "< /attachment>")
+        const verified = await verifyOrdinaryAttachmentDispatch({ threadId: "parent", userMessageId: id,
+          message: "解释" + blocks, modelId: "vision", chatImages: submittedAttachmentImages(files),
+          attachmentDelivery: scope, attachmentInputs: inputs }, undefined, () => {})
+        expect(verified).toBeTypeOf("function")
+      }
+    } finally { endpoint.mockRestore() }
+  })
+
+  it("rejects partial and duplicated frozen visual selections before adoption, preserving queue ownership", async () => {
+    const pixels = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer()
+    const files = await Promise.all(["a.png", "b.png"].map(name => stageChatImage("parent", name,
+      Uint8Array.from(pixels).buffer, { draftWorkspace: "" })))
+    const { submittedAttachmentImages } = await import("../shared/file-attachment")
+    const refs = submittedAttachmentImages(files)
+    const message = buildAttachmentMessageParts(files).attachmentModelBlocks
+    const messageId = crypto.randomUUID(), ids = refs.map(ref => ref.id)
+    pinQueuedChatImages("parent", null, messageId, ids)
+    for (const id of ids) await discardChatDraftImage("parent", null, id)
+    const request = { threadId: "parent", userMessageId: messageId, message, chatImages: refs,
+      modelId: "vision", attachmentInputs: { files, userText: "", allowTextOnly: false }, attachmentDelivery: {
+        modelId: "vision", version: 1 as const, mode: "images" as const, capability: "vision" as const, omittedImages: 0 } }
+    const claim = beginChatImageSubmission(request)
+    if (!claim || !("owner" in claim)) throw new Error("missing claim")
+    claim.owner.beginHook()
+    const partial = message.replace(chatImageMarker(refs[0]), "")
+    await expect(approveChatImages("parent", message, partial, refs, messageId, true)).rejects.toThrow()
+    await expect(approveChatImages("parent", message, message + chatImageMarker(refs[1]), refs, messageId, true)).rejects.toThrow()
+    expect(await approveChatImages("parent", message, partial, refs, messageId)).toEqual([refs[1]])
+    expect(() => claim.owner.accept(partial, [refs[1]])).toThrow()
+    claim.owner.finish("error")
+    claim.owner.release()
+    expect(getChatImageSubmissionStatus("parent", messageId)).toBe("rejected")
+    expect(beginChatImageSubmission(request)).toHaveProperty("replay")
+    const fresh = crypto.randomUUID()
+    pinQueuedChatImages("parent", null, fresh, ids, messageId)
+    await unpinQueuedChatImages("parent", messageId, null)
+    expect(await approveChatImages("parent", message, message, refs, fresh, true)).toEqual(refs)
+    await unpinQueuedChatImages("parent", fresh, null)
+  })
+
+  it.each(["not-attempted", "rejected", "unknown", "confirmed"] as const)(
+    "separates provider state, history, preview and editable ownership after %s", async outcome => {
+      const threadId = "projection-" + outcome, messageId = crypto.randomUUID(), alias = crypto.randomUUID()
+      db.createThread(threadId)
+      const pixels = await sharp({ create: { width: 3, height: 2, channels: 3, background: "orange" } }).png().toBuffer()
+      const file = await stageChatImage(threadId, "plot.png", Uint8Array.from(pixels).buffer, { draftWorkspace: "" })
+      const refs = [{ slot: 0, id: file.image!.id, filename: file.filename }]
+      const request = { threadId, userMessageId: messageId, message: "source " + chatImageMarker(refs[0]), chatImages: refs,
+        modelId: "vision", attachmentInputs: { files: [file], userText: "source", allowTextOnly: false }, attachmentDelivery: {
+          modelId: "vision", version: 1 as const, mode: "images" as const, capability: "vision" as const, omittedImages: 0 } }
+      const claim = beginChatImageSubmission(request)
+      if (!claim || !("owner" in claim)) throw new Error("missing claim")
+      claim.owner.accept(request.message, refs)
+      claim.owner.start()
+      expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, [messageId])).toEqual(new Set([messageId]))
+      expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, [messageId], messageId)).toEqual(new Set())
+      if (outcome !== "not-attempted") claim.owner.dispatching()
+      if (outcome === "confirmed") claim.owner.confirmed()
+      if (outcome === "rejected") claim.owner.deliveryRejected()
+      claim.owner.finish(outcome === "confirmed" ? "awaiting" : "error")
+      claim.owner.release()
+      if (outcome === "confirmed") {
+        const release = trackContinuedChatImageSubmission(threadId, messageId)
+        if (!release) throw new Error("missing continuation lease")
+        expect(continuedChatAttachmentDelivery(threadId, messageId)).toEqual({
+          attachmentDelivery: request.attachmentDelivery, attachmentDeliveryPreviouslyConfirmed: true
+        })
+        settleContinuedChatImageSubmission(threadId, messageId, "error")
+        release()
+      }
+      db.getDb().run("UPDATE chat_image_messages SET message_id=? WHERE thread_id=? AND message_id=?", [alias, threadId, messageId])
+      const editable = outcome === "not-attempted" || outcome === "rejected"
+      expect(getChatImageSubmissionStatus(threadId, messageId)).toBe(editable ? "rejected" : outcome === "unknown" ? "unknown" : "failed")
+      expect(beginChatImageSubmission(request)).toHaveProperty("replay")
+      expect(getChatImageHistoryProjections(threadId, [alias]).get(alias)?.deliveryStatus)
+        .toBe(outcome === "unknown" ? "pending" : outcome)
+      const aliases = [alias, messageId]
+      expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, aliases)).toEqual(new Set(outcome === "confirmed" ? [] : aliases))
+      expect(await hasReadableDesktopChatImages(threadId, [alias])).toBe(outcome === "confirmed")
+      expect(await previewMessageFigures(threadId, alias, { kind: "manifest" }, () => {})).toEqual([
+        expect.objectContaining({ id: file.image!.id, available: true })])
+      const fresh = crypto.randomUUID(), repin = () => pinQueuedChatImages(threadId, null, fresh, [file.image!.id], messageId)
+      if (editable) {
+        expect(() => pinQueuedChatImages(threadId, null, fresh, [crypto.randomUUID()], messageId)).toThrow()
+        repin()
+        const edited = { ...request, userMessageId: fresh, message: "new question", modelId: "text",
+          attachmentInputs: { files: [file], userText: "new question", allowTextOnly: true },
+          attachmentDelivery: { ...request.attachmentDelivery, mode: "text" as const, modelId: "text", capability: "text" as const, omittedImages: 1 } }
+        const retry = beginChatImageSubmission(edited)
+        if (!retry || !("owner" in retry)) throw new Error("new submission was not admitted")
+        retry.owner.accept(edited.message, [])
+        retry.owner.start()
+        retry.owner.dispatching()
+        retry.owner.confirmed()
+        retry.owner.finish("success")
+        retry.owner.release()
+        expect(boundChatImageReceipt(threadId, fresh)?.previewImages).toEqual(refs)
+        expect(boundChatImages(threadId, fresh)).toEqual([])
+      } else expect(repin).toThrow()
+      db.deleteThread(threadId)
+    }
+  )
 
   it("sends and restores four images through queue, admission, receipt, preview and model planning", async () => {
     const threadId = "four-image-lifecycle"
@@ -923,8 +1225,8 @@ describe("chat image input", () => {
     const attachment = await stageChatImage("parent", "fork.png", Uint8Array.from(png).buffer)
     const refs = [{ slot: 0, filename: attachment.filename, id: attachment.image!.id }]
     bindChatImages("parent", "fork-sweep", "caption", refs, refs)
-    vi.mocked(copyFile).mockImplementationOnce(async (...args) => {
-      await nativeFs.copyFile(...args)
+    vi.mocked(rename).mockImplementationOnce(async (...args) => {
+      await nativeFs.rename(...args)
       await sweepChatImageStorage()
     })
     await copyBoundChatImages("parent", "child", "fork-sweep")
