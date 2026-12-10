@@ -37,9 +37,9 @@ export interface KnowledgeWorkspaceListItem extends KnowledgeWorkspaceState {
 
 export interface KnowledgeBaseListItem extends KnowledgeBaseStateItem {
   workspaces: KnowledgeWorkspaceListItem[]
-  /** Runtime revision after read synchronization; never persisted in the state file. */
+  /** In-memory preview revision after processing write workspace synchronization. */
   previewRevision: number
-  /** Default preview always uses the read workspace. */
+  /** Write workspace path for knowledge base previews and opening the folder. */
   localPath: string
   localValid: boolean
 }

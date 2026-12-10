@@ -629,7 +629,7 @@ async function isProtectedDirectory(
   }
 
   const dataRoot = path.resolve(getCmbCoworkAgentDataRoot())
-  if (isPathInside(resolved, dataRoot) || isPathInside(dataRoot, resolved)) {
+  if (isPathInside(resolved, dataRoot)) {
     return true
   }
 
@@ -651,8 +651,18 @@ async function isProtectedDirectory(
   if (candidateId && dataRootAncestors.some((ancestor) => sameIdentity(candidateId, ancestor))) {
     return true
   }
-  if (dataRootId && candidateAncestors.some((ancestor) => sameIdentity(dataRootId, ancestor))) {
-    return true
+  if (
+    isPathInside(dataRoot, resolved) ||
+    (dataRootId && candidateAncestors.some((ancestor) => sameIdentity(dataRootId, ancestor)))
+  ) {
+    const realDataRoot = await realpath(dataRoot).catch(() => null)
+    if (!realDataRoot) return true
+    // Only canonical descendants of the knowledge directory can be picked.
+    const knowledgeRoot = path.join(realDataRoot, "knowledge")
+    return (
+      normalizePathKey(resolved) === normalizePathKey(knowledgeRoot) ||
+      !isPathInside(knowledgeRoot, resolved)
+    )
   }
   // If dataRoot does not exist yet on disk, still block aliases of dataRoot itself
   // (e.g. /System/Volumes/Data/Users/<user>/.cmbcoworkagent) by checking its parent's inode.

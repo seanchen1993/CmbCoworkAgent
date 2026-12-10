@@ -18,7 +18,10 @@ const state = vi.hoisted(() => ({
   transferRunInput: false,
   runInputs: [] as string[]
 }))
-vi.mock("../storage", () => ({ getOpenworkDir: () => state.root }))
+vi.mock("../storage", () => ({
+  getOpenworkDir: () => state.root,
+  getPlugins: () => [{ id: "plugin", name: "plugin", path: state.root }]
+}))
 vi.mock("./notifications", () => ({ harnessNotifications: {} }))
 vi.mock("./managed-run-store", () => ({ managedRunStore: { getLatestRun: () => undefined } }))
 vi.mock("./catalog-client", () => ({
@@ -95,6 +98,7 @@ vi.mock("./adapter-detail-client", () => ({
   }
 }))
 import {
+  createHarnessFeature,
   updateHarnessFeatureDeployUnits,
   buildHarnessFeatureAgentContext,
   archiveHarnessProject,
@@ -151,6 +155,49 @@ const update = () =>
     selectedDeployUnits: [],
     sessionWorkspace: { source: "directory", path: state.root }
   })
+
+it("preserves a plus sign when creating a feature and updating its deploy units", async () => {
+  const feature = "支付+退款"
+  const projectPath = join(state.root, "project")
+  const configDir = join(state.root, "board_core")
+  const scriptPath = join(state.root, "create-feature.cjs")
+  const receivedNamePath = join(state.root, "received-feature-name")
+  await mkdir(projectPath, { recursive: true })
+  await mkdir(configDir, { recursive: true })
+  await writeFile(scriptPath, 'require("node:fs").writeFileSync(process.argv[2], process.argv[3])')
+  await writeFile(
+    join(configDir, "board_config.json"),
+    JSON.stringify({
+      apiVersion: 1,
+      inspectCommands: {
+        [process.platform]: {
+          create_feature: `"${process.execPath}" "${scriptPath}" "${receivedNamePath}" "\${feature}"`
+        }
+      }
+    })
+  )
+
+  const sessionWorkspace = { source: "directory" as const, path: projectPath }
+  const created = await createHarnessFeature({ projectId: "p", feature, sessionWorkspace })
+  expect(created).toMatchObject({ slug: feature, title: feature })
+  expect(await readFile(receivedNamePath, "utf8")).toBe(feature)
+
+  const selectedDeployUnits = [
+    { deployUnitId: "unit", deployUnitIdMapping: "mapping", localRepoPath: projectPath }
+  ]
+  const updated = await updateHarnessFeatureDeployUnits({
+    projectId: "p",
+    featureId: created.slug,
+    sessionWorkspace,
+    selectedDeployUnits
+  })
+  const saved = JSON.parse(await readFile(join(state.root, FEATURE_V2_FILE), "utf8"))
+  expect(saved.bindings).toEqual([updated])
+  expect(updated).toMatchObject({
+    featureId: feature,
+    selectedDeployUnitMappings: selectedDeployUnits
+  })
+})
 
 describe("public system constraint indicators", () => {
   beforeEach(async () => {
