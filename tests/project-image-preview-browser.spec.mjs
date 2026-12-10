@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join, relative, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { execFileSync } from "node:child_process"
 import { _electron } from "playwright"
-import { createServer } from "vite"
+import { build, preview } from "vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import sharp from "sharp"
@@ -125,21 +125,24 @@ try {
     )
   `
   )
-  server = await createServer({
+  // Compile once so Electron reloads exercise the UI without waiting for dev-server transforms.
+  const viteOptions = {
     root,
     configFile: false,
     cacheDir: join(fixture, "cache"),
     logLevel: "error",
     plugins: [react({ include: /\.[jt]sx$/ }), tailwindcss()],
-    optimizeDeps: { entries: [join(fixture, "index.html")] },
     resolve: { alias: { "@": resolve(root, "src/renderer/src") } },
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      fs: { allow: [root, await realpath(join(root, "node_modules"))] }
+    build: {
+      outDir: join(fixture, "compiled"),
+      target: "chrome108",
+      minify: false,
+      reportCompressedSize: false,
+      rollupOptions: { input: join(fixture, "index.html") }
     }
-  })
-  await server.listen()
+  }
+  await build(viteOptions)
+  server = await preview({ ...viteOptions, preview: { host: "127.0.0.1", port: 0 } })
   const electronMain = join(fixture, "electron-main.cjs")
   await writeFile(
     electronMain,
