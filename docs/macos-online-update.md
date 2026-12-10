@@ -7,14 +7,14 @@ macOS 客户端复用现有更新服务和界面。应用启动后检查更新�
 ## Actions 构建
 
 在 **Build Electron App** 工作流选择 `platform=macos-arm64`，从目标分支构建。
-UAT 沿用 `ENV_ENCRYPTION_KEY` 解密 `.env`，其中 `VITE_UPDATE_SERVER_URL` 应指向现有更新服务。
-面向用户的分发启用 `sign_macos`，使用 Developer ID Application 签名和 Apple 公证。
+CI 使用 `ENV_ENCRYPTION_KEY` 解密 `.env` 后构建，其中 `VITE_UPDATE_SERVER_URL` 应指向现有更新服务。
+面向用户分发时，将仓库变量 `MACOS_SIGN_AND_NOTARIZE` 设置为 `true`，启用 Developer ID Application 签名和 Apple 公证。此设置适用于手动构建和 `v*` tag 构建。
 从构建产物取得包含完整 `CMBDevClaw.app` 的便携 ZIP 和对应 `-update.json` 清单片段。
-文件名包含版本、`uat` 或 `smoke` 配置，以及 `notarized` 或 `adhoc` 签名状态。
+文件名包含版本和 `notarized` 或 `adhoc` 签名状态。
 
 签名配置使用 `CSC_LINK`（包含证书和私钥的 `.p12` 的 Base64）和 `CSC_KEY_PASSWORD`。
 公证使用同一 Apple 团队的 `APPLE_API_KEY_BASE64`、`APPLE_API_KEY_ID` 和 `APPLE_API_ISSUER`。
-ZIP 通过公证后，工作流将公证票据附加到 `.app`，再打最终分发 ZIP。
+工作流提交已签名的 DMG 进行公证。通过后为 DMG 和从中提取的 `.app` 分别装订票据，再用该 `.app` 生成最终便携 ZIP。
 [Apple 公证和 ZIP 分发流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 ## 更新服务清单
@@ -23,7 +23,7 @@ ZIP 通过公证后，工作流将公证票据附加到 `.app`，再打最终分
 
 ```text
 POST {VITE_UPDATE_SERVER_URL}/download?file=cmbdevclaw-latest.json
-POST {VITE_UPDATE_SERVER_URL}/download?file=CMBDevClaw-1.6.1-macos-arm64-uat-notarized-portable.zip
+POST {VITE_UPDATE_SERVER_URL}/download?file=CMBDevClaw-1.6.1-macos-arm64-notarized-portable.zip
 ```
 
 共享清单保留 Windows/UOS 的 `asar`、`full`、`platforms` 和灰度字段，加入对应 Mac 平台条目。
@@ -41,7 +41,7 @@ Actions 的 `-update.json` 已包含最终 ZIP 的文件名、SHA256、字节数
       "full": {
         "version": "1.6.1",
         "arch": "arm64",
-        "file": "CMBDevClaw-1.6.1-macos-arm64-uat-notarized-portable.zip",
+        "file": "CMBDevClaw-1.6.1-macos-arm64-notarized-portable.zip",
         "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "size": 400000000
       }
@@ -60,8 +60,8 @@ Mac 灰度包放在 `staging.platforms["darwin-arm64"].full`。其 `version` 对
 
 ## 发布与验证
 
-1. 上传最终 ZIP 到现有更新服务，验证下载内容和清单中的 SHA256、字节数一致。
-2. 合并对应 `platforms` 条目到完整清单，再上传 `cmbdevclaw-latest.json`。
+1. 将 CI 交付的 `-portable.zip` 按原文件名直接上传到更新服务，验证下载内容与对应 `-update.json` 中的 SHA-256 和字节数一致。
+2. 将 `-update.json` 中的 `platforms["darwin-arm64"]` 条目合并到完整清单的稳定或灰度平台配置，再上传 `cmbdevclaw-latest.json`。
 3. 在已安装旧版本的 Mac 上点击“检查更新”，确认目标版本、下载大小和更新说明。
 4. 下载完成后点击“立即重启”，验证版本、工作区、终端和登录数据，并检查更新日志。
 
@@ -70,9 +70,6 @@ Mac 灰度包放在 `staging.platforms["darwin-arm64"].full`。其 `version` 对
 从下载目录或 DMG 拖到该目录，再双击启动。如果更新提示“请将应用移至应用程序文件夹”，
 先退出应用，完成上述移动后从新位置重开，再点击“检查更新”。
 升级会保留应用外的数据目录，并保留完整旧 `.app` 供启动自检和回退。
-
-配置了收件方加密的 Actions 产物，应先在受控设备解密成 ZIP，再上传更新服务。
-应用下载的文件应为清单声明的完整 ZIP。
 
 测试时可使用 `~/.cmbcoworkagent/update-channel.json` 指向
 `cmbdevclaw-latest.selftest.json`，按[自测通道说明](updater-selftest-channel.md)执行。
