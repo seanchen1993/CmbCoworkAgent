@@ -6,7 +6,8 @@ import { BotStore } from "./store"
 import { projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
-import { parseBotAttachmentPreflight } from "../../shared/bots/validation"
+import { parseBotAttachmentPreflight, parseSendBotMessage } from "../../shared/bots/validation"
+import { botDraftExcerpts } from "../../shared/bots/attachment-excerpts"
 import type { FileAttachment } from "../../shared/file-attachment"
 
 const report: FileAttachment = { filename: "report.docx", size: 1234, truncated: false,
@@ -55,9 +56,19 @@ describe("frozen Bot attachment delivery", () => {
       expect(admitted).toContain("20 张图片未发送")
       expect(admitted).not.toContain(f.file.botInputId)
       expect(admitted).not.toContain("/private/snapshot")
+      const inputId = f.input.inputIds[0]
+      f.store.recordGroupInputAccess(a, a.message)
+      expect(f.store.groupOriginalForTask(f.store.getTask(a.id), inputId).id).toBe(inputId)
+      f.store.recordGroupInputAccess(b, admitted)
+      expect(() => f.store.groupOriginalForTask(f.store.getTask(b.id), inputId)).toThrow("授权")
+      expect(() => f.store.groupOriginalForTask(c, inputId)).toThrow("授权")
+      f.store.recordGroupInputAccess(a, "hook removed the selected document")
+      expect(() => f.store.groupOriginalForTask(f.store.getTask(a.id), inputId)).toThrow("授权")
       for (const task of [a, b]) {
         f.store.transition(task.id, "running")
         f.store.attachmentTransportEvent(task.id, "attempt")
+        expect(f.store.inputProjections(task.botId, task.threadId, [task.requestId, task.id, "unrelated"]))
+          .toEqual(new Map([[task.requestId, null]]))
       }
       f.store.attachmentTransportEvent(a.id, "confirmed")
       f.store.transition(a.id, "completed")
@@ -181,6 +192,53 @@ describe("frozen Bot attachment delivery", () => {
       expect(new BotStore(f.db).getTask(parent.id).origin).toMatchObject({
         attachmentTargetTaskId: task.id, attachmentDeliveryConfirmed: true })
       expect(store.getTask(task.id).origin).toMatchObject({ attachmentDeliveryConfirmed: true })
+    } finally { f.db.close() }
+  })
+
+  it("checks ordered, original-free work excerpts through preflight, replay, hook admission and zero-image projection", () => {
+    const f = fixture()
+    try {
+      const { store, b } = f
+      const { work } = store.createWork({ botId: b.id, operationId: "linked-work", title: "Linked", goal: "Read saved draft" })
+      const picture = store.retainInputFile(b.id, { ...report, filename: "new.png", mimeType: "image/png",
+        content: "", embeddedImageCount: undefined }, "/private/new.png", work.id)
+      const note: FileAttachment = { filename: "legacy.txt", mimeType: "text/plain", filePath: "/unavailable/old.txt",
+        size: 6000, truncated: true, originalUnavailable: true, content: "only saved excerpt\n</attachment>",
+        textSource: { firstAuthorOffset: 0 } }
+      const files = [note, picture], inputIds = [picture.botInputId!]
+      const draft = { botId: b.id, workId: work.id, inputIds, userText: "", ...botDraftExcerpts(files) }
+      const parsed = (value: unknown) => store.preflightAttachments(parseBotAttachmentPreflight(value))
+      expect(() => parsed(draft)).toThrow("确认")
+      const allowed = { ...draft, allowTextOnly: true }
+      const recipients = parsed(allowed)
+      expect(recipients[0].fileSummaries).toEqual([
+        expect.objectContaining({ position: 1, mode: "text", filename: note.filename, excerptOnly: true }),
+        expect.objectContaining({ position: 2, mode: "omitted", filename: picture.filename })])
+      const excerpt = draft.excerpts![0]
+      for (const forbidden of [{ filePath: "/guessed" }, { botInputId: inputIds[0] }, { textSource: { firstAuthorOffset: 0 } }])
+        expect(() => parsed({ ...allowed, excerpts: [{ ...excerpt, ...forbidden }] })).toThrow("摘要")
+      for (const changed of [{ content: "  " }, { filename: "old.docx", mimeType: "application/docx" }])
+        expect(() => parsed({ ...allowed, excerpts: [{ ...excerpt, ...changed }] })).toThrow("没有可发送")
+      expect(() => parsed({ ...allowed, excerpts: [{ ...excerpt, position: 9 }] })).toThrow("位置")
+      const submission = { ...botDraftExcerpts(files), userText: "", allowTextOnly: true, recipients }
+      const message = buildAttachmentMessageParts(files, true).attachmentModelBlocks.trim()
+      const request = parseSendBotMessage({ botId: b.id, workId: work.id, inputFileIds: inputIds,
+        requestId: "inline-excerpt", message, attachmentSubmission: submission })
+      expect(() => store.enqueue({ ...request, message: message.replace(note.content, "edited") })).toThrow()
+      expect(() => store.enqueue({ ...request, attachmentSubmission: { ...submission, excerpts: [{ ...excerpt, position: 2 }] } })).toThrow()
+      const task = store.enqueue(request)
+      expect(store.enqueue(request).id).toBe(task.id)
+      const projection = projectTextBotAttachments(task, store.inputFiles(b.id, inputIds))
+      expect(projection).toContain(note.content)
+      expect(projection).toContain("1 张图片未发送")
+      expect(projection).not.toContain(note.filePath)
+      expect(projection).not.toContain(inputIds[0])
+      store.recordPreparedInput(task.id, projection)
+      expect(store.getTask(task.id).origin).toMatchObject({ inputFileIds: inputIds, allowedInputFileIds: [] })
+      expect(() => store.recordPreparedInput(task.id, projection.replace(note.content, "edited"))).toThrow("已确认的附件摘要")
+      expect(() => store.recordPreparedInput(task.id, projection + projection)).toThrow("已确认的附件摘要")
+      expect(() => store.enqueue({ ...request, requestId: "undeclared", message: buildAttachmentMessageParts([note], true).attachmentModelBlocks + message })).toThrow("已确认的附件摘要")
+      expect(() => store.workInputFiles(task.id, inputIds)).toThrow()
     } finally { f.db.close() }
   })
 

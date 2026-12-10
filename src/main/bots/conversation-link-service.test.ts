@@ -192,6 +192,59 @@ function fixture(desktopTools = false, waitForStop?: () => Promise<void>) {
   return { db, store, host, bot, original, row, input, pending, coordinatorPending, removeWorkBrowser, hasOpenPages }
 }
 describe("trusted local conversation handshake", () => {
+  it("allows a settled HTTP refusal while retaining all other graph and work fences", async () => {
+    const x = fixture()
+    const work = await linkExistingConversation(x.host, x.input)
+    const task = x.store.enqueue({ botId: x.bot.id, workId: work.id, requestId: "refused", message: "read the file" })
+    const error = "400 attachment refused"
+    x.store.transition(task.id, "running")
+    const at = Date.now()
+    x.store.settle(task.id, "failed", error)
+    x.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,
+      '$.attachmentDelivery',json('{"version":1}'),'$.attachmentTransport','rejected') WHERE id=?`, [task.id])
+    const channels = { messages: [{ id: task.requestId, type: "human" }], "branch:to:model_request": null, __pregel_tasks: [[], []] }
+    const checkpoint = { id: "failed-cp", ts: new Date(at).toISOString(), channel_values: channels }
+    const tuple = { config: { configurable: { thread_id: x.row.thread_id, checkpoint_ns: "" } },
+      checkpoint, metadata: { source: "loop" }, pendingWrites: [["physical-model-task", "__error__", { message: error }]] }
+    const unlink = () => unlinkWorkConversation(x.host, x.bot.id, work.id, x.store.getWork(x.bot.id, work.id).version)
+    for (const candidate of [
+      { ...tuple, config: { configurable: { thread_id: "other", checkpoint_ns: "" } } },
+      { ...tuple, metadata: { source: "input" } },
+      { ...tuple, pendingWrites: [...tuple.pendingWrites, ["another", "messages", {}]] },
+      { ...tuple, pendingWrites: [["physical-model-task", "__error__", { message: "different failure" }]] },
+      { ...tuple, checkpoint: { ...checkpoint, ts: new Date(at - 60_000).toISOString() } },
+      ...[{ messages: [{ id: "other", type: "human" }] }, { messages: [{ id: task.requestId, type: "tool" }] },
+        { __interrupt__: [{}] }, { __pregel_tasks: [[{}], []] }, { "branch:to:model_request": undefined }, { "branch:to:tools": null }]
+        .map(extra => ({ ...tuple, checkpoint: { ...checkpoint, channel_values: { ...channels, ...extra } } }))
+    ]) {
+      f.checkpoint = candidate
+      await expect(unlink()).rejects.toThrow("未结算")
+    }
+    f.checkpoint = tuple
+    for (const transport of ["started", "unknown", "confirmed"]) {
+      x.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentTransport',?) WHERE id=?", [transport, task.id])
+      await expect(unlink()).rejects.toThrow("未结算")
+    }
+    x.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentTransport','rejected') WHERE id=?", [task.id])
+    x.db.run("UPDATE bot_tasks SET state='outcome_unknown' WHERE id=?", [task.id])
+    await expect(unlink()).rejects.toThrow("未结算")
+    x.db.run("UPDATE bot_tasks SET state='failed' WHERE id=?", [task.id])
+    const boundRow = f.rows.get(x.row.thread_id)!
+    const metadata = JSON.parse(boundRow.metadata!)
+    for (const changes of [{ cmb_thread_incarnation: "reused-thread" }, { botWorkId: "another-work" }]) {
+      f.rows.set(x.row.thread_id, { ...boundRow, metadata: JSON.stringify({ ...metadata, ...changes }) })
+      await expect(unlink()).rejects.toThrow("未结算")
+    }
+    f.rows.set(x.row.thread_id, boundRow)
+    f.approval = true
+    await expect(unlink()).rejects.toThrow("审批")
+    f.approval = false
+    x.pending.mockResolvedValueOnce(true)
+    await expect(unlink()).rejects.toThrow("后台执行")
+    x.store.conversations.beginDetach(x.bot.id, work.id, x.store.getWork(x.bot.id, work.id).version)
+    expect((await unlink()).conversation?.state).toBe("detached")
+    expect((await linkExistingConversation(x.host, { ...x.input, operationId: "reassociate" })).conversation?.state).toBe("bound")
+  })
   it.each([false, true])("keeps default protected Fork names out of model work context, explicit new name=%s", async explicit => {
     const x = fixture()
     f.rows.set(x.row.thread_id, { ...x.row, metadata: JSON.stringify({

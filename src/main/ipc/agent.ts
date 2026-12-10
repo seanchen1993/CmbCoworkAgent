@@ -15,7 +15,7 @@ import {
 } from "../agent/coordinator-notification-delivery"
 import { assertWorkConversationEntry } from "../bots/conversation-link-authority"
 import { appendBotTurnContext } from "../agent/bot-turn-context"
-import { botHistoryInputProjection } from "../bots/history-input-projection"
+import { providerInputProjection } from "../bots/provider-input-projection"
 import { isPersonalMemoryEnabled } from "../agent/personal-context"
 import { foregroundToolPolicy } from "../agent/foreground-tool-policy"
 import { isModelAvailable } from "../../shared/model-catalog"
@@ -6849,6 +6849,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       ) {
         return
       }
+      if (request.legacyFrozenImageReplay !== undefined && (request.legacyFrozenImageReplay !== true || runExecutionContext.source !== "desktop" || !userMessageId ||
+          !request.modelId?.trim() || !request.chatImages?.length || request.attachmentDelivery || request.attachmentInputs)) {
+        safeSendToWindow(window, channel, { type: "error", error: "旧图片提交缺少可核对的模型或图片，请核对原记录。" })
+        return
+      }
       const attachmentBudgetError = runExecutionContext.source === "desktop" &&
         chatAttachmentBudgetError(message, request.attachmentDelivery?.mode === "text" ? [] : request.chatImages ?? [])
       if (attachmentBudgetError && !request.attachmentDelivery) {
@@ -7411,17 +7416,16 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           (trimmedInitialMessage.startsWith(WORKFLOW_NOTIFICATION_TURN_TRIGGER) ||
             trimmedInitialMessage.startsWith(WORKFLOW_NOTIFICATION_MARKER_PREFIX) ||
             containsCoordinatorInternalMarker(message))
+        const historyRow = getThreadCore(threadId)
+        const botInputProjections = runExecutionContext.source === "bot" && runExecutionContext.persistedUserInputProjections
+          ? runExecutionContext.persistedUserInputProjections
+          : providerInputProjection(threadId, historyRow)
         const durableRuntimeTailSetup = await awaitPhysicalStreamRunSetup({
           guard: physicalStreamRunSetupGuard,
           operation: async () => {
             const tail = await getDurableRuntimeTail(threadId, {
               excludeMessages: userMessageId ? [{ id: userMessageId, role: "user" }] : [],
-              userInputProjections: runExecutionContext.source === "bot" && runExecutionContext.persistedUserInputProjections
-                ? runExecutionContext.persistedUserInputProjections
-                : (() => {
-                    const row = getThreadCore(threadId)
-                    return row ? botHistoryInputProjection(threadId, row) : undefined
-                  })(),
+              userInputProjections: botInputProjections,
               allowBoundedCheckpointRecovery
             })
             if (tail.persistedMessages.length > 0 && tail.checkpointHasInterrupt) {
@@ -8839,11 +8843,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const frozenAttachment = runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentDelivery :
             allowDesktopImages ? request.attachmentDelivery : undefined
-          const imageRouting = frozenAttachment || approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
+          const imageRouting = frozenAttachment || request.legacyFrozenImageReplay || approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
             taskSource: "chat", threadId, requiresImages: Boolean(approvedImages.length || resumingBotImages),
             historyImages: hasHistoryImages, attachmentDelivery: frozenAttachment, managedExecution,
+            legacyFrozenImageReplay: request.legacyFrozenImageReplay,
             continuation: resumingBotImages ? "resume" : undefined,
-            requestedModelId: modelId || parsedThreadMetadata.modelId,
+            requestedModelId: request.legacyFrozenImageReplay ? request.modelId : modelId || parsedThreadMetadata.modelId,
             routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
           }) : undefined
           throwIfInvokeAborted()
@@ -9195,8 +9200,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   }
                 })
 
-          if (request.attachmentDelivery && userHumanMessage)
-            userHumanMessage.additional_kwargs.cmb_attachment_delivery = request.attachmentDelivery
+          if (frozenAttachment && userHumanMessage) {
+            userHumanMessage.additional_kwargs.cmb_attachment_delivery = frozenAttachment
+            if (runExecutionContext.source === "bot") userHumanMessage.additional_kwargs.cmb_chat_images_source = "bot"
+          }
           if (approvedImages.length && userHumanMessage) {
             userHumanMessage.additional_kwargs.cmb_chat_images = approvedImages
             if (runExecutionContext.source === "bot")
@@ -9293,15 +9300,16 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
               attachmentDelivery: frozenAttachment,
-              botHistory: runExecutionContext.source === "bot" && runExecutionContext.persistedUserInputProjections
-                ? { currentId: userMessageId, projections: runExecutionContext.persistedUserInputProjections } : undefined,
+              botHistory: {
+                currentId: runExecutionContext.source === "bot" ? userMessageId : undefined,
+                projections: botInputProjections
+              },
               ...(runExecutionContext.source === "bot" ? {
                 onAttachmentDeliveryAttempt: runExecutionContext.onBotAttachmentDeliveryAttempt,
                 onAttachmentDeliveryConfirmed: runExecutionContext.onBotAttachmentDeliveryConfirmed,
                 onAttachmentDeliveryRejected: runExecutionContext.onBotAttachmentDeliveryRejected
               } : {}),
-              desktopHistory: runExecutionContext.source !== "bot" && metadata.botHostId !== "local"
-                ? { currentId: allowDesktopImages ? userMessageId : undefined } : undefined,
+              desktopHistory: { currentId: allowDesktopImages && frozenAttachment ? userMessageId : undefined },
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: frozenAttachment || approvedImages.length ? userMessageId : undefined
               } :
@@ -12247,10 +12255,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         try {
           const requestedModelIdResume = modelId || (metadata.model as string | undefined)
           const resumeRow = getThreadCore(threadId)
+          const botInputProjections = providerInputProjection(threadId, resumeRow)
           const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
           const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
-            activeAttachmentMessageId: imageOriginId,
-            userInputProjections: resumeRow ? botHistoryInputProjection(threadId, resumeRow) : undefined
+            activeAttachmentMessageId: metadata.botHostId === "local" ? undefined : imageOriginId,
+            userInputProjections: botInputProjections
           })
           const exactResumeImageId = imageOriginId &&
             checkpointDesktopImageMessageIds(resumeDurableRuntimeTail.checkpointTuple?.checkpoint).includes(imageOriginId)
@@ -12332,7 +12341,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
               ...deliveryResume,
-              desktopHistory: metadata.botHostId === "local" ? undefined : { currentId: imageOriginId },
+              botHistory: { projections: botInputProjections },
+              desktopHistory: { currentId: deliveryResume ? checkpointAttachmentId : undefined },
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
                 source: "desktop", messageId: deliveryResume ? checkpointAttachmentId : exactResumeImageId
               },
@@ -13464,7 +13474,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       pendingPhysicalStreamRunSetupGuard = undefined
       try {
         const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
-        const interruptTail = await getDurableRuntimeTail(threadId, { activeAttachmentMessageId: imageOriginId })
+        const interruptRow = getThreadCore(threadId)
+        const botInputProjections = providerInputProjection(threadId, interruptRow)
+        const interruptTail = await getDurableRuntimeTail(threadId, {
+          activeAttachmentMessageId: metadata.botHostId === "local" ? undefined : imageOriginId,
+          userInputProjections: botInputProjections
+        })
         const exactInterruptImageId = imageOriginId &&
           checkpointDesktopImageMessageIds(interruptTail.checkpointTuple?.checkpoint).includes(imageOriginId)
           ? imageOriginId : undefined
@@ -13529,7 +13544,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: interruptSubagentLifecycle.callbacks,
               ...deliveryInterrupt,
-              desktopHistory: metadata.botHostId === "local" ? undefined : { currentId: imageOriginId },
+              botHistory: { projections: botInputProjections },
+              desktopHistory: { currentId: deliveryInterrupt ? checkpointAttachmentId : undefined },
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
                 source: "desktop", messageId: deliveryInterrupt ? checkpointAttachmentId : exactInterruptImageId
               },

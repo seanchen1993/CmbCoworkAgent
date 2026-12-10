@@ -131,6 +131,40 @@ it("grants only the selected group task its original source and complete paginat
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+it.each(["vision", "text"] as const)("gates the original illustrated document by the recipient's %s scope", async capability => {
+  const f = fixture()
+  const dir = await mkdtemp(join(tmpdir(), "bot-group-document-access-"))
+  try {
+    const group = f.store.saveGroup({ name: "Reports", memberIds: [f.bot.id] })
+    f.store.attachmentEndpoint = () => ({ capability, modelId: "model-" + capability })
+    const filename = "long.html"
+    const path = join(dir, filename), storage = join(dir, "owner")
+    await mkdir(storage)
+    const original = "<p>excerpt</p><img src='data:image/png;base64,AA=='><p>" + "A".repeat(13000) + "final row</p>"
+    await writeFile(path, original)
+    const snapshot = await snapshotBotDeliveryFile(storage, path, new AbortController().signal, dir)
+    const [file] = f.store.retainImageSelection(f.bot.id, group.id, undefined, [{ path: snapshot.attachmentPath,
+      attachment: { filename, filePath: "", mimeType: "text/html", size: snapshot.size, truncated: true,
+        content: "excerpt", embeddedImageCount: 1, textSource: { firstAuthorOffset: 0 } } }])
+    const scope = { groupId: group.id, targetBotIds: [f.bot.id], inputIds: [file.botInputId!], userText: "Read final row" }
+    f.host.sendGroup({ groupId: group.id, requestId: "illustrated", targetBotIds: scope.targetBotIds,
+      inputImageIds: scope.inputIds, text: scope.userText + buildAttachmentMessageParts([file], true).attachmentModelBlocks,
+      attachmentSubmission: { userText: scope.userText, recipients: f.store.preflightAttachments(scope) } })
+    const task = f.store.pendingConversationTasks(f.bot.id, group.id)[0]
+    await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe("running"))
+    f.host.recordGroupInputAccess(task.id, task.message)
+    const read = (offset: number) => f.host.readGroupInput(task.id, file.botInputId!, offset, "utf8")
+    if (capability === "vision") {
+      const first = await read(0)
+      const last = await read(first.nextOffset!)
+      expect(first.content + last.content).toBe(original)
+      expect(last.content).toContain("final row")
+    } else {
+      await expect(read(0)).rejects.toThrow("授权")
+    }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 async function running(f: ReturnType<typeof fixture>) {
   const root = f.host.send({ botId: f.bot.id, requestId: "root", message: "Original goal" })
   await vi.waitFor(() => expect(f.store.getTask(root.id).state).toBe("running"))

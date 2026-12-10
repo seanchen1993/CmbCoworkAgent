@@ -811,6 +811,13 @@ export function getCheckpointUserMessageIndex(checkpoint: unknown, messageId: st
   )
 }
 
+export function getCheckpointTailUserId(checkpoint: unknown): string | undefined {
+  const tail = getCheckpointMessages(checkpoint).at(-1)
+  if (!isRecord(tail) || getMessageRole(tail) !== "user") return undefined
+  const fields = isRecord(tail.kwargs) ? tail.kwargs : tail
+  return readString(fields.id)
+}
+
 export function getCheckpointGraphInputUserId(checkpoint: unknown): string | undefined {
   if (!isRecord(checkpoint) || !isRecord(checkpoint.channel_values)) return undefined
   const start = checkpoint.channel_values.__start__

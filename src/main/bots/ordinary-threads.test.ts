@@ -1,3 +1,4 @@
+import { providerInputProjection } from "./provider-input-projection"
 import { DatabaseSync } from "node:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -201,6 +202,59 @@ describe("ordinary desktop conversation discovery and reading", () => {
       db.deleteThread(next.threadId)
       expect(readForkInputProjections(next.threadId, ["rewritten"])).toEqual(new Map())
     } finally { await f.close() }
+  })
+
+  it("excludes a denied desktop delivery from ordinary and newly linked Bot history reads and searches", async () => {
+    const f = setupHistoryNavigation()
+    try {
+      const ref = create("desktop-before-bot-link")
+      db.upsertThreadMessages(ref.threadId, [message("unsent", "Omitted report document"), message("ordinary", "Continue work")])
+      db.getDb().run("INSERT INTO chat_image_messages VALUES (?, ?, ?, ?)", [ref.threadId, "unsent", "v4:test",
+        JSON.stringify({ deliveryStatus: "rejected", phase: "failed", images: [] })])
+      const ordinary = createBotOrdinaryThreads(() => f.host)
+      await expect(ordinary.read({ conversation: ref, messageId: "unsent" })).rejects.toMatchObject({ code: "CONFLICT" })
+      expect((await ordinary.read({ conversation: ref })).entries.map(entry => entry.text)).toEqual(["Continue work"])
+      expect((await ordinary.read({ conversation: ref, query: "Omitted" })).entries).toEqual([])
+      const work = f.bind(ref)
+      const linked = createLocalBotWorkHistory(() => f.host)
+      await expect(linked.query(work, { workId: work.id, messageId: "unsent" })).rejects.toMatchObject({ code: "CONFLICT" })
+      expect((await linked.query(work, { workId: work.id })).entries.map(entry => entry.text)).toEqual(["Continue work"])
+      expect((await linked.query(work, { workId: work.id, query: "Omitted" })).entries).toEqual([])
+      expect(db.getThreadMessagesByIds(ref.threadId, ["unsent"])[0].content).toBe("Omitted report document")
+    } finally { await f.close() }
+  })
+
+  it("falls back to exact native Bot receipts and checkpoint evidence when the Bot ledger is unavailable", () => {
+    const source = create("unavailable-bot-inputs")
+    db.getDb().run("INSERT INTO chat_image_messages VALUES (?, ?, ?, ?)", [source.threadId, "native-image", "v2:test",
+      JSON.stringify({ source: "bot", images: [] })])
+    const ids = ["native-image", "known-checkpoint-document", "ordinary"]
+    const row = db.getThreadCore(source.threadId)!
+    const project = providerInputProjection(source.threadId, row)
+    try {
+      setBotHistoryInputSource({ works: () => { throw new Error("receipt store temporarily unavailable") }, inputs: () => new Map() })
+      expect(project(ids, ["known-checkpoint-document"])).toEqual(
+        new Map([["native-image", null], ["known-checkpoint-document", null]]))
+      setBotHistoryInputSource({ works: () => [], forkInputs: readForkInputProjections, inputs: () => new Map() })
+      expect(project(ids, ["known-checkpoint-document"])).toEqual(new Map())
+    } finally { setBotHistoryInputSource(undefined) }
+  })
+
+  it("inherits a denied delivery ahead of a prepared checkpoint through repeated forks and provider IDs", () => {
+    const source = create("rejected-source"), target = create("first-copy"), next = create("second-copy")
+    const original = [{ ...message("rendered", "Attachment body"), provider_source_id: "request", provider_occurrence: 1 },
+      message("unrelated", "Assistant text", "assistant"), message("sent", "Actually delivered")]
+    db.upsertThreadMessages(source.threadId, original)
+    for (const [from, to] of [[source, target], [target, next]]) {
+      const messages = db.getThreadMessages(from.threadId)
+      db.upsertThreadMessages(to.threadId, messages)
+      copyForkInputProjections({ sourceThreadId: from.threadId, targetThreadId: to.threadId, messages,
+        persistedMessages: messages, prepared: [{ ...original[0], text: "Prepared checkpoint body" }],
+        excludedInputIds: from === source ? ids => new Set(ids.filter(id => id === "request")) : undefined })
+      expect(readForkInputProjections(to.threadId, ["request", "rendered", "sent", "unrelated"]))
+        .toEqual(new Map([["rendered", null], ["request", null]]))
+      expect(db.getThreadMessages(to.threadId)[0].content).toBe("Attachment body")
+    }
   })
 
   it("keeps private Fork decisions through native message aliases and ignores renderer-like forged fields", () => {

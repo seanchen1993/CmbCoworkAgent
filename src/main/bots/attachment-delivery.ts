@@ -1,9 +1,11 @@
 import type { BotAttachmentRecipient, BotAttachmentSubmission, BotTask } from "../../shared/bots/contracts"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotInputFile } from "../../shared/bots/input-files"
-import { hasBotInputImages } from "../../shared/bots/input-files"
+import { excerptFile, withBotExcerpts, type BotAttachmentExcerpt } from "../../shared/bots/attachment-excerpts"
+import { hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
 import { compileTextAttachmentParts, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentEndpoint } from "../../shared/attachment-delivery"
-import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
+import { BOT_EXCERPT_NOTICE, buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
+import { userAttachmentSpans } from "../../shared/user-attachment-display"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
@@ -19,7 +21,7 @@ function verified(file: BotInputFile): FileAttachment {
 }
 
 export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], userText: string,
-  endpoint: AttachmentEndpoint, allowTextOnly?: boolean): BotAttachmentRecipient {
+  endpoint: AttachmentEndpoint, allowTextOnly?: boolean, excerpts?: readonly BotAttachmentExcerpt[]): BotAttachmentRecipient {
   if (!files.some(hasBotInputImages)) throw new BotError("CONFLICT", "此提交没有可预览的图片")
   const attachments = files.map(verified).map(file => {
     // Legacy Bot picker receipts prepended a host-generated original-file reference.
@@ -30,8 +32,9 @@ export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], u
     }
     return file
   })
-  const scope = planAttachmentDelivery(attachments, userText, endpoint, !!allowTextOnly)
-  return { botId, scope, fileSummaries: summarizeAttachmentFiles(attachments.map(withoutOriginalReference), scope) }
+  const ordered = withBotExcerpts(attachments.map(withoutOriginalReference), excerpts)
+  const scope = planAttachmentDelivery(ordered, userText, endpoint, !!allowTextOnly)
+  return { botId, scope, fileSummaries: summarizeAttachmentFiles(ordered, scope) }
 }
 
 export async function recoverBotTextSource(file: BotInputFile) {
@@ -68,11 +71,17 @@ function withoutOriginalReference(file: FileAttachment): FileAttachment {
 
 export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   actual: BotAttachmentRecipient[], files: readonly BotInputFile[], body: string) {
-  const starts = files.map(file => body.indexOf(buildAttachmentMessageParts([verified(file)]).attachmentModelBlocks.trim()))
+  const ordered = withBotExcerpts(files.map(verified), submission.excerpts)
+  const starts = ordered.map(file => body.indexOf(buildAttachmentMessageParts([file], true).attachmentModelBlocks.trim()))
   const prefix = body.slice(0, Math.min(...starts))
   const unquoted = parseBotMessageReply(prefix)?.message ?? prefix
   const question = (unquoted.startsWith(BOT_BROWSER_PROMPT_PREFIX)
     ? unquoted.slice(BOT_BROWSER_PROMPT_PREFIX.length) : unquoted).trim()
+  if (submission.excerpts?.length || body.includes(BOT_EXCERPT_NOTICE)) {
+    assertPreparedBotExcerpts(submission, body)
+    if (submission.excerpts?.length && !body.endsWith(buildAttachmentMessageParts(ordered, true).attachmentModelBlocks.trimStart()))
+      throw new BotError("CONFLICT", "仅正文附件与已声明的摘要不一致，请重新核对")
+  }
   if (starts.some(start => start < 0) || (submission.userText && question !== submission.userText &&
       !question.startsWith(submission.userText + "\n\n")))
     throw new BotError("CONFLICT", "附件问题或原件已变化，请重新核对后发送")
@@ -83,6 +92,18 @@ export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   })) throw new BotError("CONFLICT", "模型、收件人或附件发送范围已变化，请重新核对")
 }
 
+export function assertPreparedBotExcerpts(submission: BotAttachmentSubmission, body: string | null) {
+  const unquoted = body ? parseBotMessageReply(body)?.message ?? body : ""
+  const withoutBrowser = unquoted.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? unquoted.slice(BOT_BROWSER_PROMPT_PREFIX.length) : unquoted
+  const attachments = withoutBrowser.startsWith(submission.userText) ? withoutBrowser.slice(submission.userText.length) : withoutBrowser
+  const observed = [...userAttachmentSpans(attachments)].filter(span => !span.selfClosing &&
+    !/ (?:input_id|path)="/.test(span.attrs) && attachments.startsWith("\n" + BOT_EXCERPT_NOTICE + "\n\n", span.openingEnd + 1))
+    .map(span => attachments.slice(span.start, span.end))
+  const expected = (submission.excerpts ?? []).map(e => buildAttachmentMessageParts([excerptFile(e)], true).attachmentModelBlocks.trim())
+  if (observed.length !== expected.length || expected.some((block, i) => observed[i] !== block))
+    throw new BotError("CONFLICT", "输入处理改变了已确认的附件摘要，请重新发送")
+}
+
 /** Mentions select recipients. A standalone mention cannot replace a question for a text-only image delivery. */
 export function groupAttachmentQuestion(text: string, mentions?: readonly { start: number; end: number }[]) {
   for (const mention of [...(mentions ?? [])].reverse()) text = text.slice(0, mention.start) + text.slice(mention.end)
@@ -91,6 +112,12 @@ export function groupAttachmentQuestion(text: string, mentions?: readonly { star
 
 export function botFrozenScope(task: Pick<BotTask, "origin">) {
   return task.origin.kind === "group" || task.origin.kind === "user" || task.origin.kind === "work" ? task.origin.attachmentDelivery : undefined
+}
+
+/** A text-only delivery cannot grant the embedded pixels through the document's original bytes. */
+export function canReadGroupOriginal(task: BotTask, file: BotInputFile) {
+  return task.origin.kind === "group" && !isBotImageInput(file) &&
+    (!hasBotInputImages(file) || task.origin.attachmentDelivery?.mode === "images")
 }
 
 export function botSkillAttachmentLabel(file: BotInputFile) {

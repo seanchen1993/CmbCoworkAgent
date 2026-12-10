@@ -118,16 +118,26 @@ export function getQueuedPreview(message: QueuedMessage, sideConversation = fals
 /** Parked drafts only resume on request. A possibly accepted handoff still fences the whole queue. */
 export function nextOrdinaryQueuedMessage(messages: readonly QueuedMessage[]): QueuedMessage | undefined {
   if (hasUnresolvedQueuedHandoff(messages)) return
-  return messages.find(message => !message.parkedForConversationLink && !message.botExplicitSkill)
+  return messages.find(message => !message.parkedForConversationLink && !message.botExplicitSkill && !hasBotAttachmentInputs(message))
+}
+
+export function hasBotAttachmentInputs(message: QueuedMessage): boolean {
+  return Boolean(message.botInputFileIds?.length || message.botAttachmentSubmission)
+}
+
+/** Parked originals remain bound to their work, even when a later association reuses its thread. */
+export function isParkedBotAttachment(message: QueuedMessage): boolean {
+  return Boolean(message.parkedForConversationLink && message.botHandoffTarget &&
+    !message.handoffRequestedAt && hasBotAttachmentInputs(message))
 }
 
 export function hasUnresolvedQueuedHandoff(messages: readonly QueuedMessage[]): boolean {
-  return messages.some(message => message.handoffRequestedAt || message.botHandoffTarget)
+  return messages.some(message => message.handoffRequestedAt || (message.botHandoffTarget && !isParkedBotAttachment(message)))
 }
 
 export function canResumeParkedQueuedMessage(message: QueuedMessage): boolean {
   return message.parkedForConversationLink === true && !message.handoffRequestedAt &&
-    !message.botHandoffTarget && !message.botSkillTarget
+    !message.botHandoffTarget && !message.botSkillTarget && !hasBotAttachmentInputs(message)
 }
 
 /** Only an explicitly resumed parked skill can leave the Bot queue with its original selection. */
@@ -191,6 +201,7 @@ export function canClaimQueuedMessage(
     !current.handoffRequestedAt &&
     !current.parkedForConversationLink &&
     !current.botHandoffTarget &&
+    !hasBotAttachmentInputs(current) &&
     !current.botExplicitSkill &&
     current.updated_at.getTime() === expected.updated_at.getTime()
   )

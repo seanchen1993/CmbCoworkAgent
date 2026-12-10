@@ -43,6 +43,8 @@ export function chatAttachmentBudgetError(message: string, images: number | read
 }
 
 /** Extracted from the original composer; queued, private and group sends share the same wire format. */
+export const BOT_EXCERPT_NOTICE = "Only extracted text is available. The original file version was not retained."
+
 export function buildAttachmentMessageParts(attachments: readonly FileAttachment[], forBot = false, preserveLiteralXml?: boolean): {
   attachmentModelBlocks: string
   attachmentDisplayPrefix: string
@@ -59,7 +61,7 @@ export function buildAttachmentMessageParts(attachments: readonly FileAttachment
         const truncAttr = att.truncated ? ' truncated="true"' : ""
         const pathAttr = !originalUnavailable && att.filePath ? ` path="${escXml(att.filePath)}"` : ""
         const inputAttr = att.botInputId ? ` input_id="${escXml(att.botInputId)}"` : ""
-        const notice = originalUnavailable ? "Only extracted text is available. The original file version was not retained.\n\n" : ""
+        const notice = originalUnavailable ? BOT_EXCERPT_NOTICE + "\n\n" : ""
         // Retained legacy Bot inputs authenticate the exact bytes produced before source tracking.
         const literalXml = (preserveLiteralXml ?? (att.textSource !== undefined && !att.legacyBotEnvelope)) && /<\/attachment>/i.test(att.content)
         const body = notice + (literalXml ? att.content : att.content.replace(/<\/attachment>/gi, "< /attachment>")) + imageBlocks

@@ -3131,6 +3131,26 @@ describe("independent work result return", () => {
     })
   })
 
+  it.each(["rejected", "unknown", "started"] as const)("reports a %s attachment without copying it to the Bot", transport => {
+    const f = fixture()
+    f.store.transition(f.task.id, "running")
+    f.store.recordPreparedInput(f.task.id, f.task.message)
+    f.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentDelivery',json('{"version":1}'),
+      '$.attachmentTransport',?) WHERE id=?`, [transport, f.task.id])
+    const diagnostic = "provider echoed " + f.task.message
+    f.store.settle(f.task.id, "failed", diagnostic, "private output")
+    const reopened = new BotStore(f.db)
+    reopened.recover()
+    reopened.flushReplies()
+    const [notice] = notices(reopened)
+    expect(JSON.parse(notice.message)).toMatchObject({
+      executionState: "failed", requestContext: { messages: [], messagesOmitted: true }, files: [],
+      result: transport === "rejected" ? "附件请求已被端点拒绝，请在原任务中核对。" : "附件投递尚未确认，请在原任务中核对。"
+    })
+    expect(notice.message).not.toMatch(/安排活动|读书会|echoed|private output/)
+    expect(reopened.getTask(f.task.id)).toMatchObject({ message: f.task.message, error: diagnostic })
+  })
+
   it.each(["cancelled", "interrupted", "failed"] as const)("omits input not yet accepted when a running work becomes %s", (state) => {
     const f = fixture()
     f.store.transition(f.task.id, "running")

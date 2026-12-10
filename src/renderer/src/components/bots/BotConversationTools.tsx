@@ -1,6 +1,6 @@
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
-import { describeDelivery } from "@/lib/attachment-preflight"
+import { deliveryReceiptLabel, describeDelivery } from "@/lib/attachment-preflight"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { BotHistorySources } from "./BotHistorySources"
 import { BotWorkInstruction } from "./BotWorkInstruction"
@@ -66,7 +66,7 @@ import {
   type BotQuestionHistory as QuestionHistory
 } from "@/lib/bot-question-history"
 import { BotQuestionHistory } from "./BotQuestionHistory"
-import { parseBotMessageReply } from "../../../../shared/bots/message-reply"
+import { botAttachmentReceiptStatus, parseBotMessageReply } from "../../../../shared/bots/message-reply"
 import { botDeliveredFileReferences } from "@/lib/bot-delivered-file-references"
 import { useBotViewStore } from "./view-store"
 import { BotActivity } from "./BotActivity"
@@ -239,13 +239,14 @@ export function BotConversationTools({
   const presentUserImages = useCallback((message: Message) => {
     const read = client.previewFigures
     if (!read || !threadId || groupId || imConversationId) return null
-    const origin = taskByMessage.get(message.id)?.origin
-    if (origin?.kind !== "user" || origin.imageAdmission === "withdrawn") return null
+    const task = taskByMessage.get(message.id)
+    if (task?.origin.kind !== "user" || task.origin.imageAdmission === "withdrawn") return null
+    const origin = task.origin
     const ids = origin.visualInputFileIds ?? origin.inputFileIds
     if (!ids?.length) return null
     const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
     return <>{origin.attachmentDelivery &&
-      <div className="text-xs text-muted-foreground">{origin.attachmentDeliveryConfirmed ? "端点已确认" : origin.attachmentTransport === "rejected" ? "投递已拒绝" : "投递范围待确认"} · {describeDelivery(origin.attachmentDelivery)}</div>}
+      <div className="text-xs text-muted-foreground">{deliveryReceiptLabel(botAttachmentReceiptStatus(origin, task.state))} · {describeDelivery(origin.attachmentDelivery)}</div>}
       <MessageImageGallery key={key} sourceKey={key}
         read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} /></>
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])

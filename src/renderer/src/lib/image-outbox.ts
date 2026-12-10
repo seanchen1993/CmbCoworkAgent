@@ -54,7 +54,7 @@ export async function replaceEditableImageOutbox(
   if (status !== "rejected" && (requireRejection || status !== "missing"))
     throw new Error("原提交已进入处理或结果待核对，请先查看会话记录。")
   if (!operations.current()) return false
-  const fresh = status === "rejected" || Boolean(original.imageDelivery.frozen?.attachmentDelivery)
+  const fresh = status === "rejected" || Boolean(original.imageDelivery.frozen)
   const id = fresh ? crypto.randomUUID() : original.id
   if (fresh) await operations.pin(id)
   let committed = false
@@ -68,6 +68,13 @@ export async function replaceEditableImageOutbox(
     if (fresh) await operations.unpin(committed ? original.id : id)
   }
   return true
+}
+
+/** A legacy frozen request has no attachment scope, but its model and submission ID already form part of its digest. */
+export function canReplayLegacyImageModel(modelId: string | undefined, alreadyAccepted: boolean,
+  models: readonly { id: string; available?: boolean; inputModalities?: readonly string[] }[]): boolean {
+  if (!modelId?.trim()) return false
+  return alreadyAccepted || models.some(model => model.id === modelId && model.available && model.inputModalities?.includes("image"))
 }
 
 /** The durable state wins even when the renderer lost the ACK or the stream threw. */

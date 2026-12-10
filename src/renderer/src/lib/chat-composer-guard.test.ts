@@ -5,7 +5,7 @@ import { chatUploadLabel, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHAR
 import { renderToStaticMarkup } from "react-dom/server"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
-import { runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
+import { canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
 import { createElectronStream } from "./electron-stream"
 import {
   forgetCompactStopBeforeGuideReply,
@@ -298,7 +298,8 @@ it("keeps a classic legacy approval resume attributable after switching to compa
 
 it.each([
   ["accepted", "old-A", "succeeded", undefined, true],
-  ["missing", "new-B", "succeeded", undefined, true],
+  ["missing", "old-A", "succeeded", undefined, true],
+  ["missing", undefined, "succeeded", undefined, true],
   ["accepted", "old-A", "failed", undefined, true],
   ["failed", undefined, "failed", undefined, true],
   ["accepted", "old-A", "failed", "committed-guide", true],
@@ -353,11 +354,16 @@ it.each([
       callback(null)
     }, canClaimQueuedMessage,
     threadDraftIncarnation: () => ({}), threadIncarnationKey: () => "inc", isSameGitWorkspacePath: (a: string, b: string) => a === b,
-    imageDeliveryAction, runFrozenImageOutbox, deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(),
+    imageDeliveryAction, runFrozenImageOutbox, canReplayLegacyImageModel,
+    LEGACY_FROZEN_MODEL_ERROR: "legacy frozen model unavailable",
+    deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(),
     imageSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
     isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), recordCompactTurnOutcome,
-    currentModel: "new-B", models: [{ id: "new-B", available: true, inputModalities: ["text", "image"] }],
+    currentModel: "new-B", models: [
+      { id: "new-B", available: true, inputModalities: ["text", "image"] },
+      { id: "old-A", available: initialStatus === "missing" && Boolean(modelId), inputModalities: ["text", "image"] }
+    ],
     guardCoordinatorPlainText: (text: string) => text, getQueuedDisplayContent: () => queued.text,
     appendVisibleUserMessageWithTime: vi.fn(), threadMessages: [],
     revalidateOrdinaryBotReply: vi.fn(() => { throw new Error("Unexpected first-submit quote validation") }),
@@ -370,11 +376,19 @@ it.each([
   }).outputText
   const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
   await submit(queued)
+  if (initialStatus === "missing" && !modelId) {
+    expect(bindings.setImageQueueError).toHaveBeenCalledWith(queued.id, bindings.LEGACY_FROZEN_MODEL_ERROR)
+    expect(send).not.toHaveBeenCalled()
+    expect(deleted).not.toHaveBeenCalled()
+    expect(current).toBe(queued)
+    return
+  }
   if (modelId) {
     expect(send).toHaveBeenCalledOnce()
     expect(send).toHaveBeenCalledWith({ messages: [{ type: "human", content: frozen.message }] },
       expect.objectContaining({ config: { configurable: { thread_id: "thread", hook_turn_id: queued.id,
-        model_id: modelId, agent_mode: "workflow", chat_images: queued.chatImages } } }))
+        model_id: modelId, agent_mode: "workflow", legacy_frozen_image_replay: true,
+        chat_images: queued.chatImages } } }))
   } else expect(send).not.toHaveBeenCalled()
   if (terminalStatus === "failed") {
     expect(recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(guideId ?? queued.id, "failed")

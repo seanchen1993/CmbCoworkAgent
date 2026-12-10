@@ -1,3 +1,4 @@
+import { deliveredHistoryInputs } from "./provider-input-projection"
 import { sweepBotImageInputs } from "./image-import"
 import { getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
@@ -187,7 +188,8 @@ export function getLocalBotHost(): LocalBotHost {
           let body = message.role === "assistant" ? splitBotInlineReasoning(text).body : text
           if (message.role === "user") {
             const row = getThreadCore(threadId)
-            const admitted = row ? botHistoryInputProjection(threadId, row)?.([messageId], "reply").get(messageId) : undefined
+            const input = row && botHistoryInputProjection(threadId, row)
+            const admitted = deliveredHistoryInputs(threadId, [messageId], ids => input?.(ids, "reply") ?? new Map()).get(messageId)
             if (admitted === null) return null
             if (admitted !== undefined) body = admitted
           }

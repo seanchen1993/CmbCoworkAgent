@@ -357,6 +357,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }
     await expectMixedRequest(docQuestion)
     await verifyTextAttachmentDelivery(page, workspacePath, bytes, modelRequests, server.address().port, threadId)
+    await verifyColdLegacyImageRouting(page, workspacePath, bytes, modelRequests, server.address().port)
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(saved.title, { exact: true }).first().click()
     await chat.getByRole("button", { name: "滚动到第 2 次提问", exact: true }).click()
@@ -367,7 +368,17 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
-    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename })
+    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests })
+    const resumed = modelRequests.find(body => JSON.stringify(
+      body.messages?.filter(m => m.role === "user").at(-1)?.content
+    )?.includes("Ordinary follow-up after unlinking the refused work"))
+    assert.ok(resumed, "the new ordinary turn must reach the isolated HTTP endpoint")
+    assert.equal(/A2 rejected desktop input from a linked work|refused-work\.png/.test(JSON.stringify(resumed.messages)),
+      false, "the new ordinary request must omit the refused Bot attachment from provider history")
+    assert.equal(modelRequests.filter(body => JSON.stringify(
+      body.messages?.filter(m => m.role === "user").at(-1)?.content
+    )?.includes("A2 rejected desktop input from a linked work")).length, 1,
+    "unbinding and reloading a refused attachment must not dispatch it again")
 
     const openBot = async () => {
       await page.getByText("Bots", { exact: true }).first().click()
@@ -428,6 +439,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
     await verifyMixedProjectMessages(page, workspacePath, files, expectMixedRequest)
     await verifyBotTextDelivery(page, bytes, modelRequests)
+    await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
   } catch (error) {
     console.error("Image history fixture failed:", error)
     console.error("Image history fixture UI at failure:", (await page.locator("body").innerText()).slice(-3600))
@@ -538,6 +550,44 @@ async function verifyRoutedBotAttachment(page, png, requests, question, releaseW
       tasks.find(task => task.id === parent.origin.attachmentTargetTaskId)?.origin.attachmentDeliveryConfirmed
   }, state, { timeout: 30_000 })
   console.log("A2 selected-skill dispatcher sent no pixels and the worker's HTTP response confirmed the original submission")
+}
+
+async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
+  const title = "A2 linked excerpt draft", botName = "A2 excerpt recipient"
+  const text = "A2 saved excerpt without an original file."
+  const thread = await page.evaluate(async ({ title, botName, workspacePath }) => {
+    await window.api.bots.create({ name: botName, modelRef: "custom:attachment-text", instructions: "Read the existing excerpt",
+      color: "#168bea", memoryMode: "disabled" })
+    const thread = await window.api.threads.create({ title, workspacePath, model: "custom:attachment-text", agentMode: "normal" })
+    await window.api.workspace.set(thread.thread_id, workspacePath)
+    return thread.thread_id
+  }, { title, botName, workspacePath })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText(title, { exact: true }).first().click()
+  const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
+  await dropDeliveryFiles(page, chat.locator("textarea.composer-textarea"), [
+    { filename: "archived.txt", bytes: Array.from(Buffer.from(text)) }])
+  await chat.getByText("archived.txt", { exact: true }).first().waitFor()
+  await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).click()
+  const dialog = page.getByRole("dialog")
+  await dialog.getByRole("combobox").selectOption({ label: botName })
+  await dialog.getByLabel("任务名称").fill("Linked excerpt work")
+  await dialog.getByLabel("任务目标").fill("Read the excerpt.")
+  await dialog.getByRole("button", { name: "关联此会话", exact: true }).click()
+  await page.getByRole("button", { name: "获取控制权", exact: true }).click()
+  const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
+  await dropDeliveryFiles(page, editor, [{ filename: "new.png", bytes: Array.from(png) }])
+  const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 完全跳过独立图片，省略 1 张图"]
+  for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
+  await checkDeliveryConfirmation(page, editor, lines, true)
+  const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>
+    m.role === "user" && JSON.stringify(m.content).includes(text)))
+  for (let i = 0; i < 900 && !request(); i++) await new Promise(resolve => setTimeout(resolve, 100))
+  assert.ok(request(), "The text endpoint must receive the declared excerpt")
+  const users = JSON.stringify(request().messages.filter(m => m.role === "user"))
+  assert.match(users, /Only extracted text is available/)
+  assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
+  console.log("Linked ordinary draft: original-free TXT and a new PNG reached the text endpoint as an excerpt and zero images")
 }
 
 async function verifyBotTextDelivery(page, png, requests) {
@@ -821,6 +871,88 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   assert.ok(requests.some(r => r.messages?.filter(m => m.role === "user").at(-1)?.content?.includes(verbatim)))
   await verifyRejectedComposerRecovery(page, chat, composer, uiThread, workspacePath, png, requests)
   console.log("A2 text HTTP, composer, literal XML, historical projection, independent preview and receipt replay passed on all three desktop surfaces")
+}
+
+async function verifyColdLegacyImageRouting(page, workspacePath, png, requests, port) {
+  const selected = "custom:legacy-replay-target"
+  const previous = await page.evaluate(async ({ selected, port }) => {
+    const api = window.api
+    const settings = { model: await api.models.getDefault(), routing: await api.routing.getMode() }
+    await api.models.setCustomConfig({ id: "legacy-replay-target", name: "Legacy replay alternate", apiKey: "fixture",
+      baseUrl: "http://127.0.0.1:" + port + "/v1", model: "legacy-replay-target", maxTokens: 64000,
+      maxOutputTokens: 2048, inputModalities: ["text", "image"] })
+    await api.models.setDefault(selected)
+    await api.routing.setMode("auto")
+    return settings
+  }, { selected, port })
+  try {
+    for (const [label, original] of [["available", "custom:image-history"], ["removed", "custom:removed-replay-model"], ["no-model-id", null]]) {
+      const title = "Legacy frozen recovery · " + label
+      const question = "Legacy frozen image " + label
+      const fixture = await page.evaluate(async ({ selected, original, workspacePath, title, question, png }) => {
+        const api = window.api
+        const thread = await api.threads.create({ title, workspacePath, model: selected, agentMode: "normal" })
+        const threadId = thread.thread_id
+        await api.workspace.set(threadId, workspacePath)
+        const incarnation = "uuid:" + thread.metadata.cmb_thread_incarnation
+        const parsed = await api.file.parseBytes({ threadId, workspacePath, fileName: "frozen.png", bytes: Uint8Array.from(png).buffer })
+        const ref = { id: parsed.attachment.image.id, filename: "frozen.png", slot: 0 }
+        const key = "cmbcowork:message-queue:" + threadId
+        const id = crypto.randomUUID()
+        const attachmentModelBlocks = '\n\n<attachment filename="frozen.png" media="image" slot="0" />'
+        const draft = { id, text: question, modelId: original, attachmentModelBlocks, chatImages: [ref],
+          created_at: new Date(), updated_at: new Date(), imageDelivery: { workspacePath, incarnation, source: "old persisted draft",
+            frozen: { message: question + attachmentModelBlocks, ...(original ? { modelId: original } : {}), mode: "normal" } } }
+        await api.file.updateImageOwners({ action: "pin", threadId, workspacePath, incarnation, messageId: id, ids: [ref.id] })
+        const raw = JSON.stringify([draft])
+        localStorage.setItem(key, raw)
+        return { threadId, workspacePath, incarnation, messageId: id, key, raw }
+      }, { selected, original, workspacePath, title, question, png: Array.from(png) })
+      const open = async () => {
+        await page.reload({ waitUntil: "domcontentloaded" })
+        await page.getByText(title, { exact: true }).first().click()
+      }
+      const waitSettled = async () => {
+        const deadline = Date.now() + 90_000
+        let stored
+        do {
+          stored = await page.evaluate(async ({ threadId, key, question }) => {
+            const { messages } = await window.api.threads.getMessagesPage(threadId)
+            return { queue: JSON.parse(localStorage.getItem(key) ?? "[]"),
+              id: messages.find(m => m.role === "user" && JSON.stringify(m.content).includes(question))?.id }
+          }, { ...fixture, question })
+          if (stored.id && !stored.queue.length) return stored.id
+          await new Promise(resolve => setTimeout(resolve, 100))
+        } while (Date.now() < deadline)
+        throw new Error("Legacy queue did not settle: " + JSON.stringify(stored))
+      }
+      const received = () => requests.filter(r => r.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(question)))
+      await open()
+      if (label === "available") {
+        assert.equal(await waitSettled(), fixture.messageId)
+        assert.deepEqual(received().map(r => r.model), ["image-history"])
+        await page.evaluate(({ key, raw }) => localStorage.setItem(key, raw), fixture)
+        await open()
+        assert.equal(await waitSettled(), fixture.messageId)
+        assert.equal(received().length, 1, "a settled original ID cannot reach the endpoint twice")
+      } else {
+        const chat = page.locator(`[data-chat-thread-id="${fixture.threadId}"]`)
+        const retry = chat.getByRole("button", { name: "按当前视觉模型作为新提交发送" })
+        await retry.waitFor()
+        assert.deepEqual(JSON.parse(await page.evaluate(key => localStorage.getItem(key), fixture.key)), JSON.parse(fixture.raw))
+        assert.equal(received().length, 0)
+        await retry.click()
+        assert.notEqual(await waitSettled(), fixture.messageId)
+        assert.deepEqual(received().map(r => r.model), ["legacy-replay-target"])
+      }
+    }
+    console.log("Cold legacy outboxes preserved model and ID, replayed the confirmed receipt, and reissued unavailable inputs only after explicit consent")
+  } finally {
+    await page.evaluate(async original => {
+      await window.api.routing.setMode(original.routing)
+      await window.api.models.setDefault(original.model)
+    }, previous)
+  }
 }
 
 async function verifyRejectedComposerRecovery(page, chat, composer, threadId, workspacePath, png, requests) {
@@ -1220,7 +1352,7 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
   )
 }
 
-async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename }) {
+async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests }) {
   const openQuestionImage = async (number, row, name) => {
     const marker = number === "latest" ? chat.locator("[data-chat-scroll-marker]").last()
       : chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
@@ -1287,6 +1419,60 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await associate("New work on the same conversation")
   await openQuestionImage(1, message, filename)
   await openQuestionImage("latest", workMessage, workFilename)
+  await page.getByRole("button", { name: "获取控制权", exact: true }).click()
+  const refusedQuestion = "A2 rejected desktop input from a linked work"
+  await submitImage(page, chat.getByRole("button", { name: "添加文件", exact: true }), editor,
+    "refused-work.png", bytes, refusedQuestion)
+  const refused = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: refusedQuestion })
+  await refused.getByText(/投递已拒绝/).waitFor({ timeout: 90_000 })
+  const workOwner = await page.evaluate(async id => {
+    const { metadata } = await window.api.threads.get(id)
+    return { botId: metadata.botId, workId: metadata.botWorkId }
+  }, threadId)
+  const reports = () => modelRequests.filter(body => {
+    const latest = body.messages?.filter(m => m.role === "user").at(-1)?.content
+    return typeof latest === "string" && latest.includes(`"workId":"${workOwner.workId}"`) &&
+      latest.includes('"executionState":"failed"') && latest.includes('"requestContext"')
+  })
+  for (let i = 0; i < 600 && !reports().length; i++) await new Promise(resolve => setTimeout(resolve, 100))
+  assert.ok(reports().length, "the failed work must report its status to the Bot")
+  for (const report of reports()) {
+    assert.equal(/A2 rejected desktop input from a linked work|refused-work\.png/.test(JSON.stringify(report.messages)),
+      false, "the result notice and its provider history must omit the refused input")
+    assert.ok(report.messages.some(message => typeof message.content === "string" &&
+      message.content.includes('"requestContext":{"messages":[],"messagesOmitted":true}')))
+  }
+  await page.waitForFunction(async id => {
+    const tasks = (await window.api.bots.snapshot()).tasks.filter(t => t.threadId === id)
+    return tasks.every(t => !["queued", "running", "waiting_user"].includes(t.state))
+  }, threadId, { timeout: 90_000 })
+  await more.click()
+  await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
+  await page.getByRole("button", { name: "确认解除", exact: true }).click()
+  await link.waitFor()
+  await refused.getByText(/投递已拒绝/).waitFor()
+  const retained = await page.evaluate(({ threadId, refusedQuestion }) => {
+    const drafts = JSON.parse(localStorage.getItem("cmbcowork:message-queue:" + threadId) ?? "[]")
+    return drafts.find(draft => draft.text === refusedQuestion)
+  }, { threadId, refusedQuestion })
+  assert.equal(retained?.parkedForConversationLink, true)
+  assert.deepEqual(retained.botHandoffTarget, workOwner)
+  assert.equal(retained.botInputFileIds.length, 1)
+  assert.equal(retained.botAttachmentSubmission.recipients.length, 1)
+  assert.equal(retained.handoffRequestedAt, undefined)
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText(saved.title, { exact: true }).first().click()
+  await chat.locator("[data-chat-scroll-marker]").last().click()
+  await refused.getByText(/投递已拒绝/).waitFor()
+  const followUp = "Ordinary follow-up after unlinking the refused work"
+  const composer = chat.locator('textarea, [role="textbox"][contenteditable="true"]').last()
+  await composer.fill(followUp)
+  await composer.press("Enter")
+  const followUpRow = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: followUp })
+  await followUpRow.waitFor()
+  await followUpRow.locator('xpath=following::*[@data-chat-message-row and @data-message-role="assistant"][1]')
+    .getByText("Image history fixture completed.", { exact: true }).waitFor({ timeout: 90_000 })
+  await waitForIdle()
   console.log("Ordinary and work images survived link, unlink, reload and reassociation with cross-thread isolation")
 }
 

@@ -30,6 +30,7 @@ export interface AttachmentFileSummary {
   kind: "image" | "document"
   mode: "images" | "text" | "omitted"
   imageCount: number
+  excerptOnly?: true
 }
 
 export function summarizeAttachmentFiles(files: readonly FileAttachment[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
@@ -39,7 +40,8 @@ export function summarizeAttachmentFiles(files: readonly FileAttachment[], scope
       ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
     const mode = !imageCount ? "text" : scope.mode === "images" ? "images" :
       hasAuthoredAttachmentText(file) ? "text" : "omitted"
-    return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount }
+    return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
+      ...(file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
   })
 }
 

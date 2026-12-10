@@ -26,6 +26,7 @@ beforeEach(() => {
   state.routing.lastResolvedModelId = "custom:b"
   state.routing.failoverStickyModelId = "custom:b"
   state.routing.failoverStickyUntil = Date.now() + 60000
+  state.models[1].apiKey = "fixture"
   state.models[2].apiKey = "fixture"
   state.managed = ""
 })
@@ -54,6 +55,21 @@ it.each([undefined, "resume", "interrupt"] as const)("keeps the frozen endpoint 
   expect(route.orderedModelIds).toEqual(["custom:text"])
   await expect(resolveStandardTurnRouting({ ...input, attachmentDelivery: { ...attachmentDelivery, mode: "images" } }))
     .rejects.toThrow("视觉能力")
+})
+
+it("never reroutes a frozen legacy image ID to a sticky, fallback or managed replacement", async () => {
+  const request = { ...input, legacyFrozenImageReplay: true as const }
+  const replay = await resolveStandardTurnRouting(request)
+  expect(replay.orderedModelIds).toEqual(["custom:a"])
+  expect(replay.result).toMatchObject({ resolvedModelId: "custom:a", fallbackChain: [], layer: "pinned" })
+  await expect(resolveStandardTurnRouting({ ...request, requestedModelId: undefined })).rejects.toThrow("原投递模型不可用")
+  await expect(resolveStandardTurnRouting({ ...request, requestedModelId: "custom:removed" })).rejects.toThrow("原投递模型不可用")
+  await expect(resolveStandardTurnRouting({ ...request, requestedModelId: "custom:text" })).rejects.toThrow("视觉能力")
+  state.managed = "custom:b"
+  await expect(resolveStandardTurnRouting(request)).rejects.toThrow("原投递模型不可用")
+  state.managed = ""
+  state.models[1].apiKey = ""
+  await expect(resolveStandardTurnRouting(request)).rejects.toThrow("原投递模型不可用")
 })
 
 it("keeps an explicit or managed pin regardless of continuity", async () => {

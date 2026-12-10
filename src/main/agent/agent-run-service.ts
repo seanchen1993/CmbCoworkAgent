@@ -13,6 +13,13 @@ import type { CurrentRunQueuedMessage } from "./current-run-message-queue"
 /** Model-facing request text from trusted Bot preparation. The visible transcript is separate. */
 export const BOT_PREPARED_USER_REQUEST_KEY = "cmb_bot_prepared_user_request"
 
+/** Older text-only checkpoints identify a Bot attachment through its trusted prepared body. */
+export function hasBotAttachmentOrigin(metadata: Record<string, unknown> | undefined): boolean {
+  const prepared = metadata?.[BOT_PREPARED_USER_REQUEST_KEY]
+  return metadata?.cmb_chat_images_source === "bot" ||
+    (typeof prepared === "string" && /<attachment(?:\s|>)/i.test(prepared))
+}
+
 export interface AgentRunSteerRequest {
   threadId: string
   owner: LocalThreadRunOwner
@@ -237,7 +244,7 @@ export interface AgentRunExecutionContext {
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */
-  persistedUserInputProjections?: (messageIds: readonly string[]) => ReadonlyMap<string, string | null>
+  persistedUserInputProjections?: import("../bots/provider-input-projection").ProviderInputProjection
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.
    * Undefined ends that opportunity; tools, compaction and leaf models do not expose it. */
   onModelRequestState?: (interrupt: (() => boolean) | undefined) => void

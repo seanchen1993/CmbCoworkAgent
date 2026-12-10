@@ -3,7 +3,9 @@ import { resolveAgentModeFromMetadata } from "../../shared/agent-mode-metadata"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { goalManager } from "../agent/goals/runtime"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
-import { describeCheckpointForkability } from "../../shared/checkpoint-forkability"
+import { describeCheckpointForkability, getCheckpointThreadId } from "../../shared/checkpoint-forkability"
+import { getCheckpointTailUserId } from "../../shared/checkpoint-transcript"
+import type { CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import { randomUUID } from "node:crypto"
 import { isAbsolute } from "node:path"
 import { BotError } from "../../shared/bots/contracts"
@@ -92,6 +94,30 @@ function assertNoConversationApproval(threadId: string) {
     throw new BotError("CONFLICT", "请先处理原会话的审批或待用户输入。")
 }
 
+/** A refused model call leaves its sole graph error for diagnostics. Keep the
+ * checkpoint intact and reconcile that physical turn with its terminal Bot receipt. */
+function hasSettledModelRejection(host: LocalBotHost, row: NonNullable<ReturnType<typeof getThreadCore>>,
+  tuple: CheckpointTuple): boolean {
+  const sends = "pending_sends" in tuple.checkpoint ? tuple.checkpoint.pending_sends : undefined
+  if (getCheckpointThreadId(tuple) !== row.thread_id || tuple.metadata?.source !== "loop" ||
+      tuple.pendingWrites?.length !== 1 || tuple.pendingWrites[0][1] !== "__error__" ||
+      (sends !== undefined && (!Array.isArray(sends) || sends.length))) return false
+  const channels = tuple.checkpoint.channel_values
+  const queues = channels.__pregel_tasks
+  // The model_request trigger remains in the failed Pregel step. No other node
+  // or pending send may share this boundary.
+  if (channels["branch:to:model_request"] !== null ||
+      (queues !== undefined && (!Array.isArray(queues) || queues.some(q => !Array.isArray(q) || q.length))) ||
+      Object.keys(channels).some(k => k === "__start__" || k.startsWith("join:") ||
+        (k.startsWith("branch:") && k !== "branch:to:model_request"))) return false
+  const failure = tuple.pendingWrites[0][2]
+  const requestId = getCheckpointTailUserId(tuple.checkpoint)
+  const at = Date.parse(tuple.checkpoint.ts)
+  return !!requestId && Number.isFinite(at) && !!failure && typeof failure === "object" &&
+    "message" in failure && typeof failure.message === "string" && !!failure.message &&
+    host.hasSettledAttachmentRejection(row, requestId, failure.message, at)
+}
+
 async function mutate<T>(
   host: LocalBotHost,
   threadId: string,
@@ -115,11 +141,10 @@ async function mutate<T>(
           const tuple = await saver.getTuple({
             configurable: { thread_id: threadId, checkpoint_ns: "" }
           })
-          if (
-            tuple &&
-            !describeCheckpointForkability(tuple, { allowLegacyLatestFallback: true })
-              .isStableTurnBoundary
-          )
+          if (!tuple) return
+          const status = describeCheckpointForkability(tuple, { allowLegacyLatestFallback: true })
+          if (!status.isStableTurnBoundary &&
+              !(status.unstableReason === "pending_writes" && hasSettledModelRejection(host, row, tuple)))
             throw new BotError(
               "CONFLICT",
               "原会话还有未结算的执行或审批，请先在原会话处理后再关联。"

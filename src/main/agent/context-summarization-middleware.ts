@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { AsyncLocalStorage } from "node:async_hooks"
+import { createHash } from "node:crypto"
 import { ContextOverflowError } from "@langchain/core/errors"
 import type { BaseLanguageModel } from "@langchain/core/language_models/base"
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
@@ -57,6 +58,7 @@ export interface TruncateArgsSettings {
 export interface CmbSummarizationMiddlewareOptions {
   chatImageMessageScope?: import("./chat-image-middleware").ChatImageMessageScope
   projectSummaryHistory?: (messages: BaseMessage[]) => BaseMessage[]
+  projectArchiveHistory?: (messages: BaseMessage[]) => BaseMessage[]
   /** Application estimates for the selected outbound images, indexed by message. */
   getImageTokenEstimates?: (messages: BaseMessage[], context?: ChatImageRequestContext) => number[]
   model: string | BaseChatModel | BaseLanguageModel
@@ -285,7 +287,8 @@ export const SummarizationEventSchema = z.object({
   // Imported responses may describe a different prompt or model. Use provider
   // usage only from responses at or after this raw message index in a fork.
   usageStartIndex: z.number().int().nonnegative().optional(),
-  archiveIncomplete: z.boolean().optional()
+  archiveIncomplete: z.boolean().optional(),
+  attachmentProjection: z.string().optional()
 })
 
 export type SummarizationEvent = z.infer<typeof SummarizationEventSchema>
@@ -1082,8 +1085,30 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
   // Recovery selection belongs to one invocation, including nested asynchronous
   // compaction attempts. Concurrent and subsequent turns must not inherit it.
   const imageRequestContexts = new AsyncLocalStorage<ChatImageRequestContext>()
-  const renderSummaryTranscript = (messages: BaseMessage[]) =>
-    renderSummaryRequest(options.projectSummaryHistory?.(messages) ?? messages)
+  const projectHistory = (messages: BaseMessage[]) => options.projectSummaryHistory?.(messages) ?? messages
+
+  const archiveHistory = options.projectArchiveHistory ?? projectHistory
+
+  // An inherited handoff can include paraphrases of an input that is now excluded. Rebuild
+  // from the checkpoint if its summarized prefix no longer has the same provider view.
+  function attachmentProjection(messages: BaseMessage[], cutoff: number) {
+    if ((!options.projectSummaryHistory && !options.projectArchiveHistory) || !cutoff) return undefined
+    const prefix = messages.slice(0, cutoff)
+    const projected = archiveHistory(prefix)
+    if (prefix.length === projected.length && prefix.every((message, i) => message === projected[i]))
+      return undefined
+    const original = new Set(prefix)
+    const retained = new Set(projected)
+    const hash = createHash("sha256")
+    for (const [i, message] of prefix.entries()) {
+      if (!retained.has(message)) hash.update(JSON.stringify([i, message.id]))
+    }
+    for (const message of projected) {
+      if (!original.has(message))
+        hash.update(JSON.stringify([message.id, message.content, userRequestText(message)]))
+    }
+    return hash.digest("hex")
+  }
   const {
     model,
     fallbackModel,
@@ -1654,15 +1679,27 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     messages: BaseMessage[],
     state: Record<string, unknown>,
     owner?: string,
-    initialOwnerSessionId?: string
+    initialOwnerSessionId?: string,
+    replace = false
   ): Promise<string | null> {
     const filePath = getHistoryPath(state, owner, initialOwnerSessionId)
     const legacyFilePath = getLegacyHistoryPath(state, owner, initialOwnerSessionId)
-    const newSection = `## Summarized at ${new Date().toISOString()}\n\n${renderConversationHistoryMessages(messages)}\n\n`
+    const archived = archiveHistory(messages)
+    const newSection = `## Summarized at ${new Date().toISOString()}\n\n${renderConversationHistoryMessages(archived)}\n\n`
     const sectionBytes = new TextEncoder().encode(newSection)
 
     try {
       const internalBackend = resolvedBackend as InternalArtifactBackend
+      if (replace) {
+        // Never append a newly authorized section to bytes produced under the old scope.
+        const result = internalBackend.writeInternalArtifact
+          ? await internalBackend.writeInternalArtifact(filePath, newSection)
+          : resolvedBackend.uploadFiles
+            ? (await resolvedBackend.uploadFiles([[filePath, sectionBytes]]))[0]
+            : await resolvedBackend.write(filePath, newSection)
+        if (result?.error) throw new Error(result.error)
+        return filePath
+      }
       const supportsInternalAppend = Boolean(
         internalBackend.appendInternalArtifact && internalBackend.writeInternalArtifact
       )
@@ -1686,7 +1723,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           // A missing history file is expected on first compaction.
         }
       }
-      if (managedArtifactExists !== true && !existingBytes && legacyFilePath) {
+      const projected = archived.length !== messages.length || archived.some((message, i) => message !== messages[i])
+      if (managedArtifactExists !== true && !existingBytes && legacyFilePath && !projected) {
         if (resolvedBackend.downloadFiles) {
           try {
             const responses = await resolvedBackend.downloadFiles([legacyFilePath])
@@ -1751,6 +1789,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     maxAdditionalAttempts?: number,
     fitInheritedHandoff = false
   ): Promise<string> {
+    messages = projectHistory(messages)
     let attemptMessages = fitInheritedHandoff ? messages.map(sanitizeSummaryMedia) : messages
     let attemptInitialRequest = initialUserRequest
     let attemptLatestRequest = latestUserRequest
@@ -1811,7 +1850,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       buildRequest: (transcript: string, compactInstructions?: boolean) => BaseMessage[]
     ): boolean => {
       const compactRequestBytes = (): number =>
-        summaryRequestBytes(buildRequest(renderSummaryTranscript(attemptMessages), true))
+        summaryRequestBytes(buildRequest(renderSummaryRequest(attemptMessages), true))
       if (fitInheritedHandoff) {
         const contentBudget = Math.min(byteBudget, inputTarget ?? Infinity)
         if (preferCompleteTranscript && compactRequestBytes() <= byteBudget) return false
@@ -1857,7 +1896,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       const withHandoff = (remaining: BaseMessage[]): BaseMessage[] =>
         handoff ? [handoff, ...remaining] : remaining
       const fitsRequest = (messages: BaseMessage[]): boolean => {
-        const transcript = renderSummaryTranscript(withHandoff(messages))
+        const transcript = renderSummaryRequest(withHandoff(messages))
         return summaryRequestBytes(buildRequest(transcript)) <= byteBudget ||
           (preferCompleteTranscript && summaryRequestBytes(buildRequest(transcript, true)) <= byteBudget)
       }
@@ -1931,11 +1970,11 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           }
         })
       ]
-      let conversationTranscript = renderSummaryTranscript(attemptMessages)
+      let conversationTranscript = renderSummaryRequest(attemptMessages)
       if (!preflightChecked && retryByteBudget !== undefined &&
           summaryRequestBytes(buildRequest(conversationTranscript)) > retryByteBudget) {
         trimMessagesForRetry(retryByteBudget, inputTarget, buildRequest)
-        conversationTranscript = renderSummaryTranscript(attemptMessages)
+        conversationTranscript = renderSummaryRequest(attemptMessages)
       }
       const summaryMessages =
         retryByteBudget === undefined
@@ -2037,7 +2076,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         let nextRequest: BaseMessage[]
         try {
           nextRequest = fitSummaryRequestToBytes(
-            renderSummaryTranscript(attemptMessages),
+            renderSummaryRequest(attemptMessages),
             retryByteBudget,
             buildRequest,
             preferCompleteTranscript
@@ -2083,7 +2122,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     owner?: string,
     initialOwnerSessionId?: string,
     historyMessages: BaseMessage[] = messagesToSummarize,
-    fitInheritedHandoff = false
+    fitInheritedHandoff = false,
+    replaceArchive = false
   ): Promise<{
     summary: string
     filePath: string | null
@@ -2111,7 +2151,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       historyMessages,
       state,
       owner,
-      initialOwnerSessionId
+      initialOwnerSessionId,
+      replaceArchive
     )
     // Local archival writes are intentionally allowed to finish once started,
     // but a cancellation that arrives during that short window must prevent
@@ -2147,7 +2188,9 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     owner?: string,
     historySourceMessages: BaseMessage[] = truncatedMessages,
     diagnostics?: CompactionDiagnostics,
-    rejectedRequest?: { error: unknown }
+    rejectedRequest?: { error: unknown },
+    previousEvent?: SummarizationEvent,
+    replaceArchive = false
   ): Promise<any> {
     const invokeShortHandoff = async (
       summaryMessage: HumanMessage,
@@ -2173,7 +2216,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         !request.state._summarizationSessionId)
         ? `session_${crypto.randomUUID().substring(0, 8)}`
         : undefined
-    const previousEvent = getValidSummarizationEvent(request.state, owner)
+    const initialUserRequest = findInitialUserRequest(truncatedMessages, archiveHistory(request.messages))
     const nextUsageStartIndex =
       previousEvent?.usageStartIndex === undefined
         ? undefined
@@ -2209,7 +2252,6 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     }
     if (noProgress && rejectedRequest && previousEvent?.usageStartIndex !== undefined) {
       const tail = truncatedMessages.slice(1)
-      const initialUserRequest = findInitialUserRequest(truncatedMessages, request.messages)
       const lastPromptAnchor = readSummaryPromptInitialRequest(previousEvent.summaryMessage, initialUserRequest)
       const inputBudget = postCompactionInputBudgetTokens ?? maxInputTokens
       const count = (messages: BaseMessage[]): number =>
@@ -2319,14 +2361,16 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     const currentUserIndex = exactUserIndex >= 0
       ? exactUserIndex
       : truncatedMessages.map(isRealUserMessage).lastIndexOf(true)
+    const pendingAttachment = exactUserIndex >= 0 && options.projectArchiveHistory &&
+      !options.projectArchiveHistory([truncatedMessages[exactUserIndex]]).length
     const currentHasImages = (imageTokenEstimates(truncatedMessages)[currentUserIndex] ?? 0) > 0 ||
       outboundImageCount(truncatedMessages[currentUserIndex]) > 0
-    if (currentHasImages && currentUserIndex < cutoffIndex) {
+    if ((currentHasImages || pendingAttachment) && currentUserIndex < cutoffIndex) {
       // A provider rejection may expose a local underestimate inside the keep
       // budget. Evict real history before the image when that advances raw state;
       // rewriting only an existing synthetic summary would make no progress.
       if (currentUserIndex === 0 || (previousEvent != null && currentUserIndex <= 1))
-        throw new Error("当前图片轮次超出模型上下文，请减少图片后重试")
+        throw new Error(pendingAttachment && !currentHasImages ? "当前附件轮次超出模型上下文，请减少附件后重试" : "当前图片轮次超出模型上下文，请减少图片后重试")
       cutoffIndex = currentUserIndex
     }
     if (noProgress) {
@@ -2342,11 +2386,10 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     const preservedMessages = truncatedMessages.slice(cutoffIndex)
     const historyMessagesToSummarize = historySourceMessages.slice(0, cutoffIndex)
     const preservedHistoryMessages = historySourceMessages.slice(cutoffIndex)
-    const initialUserRequest = findInitialUserRequest(truncatedMessages, request.messages)
     const forceWholeFork = noProgress && hasInheritedHandoff
-    const latestUserRequest = preservedMessages.some(isRealUserMessage)
+    const latestUserRequest = projectHistory(preservedMessages).some(isRealUserMessage)
       ? null
-      : findLatestUserRequest(messagesToSummarize)
+      : findLatestUserRequest(projectHistory(messagesToSummarize))
     const outerInputBudget =
       typeof postCompactionInputBudgetTokens === "number" && postCompactionInputBudgetTokens > 0
         ? postCompactionInputBudgetTokens
@@ -2375,6 +2418,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     const lastPromptAnchor = previousEvent
       ? readSummaryPromptInitialRequest(previousEvent.summaryMessage, initialUserRequest)
       : initialUserRequest
+    const prefixCutoff = previousEvent ? previousEvent.cutoffIndex + cutoffIndex - 1 : cutoffIndex
+    let projectedPrefix = attachmentProjection(request.messages, prefixCutoff)
     const summaryResult = await summarizeMessages(
       messagesToSummarize,
       resolvedModel,
@@ -2389,7 +2434,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       owner,
       initialOwnerSessionId,
       historyMessagesToSummarize,
-      hasInheritedHandoff
+      hasInheritedHandoff,
+      replaceArchive
     )
 
     let finalFilePath = summaryResult.filePath
@@ -2422,14 +2468,14 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       )
     }
 
-    if (needsWholeConversationRetry && currentHasImages) {
-      throw new Error("当前图片轮次超出模型上下文，请减少图片后重试")
+    if (needsWholeConversationRetry && (currentHasImages || pendingAttachment)) {
+      throw new Error(pendingAttachment && !currentHasImages ? "当前附件轮次超出模型上下文，请减少附件后重试" : "当前图片轮次超出模型上下文，请减少图片后重试")
     }
     if (needsWholeConversationRetry) {
       // Keep the active request available even when tool results follow it
       // and the byte fitter keeps only the edges of the transcript.
       const wholeLatestUserRequest = hasInheritedHandoff
-        ? forceWholeFork ? latestUserRequest : findLatestUserRequest(truncatedMessages)
+        ? forceWholeFork ? latestUserRequest : findLatestUserRequest(projectHistory(truncatedMessages))
         : null
       let wholeSummary = summaryResult.summary
       let retryEstimatedTokens = estimatedModifiedTokens
@@ -2438,6 +2484,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       // A forced fork compaction already summarized the complete effective
       // input. Use its remaining attempt to shorten that handoff if needed.
       if (!forceWholeFork) {
+        projectedPrefix = attachmentProjection(request.messages, request.messages.length)
         const retryResult = await summarizeMessages(
           truncatedMessages,
           resolvedModel,
@@ -2560,6 +2607,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       update: {
         _summarizationEvent: {
           cutoffIndex: finalStateCutoffIndex,
+          ...(projectedPrefix && { attachmentProjection: projectedPrefix }),
           summaryMessage: finalSummaryMessage,
           filePath: finalFilePath,
           ...(nextUsageStartIndex !== undefined && { usageStartIndex: nextUsageStartIndex }),
@@ -2609,8 +2657,21 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           }
         }
         const owner = getStateOwner(request)
-        const event = getValidSummarizationEvent(request.state, owner)
+        const saved = getValidSummarizationEvent(request.state, owner)
         const messages = request.messages ?? []
+        const event = saved && saved.attachmentProjection === attachmentProjection(messages, saved.cutoffIndex)
+          ? saved : undefined
+        if (saved?.filePath && !event) {
+          // Rewrite only the session-owned managed archive; a checkpoint cannot name another file.
+          const session = request.state._summarizationSessionId
+          if (typeof session === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(session)) {
+            const ownedPath = getHistoryPath(request.state, owner).replaceAll("\\", "/")
+            if (saved.filePath.replaceAll("\\", "/") === ownedPath &&
+                !await offloadToBackend(getBackend(request.state), messages.slice(0, saved.cutoffIndex),
+                  request.state, owner, undefined, true))
+              throw new Error("无法更新当前会话的附件历史档案，请重试")
+          }
+        }
         const effectiveMessages = event
           ? [event.summaryMessage, ...messages.slice(event.cutoffIndex)]
           : messages
@@ -2650,7 +2711,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           }
         }
 
-        const previousEvent = getValidSummarizationEvent(request.state, owner)
+        const previousEvent = event
         const estimatedImageTokens = imageTokenEstimates(truncatedMessages)
           .reduce((sum, tokens) => sum + tokens, 0)
         const largestMessages = effectiveMessages
@@ -2722,7 +2783,9 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
             owner,
             effectiveMessages,
             diagnostics,
-            rejectedRequest
+            rejectedRequest,
+            event,
+            Boolean(saved && !event)
           )
           await diagnostics.finish("completed", options.onDiagnostic)
           return result

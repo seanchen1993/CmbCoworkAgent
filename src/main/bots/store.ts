@@ -14,7 +14,7 @@ import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
-import { assertFrozenBotRecipients, botDeliveryPlan, botSkillAttachmentLabel, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
+import { assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
   inputAttachmentHash,
@@ -210,6 +210,14 @@ function omittedWorkResult(alias: string): string {
       OR (json_extract(${alias}.origin_json,'$.kind')='notification'
         AND json_extract(${alias}.origin_json,'$.notificationKind')='command'))
       AND json_extract(${alias}.origin_json,'$.workResultSilent') IS 1))`
+}
+
+function unconfirmedAttachmentResult(origin: BotTaskOrigin): string | undefined {
+  if ((origin.kind !== "user" && origin.kind !== "work") ||
+      !origin.attachmentDelivery || origin.attachmentDeliveryConfirmed) return
+  return origin.kind === "user" && origin.attachmentTransport === "rejected"
+    ? "附件请求已被端点拒绝，请在原任务中核对。"
+    : "附件投递尚未确认，请在原任务中核对。"
 }
 
 function projectedWorkTitle(title: string, flags: number): string {
@@ -420,10 +428,12 @@ export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
   attachmentEndpoint?: (bot: BotDefinition, work?: BotWorkItem | null) => import("../../shared/attachment-delivery").AttachmentEndpoint
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
-    userText: string, allowTextOnly?: boolean) {
+    userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"]) {
+    if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
+      throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
-    return botDeliveryPlan(bot.id, files, userText, this.attachmentEndpoint(bot, work), allowTextOnly)
+    return botDeliveryPlan(bot.id, files, userText, this.attachmentEndpoint(bot, work), allowTextOnly, excerpts)
   }
 
   readonly features: BotFeatureStore
@@ -3419,11 +3429,12 @@ export class BotStore {
         t.mock_source_json,t.prepared_input,t.input_preparation_required,t.state,t.created_at,t.updated_at
         FROM bot_tasks t JOIN bot_thread_history_owners h ON h.id=t.work_id AND h.thread_id=t.thread_id
         WHERE t.bot_id=? AND t.rowid>? AND (t.prepared_input IS NOT NULL OR t.input_preparation_required=1 OR
+          json_type(t.origin_json,'$.attachmentDelivery')='object' OR
           (json_extract(t.origin_json,'$.kind')='user' AND
             (json_type(t.origin_json,'$.replyTo')='object' OR json_type(t.origin_json,'$.explicitSkill')='object')))
         ORDER BY t.rowid LIMIT 100`, [botId, after])
       for (const row of batch) {
-        const projected = this.inputProjection(row)
+        const projected = this.inputProjection(row, true)
         const origin: BotTaskOrigin = row.origin_json ? JSON.parse(String(row.origin_json)) : { kind: "user" }
         if (projected !== undefined || (origin.kind === "user" && (origin.replyTo || origin.explicitSkill))) {
           const retainedOrigin = { kind: "user", ...(origin.kind === "user" && origin.replyTo ? { replyTo: origin.replyTo } : {}),
@@ -3921,14 +3932,14 @@ export class BotStore {
 
   recordGroupInputAccess(task: BotTask, body: string) {
     const files = this.groupImagesForTask(task)
-    const ids = retainedInputFileIds(files.filter(file => !hasBotInputImages(file)), body, task)
+    const ids = retainedInputFileIds(files.filter(file => canReadGroupOriginal(task, file)), body, task)
     this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.allowedInputFileIds',json(?)) WHERE id=?",
       [JSON.stringify(ids), task.id])
   }
 
   groupOriginalForTask(task: BotTask, inputId: string): BotInputFile {
     const file = this.groupImagesForTask(task).find(item => item.id === inputId)
-    if (!file || hasBotInputImages(file) || task.origin.kind !== "group" || !task.origin.allowedInputFileIds?.includes(inputId))
+    if (!file || !canReadGroupOriginal(task, file) || task.origin.kind !== "group" || !task.origin.allowedInputFileIds?.includes(inputId))
       throw new BotError("CONFLICT", "此群任务没有该原件的读取授权")
     return file
   }
@@ -4157,6 +4168,8 @@ export class BotStore {
     // null is the Runtime's internal Goal receipt: clear attachment grants only,
     // without treating its empty sentinel as a rewrite of the user's request.
     const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
+    if (origin.kind === "user" && origin.attachmentSubmission?.excerpts?.length)
+      assertPreparedBotExcerpts(origin.attachmentSubmission, body)
     const routing = origin.kind === "user" && origin.attachmentDelivery && selectedMainBotSkill(task)
     const allowedInputFileIds = routing ? files.filter(file => {
       const label = botSkillAttachmentLabel(file), at = body?.indexOf(label) ?? -1
@@ -4211,13 +4224,13 @@ export class BotStore {
   }
 
   /** Model-only projection. No entry means unchanged; null means never accepted. */
-  private inputProjection(row: Record<string, unknown>): string | null | undefined {
+  private inputProjection(row: Record<string, unknown>, historical = false): string | null | undefined {
     const origin: BotTaskOrigin = row.origin_json ? JSON.parse(String(row.origin_json)) : { kind: "user" }
     const source = row.mock_source_json ? JSON.parse(String(row.mock_source_json)) as BotMockSource : undefined
     if ((origin.kind === "group" || origin.kind === "work" || origin.kind === "user") &&
         origin.attachmentDelivery && !origin.attachmentDeliveryConfirmed &&
         !(origin.kind === "user" && origin.attachmentTargetTaskId) &&
-        !["running","waiting_user"].includes(String(row.state))) return null
+        (historical || !["running","waiting_user"].includes(String(row.state)))) return null
     if (!tracksBotInputPreparation({ origin, mockSource: source })) return undefined
     // Accepted preparation is not injection. A queued supplement remains owned
     // by its inbox until the original dispatch/injection path consumes it.
@@ -4262,7 +4275,7 @@ export class BotStore {
       for (const row of this.rows(
         `SELECT request_id,state,origin_json,mock_source_json,prepared_input,input_preparation_required${purpose === "reply" ? ",message" : ""} FROM bot_tasks
          WHERE bot_id=? AND thread_id=? AND request_id IN (${placeholders})${workFilter}`, args)) {
-        let content = this.inputProjection(row)
+        let content = this.inputProjection(row, true)
         const origin: BotTaskOrigin | undefined = purpose === "reply" && row.origin_json ? JSON.parse(String(row.origin_json)) : undefined
         if (purpose === "reply" && content === undefined && origin?.kind === "user" && origin.replyTo && typeof row.message === "string")
           content = row.message
@@ -4591,7 +4604,8 @@ export class BotStore {
       if (input.attachmentSubmission) {
         if (origin.kind !== "user" || mockSource || retainedInputFileIds(files, input.message).length !== files.length)
           throw new BotError("INVALID_INPUT", "附件授权与当前请求不一致")
-        const planned = this.planBotAttachments(bot, work, files, input.attachmentSubmission.userText, input.attachmentSubmission.allowTextOnly)
+        const planned = this.planBotAttachments(bot, work, files, input.attachmentSubmission.userText,
+          input.attachmentSubmission.allowTextOnly, input.attachmentSubmission.excerpts)
         assertFrozenBotRecipients(input.attachmentSubmission, [planned], files, input.message)
         origin = { ...origin, attachmentDelivery: planned.scope, attachmentSubmission: input.attachmentSubmission, imageAdmission: "pending" }
       }
@@ -5269,6 +5283,34 @@ export class BotStore {
     return result
   }
 
+  hasSettledAttachmentRejection(row: ThreadIncarnationRow & { thread_id: string },
+    requestId: string, error: string, at: number) {
+    const matches = this.rows(`SELECT bot_id,work_id FROM bot_exchange_records
+      WHERE thread_id=? AND request_id=? AND audience_key='desktop' AND state='failed'
+      AND error=? AND created_at<=? AND updated_at>=?
+      AND json_extract(origin_json,'$.kind')='user'
+      AND json_extract(origin_json,'$.attachmentDelivery.version')=1
+      AND json_extract(origin_json,'$.attachmentTransport')='rejected'
+      AND json_extract(origin_json,'$.attachmentDeliveryConfirmed') IS NOT 1
+      AND json_extract(origin_json,'$.attachmentTargetTaskId') IS NULL`,
+      [row.thread_id, requestId, error, at, at])
+    if (matches.length !== 1) return false
+    const { bot_id: botId, work_id: workId } = matches[0]
+    const current = this.conversations.forThread(row.thread_id)
+    if (current && current.id === workId && current.botId === botId && !current.source) {
+      try {
+        verifyWorkDeletionThread(current, row, JSON.parse(row.metadata || "{}"))
+        return true
+      } catch { return false }
+    }
+    // The same physical error may still be the head when a detached thread is
+    // linked again. A previous owner's native incarnation must still match.
+    return this.desktopDeliveryWorks(row.thread_id).some(owner =>
+      owner.botId === botId && owner.id === workId && owner.conversation?.state === "detached" &&
+      owner.conversation.ref.kind === "local_thread" && owner.conversation.ref.threadId === row.thread_id &&
+      matchesThreadIncarnation(row, owner.conversation.ref.incarnation))
+  }
+
   /** Read-only edit metadata for the exact native conversation, including deleted former owners. */
   historicalMessageOrigins(
     threadId: string,
@@ -5305,7 +5347,9 @@ export class BotStore {
         return [{ id: String(row.id), requestId: String(row.request_id), state: String(row.state) as BotTaskState,
           ...(ids?.length ? { imageSelection: { botId: String(row.bot_id), workId: String(row.work_id), ids } } : {}),
           origin: { kind: "user" as const,
-            ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery, attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed } : {}),
+            ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
+              attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed,
+              attachmentTransport: origin.attachmentTransport } : {}),
             ...(origin.explicitSkill ? { explicitSkill: origin.explicitSkill } : {}),
             ...(origin.replyTo ? { replyTo: origin.replyTo } : {}) } }]
       })
@@ -8869,8 +8913,9 @@ export class BotStore {
       this.retireWorkResultReview(work.id)
       return false
     }
-    const text = result && !isBotRoutineSilent(result) ? result : review.outcome?.text ??
-      task.error ?? "本轮没有可确认的结果，请查看原任务。"
+    const attachmentFailure = unconfirmedAttachmentResult(task.origin)
+    const text = attachmentFailure ?? (result && !isBotRoutineSilent(result) ? result : review.outcome?.text ??
+      task.error ?? "本轮没有可确认的结果，请查看原任务。")
     const finalMessageId = silentFinal
       ? this.workReviewResultMessageId(work.threadId, review)
       : this.workResultExecutionEvidence(task).finalMessageId
@@ -8884,8 +8929,9 @@ export class BotStore {
         finalMessageId: finalMessageId ?? null
       }
     }
-    if (inputRejected) {
-      this.queueUnverifiedWorkReviewPublication(work, updated, "blocked", "输入检查未通过，本轮未执行。请查看原任务。")
+    if (inputRejected || attachmentFailure) {
+      this.queueUnverifiedWorkReviewPublication(work, updated, "blocked",
+        attachmentFailure ?? "输入检查未通过，本轮未执行。请查看原任务。")
       updated.phase = "settled"
     } else if (task.state === "interrupted" || task.state === "outcome_unknown") {
       this.queueUnverifiedWorkReviewPublication(work, updated, "interrupted", "执行结果未确认，已有成果待核验。请查看原任务。")
@@ -9213,10 +9259,11 @@ export class BotStore {
     // recordPreparedInput writes this host-only receipt atomically with the body,
     // including [] for inputs without files. A stop before preparation has no
     // approved request context; preserve the outcome, not the unexamined input.
-    if (task.state !== "completed" &&
+    const attachmentFailure = unconfirmedAttachmentResult(task.origin)
+    if (attachmentFailure || (task.state !== "completed" &&
         (task.origin.kind === "user" || task.origin.kind === "work") &&
         (!task.mockSource || (task.mockSource.transport === "im" && task.mockSource.personal)) &&
-        task.origin.allowedInputFileIds === undefined)
+        task.origin.allowedInputFileIds === undefined))
       includeRequestContext = false
     const preparedBody = this.rows("SELECT prepared_input FROM bot_tasks WHERE id=?", [task.id])[0]?.prepared_input
     const requestBody = this.replyInputBody(String(preparedBody ?? task.message), task.origin, true)
@@ -9237,10 +9284,10 @@ export class BotStore {
       executionState: task.state
     }
     const verified =
-      task.state === "completed" && files?.length
+      !attachmentFailure && task.state === "completed" && files?.length
         ? parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files }))
         : null
-    const text = result || task.error || "本轮没有返回可确认的结果，请查看原任务。"
+    const text = attachmentFailure || result || task.error || "本轮没有返回可确认的结果，请查看原任务。"
     // Only this physical run's inputs: edits made in Chat/task view are absent from main history.
     // Bound by the recorded execution, never by whichever message happens to be newest now.
     const supplements = includeRequestContext ? this.rows(
@@ -9252,12 +9299,14 @@ export class BotStore {
        ORDER BY created_at DESC,rowid DESC LIMIT 9`,
       [work.id, task.botId, task.threadId, task.id]
     ) : []
+    const admittedSupplements = supplements.filter(row =>
+      !unconfirmedAttachmentResult(JSON.parse(String(row.origin_json))))
     const requestContext = {
       messages: [
         ...(includeRequestContext && (task.origin.kind === "user" || task.origin.kind === "work" || task.mockSource?.personal)
           ? [{ text: requestBody.slice(0, 4000), truncated: requestBody.length > 4000 }]
           : []),
-        ...supplements
+        ...admittedSupplements
           .slice(0, 8)
           .reverse()
           .map((row) => {
@@ -9268,7 +9317,8 @@ export class BotStore {
       ],
       // Scheduled instructions are intentionally not forwarded as user requests.
       // An empty request list therefore is not complete execution context.
-      messagesOmitted: !includeRequestContext || supplements.length > 8 || task.origin.kind === "schedule"
+      messagesOmitted: !includeRequestContext || supplements.length > 8 ||
+        admittedSupplements.length !== supplements.length || task.origin.kind === "schedule"
     }
     const message = JSON.stringify({
       workId: work.id,
@@ -11346,7 +11396,7 @@ export class BotStore {
   preflightAttachments(input: BotAttachmentPreflight, row?: ThreadIncarnationRow & { thread_id: string }) {
     const { files, work, bots } = this.preflightAttachmentSources(input, row)
     const question = groupAttachmentQuestion(input.userText, input.mentions)
-    return bots.map(bot => this.planBotAttachments(bot, work, files, question, input.allowTextOnly))
+    return bots.map(bot => this.planBotAttachments(bot, work, files, question, input.allowTextOnly, input.excerpts))
   }
 
   queryGroupAttachmentSubmission(groupId: string, requestId: string): "accepted" | "absent" {
@@ -11444,6 +11494,7 @@ export class BotStore {
       if (images) {
         const files = this.groupComposerFiles(group.id, input.inputImageIds!)
         const submission = input.attachmentSubmission
+        if (submission?.excerpts) throw new BotError("INVALID_INPUT", "群附件不能引用未保留原件的草稿摘要")
         if (submission) {
           const attachments = files.map(file => file.attachment!)
           const blocks = buildAttachmentMessageParts(attachments).attachmentModelBlocks

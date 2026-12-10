@@ -787,6 +787,10 @@ export class LocalBotHost {
     this.requireRunning()
     return this.store.historicalMessageOrigins(...args)
   }
+  hasSettledAttachmentRejection(...args: Parameters<BotStore["hasSettledAttachmentRejection"]>) {
+    this.requireRunning()
+    return this.store.hasSettledAttachmentRejection(...args)
+  }
   legacyHistoryRequests(...args: Parameters<BotStore["legacyHistoryRequests"]>) {
     this.requireRunning()
     return this.store.legacyHistoryRequests(...args)

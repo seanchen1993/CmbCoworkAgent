@@ -12,7 +12,7 @@ import {
   parkLinkedConversationQueue,
   parkOrdinaryConversationQueue
 } from "./bot-conversation-transition"
-import { getQueuedModelContent, nextOrdinaryQueuedMessage, prepareParkedSkillResume, queueStorageKey } from "./queued-message-content"
+import { canResumeParkedQueuedMessage, getQueuedModelContent, nextOrdinaryQueuedMessage, prepareParkedSkillResume, queueStorageKey } from "./queued-message-content"
 import { canonicalBotMessageInput } from "../../../shared/bots/message-mentions"
 import { formatSkillUseBlock, parseSkillUseBlock } from "../features/slash-commands/skill-marker"
 import { isThreadRetired, useAppStore } from "./store"
@@ -419,6 +419,37 @@ describe("association queue transitions", () => {
       bot: { id: "owner" }, work: { id: "work", threadId: "original" }
     } as BotWorkConversationResolution)
     expect(f.queue.some(draft => draft.id === "draft-0")).toBe(false)
+  })
+  it.each(["accepted", "rejected"] as const)("uses the full frozen Bot attachment receipt when unlinking %s input", async state => {
+    const f = fixture(true)
+    const ids = ["input-00000000-0000-4000-8000-000000000001"]
+    const owner = { botId: "owner", workId: "work" }
+    const attachmentSubmission = { userText: "Original 0", allowTextOnly: true,
+      recipients: [{ botId: owner.botId, scope: { version: 1 as const, modelId: "custom:text",
+        mode: "text" as const, capability: "text" as const, omittedImages: 1 } }] }
+    const actions = f.context.getThreadActions("original")
+    actions.updateQueuedMessage("draft-0", { botInputFileIds: ids, botAttachmentSubmission: attachmentSubmission })
+    actions.updateQueuedMessage("draft-2", { botInputFileIds: ids })
+    const expected = createHash("sha256").update(canonicalBotMessageInput("Original 0", undefined, ids,
+      undefined, attachmentSubmission)).digest("hex")
+    receipt.mockImplementation(async (_bot, checks: { requestId: string; messageHash: string }[]) =>
+      checks.map(c => ({ requestId: c.requestId, state: c.requestId === "draft-0"
+        ? c.messageHash === expected ? state : "conflict" : "accepted" })))
+    const link = { bot: { id: owner.botId }, work: { id: owner.workId, threadId: "original" } } as BotWorkConversationResolution
+    await parkLinkedConversationQueue(f.context, link)
+    expect(f.queue.some(draft => draft.id === "draft-0")).toBe(false)
+    const restored = f.queue.find(draft => draft.text === "Original 0")
+    if (state === "accepted") expect(restored).toBeUndefined()
+    else expect(restored).toMatchObject({ parkedForConversationLink: true, botHandoffTarget: owner,
+      handoffRequestedAt: undefined, botInputFileIds: ids, botAttachmentSubmission: attachmentSubmission })
+    expect(f.queue.find(draft => draft.id === "draft-2")).toMatchObject({ parkedForConversationLink: true, botHandoffTarget: owner })
+    expect(f.queue.filter(d => d.botInputFileIds?.length).every(d => !canResumeParkedQueuedMessage(d))).toBe(true)
+    await parkOrdinaryConversationQueue(f.context, "original")
+    const other = { ...link, work: { ...link.work, id: "other-work" } }
+    await parkLinkedConversationQueue(f.context, other)
+    expect(f.queue.filter(d => d.botInputFileIds?.length).every(d => d.botHandoffTarget?.workId === owner.workId)).toBe(true)
+    const next = { ...f.queue.at(-1)!, text: "A new native message", parkedForConversationLink: false }
+    expect(nextOrdinaryQueuedMessage([...f.queue, next])).toBe(next)
   })
   it("resumes only the verified original skill and full parked draft in the ordinary queue", async () => {
     const f = fixture(true)

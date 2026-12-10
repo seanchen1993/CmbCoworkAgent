@@ -91,7 +91,7 @@ import { BOT_TEAM_UNSUPPORTED } from "../../shared/bots/team-policy"
 import { getGlobalMcpCapabilityService } from "../mcp/capability-service"
 import { createBotWorkTools, createBotWorkResultTools } from "./work-tools"
 import { projectSkillWorkInput, retainedInputFileIds, verifyInputFiles } from "./input-files"
-import { botFrozenScope, projectTextBotAttachments } from "./attachment-delivery"
+import { botFrozenScope, canReadGroupOriginal, projectTextBotAttachments } from "./attachment-delivery"
 import type { BotMockExecution } from "../../shared/bots/mock-channel"
 import {
   botMockMetadataSafe,
@@ -116,7 +116,8 @@ import { projectForegroundCommand } from "./work-result-process"
 import { hashBotFile } from "./file-copy"
 import { isUnredirectedBotFileReference, resolveBotWorkspaceFile } from "./workspace-file"
 import { botAttachmentReceiptKey, botSnapshotSourceRoot, createBotInputHistoryResolver, workAttachmentStorage } from "./attachment-storage"
-import { botHistoryInputProjection, tracksBotInputPreparation } from "./history-input-projection"
+import { providerInputProjection } from "./provider-input-projection"
+import { tracksBotInputPreparation } from "./history-input-projection"
 
 function isBackgroundCommitSkip(event: SchedulerRendererEvent): boolean {
   if (event.type !== "custom" || event.data.type !== "auto_commit_result") return false
@@ -1505,7 +1506,8 @@ export function createLocalBotRunPort(
           const hasInputFiles = (task.origin.kind === "user" || task.origin.kind === "work") && Boolean(task.origin.inputFileIds?.length)
           const hasGroupImages = task.origin.kind === "group"
           const files = hasInputFiles || hasGroupImages ? getHost().inputFilesForTask(task.id) : []
-          const groupOriginals = task.origin.kind === "group" && task.origin.groupInputFiles && files.some(file => !hasBotInputImages(file))
+          const groupOriginals = task.origin.kind === "group" && task.origin.groupInputFiles &&
+            files.some(file => canReadGroupOriginal(task, file))
           const routingSkill = selectedMainBotSkill(task)
           const routingAttachments = !!routingSkill && !!botFrozenScope(task)
           const frozenScope = routingAttachments ? undefined : botFrozenScope(task)
@@ -1658,9 +1660,12 @@ export function createLocalBotRunPort(
             ? botAttachmentReceiptKey(task.threadId, threadRow) : undefined
           const workMetadata = work?.conversation
             ? JSON.parse(threadRow?.metadata || "{}") : undefined
-          const inputProjection = threadRow && botHistoryInputProjection(task.threadId, threadRow, {
-            botId: bot.id, workId: work?.id
-          })
+          const historyThreadId = previewThreadId ?? task.threadId
+          const historyRow = previewThreadId ? getThreadCore(previewThreadId) : threadRow
+          const historyWorkId = previewThreadId && task.origin.kind === "work_result" ? task.origin.workId : work?.id
+          const inputProjection = providerInputProjection(historyThreadId, historyRow, {
+            botId: bot.id, workId: historyWorkId
+          }, ids => getHost().inputProjections(bot.id, historyThreadId, ids))
           const capture = work && !simulated ? {
             threadId: task.threadId,
             begin: (callId: string) => {
@@ -1797,7 +1802,7 @@ export function createLocalBotRunPort(
                     return result
                   }
                 } : {}),
-                persistedUserInputProjections: inputProjection || (ids => getHost().inputProjections(bot.id, task.threadId, ids)),
+                persistedUserInputProjections: inputProjection,
                 ...(tracksPreparedInput ? {
                   onUserPromptPrepared: (body: string, receipt?: { internalGoalInput: true }) => {
                     if (resultRepair && (receipt?.internalGoalInput || !repairAllowed())) {

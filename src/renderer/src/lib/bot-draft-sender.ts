@@ -88,7 +88,7 @@ export function queueBotChatDraft(
   return draft
 }
 
-async function checkFor(draft: QueuedMessage): Promise<BotRequestCheck> {
+export async function botDraftReceiptCheck(draft: QueuedMessage): Promise<BotRequestCheck> {
   const input = getQueuedBotMessageInput(draft)
   const bytes = new TextEncoder().encode(canonicalBotMessageInput(input.message, input.mentions, input.inputFileIds, input.explicitSkill, input.attachmentSubmission))
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
@@ -152,7 +152,7 @@ export class BotDraftSender {
       this.withdrawing.add(current.id)
       try {
         const workId = this.receiptWorkId(current)
-        const check = await checkFor(current)
+        const check = await botDraftReceiptCheck(current)
         if (this.queue.getQueuedMessage(current.id) !== current) return
         const state = hostQueued || visualState === "queued" ? "queued" : (await this.readReceipt(check, workId)).state
         if (this.queue.getQueuedMessage(current.id) !== current) return
@@ -221,7 +221,7 @@ export class BotDraftSender {
   }
 
   private async accepted(draft: QueuedMessage, detail?: string): Promise<boolean> {
-    const check = await checkFor(draft)
+    const check = await botDraftReceiptCheck(draft)
     const receipt = await this.readReceipt(check, this.receiptWorkId(draft))
     this.observeVisualReceipt(draft.id, receipt.state)
     if (receipt.state === "accepted" || receipt.state === "withdrawn") {
@@ -335,12 +335,13 @@ export class BotDraftSender {
         const outcome = await authorizeAttachmentDelivery(allowTextOnly => {
           if (!this.client.preflightAttachments) throw new Error("当前主机无法核对附件范围")
           return this.client.preflightAttachments({ botId: this.botId, workId: this.target?.workId,
-            inputIds: original.botInputFileIds ?? [], userText: previous.userText, allowTextOnly })
+            inputIds: original.botInputFileIds ?? [], userText: previous.userText, allowTextOnly,
+            ...(previous.excerpts ? { excerpts: previous.excerpts } : {}) })
         }, recipients => current() && (previous.allowTextOnly === true && recipients.every(item =>
           sameDeliveryScope(previous.recipients.find(prior => prior.botId === item.botId)?.scope, item.scope)) ||
           confirmTextDelivery(recipients)))
         if (!current()) return
-        const submission = { userText: previous.userText, ...outcome }
+        const submission = { ...previous, ...outcome }
         if (canonicalBotMessageInput("", undefined, undefined, undefined, previous) !==
             canonicalBotMessageInput("", undefined, undefined, undefined, submission)) {
           let error: string | null = "消息未能保存，未发送。"
@@ -474,7 +475,7 @@ export class BotDraftSender {
         for (let offset = 0; offset < scoped.length; offset += BOT_REQUEST_RECEIPT_LIMIT) {
           const batch = scoped.slice(offset, offset + BOT_REQUEST_RECEIPT_LIMIT)
           try {
-            const checks = await Promise.all(batch.map(checkFor))
+            const checks = await Promise.all(batch.map(botDraftReceiptCheck))
             const receipts = await this.requestReceipts(checks, workId)
             for (const draft of batch) {
               if (this.sending.has(draft.id) || this.withdrawing.has(draft.id) || !this.same(draft)) continue

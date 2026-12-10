@@ -1,3 +1,4 @@
+import { getMessageProviderSourceId } from "../../shared/message-role-collision"
 import { getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } from "../chat-images"
 import type { BaseMessage } from "@langchain/core/messages"
 import type { CheckpointTuple } from "@langchain/langgraph-checkpoint"
@@ -311,13 +312,18 @@ export async function getDurableRuntimeTail(
     transcript.visibleMessages,
     options
   )
-  const userIds = persistedTail.filter(message => message.role === "user").map(message => message.id)
+  const userMessages = persistedTail.filter(message => message.role === "user")
+  const userIds = [...new Set(userMessages.flatMap(message => [message.id, getMessageProviderSourceId(message)]))]
   const inputProjections = options.userInputProjections?.(userIds)
   const images = getChatImageHistoryProjections(threadId, userIds)
   const blocked = getUnconfirmedDesktopAttachmentMessageIds(threadId, userIds, options.activeAttachmentMessageId)
-  const acceptedTail = persistedTail.filter(message =>
-    message.role !== "user" || (!blocked.has(message.id) && images.get(message.id) !== null &&
-    (!inputProjections?.has(message.id) || Boolean(inputProjections.get(message.id)))))
+  const acceptedTail = persistedTail.filter(message => {
+    if (message.role !== "user") return true
+    const sourceId = getMessageProviderSourceId(message)
+    return !blocked.has(message.id) && !blocked.has(sourceId) && images.get(message.id) !== null &&
+      inputProjections?.get(sourceId) !== null &&
+      (!inputProjections?.has(message.id) || Boolean(inputProjections.get(message.id)))
+  })
   return {
     checkpointTuple,
     messages: acceptedTail

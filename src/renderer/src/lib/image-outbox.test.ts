@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { QueuedMessage } from "../types"
 import type { ChatImageSubmissionStatus } from "../../../shared/file-attachment"
-import { claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, replaceEditableImageOutbox, runFrozenImageOutbox } from "./image-outbox"
+import { canReplayLegacyImageModel, claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, replaceEditableImageOutbox, runFrozenImageOutbox } from "./image-outbox"
 
 const ref = { id: "4b48c1c3-066f-43cf-af84-b4050459db25", filename: "chart.png", slot: 0 }
 const composer = { draftInput: "请分析图表", draftAttachments: [{
@@ -153,6 +153,37 @@ describe("ordinary image outbox", () => {
       expect(id).not.toBe(scoped.id)
       expect(io.unpin).toHaveBeenCalledExactlyOnceWith(id)
     }
+  })
+
+  it("uses the saved legacy model only, even when another vision model is selected", async () => {
+    const available = { id: frozen.modelId, available: true, inputModalities: ["image"] }
+    const replacement = { ...available, id: "replacement" }
+    const io = { status: vi.fn<() => Promise<ChatImageSubmissionStatus>>().mockResolvedValueOnce("missing").mockResolvedValue("succeeded"),
+      send: vi.fn(async () => {}), finish: vi.fn() }
+    expect(canReplayLegacyImageModel(frozen.modelId, false, [replacement, available])).toBe(true)
+    await runFrozenImageOutbox(entry, io)
+    await runFrozenImageOutbox(structuredClone(entry), io)
+    expect(io.send).toHaveBeenCalledExactlyOnceWith(frozen, entry.id)
+    expect(canReplayLegacyImageModel(frozen.modelId, false, [replacement])).toBe(false)
+    expect(canReplayLegacyImageModel(frozen.modelId, false, [replacement, { ...available, available: false }])).toBe(false)
+    expect(canReplayLegacyImageModel(frozen.modelId, false, [replacement, { ...available, inputModalities: ["text"] }])).toBe(false)
+    expect(canReplayLegacyImageModel(undefined, false, [replacement])).toBe(false)
+    expect(canReplayLegacyImageModel("", true, [replacement])).toBe(false)
+    expect(canReplayLegacyImageModel(frozen.modelId, true, [replacement])).toBe(true)
+  })
+
+  it("explicitly replaces a missing frozen legacy request under a new ID after checking its holder", async () => {
+    const io = recovery("missing")
+    expect(await replaceEditableImageOutbox(entry, { ...entry, modelId: "replacement" }, false, io)).toBe(true)
+    const next = io.replace.mock.calls[0][0]
+    expect(next).toMatchObject({ modelId: "replacement", chatImages: entry.chatImages, text: entry.text,
+      imageDelivery: { frozen: undefined } })
+    expect(next.id).not.toBe(entry.id)
+    expect(io.pin).toHaveBeenCalledWith(next.id)
+    expect(io.unpin).toHaveBeenCalledWith(entry.id)
+    const uncertain = recovery("unknown")
+    await expect(replaceEditableImageOutbox(entry, entry, false, uncertain)).rejects.toThrow("待核对")
+    expect(uncertain.pin).not.toHaveBeenCalled()
   })
 
   it("allows an unsubmitted editable legacy draft to retain its ID", async () => {

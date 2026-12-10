@@ -1,8 +1,8 @@
 import type { useThreadContext } from "./thread-context"
 import type { QueuedMessage } from "../types"
 import { useBotViewStore } from "@/components/bots/view-store"
-import { getQueuedBotMessageInput } from "./queued-message-content"
-import { canonicalBotMessageInput } from "../../../shared/bots/message-mentions"
+import { hasBotAttachmentInputs, isParkedBotAttachment } from "./queued-message-content"
+import { botDraftReceiptCheck } from "./bot-draft-sender"
 import type {
   BotConversationClient,
   BotConversationTransitionRequest,
@@ -183,7 +183,7 @@ export async function parkOrdinaryConversationQueue(
   let drafts = context.getThreadState(threadId).queuedMessages
   if (drafts.some(draft => draft.imageDelivery || draft.chatImages?.length))
     throw new Error("普通聊天仍有待发送的图文消息，请先发送或移除，再关联 Bot。")
-  if (drafts.some((draft) => draft.botHandoffTarget))
+  if (drafts.some(draft => draft.botHandoffTarget && !isParkedBotAttachment(draft)))
     throw new Error(
       "草稿仍保留此前 Bot 的发送身份，请先核对原任务结果；不要把未确认发送转到新的任务。确认后可删除旧草稿并明确发送新消息。"
     )
@@ -256,7 +256,7 @@ export async function parkLinkedConversationQueue(
   if (
     drafts.some(
       (draft) =>
-        draft.botHandoffTarget &&
+        draft.botHandoffTarget && !isParkedBotAttachment(draft) &&
         (draft.botHandoffTarget.botId !== link.bot.id ||
           draft.botHandoffTarget.workId !== link.work.id)
     )
@@ -267,32 +267,22 @@ export async function parkLinkedConversationQueue(
       checks = await Promise.all(
         batch
           .filter((d) => d.handoffRequestedAt)
-          .map(async (d) => {
-            const input = getQueuedBotMessageInput(d)
-            const hash = new Uint8Array(
-              await crypto.subtle.digest(
-                "SHA-256",
-                new TextEncoder().encode(canonicalBotMessageInput(input.message, input.mentions, input.inputFileIds, input.explicitSkill))
-              )
-            )
-            return {
-              requestId: d.id,
-              messageHash: Array.from(hash, (n) => n.toString(16).padStart(2, "0")).join("")
-            }
-          })
+          .map(botDraftReceiptCheck)
       )
     const receipts = checks.length
       ? await window.api.bots.requestReceipts(link.bot.id, checks, link.work.id)
       : []
     checkQueueUnchanged(context, threadId, currentQueue)
     for (const draft of batch) {
+      if (isParkedBotAttachment(draft)) continue
       const receipt = receipts.find((r) => r.requestId === draft.id)
       // Absence is not proof that a send failed. Keep its original identity
       // across an unlink; native idle/version checks still decide the transition.
       if (draft.handoffRequestedAt && receipt?.state === "absent" && draft.botHandoffTarget)
         continue
       const settled = receipt?.state === "accepted" || receipt?.state === "withdrawn"
-      if (draft.handoffRequestedAt && !settled)
+      const rejected = receipt?.state === "rejected"
+      if (draft.handoffRequestedAt && !settled && !rejected)
         throw new Error("原发送回执尚未核对，已保留草稿；请稍后再解除关联。")
       if (settled)
         persist((done) => actions.deleteQueuedMessage(draft.id, done))
@@ -301,11 +291,14 @@ export async function parkLinkedConversationQueue(
           actions.updateQueuedMessage(
             draft.id,
             {
+              ...(rejected ? { id: crypto.randomUUID() } : {}),
               handoffRequestedAt: undefined,
-              botHandoffTarget: undefined,
+              botHandoffTarget: hasBotAttachmentInputs(draft)
+                ? { botId: link.bot.id, workId: link.work.id } : undefined,
               parkedForConversationLink: true
             },
-            done
+            done,
+            rejected ? true : undefined
           )
         )
     }

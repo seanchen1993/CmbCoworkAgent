@@ -1,10 +1,11 @@
-import { HumanMessage, SystemMessage, ToolMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { countTokensApproximately, tool } from "langchain"
 import { z } from "zod"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import { ESTIMATED_TOKENS_PER_CHAT_IMAGE } from "../../shared/chat-image-budget"
-import { estimateChatImageTokens, materializeChatImages } from "./chat-image-middleware"
+import { attachmentArchiveHistory, estimateChatImageTokens, materializeChatImages, providerAttachmentHistory, textOnlyHistory } from "./chat-image-middleware"
+import { buildSummaryMessage, createCmbSummarizationMiddleware, type SummarizationEvent } from "./context-summarization-middleware"
 
 const mocks = vi.hoisted(() => ({ receipt: vi.fn(), read: vi.fn(), size: vi.fn() }))
 vi.mock("../chat-images", () => ({
@@ -93,6 +94,34 @@ describe("shared image selection for estimates and requests", () => {
     expect(JSON.stringify(messages)).toBe(original)
   })
 
+  it.each(["desktop", "bot"] as const)("enforces both receipt owners during a %s turn on a re-associated thread", async surface => {
+    const messages = ["confirmed", "blocked-desktop", "refused-bot-task", "current"].map(id => new HumanMessage({ id, content: id }))
+    const botHistory = { currentId: surface === "bot" ? "current" : undefined, projections: (ids: readonly string[]) =>
+      new Map(ids.filter(id => id === "refused-bot-task").map(id => [id, null])) }
+    const retained = await materializeChatImages("linked", messages, undefined, { textOnly: true, botHistory,
+      desktopHistory: { currentId: surface === "desktop" ? "current" : undefined } })
+    expect(retained.map(message => message.id)).toEqual(["confirmed", "current"])
+  })
+
+  it("checks the exact checkpoint source identity without treating a physical task ID as an input", () => {
+    const alias = new HumanMessage({ id: "render-id", content: "unsent", additional_kwargs: {
+      cmb_internal_provider_source_id: "request-id", cmb_internal_provider_occurrence: 1 } })
+    const physical = new HumanMessage({ id: "physical-task-id", content: "separate input" })
+    const project = (ids: readonly string[]) => new Map(ids.filter(id => id === "request-id").map(id => [id, null]))
+    expect(providerAttachmentHistory("thread", [alias, physical], { botHistory: { projections: project } })).toEqual([physical])
+  })
+
+  it("does not use the active surface exemption to override a denial by the other owner", () => {
+    const messages = [turn("blocked-current-bot"), turn("blocked-current-desktop"), turn("confirmed")]
+    const bot = (ids: readonly string[]) => new Map(ids.map(id => [id, id === "blocked-current-desktop" ? null : "prepared"]))
+    const options = { botHistory: { currentId: "blocked-current-bot", projections: bot },
+      desktopHistory: { currentId: "blocked-current-desktop" } }
+    expect(providerAttachmentHistory("thread", messages, options).map(row => row.id)).toEqual(["confirmed"])
+    expect(attachmentArchiveHistory("thread", messages, bot).map(row => row.id)).toEqual(["confirmed"])
+    expect(estimateChatImageTokens("thread", messages, { source: "desktop" }, options))
+      .toEqual([0, 0, ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+  })
+
   it("projects only recorded markers and structured pixels out of text requests", async () => {
     const literal = '<attachment filename="example.png" media="image" slot="8" />'
     mocks.receipt.mockImplementation((_thread, id) => id === "sent" ? { images: [ref] } : undefined)
@@ -109,6 +138,99 @@ describe("shared image selection for estimates and requests", () => {
     expect(mocks.size).not.toHaveBeenCalled()
     const vision = await materializeChatImages("thread", [messages[1]], { source: "desktop" })
     expect(vision[0].content).toBe(literal)
+  })
+
+  it.each(["desktop", "bot"] as const)("uses the %s provider history for both compaction anchors and the handoff", async source => {
+    const marker = chatImageMarker(ref)
+    const literal = '<attachment filename="example.png" media="image" slot="8" />'
+    const approved = new HumanMessage({ id: "accepted", content: "effective " + marker,
+      additional_kwargs: { cmb_chat_images: [ref], cmb_visible_user_message: "visible " + marker,
+        cmb_bot_prepared_user_request: "prepared " + marker + " " + literal } })
+    const messages = [new HumanMessage({ id: "blocked-first", content: "REJECTED_FIRST" }),
+      approved, new HumanMessage({ id: "blocked-last", content: "REJECTED_LAST" }), new AIMessage("tail")]
+    const before = JSON.stringify(messages)
+    const options = source === "desktop" ? { desktopHistory: {} } : {
+      botHistory: { projections: (ids: readonly string[]) => new Map(ids.filter(id => id.startsWith("blocked")).map(id => [id, null])) }
+    }
+    const project = (items: BaseMessage[]) => textOnlyHistory("thread", providerAttachmentHistory("thread", items, options))
+    const archive = new Map<string, string>()
+    const summaryCalls: string[] = [], outerCalls: string[] = []
+    const make = (trigger: number) => createCmbSummarizationMiddleware({
+      projectSummaryHistory: project,
+      projectArchiveHistory: items => attachmentArchiveHistory("thread", items, options.botHistory?.projections),
+      model: { profile: { maxInputTokens: 32000 }, invoke: async (items: BaseMessage[]) => {
+        summaryCalls.push(items.map(item => item.content).join("\n"))
+        return new AIMessage("## Goal\nReview the report.\n## Current State\nThe report has been reviewed.\n## Next Step\nContinue the review.")
+      } } as never,
+      backend: {
+        writeInternalArtifact: async (path: string, body: string) => { archive.set(path, body); return {} },
+        appendInternalArtifact: async (path: string, body: string) => { archive.set(path, (archive.get(path) ?? "") + body); return {} }
+      } as never,
+      trigger: { type: "messages", value: trigger }, keep: { type: "messages", value: 1 }
+    }).wrapModelCall as unknown as (request: { messages: BaseMessage[]; state: { _summarizationEvent?: SummarizationEvent; _summarizationSessionId?: string }; tools: [] },
+      handler: (next: { messages: BaseMessage[] }) => Promise<AIMessage>) =>
+      Promise<{ update: { _summarizationEvent: SummarizationEvent } }>
+    const handler = async ({ messages }: { messages: BaseMessage[] }) => {
+      const outbound = await materializeChatImages("thread", messages, undefined, { ...options, textOnly: true })
+      outerCalls.push(outbound.map(item => item.content).join("\n"))
+      return new AIMessage("ok")
+    }
+
+    const result = await make(2)({ messages, state: {}, tools: [] }, handler)
+    const event = result.update._summarizationEvent
+    const anchor = "prepared chart.png（历史图片未随本次请求发送） " + literal
+    expect(summaryCalls[0]).toContain("<initial-user-request>\n" + anchor)
+    expect(summaryCalls[0]).toContain("<latest-user-request>\n" + anchor)
+    expect(outerCalls[0]).toContain("<initial-user-request>\n" + anchor)
+    expect(event.summaryMessage.additional_kwargs.cmb_initial_user_request).toBe(anchor)
+    expect(event.cutoffIndex).toBe(3)
+
+    // The accepted handoff is reusable without the old image or excluded inputs. An older
+    // handoff may contain their text inside its generated summary as well as its visible anchor.
+    await make(100)({ messages, state: { _summarizationEvent: event }, tools: [] }, handler)
+    expect(outerCalls[1]).toContain("<initial-user-request>\n" + anchor)
+    const oldPath = "/conversation_history/session_old.md"
+    archive.set(oldPath, "REJECTED_LAST stale archive")
+    const inherited = { cutoffIndex: 3, usageStartIndex: messages.length, filePath: oldPath,
+      summaryMessage: buildSummaryMessage("REJECTED_LAST paraphrase", null, "REJECTED_FIRST") }
+    await make(100)({ messages, state: { _summarizationEvent: inherited, _summarizationSessionId: "session_old" }, tools: [] }, handler)
+    expect(outerCalls[2]).toContain("effective chart.png")
+    expect(summaryCalls).toHaveLength(1)
+    expect(archive.get(oldPath)).toContain("effective chart.png")
+    expect(archive.get(event.filePath!)).toContain("effective chart.png")
+    for (const sent of [...summaryCalls, ...outerCalls, ...archive.values()]) {
+      expect(sent).not.toMatch(/REJECTED_FIRST|REJECTED_LAST/)
+      expect(sent).not.toContain(marker)
+    }
+    expect(project([approved])[0].additional_kwargs.cmb_visible_user_message).toBe("visible chart.png（历史图片未随本次请求发送）")
+    expect(JSON.stringify(messages)).toBe(before)
+  })
+
+  it("preserves a pending zero-image submission for its own endpoint and excludes it from readable archives", async () => {
+    const active = new HumanMessage({ id: "blocked-current", content: "PENDING_DOCUMENT_BODY" })
+    const earlier = new HumanMessage({ id: "earlier", content: "earlier question" })
+    const archived: string[] = [], summaries: string[] = []
+    const middleware = createCmbSummarizationMiddleware({
+      chatImageMessageScope: { source: "desktop", messageId: active.id },
+      projectSummaryHistory: items => providerAttachmentHistory("thread", items, { desktopHistory: { currentId: active.id } }),
+      projectArchiveHistory: items => attachmentArchiveHistory("thread", items),
+      model: { profile: { maxInputTokens: 32000 }, invoke: async (items: BaseMessage[]) => {
+        summaries.push(items.map(item => item.content).join("\n"))
+        return new AIMessage("## Goal\nReview.\n## Current State\nThe report was reviewed.\n## Next Step\nContinue.")
+      } } as never,
+      backend: { write: async (path: string, body: string) => { archived.push(body); return { path } } } as never,
+      trigger: { type: "messages", value: 2 }, keep: { type: "messages", value: 1 }
+    }).wrapModelCall as unknown as (request: { messages: BaseMessage[]; state: Record<string, unknown>; tools: [] },
+      handler: (next: { messages: BaseMessage[] }) => Promise<AIMessage>) => Promise<unknown>
+    let sent: BaseMessage[] = []
+    await middleware({ messages: [earlier, active, new AIMessage("tail")], state: {}, tools: [] },
+      async next => { sent = next.messages; return new AIMessage("ok") })
+    expect(summaries).toHaveLength(1)
+    expect(archived).toHaveLength(1)
+    expect(summaries[0]).not.toContain("PENDING_DOCUMENT_BODY")
+    expect(archived[0]).not.toContain("PENDING_DOCUMENT_BODY")
+    expect(sent).toContain(active)
+    expect(attachmentArchiveHistory("thread", [earlier, active], () => new Map(), active.id)).toEqual([earlier])
   })
 
   it("keeps the tool reply and its call ID when projecting MCP image results for a text endpoint", async () => {

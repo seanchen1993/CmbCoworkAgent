@@ -35,6 +35,8 @@ export interface AgentInvokeParams {
   chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
   attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
   attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+  /** Old desktop outbox replay restricts routing to the model in the original digest. */
+  legacyFrozenImageReplay?: true
   threadId: string
   streamRequestId?: string
   message: string

@@ -59,7 +59,9 @@ export function canonicalBotMessageInput(
     canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill),
     submission.userText, !!submission.allowTextOnly,
     [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
-      [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages])
+      [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages]),
+    ...(submission.excerpts?.length ? [submission.excerpts.map(e =>
+      [e.position, e.filename, e.mimeType, e.size, e.truncated, e.content, !!e.literalXml])] : [])
   ])
   if (explicitSkill) return "\0bot-skill-v1:" + JSON.stringify([message, selected, files, explicitSkill.name, explicitSkill.path])
   // NUL is forbidden in a real message, so literal JSON prose cannot alias a

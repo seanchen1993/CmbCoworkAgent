@@ -1,3 +1,4 @@
+import { deliveredHistoryInputs } from "./provider-input-projection"
 import { createHash } from "node:crypto"
 import { BotError } from "../../shared/bots/contracts"
 import { botThreadHistoryHref, type BotOrdinaryThreadsPort, type BotOrdinaryThreadRef,
@@ -127,7 +128,8 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
       const source = (id: string) => ({ conversation: ref, messageId: id })
       const row = getThreadCore(ref.threadId)
       if (!row || !matchesThreadIncarnation(row, ref.incarnation)) throw unavailable()
-      const projections = (ids: readonly string[]) => getHost().ordinaryThreadInputProjections(ref.threadId, ids, row)
+      const projections = (ids: readonly string[]) => deliveredHistoryInputs(ref.threadId, ids,
+        keys => getHost().ordinaryThreadInputProjections(ref.threadId, keys, row))
       const origins = botHistoricalMessageReader(ref.threadId, () => row)
       const replies = origins ? (ids: string[]) => new Map([...origins(ids)].flatMap(([id, origin]) =>
         origin.replyTo ? [[id, origin.replyTo] as const] : [])) : undefined

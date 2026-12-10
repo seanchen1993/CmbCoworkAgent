@@ -8,7 +8,7 @@ import { isAbsolute, join, sep } from "node:path"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import type { Message } from "../types"
 import { verifyWorkDeletionThread } from "./conversation-link-authority"
-import { parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
+import { botAttachmentReceiptStatus, parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
 
 export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "conversation"> & {
   workspace?: { path: string }
@@ -66,7 +66,8 @@ export function botHistoricalMessageReader(threadId: string, readRow: () => Thre
         if (origin.kind === "user") origins.set(entry.requestId, {
           ...(entry.imageSelection ? { hasInputImages: true as const } : {}),
           ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
-            attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed } : {}),
+            attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed,
+            attachmentDeliveryStatus: botAttachmentReceiptStatus(origin, entry.state) } : {}),
           ...(origin.replyTo ? { replyTo: {
             id: origin.replyTo.id, ordinal: origin.replyTo.ordinal, role: origin.replyTo.role
           } } : {}),
@@ -255,10 +256,11 @@ export function botHistoryInputProjection(
   if (!workIds.size && !current && !history.forkInputs) return undefined
   return (ids, purpose) => {
     const result = new Map<string, string | null>(history.forkInputs?.(threadId, ids))
-    for (const [botId, workIdsForBot] of workIds)
-      for (const [id, text] of history.inputs(botId, threadId, ids, [...workIdsForBot], purpose)) result.set(id, text)
-    if (current && !current.workId)
-      for (const [id, text] of history.inputs(current.botId, threadId, ids, undefined, purpose)) result.set(id, text)
+    const merge = (decisions: ReadonlyMap<string, string | null>) => {
+      for (const [id, text] of decisions) if (result.get(id) !== null) result.set(id, text)
+    }
+    for (const [botId, workIdsForBot] of workIds) merge(history.inputs(botId, threadId, ids, [...workIdsForBot], purpose))
+    if (current && !current.workId) merge(history.inputs(current.botId, threadId, ids, undefined, purpose))
     return result
   }
 }
@@ -303,7 +305,8 @@ export function clearBotWorkInputHistory(
     db.run(`UPDATE bot_work_commands SET receipt=json_remove(
       json_set(receipt,'${path}.message','','${path}.error',NULL),
       '${path}.origin.replyTo','${path}.origin.explicitSkill','${path}.origin.mentions',
-      '${path}.origin.inputFileIds','${path}.origin.visualInputFileIds','${path}.origin.allowedInputFileIds')
+      '${path}.origin.inputFileIds','${path}.origin.visualInputFileIds','${path}.origin.allowedInputFileIds',
+      '${path}.origin.attachmentSubmission','${path}.origin.attachmentDelivery')
       WHERE json_extract(receipt,'${path}.botId')=? AND json_extract(receipt,'${path}.workId')=?
         AND json_extract(receipt,'${path}.threadId')=?
         AND json_extract(receipt,'${path}.origin.kind') IN ('user','work')`, identity)

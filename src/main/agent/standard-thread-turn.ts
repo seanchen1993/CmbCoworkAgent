@@ -762,6 +762,7 @@ export interface StandardTurnRoutingInput {
   requiresImages?: boolean
   historyImages?: boolean
   attachmentDelivery?: AttachmentDeliveryScope
+  legacyFrozenImageReplay?: true
   taskSource: RoutingContext["taskSource"]
   message?: string
   threadId: string
@@ -783,13 +784,14 @@ export async function resolveStandardTurnRouting(
 ): Promise<PreparedStandardTurnRouting> {
   const managedModelId = getManagedRunModelOverride(input.threadId, input.managedExecution)
   const frozen = input.attachmentDelivery
-  if (frozen) {
-    const selected = getModelConfigByRef(frozen.modelId)
-    if (!isModelAvailable(selected) || toModelRef(selected) !== frozen.modelId ||
-        (managedModelId && managedModelId !== frozen.modelId &&
-        getModelConfigByRef(managedModelId)?.ref !== selected.ref))
+  if (frozen || input.legacyFrozenImageReplay) {
+    const modelId = frozen?.modelId ?? input.requestedModelId
+    const selected = modelId ? getModelConfigByRef(modelId) : undefined
+    const managedModel = managedModelId && managedModelId !== modelId ? getModelConfigByRef(managedModelId) : undefined
+    if (!isModelAvailable(selected) || toModelRef(selected) !== modelId ||
+        (managedModelId && managedModelId !== modelId && (!managedModel || toModelRef(managedModel) !== modelId)))
       throw new Error("原投递模型不可用，请先核对已冻结的提交")
-    if (frozen.mode === "images" && declaredImageCapability(selected) !== "vision")
+    if ((frozen?.mode === "images" || input.legacyFrozenImageReplay) && declaredImageCapability(selected) !== "vision")
       throw new Error("原投递模型的视觉能力已改变，请先核对已冻结的提交")
     const effectiveModelId = toModelRef(selected)
     const primaryTier = selected.tier ?? "premium"

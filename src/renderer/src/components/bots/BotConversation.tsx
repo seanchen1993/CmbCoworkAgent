@@ -25,6 +25,7 @@ import {
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
 import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
+import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
 import { botTaskPreview } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
@@ -473,7 +474,7 @@ export function BotConversation({
   const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
     (files, userText, allowTextOnly) => client.preflightAttachments({
       botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
-      userText, allowTextOnly
+      userText, allowTextOnly, ...botDraftExcerpts(files)
     }), [client, bot.id, workId])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({

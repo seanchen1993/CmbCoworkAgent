@@ -19,6 +19,7 @@ import {
 import { isBotThreadMessageId } from "./message-reply"
 import { parseBotMessageMentions } from "./message-mentions"
 import { parseBotInputFileIds } from "./input-files"
+import { parseBotExcerpts } from "./attachment-excerpts"
 import { BOT_WORK_MONITOR_MODES, type BotFixedReminderInput, type BotWorkScheduleMonitorInput } from "./schedule-observation"
 
 function record(input: unknown): Record<string, unknown> {
@@ -61,7 +62,8 @@ function parseBotAttachmentSubmission(value: unknown): import("./contracts").Bot
       omittedImages: Number(scope.omittedImages) } }
   }).sort((a, b) => a.botId.localeCompare(b.botId))
   identifiers(recipients.map(r => r.botId))
-  return { userText: attachmentUserText(input.userText), ...(input.allowTextOnly ? { allowTextOnly: true } : {}), recipients }
+  return { userText: attachmentUserText(input.userText), ...parseBotExcerpts(input.excerpts),
+    ...(input.allowTextOnly ? { allowTextOnly: true } : {}), recipients }
 }
 
 export function parseBotAttachmentPreflight(value: unknown): import("./contracts").BotAttachmentPreflight {
@@ -71,7 +73,8 @@ export function parseBotAttachmentPreflight(value: unknown): import("./contracts
       (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
     throw new BotError("INVALID_INPUT", "附件预检目标无效")
   const userText = attachmentUserText(input.userText)
-  const common = { inputIds, userText, ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
+  if (input.excerpts && (!input.workId || input.groupId)) throw new BotError("INVALID_INPUT", "附件摘要不属于目标工作")
+  const common = { inputIds, userText, ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
   if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
     ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }
   const checked = parseGroupMessage({ groupId: input.groupId, targetBotIds: input.targetBotIds,

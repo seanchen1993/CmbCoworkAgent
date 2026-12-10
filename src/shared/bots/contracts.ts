@@ -181,12 +181,14 @@ export interface BotAttachmentRecipient {
 }
 
 export interface BotAttachmentSubmission {
+  excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   userText: string
   allowTextOnly?: boolean
   recipients: BotAttachmentRecipient[]
 }
 
 export interface BotAttachmentPreflight {
+  excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   botId?: string
   workId?: string
   groupId?: string

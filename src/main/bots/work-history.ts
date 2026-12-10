@@ -1,3 +1,4 @@
+import { deliveredHistoryInputs, providerInputProjection } from "./provider-input-projection"
 import { createHash } from "node:crypto"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotWorkItem } from "../../shared/bots/work"
@@ -15,7 +16,7 @@ import { readThreadMessagesPageInWorker } from "../thread-message-hydration/clie
 import { captureThreadIncarnation } from "../services/thread-incarnation"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { assertDetachedWorkDeliveryThread, readDesktopBotDelivery } from "./delivery-receipt"
-import { botHistoryInputProjection, type BotHistoryOwner } from "./history-input-projection"
+import type { BotHistoryOwner } from "./history-input-projection"
 import { createBotThreadReplyResolver } from "./thread-message-replies"
 import type { LocalBotHost } from "./host"
 import type { Message } from "../types"
@@ -180,9 +181,10 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
         messageId,
         incarnation: resolved.incarnation
       })
-      const inputProjections = botHistoryInputProjection(work.threadId, resolved.row, {
+      const botInputs = providerInputProjection(work.threadId, resolved.row, {
         botId: work.botId, workId: work.id
-      }) ?? ((ids: readonly string[]) => getHost().inputProjections(work.botId, work.threadId, ids))
+      }, ids => getHost().inputProjections(work.botId, work.threadId, ids))
+      const inputProjections = (ids: readonly string[]) => deliveredHistoryInputs(work.threadId, ids, botInputs)
       let entries: BotWorkHistoryEntry[], scanned: number, truncated: boolean, more: boolean
       let nextOrdinal: number | null, nextMessageId: string | null
       const migrationStatus = getLegacyCheckpointMigrationStatus(work.threadId)

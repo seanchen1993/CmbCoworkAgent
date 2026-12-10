@@ -1,4 +1,4 @@
-import type { BotMessageReply } from "./contracts"
+import type { BotMessageReply, BotTaskOrigin, BotTaskState } from "./contracts"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../user-input-transport"
 
 /** Trusted desktop display metadata; never part of persisted or model input. */
@@ -6,8 +6,23 @@ export type BotHistoryInputOrigin = {
   hasInputImages?: true
   attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
   attachmentDeliveryConfirmed?: true
+  attachmentDeliveryStatus?: ReturnType<typeof botAttachmentReceiptStatus>
   replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role">
   explicitSkill?: import("./skill-selection").BotSkillSelection
+}
+
+/** A completed skill router can still have a worker waiting to send its attachment. */
+export function botAttachmentReceiptStatus(
+  origin: Extract<BotTaskOrigin, { kind: "user" }>,
+  state: BotTaskState
+): "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted" {
+  if (origin.attachmentDeliveryConfirmed) return "confirmed"
+  if (origin.attachmentTransport === "rejected") return "rejected"
+  const active = state === "queued" || state === "running" || state === "waiting_user"
+  if (origin.attachmentTransport === "unknown" ||
+      (origin.attachmentTransport === "started" && !active && !origin.explicitSkill)) return "unknown"
+  if (origin.attachmentTransport || active || origin.explicitSkill) return "pending"
+  return "not-attempted"
 }
 
 const start = "<CMBDEVCLAW-BOT-REPLY-V1>\n"

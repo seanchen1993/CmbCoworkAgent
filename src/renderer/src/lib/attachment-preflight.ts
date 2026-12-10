@@ -1,10 +1,11 @@
 import type { AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 
-export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejected" | "not-attempted") {
+export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted") {
   if (status === "confirmed") return "端点已确认"
   if (status === "rejected") return "投递已拒绝"
   if (status === "not-attempted") return "未向端点发送"
+  if (status === "unknown") return "投递结果待核对"
   return "投递范围待确认"
 }
 
@@ -20,7 +21,9 @@ export function describeRecipientDelivery(recipient: BotAttachmentRecipient, nam
   const lines = [`${name?.(recipient.botId) ?? recipient.scope.modelId}：${describeDelivery(recipient.scope)}`]
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${file.filename}`
-    if (file.mode === "images") {
+    if (file.excerptOnly) {
+      lines.push(`${label} — 仅发送已保存的文字摘要（无原件）`)
+    } else if (file.mode === "images") {
       lines.push(`${label} — ${file.kind === "image" ? "发送独立图片" : `发送文档内容和 ${file.imageCount} 张图`}`)
     } else if (file.mode === "omitted") {
       lines.push(`${label} — 完全跳过${file.kind === "image" ? "独立图片" : "纯图文档"}，省略 ${file.imageCount} 张图`)

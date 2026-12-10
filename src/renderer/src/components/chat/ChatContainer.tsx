@@ -295,6 +295,7 @@ import type { AttachmentPreflightResult } from "../../../../shared/ordinary-atta
 import { attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
+import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
 import { resolveChatSearchContiguousTailStart } from "@/lib/chat-search-gap-boundary"
 import { createMessageIdIndexLookup, type MessageIdIndexLookup } from "@/lib/lazy-message-id-index"
 import { BuiltinBrowserChip } from "@/features/builtin-browser/BuiltinBrowserChip"
@@ -320,6 +321,7 @@ import {
   imageQueuePresentation,
   isActiveImageReceipt,
   parkImageOutbox,
+  canReplayLegacyImageModel,
   replaceEditableImageOutbox,
   runFrozenImageOutbox,
   type ImageSendPhase
@@ -1220,6 +1222,7 @@ const imageSendPhases = new Map<string, ImageSendPhase>()
 const imageQueueErrors = new Map<string, { id: string; message: string; preflightModel?: string }>()
 const REJECTED_IMAGE_QUEUE_ERROR = "附件投递未成功。原文与图片已保留，可编辑草稿，或选择模型后重新发送。"
 const UNKNOWN_IMAGE_QUEUE_ERROR = "附件投递结果待核对。原提交已保留，请先查看会话记录。"
+const LEGACY_FROZEN_MODEL_ERROR = "旧图片草稿的原视觉模型不可用或缺少记录。可选择视觉模型，核对后作为新提交发送。"
 const LEGACY_IMAGE_QUEUE_SCOPE_ERROR = "旧图文草稿缺少可核对的正文来源，请选择视觉模型，或重新添加附件后发送。"
 const IMAGE_QUEUE_MODEL_REQUIRED_ERROR = "图文草稿的原模型不可用，请选择支持图片的模型后重试。"
 const IMAGE_QUEUE_WORKSPACE_MISMATCH = "图片消息属于原工作区或原会话。可返回原工作区，或移除草稿。"
@@ -6761,7 +6764,8 @@ export function ChatContainer({
     const delivery = message.attachmentDelivery ?? message.botHistoryInputOrigin?.attachmentDelivery
     if (!imageIncarnation || !(delivery || message.hasChatImages || message.botHistoryInputOrigin?.hasInputImages)) return null
     const request = { threadId, messageId: message.id, incarnation: imageIncarnation, workspacePath: workspacePath ?? null }
-    const status = message.attachmentDeliveryStatus ?? (message.botHistoryInputOrigin?.attachmentDeliveryConfirmed ? "confirmed" : undefined)
+    const status = message.attachmentDeliveryStatus ?? message.botHistoryInputOrigin?.attachmentDeliveryStatus ??
+      (message.botHistoryInputOrigin?.attachmentDeliveryConfirmed ? "confirmed" : undefined)
     return <>{delivery && <div className="text-xs text-muted-foreground">{deliveryReceiptLabel(status)} · {describeDelivery(delivery)}</div>}
       <MessageImageGallery sourceKey={JSON.stringify([request, desktopWorkId])}
         read={query => window.api.file.previewMessageFigures(request, query)} /></>
@@ -7946,7 +7950,7 @@ export function ChatContainer({
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
         ...(deliveryPlan ? surface === "bot"
-          ? { botAttachmentSubmission: { userText: authoredInput, ...deliveryPlan } }
+          ? { botAttachmentSubmission: { userText: authoredInput, ...deliveryPlan, ...botDraftExcerpts(resolvedAttachments) } }
           : { attachmentInputs: { files: resolvedAttachments, userText: authoredInput, allowTextOnly: deliveryPlan.allowTextOnly },
               attachmentConsent: deliveryPlan.allowTextOnly ? deliveryScope(deliveryPlan.recipients[0].scope) : undefined }
           : {}),
@@ -8714,7 +8718,7 @@ export function ChatContainer({
         return
       }
       const scope = delivery && { threadId, workspacePath: delivery.workspacePath, incarnation: delivery.incarnation, messageId: queued.id }
-      let safeToChooseModel = false
+      let alreadyAccepted = false
       const checkDelivery = async () => {
         if (!scope) return true
         const status = await window.api.file.chatImageSubmissionStatus(scope)
@@ -8731,7 +8735,7 @@ export function ChatContainer({
             if (isActiveImageReceipt(status)) setObservedImageReceipt({ threadId, id: queued.id, status })
             return false
           case "send":
-            safeToChooseModel = status === "missing"
+            alreadyAccepted = status === "accepted"
             if (status === "accepted" && !delivery?.frozen) {
               setImageQueueError(queued.id, "图片消息已接纳，但缺少原始提交内容，请先核对会话记录。")
               return false
@@ -8799,6 +8803,7 @@ export function ChatContainer({
                 },
                 config: { configurable: { thread_id: threadId, hook_turn_id: id, chat_images: entry.chatImages,
                   attachment_delivery: request.attachmentDelivery, attachment_inputs: entry.attachmentInputs,
+                  legacy_frozen_image_replay: !request.attachmentDelivery || undefined,
                   model_id: request.modelId, agent_mode: request.mode } }
               })
               if (transportError) throw transportError
@@ -8824,35 +8829,12 @@ export function ChatContainer({
       const currentSelectedModel = models.find(model => model.id === currentModel && model.available)
       const replacementVisionModel = currentSelectedModel?.inputModalities?.includes("image")
         ? currentSelectedModel : undefined
-      const canUseOriginalImageModel = async (model: typeof currentSelectedModel) =>
-        Boolean(model?.available && (model.inputModalities?.includes("image") ||
-          (!replacementVisionModel && models.some(candidate => candidate.available && candidate.inputModalities?.includes("image")) &&
-            await window.api.routing.getMode() === "auto")))
       if (scope && delivery?.frozen) {
-        if (delivery.frozen.attachmentDelivery) {
-          await sendFrozenImage(queued, scope)
+        if (!delivery.frozen.attachmentDelivery && !canReplayLegacyImageModel(delivery.frozen.modelId, alreadyAccepted, models)) {
+          setImageQueueError(queued.id, alreadyAccepted ? "已接纳的旧图片提交缺少原模型标识，请先核对原记录。" : LEGACY_FROZEN_MODEL_ERROR)
           return
         }
-        const originalModel = models.find(model => model.id === delivery.frozen?.modelId && model.available)
-        const canUseOriginal = !safeToChooseModel || await canUseOriginalImageModel(originalModel)
-        if (!canUseOriginal && !replacementVisionModel) {
-          setImageQueueError(queued.id, IMAGE_QUEUE_MODEL_REQUIRED_ERROR)
-          return
-        }
-        if (!canUseOriginal && replacementVisionModel) {
-          if (getQueuedMessage(queued.id) !== queued || editingImageIds.has(queued.id)) return
-          const frozen = { ...delivery.frozen, modelId: replacementVisionModel.id }
-          let persistError: string | null = "图片消息未能保存"
-          updateQueuedMessage(queued.id, { modelId: frozen.modelId, imageDelivery: { ...delivery, frozen } },
-            error => { persistError = error })
-          if (persistError) setImageQueueError(queued.id, persistError)
-          else {
-            const saved = getQueuedMessage(queued.id)
-            if (saved?.imageDelivery?.frozen === frozen) await sendFrozenImage(saved, scope)
-          }
-        } else {
-          await sendFrozenImage(queued, scope)
-        }
+        await sendFrozenImage(queued, scope)
         return
       }
       let draftForSubmission = queued
@@ -8909,13 +8891,14 @@ export function ChatContainer({
       const queuedModel = queued.modelId
         ? models.find((model) => model.id === queued.modelId)
         : undefined
-      const pinnedLegacy = delivery && !frozenScope && currentModel && await window.api.routing.getMode() === "pinned"
+      const pinnedLegacy = delivery && !frozenScope && await window.api.routing.getMode() === "pinned"
       if (pinnedLegacy && !replacementVisionModel) {
         setImageQueueError(queued.id, LEGACY_IMAGE_QUEUE_SCOPE_ERROR)
         return
       }
       const selectedModel = frozenScope ? { id: frozenScope.modelId } : pinnedLegacy ? replacementVisionModel : delivery
-        ? await canUseOriginalImageModel(queuedModel) ? queuedModel : replacementVisionModel
+        ? (queuedModel?.available && queuedModel.inputModalities?.includes("image") ? queuedModel : replacementVisionModel) ??
+          models.find(model => model.available && model.inputModalities?.includes("image"))
         : queuedModel?.available ? queuedModel : currentSelectedModel
       if (!selectedModel) {
         if (delivery) {
@@ -9149,7 +9132,9 @@ export function ChatContainer({
     }
     if (!workspacePath) return
     const selectedModel = models.find(model => model.id === currentModel && model.available)
-    if (threadError === LEGACY_IMAGE_QUEUE_SCOPE_ERROR && selectedModel?.inputModalities?.includes("image") && head) {
+    if (threadError === LEGACY_FROZEN_MODEL_ERROR && head && canReplayLegacyImageModel(head.imageDelivery?.frozen?.modelId, false, models)) {
+      clearImageQueueError(head.id)
+    } else if (threadError === LEGACY_IMAGE_QUEUE_SCOPE_ERROR && selectedModel?.inputModalities?.includes("image") && head) {
       clearImageQueueError(head.id)
     } else if (threadError === IMAGE_QUEUE_MODEL_REQUIRED_ERROR) {
       const originalModelId = head?.imageDelivery?.frozen?.modelId ?? head?.modelId
@@ -11785,6 +11770,15 @@ export function ChatContainer({
                                         onClick={() => void replaceImageDraft(queued, { ...queued, modelId: currentModel,
                                           attachmentConsent: undefined, attachmentInputs: { ...queued.attachmentInputs!, allowTextOnly: false } }, true)}>
                                         按当前模型重新发送
+                                      </button>
+                                    )}
+                                  {!managedTurn && !readOnly && queued.imageDelivery?.frozen && !queued.imageDelivery.frozen.attachmentDelivery &&
+                                    imageQueueErrors.get(threadId)?.id === queued.id &&
+                                    [LEGACY_FROZEN_MODEL_ERROR, REJECTED_IMAGE_QUEUE_ERROR].includes(imageQueueErrors.get(threadId)!.message) && (
+                                      <button type="button" className="shrink-0 rounded-md px-2 py-1 text-xs hover:bg-muted disabled:opacity-50"
+                                        disabled={!canReplayLegacyImageModel(currentModel, false, models)}
+                                        onClick={() => void replaceImageDraft(queued, { ...queued, modelId: currentModel })}>
+                                        按当前视觉模型作为新提交发送
                                       </button>
                                     )}
                                   {canResumeParked && (

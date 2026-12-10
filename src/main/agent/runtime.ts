@@ -1,4 +1,5 @@
 import {
+  attachmentArchiveHistory,
   createChatImageMiddleware,
   estimateChatImageTokens,
   textOnlyHistory,
@@ -2766,7 +2767,10 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   }
   const mainSummarizationOptions = {
     ...(threadId && { projectSummaryHistory: (messages: BaseMessage[]) =>
-      textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)) }),
+      textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
+      projectArchiveHistory: (messages: BaseMessage[]) =>
+        attachmentArchiveHistory(threadId, messages, chatImageBudget?.botHistory?.projections,
+          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) ? chatImageMessageScope.messageId : undefined) }),
     chatImageMessageScope,
     ...(threadId && {
       getImageTokenEstimates: (messages: BaseMessage[], context?: ChatImageRequestContext) =>

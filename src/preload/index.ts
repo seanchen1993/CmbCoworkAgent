@@ -677,7 +677,8 @@ const api = {
       userMessageId?: string,
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
       attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
-      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
+      legacyFrozenImageReplay?: true
     ): (() => void) => {
       const ambientChannel = command
         ? `agent:stream:${threadId}`
@@ -712,7 +713,8 @@ const api = {
           coordinatorInternalNotification,
           userMessageId,
           chatImages,
-          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : {})
+          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : {}),
+          ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {})
         })
       }
 

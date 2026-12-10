@@ -1133,7 +1133,8 @@ interface CustomAPI {
       userMessageId?: string,
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
       attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
-      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
+      legacyFrozenImageReplay?: true
     ) => () => void
     interrupt: (
       threadId: string,

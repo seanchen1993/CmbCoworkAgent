@@ -1,6 +1,9 @@
+import { getMessageProviderSourceId, getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
 import { countTokensApproximately, createMiddleware, SystemMessage } from "langchain"
+import type { ProviderInputProjection } from "../bots/provider-input-projection"
+import { BOT_PREPARED_USER_REQUEST_KEY, hasBotAttachmentOrigin } from "./agent-run-service"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
 import { boundChatImageReceipt, getChatImageSize, getUnconfirmedDesktopAttachmentMessageIds, readChatImage } from "../chat-images"
@@ -17,7 +20,7 @@ export interface ChatImageBudgetOptions {
   desktopHistory?: { currentId?: string }
   botHistory?: {
     currentId?: string
-    projections: (ids: readonly string[]) => ReadonlyMap<string, string | null>
+    projections: ProviderInputProjection
   }
   inputBudgetTokens?: number
   limits?: ImageInputLimits
@@ -117,14 +120,29 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
     }
     const declared = message.additional_kwargs.cmb_chat_images
     const text = typeof parts === "string" ? parts : message.text
-    if (!hasPixels && !Array.isArray(declared) && !text.includes('media="image"')) return message
+    const anchorKeys = ["cmb_visible_user_message", BOT_PREPARED_USER_REQUEST_KEY]
+    const hasAnchorMarker = anchorKeys.some(key => {
+      const anchor = message.additional_kwargs[key]
+      return typeof anchor === "string" && anchor.includes('media="image"')
+    })
+    if (!hasPixels && !Array.isArray(declared) && !text.includes('media="image"') && !hasAnchorMarker) return message
     const receipt = message.id ? boundChatImageReceipt(threadId, message.id) : undefined
     // Old checkpoints may retain only a declaration after the original was removed.
     const refs = receipt?.images ?? (Array.isArray(declared) ? declared : [])
-    const projected = projectRecordedMarkers(text, refs, receipt
-      ? "（历史图片未随本次请求发送）" : "（历史图片不可用）")
-    if (!hasPixels && projected === text && !Array.isArray(declared)) return message
+    const notice = receipt ? "（历史图片未随本次请求发送）" : "（历史图片不可用）"
+    const projected = projectRecordedMarkers(text, refs, notice)
     const additional = { ...message.additional_kwargs }
+    let anchorChanged = false
+    for (const key of anchorKeys) {
+      const anchor = additional[key]
+      if (typeof anchor !== "string") continue
+      const value = projectRecordedMarkers(anchor, refs, notice)
+      if (value !== anchor) {
+        additional[key] = value
+        anchorChanged = true
+      }
+    }
+    if (!hasPixels && projected === text && !Array.isArray(declared) && !anchorChanged) return message
     delete additional.cmb_chat_images
     delete additional.cmb_chat_images_source
     return new HumanMessage({ content: projected, id: message.id, name: message.name, additional_kwargs: additional })
@@ -133,19 +151,39 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
 
 /** A rejected attempt may already be checkpointed under its physical task ID. */
 export function providerAttachmentHistory(threadId: string, messages: BaseMessage[], options?: ChatImageBudgetOptions) {
-  if (options?.desktopHistory) {
-    const ids = messages.flatMap(message => HumanMessage.isInstance(message) && message.id ? [message.id] : [])
-    const blocked = getUnconfirmedDesktopAttachmentMessageIds(threadId, ids, options.desktopHistory.currentId)
-    return blocked.size ? messages.filter(message => !HumanMessage.isInstance(message) || !message.id || !blocked.has(message.id)) : messages
+  if (!options?.desktopHistory && !options?.botHistory) return messages
+  const inputs = messages.flatMap(message => {
+    if (!HumanMessage.isInstance(message) || !message.id) return []
+    const sourceId = getMessageProviderSourceId({ role: "user", id: message.id,
+      ...getMessageProviderTupleFromMetadata(message.additional_kwargs) })
+    return [{ message, id: message.id, sourceId }]
+  })
+  if (!inputs.length) return messages
+  const ids = [...new Set(inputs.flatMap(input => [input.id, input.sourceId]))]
+  const desktop = options.desktopHistory &&
+    getUnconfirmedDesktopAttachmentMessageIds(threadId, ids, options.desktopHistory.currentId)
+  const bot = options.botHistory
+  const history = bot ? inputs.filter(input => input.id !== bot.currentId) : []
+  const botIds = [...new Set(history.flatMap(input => [input.id, input.sourceId]))]
+  const knownBotAttachments = history.flatMap(input => hasBotAttachmentOrigin(input.message.additional_kwargs)
+    ? [input.id, input.sourceId] : [])
+  const decisions = botIds.length ? bot?.projections(botIds, knownBotAttachments) : undefined
+  const blocked = new Set<BaseMessage>()
+  for (const { message, id, sourceId } of inputs) {
+    if (desktop?.has(id) || desktop?.has(sourceId) ||
+        (id !== bot?.currentId && (decisions?.get(id) === null || decisions?.get(sourceId) === null))) blocked.add(message)
   }
-  const history = options?.botHistory
-  if (!history) return messages
-  const ids = messages.flatMap(message =>
-    HumanMessage.isInstance(message) && message.id && message.id !== history.currentId ? [message.id] : [])
-  if (!ids.length) return messages
-  const excluded = history.projections(ids)
-  return messages.filter(message => !HumanMessage.isInstance(message) || !message.id ||
-    message.id === history.currentId || excluded.get(message.id) !== null)
+  return blocked.size ? messages.filter(message => !blocked.has(message)) : messages
+}
+
+/** A readable archive can outlive the active request. Only confirmed deliveries can enter it. */
+export function attachmentArchiveHistory(threadId: string, messages: BaseMessage[],
+  botProjections?: NonNullable<ChatImageBudgetOptions["botHistory"]>["projections"], activeBotAttachmentId?: string) {
+  const archived = activeBotAttachmentId
+    ? messages.filter(message => !HumanMessage.isInstance(message) || message.id !== activeBotAttachmentId) : messages
+  return textOnlyHistory(threadId, providerAttachmentHistory(threadId, archived, {
+    desktopHistory: {}, botHistory: botProjections ? { projections: botProjections } : undefined
+  }))
 }
 
 export async function materializeChatImages(
