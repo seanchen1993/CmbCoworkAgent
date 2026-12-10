@@ -2536,6 +2536,7 @@ export function createLocalBotRunPort(
                   if (task.origin.kind === "schedule" && task.origin.taskWakeup && getHost().isQuietTaskWakeup(task.id))
                     return false
                   if (replyFiles.size || hasPublicContribution) return true
+                  if (dispatchAcknowledged) return false
                   if (
                     (task.origin.kind === "schedule" ||
                       (task.origin.kind === "notification" &&

@@ -4702,7 +4702,8 @@ export class LocalBotHost {
         }
         this.changed()
         try {
-          if (!parked && !deferredCheckpoint && !quietBoardCheck &&
+          const acknowledgementOnly = state === "completed" && dispatchAcknowledged && !files?.length && !publicContribution
+          if (!parked && !deferredCheckpoint && !quietBoardCheck && !acknowledgementOnly &&
               !(task.origin.kind === "work_result" && task.origin.review) &&
               !(task.workId && this.store.workResultReviewActiveForExecution(task.id))) {
             if (publicContribution) this.runtime.onSettled?.(task, state, finalText, files, true)

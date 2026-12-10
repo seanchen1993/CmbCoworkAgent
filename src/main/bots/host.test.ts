@@ -85,6 +85,31 @@ afterEach(async () => {
 })
 
 describe("Bot control state", () => {
+  it.each([
+    { state: "completed", dispatchAcknowledged: true, notify: false },
+    { state: "completed", dispatchAcknowledged: false, notify: true },
+    { state: "failed", dispatchAcknowledged: true, notify: true },
+    { state: "outcome_unknown", dispatchAcknowledged: true, notify: true }
+  ] as const)("settles the main turn and notifies=$notify for $state with dispatchAcknowledged=$dispatchAcknowledged",
+    async ({ state, dispatchAcknowledged, notify }) => {
+      const db = store()
+      const owner = db.create(input)
+      const onSettled = vi.fn()
+      const host = new LocalBotHost(db, {
+        onAvailable: () => () => {},
+        acquire: () => ({
+          release() {},
+          execute: async () => ({ state, dispatchAcknowledged, result: "Reply" })
+        }),
+        onSettled
+      })
+      hosts.push(host)
+      const sent = host.send({ botId: owner.id, requestId: "dispatch-notification", message: "Prepare a report" })
+      await vi.waitFor(() => expect(db.getTask(sent.id).state).toBe(state))
+      expect(onSettled).toHaveBeenCalledTimes(notify ? 1 : 0)
+    }
+  )
+
   it("persists portable skill choices, preserves old-client updates, and defaults legacy rows to all", () => {
     const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     databases.push(raw)

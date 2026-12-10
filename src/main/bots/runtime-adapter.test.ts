@@ -605,6 +605,27 @@ beforeEach(() => {
   )
 })
 describe("Bot Runtime integration", () => {
+  it("keeps completion attention quiet only while the main turn ends on a dispatch receipt", async () => {
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      const receipt = { requestMessageId: "request", acknowledgement: "我来整理，结果发回这里。", hadOpening: true }
+      context.onBotDispatchFeedback!(receipt)
+      expect(context.shouldRaiseCompletionAttention!()).toBe(false)
+      context.onBotDispatchFeedback!({ ...receipt, followup: "已找到缺失的配置。" })
+      expect(context.shouldRaiseCompletionAttention!()).toBe(true)
+      context.onBotDispatchFeedback!(undefined)
+      expect(context.shouldRaiseCompletionAttention!()).toBe(true)
+      context.onBotDispatchFeedback!(receipt)
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, task)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({
+        state: "completed", result: "我来整理，结果发回这里。", dispatchAcknowledged: true
+      })
+    } finally { lease.release() }
+  })
+
   it("retains the shared main workspace and scopes the owner's runtime to group memory and task tools", async () => {
     const scope = {
       threadId: bot.threadId,
