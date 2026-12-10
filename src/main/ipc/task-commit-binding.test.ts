@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { DatabaseSync } from "node:sqlite"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { IpcMain } from "electron"
@@ -51,6 +52,9 @@ import {
   readCurrentTaskCommitBinding,
   readTaskCommitBinding
 } from "../services/task-commit-binding"
+import { withTaskCommitCall } from "../agent/task-commit-call"
+import { tryTaskBoundCommit } from "../services/task-commit-request"
+import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import { isTaskCommitRendererUrl, registerTaskCommitBindingHandlers } from "./task-commit-binding"
 
 type Handler = (...args: unknown[]) => unknown
@@ -371,5 +375,164 @@ describe("task-local commit authorization", { timeout: 30_000 }, () => {
     renameSync(join(otherRepo, ".git"), join(otherRepo, "old.git"))
     execFileSync("git", ["init", "--quiet", otherRepo])
     expect(await invoke("read", "worktree")).toBeNull()
+  })
+})
+
+// Published schema before/after e3c74b6b0. Keep these fixtures independent of
+// the migration; SQLite stores the trigger body (including its whitespace).
+function historicalTrigger(projectScope: boolean): string {
+  const fields = ["isWorktree", "harnessFeature.projectId", "harnessFeature.slug"]
+  if (projectScope)
+    fields.push(
+      "harnessProjectSession.projectId",
+      "harnessProjectSession.kind",
+      "botId",
+      "botWorkId"
+    )
+  return `CREATE TRIGGER IF NOT EXISTS invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
+    WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE thread_id = NEW.thread_id)
+    BEGIN
+      DELETE FROM task_commit_bindings WHERE thread_id = NEW.thread_id AND (
+        workspace IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.workspacePath')
+${fields
+  .map(
+    (
+      field
+    ) => `        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.${field}')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.${field}')`
+  )
+  .join("\n")}
+      );
+    END;`
+}
+
+describe("persisted task commit grants on upgrade", { timeout: 30_000 }, () => {
+  const migration = "task-commit-binding-scope-v2"
+
+  function installPriorSchema(trigger?: string) {
+    const db = getDb()
+    db.run("DELETE FROM db_schema_migrations WHERE migration_id = ?", [migration])
+    db.run("DROP TRIGGER invalidate_task_commit_workspace")
+    if (trigger) db.run(trigger)
+  }
+
+  it.each(["legacy", "current", "missing", "unknown"] as const)(
+    "upgrades a %s database through startup, binding IPC and target validation",
+    async (schema) => {
+      const id = `upgrade-${schema}`
+      createThread(id, projectMetadata(workspace))
+      const editor = await invoke("open", id)
+      state.pick = [repo]
+      await invoke("choose", editor.token)
+      const binding = await invoke("save", editor.token, "UP-1", [repo])
+      createThread(id + "-draft", { workspacePath: workspace })
+      await invoke("open", id + "-draft")
+      const stale = await invoke("open", id)
+      await invoke("choose", stale.token)
+      const db = getDb()
+      db.run("INSERT INTO task_commit_edits VALUES (?, ?, 'file', NULL, NULL)", [
+        id,
+        binding.version
+      ])
+      db.run(
+        "INSERT INTO task_commit_receipts(thread_id, call_id, digest) VALUES (?, 'call', 'digest')",
+        [id]
+      )
+      db.run("INSERT INTO task_commit_pending_indexes VALUES (?, ?, 'sha', 'branch', 'recovery')", [
+        id,
+        id
+      ])
+
+      const current = historicalTrigger(true)
+      const variants = {
+        legacy: historicalTrigger(false),
+        current,
+        missing: undefined,
+        unknown: current.replaceAll("$.botId", "$.BotId")
+      }
+      installPriorSchema(variants[schema])
+      await closeDatabase()
+      await initializeDatabase()
+      for (const table of [
+        "task_commit_edits",
+        "task_commit_receipts",
+        "task_commit_pending_indexes"
+      ]) {
+        expect(getDb().exec(`SELECT 1 FROM ${table} WHERE thread_id=?`, [id])[0].values).toEqual([
+          [1]
+        ])
+      }
+      let active = binding
+      if (schema === "current") {
+        expect(await invoke("read", id)).toMatchObject(binding)
+      } else {
+        expect(await invoke("read", id)).toBeNull()
+        expect(
+          getDb().exec("SELECT 1 FROM task_commit_bindings WHERE thread_id=?", [id + "-draft"])[0]
+            .values
+        ).toEqual([])
+        await expect(invoke("save", stale.token, "UP-2", [repo])).rejects.toThrow()
+        expect(await resolveTaskCommitTarget(id, workspace, repo, binding.version)).toHaveProperty(
+          "error"
+        )
+        const publication = await withTaskCommitCall(id, "stale-publication", () =>
+          tryTaskBoundCommit({
+            threadId: id,
+            binding,
+            target: repo,
+            files: ["file"],
+            suggestion: "test"
+          })
+        )
+        expect(publication.status).toBe("failed")
+        const fresh = await invoke("open", id)
+        await invoke("choose", fresh.token)
+        active = await invoke("save", fresh.token, "UP-2", [repo])
+        expect(active.version).not.toBe(binding.version)
+      }
+      await closeDatabase()
+      await initializeDatabase()
+      expect(await resolveTaskCommitTarget(id, workspace, repo, active.version)).toMatchObject({
+        external: true,
+        worktreePath: repo
+      })
+      updateThread(id, {
+        metadata: JSON.stringify({ ...projectMetadata(workspace), botWorkId: "work" })
+      })
+      updateThread(id, { metadata: JSON.stringify(projectMetadata(workspace)) })
+      expect(await invoke("read", id)).toBeNull()
+    }
+  )
+
+  it("rolls back revocation and trigger replacement together and retries initialization", async () => {
+    createThread("retry-upgrade", { workspacePath: workspace })
+    await invoke("open", "retry-upgrade")
+    installPriorSchema(historicalTrigger(false))
+    getDb().run(`CREATE TRIGGER fail_scope_upgrade BEFORE INSERT ON db_schema_migrations
+      WHEN NEW.migration_id = '${migration}' BEGIN SELECT RAISE(ABORT, 'upgrade fixture'); END`)
+    await closeDatabase()
+    await expect(initializeDatabase()).rejects.toThrow("upgrade fixture")
+    expect(() => getDb()).toThrow("not initialized")
+    const disk = new DatabaseSync(join(state.dir, "threads.sqlite"))
+    try {
+      expect(
+        disk
+          .prepare("SELECT sql FROM sqlite_schema WHERE name='invalidate_task_commit_workspace'")
+          .get()?.sql
+      ).not.toContain("botWorkId")
+      expect(
+        disk.prepare("SELECT 1 FROM task_commit_bindings WHERE thread_id='retry-upgrade'").get()
+      ).toBeDefined()
+      expect(
+        disk.prepare("SELECT 1 FROM db_schema_migrations WHERE migration_id=?").get(migration)
+      ).toBeUndefined()
+      disk.exec("DROP TRIGGER fail_scope_upgrade")
+    } finally {
+      disk.close()
+    }
+    await initializeDatabase()
+    expect(
+      getDb().exec("SELECT 1 FROM task_commit_bindings WHERE thread_id='retry-upgrade'")[0].values
+    ).toEqual([])
   })
 })
