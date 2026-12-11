@@ -42,13 +42,13 @@ describe("Bash literal NUL write redirections", () => {
     expect((await findBashNullRedirect(command))?.target).toBe(target)
   })
   it.each([
-    ["git status 2>nul", "git status 2>/dev/null"],
-    [' git  status --short --branch 2>> "NuL"  ', " git  status --short --branch 2>> /dev/null  "],
-    ["ls -la &>'NUL'", "ls -la &>/dev/null"],
-    ["pwd>nul", "pwd>/dev/null"]
-  ])("suggests an exact retry for %s", async (command, retry) => {
+    ["git status 2>nul", "2>/dev/null"],
+    [' git  status --short --branch 2>> "NuL"  ', "2>>/dev/null"],
+    ["ls -la &>'NUL'", "&>/dev/null"],
+    ["pwd>nul", ">/dev/null"]
+  ])("suggests only the replacement redirection for %s", async (command, replacement) => {
     expect((await findBashNullRedirect(command))?.advice).toBe(
-      "If you intended to discard output, retry with: " + retry
+      "If you intended to discard this stream, replace this redirection with " + replacement + "."
     )
   })
   it.each([
@@ -192,7 +192,8 @@ describe.skipIf(process.platform !== "win32" || !existsSync(bash))(
       })
       const execute = vi.spyOn(sandbox, "executeRaw")
       const reply = await sandbox.executeBackground("echo CANARY")
-      expect(reply).toContain("retry with: git status --short 2>/dev/null")
+      expect(reply).toContain("replace this redirection with 2>/dev/null.")
+      expect(reply).not.toContain("git status")
       expect(reply).not.toContain("CANARY")
       expect(execute).not.toHaveBeenCalled()
       expect(lifecycle.accepted).not.toHaveBeenCalled()
@@ -207,10 +208,10 @@ describe.skipIf(process.platform !== "win32" || !existsSync(bash))(
       expect(launch).not.toHaveBeenCalled()
       const rejected = await sandbox.executeRaw("pwd >NUL")
       expect(rejected).toMatchObject({ notExecuted: true, exitCode: 1 })
-      const retry = rejected.output.split("retry with: ")[1]
-      expect(retry).toBe("pwd >/dev/null")
+      expect(rejected.output).toContain("replace this redirection with >/dev/null.")
+      expect(rejected.output).not.toContain("pwd")
       expect(launch).not.toHaveBeenCalled()
-      expect((await sandbox.executeRaw(retry)).exitCode).toBe(0)
+      expect((await sandbox.executeRaw("pwd >/dev/null")).exitCode).toBe(0)
       expect(await readdir(root)).toEqual([])
       expect(
         (await sandbox.executeRaw("printf ok > control.txt && true 2>/dev/null")).exitCode

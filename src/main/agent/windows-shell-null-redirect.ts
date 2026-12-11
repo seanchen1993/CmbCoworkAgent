@@ -96,31 +96,10 @@ interface BashNullRedirect {
   advice: string
 }
 
-// A tool error can enter logs and transcripts. Only echo commands whose entire
-// source consists of fixed public tokens. Other commands get local guidance.
-const displayableCommand =
-  /^ *(?:git +status(?: +(?:--short|--branch|--porcelain|-s|-b|-sb))*|pwd|ls(?: +(?:-a|-l|-la|-al))*) *$/
-
-function redirectAdvice(
-  input: string,
-  node: Extract<SyntaxNode, { type: "Redirect" }>,
-  complete: boolean
-): string {
+function redirectAdvice(node: Extract<SyntaxNode, { type: "Redirect" }>): string {
   const target = node.target!
   if (target.value.toUpperCase() !== "NUL" || node.operator === "<>") {
     return "Choose a file path without a Windows reserved device name."
-  }
-  if (
-    complete &&
-    input.length <= 256 &&
-    !/[^ -~]/.test(input) &&
-    displayableCommand.test(input.slice(0, node.pos)) &&
-    /^(?:[12]?>>?|&>>?) *$/.test(input.slice(node.pos, target.pos)) &&
-    /^(?:nul|'nul'|"nul")$/i.test(input.slice(target.pos, target.end)) &&
-    /^ *$/.test(input.slice(target.end))
-  ) {
-    const retry = input.slice(0, target.pos) + "/dev/null" + input.slice(target.end)
-    return `If you intended to discard output, retry with: ${retry}`
   }
   const fd = node.descriptor
   if (
@@ -141,7 +120,6 @@ export async function findBashNullRedirect(input: string): Promise<BashNullRedir
   const command = input.replace(/\r/g, "")
   const { parse, forEachChild } = await import("unbash")
   let script = parse(command)
-  const complete = !script.errors?.length
   if (script.errors?.length) {
     // Bash executes complete top-level input lines before parsing later lines.
     // Only trust a prefix that ends at a statement boundary and parses cleanly.
@@ -184,7 +162,7 @@ export async function findBashNullRedirect(input: string): Promise<BashNullRedir
         (!target.parts || target.parts.every(isLiteral)) &&
         findWindowsReservedName(target.value, "NUL")
       )
-        return { target: target.value, advice: redirectAdvice(input, node, complete) }
+        return { target: target.value, advice: redirectAdvice(node) }
     }
     forEachChild(node, (child) => {
       pending.push(child)
