@@ -374,6 +374,7 @@ import {
   featureDeliveryOrgOptions,
   fetchFeatureDelivery
 } from "./dashboard-feature-delivery"
+import { makeMockFeatureDeliveryFacts } from "./feature-delivery-mock-data"
 import {
   fetchProjectMetricTelemetryScope,
   fetchProjectMetricOverview,
@@ -1681,7 +1682,8 @@ function featureDeliveryDependencies(access: DashboardAccessContext) {
     query: esQuery,
     factIndex: getEsIndex("projectFact"),
     featureIndex: import.meta.env.VITE_ES_INDEX_FEATURE_IMPL || DEFAULT_FEATURE_IMPL_INDEX,
-    allowedRoomNames: projectMetricAllowedRoomNames(access)
+    allowedRoomNames: projectMetricAllowedRoomNames(access),
+    mockFacts: import.meta.env.DEV ? makeMockFeatureDeliveryFacts() : undefined
   }
 }
 

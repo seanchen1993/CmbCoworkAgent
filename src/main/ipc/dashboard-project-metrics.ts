@@ -118,6 +118,7 @@ interface Response {
   hits?: { hits?: Hit[]; total?: number | { value: number; relation?: string } }
   aggregations?: RecordValue
 }
+export const FEATURE_IMPL_SORT_FIELDS = ["featureCode", "featureDevGroupCode", "prjCode"]
 const PAGE_SIZE = 500
 const TERMS_BATCH_SIZE = 1000
 const SNAPSHOT_CACHE_TTL_MS = 5 * 60 * 1000
@@ -572,7 +573,7 @@ async function readFeatureMetadata(
       [{ terms: { featureCode: batch } }],
       ["featureCode", "featureName", "approvedDate", "syncBatchNo", "syncedAt"],
       deps.featureIndex ?? DEFAULT_FEATURE_IMPL_INDEX,
-      ["featureCode", "featureDevGroupCode"]
+      FEATURE_IMPL_SORT_FIELDS
     )
     for (const row of rows) {
       const code = string(row.featureCode)

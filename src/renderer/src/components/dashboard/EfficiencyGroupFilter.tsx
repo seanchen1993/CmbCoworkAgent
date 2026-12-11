@@ -74,18 +74,20 @@ export function EfficiencyGroupFilter({
     }
   }, [featureOptions, filters, refreshKey, retry])
 
-  const enabled = realRooms.length > 0
+  const allFeatureRooms = Boolean(featureOptions) && !upperOrgLv1?.length
+  const enabled = allFeatureRooms || realRooms.length > 0
   const current = featureOptions
-    ? (featureOptions.data || featureOptions.error
+    ? featureOptions.data || featureOptions.error
       ? { options: featureOptions.data ?? [], error: featureOptions.error }
-      : undefined)
+      : undefined
     : result?.filters === filters && result.refreshKey === refreshKey && result.retry === retry
       ? result
       : undefined
   const selected = new Set(value.map(projectMetricGroupKey))
   const options = new Map(value.map((group) => [projectMetricGroupKey(group), group]))
   for (const group of current?.options ?? []) {
-    if (realRooms.includes(group.roomName)) options.set(projectMetricGroupKey(group), group)
+    if (allFeatureRooms || realRooms.includes(group.roomName))
+      options.set(projectMetricGroupKey(group), group)
   }
   const list = [...options.values()].sort(
     (a, b) =>
@@ -95,7 +97,9 @@ export function EfficiencyGroupFilter({
   )
   const label = (group: ProjectMetricGroup): string => {
     const displayGroup = group.groupName.trim()
-    return realRooms.length > 1 ? `${group.roomName}／${displayGroup}` : displayGroup
+    return allFeatureRooms || realRooms.length > 1
+      ? `${group.roomName}／${displayGroup}`
+      : displayGroup
   }
   const title =
     value.length === 1 ? label(value[0]) : value.length ? `已选 ${value.length} 个组` : "全部"

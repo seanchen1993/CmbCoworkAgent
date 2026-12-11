@@ -848,6 +848,7 @@ export function EfficiencyPanel({
   range,
   upperOrgLv1,
   selectedGroups,
+  featureGroups,
   dateBasis,
   onDateBasisChange,
   projectMetricRefreshKey
@@ -862,21 +863,27 @@ export function EfficiencyPanel({
   range: { from: string; to: string }
   upperOrgLv1: string[]
   selectedGroups: NonNullable<ProjectMetricFilters["selectedGroups"]>
+  featureGroups: NonNullable<ProjectMetricFilters["selectedGroups"]>
   dateBasis: NonNullable<ProjectMetricFilters["dateBasis"]>
   onDateBasisChange: (value: NonNullable<ProjectMetricFilters["dateBasis"]>) => void
   projectMetricRefreshKey: number
 }): React.JSX.Element {
   const [personalVisited, setPersonalVisited] = useState(false)
   const featureFilters = useMemo(
-    () => ({ range, upperOrgLv1, selectedGroups, factRefreshKey: projectMetricRefreshKey }),
-    [range, upperOrgLv1, selectedGroups, projectMetricRefreshKey]
+    () => ({
+      range,
+      upperOrgLv1,
+      selectedGroups: featureGroups,
+      factRefreshKey: projectMetricRefreshKey
+    }),
+    [range, upperOrgLv1, featureGroups, projectMetricRefreshKey]
   )
   return (
     <div className="px-6 py-4">
       <Tabs
-        value={view === "feature" ? "organization" : view}
+        value={view}
         onValueChange={(value) => {
-          if (value !== "organization" && value !== "personal") return
+          if (value !== "organization" && value !== "feature" && value !== "personal") return
           onViewChange(value)
           if (value === "personal") setPersonalVisited(true)
         }}
@@ -884,41 +891,22 @@ export function EfficiencyPanel({
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <TabsList aria-label="研发效能视图">
             <TabsTrigger value="organization">组织效能</TabsTrigger>
+            <TabsTrigger value="feature">特性跟踪</TabsTrigger>
             <TabsTrigger value="personal">个人效能</TabsTrigger>
           </TabsList>
-          <div className="flex flex-wrap items-center gap-3">
-            {view !== "personal" ? (
-              <div role="group" aria-label="组织效能视角" className="flex rounded-md bg-muted p-1">
-                {(["organization", "feature"] as const).map((value) => (
-                  <Button
-                    key={value}
-                    size="sm"
-                    variant="ghost"
-                    className={cn("h-7 px-3 text-xs", view === value && "bg-background shadow-sm")}
-                    aria-pressed={view === value}
-                    onClick={() => onViewChange(value)}
-                  >
-                    {value === "feature" ? "特性视角" : "项目视角"}
-                  </Button>
-                ))}
-              </div>
-            ) : null}
-            {view === "feature" ? (
-              <span className="text-xs text-muted-foreground">按特性审批通过日期</span>
-            ) : (
-              <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
-            )}
-          </div>
+          {view === "feature" ? (
+            <ProjectMetricDateBasisSelect featureTracking />
+          ) : (
+            <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
+          )}
         </div>
         <TabsContent
           value="organization"
           forceMount
-          hidden={view === "personal"}
+          hidden={view !== "organization"}
           className="space-y-4"
         >
-          {view === "feature" ? (
-            <FeatureDeliverySection filters={featureFilters} />
-          ) : (
+          {view !== "feature" ? (
             <ProjectMetricsSection
               range={range}
               upperOrgLv1={upperOrgLv1}
@@ -926,7 +914,7 @@ export function EfficiencyPanel({
               refreshKey={projectMetricRefreshKey}
               dateBasis={dateBasis}
             />
-          )}
+          ) : null}
 
           {view === "feature" ? null : loading && !data ? (
             <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
@@ -967,6 +955,9 @@ export function EfficiencyPanel({
               />
             </>
           )}
+        </TabsContent>
+        <TabsContent value="feature">
+          <FeatureDeliverySection filters={featureFilters} />
         </TabsContent>
         {personalVisited ? (
           <TabsContent value="personal" forceMount hidden={view !== "personal"}>

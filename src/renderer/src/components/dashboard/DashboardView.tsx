@@ -2252,6 +2252,7 @@ function DashboardContent({
   const [efficiencyDateBasis, setEfficiencyDateBasis] =
     useState<NonNullable<ProjectMetricFilters["dateBasis"]>>("developmentCompleted")
   const [efficiencyGroups, setEfficiencyGroups] = useState<ProjectMetricGroup[]>([])
+  const [featureGroups, setFeatureGroups] = useState<ProjectMetricGroup[]>([])
   const [efficiencyView, setEfficiencyView] = useState<EfficiencyView>("organization")
   const [featureOrganizations, setFeatureOrganizations] = useState<{
     key: string
@@ -2606,25 +2607,30 @@ function DashboardContent({
 
   const featureViewActive = activeMainTab === "efficiency" && efficiencyView === "feature"
   const featureOrgKey = JSON.stringify([range, projectMetricRefreshKey])
-  const currentFeatureOrganizations = featureOrganizations?.key === featureOrgKey
-    ? featureOrganizations
-    : undefined
+  const currentFeatureOrganizations =
+    featureOrganizations?.key === featureOrgKey ? featureOrganizations : undefined
   useEffect(() => {
     if (!featureViewActive || !projectModeAllowed) return
     let active = true
-    void window.api.dashboard.featureDeliveryOrgOptions({ range, factRefreshKey: projectMetricRefreshKey }).then(
-      (result) => {
-        if (active) setFeatureOrganizations({
-          key: featureOrgKey,
-          data: result.data,
-          error: result.success ? undefined : result.error || "获取特性实施组织失败"
-        })
-      },
-      () => {
-        if (active) setFeatureOrganizations({ key: featureOrgKey, error: "获取特性实施组织失败" })
-      }
-    )
-    return () => { active = false }
+    void window.api.dashboard
+      .featureDeliveryOrgOptions({ range, factRefreshKey: projectMetricRefreshKey })
+      .then(
+        (result) => {
+          if (active)
+            setFeatureOrganizations({
+              key: featureOrgKey,
+              data: result.data,
+              error: result.success ? undefined : result.error || "获取特性实施组织失败"
+            })
+        },
+        () => {
+          if (active)
+            setFeatureOrganizations({ key: featureOrgKey, error: "获取特性实施组织失败" })
+        }
+      )
+    return () => {
+      active = false
+    }
   }, [featureOrgKey, featureViewActive, projectMetricRefreshKey, projectModeAllowed, range])
 
   // 研发效能项目指标懒加载：进入 tab 时拉取，时间范围 / 室筛选变化时重拉。
@@ -4656,10 +4662,17 @@ function DashboardContent({
             <>
               <OrgFilterBar
                 value={selectedOrgLv1List}
-                options={featureViewActive ? currentFeatureOrganizations?.data?.rooms ?? [] : orgOptions}
+                options={
+                  featureViewActive ? (currentFeatureOrganizations?.data?.rooms ?? []) : orgOptions
+                }
                 loading={featureViewActive ? !currentFeatureOrganizations : loading}
                 onChange={(rooms) => {
                   setEfficiencyGroups((groups) =>
+                    groups.some((group) => !rooms.includes(group.roomName))
+                      ? groups.filter((group) => rooms.includes(group.roomName))
+                      : groups
+                  )
+                  setFeatureGroups((groups) =>
                     groups.some((group) => !rooms.includes(group.roomName))
                       ? groups.filter((group) => rooms.includes(group.roomName))
                       : groups
@@ -4673,13 +4686,17 @@ function DashboardContent({
                   granularity={granularity}
                   upperOrgLv1={selectedOrgLv1List}
                   dateBasis={efficiencyDateBasis}
-                  value={efficiencyGroups}
-                  onChange={setEfficiencyGroups}
+                  value={featureViewActive ? featureGroups : efficiencyGroups}
+                  onChange={featureViewActive ? setFeatureGroups : setEfficiencyGroups}
                   refreshKey={projectMetricRefreshKey}
-                  featureOptions={featureViewActive ? {
-                    data: currentFeatureOrganizations?.data?.groups,
-                    error: currentFeatureOrganizations?.error
-                  } : undefined}
+                  featureOptions={
+                    featureViewActive
+                      ? {
+                          data: currentFeatureOrganizations?.data?.groups,
+                          error: currentFeatureOrganizations?.error
+                        }
+                      : undefined
+                  }
                 />
               )}
             </>
@@ -4939,6 +4956,7 @@ function DashboardContent({
               range={range}
               upperOrgLv1={selectedOrgLv1List}
               selectedGroups={efficiencyGroups}
+              featureGroups={featureGroups}
               dateBasis={efficiencyDateBasis}
               onDateBasisChange={setEfficiencyDateBasis}
               projectMetricRefreshKey={projectMetricRefreshKey}
