@@ -147,7 +147,8 @@ export function parseGroupMessage(input: unknown): SendBotGroupMessageInput {
   return {
     ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(item.inputImageIds !== undefined ? { inputImageIds: parseBotInputFileIds(item.inputImageIds) } : {}),
-    groupId: botIdentifier(item.groupId),
+      ...(item.literalAttachments === true && !item.attachmentSubmission && !(Array.isArray(item.inputImageIds) && item.inputImageIds.length) ? { literalAttachments: true as const } : {}),
+      groupId: botIdentifier(item.groupId),
     requestId: botIdentifier(item.requestId),
     text,
     targetBotIds,

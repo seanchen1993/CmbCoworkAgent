@@ -162,6 +162,7 @@ import {
   botTaskGroupId,
   botTaskWorkFamily,
   botTaskStateLabel,
+  usesBotAttachmentLayout,
   LOCAL_BOT_HOST_ID,
   BOT_REQUEST_RECEIPT_RETENTION_MS,
   type BotRequestCheck,
@@ -601,6 +602,8 @@ export class BotStore {
         )
       )
         db.run("ALTER TABLE bot_group_messages ADD COLUMN files_json TEXT")
+      if (!this.rows("PRAGMA table_info(bot_group_messages)").some(column => column.name === "attachment_layout"))
+        db.run("ALTER TABLE bot_group_messages ADD COLUMN attachment_layout INTEGER")
       if (
         !this.rows("PRAGMA table_info(bot_group_messages)").some(
           (column) => column.name === "mentions_json"
@@ -2520,7 +2523,8 @@ export class BotStore {
       ORDER BY t.created_at,t.id`, taskId ? [workId, taskId] : [workId])
       .map(row => {
         const origin = JSON.parse(String(row.origin_json)) as BotTaskOrigin
-        const projected = cleanUserAttachmentContentForDisplay(this.replyInputBody(String(row.message), origin, true))
+        const body = this.replyInputBody(String(row.message), origin, true)
+        const projected = usesBotAttachmentLayout(origin) ? body : cleanUserAttachmentContentForDisplay(body)
         const text = origin.kind === "work" ? displayWorkAssignment(projected) : projected
         return { taskId: String(row.id), message: taskId ? text : text.slice(0, 1200),
           truncated: !taskId && text.length > 1200 }
@@ -3035,7 +3039,11 @@ export class BotStore {
     const row = this.rows("SELECT state,origin_json,mock_source_json,prepared_input,input_preparation_required FROM bot_tasks WHERE id=?", [task.id])[0]
     const admitted = this.inputProjection(row)
     if (admitted === null) throw new BotError("CONFLICT", "当前用户请求尚未获准执行")
-    const body = (text: string) => cleanUserAttachmentContentForDisplay(this.replyInputBody(text, task.origin)).replace(/^📎[^\n]*(?:\n|$)/gm, "").trim()
+    const body = (text: string) => {
+      const request = this.replyInputBody(text, task.origin)
+      return usesBotAttachmentLayout(task.origin) ? request.trim() :
+        cleanUserAttachmentContentForDisplay(request).replace(/^📎[^\n]*(?:\n|$)/gm, "").trim()
+    }
     const original = body(task.message)
     const request = admitted === undefined ? original : body(admitted)
     return { requestId: task.requestId, request, ...(original === request ? {} : { original }) }
@@ -3442,13 +3450,15 @@ export class BotStore {
         WHERE t.bot_id=? AND t.rowid>? AND (t.prepared_input IS NOT NULL OR t.input_preparation_required=1 OR
           json_type(t.origin_json,'$.attachmentDelivery')='object' OR
           (json_extract(t.origin_json,'$.kind')='user' AND
-            (json_type(t.origin_json,'$.replyTo')='object' OR json_type(t.origin_json,'$.explicitSkill')='object')))
+            (json_type(t.origin_json,'$.replyTo')='object' OR json_type(t.origin_json,'$.explicitSkill')='object' OR
+             json_extract(t.origin_json,'$.attachmentLayoutVersion')=2)))
         ORDER BY t.rowid LIMIT 100`, [botId, after])
       for (const row of batch) {
         const projected = this.inputProjection(row, true)
         const origin: BotTaskOrigin = row.origin_json ? JSON.parse(String(row.origin_json)) : { kind: "user" }
-        if (projected !== undefined || (origin.kind === "user" && (origin.replyTo || origin.explicitSkill))) {
+        if (projected !== undefined || (origin.kind === "user" && (origin.replyTo || origin.explicitSkill || origin.attachmentLayoutVersion === 2))) {
           const retainedOrigin = { kind: "user", ...(origin.kind === "user" && origin.replyTo ? { replyTo: origin.replyTo } : {}),
+            ...(origin.kind === "user" && origin.attachmentLayoutVersion === 2 ? { attachmentLayoutVersion: 2 } : {}),
             ...(origin.kind === "user" && origin.explicitSkill ? { explicitSkill: origin.explicitSkill } : {}) }
           this.db.run(`INSERT INTO bot_exchange_archive
             (id,bot_id,request_id,state,created_at,updated_at,origin_json,thread_id,work_id,audience_key,input_projection)
@@ -3482,18 +3492,22 @@ export class BotStore {
     const source = desktopWork ? this.readReply?.(threadId, messageId, legacyDesktopQuote ? "legacy" : true) :
       this.readReply?.(threadId, messageId)
     if (!source) throw new BotError("NOT_FOUND", "原消息已不可用，无法引用")
-    let text = source.text
+    const { attachmentLayoutVersion, ...sourceReply } = source
+    let text = sourceReply.text
+    let literal = attachmentLayoutVersion === 2
     if (source.role === "user") {
       const admitted = this.inputProjections(botId, threadId, [messageId], undefined, "reply").get(messageId)
       if (admitted === null) throw new BotError("CONFLICT", "原消息未获准发送，无法引用；请取消回复后发送新内容")
-      if (admitted !== undefined) text = admitted
-      else text = this.replyInputBody(text, this.messageOrigins(botId, [messageId], undefined, workId, false)[0]?.origin)
+      const origin = this.messageOrigins(botId, [messageId], undefined, workId, false)[0]?.origin
+      literal ||= usesBotAttachmentLayout(origin)
+      text = this.replyInputBody(admitted ?? text, origin)
     }
     const reply = {
-      ...source,
+      ...sourceReply,
+      ...(literal ? { attachmentLayoutVersion: 2 as const } : {}),
       text: projectVisibleChatSearchContent(
         source.role,
-        source.role === "user" ? cleanUserAttachmentContentForDisplay(text) : text
+        source.role === "user" && !literal ? cleanUserAttachmentContentForDisplay(text) : text
       ).slice(0, 8_000)
     }
     if (!isBotMessageReply(reply) || reply.id !== messageId)
@@ -4595,6 +4609,8 @@ export class BotStore {
         throw new BotError("CONFLICT", "后台任务不能改变原交办的受众")
       const mentions = parseBotMessageMentions(input.message, input.mentions)
       const inputFileIds = parseBotInputFileIds(input.inputFileIds)
+      if (origin.kind === "user" && !mockSource && !inputFileIds.length && !input.attachmentSubmission && /<\/?attachment\b/i.test(input.message))
+        origin = { ...origin, attachmentLayoutVersion: 2 }
       if (inputFileIds.length && (origin.kind !== "user" || mockSource ||
           (targetWork && targetWork.audienceKey !== "desktop")))
         throw new BotError("INVALID_INPUT", "此附件引用只属于原私聊请求")
@@ -11388,7 +11404,7 @@ export class BotStore {
           (SELECT state FROM bot_exchange_archive WHERE id=json_extract(m.question_json,'$.taskId'))
         ) AS question_state,
         q.id AS reply_id,q.ordinal AS reply_ordinal,q.author_bot_id AS reply_author,
-        substr(q.text,1,1000) AS reply_text,q.files_json AS reply_files
+        substr(q.text,1,1000) AS reply_text,q.files_json AS reply_files,q.attachment_layout AS reply_layout
        FROM page m
        LEFT JOIN bot_group_message_images i ON i.group_id=m.group_id AND i.message_id=m.id
        LEFT JOIN bot_group_messages q ON q.id=m.reply_to_id AND q.group_id=m.group_id
@@ -11424,6 +11440,7 @@ export class BotStore {
           groupId: String(row.group_id),
           authorBotId: row.author_bot_id == null ? null : String(row.author_bot_id),
           text: String(row.text),
+          ...(row.attachment_layout === 2 ? { attachmentLayoutVersion: 2 as const } : {}),
           ...(row.has_images && row.author_bot_id == null ? { hasInputImages: true as const } : {}),
           ...(row.delivery_json && row.delivery_json !== "[]" ? {
             attachmentDeliveries: JSON.parse(String(row.delivery_json)) as BotAttachmentDelivery[] } : {}),
@@ -11433,6 +11450,7 @@ export class BotStore {
                   id: String(row.reply_id),
                   ordinal: Number(row.reply_ordinal),
                   authorBotId: row.reply_author == null ? null : String(row.reply_author),
+                  ...(row.reply_layout === 2 ? { attachmentLayoutVersion: 2 as const } : {}),
                   text:
                     String(row.reply_text) ||
                     (parseBotFileDelivery(row.reply_files)
@@ -11536,17 +11554,18 @@ export class BotStore {
       const images = input.inputImageIds?.length ? JSON.stringify(input.inputImageIds) : null
       if (input.attachmentSubmission && !images) throw new BotError("INVALID_INPUT", "缺少原附件")
       const inputHash = images ? createHash("sha256").update(canonicalBotMessageInput(input.text,
-        undefined, undefined, undefined, input.attachmentSubmission)).digest("hex") : null
+        undefined, undefined, undefined, input.attachmentSubmission)).update(input.attachmentSubmission?.parts ? mentions ?? "[]" : "").digest("hex") : null
       const prior = this.rows(`SELECT m.*, i.inputs_json, i.request_hash FROM bot_group_messages m
         LEFT JOIN bot_group_message_images i ON i.message_id=m.id WHERE m.id=?`, [input.requestId])[0]
       if (prior) {
         if (
           prior.group_id !== group.id ||
           (prior.inputs_json ?? null) !== images ||
+          Boolean(prior.attachment_layout === 2 && !images) !== Boolean(input.literalAttachments) ||
           (images ? prior.request_hash !== inputHash : prior.text !== input.text) ||
           prior.targets_json !== JSON.stringify(targets) ||
           (prior.reply_to_id ?? undefined) !== input.replyToId ||
-          (prior.mentions_json ?? null) !== mentions
+          (!input.attachmentSubmission?.parts && (prior.mentions_json ?? null) !== mentions)
         )
           throw new BotError("CONFLICT", "消息标识已被使用")
         return false
@@ -11583,6 +11602,7 @@ export class BotStore {
       const recipients = this.attachmentRecipients(group, targets, input.mentions)
       const scopes = new Map<string, import("../../shared/attachment-delivery").AttachmentDeliveryScope>()
       let visibleText = input.text
+      let visibleMentions = mentions
       if (images) {
         const files = this.groupComposerFiles(group.id, input.inputImageIds!)
         const submission = input.attachmentSubmission
@@ -11607,7 +11627,26 @@ export class BotStore {
           throw new BotError("INVALID_INPUT", "附件原始大小合计超过 32 MiB")
         if (submission?.parts) {
           assertBotParts(submission, files, input.text)
-          visibleText = submission.parts.map(p => p.type === "text" ? p.text : `📎 ${files.find(f => f.id === p.attachmentId)!.file.filename}`).join("")
+          const raw = submission.parts.map(p => p.type === "text" ? p.text : "").join("")
+          let sourceOffset = raw.trimStart().length - raw.length
+          let displayOffset = 0
+          const adjusted = []
+          const labels = new Map(files.map(file => [file.id, "📎 " + file.file.filename]))
+          visibleText = ""
+          for (const part of submission.parts) {
+            const text = part.type === "text" ? part.text : labels.get(part.attachmentId)!
+            if (part.type === "text") {
+              for (const mention of input.mentions ?? []) {
+                if (mention.start >= sourceOffset && mention.end <= sourceOffset + text.length)
+                  adjusted.push({ ...mention, start: mention.start - sourceOffset + displayOffset,
+                    end: mention.end - sourceOffset + displayOffset })
+              }
+              sourceOffset += text.length
+            }
+            visibleText += text
+            displayOffset += text.length
+          }
+          visibleMentions = adjusted.length ? JSON.stringify(adjusted) : null
         }
         else if (retainedInputFileIds(files, input.text).length !== files.length)
           throw new BotError("INVALID_INPUT", "群图片与提交的附件不一致，请重新选择")
@@ -11623,7 +11662,7 @@ export class BotStore {
       // unbound picker block (including its excerpt) or derive a permission from its text.
       const remainingIds = [...visibleText.matchAll(/<attachment filename="[^"]*" input_id="(input-[a-f0-9-]{36})"/g)]
         .map(match => match[1])
-      if (remainingIds.length) {
+      if (remainingIds.length && !input.literalAttachments && !input.attachmentSubmission?.parts) {
         const unbound = this.rows(`SELECT payload FROM bot_group_image_inputs WHERE group_id=? AND
           id IN (SELECT value FROM json_each(?))`, [group.id, JSON.stringify(remainingIds)])
         if (unbound.some(row => {
@@ -11637,15 +11676,16 @@ export class BotStore {
         this.transition(obsoleteDiscussion, "cancelled")
       this.stopGroupDiscussion(group.id)
       this.db.run(
-        "INSERT INTO bot_group_messages (id,group_id,author_bot_id,text,targets_json,created_at,mentions_json,reply_to_id) VALUES (?,?,NULL,?,?,?,?,?)",
+        "INSERT INTO bot_group_messages (id,group_id,author_bot_id,text,targets_json,created_at,mentions_json,reply_to_id,attachment_layout) VALUES (?,?,NULL,?,?,?,?,?,?)",
         [
           input.requestId,
           group.id,
           visibleText,
           JSON.stringify(targets),
           this.now(),
-          mentions,
-          input.replyToId ?? null
+          visibleMentions,
+          input.replyToId ?? null,
+          input.literalAttachments || input.attachmentSubmission?.parts ? 2 : null
         ]
       )
       this.noteActivity("group", group.id, visibleText, false)
@@ -11719,6 +11759,7 @@ export class BotStore {
           replyNotification
             ? { kind: "discussion", groupId: group.id, messageId: input.requestId, round: 1 }
             : { kind: "group", groupId: group.id, messageId: input.requestId,
+                ...(input.literalAttachments ? { attachmentLayoutVersion: 2 } : {}),
                 ...(images ? { groupInputFiles: true } : {}), attachmentDelivery: scopes.get(botId),
                 ...(input.attachmentSubmission?.parts ? { attachmentParts: input.attachmentSubmission.parts } : {}) }
         )

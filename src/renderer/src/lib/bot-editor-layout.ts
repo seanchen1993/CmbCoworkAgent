@@ -1,5 +1,5 @@
 import type { JSONContent } from "@tiptap/core"
-import { botEditorParts, groupEditorContent } from "./bot-group-editor"
+import { botEditorParts, groupEditorContent } from "./bot-editor-document"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import { replaceSubmissionText, resolveSubmissionParts } from "./ordered-submission"

@@ -13,7 +13,7 @@ import {
 } from "./thread-message-content"
 import { normalizeVisibleReasoningText } from "./transcript-reasoning"
 import { isVisibleTranscriptMessage } from "./transcript-visibility"
-import { projectUserAttachmentContent } from "./user-attachment-display"
+import { admittedTranscriptContent, attachmentDisplayText, projectUserAttachmentContent } from "./user-attachment-display"
 
 // Search reads a bounded sample so standalone reasoning never enters the search corpus.
 export const THREAD_SEARCH_REASONING_BYTE_LIMIT = 4096
@@ -58,12 +58,14 @@ export function createThreadSearchMessagePlan(
   const stripThink =
     role === "assistant" &&
     (bodyOnly || reasoningOmitted || Boolean(normalizeVisibleReasoningText(reasoningSample ?? undefined)))
-  const reply = role === "user" && typeof displayContent === "string"
-    ? verifiedBotMessageReply(displayContent, replyTo)
+  const replyText = attachmentDisplayText(displayContent) ?? displayContent
+  const reply = role === "user" && typeof replyText === "string"
+    ? verifiedBotMessageReply(replyText, replyTo)
     : null
   const plan = createChatSearchPlan(
     role,
-    reply?.message ?? (visible.contentChanged ? visible.contentText : displayContent),
+    reply ? admittedTranscriptContent(displayContent, reply.message) :
+      (visible.contentChanged ? visible.contentText : displayContent),
     { stripThink, sideConversation }
   )
   const reasoningVisibilityUnverified =

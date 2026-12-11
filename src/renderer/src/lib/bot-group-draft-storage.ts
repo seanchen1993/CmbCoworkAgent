@@ -39,12 +39,13 @@ const savedDraft = botDraftContentSchema.extend({
       id: identifier,
       text: z.string().max(30_000),
       targets: z.string().max(4096),
+      literalAttachments: z.literal(true).optional(),
       attachmentSubmission: z.object({
         userText: z.string().max(30_000),
         parts: z.array(z.discriminatedUnion("type", [
           z.object({ type: z.literal("text"), text: z.string().max(30_000) }),
           z.object({ type: z.literal("attachment"), attachmentId: identifier })
-        ])).max(257).optional(),
+        ])).max(2 * MAX_ATTACHMENT_PICKER_FILES + 1).optional(),
         allowTextOnly: z.boolean().optional(),
         recipients: z.array(z.object({ botId: identifier, scope: z.object({
           version: z.literal(1), mode: z.enum(["images", "text"]), modelId: z.string().min(1),

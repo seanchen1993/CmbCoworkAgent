@@ -91,6 +91,11 @@ export function attachmentDisplayText(content: unknown): string | undefined {
   return block?.type === "text" && block.attachmentLayoutVersion === 2 && typeof block.text === "string" ? block.text : undefined
 }
 
+/** A provider hook may replace the input. Keep its admitted text and the transcript's layout. */
+export function admittedTranscriptContent(stored: unknown, admitted: string) {
+  return attachmentDisplayText(stored) === undefined ? admitted : [attachmentDisplayBlock(admitted)]
+}
+
 export function cleanUserAttachmentContentForDisplay(content: string): string {
   return projectUserAttachmentContent(content).text
 }

@@ -40,6 +40,41 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("persists exact user-authored attachment syntax with no file grants, including quotes and retries", () => {
+    const f = fixture()
+    try {
+      const text = "[附件 1] " + f.request.text
+      const input = { literalAttachments: true as const, text, groupId: f.group.id, requestId: "literal-markup", targetBotIds: [f.a.id] }
+      expect(f.store.sendGroup(input)).toBe(true)
+      expect(f.store.sendGroup(input)).toBe(false)
+      const original = f.store.groupMessages(f.group.id).find(m => m.id === input.requestId)
+      expect(original).toMatchObject({ text, attachmentLayoutVersion: 2 })
+      expect(original?.hasInputImages).toBeUndefined()
+      f.store.sendGroup({ ...input, literalAttachments: undefined, requestId: "quoted-literal", replyToId: input.requestId, text: "quoted" })
+      expect(f.store.groupMessages(f.group.id).find(m => m.id === "quoted-literal")?.replyTo)
+        .toMatchObject({ text: text.slice(0, 1000), attachmentLayoutVersion: 2 })
+    } finally { f.db.close() }
+  })
+
+  it("preserves the group recipient's mention range after an inline file and leading whitespace", () => {
+    const f = fixture()
+    try {
+      const userText = "@A take a look"
+      const mentions = [{ botId: f.a.id, label: "A", start: 0, end: 2 }]
+      const targetBotIds = [f.a.id]
+      const recipients = f.store.preflightAttachments({ ...f.input, targetBotIds, mentions, userText })
+      const parts = [{ type: "text" as const, text: "  " }, { type: "attachment" as const, attachmentId: f.file.botInputId! },
+        { type: "text" as const, text: userText }]
+      const request = { ...f.request, requestId: "mention-layout", replyToId: undefined, text: userText,
+        mentions, targetBotIds, attachmentSubmission: { userText, recipients, parts } }
+      expect(f.store.sendGroup(request)).toBe(true)
+      expect(f.store.sendGroup(request)).toBe(false)
+      const row = f.store.groupMessages(f.group.id).find(m => m.id === request.requestId)!
+      expect(row.text).toBe("  📎 " + f.file.filename + userText)
+      expect(row.text.slice(row.mentions![0].start, row.mentions![0].end)).toBe("@A")
+    } finally { f.db.close() }
+  })
+
   it("quotes the visible V2 order only after the underlying private delivery is confirmed", async () => {
     const f = fixture()
     try {

@@ -1,4 +1,5 @@
 import { isBtwThreadId } from "../../shared/btw-chat"
+import { admittedTranscriptContent } from "../../shared/user-attachment-display"
 import type { BotMessageReply } from "../../shared/bots/contracts"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { publishedThreadMessageFragmentsSql } from "../db/thread-message-fragment-storage"
@@ -310,7 +311,8 @@ export function searchDurableThreadMessages(
         continue
       }
 
-      const parsedContent = projectedInput ?? parseJsonValue(candidate.contentJson)
+      const storedContent = parseJsonValue(candidate.contentJson)
+      const parsedContent = projectedInput === undefined ? storedContent : admittedTranscriptContent(storedContent, projectedInput)
       const fragments: string[] = []
       let candidateBytes = baseBytes
       // Hydration appends fragments only to string content. Rebuild that same bounded value before

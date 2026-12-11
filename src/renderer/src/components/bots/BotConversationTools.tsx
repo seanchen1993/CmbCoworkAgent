@@ -7,7 +7,7 @@ import { BotWorkInstruction } from "./BotWorkInstruction"
 import { toast } from "sonner"
 import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref, parseBotWorkHref } from "../../../../shared/bots/work-history"
 import { parseBotThreadHistoryHref } from "../../../../shared/bots/thread-history"
-import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { isThreadDeletionPending, isThreadRetired, useAppStore } from "@/lib/store"
 import {
   ensureBotWorkThreadSummary,
@@ -54,7 +54,7 @@ import { botBrowserHelpHistory } from "@/lib/bot-browser-help-history"
 import { BotDeliveredFile, BotDeliveredFiles } from "./BotDeliveredFile"
 import { BotFileDeliveryPreview } from "./BotMessageFilePreview"
 import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
-import { botGroupBrowserScope } from "../../../../shared/bots/contracts"
+import { botGroupBrowserScope, usesBotAttachmentLayout } from "../../../../shared/bots/contracts"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
 import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import { botProfileEvent } from "@/lib/bot-profile-event"
@@ -230,9 +230,9 @@ export function BotConversationTools({
             },
             quoteFor: (message: Message) => {
               const origin = taskByMessage.get(message.id)?.origin
-              if (origin?.kind !== "user" || !origin.replyTo || typeof message.content !== "string")
-                return undefined
-              const parsed = parseBotMessageReply(message.content)
+              const text = attachmentDisplayText(message.content) ?? message.content
+              if (origin?.kind !== "user" || !origin.replyTo || typeof text !== "string") return undefined
+              const parsed = parseBotMessageReply(text)
               return parsed?.reply.id === origin.replyTo.id &&
                 parsed.reply.ordinal === origin.replyTo.ordinal &&
                 parsed.reply.role === origin.replyTo.role
@@ -672,7 +672,8 @@ export function BotConversationTools({
           <BotWorkInstruction
             key={message.id}
             label={task.origin.dispatch === "create" ? "Bot 交办" : "Bot 补充"}
-            text={cleanUserAttachmentContentForDisplay(text)}
+            text={attachmentDisplayText(message.content) ?? (usesBotAttachmentLayout(task.origin)
+              ? text : cleanUserAttachmentContentForDisplay(text))}
           />
         )
       }

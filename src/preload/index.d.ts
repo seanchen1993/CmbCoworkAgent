@@ -1106,6 +1106,7 @@ interface DashboardPluginAggregate {
 }
 
 interface CustomAPI {
+  disabledAttachmentV2Writes?: string
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>

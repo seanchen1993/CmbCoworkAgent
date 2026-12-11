@@ -1,5 +1,6 @@
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
+import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { botSubmissionParts } from "./bot-editor-layout"
 import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
@@ -32,6 +33,7 @@ interface GroupDraft {
     id: string
     text: string
     targets: string
+    literalAttachments?: true
     inputImageIds?: string[]
     attachmentSubmission?: SendBotGroupMessageInput["attachmentSubmission"]
     mentions?: string
@@ -144,7 +146,7 @@ export function hasUnchangedGroupRequest(draft: Pick<GroupDraft, "request" | "re
 /** Keep the in-flight lock and retry identity outside the mounted conversation. */
 export async function sendGroupDraft(client: BotClient, group: BotGroup,
   confirm: (recipients: BotAttachmentRecipient[]) => boolean = confirmTextDelivery,
-  showPlan?: (recipients: BotAttachmentRecipient[]) => void): Promise<void> {
+  showPlan?: (recipients: BotAttachmentRecipient[]) => void, entry: "bot-group" | "bot-new" = "bot-group"): Promise<void> {
   const key = groupDraftKey(client.hostId, group.id)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   if (draft.sending) return
@@ -176,6 +178,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
       input = parseGroupMessage({
         groupId: group.id,
         requestId: request.id,
+        ...(request.literalAttachments ? { literalAttachments: true } : {}),
         ...(request.attachmentSubmission ? { attachmentSubmission: request.attachmentSubmission } : {}),
         text: request.text,
         targetBotIds: JSON.parse(request.targets),
@@ -195,7 +198,14 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     }
   } else {
     const visual = draft.attachments.some(attachmentVisualCount)
-    const parts = client.preflightAttachments ? botSubmissionParts(key, draft.text, draft.attachments) : undefined
+    const writeV2 = attachmentV2WriteEnabled(entry)
+    const literalError = !writeV2 && legacyLiteralAttachmentError(draft.text)
+    if (literalError) {
+      useBotGroupDrafts.setState(state => ({ drafts: { ...state.drafts, [key]: { ...draft, error: literalError } } }))
+      return
+    }
+    const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts(key, draft.text, draft.attachments) : undefined
+    const literal = writeV2 && !draft.attachments.length && /<\/?attachment\b/i.test(draft.text)
     const text = parts ? draft.text.trim() || "📎 附件" :
       `${draft.text.trim() || (visual ? "" : attachmentFallbackText(draft.attachments))}${buildAttachmentMessageParts(draft.attachments).attachmentModelBlocks}`.trim()
     const mentions = validGroupMentions(draft.text, draft.mentions)
@@ -248,6 +258,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
       }
     }
     request = {
+      ...(literal ? { literalAttachments: true } : {}),
       ...(attachmentSubmission ? { attachmentSubmission } : {}),
       ...(inputImageIds.length ? { inputImageIds } : {}),
       id: crypto.randomUUID(),
@@ -260,6 +271,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     input = {
       groupId: group.id,
       requestId: request.id,
+      ...(literal ? { literalAttachments: true } : {}),
       ...(attachmentSubmission ? { attachmentSubmission } : {}),
       ...(inputImageIds.length ? { inputImageIds } : {}),
       text,

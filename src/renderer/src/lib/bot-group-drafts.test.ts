@@ -45,6 +45,35 @@ describe("durable group drafts", () => {
     size: 12,
     truncated: false
   }
+  it("replays a frozen V2 group request after rollback, then sends new files using V1", async () => {
+    const note = { ...file, filePath: "", attachmentId: crypto.randomUUID(),
+      botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    const recipients = [{ botId: "a", scope: { version: 1, mode: "text", modelId: "text", capability: "text", omittedImages: 0 } }]
+    const sendGroup = vi.fn().mockRejectedValueOnce(Error("ACK lost")).mockResolvedValue(undefined)
+    const client = { hostId: "local", sendGroup, preflightAttachments: vi.fn().mockResolvedValue(recipients) } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "read", attachments: [note], targets: ["a"] })
+    await sendGroupDraft(client, group)
+    expect(sendGroup, useBotGroupDrafts.getState().drafts[key].error ?? "").toHaveBeenCalledOnce()
+    const frozen = sendGroup.mock.calls[0][0]
+    expect(frozen.attachmentSubmission.parts).toContainEqual({ type: "attachment", attachmentId: note.botInputId })
+    vi.stubGlobal("window", { api: { disabledAttachmentV2Writes: "bot-group,bot-new" } })
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(key)
+    await sendGroupDraft(client, group)
+    expect(sendGroup.mock.calls[1][0]).toEqual(frozen)
+    useBotGroupDrafts.getState().edit(key, { text: "next", attachments: [note], targets: ["a"] })
+    await sendGroupDraft(client, group, undefined, undefined, "bot-new")
+    const legacy = sendGroup.mock.calls[2][0]
+    expect(legacy.attachmentSubmission).toBeUndefined()
+    expect(legacy.text).toContain('input_id="' + note.botInputId + '"')
+    expect(legacy.inputImageIds).toEqual([note.botInputId])
+    const literal = '<attachment filename="literal" />'
+    useBotGroupDrafts.getState().edit(key, { text: literal })
+    await sendGroupDraft(client, group)
+    expect(sendGroup).toHaveBeenCalledTimes(3)
+    expect(useBotGroupDrafts.getState().drafts[key]).toMatchObject({ text: literal, error: expect.stringContaining("草稿已保留") })
+  })
+
   it("retains the same plain-file identities and selected recipient through an ACK retry", async () => {
     const py = { ...file, filename: "script.py", filePath: "", content: "", mimeType: "application/octet-stream",
       botInputId: "input-00000000-0000-0000-0000-000000000001" }

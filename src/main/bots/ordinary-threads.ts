@@ -12,6 +12,7 @@ import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/
 import { isOrdinaryBotConversation } from "./ordinary-thread-policy"
 import { localWorkConversationRef } from "./conversation-link-validation"
 import { botHistoryMessageBody, hasUnmigratedConversationHistory } from "./work-history"
+import { admittedTranscriptContent } from "../../shared/user-attachment-display"
 import { botHistoricalMessageReader, botHistoryHidesTitle, renamedBotHistoryTitleMetadata } from "./history-input-projection"
 import type { LocalBotHost } from "./host"
 
@@ -159,7 +160,8 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
         entries = rows.flatMap(message => {
           const accepted = message.role === "user" ? prepared.get(message.id) : undefined
           if (accepted === null || accepted === "") return []
-          const body = botHistoryMessageBody(typeof accepted === "string" ? { ...message, content: accepted } : message,
+          const body = botHistoryMessageBody(typeof accepted === "string"
+            ? { ...message, content: admittedTranscriptContent(message.content, accepted) } : message,
             replyOrigins?.get(message.id))
           if (!body || !Number.isSafeInteger(message.ordinal)) return []
           return [{ source: source(message.id), href: botThreadHistoryHref(source(message.id)),

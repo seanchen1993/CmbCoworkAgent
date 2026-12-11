@@ -11,10 +11,11 @@ import { useFloatingChatLayout, useMainComposerActionsRef } from "./use-floating
 import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import type { BotGroupInputControl } from "@/components/bots/BotGroupMentionInput"
+import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
 import { botAttachmentLabels, botSubmissionParts } from "@/lib/bot-editor-layout"
 import { parseBotMessageMentions } from "../../../../shared/bots/message-mentions"
 import type { BotDefinition, BotMessageReply } from "../../../../shared/bots/contracts"
-import { parseBotMessageReply } from "../../../../shared/bots/message-reply"
+import { botReplyDisplayText, parseBotMessageReply } from "../../../../shared/bots/message-reply"
 import { finishThreadSearchNavigation, isCurrentThreadSearchNavigation, isReadOnlyProjectSearchThread, isThreadSearchSurface, useThreadSearch, type DurableSearchNavigation } from "@/lib/thread-search-navigation"
 import { projectHumanGate } from "../../../../shared/harness-notifications"
 import { IDLE_MODEL_OUTSIDE_HOURS_MESSAGE } from "../../../../shared/idle-model-service-window"
@@ -288,7 +289,7 @@ import {
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES
 } from "../../../../shared/file-attachment"
-import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
 import { attachmentDisplayBlock, compileAttachmentMessageV2 } from "../../../../shared/attachment-message-v2"
 import { replaceSubmissionText, resolveSubmissionParts } from "../../lib/ordered-submission"
@@ -4402,8 +4403,9 @@ export function ChatContainer({
       const hasVisibleReasoning =
         message.role === "assistant" && Boolean(normalizeVisibleReasoningText(message.reasoning))
       const quote = replySource?.quoteFor(message) ?? message.botHistoryInputOrigin?.replyTo
+      const quoteContent = attachmentDisplayText(message.content) ?? message.content
       const parsedReply =
-        quote && typeof message.content === "string" ? parseBotMessageReply(message.content) : null
+        quote && typeof quoteContent === "string" ? parseBotMessageReply(quoteContent) : null
       const verifiedReply =
         quote &&
         parsedReply?.reply.id === quote.id &&
@@ -6732,7 +6734,9 @@ export function ChatContainer({
     currentThread?.metadata?.botWorkModelRoutingMode, currentThread?.metadata?.model])
   const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
   const botPreflight = managedTurn?.preflightAttachments
-  const anchorOrder = JSON.stringify(inlineEnabled ? inline.parts(input).flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) : [])
+  const v2WriteEnabled = attachmentV2WriteEnabled(surface === "bot" ? "bot-private" :
+    surface === "harness-project" ? "project" : surface === "harness-feature-session" ? "feature" : "ordinary")
+  const anchorOrder = JSON.stringify(inlineEnabled && v2WriteEnabled ? inline.parts(input).flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) : [])
   const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean, displayOnly = false) => {
     if (botPreflight) return botPreflight(files, userText, allowTextOnly, displayOnly)
     if (!desktopImageSurface || managedUpload) throw new Error("当前会话无法核对附件发送范围")
@@ -7416,6 +7420,8 @@ export function ChatContainer({
     const submissionParts = inlineEnabled && !defaultText ? inline.parts(input) : undefined
     const trimmedInput = defaultText || (submissionParts
       ? submissionParts.map(part => part.type === "text" ? part.text : "").join("") : input).trim()
+    const legacyError = (inlineEnabled || surface === "bot") && !v2WriteEnabled && legacyLiteralAttachmentError(trimmedInput)
+    if (legacyError) { setError(legacyError); return }
     if (!defaultText && isBtwInput) {
       void openSideQuestion(trimmedInput.replace(/^\/(?:btw|side)\s*/i, ""))
       return
@@ -7906,14 +7912,14 @@ export function ChatContainer({
         mentionAttachmentLimitHit,
         warningMessage: atFileWarningMessage
       } = atFileResolution
-      const useOrdered = submissionParts && surface !== "bot" &&
+      const useOrdered = v2WriteEnabled && submissionParts && surface !== "bot" &&
         (parsedAttachments.length > 0 || /<\/?attachment\b/i.test(rawMessage))
       const resolvedAttachments = useOrdered ? parsedAttachments.map(file => file.attachmentId ? file :
         { ...file, attachmentId: crypto.randomUUID() }) : parsedAttachments
       const ordered = useOrdered ? resolveSubmissionParts(submissionParts!, resolvedAttachments,
         rawMessage, atFileResolution.textEdits, workspacePath) : undefined
 
-      const botParts = surface === "bot" && (!selectedBotMentions.length || Boolean(attachmentUserText(rawMessage, cleanedMessage, selectedBotMentions)))
+      const botParts = v2WriteEnabled && surface === "bot" && (!selectedBotMentions.length || Boolean(attachmentUserText(rawMessage, cleanedMessage, selectedBotMentions)))
         ? botSubmissionParts("private:" + threadId, input, resolvedAttachments, rawMessage, atFileResolution.textEdits, workspacePath) : undefined
       const authoredInput = ordered ? ordered.map(part => part.type === "text" ? part.text : "").join("") :
         botParts ? botParts.map(part => part.type === "text" ? part.text : "").join("").trim() :
@@ -9139,8 +9145,8 @@ export function ChatContainer({
       // a new orphaned "ghost" user bubble behind every attempt (appendMessage upserts
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
       await appendVisibleUserMessageWithTime(displayContent, {
-        layoutV2: Boolean(queued.attachmentInputs?.partsV2),
         id: queued.id,
+        layoutV2: Boolean(queued.attachmentInputs?.partsV2),
         contextLabel: queued.contextLabel
       })
       if (isBtwSubmissionBlocked(threadId)) {
@@ -11751,7 +11757,7 @@ export function ChatContainer({
                         onClick={() => jumpToBotReply(draftBotReplyTo)}
                       >
                         <Reply size={15} />
-                        <span>“{cleanUserAttachmentContentForDisplay(draftBotReplyTo.preview ?? draftBotReplyTo.text)}”</span>
+                        <span>“{botReplyDisplayText(draftBotReplyTo)}”</span>
                       </button>
                       <button
                         type="button"
@@ -11879,7 +11885,7 @@ export function ChatContainer({
                                     <button
                                       type="button"
                                       aria-label="跳转到排队消息引用的原消息"
-                                      title={cleanUserAttachmentContentForDisplay(retainedReply.preview ?? retainedReply.text).slice(0, 160)}
+                                      title={botReplyDisplayText(retainedReply).slice(0, 160)}
                                       className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted"
                                       onClick={() => jumpToBotReply(retainedReply)}
                                     >

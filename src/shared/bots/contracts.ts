@@ -214,6 +214,7 @@ export type BotTaskOrigin =
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
       kind: "user"
+      attachmentLayoutVersion?: 2
       replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role"> & {
         /** Host-validated quote transferred from another thread; never a local jump target. */
         sourceThreadId?: string
@@ -325,9 +326,16 @@ export type BotTaskOrigin =
     }
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
   | { kind: "group"; groupId: string; messageId: string
+      attachmentLayoutVersion?: 2
       groupInputFiles?: true; allowedInputFileIds?: string[]; attachmentAccessRevoked?: true
       attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope; attachmentDeliveryConfirmed?: true }
+
+export function usesBotAttachmentLayout(origin: BotTaskOrigin | undefined): boolean {
+  if (origin?.kind === "user") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentSubmission?.parts)
+  if (origin?.kind === "group") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts)
+  return origin?.kind === "work" && Boolean(origin.attachmentParts)
+}
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
   return (
@@ -373,8 +381,9 @@ export interface BotGroupMessage {
   authorBotId: string | null
   text: string
   mentions?: BotGroupMention[]
+  attachmentLayoutVersion?: 2
   /** Resolved by the host from this group's persisted message, never caller-supplied quote text. */
-  replyTo?: { id: string; ordinal: number; authorBotId: string | null; text: string }
+  replyTo?: { id: string; ordinal: number; authorBotId: string | null; text: string; attachmentLayoutVersion?: 2 }
   createdAt: number
   exchange?: { taskId: string; botId: string }
   files?: BotDeliveredFile[]
@@ -403,6 +412,7 @@ export type BotMessageMention = Omit<BotGroupMention, "botId"> &
     | { kind: "group"; groupId: string; groupSource?: "app" | "zhaohu"; botId?: never }
   )
 export interface SendBotGroupMessageInput {
+  literalAttachments?: true
   attachmentSubmission?: BotAttachmentSubmission
   inputImageIds?: string[]
   groupId: string
@@ -489,6 +499,7 @@ export interface SendBotMessageInput {
 
 /** A bounded reference resolved from this Bot's existing durable private transcript. */
 export interface BotMessageReply {
+  attachmentLayoutVersion?: 2
   id: string
   ordinal: number
   role: "user" | "assistant"

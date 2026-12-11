@@ -244,6 +244,7 @@ export function getLocalBotHost(): LocalBotHost {
             ordinal: message.ordinal!,
             role: message.role,
             text: body,
+            ...(message.role === "user" && attachmentDisplayText(message.content) !== undefined ? { attachmentLayoutVersion: 2 as const } : {}),
             ...(preview ? { preview } : {})
           }
         },

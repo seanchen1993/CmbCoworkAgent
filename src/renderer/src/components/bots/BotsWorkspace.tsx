@@ -82,6 +82,7 @@ import {
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
+import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
 import { botSubmissionParts, transferBotEditorLayout } from "@/lib/bot-editor-layout"
 import { BotStorefrontIcon } from "./BotStorefrontIcon"
 import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../shared/bots/contracts"
@@ -1339,7 +1340,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           clearNewChatDraft()
           const label = (id: string) => (preparedMembers ?? snapshot?.bots)?.find(bot => bot.id === id)?.name ?? id
           await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, label), recipients =>
-            toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")))
+            toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")), "bot-new")
         }
         if (attempt !== newChatAttempt.current) return
         setGroupId(group.id)
@@ -1392,7 +1393,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             BOT_REQUEST_RECEIPT_LIMIT
           )
             throw new Error("待发送消息过多，请先处理已有消息。")
-          const parts = client.preflightAttachments ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
+          const writeV2 = attachmentV2WriteEnabled("bot-new")
+          const literalError = !writeV2 && legacyLiteralAttachmentError(text)
+          if (literalError) throw new Error(literalError)
+          const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
           const delivery = parts || attachments.some(attachmentVisualCount)
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
                 botId: bot.id, inputIds: attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),

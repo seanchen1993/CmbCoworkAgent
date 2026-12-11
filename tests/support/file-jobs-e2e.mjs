@@ -427,6 +427,24 @@ async function verifyProjectJobs({ page, workspacePath, requests, png }) {
   console.log("Both project composers opened from project mode, parsed a dropped report and delivered its row and figure on HTTP")
 }
 
+async function verifyLiteralCopy(page, row, button, literal) {
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, "writeText", { configurable: true, value: async text => { window.__copiedFixtureText = text } })
+    window.__copiedFixtureText = null
+  })
+  try {
+    await row.hover()
+    await row.getByRole("button", { name: "更多消息操作", exact: true }).click()
+    await page.getByRole("button", { name: button, exact: true }).click()
+    assert.equal(await page.evaluate(() => window.__copiedFixtureText), literal)
+  } finally {
+    await page.evaluate(() => {
+      delete navigator.clipboard.writeText
+      delete window.__copiedFixtureText
+    })
+  }
+}
+
 export async function verifyBotJobs({ page, png, requests, baseUrl }) {
   const groupTitle = "B file job group"
   const privateTitle = "B file job visual"
@@ -459,6 +477,17 @@ export async function verifyBotJobs({ page, png, requests, baseUrl }) {
   const privateBody = JSON.stringify(await waitForCall(requests, privateQuestion, "image-history"))
   assert.match(privateBody, /B private pasted content[\s\S]*PRIVATE_SOURCE_318[\s\S]*private trailing question/)
   assert.doesNotMatch(privateBody, /<attachment filename=/)
+  const literal = '[附件 1] <attachment filename="typed-only.txt">LITERAL_BOT_1207</attachment>'
+  await privateChat.locator('[data-chat-message-row][data-message-role="assistant"]').getByText("Image history fixture completed.", { exact: true }).nth(1).waitFor()
+  await privateEditor.click()
+  await page.keyboard.insertText(literal)
+  assert.equal(await privateEditor.innerText(), literal)
+  await privateChat.getByRole("button", { name: "发送消息", exact: true }).click()
+  const literalTurn = await waitForCall(requests, "LITERAL_BOT_1207", "image-history")
+  assert.ok(typeof literalTurn === "string" ? literalTurn.includes(literal) : literalTurn.some(p => p.text?.includes(literal)))
+  const literalRow = privateChat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: literal }).first()
+  await literalRow.getByText(literal, { exact: true }).waitFor()
+  await verifyLiteralCopy(page, literalRow, "复制消息", literal)
   await page.getByRole("button", { name: groupTitle, exact: true }).click()
   const group = page.locator(".bot-group-composer")
   const groupQuestion = "B mixed file job report"
@@ -479,10 +508,17 @@ export async function verifyBotJobs({ page, png, requests, baseUrl }) {
   const text = await waitForCall(requests, groupQuestion, "b-job-text")
   assert.match(JSON.stringify(text), /Row 1/)
   assert.doesNotMatch(JSON.stringify(text), /image_url|data:image/)
-  console.log("Private Bot file paste and mixed-group file job reached the intended HTTP endpoints")
+  const groupLiteral = literal.replace("LITERAL_BOT_1207", "LITERAL_GROUP_1207")
+  await group.getByRole("textbox").fill(groupLiteral)
+  await group.getByRole("textbox").press("Enter")
+  await waitForCall(requests, "LITERAL_GROUP_1207", "b-job-text")
+  const groupLiteralRow = page.locator(".bot-group-message").filter({ hasText: groupLiteral }).first()
+  await groupLiteralRow.getByText(groupLiteral, { exact: true }).waitFor()
+  await verifyLiteralCopy(page, groupLiteralRow, "复制群消息", groupLiteral)
+  console.log("Private and group Bots preserved ordered attachments and literal markup at HTTP and in sent bubbles")
 }
 
-export async function verifyInlineAttachment({ page, threadId, title, png, requests, reopen }) {
+export async function verifyInlineAttachment({ page, threadId, title, png, requests, reopen, rollback = false }) {
   await page.reload({ waitUntil: "domcontentloaded" })
   await page.getByText(title, { exact: true }).first().click()
   const chat = page.locator(`[data-chat-thread-id="${threadId}"]`)
@@ -559,9 +595,10 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   const image = body.findIndex(part => part.type === "image_url")
   assert.ok(image >= 0 && body.filter(part => part.type === "image_url").length === 1)
   assert.match(JSON.stringify(body.slice(0, image)), /C_LEFT_/)
-  assert.match(JSON.stringify(body.slice(image + 1)), /NEXT_RIGHT/)
+  assert.match(JSON.stringify(rollback ? body.slice(0, image) : body.slice(image + 1)), /NEXT_RIGHT/)
   assert.doesNotMatch(JSON.stringify(body), /<attachment|<chat_image|cmb-figure-/)
-  console.log("Electron mixed paste preserves the caret and sends text, image and trailing text in order")
+  console.log(rollback ? "After switching off V2 writes, Electron sent a recovered ordered draft in legacy text/image order" :
+    "Electron mixed paste preserves the caret and sends text, image and trailing text in order")
 }
 
 export async function verifyFileJobs(context) {

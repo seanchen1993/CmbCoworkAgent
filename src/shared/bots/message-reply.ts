@@ -1,5 +1,11 @@
 import type { BotAttachmentReceiptStatus, BotMessageReply, BotTaskOrigin, BotTaskState } from "./contracts"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../user-input-transport"
+import { cleanUserAttachmentContentForDisplay } from "../user-attachment-display"
+
+export function botReplyDisplayText(reply: BotMessageReply): string {
+  const text = reply.preview ?? reply.text
+  return reply.attachmentLayoutVersion === 2 ? text : cleanUserAttachmentContentForDisplay(text)
+}
 
 /** Trusted desktop display metadata; never part of persisted or model input. */
 export type BotHistoryInputOrigin = {
@@ -55,6 +61,7 @@ export function isBotMessageReply(value: unknown): value is BotMessageReply {
     item.ordinal! >= 0 &&
     (item.role === "user" || item.role === "assistant") &&
     typeof item.text === "string" &&
+    (item.attachmentLayoutVersion === undefined || item.attachmentLayoutVersion === 2) &&
     item.text.length > 0 &&
     item.text.length <= 8_000 &&
     !item.text.includes("\0") &&

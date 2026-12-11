@@ -748,7 +748,7 @@ export function BotGroupConversation({
                     const questionHistory = item.question && botGroupQuestionHistory(item.question)
                     const displayText = item.authorBotId
                       ? splitBotInlineReasoning(item.text).body
-                      : cleanUserAttachmentContentForDisplay(item.text)
+                      : item.attachmentLayoutVersion === 2 ? item.text : cleanUserAttachmentContentForDisplay(item.text)
                     const author = item.authorBotId
                       ? bots.find((bot) => bot.id === item.authorBotId)
                       : null
@@ -876,7 +876,7 @@ export function BotGroupConversation({
                                       “
                                       {
                                         splitBotInlineReasoning(
-                                          cleanUserAttachmentContentForDisplay(item.replyTo.text)
+                                          item.replyTo.attachmentLayoutVersion === 2 ? item.replyTo.text : cleanUserAttachmentContentForDisplay(item.replyTo.text)
                                         ).body
                                       }
                                       ”
@@ -1126,6 +1126,16 @@ const GroupMessageMarkdown = memo(function GroupMessageMarkdown({
       }
     }
   }, [message.text, message.mentions, text, bots, onOpenBot])
+  if (message.attachmentLayoutVersion === 2 && /<\/?attachment\b/i.test(text)) {
+    const children: React.ReactNode[] = []
+    let cursor = 0
+    for (const mention of mentionsContext?.mentions ?? []) {
+      children.push(text.slice(cursor, mention.start))
+      children.push(<span key={mention.start}>{mentionsContext!.renderLabel(mention)}</span>)
+      cursor = mention.end
+    }
+    return <div className="whitespace-pre-wrap break-words">{children}{text.slice(cursor)}</div>
+  }
   return (
     <BotInlineMentionsContext.Provider value={mentionsContext}>
       <ChatFileWorkspaceContext.Provider value={workspace}>

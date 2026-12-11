@@ -1,6 +1,6 @@
 import type { JSONContent } from "@tiptap/core"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { botEditorParts } from "./bot-group-editor"
+import { botEditorParts } from "./bot-editor-document"
 import { expandedParts, inlineDisplay, type InlineDraft, type InlinePart } from "./inline-composer"
 
 export function botLayoutFromInline(draft: InlineDraft, files: readonly FileAttachment[]) {

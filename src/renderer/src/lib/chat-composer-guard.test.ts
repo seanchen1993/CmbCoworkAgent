@@ -1,3 +1,4 @@
+import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import React from "react"
@@ -500,7 +501,8 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     input: "",
     inputPlaceholder: "输入消息",
     inputRef: { current: null },
-    inline: new InlineComposerSession(), compositionDraft: { current: null }, compositionText: null,
+    inline: new InlineComposerSession(),
+    attachmentV2WriteEnabled, legacyLiteralAttachmentError, compositionDraft: { current: null }, compositionText: null,
     promptHistory: { cancelPending: () => undefined },
     handleKeyDown: () => undefined,
     handleAttachClick: () => undefined,
@@ -633,6 +635,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     promptHistory: { browsing: false },
     enabledSkillsForSlash: [],
     inline: new InlineComposerSession(),
+    attachmentV2WriteEnabled, legacyLiteralAttachmentError,
     useSlashCommands: (params: Parameters<typeof buildSlashPopoverMode>[0]) => ({ mode: buildSlashPopoverMode(params) }),
     useAtFileMentions: (params: { disabled: boolean }) => params,
     BUILTIN_BROWSER_COMMAND,
@@ -652,7 +655,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     "btwAvailable",
     "isBtwInput",
     "slash",
-    "desktopImageSurface", "managedUpload", "inlineEnabled",
+    "desktopImageSurface", "managedUpload", "inlineEnabled", "v2WriteEnabled",
     "allowWorkspaceImages",
     "inspectBotMention",
     "atFileMentions"

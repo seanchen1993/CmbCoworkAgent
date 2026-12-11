@@ -1785,7 +1785,9 @@ export function createLocalBotRunPort(
               {
                 source: "bot",
                 botAttachmentInput: hasInputFiles || files.length > 0 || !!botFrozenScope(task),
-                ...(compiled ? { botAttachmentPresentation: compiled.displayMessage } : {}),
+                ...(compiled ? { botAttachmentPresentation: compiled.displayMessage } :
+                  (task.origin.kind === "user" || task.origin.kind === "group") && task.origin.attachmentLayoutVersion === 2
+                    ? { botAttachmentPresentation: task.message } : {}),
                 ...(frozenScope ? {
                   botAttachmentDelivery: frozenScope, validateBotChatImageAccess,
                   onBotAttachmentDeliveryAttempt: () => getHost().attachmentTransportEvent(task.id, "attempt"),

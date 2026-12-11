@@ -114,6 +114,23 @@ describe("linked task history", () => {
     expect(older.entries.some(entry => entry.text === "Work stopped")).toBe(true)
     expect(older.entries.some(entry => entry.text.includes("EXIT=1"))).toBe(false)
   })
+  it("retains literal attachment examples after admission in list, exact hit and search", async () => {
+    const { work, history, preparedInputs } = setup("literal-layout")
+    const old = '<attachment filename="example.txt">removed by policy</attachment>'
+    const accepted = '📎 handwritten\n<attachment filename="example.txt">literal needle</attachment>'
+    const content = [{ type: "text" as const, attachmentLayoutVersion: 2, text: old }]
+    db.upsertThreadMessages(work.threadId, [{ id: "literal", role: "user", content, created_at: new Date() }])
+    preparedInputs.set("literal", accepted)
+    for (const input of [{}, { messageId: "literal" }]) {
+      const result = await history.query(work, { workId: work.id, ...input })
+      expect(result.entries.map(entry => entry.text)).toEqual([accepted])
+    }
+    expect((await history.query(work, { workId: work.id, query: "literal needle" })).entries).toHaveLength(1)
+    expect((await history.query(work, { workId: work.id, query: "removed by policy" })).entries).toEqual([])
+    preparedInputs.set("literal", null)
+    expect((await history.query(work, { workId: work.id })).entries).toEqual([])
+  })
+
   it("queries accepted bodies while preserving raw user history and ordinary UI search", async () => {
     const { work, history, preparedInputs, host } = setup("prepared-history")
     db.upsertThreadMessages(work.threadId, [

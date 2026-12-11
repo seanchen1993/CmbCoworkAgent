@@ -15,7 +15,8 @@ import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.m
 import { verifyBotJobs, verifyFileJobs, verifyInlineAttachment } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
 const botInlineOnly = process.argv.includes("--bot-inline")
-const inlineOnly = process.argv.includes("--inline")
+const rollbackOnly = process.argv.includes("--rollback")
+const inlineOnly = rollbackOnly || process.argv.includes("--inline")
 const onlyFileJobs = process.argv.includes("--file-jobs")
 const matrixOnly = process.argv.includes("--attachment-matrix")
 const botMatrixOnly = process.argv.includes("--bot-matrix")
@@ -312,13 +313,15 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }
     if (botInlineOnly) return await verifyBotJobs({ page, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
     if (!matrixOnly) await verifyInlineAttachment({ page, threadId, title, png: bytes, requests: modelRequests,
-      reopen: inlineOnly ? async () => {
+      rollback: rollbackOnly, reopen: inlineOnly ? async () => {
         const initial = await app.evaluate(() => process.pid)
         await app.close()
+        if (rollbackOnly) env.CMB_ATTACHMENT_V2_DISABLED = "ordinary"
         app = await launchFixture()
         const next = await app.firstWindow()
         assert.notEqual(await app.evaluate(() => process.pid), initial)
         await next.waitForFunction(() => !!window.api?.file?.parseBytes)
+        if (rollbackOnly) assert.equal(await next.evaluate(() => window.api.disabledAttachmentV2Writes), "ordinary")
         return next
       } : undefined })
     if (inlineOnly) return

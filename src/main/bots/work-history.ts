@@ -21,7 +21,7 @@ import { createBotThreadReplyResolver } from "./thread-message-replies"
 import type { LocalBotHost } from "./host"
 import type { Message } from "../types"
 import { isVisibleTranscriptMessage } from "../../shared/checkpoint-transcript"
-import { cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
+import { admittedTranscriptContent, attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
 import { projectCoordinatorTranscriptNoise } from "../../shared/internal-notification-turn"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { createChatSearchPlan } from "../../shared/chat-search-plan"
@@ -71,9 +71,10 @@ export function botHistoryMessageBody(message: Message, reply?: { id: string; or
     message.role === "user" && typeof message.content === "string"
       ? cleanUserAttachmentContentForDisplay(message.content)
       : message.content
+  const replyText = attachmentDisplayText(content) ?? content
   const parsed =
-    message.role === "user" && reply && typeof content === "string"
-      ? parseBotMessageReply(content)
+    message.role === "user" && reply && typeof replyText === "string"
+      ? parseBotMessageReply(replyText)
       : null
   if (
     parsed &&
@@ -81,7 +82,7 @@ export function botHistoryMessageBody(message: Message, reply?: { id: string; or
     parsed.reply.ordinal === reply.ordinal &&
     parsed.reply.role === reply.role
   )
-    content = parsed.message
+    content = admittedTranscriptContent(content, parsed.message)
   const projection = projectCoordinatorTranscriptNoise(message.role, content, message.tool_calls)
   if (projection.hidden) return null
   const plan = createChatSearchPlan(
@@ -243,7 +244,8 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
         entries = rows.flatMap((message) => {
           const content = message.role === "user" ? prepared.get(message.id) : undefined
           if (content === null || content === "") return []
-          const projected = botHistoryMessageBody(typeof content === "string" ? { ...message, content } : message,
+          const projected = botHistoryMessageBody(typeof content === "string"
+            ? { ...message, content: admittedTranscriptContent(message.content, content) } : message,
             replies?.get(message.id))
           if (!projected) return []
           return [

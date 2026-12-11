@@ -1,6 +1,6 @@
 import { cleanUserAttachmentContentForDisplay, maskFramedAttachmentBodies } from "../../../shared/user-attachment-display"
 import { parseBotMessageReply } from "../../../shared/bots/message-reply"
-import { botTaskGroupId, type BotDefinition, type BotTask } from "../../../shared/bots/contracts"
+import { botTaskGroupId, usesBotAttachmentLayout, type BotDefinition, type BotTask } from "../../../shared/bots/contracts"
 import { projectVisibleChatSearchContent } from "../../../shared/chat-search-visible-content"
 import { projectMarkdownVisibleText } from "../../../shared/markdown-visible-text"
 import type { ThreadStateSummary } from "./thread-context"
@@ -48,6 +48,8 @@ export function botTaskPreview(task: BotTask): string {
   if (task.origin.kind === "user" && task.origin.replyTo)
     text = parseBotMessageReply(text)?.message ?? text
   if (task.origin.kind === "user") {
+    if (usesBotAttachmentLayout(task.origin))
+      return projectVisibleChatSearchContent("user", text).replace(/\s+/g, " ").trim()
     text = maskFramedAttachmentBodies(text)
     text = stripSkillUseBlockForDisplay(text)?.rest ?? text
     // Snapshots are bounded before reaching the UI: their final attachment may be partial.

@@ -3,9 +3,9 @@ import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { readBtwReferences } from "../../../../shared/btw-references"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
+import { botReplyDisplayText, formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
-import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayText } from "../../../../shared/user-attachment-display"
 import {
   ContextMenu,
   ContextMenuTrigger,
@@ -408,9 +408,10 @@ function MessageBubbleImpl({
   const replyActions = useContext(ChatReplyActionsContext)
   const presentation = useContext(ChatPresentationContext)
   const desktopWorkId = useContext(ChatDesktopWorkIdContext)
-  const historicalReply = useMemo(() => message.role === "user" && typeof message.content === "string"
-    ? verifiedBotMessageReply(message.content, message.botHistoryInputOrigin?.replyTo)?.reply : undefined,
-    [message])
+  const quoteContent = attachmentDisplayText(message.content) ?? message.content
+  const historicalReply = useMemo(() => message.role === "user" && typeof quoteContent === "string"
+    ? verifiedBotMessageReply(quoteContent, message.botHistoryInputOrigin?.replyTo)?.reply : undefined,
+    [message, quoteContent])
   const activeReply = useMemo(() => replyActions?.quoteFor(message), [replyActions, message])
   const staticReply = activeReply ? undefined : historicalReply
   const quotedReply = activeReply ?? staticReply
@@ -458,8 +459,8 @@ function MessageBubbleImpl({
     [isUser, message.reasoning, message.content, presentation, sideInlineReasoning]
   )
   const displayMessageContent = useMemo<Message["content"]>(() => {
-    if (isUser && quotedReply && typeof message.content === "string") {
-      const parsed = parseBotMessageReply(message.content)
+    if (isUser && quotedReply && typeof quoteContent === "string") {
+      const parsed = parseBotMessageReply(quoteContent)
       if (parsed?.reply.id === quotedReply.id) return parsed.message
     }
     if (sideInlineReasoning && sideInlineReasoning.body !== message.content) return sideInlineReasoning.body
@@ -478,7 +479,7 @@ function MessageBubbleImpl({
       return { ...block, text }
     })
     return changed ? projected : message.content
-  }, [isUser, message.content, reasoningText, quotedReply, sideInlineReasoning])
+  }, [isUser, message.content, reasoningText, quotedReply, quoteContent, sideInlineReasoning])
   const userText = useMemo(() => {
     if (!isUser || typeof displayMessageContent !== "string") return null
     const skill = parseUserVisibleSkillContent(displayMessageContent)
@@ -978,7 +979,7 @@ function MessageBubbleImpl({
             {staticReply && (
               <div className="bot-group-reply-preview" aria-label="原消息引用">
                 <Reply size={14} />
-                <span>“{cleanUserAttachmentContentForDisplay(staticReply.preview ?? staticReply.text)}”</span>
+                <span>“{botReplyDisplayText(staticReply)}”</span>
               </div>
             )}
             {activeReply && replyActions && (
@@ -990,7 +991,7 @@ function MessageBubbleImpl({
                 onClick={() => replyActions.jump(activeReply)}
               >
                 <Reply size={14} />
-                <span>“{cleanUserAttachmentContentForDisplay(activeReply.preview ?? activeReply.text)}”</span>
+                <span>“{botReplyDisplayText(activeReply)}”</span>
               </button>
             )}
             <div

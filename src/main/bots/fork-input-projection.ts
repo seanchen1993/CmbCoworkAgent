@@ -111,14 +111,15 @@ export function copyForkInputProjections(input: {
     const identity = getMessageProviderOccurrenceIdentity(message)
     const reply = replies.get(identity)
     if (message.role !== "user" || (!decisions.has(identity) && !reply)) continue
-    const admitted = decisions.has(identity) ? decisions.get(identity) : message.content
+    const visible = attachmentDisplayText(message.content) ?? message.content
+    const admitted = decisions.has(identity) ? decisions.get(identity) : visible
     const text = typeof admitted === "string" ? projectBotReplyInput(admitted, reply) : null
     // Bound this sparse private column even when a Hook returns an unusually large
     // string. Omit such model excerpts instead of falling back to unapproved raw text.
     // A validated desktop input is already durable and can contain 24,000 multi-byte document characters.
     const alreadyStored = inherited.has(message.id) && inherited.get(message.id) === text
     const value = typeof text === "string" && (alreadyStored || Buffer.byteLength(text, "utf8") <= 64 * 1024) ? text : ""
-    const display = typeof message.content === "string" && verifiedBotMessageReply(message.content, reply) && reply
+    const display = typeof visible === "string" && verifiedBotMessageReply(visible, reply) && reply
       ? JSON.stringify({ id: reply.id, ordinal: reply.ordinal, role: reply.role }) : null
     if (value === message.content && admitted !== null && !display) continue
     getDb().run(`UPDATE thread_messages SET bot_input_projection=?, bot_fork_reply_origin=?
