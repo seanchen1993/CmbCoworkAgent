@@ -192,6 +192,7 @@ export interface BotAttachmentSubmission {
 }
 
 export interface BotAttachmentPreflight {
+  displayOnly?: boolean
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   botId?: string
   workId?: string

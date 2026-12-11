@@ -14,7 +14,9 @@ import React,{useState} from 'react';import {createRoot} from 'react-dom/client'
 import {BotsWorkspace} from './src/renderer/src/components/bots/BotsWorkspace';
 import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
-import {BotDraftFileTransfer} from './src/renderer/src/lib/bot-new-chat-files';
+import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels} from './src/renderer/src/lib/bot-new-chat-files';
+import {loadBotConversationDraft,saveBotConversationDraft} from './src/renderer/src/lib/bot-conversation-draft';
+import {useThreadContext} from '@/lib/thread-context';
 const f=window.fixture={change:null,host:null,groups:[],imports:[],sent:[],creates:[],privateSent:[],opens:[],updates:[],createCalls:0,failBotCreate:false,failQueue:false,failImport:false,failGroupSend:false,deferCreate:false,deferBotCreate:false,releaseBot:null,release:null,store:useBotViewStore,groupStore:useBotGroupDrafts};
 const clientFor=hostId=>({hostId,
  create:async input=>{f.createCalls++;if(f.failBotCreate){f.failBotCreate=false;if(f.deferBotCreate){f.deferBotCreate=false;await new Promise(resolve=>f.releaseBot=resolve)}throw new Error('synthetic create failed')}const bot={...input,id:'created-'+hostId+'-'+(f.creates.length+1),hostId,threadId:'created-thread-'+(f.creates.length+1),archived:false,deleting:false,version:1,createdAt:1,updatedAt:1};f.creates.push(bot);f.snapshots[hostId]={...f.snapshots[hostId],bots:[...f.snapshots[hostId].bots,bot]};if(f.deferBotCreate){f.deferBotCreate=false;await new Promise(resolve=>f.releaseBot=resolve)}return bot},
@@ -48,6 +50,68 @@ f.rejectFileHandoff=(concurrentEdit)=>{
         }
       }
       throw new Error('synthetic handoff rejected')
+    }
+  };
+};
+// The browser reloads the React tree. Only these synthetic main-process rows survive it.
+f.delayedHandoff = (confirmed=true) => {
+  const stored=(name, fallback=null)=>JSON.parse(localStorage.getItem('fixture:batch:'+name)??'null')??fallback;
+  const write=(name,value)=>localStorage.setItem('fixture:batch:'+name,JSON.stringify(value));
+  const snapshot=stored('snapshot');
+  if(snapshot) f.snapshots.local=snapshot;
+  const files=new Map();
+  const ticketKey=t=>[t.token,t.attachmentId,t.attempt].join('/');
+  const match=(scope,tickets)=>{
+    const row=stored('receipt');
+    if(!row||row.scope.botId!==scope.botId||row.scope.groupId!==scope.groupId) return [];
+    return tickets.filter(t=>row.tickets.some(old=>ticketKey(old)===ticketKey(t))).map(t=>t.attachmentId);
+  };
+  window.api.file={
+    reserveJobs:async (_scope,items)=>items.map(item=>{
+      const ticket={attachmentId:item.attachmentId,attempt:item.attempt,token:crypto.randomUUID()};
+      files.set(ticket.token,item.source);return ticket;
+    }),
+    activateJob:async()=>{},
+    runJob:async(ticket,bytes)=>({filename:files.get(ticket.token).filename,botInputId:'input-'+ticket.token,
+      filePath:'batch/'+files.get(ticket.token).filename,content:'batch body',mimeType:'text/plain',size:bytes.byteLength,truncated:false}),
+    cancelJob:async()=>{},
+    acceptJobs:async tickets=>{
+      const record=pendingNewChatHandoff();
+      if(!record) throw Error('expected persisted owner before acceptance');
+      write('accepts',stored('accepts',0)+1);write('owner',record);write('snapshot',f.snapshots.local);
+      if(confirmed) write('receipt',{scope:record.scope,tickets});
+      await new Promise(resolve=>f.releaseAck=resolve);
+    },
+    acceptedJobIds:async(scope,tickets)=>{
+      const ids=match(scope,tickets);write('query',{scope,tickets,ids});return ids;
+    },
+    forgetAcceptedJobs:async(scope,tickets)=>{
+      write('forgot',{scope,tickets});write('receipt',null);
+    }
+  };
+  f.batchState=()=>{
+    const record=stored('owner'),{scope,threadId}=record;
+    let target;
+    if(scope.groupId){
+      const key=JSON.stringify(['local',scope.groupId]);
+      f.groupStore.getState().restore(key);
+      target=f.groupStore.getState().drafts[key];
+    }else target=loadBotConversationDraft('local',scope.botId).draft;
+    return {record,target:target.attachments.map(file=>file.botInputId),text:target.text,
+      labels:newChatFileLabels('local').map(file=>file.name),pending:!!pendingNewChatHandoff(),
+      accepts:stored('accepts',0),query:stored('query'),forgot:stored('forgot'),opens:f.opens.length,view:f.store.getState().hosts.local};
+  };
+  f.appendTargetNeighbor=()=>{
+    const {scope,threadId}=stored('owner');
+    const append=files=>[...files,{...files[0],botInputId:'input-00000000-0000-4000-8000-000000000099'}];
+    if(scope.groupId){
+      const key=JSON.stringify(['local',scope.groupId]),store=f.groupStore.getState();
+      store.edit(key,{attachments:append(store.drafts[key].attachments)});
+    }else{
+      const ctx=useThreadContext(),current=ctx.getThreadState(threadId);
+      ctx.getThreadActions(threadId).setDraftAttachments(append(current.draftAttachments));
+      const error=saveBotConversationDraft(ctx,'local',scope.botId,threadId);
+      if(error) throw Error(error);
     }
   };
 };
@@ -1193,6 +1257,86 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         return [current.text ?? current.draftInput, (current.attachments ?? current.draftAttachments).map((file: { filePath: string }) => file.filePath)]
       }, target), [target === "group" ? "later text" : "rewritten text", ["synthetic/later"]])
     }
+    for (const target of ["private", "group"]) {
+      for (const outcome of ["late", "accepted-reload", "unconfirmed-reload"]) {
+        await resetFixture()
+        await page.evaluate(confirmed => {
+          const f = Reflect.get(window, "fixture")
+          f.delayedHandoff(confirmed)
+          f.host("local")
+        }, outcome !== "unconfirmed-reload")
+        await page.locator('[data-fixture-host="local"]').waitFor()
+        await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+        await page.keyboard.press("Control+Shift+N")
+        const text = "Batch " + target + " " + outcome
+        if (target === "private") await stageNewRecipient("Recipient " + outcome, text, "one.docx")
+        else {
+          await draft.fill(text)
+          await recipients.fill("Synthetic")
+          await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+          await page.locator('input[type="file"]').setInputFiles({
+            name: "one.docx", mimeType: "application/octet-stream", buffer: Buffer.from("first")
+          })
+        }
+        await page.locator('input[type="file"]').setInputFiles({
+          name: "two.txt", mimeType: "text/plain", buffer: Buffer.from("second")
+        })
+        await page.getByRole("button", { name: "查看附件发送范围" }).click()
+        if (target === "private")
+          await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
+        const before = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        const ids = before.record.items.map((item: { inputId: string }) => item.inputId)
+        const tickets = before.record.items.map((item: { ticket: unknown }) => item.ticket)
+        assert.equal(ids.length, 2)
+        assert.equal(new Set(ids).size, 2)
+        assert.deepEqual(before.target, ids)
+        assert.equal(before.text, text)
+        assert.deepEqual(before.labels, ["one.docx", "two.txt"])
+        if (outcome === "late") {
+          await page.evaluate(() => Reflect.get(window, "fixture").change("thread"))
+          const otherView = page.getByRole("button", { name: "Return synthetic Bots", exact: true })
+          await otherView.waitFor()
+          await page.evaluate(() => {
+            const f = Reflect.get(window, "fixture")
+            f.store.getState().update("local", { selectedId: "synthetic-bot-local", groupId: null })
+            f.releaseAck()
+          })
+          await page.waitForFunction(() => !Reflect.get(window, "fixture").batchState().pending)
+          assert.equal(await otherView.isVisible(), true)
+        } else {
+          // Same filename, distinct retained input. Only the failed batch may be withdrawn.
+          if (outcome === "unconfirmed-reload") await page.evaluate(() => Reflect.get(window, "fixture").appendTargetNeighbor())
+          await page.reload()
+          await page.addScriptTag({ content: result.outputFiles[0].text })
+          await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+          await page.evaluate(() => {
+            const f = Reflect.get(window, "fixture")
+            f.delayedHandoff()
+            f.host("local")
+          })
+          await page.waitForFunction(() => !!Reflect.get(window, "fixture").batchState().forgot)
+        }
+        const after = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.equal(after.accepts, 1, "the two-file batch must reach host acceptance once")
+        assert.deepEqual(after.target, outcome === "unconfirmed-reload"
+          ? ["input-00000000-0000-4000-8000-000000000099"] : ids)
+        assert.equal(after.text, text)
+        assert.deepEqual(after.labels, outcome === "unconfirmed-reload" ? ["one.docx", "two.txt"] : [])
+        assert.equal(after.pending, false)
+        assert.deepEqual(after.forgot, { scope: before.record.scope, tickets })
+        if (outcome !== "late") assert.deepEqual(after.query, {
+          scope: before.record.scope, tickets, ids: outcome === "accepted-reload" ? tickets.map((t: {attachmentId: string}) => t.attachmentId) : []
+        })
+        if (outcome === "late") {
+          assert.equal(after.opens, before.opens, "no recipient may be reopened after leaving")
+          assert.equal(after.view.selectedId, "synthetic-bot-local")
+          assert.equal(after.view.groupId, null)
+        }
+      }
+    }
+    console.log("PASS private and group batch handoff after navigation, reload with receipt, and reload without receipt")
+
     // Abort a native Chromium FileReader while it is actively reading for a local new-chat job.
     assert.deepEqual(await page.evaluate(() => Reflect.get(window, "fixture").nativeAbortProbe()),
       { nativeAbort: true, publishes: 0, phase: "cancelled", blocked: true })

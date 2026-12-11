@@ -269,7 +269,7 @@ import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-event
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
-import { draftFigureBudget, fileJobId, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { draftFigureBudget, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { FileJobChip } from "./FileJobChip"
 import type { FileJobScope } from "../../../../shared/file-jobs"
 import { usePromptHistory } from "./usePromptHistory"
@@ -1049,6 +1049,7 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
 
 export interface ManagedChatTurn {
   fileJobScope?: Extract<FileJobScope, { kind: "bot" }>
+  fileDraftSaveError?: () => string | null
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
@@ -1075,7 +1076,7 @@ export interface ManagedChatTurn {
     maxChars: number
   ): Promise<FileAttachment[]>
   attachmentRecipient?: Pick<BotDefinition, "id" | "modelRef">
-  preflightAttachments?(files: FileAttachment[], userText: string, allowTextOnly: boolean): Promise<BotAttachmentRecipient[]>
+  preflightAttachments?(files: FileAttachment[], userText: string, allowTextOnly: boolean, displayOnly?: boolean): Promise<BotAttachmentRecipient[]>
   configureModel?(): void
   /** Bot inbox transport reuses the original durable draft queue, separate from runtime guidance. */
   submitDraft?(draft: QueuedMessage): Promise<void>
@@ -3010,7 +3011,12 @@ export function ChatContainer({
 
   const fileJobScope: FileJobScope | null = managedUpload ? managedTurn?.fileJobScope ?? null :
     { kind: "thread", threadId, workspacePath: workspacePath ?? null }
+  const desktopImageSurface = surface === "default" || surface === "harness-project" || surface === "harness-feature-session"
+  const savedFileDraftError = useRef<string | null>(null)
   const fileJobs = useComposerFileJobs({
+    deferRecovery: !managedUpload && desktopImageSurface,
+    holds: desktopImageSurface || managedUpload
+      ? ticket => holdsFileJob(threadContext.getThreadState(threadId).draftAttachments, ticket) : undefined,
     scope: fileJobScope,
     workspacePath,
     key: JSON.stringify([surface, threadId, workspacePath, fileJobScope, currentThread && threadDraftIncarnation(currentThread)]),
@@ -3048,6 +3054,8 @@ export function ChatContainer({
       const next = insert(threadContext.getThreadState(threadId).draftAttachments)
       attachmentsRef.current = next
       setAttachments(next)
+      const error = managedUpload ? managedTurnRef.current?.fileDraftSaveError?.() : savedFileDraftError.current
+      if (error) throw new Error(error)
     }
   })
   const totalPendingFileCount = attachments.length + mentionedFiles.length + fileJobs.rows.filter(row => row.state !== "ready").length
@@ -6621,10 +6629,7 @@ export function ChatContainer({
     [sideComposer, threadId, workspacePath]
   )
   const botCaret = botInputRef.current?.selectionStart ?? input.length
-  const desktopImageSurface =
-    surface === "default" ||
-    surface === "harness-project" ||
-    surface === "harness-feature-session"
+
   const allowWorkspaceImages = desktopImageSurface && !managedTurn && !readOnly
   const latestModelSelection = useRef(currentModel)
   latestModelSelection.current = currentModel
@@ -6637,8 +6642,8 @@ export function ChatContainer({
     currentThread?.metadata?.botWorkModelRoutingMode, currentThread?.metadata?.model])
   const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
   const botPreflight = managedTurn?.preflightAttachments
-  const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean) => {
-    if (botPreflight) return botPreflight(files, userText, allowTextOnly)
+  const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean, displayOnly = false) => {
+    if (botPreflight) return botPreflight(files, userText, allowTextOnly, displayOnly)
     if (!desktopImageSurface || managedUpload) throw new Error("当前会话无法核对附件发送范围")
     const result = await window.api.file.preflightAttachmentDelivery({
       threadId, workspacePath: workspacePath ?? null, modelId: currentModel, files, userText, allowTextOnly
@@ -6667,9 +6672,9 @@ export function ChatContainer({
   }, [attachments, mentionPathKey, workspacePath, mentionOwnerKey, inspectBotMention, threadId, currentModel, draftEndpointPolicy])
   const previewDelivery = useCallback(async (allow: boolean) => {
     const userText = authorPresent ? "?" : ""
-    if (!inspectMentionFiles) return preflightFiles(attachments, userText, allow)
+    if (!inspectMentionFiles) return preflightFiles(attachments, userText, allow, true)
     const inspected = await inspectMentionFiles()
-    if (!inspected.length) return attachments.some(attachmentVisualCount) ? preflightFiles(attachments, userText, allow) : []
+    if (!inspected.length) return attachments.some(attachmentVisualCount) ? preflightFiles(attachments, userText, allow, true) : []
     const files = [...attachments, ...inspected.map(mentionForDisplay)]
     if (!files.some(attachmentVisualCount)) return []
     const scope = planAttachmentDelivery(files, userText, inspected[0].endpoint, allow)
@@ -6707,9 +6712,12 @@ export function ChatContainer({
     const savedWorkspace = currentThread.metadata?.workspacePath
     if (normalizeGitWorkspacePathKey(typeof savedWorkspace === "string" ? savedWorkspace : "") !==
         normalizeGitWorkspacePathKey(workspacePath ?? "")) return
-    return bindOrdinaryImageDraft(threadContext, currentThread, workspacePath, error => {
+    const unbind = bindOrdinaryImageDraft(threadContext, currentThread, workspacePath, error => {
+      savedFileDraftError.current = error
       if (error) toast.error(error)
     }, fileJobs.controller)
+    void fileJobs.controller.recoverHandoffs()
+    return unbind
   }, [allowWorkspaceImages, historyOnly, restoredBotDraft, historyLoading, currentThread,
     imageDraftBinding, threadContext, workspacePath, fileJobs.controller])
   const atFileMentions = useAtFileMentions({

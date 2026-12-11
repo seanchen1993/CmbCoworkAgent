@@ -34,13 +34,14 @@ export interface FileJobBudget {
 }
 
 export interface FileJobsApi {
-  measureDraftImages(scope: FileJobScope, ids: string[]): Promise<void>
   reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>
   activateJob(ticket: FileJobTicket): Promise<void>
   runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number, existing?: FileJobBudget): Promise<FileAttachment>
   cancelJob(ticket: FileJobTicket): Promise<void>
-  acceptJob(ticket: FileJobTicket): Promise<void>
-  acceptJobs(tickets: FileJobTicket[]): Promise<void>
+  acceptJob(ticket: FileJobTicket, durable?: boolean): Promise<void>
+  acceptJobs(tickets: FileJobTicket[], durable?: boolean): Promise<void>
+  acceptedJobIds?(scope: FileJobScope, tickets: FileJobTicket[]): Promise<string[]>
+  forgetAcceptedJobs?(scope: FileJobScope, tickets: FileJobTicket[]): Promise<void>
   clipboardImage(): Promise<{ filename: string; size: number; token: string } | null>
   readClipboardImage(token: string, ticket: FileJobTicket): Promise<ArrayBuffer>
   forgetClipboardImage(token: string): void

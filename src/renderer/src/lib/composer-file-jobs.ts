@@ -16,24 +16,14 @@ interface WorkspaceSubmission {
   replacedCount: number
   claim: () => void
 }
-type Budget = FileJobBudget & { unmeasuredInputs?: string[] }
+type Budget = FileJobBudget
 
 export function draftFigureBudget(files: readonly FileAttachment[], bot: boolean) {
   if (!bot) return { imageRefs: files.flatMap(file => attachmentImages(file).map(image => image.id)) }
   const visual = files.filter(file => file.botInputId && (isChatImagePath(file.filename) || file.embeddedImageCount))
-  return { imageRefs: visual.map(file => file.botInputId!),
-    unmeasuredInputs: visual.filter(file => !file.previewImageBytes?.length ||
-      file.previewImageBytes.length !== (isChatImagePath(file.filename) ? 1 : file.embeddedImageCount) ||
-      file.previewImageBytes.some(size => !size)).map(file => file.botInputId!) }
+  return { imageRefs: visual.map(file => file.botInputId!) }
 }
-
-export async function prepareFigureBudget(scope: FileJobScope, budget: () => Budget, current: () => boolean) {
-  for (const id of budget().unmeasuredInputs ?? []) {
-    if (!current()) return
-    if (budget().unmeasuredInputs?.includes(id)) await window.api.file.measureDraftImages(scope, [id])
-  }
-}
-type JobState = "waiting" | "reading" | "ready" | "failed" | "cancelled"
+type JobState = "waiting" | "reading" | "saving" | "ready" | "failed" | "cancelled"
 export interface ComposerFileRow {
   id: string
   filename: string
@@ -41,13 +31,20 @@ export interface ComposerFileRow {
   attempt: number
   error?: string
   canRetry?: boolean
+  receiptToken?: string
+  receiptScope?: FileJobScope
 }
-type TaggedFile = FileAttachment & { draftJobId?: string; draftWorkspaceJob?: string; draftJobWorkspace?: string }
+type TaggedFile = FileAttachment & { draftJobId?: string; draftJobAttempt?: number; draftWorkspaceJob?: string; draftJobWorkspace?: string }
 export function fileJobId(file: FileAttachment) { return (file as TaggedFile).draftJobId }
+export function holdsFileJob(files: readonly FileAttachment[], ticket: FileJobTicket) {
+  return files.some(file => fileJobId(file) === ticket.attachmentId && (file as TaggedFile).draftJobAttempt === ticket.attempt)
+}
 interface JobOptions {
   scope: FileJobScope | null
   key: string
   budget(): Budget
+  holds?(ticket: FileJobTicket): boolean
+  deferRecovery?: boolean
   workspacePath?: string | null
   retract(id: string): void
   publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void
@@ -91,7 +88,10 @@ function restoreRows(key: string): ComposerFileRow[] {
     return saved.filter(row => typeof row.id === "string" && typeof row.filename === "string" &&
       Number.isSafeInteger(row.attempt)).map(row => ({
         id: row.id, filename: row.filename, attempt: row.attempt,
-        state: row.state === "ready" ? "ready" : "failed", error: row.state === "ready" ? undefined : pendingMessage
+      state: row.state === "ready" ? "ready" : typeof row.receiptToken === "string" ? "saving" : "failed",
+      receiptToken: typeof row.receiptToken === "string" ? row.receiptToken : undefined,
+      receiptScope: row.receiptScope,
+      error: row.state === "ready" ? undefined : pendingMessage
       }))
   } catch { return [] }
 }
@@ -115,6 +115,9 @@ export function orderedComposerFileRows(files: readonly FileAttachment[], rows: 
 }
 
 export class ComposerFileJobs {
+  // A remounted composer must observe the original handoff until its host ACK settles.
+  private static readonly saving = new Map<string, ComposerFileJobs>()
+  static forDraft(key: string) { return this.saving.get(key) ?? new ComposerFileJobs(key) }
   private rows: ComposerFileRow[]
   private readonly listeners = new Set<() => void>()
   private readonly inputs = new Map<string, ComposerFileInput>()
@@ -122,12 +125,48 @@ export class ComposerFileJobs {
   private readonly transfers = new Map<string, () => void>()
   private readonly reservations = new Map<string, Promise<void>>()
   private readonly reads = new Map<string, AbortController>()
+  private recovering = false
   private live = true
   private bound?: JobOptions
   configure(options: JobOptions) { this.bound = options }
   private options() { if (!this.bound) throw new Error("草稿尚未就绪"); return this.bound }
   constructor(private readonly key: string) {
     this.rows = restoreRows(key)
+  }
+  async recoverHandoffs() {
+    const options = this.options()
+    if (!this.live || !options.scope || this.recovering) return
+    const tickets = this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id)).map(row => ({
+      token: row.receiptToken!, attachmentId: row.id, attempt: row.attempt
+    }))
+    if (!tickets.length) return
+    this.recovering = true
+    try {
+      for (const ticket of tickets) {
+        const scope = this.rows.find(row => row.id === ticket.attachmentId)?.receiptScope ?? options.scope
+        const accepted = await window.api.file.acceptedJobIds?.(scope, [ticket]) ?? []
+        if (!this.live) return
+        const id = ticket.attachmentId
+        const held = options.holds?.(ticket) ?? false
+        if (held && accepted.includes(id)) this.patch(id, { state: "ready", receiptToken: undefined, error: undefined })
+        else {
+          options.retract(id)
+          this.patch(id, { state: "failed", error: pendingMessage, receiptToken: undefined, canRetry: false })
+        }
+        this.forgetReceipts(scope, [ticket])
+      }
+    } catch {
+      if (this.live) for (const row of this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id)))
+        this.patch(row.id, { state: "failed", error: "未能确认附件保存结果，请重试核对。", canRetry: true })
+    } finally { this.recovering = false }
+  }
+  private forgetReceipts(scope: FileJobScope, tickets: FileJobTicket[]) {
+    // A failed storage write may leave the marker on disk for a later recovery.
+    try {
+      const rows = JSON.parse(localStorage.getItem(FILE_JOB_DRAFT_PREFIX + this.key) ?? "[]")
+      if (!Array.isArray(rows) || rows.some(row => tickets.some(ticket => ticket.token === row?.receiptToken))) return
+    } catch { return }
+    void window.api.file.forgetAcceptedJobs?.(scope, tickets).catch(() => undefined)
   }
   subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn) } }
   snapshot = () => this.rows
@@ -136,7 +175,8 @@ export class ComposerFileJobs {
     this.rows = rows
     try {
       if (persist && this.hasUnresolved()) localStorage.setItem(FILE_JOB_DRAFT_PREFIX + this.key,
-        JSON.stringify(rows.map(({ id, filename, state, attempt }) => ({ id, filename, state, attempt }))))
+        JSON.stringify(rows.map(({ id, filename, state, attempt, receiptToken, receiptScope }) =>
+          ({ id, filename, state, attempt, receiptToken, receiptScope: receiptToken ? receiptScope : undefined }))))
       else localStorage.removeItem(FILE_JOB_DRAFT_PREFIX + this.key)
     } catch { /* A disabled browser store still permits the current draft. */ }
     for (const fn of this.listeners) fn()
@@ -149,12 +189,10 @@ export class ComposerFileJobs {
       (row.state === "waiting" || row.state === "reading"))
   }
   private release(id: string) {
+    if (this.transfers.has(id)) return
     this.reads.get(id)?.abort()
     this.reads.delete(id)
-    const retract = this.transfers.get(id)
-    if (retract) retract()
-    else if (this.rows.some(row => row.id === id && row.state !== "ready")) this.bound?.retract(id)
-    this.transfers.delete(id)
+
     const ticket = this.tickets.get(id)
     this.tickets.delete(id)
     if (ticket) {
@@ -170,10 +208,11 @@ export class ComposerFileJobs {
     for (const id of this.tickets.keys()) this.release(id)
     for (const input of this.inputs.values()) if (input.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
     this.inputs.clear()
-    if (this.hasUnresolved()) this.update(this.rows.map(row => row.state === "ready" ? row :
+    if (this.hasUnresolved()) this.update(this.rows.map(row => row.state === "ready" || row.state === "saving" ? row :
       { ...row, state: "failed", error: pendingMessage, canRetry: false }), restoreRows(this.key).length > 0)
   }
   cancel = (id: string) => {
+    if (!this.rows.some(row => row.id === id && ["waiting", "reading"].includes(row.state))) return
     this.release(id)
     const input = this.inputs.get(id)
     const canRetry = input?.kind === "file" || input?.kind === "workspace"
@@ -182,6 +221,7 @@ export class ComposerFileJobs {
     this.patch(id, { state: "cancelled", error: "已取消", canRetry })
   }
   remove = (id: string) => {
+    if (this.transfers.has(id) || this.rows.some(row => row.id === id && row.receiptToken)) return
     this.release(id)
     const input = this.inputs.get(id)
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
@@ -189,12 +229,13 @@ export class ComposerFileJobs {
     this.update(this.rows.filter(row => row.id !== id))
   }
   retry = async (id: string) => {
+    if (this.rows.some(row => row.id === id && row.receiptToken)) return this.recoverHandoffs()
     const input = this.inputs.get(id)
     if (input) await this.reselect(id, input)
   }
   reselect = async (id: string, input: ComposerFileInput) => {
     const row = this.rows.find(row => row.id === id)
-    if (!row || !this.live || !["failed", "cancelled"].includes(row.state)) return
+    if (!row || row.receiptToken || !this.live || !["failed", "cancelled"].includes(row.state)) return
     this.release(id)
     const next: ComposerFileRow = { id, state: "waiting", attempt: row.attempt + 1, filename: inputName(input) }
     this.inputs.set(id, input)
@@ -264,8 +305,6 @@ export class ComposerFileJobs {
     const running: Promise<void>[] = []
     try {
       if (prior.length) await Promise.all(prior)
-      if (budget().unmeasuredInputs?.length) await prepareFigureBudget(scope, budget,
-        () => reservable.some(row => this.current(row.id, row.attempt)))
       const current = reservable.filter(row => this.current(row.id, row.attempt))
       if (!current.length) return
       const paths = shareMentionText ? current.flatMap(row => {
@@ -291,13 +330,13 @@ export class ComposerFileJobs {
           priorText = priorText.then(async () => {
             const cap = nextBudget(input.filePath, remaining)
             input.maxChars = cap
-            const used = await this.run(ticket)
+            const used = await this.run(ticket, scope)
             remaining -= used ?? (this.inputs.has(ticket.attachmentId) ? cap : 0)
           })
           running.push(priorText)
         } else {
           if (nextBudget && input?.kind === "workspace") input.maxChars = 0
-          running.push(this.run(ticket).then(() => undefined))
+          running.push(this.run(ticket, scope).then(() => undefined))
         }
       }))
     } catch (e) {
@@ -314,9 +353,9 @@ export class ComposerFileJobs {
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
     const canRetry = input?.kind === "file" || input?.kind === "workspace"
     if (!canRetry) this.inputs.delete(id)
-    this.patch(id, { state: "failed", error: error instanceof Error ? error.message : "文件解析失败", canRetry })
+    this.patch(id, { state: "failed", error: error instanceof Error ? error.message : "文件解析失败", canRetry, receiptToken: undefined })
   }
-  private async run(ticket: FileJobTicket) {
+  private async run(ticket: FileJobTicket, scope: FileJobScope) {
     const { attachmentId: id, attempt } = ticket
     const api = window.api.file
     if (!this.current(id, attempt)) { await api.cancelJob(ticket).catch(() => undefined); return }
@@ -335,38 +374,63 @@ export class ComposerFileJobs {
         finally { if (this.reads.get(id) === read) this.reads.delete(id) }
       } else if (input.kind === "clipboard") bytes = await api.readClipboardImage(input.token, ticket)
       if (!this.current(id, attempt)) return
-      const { scope, budget } = this.options()
-      if (scope && budget().unmeasuredInputs?.length) await prepareFigureBudget(scope, budget, () => this.current(id, attempt))
-      if (!this.current(id, attempt)) return
-      const currentBudget = budget()
+      const currentBudget = this.options().budget()
       const available = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
       const maxLength = input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
       const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
-      const tagged: TaggedFile = { ...result, draftJobId: id }
+      const tagged: TaggedFile = { ...result, draftJobId: id, draftJobAttempt: attempt }
       if (workspacePath && input.kind === "workspace") {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath
       }
       this.transfers.set(id, () => retract(id))
+      ComposerFileJobs.saving.set(this.key, this)
+      this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })
+      if (!this.live) throw new Error("草稿已关闭，请重新选择附件。")
       publish(tagged, files => {
         const ordered = orderedComposerFileRows([...files, tagged], this.rows, true)
         return ordered.flatMap(row => "file" in row ? [row.file] : [])
       })
-      await api.acceptJob(ticket)
-      if (!this.current(id, attempt)) return
+      if (!restoreRows(this.key).some(row => row.id === id && row.receiptToken === ticket.token)) {
+        throw new Error("无法保存文件接管记录，请检查草稿存储后重试。")
+      }
+      const recoverable = Boolean(this.options().holds && api.acceptedJobIds && api.forgetAcceptedJobs)
+      try { await api.acceptJob(ticket, recoverable) }
+      catch (error) {
+        if (!api.acceptedJobIds) throw error
+        let accepted: string[]
+        try { accepted = await api.acceptedJobIds(scope, [ticket]) }
+        catch {
+          // The commit result is unknown. Keep its original descriptor and proof until verified.
+          this.transfers.delete(id)
+          this.tickets.delete(id)
+          this.patch(id, { state: "failed", error: "未能确认附件保存结果，请重试核对。", canRetry: true })
+          return
+        }
+        if (!accepted.includes(id)) throw error
+      }
       this.transfers.delete(id)
       this.tickets.delete(id)
       this.inputs.delete(id)
-      this.patch(id, { state: "ready", error: undefined, canRetry: false })
+      this.patch(id, { state: "ready", error: undefined, canRetry: false, receiptToken: undefined })
+      if (recoverable) this.forgetReceipts(scope, [ticket])
       return result.content.length
     } catch (e) {
-      if (this.current(id, attempt)) {
+      const retract = this.transfers.get(id)
+      if (retract || this.current(id, attempt)) {
+        this.transfers.delete(id)
+        if (retract) retract()
         this.release(id)
         this.fail(id, e)
+        // The original draft's persistence subscription may already be unmounted. Its next
+        // hydration must remove any rejected descriptor left on disk before offering a retry.
+        if (retract && !this.live) this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })
       }
+    } finally {
+      if (!this.transfers.size && ComposerFileJobs.saving.get(this.key) === this) ComposerFileJobs.saving.delete(this.key)
     }
     return undefined
   }
@@ -374,9 +438,10 @@ export class ComposerFileJobs {
 
 export function useComposerFileJobs(options: JobOptions) {
   const key = options.key
-  const controller = useMemo(() => new ComposerFileJobs(key), [key])
+  const controller = useMemo(() => ComposerFileJobs.forDraft(key), [key])
   useLayoutEffect(() => { controller.configure(options) })
   useLayoutEffect(() => { controller.mount(); return () => controller.dispose() }, [controller])
+  useLayoutEffect(() => { if (!options.deferRecovery) void controller.recoverHandoffs() }, [controller, options.deferRecovery])
   const rows = useSyncExternalStore(controller.subscribe, controller.snapshot, controller.snapshot)
   return { controller, rows, blocked: controller.hasUnresolved(), hasUnresolved: controller.hasUnresolved,
     add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, reselect: controller.reselect }

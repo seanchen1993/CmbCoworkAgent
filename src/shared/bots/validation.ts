@@ -74,7 +74,7 @@ export function parseBotAttachmentPreflight(value: unknown): import("./contracts
     throw new BotError("INVALID_INPUT", "附件预检目标无效")
   const userText = attachmentUserText(input.userText)
   if (input.excerpts && (!input.workId || input.groupId)) throw new BotError("INVALID_INPUT", "附件摘要不属于目标工作")
-  const common = { inputIds, userText, ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
+  const common = { inputIds, userText, ...(input.displayOnly === true ? { displayOnly: true } : {}), ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
   if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
     ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }
   const checked = parseGroupMessage({ groupId: input.groupId, targetBotIds: input.targetBotIds,

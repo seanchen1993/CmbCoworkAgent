@@ -9,7 +9,7 @@ import { measureBotDraftImages, previewBotFigures, readBotAttachmentImages, read
 import { inputFileSnapshot } from "./input-files"
 
 const fixture = vi.hoisted(() => ({ decode: vi.fn(), parse: vi.fn(), close: vi.fn(), path: "" }))
-vi.mock("../chat-image-decoder", () => ({ decodePreviewImage: fixture.decode, decodeChatImage: vi.fn() }))
+vi.mock("../chat-image-decoder", () => ({ decodePreviewImage: fixture.decode, decodeChatImage: async (...args: unknown[]) => ({ normalizedBytes: (await fixture.decode(...args)).data.byteLength }) }))
 vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => "/unused" }))
 vi.mock("./input-files", () => ({ inputFileSnapshot: vi.fn(() => ({
   path: fixture.path, directory: "/saved",
@@ -62,6 +62,27 @@ it("measures twenty small older figures once during concurrent uploads and rejec
   await expect(measureBotDraftImages([file.id], lookup, remember)).rejects.toThrow("revoked")
   expect(fixture.decode).toHaveBeenCalledTimes(21)
   expect(remember).toHaveBeenCalledTimes(1)
+})
+
+it("passes a cancelled upload through to the legacy parser before starting the next session", async () => {
+  const file = { id: "legacy", blockHash: "receipt", file: { filename: "old.docx", size: 1 },
+    attachment: { embeddedImageCount: 20 } } as BotInputFile
+  const started = Promise.withResolvers<void>()
+  fixture.parse.mockImplementationOnce(async (_src, _max, _key, _selection, signal: AbortSignal) => {
+    started.resolve()
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+  })
+  const controller = new AbortController()
+  const remember = vi.fn()
+  const aborted = expect(measureBotDraftImages([file.id], () => file, remember, controller.signal)).rejects.toThrow("stopped")
+  await started.promise
+  const other = { ...file, id: "other", attachment: { ...file.attachment!, previewImageBytes: Array(20).fill(70) } }
+  const next = measureBotDraftImages([other.id], () => other, remember, new AbortController().signal)
+  controller.abort(new Error("stopped"))
+  await aborted
+  await next
+  expect(remember).not.toHaveBeenCalled()
+  expect(fixture.decode).not.toHaveBeenCalled()
 })
 
 it("bounds aggregate normalized preview bytes even when source bytes are small", async () => {

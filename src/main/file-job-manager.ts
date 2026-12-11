@@ -6,10 +6,16 @@ import { MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT
 import { attachmentVisualCount } from "../shared/attachment-delivery"
 import type { FileJobBudget, FileJobItem, FileJobTicket } from "../shared/file-jobs"
 
+export const missingFigureBytes = Symbol("missing draft figure sizes")
+export type ObservedFileJobBudget = FileJobBudget & {
+  [missingFigureBytes]?: (signal: AbortSignal) => Promise<number>
+}
+
 export interface PreparedFileJob {
   item: FileJobItem
-  trustedBudget?(budget: FileJobBudget): FileJobBudget
+  trustedBudget?(budget: FileJobBudget): ObservedFileJobBudget
   handoffScope: string
+  recordHandoff?(tickets: FileJobTicket[]): void
   size: number
   assertCurrent(): void
   run(bytes: ArrayBuffer | undefined, maxLength: number, signal: AbortSignal): Promise<FileAttachment>
@@ -22,7 +28,10 @@ function measuredBytes(file: FileAttachment) {
 
 const budgetFields = ["count", "bytes", "chars", "images", "imageBytes"] as const
 const emptyBudget = { count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 }
-interface DraftBudget extends Record<typeof budgetFields[number], number> { references: number }
+interface DraftBudget extends Record<typeof budgetFields[number], number> {
+  references: number
+  measureMissing?: ObservedFileJobBudget[typeof missingFigureBytes]
+}
 interface Entry {
   owner: number
   draft: string
@@ -30,7 +39,7 @@ interface Entry {
   task: PreparedFileJob
   ticket: FileJobTicket
   controller: AbortController
-  phase: "reserved" | "waiting" | "active" | "running" | "ready"
+  phase: "reserved" | "waiting" | "measuring" | "active" | "running" | "ready" | "checking"
   wait?: { resolve(): void; reject(error: Error): void }
   result?: FileAttachment
   expires: number
@@ -76,10 +85,11 @@ export class FileJobManager {
 
   // Observe the UI before authorizing paths asynchronously. Holding the ledger keeps any
   // intervening reservations or handoffs charged until preparation completes.
-  prepareReservation(draft: string, existing: FileJobBudget) {
+  prepareReservation(draft: string, existing: ObservedFileJobBudget) {
     const ledger = this.drafts.get(draft) ?? { ...emptyBudget, references: 0 }
     validateFileJobBudget(existing)
     if (existing.jobIds !== undefined) Object.assign(ledger, this.currentBudget(draft, ledger, existing))
+    if (existing.jobIds !== undefined || existing[missingFigureBytes]) ledger.measureMissing = existing[missingFigureBytes]
     this.drafts.set(draft, ledger)
     ledger.references++
     return () => this.releaseBudget(draft, ledger)
@@ -180,6 +190,12 @@ export class FileJobManager {
       try {
         entry.task.assertCurrent()
         this.active++
+        if (entry.budget.measureMissing) {
+          entry.phase = "measuring"
+          entry.expires = Date.now() + 120_000
+          void this.activateMeasured(entry, wait)
+          continue
+        }
         entry.phase = "active"
         entry.expires = Date.now() + 60_000
         wait.resolve()
@@ -187,6 +203,42 @@ export class FileJobManager {
         this.remove(entry, false)
         wait.reject(error instanceof Error ? error : new Error("文件作业已失效"))
       }
+    }
+  }
+
+  private async activateMeasured(entry: Entry, wait: NonNullable<Entry["wait"]>) {
+    try {
+      while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
+      entry.controller.signal.throwIfAborted()
+      entry.task.assertCurrent()
+      validateFileJobBudget(entry.budget)
+      entry.phase = "active"
+      entry.expires = Date.now() + 60_000
+      wait.resolve()
+    } catch (error) {
+      this.active--
+      this.remove(entry, false)
+      wait.reject(error instanceof Error ? error : new Error("草稿图片读取失败"))
+      this.pump()
+    }
+  }
+
+  private async measurePending(entry: Entry, measure: NonNullable<DraftBudget["measureMissing"]>,
+    signal = entry.controller.signal) {
+    signal.throwIfAborted()
+    let bytes: number
+    try { bytes = await measure(signal) }
+    catch (error) {
+      signal.throwIfAborted()
+      if (entry.budget.measureMissing === measure) throw error
+      return
+    }
+    signal.throwIfAborted()
+    entry.task.assertCurrent()
+    // A later UI snapshot may have removed these originals while the decoder was running.
+    if (entry.budget.measureMissing === measure) {
+      entry.budget.imageBytes += bytes
+      entry.budget.measureMissing = undefined
     }
   }
 
@@ -201,15 +253,19 @@ export class FileJobManager {
       if (!Number.isSafeInteger(maxLength) || maxLength < 0 || maxLength > MAX_ATTACHMENT_TOTAL_CHARS)
         throw new Error("无效的附件正文额度")
       if (existing !== undefined) {
-        existing = entry.task.trustedBudget?.(existing) ?? existing
-        validateFileJobBudget(existing)
-        Object.assign(entry.budget, this.currentBudget(entry.draft, entry.budget, existing))
+        const observed: ObservedFileJobBudget = entry.task.trustedBudget?.(existing) ?? existing
+        validateFileJobBudget(observed)
+        if (observed.jobIds !== undefined || observed[missingFigureBytes]) entry.budget.measureMissing = observed[missingFigureBytes]
+        Object.assign(entry.budget, this.currentBudget(entry.draft, entry.budget, observed))
         validateFileJobBudget(entry.budget)
       }
+      while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
+      validateFileJobBudget(entry.budget)
       result = await entry.task.run(bytes, Math.min(maxLength, MAX_ATTACHMENT_TOTAL_CHARS - entry.budget.chars),
         entry.controller.signal)
       entry.controller.signal.throwIfAborted()
       entry.task.assertCurrent()
+      while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
       const chars = entry.budget.chars + result.content.length
       const images = entry.budget.images + attachmentVisualCount(result)
       const imageBytes = (entry.budget.imageBytes ?? 0) + measuredBytes(result)
@@ -229,25 +285,44 @@ export class FileJobManager {
     }
   }
 
-  async accept(owner: number, ticket: FileJobTicket) {
-    return this.acceptJobs(owner, [ticket])
+  async accept(owner: number, ticket: FileJobTicket, durable = false) {
+    return this.acceptJobs(owner, [ticket], durable)
   }
 
-  async acceptJobs(owner: number, tickets: FileJobTicket[]) {
+  async acceptJobs(owner: number, tickets: FileJobTicket[], durable = false) {
     if (!Array.isArray(tickets) || !tickets.length || tickets.length > MAX_ATTACHMENT_PICKER_FILES)
       throw new Error("无效的文件作业批次")
     const entries = tickets.map(ticket => this.lookup(owner, ticket))
     if (new Set(entries).size !== entries.length || entries.some(entry =>
       entry.draft !== entries[0].draft || entry.task.handoffScope !== entries[0].task.handoffScope))
       throw new Error("文件作业不属于同一草稿或已重复")
+    const first = entries[0]
+    if (entries.some(entry => entry.phase !== "ready")) throw new Error("文件作业尚未就绪")
+    if (first.budget.measureMissing) {
+      // Revalidate a newer draft snapshot only once for this handoff. Any revoked member
+      // cancels the measurement before the batch can be transferred.
+      for (const entry of entries) entry.phase = "checking"
+      const signal = AbortSignal.any(entries.map(entry => entry.controller.signal))
+      try {
+        while (first.budget.measureMissing) await this.measurePending(first, first.budget.measureMissing, signal)
+      } finally {
+        for (const entry of entries) entry.phase = "ready"
+      }
+    }
+    validateFileJobBudget(first.budget)
     for (const entry of entries) {
+      this.lookup(owner, entry.ticket)
       if (entry.phase !== "ready") throw new Error("文件作业尚未就绪")
       try { entry.task.assertCurrent() } catch (error) {
         await this.cancel(owner, entry.ticket)
         throw error
       }
     }
-    // No await between successful validation and transferring every result.
+    // Commit the durable acknowledgement and transfer every result without yielding.
+    if (durable) {
+      if (!first.task.recordHandoff) throw new Error("此文件作业不支持持久接管确认")
+      first.task.recordHandoff(entries.map(entry => entry.ticket))
+    }
     for (const entry of entries) this.remove(entry, true)
   }
 
@@ -273,7 +348,7 @@ export class FileJobManager {
     if (!this.entries.has(ticket?.token)) return
     const entry = this.lookup(owner, ticket)
     entry.controller.abort(new Error("文件作业已取消，请重试或重新选择"))
-    if (entry.phase === "running") return
+    if (entry.phase === "running" || entry.phase === "measuring") return
     entry.wait?.reject(entry.controller.signal.reason)
     if (entry.phase === "active") this.active--
     this.remove(entry, false)

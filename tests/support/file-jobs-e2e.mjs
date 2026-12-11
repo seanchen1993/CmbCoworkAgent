@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import sharp from "sharp"
 import { visualDocx } from "./document-attachment-fixtures.mjs"
 
 function callsFor(requests, question, model) {
@@ -80,6 +81,92 @@ async function verifyBitmapPaste(app, page, editor, png) {
     await session.send("Runtime.evaluate", { contextId: preload.id, expression: "delete navigator.clipboard" })
     await session.detach()
   }
+}
+
+async function verifyLostHandoffReply({ app, page, workspacePath, png, requests }) {
+  const title = "B accepted job source", otherTitle = "B accepted job neighbor"
+  const filename = "accepted-before-reload.docx", question = "B recover my committed report"
+  const [thread, other] = await page.evaluate(async ({ titles, workspacePath }) => {
+    const ids = []
+    for (const title of titles) {
+      const row = await window.api.threads.create({ title, workspacePath, model: "custom:image-history", agentMode: "normal" })
+      await window.api.workspace.set(row.thread_id, workspacePath)
+      ids.push(row.thread_id)
+    }
+    return ids
+  }, { titles: [title, otherTitle], workspacePath })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText(title, { exact: true }).first().click()
+  const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
+  const editor = chat.locator("textarea.composer-textarea")
+  const neighbor = page.locator(`[data-chat-thread-id="${other}"]`)
+  await app.evaluate(({ ipcMain }) => {
+    const key = "file-jobs:accept"
+    const original = ipcMain._invokeHandlers.get(key)
+    if (!original) throw new Error("Missing file job accept handler")
+    const state = { ticket: null, accepts: 0 }
+    const gate = new Promise(resolve => { state.release = resolve })
+    state.restore = () => {
+      state.release()
+      ipcMain.removeHandler(key)
+      ipcMain.handle(key, original)
+      delete globalThis.bHandoffReply
+    }
+    globalThis.bHandoffReply = state
+    ipcMain.removeHandler(key)
+    ipcMain.handle(key, async (event, ticket, ...args) => {
+      const result = await original(event, ticket, ...args)
+      state.accepts++
+      if (state.accepts === 1) {
+        state.ticket = ticket
+        await gate
+      }
+      return result
+    })
+  })
+  try {
+    await editor.fill(question)
+    await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
+    let ticket
+    for (let i = 0; i < 300 && !ticket; i++) {
+      ticket = await app.evaluate(() => globalThis.bHandoffReply.ticket)
+      if (!ticket) await delay(100)
+    }
+    assert.ok(ticket, "the original IPC handler committed before the renderer switched threads")
+    const scope = { kind: "thread", threadId: thread, workspacePath }
+    assert.deepEqual(await page.evaluate(({ scope, ticket }) => window.api.file.acceptedJobIds(scope, [ticket]),
+      { scope, ticket }), [ticket.attachmentId])
+    assert.equal(await chat.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true)
+    await page.getByText(otherTitle, { exact: true }).first().click()
+    await neighbor.locator("textarea.composer-textarea").waitFor()
+    assert.equal(await neighbor.locator("textarea.composer-textarea").inputValue(), "")
+    assert.equal(await neighbor.getByText(filename, { exact: true }).count(), 0)
+    assert.deepEqual(await page.evaluate(({ scope, ticket }) => window.api.file.acceptedJobIds(scope, [ticket]),
+      { scope: { ...scope, threadId: other }, ticket }), [])
+    // Destroy the old isolated world while the reply is still held. Recovery must use the receipt.
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await page.getByText(title, { exact: true }).first().click()
+    await chat.getByRole("button", { name: "移除附件 " + filename, exact: true }).waitFor()
+    await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
+    assert.equal(await editor.inputValue(), question)
+    assert.equal(await chat.getByRole("button", { name: "发送消息", exact: true }).isEnabled(), true)
+    assert.equal(await chat.getByRole("button", { name: "重新选择 " + filename, exact: true }).count(), 0)
+    assert.equal(callsFor(requests, question).length, 0)
+    await app.evaluate(() => globalThis.bHandoffReply.release())
+    await editor.press("Enter")
+    const parts = await waitForCall(requests, question, "image-history")
+    const body = parts.filter(part => part.type === "text").map(part => part.text).join("\n")
+    assert.ok(body.includes(question) && body.includes(filename) && body.includes("Row 1"))
+    const photos = parts.filter(part => part.type === "image_url")
+    assert.equal(photos.length, 1)
+    const { data, info } = await sharp(Buffer.from(photos[0].image_url.url.split(",")[1], "base64")).removeAlpha().raw().toBuffer({ resolveWithObject: true })
+    assert.deepEqual([info.width, info.height], [12, 6])
+    assert.ok(data[2] > 240 && data[0] < 16 && data[1] < 16, "the decoded figure is the uploaded blue swatch")
+    await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
+    assert.equal(callsFor(requests, question, "image-history").length, 1)
+    assert.equal(await app.evaluate(() => globalThis.bHandoffReply.accepts), 1)
+  } finally { await app.evaluate(() => globalThis.bHandoffReply.restore()) }
+  console.log("Lost main-process reply: the original thread recovered its committed report and sent it once after reload")
 }
 
 async function verifyPendingDraftReload(page, threadId, title, project = false) {
@@ -366,6 +453,7 @@ async function verifyBotJobs({ page, png, requests, baseUrl }) {
 }
 
 export async function verifyFileJobs(context) {
+  await verifyLostHandoffReply(context)
   await verifyOrdinaryJobs(context)
   await verifyJobLifetime(context)
   await verifyProjectJobs(context)

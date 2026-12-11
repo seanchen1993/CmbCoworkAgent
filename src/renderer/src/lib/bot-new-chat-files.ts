@@ -1,7 +1,7 @@
 import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
-import type { FileJobTicket } from "../../../shared/file-jobs"
-import { draftFigureBudget, prepareFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
+import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
+import { draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
   isVisualDocumentPath,
@@ -46,22 +46,78 @@ export async function addNewChatPaste(inputs: Promise<ComposerFileInput[]>, edit
   for (const file of added) if ("kind" in file && file.kind === "clipboard") window.api.file.forgetClipboardImage(file.token)
 }
 
-/** New chat has no destination yet. Persist labels only, never a path or a clipboard capability. */
+const labelIds = new WeakMap<NewChatFile, string>()
+function labelId(file: NewChatFile) {
+  const id = labelIds.get(file) ?? crypto.randomUUID()
+  labelIds.set(file, id)
+  return id
+}
+
+/** Persist a label identity, never the original path or clipboard capability. */
 export function newChatFileLabels(hostId: string, files?: readonly NewChatFile[]): NewChatFile[] {
   const key = "bot-new-chat-files:v1:" + hostId
   try {
     if (files) {
-      if (files.length) localStorage.setItem(key, JSON.stringify(files.map(({ name, size }) => ({ name, size }))))
+      if (files.length) localStorage.setItem(key, JSON.stringify(files.map(file => ({ id: labelId(file), name: file.name, size: file.size }))))
       else localStorage.removeItem(key)
       return []
     }
     const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "[]")
     if (!Array.isArray(saved) || saved.length > MAX_ATTACHMENT_PICKER_FILES) return []
-    return saved.flatMap(item => typeof item?.name === "string" && item.name.length <= 512 &&
-      Number.isSafeInteger(item.size) && item.size >= 0 && item.size <= MAX_ATTACHMENT_FILE_BYTES
-      ? [{ kind: "reselect" as const, name: item.name, size: item.size }] : [])
+    return saved.flatMap(item => {
+      if (typeof item?.name !== "string" || item.name.length > 512 || !Number.isSafeInteger(item.size) ||
+          item.size < 0 || item.size > MAX_ATTACHMENT_FILE_BYTES) return []
+      const file = { kind: "reselect" as const, name: item.name, size: item.size }
+      if (typeof item.id === "string") labelIds.set(file, item.id)
+      return [file]
+    })
   } catch { return [] }
 }
+export type NewChatHandoff = {
+  scope: Extract<FileJobScope, { kind: "bot" }>
+  threadId?: string
+  queuedId?: string
+  items: { label: string; inputId: string; ticket: FileJobTicket }[]
+}
+const handoffKey = "bot-new-chat-handoff:v1:local"
+
+export class NewChatHandoffPendingError extends Error {
+  constructor() { super("未能确认附件移交结果，请核对后继续。") }
+}
+
+export function pendingNewChatHandoff(): NewChatHandoff | null {
+  try {
+    const record = JSON.parse(localStorage.getItem(handoffKey) ?? "null")
+    const id = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\0")
+    if (record?.scope?.kind !== "bot" || !id(record.scope.botId) || record.scope.threadId || record.scope.workId ||
+        (record.scope.groupId ? !id(record.scope.groupId) || record.threadId || record.queuedId : !id(record.threadId)) ||
+        (record.queuedId !== undefined && !id(record.queuedId))) return null
+    return Array.isArray(record.items) && record.items.length > 0 && record.items.length <= MAX_ATTACHMENT_PICKER_FILES &&
+      record.items.every((item: NewChatHandoff["items"][number]) => id(item?.ticket?.token) &&
+        id(item.ticket.attachmentId) && Number.isSafeInteger(item.ticket.attempt) && item.ticket.attempt > 0 &&
+        id(item.label) && id(item.inputId)) ? record : null
+  } catch { return null }
+}
+
+export function finishNewChatHandoff(record: NewChatHandoff) {
+  if (pendingNewChatHandoff()?.items[0]?.ticket.token !== record.items[0].ticket.token) return
+  localStorage.removeItem(handoffKey)
+  void window.api.file.forgetAcceptedJobs?.(record.scope, record.items.map(item => item.ticket)).catch(() => undefined)
+}
+
+export function finishAcceptedNewChatHandoff(record: NewChatHandoff) {
+  const saved = newChatFileLabels("local")
+  if (remainingNewChatFiles(saved, record).length !== saved.length) {
+    throw new NewChatHandoffPendingError()
+  }
+  finishNewChatHandoff(record)
+}
+
+export function remainingNewChatFiles(files: NewChatFile[], record: NewChatHandoff) {
+  const consumed = new Set(record.items.map(item => item.label))
+  return files.filter(file => !consumed.has(labelId(file)))
+}
+
 type TransferState = {
   id: string
   attempt: number
@@ -110,6 +166,25 @@ export function rollbackNewChatHandoff(
 /** Only the selected recipient receives bytes. Successful partial imports survive a retry. */
 export class BotDraftFileTransfer {
   private scope = ""
+  private accepting = new Set<NewChatFile>()
+  isAccepting(file: NewChatFile) { return this.accepting.has(file) }
+
+  /** Write the recovery intent before touching the destination draft or its durable queue. */
+  beginHandoff(files: NewChatFile[], threadId?: string, queuedId?: string): NewChatHandoff | undefined {
+    const context = this.retryContext
+    if (context?.client.hostId !== "local" || !window.api.file.acceptedJobIds) return
+    const items = files.flatMap(file => {
+      const ticket = this.state(file)?.ticket
+      const inputId = this.retained.get(file)?.botInputId
+      return ticket && inputId ? [{ label: labelId(file), inputId, ticket }] : []
+    })
+    if (!items.length) return
+    if (items.length !== files.length || pendingNewChatHandoff()) throw new Error("请先核对待移交的附件。")
+    const scope = { kind: "bot" as const, botId: context.botId, groupId: context.groupId }
+    const record = { scope, threadId, queuedId, items }
+    localStorage.setItem(handoffKey, JSON.stringify(record))
+    return record
+  }
   private retained = new Map<NewChatFile, FileAttachment>()
   private states = new Map<NewChatFile, TransferState>()
   private retryContext?: { client: BotClient; botId: string; groupId?: string; existing: readonly FileAttachment[]; isCurrent: () => boolean }
@@ -139,7 +214,7 @@ export class BotDraftFileTransfer {
   }
   cancel(file: NewChatFile) {
     const state = this.states.get(file)
-    if (!state) return
+    if (!state || this.accepting.has(file)) return
     state.phase = "cancelled"
     state.controller.abort()
     this.retained.delete(file)
@@ -151,16 +226,35 @@ export class BotDraftFileTransfer {
     this.notify()
   }
   /** The target has persisted the draft; only its retained inputs survive clearing the source. */
-  async accept(): Promise<void> {
+  async accept(record?: NewChatHandoff): Promise<void> {
     if (this.blocked([...this.states.keys()])) throw new Error("附件尚未就绪，无法移交。")
     const entries = [...this.states].filter(([, state]) => state.ticket && state.phase === "ready")
     if (!entries.length) return
+    for (const [file] of entries) this.accepting.add(file)
     try {
-      await window.api.file.acceptJobs(entries.map(([, state]) => state.ticket!))
+      const tickets = entries.map(([, state]) => state.ticket!)
+      try { await window.api.file.acceptJobs(tickets, Boolean(record)) }
+      catch (error) {
+        if (!record || !window.api.file.acceptedJobIds) throw error
+        const accepted = await window.api.file.acceptedJobIds(record.scope, tickets)
+          .catch(() => { throw new NewChatHandoffPendingError() })
+        if (!accepted.length) throw error
+        if (!tickets.every(ticket => accepted.includes(ticket.attachmentId))) throw new NewChatHandoffPendingError()
+      }
       for (const [, state] of entries) delete state.ticket
     } catch (error) {
+      if (error instanceof NewChatHandoffPendingError) throw error
+      this.accepting.clear()
       for (const [file, state] of entries) if (this.states.get(file) === state) this.cancel(file)
       throw error
+    } finally { this.accepting.clear() }
+  }
+
+  resolveHandoff(record: NewChatHandoff, accepted: boolean) {
+    for (const [file, state] of this.states) {
+      if (!state.ticket || !record.items.some(item => item.ticket.token === state.ticket!.token)) continue
+      if (accepted) delete state.ticket
+      else this.cancel(file)
     }
   }
 
@@ -189,6 +283,7 @@ export class BotDraftFileTransfer {
   close(): void {
     this.retryContext = undefined
     for (const [file, state] of this.states) {
+      if (this.accepting.has(file)) continue
       if (state.phase === "waiting" || state.phase === "reading") this.cancel(file)
       if (state.phase === "ready" && state.ticket) {
         this.cancel(file)
@@ -312,7 +407,6 @@ export class BotDraftFileTransfer {
       let tickets
       try {
         const scope = { kind: "bot" as const, botId, groupId }
-        if (budget().unmeasuredInputs?.length) await prepareFigureBudget(scope, budget, () => needed.some((file, i) => live(file, states[i])))
         if (!isCurrent()) throw new Error("草稿已变更，请重新选择附件")
         tickets = await api.reserveJobs(scope, needed.map((file,i) => ({
           attachmentId: states[i].id, attempt: states[i].attempt,
@@ -336,8 +430,6 @@ export class BotDraftFileTransfer {
           this.notify()
           if ("kind" in file && file.kind !== "clipboard") throw new Error("请重新选择附件原件。")
           const bytes = "kind" in file ? await api.readClipboardImage(file.token, ticket) : await readFileJobBytes(file, state.controller.signal)
-          check()
-          if (budget().unmeasuredInputs?.length) await prepareFigureBudget({ kind: "bot", botId, groupId }, budget, () => live(file, state))
           check()
           const currentBudget = budget()
           const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars), currentBudget)

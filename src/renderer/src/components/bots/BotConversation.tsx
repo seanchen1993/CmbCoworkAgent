@@ -119,6 +119,7 @@ export function BotConversation({
   useEffect(() => { onReadyChange?.(ready) }, [onReadyChange, ready])
   const [error, setError] = useState<string | null>(null)
   const [draftStorageError, setDraftStorageError] = useState<string | null>(null)
+  const savedDraftError = useRef<string | null>(null)
   const [workSettingsError, setWorkSettingsError] = useState<string | null>(null)
   const [workSettingsRetry, setWorkSettingsRetry] = useState(0)
   const threadContext = useThreadContext()
@@ -358,7 +359,10 @@ export function BotConversation({
             bot.id,
             threadId,
             (message) => {
-              if (!disposed) setDraftStorageError(message)
+              if (!disposed) {
+                savedDraftError.current = message
+                setDraftStorageError(message)
+              }
             },
             workId,
             draftThreadCreatedAt === undefined ? undefined : {
@@ -472,9 +476,9 @@ export function BotConversation({
   const readAttachmentImages = useCallback(async (inputId: string, query: import("../../../../shared/attachment-preview").PreviewPixels) =>
     await client.previewFigures?.({ kind: "draft", botId: bot.id, inputId }, query) ?? [], [bot.id, client])
   const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
-    (files, userText, allowTextOnly) => client.preflightAttachments({
+    (files, userText, allowTextOnly, displayOnly) => client.preflightAttachments({
       botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
-      userText, allowTextOnly, ...botDraftExcerpts(files)
+      userText, allowTextOnly, ...(displayOnly ? { displayOnly } : {}), ...botDraftExcerpts(files)
     }), [client, bot.id, workId])
   const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number) =>
     client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars), [client, bot.id, threadId])
@@ -531,7 +535,8 @@ export function BotConversation({
         return `${task.id}:${task.updatedAt}:${task.state}:${admission}`
       }).join("|"),
       ...(client.hostId === "local" && !work?.source ? {
-        fileJobScope: { kind: "bot" as const, botId: bot.id, threadId, ...(work ? { workId: work.id } : {}) }
+        fileJobScope: { kind: "bot" as const, botId: bot.id, threadId, ...(work ? { workId: work.id } : {}) },
+        fileDraftSaveError: () => savedDraftError.current
       } : {}),
       attachFiles: (maxFiles, maxChars) => client.attachFiles(bot.id, maxFiles, maxChars),
       attachFileBytes: (files, maxChars) => client.attachFileBytes(bot.id, files, maxChars),

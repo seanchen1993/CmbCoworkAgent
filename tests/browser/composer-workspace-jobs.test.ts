@@ -71,6 +71,39 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("workspace references through the composer and host quota manager", () => {
+  it.each([thread, { kind: "bot", botId: "private" }, { kind: "bot", botId: "member", groupId: "g" },
+    { kind: "bot", botId: "owner", workId: "work" }] as const)("retains a committed file until its delayed ACK after navigation on %o", async scope => {
+    const f = setup(scope, [20], false)
+    let acknowledge!: () => void
+    const response = new Promise<void>(resolve => { acknowledge = resolve })
+    const committed = vi.fn()
+    const hostAccept = f.api.acceptJob
+    f.api.acceptJob = async ticket => {
+      await hostAccept(ticket)
+      committed(ticket)
+      await response
+    }
+    const pending = f.submit()
+    await vi.waitFor(() => expect(committed).toHaveBeenCalledTimes(1))
+    const [row] = f.jobs.snapshot()
+    expect(row.state).toBe("saving")
+    expect(f.jobs.hasUnresolved()).toBe(true)
+    f.jobs.cancel(row.id)
+    f.jobs.remove(row.id)
+    await f.jobs.reselect(row.id, { kind: "workspace", filePath: "other.txt" })
+    f.jobs.dispose()
+    expect(ComposerFileJobs.forDraft("draft")).toBe(f.jobs)
+    expect(ComposerFileJobs.forDraft("other").snapshot()).toEqual([])
+    f.jobs.mount()
+    expect(f.ready().map(fileJobId)).toEqual([row.id])
+    acknowledge()
+    await pending
+    expect(f.jobs.hasUnresolved()).toBe(false)
+    expect(f.jobs.snapshot()[0].state).toBe("ready")
+    expect(await f.submit()).toEqual([])
+    expect(committed).toHaveBeenCalledTimes(1)
+    expect(f.reads).toHaveBeenCalledTimes(1)
+  })
   it.each([129, 256])("replaces %s restored selections without charging their slots twice", async n => {
     const f = setup(thread, Array(n).fill(1), true)
     await f.submit()

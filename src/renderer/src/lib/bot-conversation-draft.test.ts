@@ -185,7 +185,7 @@ it.each(["before selecting a file", "while the only file is pending"])("recovers
 
 it("restores a ready text job with its selection ID and workspace identity after renderer restart", () => {
   const row: Thread = { thread_id: "job-draft", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
-  const selected = { ...file, draftJobId: "10000000-2000-4000-8000-000000000125",
+  const selected = { ...file, draftJobId: "10000000-2000-4000-8000-000000000125", draftJobAttempt: 2,
     draftWorkspaceJob: "/work/report.txt", draftJobWorkspace: "/work", previewImageBytes: [] }
   const first = fixture()
   first.publish({ workspacePath: "/work" })

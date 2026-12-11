@@ -1,3 +1,7 @@
+import { DatabaseSync } from "node:sqlite"
+import { NativeSqliteAdapter } from "./db/native-sqlite-adapter"
+import { initializeFileJobReceipts } from "./db/file-job-receipts"
+import type { FileJobTicket } from "../shared/file-jobs"
 import { EventEmitter } from "node:events"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -18,6 +22,8 @@ const event = { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent
 const window = { webContents: sender, isDestroyed: () => false } as unknown as BrowserWindow
 const channel = new Map<string, (...args: unknown[]) => unknown>()
 const call = async (action: string, ...args: unknown[]) => channel.get("file-jobs:" + action)!(event, ...args)
+let database: NativeSqliteAdapter
+vi.mock("./db", async original => ({ ...await original<typeof import("./db")>(), getDb: () => database }))
 let stopSweep: () => void
 let root: string
 let allowed: boolean
@@ -27,7 +33,10 @@ const rollback = vi.fn<FileJobAdapter["rollback"]>()
 
 describe("file job IPC with native selection and workspace adapters", () => {
   beforeEach(async () => {
+    sender.id = 42
     root = await mkdtemp(path.join(tmpdir(), "file-job-ipc-"))
+    database = new NativeSqliteAdapter(new DatabaseSync(path.join(root, "receipts.sqlite")))
+    initializeFileJobReceipts(database)
     trackChatDocumentNavigation(window.webContents)
     stopSweep = registerFileJobs({ handle: (name: string, callback: (...args: unknown[]) => unknown) => channel.set(name, callback) } as unknown as IpcMain, () => window)
     allowed = true
@@ -36,7 +45,8 @@ describe("file job IPC with native selection and workspace adapters", () => {
       size: request.bytes.byteLength, truncated: false, mimeType: "text/plain"
     }))
     rollback.mockReset().mockResolvedValue(undefined)
-    adapter = { assertCurrent() { if (!allowed) throw new Error("workspace changed") },
+    adapter = { receiptOwner: { threadId: "thread", workspacePath: root, incarnation: { token: "first", legacyCreatedAt: 0 } },
+      assertCurrent() { if (!allowed) throw new Error("workspace changed") },
       workspaceSource: async filename => ({ root, path: path.resolve(root, filename) }), run, rollback }
     registerBotFileJobAdapter(() => adapter)
   })
@@ -44,6 +54,7 @@ describe("file job IPC with native selection and workspace adapters", () => {
     stopSweep()
     sender.emit("destroyed")
     sender.removeAllListeners()
+    database.close()
     await rm(root, { recursive: true, force: true })
   })
   it("requires one recipient for atomic handoff even when the group shares its budget", async () => {
@@ -58,6 +69,106 @@ describe("file job IPC with native selection and workspace adapters", () => {
     await expect(call("accept-batch", tickets)).rejects.toThrow("同一草稿")
     for (const ticket of tickets) await call("accept-batch", [ticket])
     expect(rollback).not.toHaveBeenCalled()
+  })
+
+  it("cancels a measuring activation without granting raw bytes, then lets its sibling proceed", async () => {
+    const started = Promise.withResolvers<void>()
+    const siblingMayFinish = Promise.withResolvers<void>()
+    let measured = false
+    adapter.draftImages = () => measured ? { count: 1, bytes: 40 } : { count: 1, bytes: 0, missing: ["old"] }
+    adapter.measureDraftImages = vi.fn().mockImplementationOnce(async (_ids, signal: AbortSignal) => {
+      started.resolve()
+      await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+    }).mockImplementation(async (_ids, signal: AbortSignal) => {
+      await siblingMayFinish.promise
+      signal.throwIfAborted()
+      measured = true
+    })
+    const old = { ...initial, images: 1, count: 1, jobIds: [], imageRefs: ["old"] }
+    const item = (attachmentId: string) => ({ attachmentId, attempt: 1, source: { kind: "bytes", filename: "a.txt", size: 3 } })
+    const [a, b] = await call("reserve", scope, [item("a"), item("b")], old) as unknown[]
+    expect(adapter.measureDraftImages).not.toHaveBeenCalled()
+    expect(channel.has("file-jobs:measure-draft-images")).toBe(false)
+    const denied = expect(call("activate", a)).rejects.toThrow("取消")
+    await started.promise
+    await expect(call("allow-clipboard-bytes", a, 3)).rejects.toThrow("读取额度")
+    await expect(call("accept", b)).rejects.toThrow("尚未就绪")
+    const surviving = call("activate", b)
+    await call("cancel", a)
+    await denied
+    siblingMayFinish.resolve()
+    await surviving
+    await call("allow-clipboard-bytes", b, 3)
+    await call("run", b, new ArrayBuffer(3), undefined, old)
+    await call("accept", b)
+    expect(adapter.measureDraftImages).toHaveBeenCalledTimes(2)
+  })
+
+  it("recovers only complete committed handoffs after reopening SQLite under the same authority", async () => {
+    const items = ["first", "second"].map(attachmentId => ({ attachmentId, attempt: 1,
+      source: { kind: "bytes", filename: "note.txt", size: 1 } }))
+    const [first, second] = await call("reserve", scope, items, initial) as FileJobTicket[]
+    for (const ticket of [first, second]) await call("activate", ticket)
+    await call("run", first, Uint8Array.of(42).buffer)
+    await expect(call("accept-batch", [first, second], true)).rejects.toThrow("尚未就绪")
+    expect(await call("accepted", scope, [first, second])).toEqual([])
+    await call("run", second, Uint8Array.of(42).buffer)
+    database.run("CREATE TRIGGER abort_accept BEFORE INSERT ON file_job_handoffs WHEN new.attachment_id='second' BEGIN SELECT RAISE(ABORT,'failed'); END")
+    await expect(call("accept-batch", [first, second], true)).rejects.toThrow("failed")
+    expect(await call("accepted", scope, [first, second])).toEqual([])
+    database.run("DROP TRIGGER abort_accept")
+    await call("accept-batch", [first, second], true)
+    database.close()
+    database = new NativeSqliteAdapter(new DatabaseSync(path.join(root, "receipts.sqlite")))
+    stopSweep()
+    sender.id = 84
+    stopSweep = registerFileJobs({ handle: (name: string, callback: (...args: unknown[]) => unknown) => channel.set(name, callback) } as unknown as IpcMain, () => window)
+    expect(await call("accepted", scope, [first, second])).toEqual(expect.arrayContaining(["first", "second"]))
+    expect(await call("accepted", scope, [{ ...first, token: second.token }])).toEqual([])
+    expect(await call("accepted", scope, [{ ...first, attempt: 2 }])).toEqual([])
+    expect(await call("accepted", { ...scope, botId: "other" }, [first])).toEqual([])
+    adapter.receiptOwner.incarnation.token = "replacement"
+    expect(await call("accepted", scope, [first])).toEqual([])
+    adapter.receiptOwner.incarnation.token = "first"
+    adapter.receiptOwner.workspacePath = "/other"
+    expect(await call("accepted", scope, [first])).toEqual([])
+    adapter.receiptOwner.workspacePath = root
+    allowed = false
+    await expect(call("accepted", scope, [first])).rejects.toThrow("workspace changed")
+    allowed = true
+    await call("forget-accepted", scope, [{ ...first, attempt: 2 }])
+    expect(await call("accepted", scope, [first])).toEqual(["first"])
+    await call("forget-accepted", scope, [first])
+    expect(await call("accepted", scope, [first, second])).toEqual(["second"])
+    // A sparsely numbered table with a very old outstanding marker still has room.
+    database.run("UPDATE file_job_handoffs SET accepted_at=0 WHERE token=?", [second.token])
+    const makeReady = async (names: string[]) => {
+      const batch = await call("reserve", scope, names.map(attachmentId => ({ ...items[0], attachmentId })), initial) as FileJobTicket[]
+      for (const ticket of batch) {
+        await call("activate", ticket)
+        await call("run", ticket, Uint8Array.of(43).buffer)
+      }
+      return batch
+    }
+    const [legacy, newer] = await makeReady(["legacy", "first"])
+    await call("accept", legacy)
+    expect(await call("accepted", scope, [legacy])).toEqual([])
+    database.run("INSERT INTO file_job_handoffs(rowid,token,thread_id,scope,attachment_id,attempt,accepted_at) VALUES(90000,'sparse','t','s','s',1,0)")
+    await call("accept", newer, true)
+    expect(await call("accepted", scope, [first])).toEqual([])
+    expect(await call("accepted", scope, [newer, second])).toEqual(expect.arrayContaining(["first", "second"]))
+    // Leave two free slots; accepting three must neither evict any old proof nor transfer part of the batch.
+    database.run(`WITH RECURSIVE filler(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM filler WHERE n<32763)
+      INSERT INTO file_job_handoffs SELECT 'filler-'||n,'t','s','s',1,0 FROM filler`)
+    const batch = await makeReady(["third", "fourth", "fifth"])
+    await expect(call("accept-batch", batch, true)).rejects.toThrow("接管记录已满")
+    expect(await call("accepted", scope, batch)).toEqual([])
+    expect(await call("accepted", scope, [second])).toEqual(["second"])
+    await call("forget-accepted", scope, [newer])
+    await call("accept-batch", batch, true)
+    expect(await call("accepted", scope, batch)).toEqual(expect.arrayContaining(["third", "fourth", "fifth"]))
+    expect(await call("accepted", scope, [second])).toEqual(["second"])
+    expect(database.exec("SELECT count(*) FROM file_job_handoffs")[0].values).toEqual([[32768]])
   })
 
   it("settles new visual bytes against trusted old originals despite a zero-byte UI snapshot", async () => {

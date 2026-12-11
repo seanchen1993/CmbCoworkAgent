@@ -1,5 +1,6 @@
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "../attachment-preview"
+import { AsyncSemaphore } from "../agent/async-lock"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { botPreviewFigureId, type PreviewFigure, type PreviewQuery } from "../../shared/attachment-preview"
 import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
@@ -27,10 +28,10 @@ async function managedRoot(create: boolean): Promise<string> {
   return root
 }
 
-export async function readBotImageSelection(directory: string, path: string): Promise<ArrayBuffer> {
+export async function readBotImageSelection(directory: string, path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const opened = await openStableFileHandle(directory, path)
   try {
-    return Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)).buffer
+    return Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES, signal)).buffer
   } finally {
     await opened.handle.close()
   }
@@ -152,21 +153,28 @@ class PreviewBudgetError extends Error {
   constructor() { super("图片预览合计超过客户端字节上限") }
 }
 
+const jobMeasurements = new AsyncSemaphore(1)
+const submissionMeasurements = new AsyncKeyedLock({ maxWaitersTotal: 128, label: "Bot submission measurement" })
+
 /** Called only when a new upload needs the normalized lengths of authorized older originals. */
 export async function measureBotDraftImages(ids: string[], lookup: (id: string) => BotInputFile,
-  remember: RememberPreviewSizes) {
-  await withPreviewRead(async () => {
+  remember: RememberPreviewSizes, signal?: AbortSignal) {
+  const measure = async () => {
     let count = 0, bytes = 0
     for (const id of ids) {
+      signal?.throwIfAborted()
       const file = lookup(id)
       count += botInputImageCount(file)
       if (count > MAX_CHAT_IMAGE_REFERENCES) throw new Error("草稿图片数量超过上限")
       let sizes = storedBotFigureSizes(file)
       if (!sizes) {
-        const check = () => revalidatePreviewFiles([file], () => [lookup(id)])
+        const check = () => {
+          signal?.throwIfAborted()
+          revalidatePreviewFiles([file], () => [lookup(id)])
+        }
         sizes = []
-        await readBotAttachmentImages(file, "draft-budget:" + id,
-          { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES - bytes, decodedSizes: sizes, metadataOnly: check })
+        await readBotAttachmentImages(file, "draft-budget:" + randomUUID(),
+          { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES - bytes, decodedSizes: sizes, metadataOnly: check, signal })
         check()
         if (sizes.length !== botInputImageCount(file)) throw new Error("无法核实草稿图片，请重新选择附件")
         remember(file, sizes)
@@ -174,31 +182,37 @@ export async function measureBotDraftImages(ids: string[], lookup: (id: string) 
       bytes += sizes.reduce((sum, size) => sum + size, 0)
       if (bytes > MAX_MODEL_REQUEST_IMAGE_BYTES) throw new PreviewBudgetError()
     }
-  })
+  }
+  if (signal) await jobMeasurements.run(measure, signal)
+  else await submissionMeasurements.withKey("measure", measure)
 }
 
 export async function readBotAttachmentImages(
   file: BotInputFile,
   lane: string,
-  budget: { remainingBytes: number; decodedSizes?: number[]; metadataOnly?: () => void } = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
+  budget: { remainingBytes: number; decodedSizes?: number[]; metadataOnly?: () => void; signal?: AbortSignal } = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
 ): Promise<DraftAttachmentImage[]> {
   const { filename, size } = file.file
   const direct = Boolean(botImageMime(filename, size))
   if (!direct && !(file.attachment?.embeddedImageCount && isVisualDocumentPath(filename))) return []
   const { path, directory, digest } = inputFileSnapshot(file)
-  const bytes = await readBotImageSelection(directory, path)
+  const bytes = await readBotImageSelection(directory, path, budget.signal)
+  budget.signal?.throwIfAborted()
   if (bytes.byteLength !== size || createHash("sha256").update(Buffer.from(bytes)).digest("hex") !== digest)
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   const images: DraftAttachmentImage[] = []
   const add = async (name: string, source: ArrayBuffer, label: string, group?: string) => {
     budget.metadataOnly?.()
     if (budget.remainingBytes <= 0) throw new PreviewBudgetError()
-    const { data } = await decodePreviewImage(name, source)
-    if (!data) throw new Error("图片预览不可用")
-    if (data.byteLength > budget.remainingBytes) throw new PreviewBudgetError()
-    budget.remainingBytes -= data.byteLength
-    budget.decodedSizes?.push(data.byteLength)
-    if (!budget.metadataOnly) images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64"), group })
+    const result = budget.metadataOnly
+      ? await decodeChatImage(name, source, undefined, budget.signal)
+      : await decodePreviewImage(name, source)
+    const size = budget.metadataOnly ? result.normalizedBytes : result.data?.byteLength
+    if (!size) throw new Error("图片预览不可用")
+    if (size > budget.remainingBytes) throw new PreviewBudgetError()
+    budget.remainingBytes -= size
+    budget.decodedSizes?.push(size)
+    if (result.data) images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(result.data).toString("base64"), group })
   }
   if (direct) await add(filename, bytes, filename)
   else {
@@ -207,7 +221,8 @@ export async function readBotAttachmentImages(
     const count = file.attachment!.embeddedImageCount!
     const select = budget.metadataOnly && file.attachment?.embeddedImageSources
       ? { indices: Array.from({ length: count }, (_, i) => i), count, sources: file.attachment.embeddedImageSources } : true
-    const parsed = await getFileAttachmentParserClient("preview").parse({ kind: "bytes", fileName: filename, bytes }, 1, lane, select)
+    const client = getFileAttachmentParserClient(budget.metadataOnly ? budget.signal ? "upload" : "submission" : "preview")
+    const parsed = await client.parse({ kind: "bytes", fileName: filename, bytes }, 1, lane, select, budget.signal)
     if (parsed.documentImages?.length !== file.attachment?.embeddedImageCount)
       throw new Error("文档内嵌图片读取不完整")
     const group = filename + "（" + file.id + "）"

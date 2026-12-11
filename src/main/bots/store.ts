@@ -430,12 +430,12 @@ export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
   attachmentEndpoint?: (bot: BotDefinition, work?: BotWorkItem | null) => import("../../shared/attachment-delivery").AttachmentEndpoint
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
-    userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"]) {
+    userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false) {
     if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
       throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
-    if (botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
+    if (!displayOnly && botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
       throw new BotError("CONFLICT", "草稿图片累计超过 24 MiB，请调整附件后重试")
     return botDeliveryPlan(bot.id, files, userText, this.attachmentEndpoint(bot, work), allowTextOnly, excerpts)
   }
@@ -11433,7 +11433,7 @@ export class BotStore {
   preflightAttachments(input: BotAttachmentPreflight, row?: ThreadIncarnationRow & { thread_id: string }) {
     const { files, work, bots } = this.preflightAttachmentSources(input, row)
     const question = groupAttachmentQuestion(input.userText, input.mentions)
-    return bots.map(bot => this.planBotAttachments(bot, work, files, question, input.allowTextOnly, input.excerpts))
+    return bots.map(bot => this.planBotAttachments(bot, work, files, question, input.allowTextOnly, input.excerpts, input.displayOnly))
   }
 
   queryGroupAttachmentSubmission(groupId: string, requestId: string): "accepted" | "absent" {

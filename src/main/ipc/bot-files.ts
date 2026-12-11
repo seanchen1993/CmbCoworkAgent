@@ -729,17 +729,21 @@ export function registerBotFileHandlers(
     }
     const cleanups = new Map<string, () => Promise<void>>()
     return {
+      receiptOwner: { threadId, workspacePath: workspace, incarnation: lease.incarnation },
       assertCurrent: assertOwner,
-      measureDraftImages: ids => measureBotDraftImages(ids, lookupDraftInput, (file, sizes) => host.rememberPreviewSizes(file, sizes)),
+      measureDraftImages: (ids, signal) => measureBotDraftImages(ids, lookupDraftInput,
+        (file, sizes) => host.rememberPreviewSizes(file, sizes), signal),
       draftImages: ids => {
         let bytes = 0, count = 0
+        const missing: string[] = []
         for (const id of ids) {
-          const sizes = storedBotFigureSizes(lookupDraftInput(id))
-          if (!sizes) throw new Error("草稿原件尺寸尚未核实，请重试或重新选择附件")
-          count += sizes.length
-          bytes += sizes.reduce((sum, size) => sum + size, 0)
+          const file = lookupDraftInput(id)
+          count += botInputImageCount(file)
+          const sizes = storedBotFigureSizes(file)
+          if (sizes) bytes += sizes.reduce((sum, size) => sum + size, 0)
+          else missing.push(id)
         }
-        return { count, bytes }
+        return { count, bytes, missing }
       },
       workspaceSource: async value => {
         assertOwner()

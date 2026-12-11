@@ -14,7 +14,6 @@ export function createFileJobsBridge(): FileJobsApi {
     setTimeout(() => { canPaste = false }, 0)
   }, true)
   return {
-    measureDraftImages: (scope, ids) => ipcRenderer.invoke("file-jobs:measure-draft-images", scope, ids),
     reserveJobs: (scope, items, existing) => ipcRenderer.invoke("file-jobs:reserve", scope, items, existing),
     activateJob: ticket => ipcRenderer.invoke("file-jobs:activate", ticket),
     runJob: (ticket, bytes, maxLength, existing) => ipcRenderer.invoke("file-jobs:run", ticket, bytes, maxLength, existing),
@@ -22,8 +21,10 @@ export function createFileJobsBridge(): FileJobsApi {
       reading.get(ticket.token)?.abort(new Error("文件作业已取消"))
       return ipcRenderer.invoke("file-jobs:cancel", ticket)
     },
-    acceptJob: ticket => ipcRenderer.invoke("file-jobs:accept", ticket),
-    acceptJobs: tickets => ipcRenderer.invoke("file-jobs:accept-batch", tickets),
+    acceptJob: (ticket, durable) => ipcRenderer.invoke("file-jobs:accept", ticket, durable),
+    acceptJobs: (tickets, durable) => ipcRenderer.invoke("file-jobs:accept-batch", tickets, durable),
+    acceptedJobIds: (scope, tickets) => ipcRenderer.invoke("file-jobs:accepted", scope, tickets),
+    forgetAcceptedJobs: (scope, tickets) => ipcRenderer.invoke("file-jobs:forget-accepted", scope, tickets),
     async clipboardImage() {
       if (!canPaste || !navigator.clipboard?.read) return null
       canPaste = false

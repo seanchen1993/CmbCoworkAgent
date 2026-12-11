@@ -216,9 +216,9 @@ export class FileAttachmentParserClient {
   }
 }
 
-const clients = new Map<"upload" | "preview", FileAttachmentParserClient>()
+const clients = new Map<"upload" | "submission" | "preview", FileAttachmentParserClient>()
 
-export function getFileAttachmentParserClient(purpose: "upload" | "preview" = "upload"): FileAttachmentParserClient {
+export function getFileAttachmentParserClient(purpose: "upload" | "submission" | "preview" = "upload"): FileAttachmentParserClient {
   let client = clients.get(purpose)
   if (!client) {
     client = new FileAttachmentParserClient(createBundledWorker, FILE_ATTACHMENT_PARSE_TIMEOUT_MS, purpose === "upload")

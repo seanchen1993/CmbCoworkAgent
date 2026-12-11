@@ -43,6 +43,7 @@ export const botDraftContentSchema = z.object({
       z.object({
         filename: z.string().max(512),
         draftJobId: z.string().uuid().optional(),
+        draftJobAttempt: z.number().int().positive().optional(),
         draftWorkspaceJob: z.string().max(32_768).optional(),
         draftJobWorkspace: z.string().max(32_768).optional(),
         previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(MAX_CHAT_IMAGE_REFERENCES).optional(),

@@ -62,12 +62,13 @@ export function queueBotChatDraft(
   queue: Pick<ThreadActions, "addQueuedMessage" | "deleteQueuedMessage">,
   text: string,
   attachments: readonly FileAttachment[],
-  attachmentSubmission?: QueuedMessage["botAttachmentSubmission"]
+  attachmentSubmission?: QueuedMessage["botAttachmentSubmission"],
+  id: string = crypto.randomUUID()
 ): QueuedMessage {
   const now = new Date()
   const inputFileIds = botInputFileIds(attachments)
   const draft: QueuedMessage = {
-    id: crypto.randomUUID(),
+    id,
     text: attachmentSubmission ? text.trim() : text.trim() || attachmentFallbackText(attachments),
     ...(attachmentSubmission ? { botAttachmentSubmission: attachmentSubmission } : {}),
     ...buildAttachmentMessageParts(attachments, true),

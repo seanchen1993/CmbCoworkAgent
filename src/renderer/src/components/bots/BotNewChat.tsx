@@ -50,9 +50,9 @@ export function BotNewChat({
   useLayoutEffect(() => { edit.current = onFiles }, [onFiles])
   useLayoutEffect(() => () => {
     transfer.close()
-    edit.current(current => current.some(file => "kind" in file && file.kind !== "reselect") ?
-      current.map(file => "kind" in file && file.kind !== "reselect" ?
-        { kind: "reselect", name: file.name, size: file.size } : file) : current)
+    const expired = (file: NewChatFile) => "kind" in file && file.kind !== "reselect" && !transfer.isAccepting(file)
+    edit.current(current => current.some(expired) ? current.map(file => expired(file) ?
+      { kind: "reselect", name: file.name, size: file.size } : file) : current)
   }, [transfer])
   const processing = files.some(file => ["waiting", "reading"].includes(transfer.state(file)?.phase ?? ""))
   const blocked = transfer.blocked(files)

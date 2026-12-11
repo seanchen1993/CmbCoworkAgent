@@ -132,7 +132,7 @@ async function createFileJobStorage() {
   const frame = {}
   const sender = { id: 8013, mainFrame: frame, isDestroyed: () => false, on: vi.fn(), once: vi.fn() }
   const window = { webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow
-  const invoke = (key: string, ...args: unknown[]) => handlers.get("file-jobs:" + key)!(
+  const invoke = async (key: string, ...args: unknown[]) => handlers.get("file-jobs:" + key)!(
     { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent, ...args)
   const { registerFileJobs } = await import("../file-jobs")
   registerBotFileHandlers(ipc, () => host, () => window)
@@ -217,6 +217,27 @@ it("binds Bot file jobs to the workspace and removes only the cancelled selectio
   } finally { close(); await host.stop(); database.close() }
 })
 
+it("binds ordinary job confirmations to their project and clears them when the thread is deleted", async () => {
+  const { database, host, invoke, close } = await createFileJobStorage()
+  const threadId = "project-ack-owner"
+  const scope = { kind: "thread", threadId, workspacePath: fixtures.workspace }
+  const metadata = { workspacePath: fixtures.workspace, agentMode: "normal" }
+  try {
+    db.createThread(threadId, metadata)
+    const [ticket] = await invoke("reserve", scope, [{ attachmentId: "note", attempt: 1,
+      source: { kind: "bytes", filename: "note.txt", size: 2 } }], { count: 0, bytes: 0, chars: 0, images: 0 })
+    await invoke("activate", ticket)
+    await invoke("run", ticket, Uint8Array.of(52, 50).buffer)
+    await invoke("accept", ticket, true)
+    expect(await invoke("accepted", scope, [ticket])).toEqual(["note"])
+    await expect(invoke("accepted", { ...scope, workspacePath: null }, [ticket])).rejects.toThrow()
+    db.deleteThread(threadId)
+    expect(db.getDb().exec("SELECT count(*) FROM file_job_handoffs WHERE thread_id=?", [threadId])[0].values).toEqual([[0]])
+    db.createThread(threadId, metadata)
+    expect(await invoke("accepted", scope, [ticket])).toEqual([])
+  } finally { close(); await host.stop(); database.close() }
+})
+
 it("normalizes Bot byte job names before classifying, decoding and retaining private, group and work inputs", async () => {
   const { database, store, host, invoke, close } = await createFileJobStorage()
   try {
@@ -242,7 +263,11 @@ it("normalizes Bot byte job names before classifying, decoding and retaining pri
           source: { kind: "bytes", filename, size: original.byteLength } }], budget)
         await invoke("activate", ticket)
         const attachment = await invoke("run", ticket, Uint8Array.from(original).buffer, maxLength) as FileAttachment
-        await invoke("accept", ticket)
+        await invoke("accept", ticket, true)
+        for (const candidate of scopes)
+          expect(await invoke("accepted", candidate, [ticket])).toEqual(candidate === scope ? [ticket.attachmentId] : [])
+        await invoke("forget-accepted", scope, [ticket])
+        expect(await invoke("accepted", scope, [ticket])).toEqual([])
         const ids = [attachment.botInputId!]
         const [input] = scope.groupId ? store.groupImageInputs(scope.groupId, ids)
           : store.desktopInputFiles(scope.botId, ids, scope.workId)

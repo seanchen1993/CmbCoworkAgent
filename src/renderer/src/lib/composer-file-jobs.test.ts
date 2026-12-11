@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { ComposerFileJobs, fileJobId, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
+import { ComposerFileJobs, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
 import { searchWorkspaceMentionFiles } from "../features/mentions/at-file-mention-index"
 import { workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
 import type { FileInfo } from "../types"
@@ -142,6 +142,90 @@ describe("ordered composer file jobs", () => {
     expect(jobs.hasUnresolved()).toBe(false)
   })
 
+  it.each([[true, true], [true, false], [false, true]])("recovers a cold handoff only with a host receipt (%s) and its restored descriptor (%s)", async (accepted, held) => {
+    const { api } = fixture()
+    const scope = { kind: "bot", botId: "original-member", groupId: "group" } as const
+    const ticket = { attachmentId: "one", attempt: 2, token: "host-proof" }
+    const { FILE_JOB_DRAFT_PREFIX } = await import("./bot-draft-storage")
+    localStorage.setItem(FILE_JOB_DRAFT_PREFIX + "cold", JSON.stringify([{ id: ticket.attachmentId,
+      attempt: ticket.attempt, state: "saving", receiptScope: scope, filename: "one.txt", receiptToken: ticket.token }]))
+    const lookup = vi.fn(async () => accepted ? ["one"] : [])
+    const forget = vi.fn(async () => undefined)
+    Object.assign(api, { acceptedJobIds: lookup, forgetAcceptedJobs: forget })
+    const jobs = ComposerFileJobs.forDraft("cold")
+    const retract = vi.fn()
+    const saved = { filename: "one.txt", filePath: "", content: "x", truncated: false, size: 1, mimeType: "text/plain",
+      draftJobId: ticket.attachmentId, draftJobAttempt: held ? ticket.attempt : ticket.attempt - 1 }
+    jobs.configure({ scope: { ...scope, botId: "new-member" }, key: "cold", holds: proof => holdsFileJob([saved], proof),
+      budget: () => ({ count: 1, bytes: 1, chars: 1, images: 0 }), retract, publish: vi.fn() })
+    expect(jobs.hasUnresolved()).toBe(true)
+    await jobs.recoverHandoffs()
+    expect(lookup).toHaveBeenCalledWith(scope, [ticket])
+    expect(jobs.hasUnresolved()).toBe(!(accepted && held))
+    expect(retract).toHaveBeenCalledTimes(accepted && held ? 0 : 1)
+    expect(forget).toHaveBeenCalledWith(scope, [ticket])
+    expect(api.reserveJobs).not.toHaveBeenCalled()
+  })
+  it.each([true, false])("only opts into a durable receipt when a draft can recover its descriptor (%s)", async durable => {
+    const { api, jobs } = fixture()
+    Object.assign(api, { acceptedJobIds: vi.fn(), forgetAcceptedJobs: vi.fn(async () => undefined) })
+    jobs.configure({ scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" }, key: "current",
+      holds: durable ? () => true : undefined, budget: () => ({ count: 0, bytes: 0, chars: 0, images: 0 }),
+      retract: vi.fn(), publish: vi.fn() })
+    await jobs.add([upload("one.txt")])
+    expect(api.acceptJob).toHaveBeenCalledWith(expect.anything(), durable)
+  })
+  it("keeps receipt proof if local storage becomes unreadable after commit", async () => {
+    const { api, jobs } = fixture()
+    jobs.configure({ scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" }, key: "current",
+      holds: () => true, budget: () => ({ count: 0, bytes: 0, chars: 0, images: 0 }), retract: vi.fn(), publish: vi.fn() })
+    const saved = localStorage
+    const unavailable = () => { throw new Error("storage unavailable") }
+    const forget = vi.fn(async () => undefined)
+    Object.assign(api, { acceptedJobIds: vi.fn(), forgetAcceptedJobs: forget })
+    api.acceptJob.mockImplementationOnce(async () => {
+      vi.stubGlobal("localStorage", { getItem: unavailable, setItem: unavailable, removeItem: unavailable })
+    })
+    await jobs.add([upload("one.txt")])
+    expect(forget).not.toHaveBeenCalled()
+    vi.stubGlobal("localStorage", saved)
+    expect(new ComposerFileJobs("current").snapshot()[0].state).toBe("saving")
+  })
+  it("keeps a committed descriptor after a lost ACK without importing it twice", async () => {
+    const { api, jobs, files } = fixture()
+    const committed = new Set<string>()
+    api.acceptJob.mockImplementation(async ticket => {
+      committed.add(ticket.token)
+      throw new Error("ACK transport closed")
+    })
+    Object.assign(api, { acceptedJobIds: async (_scope: unknown, tickets: FileJobTicket[]) =>
+      tickets.filter(ticket => committed.has(ticket.token)).map(ticket => ticket.attachmentId) })
+    await jobs.add([upload("one.txt")])
+    expect(jobs.snapshot()[0].state).toBe("ready")
+    expect(files()).toHaveLength(1)
+    expect(api.cancelJob).not.toHaveBeenCalled()
+    expect(api.runJob).toHaveBeenCalledTimes(1)
+  })
+  it("leaves a durable recovery marker when a host rejection arrives after the draft unmounts", async () => {
+    const { api, jobs, files } = fixture()
+    const gate = deferred<void>()
+    api.acceptJob.mockImplementation(() => gate.promise)
+    const pending = jobs.add([upload("one.txt")])
+    await vi.waitFor(() => expect(api.acceptJob).toHaveBeenCalled())
+    jobs.dispose()
+    gate.reject(new Error("权限已变更"))
+    await pending
+    expect(files()).toHaveLength(0)
+    const next = ComposerFileJobs.forDraft("current")
+    expect(next.snapshot()[0].state).toBe("saving")
+    const retractSavedDescriptor = vi.fn()
+    next.configure({ scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" }, key: "current",
+      budget: () => ({ count: 1, chars: 2, bytes: 3, images: 0 }), retract: retractSavedDescriptor, publish: vi.fn() })
+    Object.assign(api, { acceptedJobIds: async () => [] })
+    await next.recoverHandoffs()
+    expect(retractSavedDescriptor).toHaveBeenCalledWith(next.snapshot()[0].id)
+    expect(next.snapshot()[0]).toMatchObject({ state: "failed", canRetry: false })
+  })
   it("retracts an unaccepted handoff, blocks send, and requires re-selection of a consumed grant", async () => {
     const { jobs, api, files } = fixture()
     const gate = deferred<void>()

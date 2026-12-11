@@ -2125,7 +2125,7 @@ export class LocalBotHost {
       }
     }
     assertSender?.()
-    if (botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES && files.some(file =>
+    if (!input.displayOnly && botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES && files.some(file =>
       botInputImageCount(file) && !storedBotFigureSizes(file))) {
       const { measureBotDraftImages } = await import("./image-import")
       const lookup = (id: string) => {

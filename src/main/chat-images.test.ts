@@ -82,7 +82,7 @@ vi.mock("./chat-image-worker?nodeWorker", () => ({
     const code = transformSync(readFileSync(file, "utf8"), { loader: "ts", format: "cjs" }).code
     const load = 'require("module").createRequire(' + JSON.stringify(file) + ')'
     const gate = !options.workerData.tempPath && state.decodeGate
-    const pause = gate ? 'Atomics.wait(new Int32Array(require("node:worker_threads").workerData.gate), 0, 0, 15000);' : ""
+    const pause = gate ? 'const latch = new Int32Array(require("node:worker_threads").workerData.gate); if(latch.length > 1) Atomics.store(latch, 1, 1); Atomics.wait(latch, 0, 0, 15000);' : ""
     return new Worker(pause + "(function(require) {" + code + "})(" + load + ")", {
       ...options, workerData: { ...options.workerData, gate }, eval: true
     })
@@ -965,6 +965,45 @@ describe("chat image input", () => {
     await expect(materializeChatImages(threadId, [task], { messageId: task.id })).rejects.toThrow("无法读取")
     const strippedTask = new HumanMessage({ id: task.id, content: "Lost attachment marker" })
     await expect(materializeChatImages(threadId, [strippedTask], { messageId: task.id })).rejects.toThrow("图片消息已改变")
+  })
+
+  it("terminates a blocked legacy upload decoder and admits the next draft without releasing the gate", async () => {
+    const { measureBotDraftImages } = await import("./bots/image-import")
+    const { createHash } = await import("node:crypto")
+    const png = await sharp({ create: { width: 5, height: 3, channels: 3, background: "red" } }).png().toBuffer()
+    const digest = createHash("sha256").update(png).digest("hex")
+    const root = join(directory, ".bot-deliveries", digest)
+    await nativeFs.mkdir(root, { recursive: true })
+    const path = join(root, "legacy.png")
+    await nativeFs.writeFile(path, png)
+    const file = { id: "first", blockHash: "owned", botId: "bot", file: {
+      filename: "legacy.png", mimeType: "image/png", filePath: path, size: png.length
+    }, attachment: { filename: "legacy.png", mimeType: "image/png" } } as import("../shared/bots/input-files").BotInputFile
+    const gate = new SharedArrayBuffer(8)
+    state.decodeGate = gate
+    const controller = new AbortController(), remember = vi.fn()
+    try {
+      const terminated = expect(measureBotDraftImages([file.id], () => file, remember, controller.signal)).rejects.toThrow("cancelled")
+      await vi.waitFor(() => expect(Atomics.load(new Int32Array(gate), 1)).toBe(1), { timeout: 3000 })
+      const queued = new AbortController()
+      const skipped = expect(measureBotDraftImages(["skipped"], () => { throw Error("queued decoder opened") },
+        remember, queued.signal)).rejects.toThrow("dequeued")
+      queued.abort(new Error("dequeued"))
+      await skipped
+      state.decodeGate = undefined
+      const sibling = { ...file, id: "other", botId: "next" }
+      const next = measureBotDraftImages([sibling.id], () => sibling, remember, new AbortController().signal)
+      controller.abort(new Error("cancelled"))
+      await terminated
+      await next
+      expect(remember).toHaveBeenCalledExactlyOnceWith(sibling, [expect.any(Number)])
+      expect(Atomics.load(new Int32Array(gate), 0)).toBe(0)
+    } finally {
+      controller.abort()
+      state.decodeGate = undefined
+      Atomics.store(new Int32Array(gate), 0, 1)
+      Atomics.notify(new Int32Array(gate), 0)
+    }
   })
 
   it("separates grant-free Bot pixels, draft, queue and accepted owners", async () => {

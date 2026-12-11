@@ -56,6 +56,9 @@ describe("frozen Bot attachment delivery", () => {
       for (const id of ids) remember(lookup(id), Array(20).fill(70))
     })
     try {
+      const display = await host.preflightAttachments({ ...input, displayOnly: true })
+      expect(display[0].scope.mode).toBe("text")
+      expect(measure).not.toHaveBeenCalled()
       const recipients = await host.preflightAttachments(input)
       expect(recipients[0].scope.mode).toBe("text")
       expect(measure).toHaveBeenCalledOnce()

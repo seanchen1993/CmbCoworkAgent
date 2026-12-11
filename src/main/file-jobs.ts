@@ -1,9 +1,11 @@
+import { getDb } from "./db"
+import { fileJobReceiptScope, matchFileJobHandoffs, recordFileJobHandoffs, type FileJobReceiptOwner } from "./db/file-job-receipts"
 import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
 import { captureOrdinaryImageDraft, stageOrdinaryDocument } from "./workspace-chat-image"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
-import { FileJobManager, validateFileJobBudget, type PreparedFileJob } from "./file-job-manager"
+import { FileJobManager, missingFigureBytes, validateFileJobBudget, type ObservedFileJobBudget, type PreparedFileJob } from "./file-job-manager"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../shared/file-jobs"
 import { attachmentImages, chatUploadExtensions, isChatImagePath, MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_PICKER_FILES, type FileAttachment, type AttachmentFileSelectionResult } from "../shared/file-attachment"
@@ -16,9 +18,10 @@ type BotScope = Extract<FileJobScope, { kind: "bot" }>
 type Location = { root: string; path: string }
 
 export interface FileJobAdapter {
+  receiptOwner: FileJobReceiptOwner
   assertCurrent(): void
-  draftImages?(ids: string[]): { count: number; bytes: number }
-  measureDraftImages?(ids: string[]): Promise<void>
+  draftImages?(ids: string[]): { count: number; bytes: number; missing?: string[] }
+  measureDraftImages?(ids: string[], signal: AbortSignal): Promise<void>
   workspaceSource(filePath: string): Promise<Location>
   run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number;
     signal: AbortSignal; assertCurrent(): void }): Promise<FileAttachment>
@@ -57,6 +60,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
   const draft = captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, checkWindow)
   const threadId = scope.threadId
   return {
+    receiptOwner: { threadId, workspacePath: draft.root, incarnation: draft.identity },
     assertCurrent: draft.assertCurrent,
     draftImages: ids => ({ count: ids.length, bytes: draftChatImageBytes(threadId, ids) }),
     async workspaceSource(filePath) {
@@ -101,7 +105,7 @@ function validateImageRefs(ids: string[]) {
       Array.from(ids).some(id => !validId(id))) throw new Error("草稿图片引用无效")
 }
 
-function trustedDraftBudget(adapter: FileJobAdapter, budget: FileJobBudget) {
+function trustedDraftBudget(adapter: FileJobAdapter, budget: FileJobBudget): ObservedFileJobBudget {
   validateFileJobBudget(budget)
   if (budget.imageRefs === undefined) {
     // Previous bridges supplied no identity. A normalized figure cannot exceed 2 MiB.
@@ -111,7 +115,17 @@ function trustedDraftBudget(adapter: FileJobAdapter, budget: FileJobBudget) {
   adapter.assertCurrent()
   const sizes = budget.imageRefs.length ? adapter.draftImages?.(budget.imageRefs) : { count: 0, bytes: 0 }
   if (!sizes || sizes.count !== budget.images) throw new Error("草稿图片不完整，请重新选择附件")
-  return { ...budget, imageBytes: sizes.bytes }
+  const missing = sizes.missing
+  if (!missing?.length) return { ...budget, imageBytes: sizes.bytes }
+  return { ...budget, imageBytes: sizes.bytes, [missingFigureBytes]: async signal => {
+    if (!adapter.measureDraftImages) throw new Error("草稿原件尺寸尚未核实")
+    await adapter.measureDraftImages(missing, signal)
+    signal.throwIfAborted()
+    adapter.assertCurrent()
+    const measured = adapter.draftImages!(missing)
+    if (measured.missing?.length) throw new Error("草稿原件尺寸尚未核实")
+    return measured.bytes
+  } }
 }
 
 function fingerprint(file: StableFileHandle) {
@@ -157,15 +171,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   }
   const win = (event: IpcMainInvokeEvent) => assertChatAttachmentWindow(event, getWindow)
 
-  ipc.handle("file-jobs:measure-draft-images", async (event, scope: FileJobScope, ids: string[]) => {
-    win(event)
-    scopeKey(event.sender.id, scope)
-    validateImageRefs(ids)
-    const adapter = captureAdapter(scope, event, () => { win(event) })
-    if (!adapter.measureDraftImages) throw new Error("此草稿不支持测量 Bot 原件")
-    await adapter.measureDraftImages(ids)
-    adapter.assertCurrent()
-  })
   ipc.handle("file-jobs:allow-paste", event => { win(event) })
   ipc.handle("file-jobs:allow-clipboard-bytes", (event, ticket: FileJobTicket, size: number) => {
     win(event)
@@ -248,6 +253,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               !chatUploadExtensions.includes(path.extname(filename).toLowerCase()))) throw new Error("附件格式或大小无效")
         const saved = snap
         tasks.push({ item, size, trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check, rollback: file => adapter.rollback(file),
+          recordHandoff: tickets => recordFileJobHandoffs(getDb(), adapter.receiptOwner.threadId, fileJobReceiptScope(scope, adapter.receiptOwner), tickets),
           async run(input, maxLength, signal) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
             assertCurrent()
@@ -293,10 +299,19 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     return jobs.run(event.sender.id, ticket, bytes, maxLength, existing)
   })
   ipc.handle("file-jobs:cancel", (event, ticket: FileJobTicket) => { win(event); return jobs.cancel(event.sender.id, ticket) })
-  ipc.handle("file-jobs:accept", (event, ticket: FileJobTicket) => { win(event); return jobs.accept(event.sender.id, ticket) })
-  ipc.handle("file-jobs:accept-batch", (event, tickets: FileJobTicket[]) => {
+  ipc.handle("file-jobs:accept", (event, ticket: FileJobTicket, durable?: boolean) => { win(event); return jobs.accept(event.sender.id, ticket, durable === true) })
+  ipc.handle("file-jobs:accept-batch", (event, tickets: FileJobTicket[], durable?: boolean) => {
     win(event)
-    return jobs.acceptJobs(event.sender.id, tickets)
+    return jobs.acceptJobs(event.sender.id, tickets, durable === true)
   })
+  const receipts = (event: IpcMainInvokeEvent, scope: FileJobScope, tickets: FileJobTicket[], forget: boolean) => {
+    win(event)
+    scopeKey(event.sender.id, scope)
+    const adapter = captureAdapter(scope, event, () => { win(event) })
+    adapter.assertCurrent()
+    return matchFileJobHandoffs(getDb(), fileJobReceiptScope(scope, adapter.receiptOwner), tickets, forget)
+  }
+  ipc.handle("file-jobs:accepted", (event, scope, tickets) => receipts(event, scope, tickets, false))
+  ipc.handle("file-jobs:forget-accepted", (event, scope, tickets) => { receipts(event, scope, tickets, true) })
   return () => clearInterval(timer)
 }

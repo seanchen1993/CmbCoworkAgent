@@ -1,3 +1,4 @@
+import { initializeFileJobReceipts } from "./file-job-receipts"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
 import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
@@ -442,6 +443,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   db = opened.database
 
   initializeChatProjectTables(db)
+  initializeFileJobReceipts(db)
 
   // Create tables if they don't exist
   db.run(`
@@ -6764,6 +6766,7 @@ export function deleteThread(threadId: string): void {
     ])
     database.run("DELETE FROM thread_goal_events WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM thread_goals WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM file_job_handoffs WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_messages WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_input_owners WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM turn_file_changes WHERE thread = ?", [threadId])

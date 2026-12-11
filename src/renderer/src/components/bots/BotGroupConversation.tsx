@@ -1,6 +1,6 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { FileJobChip } from "@/components/chat/FileJobChip"
-import { draftFigureBudget, fileJobId, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { draftFigureBudget, fileJobId, holdsFileJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
 import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
@@ -171,7 +171,7 @@ export function BotGroupConversation({
     }
   }, [])
   const draftKey = groupDraftKey(client.hostId, group.id)
-  useEffect(() => useBotGroupDrafts.getState().restore(draftKey), [draftKey])
+
   const inputRef = useRef<BotGroupInputControl>(null)
   const presentedDelivery = useRef<BotAttachmentRecipient[]>(undefined)
   const onDeliveryPresented = useCallback((recipients: BotAttachmentRecipient[] | undefined) => {
@@ -236,6 +236,8 @@ export function BotGroupConversation({
   [client.hostId, attachmentBotId, group.id])
   const jobs = useComposerFileJobs({
     scope: jobScope,
+    deferRecovery: true,
+    holds: ticket => holdsFileJob(useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? [], ticket),
     key: "bot-group:" + draftKey,
     budget: () => {
       const files = useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? []
@@ -261,6 +263,10 @@ export function BotGroupConversation({
       }
     }
   })
+  useEffect(() => {
+    useBotGroupDrafts.getState().restore(draftKey)
+    if (jobScope) void jobs.controller.recoverHandoffs()
+  }, [draftKey, jobScope, jobs.controller])
   const addJobs = async (inputs: ComposerFileInput[]) => {
     if (!inputs.length || useBotGroupDrafts.getState().drafts[draftKey]?.sending) return
     try {
@@ -1140,7 +1146,7 @@ const GroupMessageMarkdown = memo(function GroupMessageMarkdown({
 function useGroupDeliveryCheck(client: BotClient, requestKey: string, recipientError: string | null) {
   return useCallback((allowTextOnly: boolean) => {
     if (recipientError) return Promise.reject(new Error(recipientError))
-    return client.preflightAttachments({ ...JSON.parse(requestKey).request, allowTextOnly })
+    return client.preflightAttachments({ ...JSON.parse(requestKey).request, allowTextOnly, displayOnly: true })
   }, [client, requestKey, recipientError])
 }
 

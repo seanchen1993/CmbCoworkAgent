@@ -62,7 +62,8 @@ const threadSchema = z.object({
 
 const ordinaryImageFile = z.object({
   image: draftImageRef,
-  draftJobId: z.string().uuid().optional(), draftWorkspaceJob: z.string().max(32_768).optional(),
+  draftJobId: z.string().uuid().optional(), draftJobAttempt: z.number().int().positive().optional(),
+  draftWorkspaceJob: z.string().max(32_768).optional(),
   draftJobWorkspace: z.string().max(32_768).optional(),
   previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(1).optional(),
   filename: z.string().min(1).max(512), filePath: z.literal(""), content: z.literal(""),
