@@ -2,7 +2,7 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels,
+import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, labelId, validateNewChatFiles, newChatFileLabels,
   rollbackRecordedNewChatHandoff, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
@@ -230,7 +230,7 @@ describe("new Bot chat attachment handoff", () => {
     const client = { hostId: "local", attachFileBytes } as unknown as BotClient
     const transfer = new BotDraftFileTransfer()
     await expect(transfer.retain(client, "a", "group", [file], existing, () => true))
-      .resolves.toEqual([image])
+      .resolves.toEqual([{ ...image, attachmentId: labelId(file) }])
     expect(attachFileBytes).toHaveBeenCalledWith("a",
       [{ fileName: file.name, bytes: expect.any(ArrayBuffer) }], 0, "group")
     await expect(transfer.retain(client, "a", "group", [new File(["text"], "note.txt")], existing, () => true))
