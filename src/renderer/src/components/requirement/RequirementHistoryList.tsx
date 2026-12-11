@@ -154,6 +154,7 @@ export function RequirementHistoryList({
   onActivate,
   mineOnly,
   systemId,
+  statusFilterKey = "",
   onCreate,
   onOpen,
   onDelete,
@@ -177,6 +178,7 @@ export function RequirementHistoryList({
   onActivate: (requirement: RequirementRecord, page: number) => void
   mineOnly: boolean
   systemId: string | null
+  statusFilterKey?: string
   onCreate: () => void
   onOpen: (requirement: RequirementRecord) => void
   onDelete: (requirement: RequirementRecord) => Promise<void>
@@ -217,7 +219,7 @@ export function RequirementHistoryList({
     }
     return ids
   }, [threads])
-  const filterKey = `${systemId ?? "all"}\u0000${sourceFilter}\u0000${mineOnly}\u0000${query}`
+  const filterKey = `${systemId ?? "all"}\u0000${sourceFilter}\u0000${mineOnly}\u0000${query}\u0000${statusFilterKey}`
   const [pageState, setPageState] = useState({ filterKey, page: initialLocalPage ?? 1 })
   const [toDelete, setToDelete] = useState<RequirementRecord | null>(null)
   const [toOpen, setToOpen] = useState<RequirementRecord | null>(null)
@@ -315,6 +317,18 @@ export function RequirementHistoryList({
                   Boolean(findRequirementDevelopmentAssociation(item.id))
                     ? "in-progress"
                     : "not-started"
+                const standardized = item.origin === "space" || isRequirementGenerated(item)
+                const hasPrototype =
+                  item.origin === "space"
+                    ? Boolean(spaceDesign?.htmlFile?.trim())
+                    : Boolean(item.prdManifest.prd.htmlFile?.trim()) ||
+                      item.prdManifest.functions.some((entry) => Boolean(entry.htmlFile?.trim()))
+                const hasPrototypeDesignSession =
+                  item.origin === "space"
+                    ? Boolean(spaceDesign?.htmlId?.trim())
+                    : Boolean(item.prdManifest.prd.htmlId?.trim()) ||
+                      item.prdManifest.functions.some((entry) => Boolean(entry.htmlId?.trim()))
+                const published = item.origin === "space" || isRequirementPublished(item)
                 const description =
                   item.prdManifest.prd.description ||
                   item.initialDescription ||
@@ -345,12 +359,7 @@ export function RequirementHistoryList({
                       item.workspaceMissing ? setToOpen(item) : onOpen(item)
                     }}
                   >
-                    <div
-                      className={cn(
-                        "flex min-w-0 items-start gap-2",
-                        item.origin !== "space" && "pr-8"
-                      )}
-                    >
+                    <div className="flex min-w-0 items-start gap-2 pr-8">
                       <span
                         className="mt-0.5 inline-flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-md bg-muted/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/60"
                         title={item.system}
@@ -374,15 +383,6 @@ export function RequirementHistoryList({
                       >
                         {item.title}
                       </button>
-                      <SourceTag
-                        label={item.origin === "space" ? "需求空间3.0" : "本地"}
-                        hint={
-                          item.origin === "space"
-                            ? "此需求来自需求空间3.0，可查看需求内容和关联进度。"
-                            : "此需求保存在本地工作目录，可在本机继续编辑和管理。"
-                        }
-                        className={sourceTagClass(item.origin)}
-                      />
                       {item.origin !== "space" && isRequirementPublished(item) ? (
                         <SourceTag
                           label="需求空间3.0"
@@ -469,24 +469,10 @@ export function RequirementHistoryList({
                     </div>
                     <div className="mt-auto flex items-end justify-between gap-2 pt-3">
                       <RequirementStatusTags
-                        standardized={item.origin === "space" ? true : isRequirementGenerated(item)}
-                        hasPrototype={
-                          item.origin === "space"
-                            ? Boolean(spaceDesign?.htmlFile?.trim())
-                            : Boolean(item.prdManifest.prd.htmlFile?.trim()) ||
-                              item.prdManifest.functions.some((entry) =>
-                                Boolean(entry.htmlFile?.trim())
-                              )
-                        }
-                        hasPrototypeDesignSession={
-                          item.origin === "space"
-                            ? Boolean(spaceDesign?.htmlId?.trim())
-                            : Boolean(item.prdManifest.prd.htmlId?.trim()) ||
-                              item.prdManifest.functions.some((entry) =>
-                                Boolean(entry.htmlId?.trim())
-                              )
-                        }
-                        published={item.origin === "space" || isRequirementPublished(item)}
+                        standardized={standardized}
+                        hasPrototype={hasPrototype}
+                        hasPrototypeDesignSession={hasPrototypeDesignSession}
+                        published={published}
                         developmentStatus={developmentStatus}
                       />
                       <div className="ml-auto flex shrink-0 items-center gap-2">

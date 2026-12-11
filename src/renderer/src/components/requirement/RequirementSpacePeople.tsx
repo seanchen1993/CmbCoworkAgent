@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react"
-import { UsersRound } from "lucide-react"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import type { RequirementDetail } from "@/api/leanstar-requirements"
 
 type Person = {
@@ -140,33 +138,7 @@ export function RequirementSpacePeople({
         onPointerEnter={show}
         onPointerLeave={hide}
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="text-xs font-semibold text-foreground">相关用户 · {avatars.length}</div>
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span
-                  tabIndex={0}
-                  aria-label="一键拉群，敬请期待"
-                  className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <button
-                    type="button"
-                    disabled
-                    aria-label="一键拉群"
-                    className="pointer-events-none flex h-7 items-center gap-1 rounded-md bg-muted px-2 text-[11px] text-muted-foreground opacity-60"
-                  >
-                    <UsersRound className="size-3.5" />
-                    一键拉群
-                  </button>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="top" className="z-[90]">
-                敬请期待
-              </TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-        </div>
+        <div className="text-xs font-semibold text-foreground">相关用户 · {avatars.length}</div>
         {primaryPeople.map((person, index) => (
           <PersonRow key={`${person.role}-${person.id}-${index}`} person={person} index={index} />
         ))}

@@ -35,7 +35,7 @@ export function RequirementSpaceTreeSelect({
             onSelect(node.deptCode)
             setOpen(false)
           }}
-          className={`group flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs outline-none transition-colors ${selectedOrgId === node.deptCode ? "bg-primary/10 text-foreground hover:bg-primary/15 focus:bg-primary/15" : "text-foreground hover:bg-muted focus:bg-muted"}`}
+          className={`group flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs outline-none transition-colors ${selectedOrgId === node.deptCode ? "bg-primary/10 text-foreground hover:bg-primary/15 focus-visible:bg-primary/15" : "text-foreground hover:bg-muted focus-visible:bg-muted"}`}
         >
           <span className="flex min-w-0 items-start gap-2">
             <span

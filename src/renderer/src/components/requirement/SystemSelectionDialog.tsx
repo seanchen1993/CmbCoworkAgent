@@ -258,11 +258,11 @@ export function SystemSelectionDialog({
                   <SelectContent className="z-[70]">
                     {domains.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}
                     {domainLoading && <div className="px-2 py-2 text-sm text-muted-foreground">加载中...</div>}
-                    {domainsLoaded && domains.length === 0 && <div className="px-2 py-2 text-sm text-muted-foreground">暂无可选择的业务系统</div>}
+                    {domainsLoaded && domains.length === 0 && <div className="px-2 py-2 text-sm text-muted-foreground">暂无可选择的业务系统，请联系负责人为你新增相关权限。</div>}
                   </SelectContent>
                 </Select>
                 {domainsLoaded && domains.length === 0 && !domainError && (
-                  <p role="status" className="mt-2 text-sm text-muted-foreground">暂无可选择的业务系统，请联系负责人为你开通相关权限。</p>
+                  <p role="status" className="mt-2 text-sm text-muted-foreground">暂无可选择的业务系统，请联系负责人为你新增相关权限。</p>
                 )}
               </div>
               {domain && <div>
@@ -298,7 +298,7 @@ export function SystemSelectionDialog({
                         customSystemName.trim() === system.name && "bg-primary/5 text-primary"
                       )}
                     >
-                      <span className="min-w-0 max-w-[420px] flex-1 truncate font-medium" title={system.name}>{system.name}</span>
+                      <span className="min-w-0 flex-1 truncate font-medium" title={system.name}>{system.name}</span>
                       {customSystemName.trim() === system.name && <Check className="size-4 shrink-0" />}
                     </button>
                   )) : <p className="px-3 py-3 text-sm text-muted-foreground">暂无历史记录</p>}
@@ -344,7 +344,7 @@ export function SystemSelectionDialog({
                     <span
                       title={selectedUnitIds.length ? `${alias.trim() ? `（${alias.trim()}）` : ""}${selectedSystemId}` : undefined}
                       className={cn(
-                        "min-w-0 max-w-[420px] flex-1 truncate",
+                        "min-w-0 flex-1 truncate",
                         selectedUnitIds.length === 0 && "text-muted-foreground"
                       )}
                     >

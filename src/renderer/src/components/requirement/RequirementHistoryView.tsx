@@ -1,14 +1,25 @@
 import { useDeferredValue, useEffect, useMemo, useState } from "react"
-import { Plus, Search } from "lucide-react"
+import { Check, ChevronDown, Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import type { KanbanTroopNode } from "@/api/leanstar-requirements"
 import { RequirementHistoryList } from "./RequirementHistoryList"
 import { RequirementSpaceList } from "./RequirementSpaceList"
 import { RequirementSpaceTreeSelect } from "./RequirementSpaceTreeSelect"
-import type { RequirementRecord, RequirementUser } from "./requirement-data"
+import {
+  isRequirementGenerated,
+  isRequirementPublished,
+  type RequirementRecord,
+  type RequirementUser
+} from "./requirement-data"
+import {
+  findRequirementDevelopmentAssociation,
+  getRequirementDevelopmentMetadata
+} from "@/lib/requirement-development"
+import { useAppStore } from "@/lib/store"
 import { useRequirementStore } from "./requirement-store"
 import { filterRequirements, type RequirementSourceFilter } from "./requirement-history-filter"
 import { REQUIREMENT_SPACE_LIST_QUERY_KEY } from "./requirement-navigation"
@@ -17,6 +28,14 @@ const sourceFilters: Array<{ value: RequirementSourceFilter; label: string }> = 
   { value: "local", label: "本地" },
   { value: "space", label: "需求空间3.0" }
 ]
+const localStatuses = [
+  { value: "standardized", label: "PRD已规范" },
+  { value: "prototype", label: "原型已生成/设计中" },
+  { value: "published", label: "已发布到需求空间" },
+  { value: "development", label: "已进入开发" }
+] as const
+type LocalStatus = (typeof localStatuses)[number]["value"]
+const allLocalStatuses: LocalStatus[] = localStatuses.map(({ value }) => value)
 
 function takeSpaceListQuery(): string {
   const query = window.sessionStorage.getItem(REQUIREMENT_SPACE_LIST_QUERY_KEY) || ""
@@ -100,6 +119,17 @@ export function RequirementHistoryView({
   const [searchInput, setSearchInput] = useState(initialQuery)
   const [query, setQuery] = useState(initialQuery)
   const [localPage, setLocalPage] = useState(initialLocalPage)
+  const [selectedStatuses, setSelectedStatuses] = useState<LocalStatus[]>(allLocalStatuses)
+  const threads = useAppStore((state) => state.threads)
+  const developingRequirementIds = useMemo(
+    () =>
+      new Set(
+        threads
+          .map((thread) => getRequirementDevelopmentMetadata(thread)?.requirementId)
+          .filter(Boolean)
+      ),
+    [threads]
+  )
   const currentUserId = currentUser?.id === "current-user" ? "" : (currentUser?.id ?? "")
   const deferredQuery = useDeferredValue(query)
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
@@ -135,17 +165,42 @@ export function RequirementHistoryView({
     return () => window.removeEventListener("keydown", handleShortcut)
   }, [])
 
-  const visibleRequirements = useMemo(
-    () =>
-      filterRequirements(requirements, {
-        currentUser,
-        mineOnly: sourceFilter === "space" ? false : mineOnly,
-        query: sourceFilter === "space" ? "" : deferredQuery,
-        sourceFilter,
-        systemId: listSystemFilterId
-      }),
-    [requirements, currentUser, mineOnly, deferredQuery, sourceFilter, listSystemFilterId]
-  )
+  const visibleRequirements = useMemo(() => {
+    const filtered = filterRequirements(requirements, {
+      currentUser,
+      mineOnly: sourceFilter === "space" ? false : mineOnly,
+      query: sourceFilter === "space" ? "" : deferredQuery,
+      sourceFilter,
+      systemId: listSystemFilterId
+    })
+    if (sourceFilter !== "local" || selectedStatuses.length === allLocalStatuses.length)
+      return filtered
+    return filtered.filter((item) => {
+      const matches: Record<LocalStatus, boolean> = {
+        standardized: isRequirementGenerated(item),
+        prototype:
+          Boolean(item.prdManifest.prd.htmlFile?.trim() || item.prdManifest.prd.htmlId?.trim()) ||
+          item.prdManifest.functions.some((entry) =>
+            Boolean(entry.htmlFile?.trim() || entry.htmlId?.trim())
+          ),
+        published: isRequirementPublished(item),
+        development:
+          item.developmentThreadIds.length > 0 ||
+          developingRequirementIds.has(item.id) ||
+          Boolean(findRequirementDevelopmentAssociation(item.id))
+      }
+      return selectedStatuses.some((status) => matches[status])
+    })
+  }, [
+    requirements,
+    currentUser,
+    mineOnly,
+    deferredQuery,
+    sourceFilter,
+    listSystemFilterId,
+    selectedStatuses,
+    developingRequirementIds
+  ])
 
   return (
     <TooltipProvider delayDuration={180}>
@@ -184,15 +239,6 @@ export function RequirementHistoryView({
                   )
                 })}
               </div>
-              {sourceFilter === "space" && !spaceOrgLocked && (
-                <RequirementSpaceTreeSelect
-                  namespaces={spaceNamespaces}
-                  organizationTree={spaceOrganizationTree}
-                  selectedOrgId={selectedSpaceOrgId}
-                  loading={requirementSpaceLoading}
-                  onSelect={onSelectSpaceOrgId}
-                />
-              )}
               <div
                 className="flex h-9 items-center rounded-lg bg-background-interactive p-1"
                 aria-label="需求归属筛选"
@@ -251,6 +297,54 @@ export function RequirementHistoryView({
                   </span>
                 )}
               </form>
+              {sourceFilter === "space" && !spaceOrgLocked && (
+                <RequirementSpaceTreeSelect
+                  namespaces={spaceNamespaces}
+                  organizationTree={spaceOrganizationTree}
+                  selectedOrgId={selectedSpaceOrgId}
+                  loading={requirementSpaceLoading}
+                  onSelect={onSelectSpaceOrgId}
+                />
+              )}
+              {sourceFilter === "local" && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-9 gap-2 rounded-lg bg-background-elevated text-xs hover:bg-background-elevated"
+                    >
+                      状态
+                      {selectedStatuses.length === allLocalStatuses.length
+                        ? "：全部"
+                        : `：${selectedStatuses.length}项`}
+                      <ChevronDown className="size-3.5" />
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-52 bg-background-elevated p-1">
+                    {localStatuses.map(({ value, label }) => (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={selectedStatuses.includes(value)}
+                        className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                        onClick={() =>
+                          setSelectedStatuses((current) =>
+                            current.includes(value)
+                              ? current.filter((status) => status !== value)
+                              : [...current, value]
+                          )
+                        }
+                      >
+                        {label}
+                        {selectedStatuses.includes(value) && (
+                          <Check className="size-3.5 shrink-0 text-primary" />
+                        )}
+                      </button>
+                    ))}
+                  </PopoverContent>
+                </Popover>
+              )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
                   <Tooltip>
@@ -310,6 +404,7 @@ export function RequirementHistoryView({
                   onPageSizeChange={onPageSizeChange}
                   mineOnly={mineOnly}
                   systemId={listSystemFilterId}
+                  statusFilterKey={selectedStatuses.join(",")}
                   onCreate={onNew}
                   onOpen={onOpenRequirement}
                   onDelete={onDeleteRequirement}
