@@ -43,7 +43,8 @@ parentPort.on("message", (request: FileAttachmentParserWorkerRequest) => {
         request.source.bytes,
         request.maxLength,
         request.includeImageBytes,
-        request.source.allowHtmlSource
+        request.source.allowHtmlSource,
+        () => throwIfCancelled(cancellation)
       )
       throwIfCancelled(cancellation)
       if (!isBoundedParseResponse(attachment)) {
@@ -54,7 +55,7 @@ parentPort.on("message", (request: FileAttachmentParserWorkerRequest) => {
         requestId: request.requestId,
         ok: true,
         attachment
-      } satisfies FileAttachmentParserWorkerResponse)
+      } satisfies FileAttachmentParserWorkerResponse, (attachment.documentImages ?? []).map(image => image.bytes))
     } catch (error) {
       const serialized = serializeError(error)
       if (Atomics.load(cancellation, 0) !== 0) serialized.code = FILE_ATTACHMENT_PARSE_CANCELLED

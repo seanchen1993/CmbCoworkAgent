@@ -36,6 +36,8 @@ import {
 import type { AtFileSuggestion } from "@/features/mentions/useAtFileMentions"
 import { BotAvatar } from "./BotAvatar"
 import { BotMentionLabel } from "./BotMentionLabel"
+import { readComposerPaste, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { toast } from "sonner"
 
 export interface BotGroupInputControl {
   focus(): void
@@ -78,6 +80,8 @@ interface InputProps<M extends Mention> {
   onLayout?(multiline: boolean, hasText: boolean): void
   onCancelReply(): boolean
   onPasteFiles(files: File[]): void
+  onPasteInputs?(inputs: ComposerFileInput[]): void
+  onPasteError?(message: string): void
 }
 interface PrivateInputOptions {
   groups: readonly (Pick<BotGroupTarget, "id" | "name"> & Partial<BotGroupTarget>)[]
@@ -92,7 +96,7 @@ interface PrivateInputOptions {
 /** Same editor and native history in both conversations; no second send or draft store. */
 function BotMentionInput<M extends Mention>({
   text, mentions, members, placeholder = "发消息，或 @ 提及 Bot…", inputRef,
-  onEdit, onLayout, onCancelReply, onPasteFiles, privateChat
+  onEdit, onLayout, onCancelReply, onPasteFiles, onPasteInputs, onPasteError, privateChat
 }: InputProps<M> & { privateChat?: PrivateInputOptions }) {
   const content = (value: string, selected: M[]) => privateChat
     ? privateEditorContent(value, selected as BotMessageMention[])
@@ -106,8 +110,8 @@ function BotMentionInput<M extends Mention>({
   const [dismissed, setDismissed] = useState<string | null>(null)
   const [selected, setSelected] = useState(0)
   const selectedRef = useRef<HTMLButtonElement | null>(null)
-  const current = useRef({ onEdit, onLayout, onCancelReply, onPasteFiles, privateChat, draft })
-  current.current = { onEdit, onLayout, onCancelReply, onPasteFiles, privateChat, draft }
+  const current = useRef({ onEdit, onLayout, onCancelReply, onPasteFiles, onPasteInputs, onPasteError, privateChat, draft })
+  current.current = { onEdit, onLayout, onCancelReply, onPasteFiles, onPasteInputs, onPasteError, privateChat, draft }
   const measureLayout = useRef<() => void>(() => {})
   const actions = useRef<{ key(view: EditorView, event: KeyboardEvent): boolean }>({
     key: () => false
@@ -126,7 +130,17 @@ function BotMentionInput<M extends Mention>({
         "aria-multiline": "true"
       },
       handleKeyDown: (view, event) => actions.current.key(view, event),
-      handlePaste: (view, event) => pasteBotEditorFiles(view, event, current.current.onPasteFiles),
+      handlePaste: (view, event) => {
+        const { onPasteInputs, onPasteError } = current.current
+        if (!onPasteInputs || !event.clipboardData) return pasteBotEditorFiles(view, event, current.current.onPasteFiles)
+        const paste = readComposerPaste(event.clipboardData, event.isTrusted, true)
+        if (!paste.handled) return false
+        event.preventDefault()
+        if (paste.text) view.pasteText(paste.text)
+        void paste.inputs.then(onPasteInputs).catch(cause => (onPasteError ?? toast.error)(
+          cause instanceof Error ? cause.message : "剪贴板图片无法读取，请重新粘贴"))
+        return true
+      },
       handleDrop: (_view, event) => {
         // File drops bubble to the existing composer attachment handler.
         return Boolean(event.dataTransfer?.files.length)

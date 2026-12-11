@@ -1,54 +1,96 @@
 import { extname } from "node:path"
-import { chatImageExtensions, MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
+import {
+  chatImageExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_BYTES
+} from "../shared/file-attachment"
 
-let decoding = 0
+class ImageDecodeSlots {
+  private running = 0
+  private reservedBytes = 0
+  private readonly waiting: (() => void)[] = []
+
+  constructor(private readonly capacity: number) {}
+
+  async run<T>(size: number, wait: boolean, signal: AbortSignal | undefined,
+    decode: () => Promise<T>): Promise<T> {
+    signal?.throwIfAborted()
+    if (this.running >= this.capacity && !wait ||
+        this.running + this.waiting.length >= MAX_ATTACHMENT_PICKER_FILES ||
+        this.reservedBytes + size > MAX_ATTACHMENT_TOTAL_BYTES)
+      throw new Error("其他图片正在处理，请稍后重试")
+    this.reservedBytes += size
+    try {
+      if (this.running < this.capacity) this.running++
+      else await new Promise<void>((resolve, reject) => {
+        const grant = () => {
+          signal?.removeEventListener("abort", abort)
+          this.running++
+          resolve()
+        }
+        const abort = () => {
+          this.waiting.splice(this.waiting.indexOf(grant), 1)
+          reject(signal?.reason)
+        }
+        this.waiting.push(grant)
+        signal?.addEventListener("abort", abort, { once: true })
+      })
+      try {
+        signal?.throwIfAborted()
+        return await decode()
+      } finally {
+        this.running--
+        this.waiting.shift()?.()
+      }
+    } finally {
+      this.reservedBytes -= size
+    }
+  }
+}
+
+const sendSlots = new ImageDecodeSlots(3)
+const previewSlots = new ImageDecodeSlots(2)
+type Preview = { thumbnail: boolean; maxBytes: number }
 
 /** Decode and normalize in the image worker. A validation-only call publishes no asset. */
-export async function decodeChatImage(name: string, bytes: ArrayBuffer, tempPath?: string) {
-  if (decoding >= 3) throw new Error("其他图片正在处理，请稍后重试")
-  decoding++
-  try {
-    return await runImageWorker(name, bytes, tempPath)
-  } finally {
-    decoding--
-  }
+export function decodeChatImage(name: string, bytes: ArrayBuffer, tempPath?: string, signal?: AbortSignal) {
+  return decode(name, bytes, signal, tempPath)
 }
 
-/** Decode and normalize a picker-selected image for inline preview/request without staging a chat thread file. */
-export async function decodeInlineChatImage(name: string, bytes: ArrayBuffer) {
-  if (decoding >= 3) throw new Error("其他图片正在处理，请稍后重试")
-  decoding++
-  try {
-    return await runImageWorker(name, bytes, undefined, true)
-  } finally {
-    decoding--
-  }
+export function decodeInlineChatImage(name: string, bytes: ArrayBuffer, signal?: AbortSignal) {
+  return decode(name, bytes, signal, undefined, true)
 }
 
-/** The Bot preview queue bounds the entire read, including this worker, separately from sends. */
-export function decodePreviewImage(name: string, bytes: ArrayBuffer, preview?: { thumbnail: boolean; maxBytes: number }) {
-  return runImageWorker(name, bytes, undefined, true, preview)
+/** History decoding cannot consume an upload slot. */
+export function decodePreviewImage(name: string, bytes: ArrayBuffer, preview?: Preview, signal?: AbortSignal) {
+  return decode(name, bytes, signal, undefined, true, preview, true)
 }
 
-async function runImageWorker(name: string, bytes: ArrayBuffer, tempPath?: string, includeData = false,
-  preview?: { thumbnail: boolean; maxBytes: number }) {
+async function decode(name: string, bytes: ArrayBuffer, signal?: AbortSignal, tempPath?: string,
+  includeData = false, preview?: Preview, history = false) {
   const extension = extname(name).toLowerCase()
   if (!chatImageExtensions.includes(extension) || !bytes.byteLength || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
     throw new Error("图片格式或大小超限")
-  const { default: launch } = await import("./chat-image-worker?nodeWorker")
-  const worker = launch({
-    workerData: { bytes, extension, tempPath, includeData, preview }, transferList: [bytes],
-    resourceLimits: { maxOldGenerationSizeMb: 128 }
-  })
-  const timer = setTimeout(() => void worker.terminate(), 15_000)
-  try {
-    return await new Promise<{ width: number; height: number; normalizedBytes: number; data?: Uint8Array }>((resolve, reject) => {
-      worker.once("error", reject)
-      worker.once("exit", () => reject(new Error("图片解析任务已结束或超时")))
-      worker.once("message", value => value.error ? reject(new Error(value.error)) : resolve(value))
+  const slots = history ? previewSlots : sendSlots
+  return slots.run(bytes.byteLength, history || !!signal, signal, async () => {
+    const { default: launch } = await import("./chat-image-worker?nodeWorker")
+    signal?.throwIfAborted()
+    const worker = launch({
+      workerData: { bytes, extension, tempPath, includeData, preview }, transferList: [bytes],
+      resourceLimits: { maxOldGenerationSizeMb: 128 }
     })
-  } finally {
-    clearTimeout(timer)
-    await worker.terminate()
-  }
+    const result = Promise.withResolvers<{ width: number; height: number; normalizedBytes: number; data?: Uint8Array }>()
+    const abort = () => result.reject(signal?.reason)
+    signal?.addEventListener("abort", abort, { once: true })
+    const timer = setTimeout(() => result.reject(new Error("图片解析超时")), 15_000)
+    try {
+      worker.once("error", result.reject)
+      worker.once("exit", () => result.reject(new Error("图片解析任务已结束")))
+      worker.once("message", value => value.error ? result.reject(new Error(value.error)) : result.resolve(value))
+      return await result.promise
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", abort)
+      // The staging owner may remove the temporary file as soon as this promise settles.
+      await worker.terminate()
+    }
+  })
 }

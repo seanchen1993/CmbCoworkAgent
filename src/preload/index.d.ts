@@ -1899,7 +1899,7 @@ interface CustomAPI {
     uploadCustomFolder: () => Promise<{ success: boolean; pet?: PetManifest; error?: string }>
     deleteCustom: (directoryId: string) => Promise<{ success: boolean; error?: string }>
   }
-  file: {
+  file: import("../shared/file-jobs").FileJobsApi & {
     readDraftChatImage: (request: DraftChatImageRequest) => Promise<string>
     previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
     preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => Promise<import("../shared/ordinary-attachment-delivery").AttachmentPreflightResult>
@@ -1924,7 +1924,7 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
-    select: () => Promise<AttachmentFileSelectionResult>
+    select: (scope?: import("../shared/file-jobs").FileJobScope) => Promise<AttachmentFileSelectionResult>
     selectDirectory: (options?: {
       title?: string
     }) => Promise<{ canceled: boolean; filePaths: string[] }>

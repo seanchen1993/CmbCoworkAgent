@@ -530,6 +530,9 @@ export function BotConversation({
         const admission = task.origin.kind === "user" ? task.origin.imageAdmission ?? "" : ""
         return `${task.id}:${task.updatedAt}:${task.state}:${admission}`
       }).join("|"),
+      ...(client.hostId === "local" && !work?.source ? {
+        fileJobScope: { kind: "bot" as const, botId: bot.id, threadId, ...(work ? { workId: work.id } : {}) }
+      } : {}),
       attachFiles: (maxFiles, maxChars) => client.attachFiles(bot.id, maxFiles, maxChars),
       attachFileBytes: (files, maxChars) => client.attachFileBytes(bot.id, files, maxChars),
       ...(client.previewFigures ? { readAttachmentImages } : {}),

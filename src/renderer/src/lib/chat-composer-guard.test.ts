@@ -605,7 +605,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     managedTurn: undefined,
     managedTurnRef: { current: undefined },
     attachments: [],
-    ordinaryUploadPending: { current: null },
+    fileJobs: { hasUnresolved: () => false },
     uploadDraft: {},
     restoredBotDraft: null,
     restoredBotDraftError: null,

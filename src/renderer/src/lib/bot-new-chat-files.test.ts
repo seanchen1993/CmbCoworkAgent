@@ -2,7 +2,8 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles } from "./bot-new-chat-files"
+import { BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels } from "./bot-new-chat-files"
+import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
 const retained = (name: string): FileAttachment => ({
   filename: name,
@@ -14,6 +15,58 @@ const retained = (name: string): FileAttachment => ({
 })
 
 describe("new Bot chat attachment handoff", () => {
+  it("restores only labels until the user reselects files for a new recipient", async () => {
+    const values = new Map<string,string>()
+    vi.stubGlobal("localStorage", { getItem: (k: string) => values.get(k), setItem: (k: string,v: string) => values.set(k,v),
+      removeItem: (k: string) => values.delete(k) })
+    try {
+      newChatFileLabels("local", [{ kind: "clipboard", name: "p.png", size: 1, token: "private-token" }])
+      expect([...values.values()].join("")).not.toContain("private-token")
+      const files = newChatFileLabels("local")
+      expect(files).toEqual([{ kind: "reselect", name: "p.png", size: 1 }])
+      await expect(new BotDraftFileTransfer().retain({ hostId: "local" } as BotClient, "b", undefined, files, [], () => true))
+        .rejects.toThrow("重新选择")
+      newChatFileLabels("local", [])
+      expect(newChatFileLabels("local")).toEqual([])
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it("reserves a new chat batch before reading, shows a later file first and cancels a single slow file", async () => {
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    const slow = new File(["1"], "first.txt"), fast = new File(["2"], "second.txt")
+    const files = [slow, fast]
+    const readSlow = vi.spyOn(slow, "arrayBuffer")
+    const tickets: FileJobTicket[] = []
+    const api = {
+      reserveJobs: vi.fn((_scope, items: FileJobItem[]) => items.map((item, i) => {
+        const ticket = { attachmentId: item.attachmentId, attempt: item.attempt, token: String(i) + "-" + item.attempt }
+        tickets.push(ticket)
+        return ticket
+      })),
+      activateJob: vi.fn((ticket: FileJobTicket) => ticket.token === "0-1" ? waiting : Promise.resolve()),
+      runJob: vi.fn(async (ticket: FileJobTicket) => retained(ticket.token === "1-1" ? fast.name : slow.name)),
+      cancelJob: vi.fn(async () => {}), acceptJob: vi.fn(async () => {})
+    }
+    vi.stubGlobal("window", { api: { file: api } })
+    try {
+      const transfer = new BotDraftFileTransfer(), client = { hostId: "local" } as BotClient
+      const first = transfer.retain(client, "bot", "group", files, [], () => true)
+      await vi.waitFor(() => expect(transfer.state(fast)?.phase).toBe("ready"))
+      expect(api.reserveJobs).toHaveBeenCalledTimes(1)
+      expect(readSlow).not.toHaveBeenCalled()
+      transfer.cancel(slow)
+      release()
+      await expect(first).rejects.toThrow("取消")
+      expect(api.cancelJob).toHaveBeenCalledWith(tickets[0])
+      expect(await transfer.retain(client, "bot", "group", files, [], () => true)).toMatchObject([
+        { filename: slow.name }, { filename: fast.name }])
+      expect(api.runJob).toHaveBeenCalledTimes(2)
+      expect(api.acceptJob).not.toHaveBeenCalled()
+      await transfer.accept()
+      expect(api.acceptJob).toHaveBeenCalledTimes(2)
+    } finally { release(); vi.unstubAllGlobals() }
+  })
   it("reviews the visual filename accepted by the Host and sends plain text directly", () => {
     const file = (name: string) => new File(["input"], name)
     expect(isNewChatVisualFile(file("report.DOCX. "))).toBe(true)

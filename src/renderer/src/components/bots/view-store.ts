@@ -2,14 +2,14 @@ import { create } from "zustand"
 import { persist } from "zustand/middleware"
 import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
 import type { BotChatRecipient } from "@/lib/bot-chat-recipients"
-import { BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
+import { BotDraftFileTransfer, newChatFileLabels } from "@/lib/bot-new-chat-files"
 
-/** Unsubmitted composer state is renderer-session only: File bytes are never serialized. */
-export function createBotNewChatDraft() {
+/** The renderer keeps live Files; a fresh process restores only labels requiring reselection. */
+export function createBotNewChatDraft(hostId?: string) {
   return {
     recipients: [] as BotChatRecipient[],
     text: "",
-    files: [] as File[],
+    files: hostId ? newChatFileLabels(hostId) : [],
     busy: false,
     transfer: { current: new BotDraftFileTransfer() },
     attempt: { current: 0 },

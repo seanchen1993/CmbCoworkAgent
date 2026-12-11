@@ -1,0 +1,324 @@
+import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
+import type { FileAttachment } from "../../../shared/file-attachment"
+import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
+  attachmentSourceBudgetError, chatUploadExtensions } from "../../../shared/file-attachment"
+import type { FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
+import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
+
+type ClipboardImage = { filename: string; token: string; size: number }
+export type ComposerFileInput = { kind: "file"; file: File } |
+  { kind: "clipboard-request"; metadata: Promise<ClipboardImage | null> } |
+  { kind: "clipboard"; filename: string; token: string; size: number } |
+  { kind: "selected"; filePath: string; grant: string } | { kind: "workspace"; filePath: string }
+type Budget = { count: number; bytes: number; chars: number; images: number; imageBytes?: number }
+type JobState = "waiting" | "reading" | "ready" | "failed" | "cancelled"
+export interface ComposerFileRow {
+  id: string
+  filename: string
+  state: JobState
+  attempt: number
+  error?: string
+  canRetry?: boolean
+}
+type TaggedFile = FileAttachment & { draftJobId?: string; draftWorkspaceJob?: string; draftJobWorkspace?: string }
+export function fileJobId(file: FileAttachment) { return (file as TaggedFile).draftJobId }
+interface JobOptions {
+  scope: FileJobScope | null
+  key: string
+  budget(): Budget
+  workspacePath?: string | null
+  retract(id: string): void
+  publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void
+  validate?(file: FileAttachment): void
+}
+const pendingMessage = "读取尚未完成，请重新选择原文件。"
+
+function inputName(input: ComposerFileInput) {
+  if (input.kind === "clipboard-request") return "剪贴板图片"
+  if (input.kind === "clipboard") return input.filename
+  return input.kind === "file" ? input.file.name : input.filePath.split(/[\\/]/).pop() || input.filePath
+}
+function forgetPaste(inputs: readonly ComposerFileInput[]) {
+  for (const input of inputs) {
+    if (input.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    if (input.kind === "clipboard-request") void input.metadata.then(image => {
+      if (image) window.api.file.forgetClipboardImage(image.token)
+    }).catch(() => undefined)
+  }
+}
+function source(input: ComposerFileInput): FileJobItem["source"] {
+  if (input.kind === "clipboard-request") throw new Error("尚未取得粘贴图片")
+  if (input.kind === "file") return { kind: "bytes", filename: input.file.name, size: input.file.size }
+  if (input.kind === "clipboard") return { kind: "bytes", filename: input.filename, size: input.size }
+  return input
+}
+
+/** Only file labels and relative row order survive restart. Bytes, paths and tickets never do. */
+function restoreRows(key: string): ComposerFileRow[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FILE_JOB_DRAFT_PREFIX + key) ?? "[]")
+    if (!Array.isArray(saved) || saved.length > MAX_ATTACHMENT_PICKER_FILES) return []
+    return saved.filter(row => typeof row.id === "string" && typeof row.filename === "string" &&
+      Number.isSafeInteger(row.attempt)).map(row => ({
+        id: row.id, filename: row.filename, attempt: row.attempt,
+        state: row.state === "ready" ? "ready" : "failed", error: row.state === "ready" ? undefined : pendingMessage
+      }))
+  } catch { return [] }
+}
+
+export function hasPendingComposerFileJobs(key: string) {
+  return restoreRows(key).some(row => row.state !== "ready")
+}
+
+export function orderedComposerFileRows(files: readonly FileAttachment[], rows: readonly ComposerFileRow[], transferring = false):
+  Array<{ file: FileAttachment; index: number } | { job: ComposerFileRow }> {
+  const byId = new Map(files.map((file, index) => [(file as TaggedFile).draftJobId, { file, index }]))
+  const ids = new Set(rows.map(row => row.id))
+  const ordered: Array<{ file: FileAttachment; index: number } | { job: ComposerFileRow }> =
+    files.map((file, index) => ({ file, index })).filter(({ file }) => !ids.has((file as TaggedFile).draftJobId ?? ""))
+  for (const row of rows) {
+    const ready = byId.get(row.id)
+    if (ready && (row.state === "ready" || transferring)) ordered.push(ready)
+    else if (row.state !== "ready") ordered.push({ job: row })
+  }
+  return ordered
+}
+
+export class ComposerFileJobs {
+  private rows: ComposerFileRow[]
+  private readonly listeners = new Set<() => void>()
+  private readonly inputs = new Map<string, ComposerFileInput>()
+  private readonly tickets = new Map<string, FileJobTicket>()
+  private readonly transfers = new Map<string, () => void>()
+  private readonly reservations = new Map<string, Promise<void>>()
+  private live = true
+  private bound?: JobOptions
+  configure(options: JobOptions) { this.bound = options }
+  private options() { if (!this.bound) throw new Error("草稿尚未就绪"); return this.bound }
+  constructor(private readonly key: string) {
+    this.rows = restoreRows(key)
+  }
+  subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn) } }
+  snapshot = () => this.rows
+  hasUnresolved = () => this.rows.some(row => row.state !== "ready")
+  private update(rows: ComposerFileRow[], persist = true) {
+    this.rows = rows
+    try {
+      if (persist && this.hasUnresolved()) localStorage.setItem(FILE_JOB_DRAFT_PREFIX + this.key,
+        JSON.stringify(rows.map(({ id, filename, state, attempt }) => ({ id, filename, state, attempt }))))
+      else localStorage.removeItem(FILE_JOB_DRAFT_PREFIX + this.key)
+    } catch { /* A disabled browser store still permits the current draft. */ }
+    for (const fn of this.listeners) fn()
+  }
+  private patch(id: string, change: Partial<ComposerFileRow>) {
+    this.update(this.rows.map(row => row.id === id ? { ...row, ...change } : row))
+  }
+  private current(id: string, attempt: number) {
+    return this.live && this.rows.some(row => row.id === id && row.attempt === attempt &&
+      (row.state === "waiting" || row.state === "reading"))
+  }
+  private release(id: string) {
+    const retract = this.transfers.get(id)
+    if (retract) retract()
+    else if (this.rows.some(row => row.id === id && row.state !== "ready")) this.bound?.retract(id)
+    this.transfers.delete(id)
+    const ticket = this.tickets.get(id)
+    this.tickets.delete(id)
+    if (ticket) {
+      const old = this.reservations.get(id)
+      const released = Promise.all([old, window.api.file.cancelJob(ticket).catch(() => undefined)]).then(() => {})
+      this.reservations.set(id, released)
+      void released.then(() => { if (this.reservations.get(id) === released) this.reservations.delete(id) })
+    }
+  }
+  mount() { this.live = true }
+  dispose() {
+    this.live = false
+    for (const id of this.tickets.keys()) this.release(id)
+    for (const input of this.inputs.values()) if (input.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    this.inputs.clear()
+    if (this.hasUnresolved()) this.update(this.rows.map(row => row.state === "ready" ? row :
+      { ...row, state: "failed", error: pendingMessage, canRetry: false }), restoreRows(this.key).length > 0)
+  }
+  cancel = (id: string) => {
+    this.release(id)
+    const input = this.inputs.get(id)
+    const canRetry = input?.kind === "file" || input?.kind === "workspace"
+    if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    if (!canRetry) this.inputs.delete(id)
+    this.patch(id, { state: "cancelled", error: "已取消", canRetry })
+  }
+  remove = (id: string) => {
+    this.release(id)
+    const input = this.inputs.get(id)
+    if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    this.inputs.delete(id)
+    this.update(this.rows.filter(row => row.id !== id))
+  }
+  retry = async (id: string) => {
+    const input = this.inputs.get(id)
+    if (input) await this.reselect(id, input)
+  }
+  reselect = async (id: string, input: ComposerFileInput) => {
+    const row = this.rows.find(row => row.id === id)
+    if (!row || !this.live || !["failed", "cancelled"].includes(row.state)) return
+    this.release(id)
+    const next: ComposerFileRow = { id, state: "waiting", attempt: row.attempt + 1, filename: inputName(input) }
+    this.inputs.set(id, input)
+    this.patch(id, next)
+    await this.start([next])
+  }
+  add = async (inputs: ComposerFileInput[]) => {
+    if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
+    const budget = this.options().budget()
+    const pending = this.rows.filter(row => row.state !== "ready")
+    if (inputs.length + budget.count + pending.length > MAX_ATTACHMENT_PICKER_FILES) {
+      forgetPaste(inputs)
+      throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`)
+    }
+    const bytes = inputs.flatMap((input): { size: number }[] => input.kind === "file" ? [input.file] : input.kind === "clipboard" ? [input] : [])
+    const error = attachmentSourceBudgetError(bytes, budget.bytes)
+    if (error || bytes.some(file => file.size > MAX_ATTACHMENT_FILE_BYTES)) {
+      forgetPaste(inputs)
+      throw new Error(error ?? "单文件不超过 5MB")
+    }
+    // Earlier ready entries are already in the draft in selection order.
+    const retained = pending.length ? this.rows : []
+    const rows = inputs.map(input => {
+      const id = crypto.randomUUID()
+      this.inputs.set(id, input)
+      return { id, filename: inputName(input), attempt: 1, state: "waiting" as const }
+    })
+    this.update([...retained, ...rows])
+    await this.start(rows)
+    return rows.map(row => row.id)
+  }
+  private async start(rows: ComposerFileRow[]) {
+    const { scope, budget } = this.options()
+    if (!scope) return
+    const reservable: ComposerFileRow[] = []
+    for (const row of rows) {
+      const input = this.inputs.get(row.id)
+      if (input?.kind === "clipboard-request") {
+        try {
+          const image = await input.metadata
+          if (!this.current(row.id, row.attempt)) {
+            if (image) window.api.file.forgetClipboardImage(image.token)
+            continue
+          }
+          if (!image) { this.remove(row.id); continue }
+          this.inputs.set(row.id, { kind: "clipboard", ...image })
+          this.patch(row.id, { filename: image.filename })
+        } catch (e) {
+          if (this.current(row.id, row.attempt)) this.fail(row.id, e)
+          continue
+        }
+      }
+      if (this.current(row.id, row.attempt)) reservable.push(row)
+    }
+    if (!reservable.length) return
+    // A cancelled reservation may still be stat'ing a selected original. Wait for
+    // its ticket to be returned and revoked only when retrying that same row.
+    const prior = reservable.flatMap(row => this.reservations.get(row.id) ?? [])
+    let releaseReservation!: () => void
+    const reserved = new Promise<void>(resolve => { releaseReservation = resolve })
+    for (const row of reservable) this.reservations.set(row.id, reserved)
+    const running: Promise<void>[] = []
+    try {
+      if (prior.length) await Promise.all(prior)
+      const current = reservable.filter(row => this.current(row.id, row.attempt))
+      if (!current.length) return
+      const tickets = await window.api.file.reserveJobs(scope, current.map(row => ({
+        attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
+      })), budget())
+      await Promise.all(tickets.map(async ticket => {
+        if (this.current(ticket.attachmentId, ticket.attempt)) running.push(this.run(ticket))
+        else await window.api.file.cancelJob(ticket).catch(() => undefined)
+      }))
+    } catch (e) {
+      for (const row of reservable) if (this.current(row.id, row.attempt)) this.fail(row.id, e)
+    } finally {
+      releaseReservation()
+      for (const row of reservable)
+        if (this.reservations.get(row.id) === reserved) this.reservations.delete(row.id)
+    }
+    await Promise.all(running)
+  }
+  private fail(id: string, error: unknown) {
+    const input = this.inputs.get(id)
+    if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    const canRetry = input?.kind === "file" || input?.kind === "workspace"
+    if (!canRetry) this.inputs.delete(id)
+    this.patch(id, { state: "failed", error: error instanceof Error ? error.message : "文件解析失败", canRetry })
+  }
+  private async run(ticket: FileJobTicket) {
+    const { attachmentId: id, attempt } = ticket
+    const api = window.api.file
+    if (!this.current(id, attempt)) { await api.cancelJob(ticket).catch(() => undefined); return }
+    this.tickets.set(id, ticket)
+    try {
+      await api.activateJob(ticket)
+      if (!this.current(id, attempt)) return
+      this.patch(id, { state: "reading" })
+      const input = this.inputs.get(id)!
+      const bytes = input.kind === "file" ? await input.file.arrayBuffer() :
+        input.kind === "clipboard" ? await api.readClipboardImage(input.token, ticket) : undefined
+      if (!this.current(id, attempt)) return
+      const maxLength = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - this.options().budget().chars)
+      const result = await api.runJob(ticket, bytes, maxLength)
+      if (!this.current(id, attempt)) return
+      this.options().validate?.(result)
+      const { workspacePath, publish, retract } = this.options()
+      const tagged: TaggedFile = { ...result, draftJobId: id }
+      if (workspacePath && input.kind === "workspace") {
+        tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
+        tagged.draftJobWorkspace = workspacePath
+      }
+      this.transfers.set(id, () => retract(id))
+      publish(tagged, files => {
+        const ordered = orderedComposerFileRows([...files, tagged], this.rows, true)
+        return ordered.flatMap(row => "file" in row ? [row.file] : [])
+      })
+      await api.acceptJob(ticket)
+      if (!this.current(id, attempt)) return
+      this.transfers.delete(id)
+      this.tickets.delete(id)
+      this.inputs.delete(id)
+      this.patch(id, { state: "ready", error: undefined, canRetry: false })
+    } catch (e) {
+      if (this.current(id, attempt)) {
+        this.release(id)
+        this.fail(id, e)
+      }
+    }
+  }
+}
+
+export function useComposerFileJobs(options: JobOptions) {
+  const key = options.key
+  const controller = useMemo(() => new ComposerFileJobs(key), [key])
+  useLayoutEffect(() => { controller.configure(options) })
+  useLayoutEffect(() => { controller.mount(); return () => controller.dispose() }, [controller])
+  const rows = useSyncExternalStore(controller.subscribe, controller.snapshot, controller.snapshot)
+  return { controller, rows, blocked: controller.hasUnresolved(), hasUnresolved: controller.hasUnresolved,
+    add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, reselect: controller.reselect }
+}
+
+export function readComposerPaste(data: DataTransfer, trusted: boolean, allowAllFiles = false) {
+  const text = data.getData("text/plain")
+  const list = Array.from(data.files ?? [])
+  const supported = (file: File) => allowAllFiles || chatUploadExtensions.some(ext => file.name.toLowerCase().endsWith(ext))
+  const listed = list.filter(supported)
+  const itemFiles = listed.length ? [] : Array.from(data.items ?? []).flatMap(item => {
+    if (item.kind !== "file") return []
+    const file = item.getAsFile()
+    return file && supported(file) ? [file] : []
+  })
+  const files = listed.length ? listed : itemFiles
+  if (files.length) return { handled: true, inputs: Promise.resolve(files.map(file => ({ kind: "file" as const, file }))), text }
+  const types = Array.from(data.types ?? [])
+  const bitmap = trusted && (types.some(type => /^image\//i.test(type)) || (!text && !types.length))
+  const inputs: ComposerFileInput[] = bitmap ? [{ kind: "clipboard-request", metadata: window.api.file.clipboardImage() }] :
+    list.map(file => ({ kind: "file", file }))
+  return { handled: inputs.length > 0, inputs: Promise.resolve(inputs), text }
+}

@@ -2,6 +2,8 @@ import { BotImageImportBatch, previewBotFigures, readBotAttachmentImages, readBo
 import type { BotPreviewScope, PreviewQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
+import { registerBotFileJobAdapter } from "../file-jobs"
+
 import { botImageMime, botInputImageCount } from "../../shared/bots/input-files"
 
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
@@ -31,7 +33,7 @@ import { resolveBotWorkspaceFile } from "../bots/workspace-file"
 import {
   botImportDestination, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
   MAX_BOT_IMPORT_FILE_BYTES, publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
-  withBotDeliverySnapshotBatch
+  withBotDeliverySnapshotBatch, removeUncommittedSnapshotEntry
 } from "../bots/file-copy"
 import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
 import { parseBotDeliveredFileSource, readDesktopBotDelivery, revalidateDesktopBotDelivery } from "../bots/delivery-receipt"
@@ -124,6 +126,8 @@ async function retainedAttachment(input: {
   privateGroupInput?: boolean
   assertVisualInput?: () => void
   visualOnly?: boolean
+  signal?: AbortSignal
+  lane?: string
 } & ({ readBytes: () => Promise<ArrayBuffer> } | { readText: (maxChars: number) => Promise<AttachmentText> })): Promise<FileAttachment> {
   const reference = input.privateGroupInput ? "" : retainedAttachmentReference(input.target.id, input.managed)
   const prefix = reference ? reference + "\n\n" : ""
@@ -146,11 +150,12 @@ async function retainedAttachment(input: {
     else {
       const client = getFileAttachmentParserClient()
       const source = { kind: "bytes" as const, fileName: input.filename, bytes: await input.readBytes() }
-      const lane = "bot-attachment:" + input.owner
+      const lane = input.lane ?? "bot-attachment:" + input.owner
       // Exhausting the text excerpt does not remove this file's visual sidecar.
-      const { documentImages, ...document } = discoverVisual
-        ? await client.parse(source, Math.max(1, budget), lane, true)
-        : await client.parse(source, budget, lane)
+      const request = input.signal
+        ? client.parse(source, discoverVisual ? Math.max(1, budget) : budget, lane, discoverVisual, input.signal)
+        : discoverVisual ? client.parse(source, Math.max(1, budget), lane, true) : client.parse(source, budget, lane)
+      const { documentImages, ...document } = await request
       if (discoverVisual && (document.embeddedImageCount ?? 0) !== (documentImages?.length ?? 0))
         throw new Error("文档内嵌图片读取不完整，请重新添加。")
       const previewImageBytes: number[] = []
@@ -158,7 +163,7 @@ async function retainedAttachment(input: {
         input.assertVisualInput?.()
         for (const image of documentImages) {
           try {
-            const decoded = await decodeChatImage("embedded" + image.extension, image.bytes)
+            const decoded = await decodeChatImage("embedded" + image.extension, image.bytes, undefined, input.signal)
             previewImageBytes.push(decoded.normalizedBytes)
           } catch (cause) {
             throw new Error(input.filename + " 的内嵌图片无法解码，请检查原文件后重新添加。", { cause })
@@ -694,6 +699,138 @@ export function registerBotFileHandlers(
       } finally { await images.close() }
     }
   )
+  registerBotFileJobAdapter((scope, event) => {
+    desktopWindow(event)
+    const { host, bot, workspace, group, work, validate } = context("local", scope.botId, scope.groupId, scope.workId)
+    const threadId = group ? `group-${group}-${bot.id}` : work?.threadId ?? bot.threadId
+    if ((scope.threadId !== undefined && scope.threadId !== threadId) ||
+        (work && (work.source || work.audienceKey !== "desktop")))
+      throw new BotError("CONFLICT", "附件不属于当前桌面 Bot 会话")
+    const lease = requireThreadMutationLease(threadId)
+    const assertOwner = () => {
+      desktopWindow(event)
+      const current = validate()
+      if (current.archived || current.deleting || !isThreadMutationLeaseCurrent(lease))
+        throw new BotError("CONFLICT", "附件所属会话或工作区已变更，请重新选择")
+      const currentWork = work && host.getWork(bot.id, work.id)
+      if (currentWork && (currentWork.source || currentWork.audienceKey !== "desktop" ||
+          currentWork.threadId !== threadId || currentWork.workspace?.path !== work?.workspace?.path))
+        throw new BotError("CONFLICT", "工作区已变更，请重新选择附件")
+      const currentThread = prepareBotThread(current, group
+        ? { threadId, origin: { kind: "group", groupId: group, messageId: "files" } }
+        : work ? { threadId, origin: { kind: "user" } } : undefined, currentWork, undefined, true)
+      if (currentThread !== workspace) throw new BotError("CONFLICT", "工作区已变更，请重新选择附件")
+    }
+    assertOwner()
+    const cleanups = new Map<string, () => Promise<void>>()
+    return {
+      assertCurrent: assertOwner,
+      workspaceSource: async value => {
+        assertOwner()
+        if (group || scope.threadId !== threadId)
+          throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
+        return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
+      },
+      async run({ item, filename, bytes, maxLength, signal, assertCurrent }) {
+        const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
+        check()
+        assertCanAttachWithoutText(maxLength, [filename], true)
+        const lane = "bot-file-job:" + randomUUID()
+        const retain = (inputs: Parameters<LocalBotHost["retainImageSelection"]>[3]) => {
+          check()
+          return host.retainImageSelection(bot.id, group, work?.id, inputs)
+        }
+        if (botImageMime(filename, 1) || group) {
+          const images = new BotImageImportBatch()
+          try {
+            if (botImageMime(filename, 1)) {
+              imageWindow(event)
+              await images.add(0, filename, bytes, signal)
+            } else {
+              const attachment = await retainedAttachment({
+                target: { id: "", path: "" }, filename, size: bytes.byteLength, maxChars: maxLength,
+                owner: event.sender.id, signal, lane, privateGroupInput: true, visualOnly: maxLength === 0,
+                // The parser transfers its buffer; the independently authorized group original is still needed.
+                readBytes: async () => bytes.slice(0), assertVisualInput: () => { check(); imageWindow(event) }
+              })
+              check()
+              await images.addManaged(0, attachment, bytes)
+            }
+            const undo = images.unpublishedCleanup()
+            const file = images.commit([], retain)[0]
+            cleanups.set(file.botInputId!, undo)
+            return file
+          } finally { await images.close() }
+        }
+        // The editable path and model-visible filename retain their normal picker/workspace
+        // semantics. An unpublished job alone owns its immutable snapshot until handoff.
+        const locked = <T>(op: () => Promise<T>): Promise<T> => work
+          ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
+        const storage = await locked(async () => workAttachmentStorage(workspace, work) ?? workspace)
+        return withStagedWorkAttachments(storage, async staging => {
+          const batch = { staging, storage, managed: usesManagedWorkAttachmentStorage(work) }
+          const { target, snapshot } = await locked(async () => {
+            check()
+            const target = await botImportDestination(staging, filename)
+            await copyBotFileBytes(target.path, bytes, signal)
+            const snapshot = await snapshotBotDeliveryFile(staging, target.path, signal)
+            return { target, snapshot }
+          })
+          const storedName = lane.slice("bot-file-job:".length) + "-" + basename(target.path)
+          const reference = work ? join(batch.storage, ".bot-deliveries", basename(dirname(snapshot.attachmentPath)), storedName)
+            : item.source.kind === "workspace" ? join(workspace, item.source.filePath) : target.id
+          const attachment = await retainedAttachment({
+            target: { id: reference, path: target.path }, filename, size: bytes.byteLength,
+            maxChars: maxLength, owner: event.sender.id, signal, lane, managed: batch.managed,
+            visualOnly: maxLength === 0, assertVisualInput: () => { check(); imageWindow(event) },
+            ...(item.source.kind === "workspace" && !isVisualDocumentPath(filename)
+              ? { readText: (budget: number) => readRetainedWorkspaceText(threadId, batch.staging, target.path, budget, signal) }
+              : { readBytes: async () => bytes })
+          })
+          check()
+          // Parsing and image decoding do not hold the thread lock. Only workspace mutations do.
+          return locked(async () => {
+            const undoEditable = !batch.managed && item.source.kind !== "workspace"
+              ? await publishStagedBotImport(batch.storage, batch.staging, target.path) : undefined
+            try {
+              return await withBotDeliverySnapshotBatch(batch.storage, async publication => {
+                check()
+                const created: Array<Parameters<typeof removeUncommittedSnapshotEntry>> = []
+                const trackedPublication = { ...publication, remember: (...entry: Parameters<typeof publication.remember>) => {
+                  publication.remember(...entry)
+                  created.push(entry)
+                } }
+                const path = await publishStagedBotDeliveryFile(trackedPublication, batch.staging,
+                  snapshot.attachmentPath, signal, storedName)
+                check()
+                const file = retain([{ attachment, path }])[0]
+                cleanups.set(file.botInputId!, async () => {
+                  try {
+                    for (const [entry, identity] of created.reverse()) {
+                      await removeUncommittedSnapshotEntry(entry, identity).catch((error: NodeJS.ErrnoException) => {
+                        if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY") throw error
+                      })
+                    }
+                  } finally { await undoEditable?.() }
+                })
+                return file
+              })
+            } catch (error) {
+              await undoEditable?.()
+              throw error
+            }
+          })
+        })
+      },
+      async rollback(file) {
+        const id = file.botInputId
+        const cleanup = id && cleanups.get(id)
+        if (!id || !cleanup) return
+        if (host.discardUnacceptedFileJob(bot.id, group, id, work?.id)) await cleanup()
+        cleanups.delete(id)
+      }
+    }
+  })
   const exportFile = async (
     event: IpcMainInvokeEvent,
     workspace: string,

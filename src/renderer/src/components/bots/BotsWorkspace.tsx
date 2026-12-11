@@ -70,7 +70,7 @@ import {
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "@/lib/bot-conversation-draft"
-import { isNewChatVisualFile, validateNewChatFiles } from "@/lib/bot-new-chat-files"
+import { isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, type NewChatFile } from "@/lib/bot-new-chat-files"
 import {
   botChatRecipientKey,
   materializeBotChatRecipients,
@@ -444,7 +444,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const searchInputRef = useRef<HTMLInputElement>(null)
   const [newChat, setNewChat] = useState(false)
   const [initialNewChatDraft] = useState(
-    () => useBotViewStore.getState().newChatDrafts[client.hostId] ?? createBotNewChatDraft()
+    () => useBotViewStore.getState().newChatDrafts[client.hostId] ?? createBotNewChatDraft(client.hostId)
   )
   const newChatState = useBotViewStore(
     (state) => state.newChatDrafts[client.hostId] ?? initialNewChatDraft
@@ -470,9 +470,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const newChatFiles = newChatState.files
   const newChatFilesRef = useRef(newChatFiles)
   const newChatTransfer = initialNewChatDraft.transfer
-  const editNewChatFiles = (files: File[]) => {
+  const editNewChatFiles = (files: NewChatFile[]) => {
     try {
       validateNewChatFiles(files)
+      for (const old of newChatFilesRef.current) {
+        if ("kind" in old && old.kind === "clipboard" && !files.includes(old)) window.api.file.forgetClipboardImage(old.token)
+      }
+      newChatFileLabels(client.hostId, files)
       newChatFilesRef.current = files
       updateNewChatDraft({ files })
       newChatTransfer.current.keep(files)
@@ -1056,7 +1060,6 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     replacePrepared = false,
     preparedMembers?: readonly BotDefinition[]
   ) => {
-    const text = newChatDraftRef.current
     const key = groupDraftKey(client.hostId, group.id)
     // New chat can target a group before its conversation has mounted after restart.
     useBotGroupDrafts.getState().restore(key)
@@ -1085,6 +1088,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     if (!isCurrent()) return
     if (useBotGroupDrafts.getState().drafts[key]?.revision !== current?.revision)
       throw new Error("群聊草稿已变化，请重试。")
+    const text = newChatDraftRef.current
     if (!text.trim() && !attachments.length) return
     useBotGroupDrafts.getState().edit(key, {
       text: replacePrepared
@@ -1095,7 +1099,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       attachments: replacePrepared ? attachments : [...(current?.attachments ?? []), ...attachments]
     })
     const storageError = useBotGroupDrafts.getState().drafts[key]?.storageError
-    if (storageError) throw new Error(storageError)
+    try {
+      if (storageError) throw new Error(storageError)
+      await newChatTransfer.current.accept()
+    } catch (error) {
+      useBotGroupDrafts.getState().edit(key, { text: current?.text ?? "", attachments: current?.attachments ?? [] })
+      throw error
+    }
   }
   const clearNewChatDraft = () => {
     editNewChatDraft("")
@@ -1114,6 +1124,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       setNewChatError("一次最多选择 8 个 Bot。")
       return
     }
+    newChatTransfer.current.clear()
     setNewChatRecipients((items) =>
       items.some((item) => botChatRecipientKey(item) === key) || items.length >= 8
         ? items
@@ -1270,6 +1281,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                 userText: text.trim(), allowTextOnly
               }), confirmTextDelivery) : undefined
           if (attempt !== newChatAttempt.current || text !== newChatDraftRef.current || selectedFiles !== newChatFilesRef.current) return
+          await newChatTransfer.current.accept()
           const draft = queueBotChatDraft(actions, text, attachments, delivery ? { userText: text.trim(), ...delivery } : undefined)
           clearNewChatDraft()
           await new BotDraftSender(
@@ -1296,11 +1308,14 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             bot.id,
             bot.threadId
           )
-          if (saveError) {
+          try {
+            if (saveError) throw new Error(saveError)
+            await newChatTransfer.current.accept()
+          } catch (cause) {
             // The source still owns these bytes if the target could not persist them.
             actions.setDraftInput(current.draftInput)
             actions.setDraftAttachments(current.draftAttachments)
-            throw new Error(saveError)
+            throw cause
           }
         }
         setSelectedId(bot.id)
@@ -2356,6 +2371,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               recipients={newChatRecipients}
               draft={newChatDraft}
               files={newChatFiles}
+              transfer={newChatTransfer.current}
+              onFileError={setNewChatError}
               busy={newChatBusy}
               error={newChatError}
               onDraft={editNewChatDraft}
@@ -2372,6 +2389,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               }}
               onRemoveRecipient={(key) => {
                 if (creatingChat.current) return
+                newChatTransfer.current.clear()
                 setNewChatRecipients((items) =>
                   items.filter((item) => botChatRecipientKey(item) !== key)
                 )

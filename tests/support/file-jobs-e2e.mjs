@@ -1,0 +1,312 @@
+import assert from "node:assert/strict"
+import { mkdir, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
+import { visualDocx } from "./document-attachment-fixtures.mjs"
+
+function callsFor(requests, question, model) {
+  return requests.filter(call => (!model || call.model === model) &&
+    JSON.stringify(call.messages?.filter(message => message.role === "user").at(-1)?.content ?? "").includes(question))
+}
+
+async function waitForCall(requests, question, model) {
+  for (let attempt = 0; attempt < 600; attempt++) {
+    const call = callsFor(requests, question, model)[0]
+    if (call) return call.messages.filter(message => message.role === "user").at(-1).content
+    await delay(100)
+  }
+  throw new Error(`No HTTP delivery for ${model}: ${question}`)
+}
+
+async function dispatchFiles(page, target, files, pastedText) {
+  const data = await page.evaluateHandle(({ files, pastedText }) => {
+    const transfer = new DataTransfer()
+    for (const [name, data, type] of files)
+      transfer.items.add(new File([typeof data === "string" ? data : Uint8Array.from(data)], name, { type }))
+    if (pastedText !== undefined) {
+      transfer.setData("text/plain", pastedText)
+      transfer.setData("text/html", '<p>HTML copy</p><img src="https://invalid.example/b-remote.png">')
+    }
+    return transfer
+  }, { files, pastedText })
+  try {
+    if (pastedText === undefined) await target.dispatchEvent("drop", { dataTransfer: data })
+    else await target.evaluate((element, clipboardData) => element.dispatchEvent(new ClipboardEvent("paste",
+      { bubbles: true, cancelable: true, clipboardData })), data)
+  } finally { await data.dispose() }
+}
+
+async function setNextPickerResult(app, path) {
+  await app.evaluate(({ dialog }, selected) => {
+    const original = dialog.showOpenDialog
+    dialog.showOpenDialog = async () => {
+      dialog.showOpenDialog = original
+      return { canceled: false, filePaths: [selected] }
+    }
+  }, path)
+}
+
+async function verifyBitmapPaste(app, page, editor, png) {
+  // Stub only the OS bitmap source in the preload's world, keeping the user's clipboard intact.
+  // The Chromium paste event, trusted-gesture gate, one-shot Blob claim and upload are real.
+  const session = await page.context().newCDPSession(page)
+  const contexts = []
+  session.on("Runtime.executionContextCreated", ({ context }) => contexts.push(context))
+  await session.send("Runtime.enable")
+  const preload = contexts.find(context => context.name === "Electron Isolated Context")
+  assert.ok(preload, "Electron preload world available")
+  const mask = await session.send("Runtime.evaluate", { contextId: preload.id, expression:
+    `Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read: async () => [
+      { types: ["image/png"], getType: async () => new Blob([Uint8Array.from(${JSON.stringify(Array.from(png))})], { type: "image/png" }) }
+    ] } })` })
+  assert.ok(!mask.exceptionDetails)
+  try {
+    assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
+    await editor.focus()
+    await page.evaluate(() => window.addEventListener("paste", event => {
+      const transfer = new DataTransfer()
+      transfer.setData("image/png", "fixture bitmap without a File")
+      Object.defineProperty(event, "clipboardData", { value: transfer })
+      window.bTrustedBitmap = event.isTrusted
+    }, { capture: true, once: true }))
+    await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find(window => !window.isDestroyed() && window.isVisible())
+      win.webContents.paste()
+    })
+    await page.getByRole("button", { name: "移除附件 粘贴图片.png", exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.bTrustedBitmap), true)
+    assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
+  } finally {
+    await session.send("Runtime.evaluate", { contextId: preload.id, expression: "delete navigator.clipboard" })
+    await session.detach()
+  }
+}
+
+async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
+  const title = "B file job ordinary"
+  const question = "B ordinary ordered files"
+  const mention = "b-mention.txt"
+  const picker = "b-picker.txt"
+  await writeFile(join(workspacePath, mention), "WORKSPACE_SOURCE_314")
+  await writeFile(join(workspacePath, picker), "PICKED_SOURCE_315")
+  const thread = await page.evaluate(async ({ title, workspacePath }) => {
+    const created = await window.api.threads.create({ title, workspacePath, model: "custom:image-history", agentMode: "normal" })
+    await window.api.workspace.set(created.thread_id, workspacePath)
+    return created.thread_id
+  }, { title, workspacePath })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText(title, { exact: true }).first().click()
+  const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
+  const editor = chat.locator("textarea.composer-textarea")
+  await page.evaluate(() => {
+    const original = File.prototype.arrayBuffer
+    const state = { slow: 0, retry: 0, oversize: 0, release: null }
+    File.prototype.arrayBuffer = async function () {
+      if (this.name === "oversize.txt") state.oversize++
+      if (this.name === "slow.txt" && !state.slow++) await new Promise(resolve => { state.release = resolve })
+      if (this.name === "retry.txt" && !state.retry++) throw new Error("fixture dropped read")
+      return original.call(this)
+    }
+    window.bFileJobProbe = state
+  })
+  const ready = name => chat.getByRole("button", { name: "移除附件 " + name, exact: true })
+  const row = name => chat.locator("li").filter({ has: page.getByText(name, { exact: true }) })
+  assert.equal(await editor.evaluate(element => {
+    const text = new DataTransfer()
+    text.setData("text/plain", "ordinary clipboard text")
+    return element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: text, bubbles: true, cancelable: true }))
+  }), true, "plain text retains the browser's normal insertion behavior")
+  const excess = await page.evaluateHandle(() => {
+    const data = new DataTransfer()
+    data.items.add(new File([new ArrayBuffer(5 * 1024 * 1024 + 1)], "oversize.txt"))
+    return data
+  })
+  try { await editor.dispatchEvent("drop", { dataTransfer: excess }) } finally { await excess.dispose() }
+  await page.getByText(/单个.*5\s*(?:MB|MiB)|单文件.*5\s*(?:MB|MiB)|文件过大/).first().waitFor()
+  assert.equal(await page.evaluate(() => window.bFileJobProbe.oversize), 0)
+  await dispatchFiles(page, editor, [["slow.txt", "FIRST_SOURCE_311"], ["fast.txt", "SECOND_SOURCE_312"], ["retry.txt", "THIRD_SOURCE_313"]])
+  await ready("fast.txt").waitFor()
+  await row("retry.txt").getByRole("button", { name: /重试/ }).waitFor()
+  await chat.getByRole("button", { name: "取消读取 slow.txt" }).click()
+  await editor.fill(question)
+  await editor.press("Enter")
+  await row("slow.txt").getByRole("button", { name: /重试/ }).waitFor()
+  assert.equal(await editor.inputValue(), question)
+  assert.equal(callsFor(requests, question).length, 0)
+  await row("slow.txt").getByRole("button", { name: /重试/ }).click()
+  await row("retry.txt").getByRole("button", { name: /重试/ }).click()
+  await ready("slow.txt").waitFor()
+  await ready("retry.txt").waitFor()
+  await page.evaluate(() => window.bFileJobProbe.release())
+  await setNextPickerResult(app, join(workspacePath, picker))
+  await chat.getByRole("button", { name: "添加文件", exact: true }).click()
+  await ready(picker).waitFor()
+  await editor.fill("@b-mention")
+  await chat.getByRole("option", { name: /b-mention\.txt/ }).click()
+  await ready(mention).waitFor()
+  await verifyBitmapPaste(app, page, editor, png)
+  await editor.fill(question + " ")
+  await editor.press("End")
+  let externalReads = 0
+  const watch = request => { if (request.url().includes("invalid.example/b-remote.png")) externalReads++ }
+  page.on("request", watch)
+  try {
+    await dispatchFiles(page, editor, [["b-mixed.png", Array.from(png), "image/png"]], "BROWSER_TEXT_316")
+    await ready("b-mixed.png").waitFor()
+    assert.equal(await editor.inputValue(), question + " BROWSER_TEXT_316")
+    await chat.getByRole("status").filter({ hasText: "附件 7 · b-mixed.png — 发送独立图片" }).first().waitFor()
+    await editor.press("Enter")
+    const content = await waitForCall(requests, question, "image-history")
+    assert.ok(Array.isArray(content))
+    assert.equal(content.filter(part => part.type === "image_url").length, 2)
+    const text = content.filter(part => part.type === "text").map(part => part.text).join("\n")
+    const markers = ["FIRST_SOURCE_311", "SECOND_SOURCE_312", "THIRD_SOURCE_313", "PICKED_SOURCE_315", "WORKSPACE_SOURCE_314"]
+    let position = -1
+    for (const marker of markers) {
+      const at = text.indexOf(marker)
+      assert.ok(at > position, marker + " missing or out of selection order")
+      assert.equal(text.lastIndexOf(marker), at, "an old read must not publish a second time")
+      position = at
+    }
+    assert.ok(text.includes("BROWSER_TEXT_316"))
+    assert.equal(externalReads, 0)
+  } finally { page.off("request", watch) }
+  console.log("Ordinary file jobs: late read, failed read, cancel/retry, picker, workspace and mixed paste verified on HTTP")
+}
+
+async function verifyJobLifetime({ page, app, workspacePath }) {
+  const changed = join(workspacePath, "b-changing.txt")
+  await writeFile(changed, "original")
+  const other = join(workspacePath, "b-other-workspace")
+  await mkdir(other)
+  const scope = await page.evaluate(async workspacePath => {
+    const api = window.api
+    const thread = await api.threads.create({ title: "B authority checks", workspacePath, model: "custom:image-history" })
+    await api.workspace.set(thread.thread_id, workspacePath)
+    return { kind: "thread", threadId: thread.thread_id, workspacePath }
+  }, workspacePath)
+  await setNextPickerResult(app, changed)
+  const { grant } = await page.evaluate(async scope => {
+    const pick = await window.api.file.select(scope)
+    return { grant: pick.files[0] }
+  }, scope)
+  const budget = { count: 0, bytes: 0, images: 0, chars: 0 }
+  const reserve = (source, existing = budget) => page.evaluate(async ({ scope, source, existing }) => {
+    const [ticket] = await window.api.file.reserveJobs(scope, [{ source, attachmentId: crypto.randomUUID(), attempt: 1 }], existing)
+    await window.api.file.activateJob(ticket)
+    return ticket
+  }, { scope, source, existing })
+  const file = { kind: "selected", ...grant }
+  const stale = await reserve(file)
+  await assert.rejects(() => reserve(file), /失效|重新选择/)
+  await writeFile(changed, "replacement source")
+  await assert.rejects(() => page.evaluate(ticket => window.api.file.runJob(ticket), stale), /变更|重新选择/)
+  await setNextPickerResult(app, changed)
+  const replacement = await page.evaluate(async scope => {
+    const pick = await window.api.file.select(scope)
+    return pick.files[0]
+  }, scope)
+  const retry = await reserve({ kind: "selected", ...replacement })
+  assert.equal(await page.evaluate(async ticket => {
+    const result = await window.api.file.runJob(ticket)
+    await window.api.file.acceptJob(ticket)
+    return result.content
+  }, retry), "replacement source")
+  const bytes = { kind: "bytes", filename: "limit.txt", size: 1 }
+  await assert.rejects(() => reserve(bytes, { ...budget, bytes: 32 * 1024 * 1024 }), /额度|超过/)
+  const oldWorkspace = await reserve({ kind: "workspace", filePath: "b-changing.txt" })
+  await page.evaluate(({ scope, other }) => window.api.workspace.set(scope.threadId, other), { scope, other })
+  await assert.rejects(() => page.evaluate(ticket => window.api.file.runJob(ticket), oldWorkspace), /变更|失效|工作区/)
+  await page.evaluate(scope => window.api.workspace.set(scope.threadId, scope.workspacePath), scope)
+  const reload = await reserve(bytes)
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.waitForFunction(() => !!window.api?.file?.runJob)
+  await assert.rejects(() => page.evaluate(ticket => window.api.file.runJob(ticket, new ArrayBuffer(1)), reload), /失效|撤销|取消/)
+  console.log("Host rejected the used grant, replaced original, full budget, old workspace and pre-reload ticket")
+}
+
+async function verifyProjectJobs({ page, workspacePath, requests, png }) {
+  const threads = await page.evaluate(async workspacePath => {
+    const threads = []
+    for (const [kind, metadata] of [
+      ["project", { harnessProjectSession: { projectId: "image-regression", kind: "chat" } }],
+      ["feature", { harnessFeature: { projectId: "feature-image-regression", slug: "image-feature", source: "harness" } }]
+    ]) {
+      const title = "B file jobs " + kind + " session"
+      const thread = await window.api.threads.create({ title, workspacePath, ...metadata,
+        model: "custom:image-history", agentMode: "normal" })
+      threads.push({ kind, title, id: thread.thread_id })
+    }
+    return threads
+  }, workspacePath)
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByRole("tab", { name: "项目模式" }).click()
+  const guide = page.getByRole("button", { name: "知道了，不再提示" })
+  await guide.waitFor({ timeout: 3000 }).catch(() => undefined)
+  if (await guide.isVisible()) await guide.click()
+  for (const thread of threads) {
+    await page.getByText(thread.title, { exact: true }).first().click()
+    const chat = page.locator(`[data-chat-thread-id="${thread.id}"]`)
+    const editor = chat.locator("textarea.composer-textarea")
+    await editor.waitFor()
+    assert.equal(await chat.getAttribute("data-chat-surface"),
+      thread.kind === "project" ? "harness-feature-session" : "harness-project")
+    const filename = "project-" + thread.kind + ".docx"
+    const question = "B ordered file in " + thread.kind
+    await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
+    await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
+    await editor.fill(question)
+    await editor.press("Enter")
+    const content = await waitForCall(requests, question, "image-history")
+    assert.ok(Array.isArray(content) && content.filter(part => part.type === "image_url").length === 1)
+    assert.match(JSON.stringify(content.filter(part => part.type === "text")), /Row 1/)
+  }
+  await page.getByRole("tab", { name: "对话模式" }).click()
+  console.log("Both project composers opened from project mode, parsed a dropped report and delivered its row and figure on HTTP")
+}
+
+async function verifyBotJobs({ page, png, requests, baseUrl }) {
+  const groupTitle = "B file job group"
+  const privateTitle = "B file job visual"
+  await page.evaluate(async ({ baseUrl, groupTitle, privateTitle }) => {
+    const api = window.api
+    await api.models.setCustomConfig({ id: "b-job-text", name: "B text endpoint", baseUrl, model: "b-job-text",
+      apiKey: "fixture", inputModalities: ["text"], maxTokens: 64000, maxOutputTokens: 2048 })
+    const make = (name, modelRef) => api.bots.create({ name, modelRef, instructions: "Review this file",
+      color: "#336699", memoryMode: "disabled" })
+    const a = await make(privateTitle, "custom:image-history"), b = await make("B file job text", "custom:b-job-text")
+    await api.bots.saveGroup({ name: groupTitle, memberIds: [a.id, b.id] })
+  }, { baseUrl, groupTitle, privateTitle })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText("Bots", { exact: true }).first().click()
+  await page.getByRole("button", { name: privateTitle, exact: true }).click()
+  const privateChat = page.locator('[data-chat-surface="bot"]')
+  const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
+  const privateQuestion = "B private pasted content"
+  await privateEditor.fill("")
+  await dispatchFiles(page, privateEditor, [["b-private.txt", "PRIVATE_SOURCE_318", "text/plain"]], privateQuestion)
+  await privateChat.getByRole("button", { name: "移除附件 b-private.txt" }).waitFor()
+  await privateEditor.press("Enter")
+  assert.match(JSON.stringify(await waitForCall(requests, privateQuestion, "image-history")), /PRIVATE_SOURCE_318/)
+  await page.getByRole("button", { name: groupTitle, exact: true }).click()
+  const group = page.locator(".bot-group-composer")
+  const groupQuestion = "B mixed file job report"
+  await dispatchFiles(page, group, [["b-group.docx", Array.from(visualDocx([png]))]])
+  await group.getByRole("status").filter({ hasText: "仅发送正文和表格，省略 1 张图" }).first().waitFor()
+  await group.getByRole("textbox").fill(groupQuestion)
+  await group.getByRole("textbox").press("Enter")
+  const visual = await waitForCall(requests, groupQuestion, "image-history")
+  assert.ok(Array.isArray(visual) && visual.filter(part => part.type === "image_url").length === 1)
+  assert.match(JSON.stringify(visual.filter(part => part.type === "text")), /Row 1/)
+  const text = await waitForCall(requests, groupQuestion, "b-job-text")
+  assert.match(JSON.stringify(text), /Row 1/)
+  assert.doesNotMatch(JSON.stringify(text), /image_url|data:image/)
+  console.log("Private Bot file paste and mixed-group file job reached the intended HTTP endpoints")
+}
+
+export async function verifyFileJobs(context) {
+  await verifyOrdinaryJobs(context)
+  await verifyJobLifetime(context)
+  await verifyProjectJobs(context)
+  await verifyBotJobs(context)
+}

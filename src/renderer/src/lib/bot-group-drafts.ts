@@ -1,4 +1,5 @@
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
+import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
@@ -147,6 +148,11 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   if (draft.sending) return
   let retry = hasUnchangedGroupRequest(draft) ? draft.request : null
+  if (!retry && hasPendingComposerFileJobs("bot-group:" + key)) {
+    useBotGroupDrafts.setState(state => ({ drafts: { ...state.drafts,
+      [key]: { ...draft, error: "请先完成、重选或移除待处理的群附件。" } } }))
+    return
+  }
   if (!retry && draft.request?.inputImageIds?.length) {
     // An edit changes the semantic request. Settle the earlier parent before allocating an ID.
     try {

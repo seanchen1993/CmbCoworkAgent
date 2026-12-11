@@ -3834,6 +3834,24 @@ export class BotStore {
     })
   }
 
+  /** Called only for the unpublished input id held by a main-process file job. */
+  discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string): boolean {
+    return this.transaction(() => {
+      if (groupId) {
+        if (this.rows("SELECT 1 FROM bot_group_message_images WHERE group_id=? AND instr(inputs_json,?)>0 LIMIT 1",
+          [groupId, id]).length) return false
+        this.db.run("DELETE FROM bot_group_image_inputs WHERE id=? AND group_id=?", [id, groupId])
+      } else {
+        const row = this.rows("SELECT bot_id, json_extract(payload,'$.workId') AS work_id FROM bot_input_files WHERE id=?", [id])[0]
+        if (row && (row.bot_id !== botId || (row.work_id ?? undefined) !== workId)) return false
+        if (this.rows("SELECT 1 FROM bot_tasks WHERE bot_id=? AND instr(origin_json,?)>0 LIMIT 1", [botId, id]).length)
+          return false
+        this.db.run("DELETE FROM bot_input_files WHERE id=? AND bot_id=?", [id, botId])
+      }
+      return true
+    })
+  }
+
   managedImageSnapshotPaths(root: string): string[] {
     const prefix = root + sep
     return this.rows(`SELECT json_extract(payload,'$.filePath') AS path FROM bot_input_files

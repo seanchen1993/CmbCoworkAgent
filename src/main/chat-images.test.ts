@@ -1400,6 +1400,24 @@ describe("chat image input", () => {
     await expect(readChatImage("parent", interrupted.image!.id)).rejects.toThrow()
   })
 
+  it("rolls back the written file and draft owner when the job is cancelled during publish", async () => {
+    const threadId = "b-cancel-image-write"
+    db.createThread(threadId)
+    const controller = new AbortController()
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer()
+    let stageDirectory = ""
+    vi.mocked(rename).mockImplementationOnce(async (from, to) => {
+      await nativeFs.rename(from, to)
+      stageDirectory = dirname(String(to))
+      controller.abort()
+    })
+    await expect(stageChatImage(threadId, "cancel.png", Uint8Array.from(png).buffer,
+      { draftWorkspace: "/work", signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" })
+    expect(readdirSync(stageDirectory)).toEqual([])
+    expect(db.getDb().exec("SELECT COUNT(*) FROM chat_image_input_owners WHERE thread_id=?", [threadId])[0].values)
+      .toEqual([[0]])
+  })
+
   it("rejects mismatched formats", async () => {
     const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } })
       .png().toBuffer()

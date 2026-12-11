@@ -4,7 +4,7 @@ import type { BotWorkConversationResolution } from "../../../shared/bots/convers
 import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { isBotMessageReply } from "../../../shared/bots/message-reply"
-import { attachmentImages, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
+import { attachmentImages, type FileAttachment, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
 import type { useThreadContext } from "./thread-context"
 import { isThreadRetired } from "./store"
 import type { Thread } from "../types"
@@ -62,6 +62,9 @@ const threadSchema = z.object({
 
 const ordinaryImageFile = z.object({
   image: draftImageRef,
+  draftJobId: z.string().uuid().optional(), draftWorkspaceJob: z.string().max(32_768).optional(),
+  draftJobWorkspace: z.string().max(32_768).optional(),
+  previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(1).optional(),
   filename: z.string().min(1).max(512), filePath: z.literal(""), content: z.literal(""),
   mimeType: z.literal("image/webp"), size: z.number().int().nonnegative(), truncated: z.literal(false)
 })
@@ -81,10 +84,13 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   const key = ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([id, incarnation, root])
   let saved = false
   const state = context.getThreadState(id)
-  if (state.draftAttachments.some(file => attachmentImages(file).some(image => image.draftWorkspace !== root))) {
-    context.getThreadActions(id).setDraftAttachments(state.draftAttachments.filter(
-      file => attachmentImages(file).every(image => image.draftWorkspace === root)))
+  const inWorkspace = (file: FileAttachment) => {
+    const origin = (file as FileAttachment & { draftJobWorkspace?: string }).draftJobWorkspace
+    return (!origin || normalizeGitWorkspacePathKey(origin) === root) &&
+      attachmentImages(file).every(image => image.draftWorkspace === root)
   }
+  if (state.draftAttachments.some(file => !inWorkspace(file)))
+    context.getThreadActions(id).setDraftAttachments(state.draftAttachments.filter(inWorkspace))
   return bindDraft(context, id, () => {
     let fromStorage = false
     const error = restoreDraft(context, id, () => {
@@ -108,11 +114,12 @@ export function bindOrdinaryImageDraft(context: DraftContext,
     if (isThreadRetired(id) || normalizeGitWorkspacePathKey(context.getThreadState(id).workspacePath ?? "") !== root)
       return null
     const { draft } = composerDraft(context, id)
-    const hasImage = draft.attachments.some(file => attachmentImages(file).some(image => image.draftWorkspace === root))
-    if (!hasImage && !saved) return null
-    const error = saveBotDraftRecord<unknown>(key, hasImage ? draft : { version: 2, text: "", attachments: [] },
-      ordinaryImageDraft, !hasImage)
-    if (!error) saved = hasImage
+    const hasStagedFiles = draft.attachments.some(file =>
+      ("draftJobId" in file && Boolean(file.draftJobId)) || attachmentImages(file).some(image => image.draftWorkspace === root))
+    if (!hasStagedFiles && !saved) return null
+    const error = saveBotDraftRecord<unknown>(key, hasStagedFiles ? draft : { version: 2, text: "", attachments: [] },
+      ordinaryImageDraft, !hasStagedFiles)
+    if (!error) saved = hasStagedFiles
     return error
   }, onError)
 }
@@ -294,7 +301,7 @@ export function saveBotConversationDraft(
   // work still needs a retry. Only the work deletion receipt clears that draft.
   if (isThreadRetired(threadId)) return null
   const { draft, empty } = composerDraft(context, threadId)
-  return saveBotDraftRecord(
+  return saveBotDraftRecord<z.infer<typeof schema>>(
     botConversationDraftKey(hostId, botId, workId),
     draft, schema, empty
   )

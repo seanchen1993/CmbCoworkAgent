@@ -215,11 +215,12 @@ export class BotImageImportBatch {
   private readonly directories: string[] = []
   private readonly images: { index: number; input: PrivateImageInput }[] = []
 
-  async add(index: number, name: string, bytes: ArrayBuffer) {
+  async add(index: number, name: string, bytes: ArrayBuffer, signal?: AbortSignal) {
     const filename = basename(name).replace(/[. ]+$/, "")
     const mimeType = botImageMime(filename, bytes.byteLength)
     if (!mimeType) throw new Error("请选择非空且不超过 5 MiB 的 PNG、JPEG 或 WebP 图片")
-    const { normalizedBytes } = await decodeChatImage(filename, bytes.slice(0))
+    const { normalizedBytes } = await decodeChatImage(filename, bytes.slice(0), undefined, signal)
+    signal?.throwIfAborted()
     await this.addManaged(index, { filename, filePath: "", mimeType, size: bytes.byteLength,
       content: "", truncated: false, textSource: { firstAuthorOffset: null }, previewImageBytes: [normalizedBytes] }, bytes)
   }
@@ -233,7 +234,7 @@ export class BotImageImportBatch {
     return dir
   }
 
-  private async addManaged(index: number, attachment: FileAttachment, bytes: ArrayBuffer) {
+  async addManaged(index: number, attachment: FileAttachment, bytes: ArrayBuffer) {
     if (bytes.byteLength !== attachment.size || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
       throw new BotError("INVALID_INPUT", "原件大小已变化，请重选附件")
     const dir = await this.createSelectionDirectory()
@@ -247,6 +248,19 @@ export class BotImageImportBatch {
 
   addRetained(index: number, attachment: FileAttachment, path: string) {
     this.images.push({ index, input: { attachment, path } })
+  }
+
+  /** Used only by a file job that owns every immutable directory in this selection. */
+  unpublishedCleanup(): () => Promise<void> {
+    const directories = [...this.directories]
+    return async () => {
+      const root = await managedRoot(false)
+      for (const dir of directories) {
+        if (dirname(dir) !== root || (await lstat(dir)).isSymbolicLink() || await realpath(dir) !== dir)
+          throw new Error("暂存原件目录已变化")
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
   }
 
   commit(others: FileAttachment[], retain: (inputs: PrivateImageInput[]) => FileAttachment[]) {

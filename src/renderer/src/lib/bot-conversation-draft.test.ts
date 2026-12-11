@@ -146,6 +146,28 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   recovered.close()
 })
 
+it("restores a ready text job with its selection ID and workspace identity after renderer restart", () => {
+  const row: Thread = { thread_id: "job-draft", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const selected = { ...file, draftJobId: "10000000-2000-4000-8000-000000000125",
+    draftWorkspaceJob: "/work/report.txt", draftJobWorkspace: "/work", previewImageBytes: [] }
+  const first = fixture()
+  first.publish({ workspacePath: "/work" })
+  const close = bindOrdinaryImageDraft(first.context, row, "/work", () => {})
+  first.publish({ draftAttachments: [selected] })
+  close()
+  const reopened = fixture()
+  reopened.publish({ workspacePath: "/work" })
+  const finish = bindOrdinaryImageDraft(reopened.context, row, "/work", () => {})
+  expect(reopened.state().draftAttachments).toEqual([selected])
+  reopened.publish({ draftAttachments: [] })
+  expect(values.size).toBe(0)
+  finish()
+  reopened.publish({ workspacePath: "/different", draftAttachments: [selected] })
+  const switched = bindOrdinaryImageDraft(reopened.context, row, "/different", () => {})
+  expect(reopened.state().draftAttachments).toEqual([])
+  switched()
+})
+
 it("recovers a crash after the complete outbox was saved but before its image composer was cleared", () => {
   const row: Thread = { thread_id: "interrupted", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
   const image: FileAttachment = { filename: "figure.png", filePath: "", content: "", size: 10,

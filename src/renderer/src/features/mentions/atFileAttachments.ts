@@ -301,6 +301,14 @@ export async function inspectDraftWorkspaceMentions(files: readonly FileAttachme
   return inspections
 }
 
+/** Picked Bot originals and desktop images may use an opaque or empty filePath. */
+function selectedWorkspacePaths(files: readonly FileAttachment[]) {
+  return new Set(files.flatMap(file => {
+    const source = (file as FileAttachment & { draftWorkspaceJob?: string }).draftWorkspaceJob
+    return (source ? [file.filePath, source] : [file.filePath]).map(normalizeGitWorkspacePathKey)
+  }))
+}
+
 /** Use the same selected chips, exact typed paths and non-file mention ranges as submission. */
 export function workspaceMentionDraftView(
   input: string, protectedRanges: readonly { start: number; end: number }[],
@@ -312,7 +320,7 @@ export function workspaceMentionDraftView(
     fileText = fileText.slice(0, range.start) + " ".repeat(range.end - range.start) + fileText.slice(range.end)
   const matches = matchedWorkspaceMentions(fileText, files, true)
   const paths = new Map<string, string>()
-  const existing = new Set(attachments.map(file => normalizeGitWorkspacePathKey(file.filePath)))
+  const existing = selectedWorkspacePaths(attachments)
   const add = (path: string) => {
     const key = normalizeGitWorkspacePathKey(resolveWorkspaceMentionAbsolutePath(workspace, path))
     if (!existing.has(key)) paths.set(key, path)
@@ -356,7 +364,7 @@ export async function resolveAtFileAttachments(
       fileText = fileText.slice(0, range.start) + " ".repeat(range.end - range.start) + fileText.slice(range.end)
     const matchedMentions = workspacePath ? matchedWorkspaceMentions(fileText, workspaceFiles, allowImages || Boolean(readWorkspaceAttachment)) : []
     const currentAttachments = attachments.length > 0 ? [...attachments] : []
-    const existingAttachmentPaths = new Set(currentAttachments.map((item) => normalizeGitWorkspacePathKey(item.filePath)))
+    const existingAttachmentPaths = selectedWorkspacePaths(currentAttachments)
     let currentAttachmentChars = currentAttachments.reduce(
       (sum, item) => sum + item.content.length,
       0

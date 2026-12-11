@@ -16,12 +16,13 @@ export const MAX_BOT_IMPORT_FILE_BYTES = 100 * 1024 * 1024
  * The composer has already bounded files to the parser's 5 MiB limit; repeat
  * that bound at the IPC boundary before materialising an ArrayBuffer on disk.
  */
-export async function copyBotFileBytes(destination: string, bytes: ArrayBuffer): Promise<void> {
+export async function copyBotFileBytes(destination: string, bytes: ArrayBuffer, signal?: AbortSignal): Promise<void> {
   if (!(bytes instanceof ArrayBuffer) || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
     throw new Error("拖入文件无效或超过 5 MiB")
   const temporary = join(dirname(destination), `.${randomUUID()}.part`)
   try {
-    await writeFile(temporary, new Uint8Array(bytes), { flag: "wx", mode: 0o600 })
+    await writeFile(temporary, new Uint8Array(bytes), { flag: "wx", mode: 0o600, signal })
+    signal?.throwIfAborted()
     await rename(temporary, destination)
   } finally {
     await rm(temporary, { force: true }).catch(() => {})
@@ -145,7 +146,7 @@ export async function withBotDeliverySnapshotBatch<T>(
   })
 }
 
-async function removeUncommittedSnapshotEntry(path: string, identity: BigIntStats): Promise<void> {
+export async function removeUncommittedSnapshotEntry(path: string, identity: BigIntStats): Promise<void> {
   if (await realpath(dirname(path)) !== dirname(path)) return
   const current = await lstat(path, { bigint: true })
   if (current.dev !== identity.dev || current.ino !== identity.ino ||
@@ -191,7 +192,8 @@ async function linkBotDeliverySnapshot(
 
 /** Promote a snapshot made in this attachment operation's private staging directory. */
 export async function publishStagedBotDeliveryFile(
-  batch: BotDeliverySnapshotBatch, staging: string, source: string, signal: AbortSignal
+  batch: BotDeliverySnapshotBatch, staging: string, source: string, signal: AbortSignal,
+  privateName?: string
 ): Promise<string> {
   const [directory, digest, name, ...tail] = relative(staging, source).split(sep)
   if (directory !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest) || !name || tail.length)
@@ -200,7 +202,9 @@ export async function publishStagedBotDeliveryFile(
   await ensureBotDeliveryDirectory(destination, batch)
   const contentDirectory = join(destination, digest)
   await ensureBotDeliveryDirectory(contentDirectory, batch)
-  return linkBotDeliverySnapshot(batch.workspace, source, join(contentDirectory, name), digest, signal, batch)
+  if (privateName && (basename(privateName) !== privateName || privateName === "." || privateName === ".."))
+    throw new Error("附件版本名称无效")
+  return linkBotDeliverySnapshot(batch.workspace, source, join(contentDirectory, privateName ?? name), digest, signal, batch)
 }
 
 /** Publish only this batch's separately editable workspace copy. */
@@ -228,7 +232,8 @@ export async function publishStagedBotImport(workspace: string, staging: string,
   return async () => {
     if (await realpath(destination) !== destination) return
     const published = await lstat(path)
-    if (original.dev !== published.dev || original.ino !== published.ino) return
+    if (original.dev !== published.dev || original.ino !== published.ino ||
+        original.size !== published.size || original.mtimeMs !== published.mtimeMs) return
     await rm(path, { force: true })
     await rmdir(destination)
   }

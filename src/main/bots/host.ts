@@ -2701,6 +2701,10 @@ export class LocalBotHost {
     if (this.store.revision() !== before) this.changed()
   }
 
+  discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string): boolean {
+    return this.store.discardUnacceptedFileJob(botId, groupId, id, workId)
+  }
+
   retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string): FileAttachment {
     this.requireRunning()
     return this.store.retainInputFile(botId, attachment, snapshotPath, workId)

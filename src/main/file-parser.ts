@@ -67,7 +67,8 @@ export async function parseFileBytes(
   bytes: ArrayBuffer,
   maxLength?: number,
   includeImageBytes: boolean | DocumentPreviewPage = false,
-  allowHtmlSource = false
+  allowHtmlSource = false,
+  checkCancelled?: () => void
 ): Promise<ParsedDocument> {
   if (
     typeof fileName !== "string" ||
@@ -79,7 +80,7 @@ export async function parseFileBytes(
   }
   if (!(bytes instanceof ArrayBuffer)) throw new Error("无效的附件内容")
   const filename = path.basename(fileName)
-  return parseAttachmentBuffer(Buffer.from(bytes), filename, filename, maxLength, includeImageBytes, allowHtmlSource)
+  return parseAttachmentBuffer(Buffer.from(bytes), filename, filename, maxLength, includeImageBytes, allowHtmlSource, checkCancelled)
 }
 
 async function parseAttachmentBuffer(
@@ -88,8 +89,10 @@ async function parseAttachmentBuffer(
   filePath: string,
   maxLength?: number,
   includeImageBytes: boolean | DocumentPreviewPage = false,
-  allowHtmlSource = false
+  allowHtmlSource = false,
+  checkCancelled?: () => void
 ): Promise<ParsedDocument> {
+  checkCancelled?.()
   if (
     maxLength !== undefined &&
     (!Number.isSafeInteger(maxLength) || maxLength <= 0)
@@ -109,7 +112,8 @@ async function parseAttachmentBuffer(
   const page = typeof includeImageBytes === "object" ? includeImageBytes : undefined
   const legacyKey = page && !page.sources ? ext + createHash("sha256").update(buffer).digest("hex") : undefined
   const sources = page?.sources ?? (legacyKey ? legacyPreviewIndices.get(legacyKey) : undefined)
-  const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined)
+  const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined,
+    checkCancelled)
 
   let content: string
   const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
@@ -146,7 +150,7 @@ async function parseAttachmentBuffer(
     case ".xls":
       {
         const labels = archive && spreadsheetImageLabels(archive, images)
-        content = page ? "" : await parseExcel(buffer, textSource, labels)
+        content = page ? "" : await parseExcel(buffer, textSource, labels, checkCancelled)
       }
       break
     default:
@@ -154,11 +158,12 @@ async function parseAttachmentBuffer(
       textSource.firstAuthorOffset = content.search(/\S/u)
   }
 
+  checkCancelled?.()
   if (page) {
     // Older receipts record only the accepted count. If any candidates were omitted, recover
     // their exact source positions once. Never cache source bytes or carry grants across reads.
     if (!sources && legacyKey && images.candidates !== page.count) {
-      const original = await parseAttachmentBuffer(buffer, filename, filePath, maxLength, true, allowHtmlSource)
+      const original = await parseAttachmentBuffer(buffer, filename, filePath, maxLength, true, allowHtmlSource, checkCancelled)
       const all = original.documentImages ?? []
       if (all.length !== page.count) throw new Error("文档图片清单与原件不一致")
       if (legacyPreviewIndices.size >= 128) legacyPreviewIndices.delete(legacyPreviewIndices.keys().next().value!)
@@ -299,12 +304,13 @@ function firstCellValue(csv: string) {
 }
 
 async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment["textSource"]>,
-  imageLabels?: ReadonlyMap<string, string[]>): Promise<string> {
+  imageLabels?: ReadonlyMap<string, string[]>, checkCancelled?: () => void): Promise<string> {
   const XLSX = await import("xlsx")
   const workbook = XLSX.read(buffer, { type: "buffer" })
 
   const parts: string[] = []
   for (const sheetName of workbook.SheetNames) {
+    checkCancelled?.()
     const sheet = workbook.Sheets[sheetName]
     const csv = XLSX.utils.sheet_to_csv(sheet)
     const labels = imageLabels?.get(sheetName) ?? []

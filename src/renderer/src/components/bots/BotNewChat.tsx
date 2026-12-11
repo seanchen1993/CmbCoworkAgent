@@ -1,7 +1,8 @@
 import { ArrowUp, Loader2, Plus, X } from "lucide-react"
-import { useMemo, useRef } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
-import { isNewChatVisualFile } from "@/lib/bot-new-chat-files"
+import { isNewChatVisualFile, type NewChatFile, type BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
+import { readComposerPaste } from "@/lib/composer-file-jobs"
 import { BotChatRecipientPicker } from "./BotChatRecipientPicker"
 import { BotAvatar } from "./BotAvatar"
 import { botChatRecipientKey, type BotChatRecipient } from "@/lib/bot-chat-recipients"
@@ -13,6 +14,8 @@ export function BotNewChat({
   recipients,
   draft,
   files,
+  transfer,
+  onFileError,
   busy,
   error,
   onDraft,
@@ -27,18 +30,29 @@ export function BotNewChat({
   groups: BotGroup[]
   recipients: BotChatRecipient[]
   draft: string
-  files: File[]
+  files: NewChatFile[]
+  transfer: BotDraftFileTransfer
+  onFileError(message: string): void
   busy: boolean
   error: string | null
   onDraft(value: string): void
-  onFiles(files: File[]): void
+  onFiles(files: NewChatFile[]): void
   onSelect(value: string, name?: string): void
   onRemoveRecipient(id: string): void
   onCommit(): void
   onSend(): void
   onClose(): void
 }) {
+  useSyncExternalStore(transfer.subscribe, transfer.snapshot)
   const picker = useRef<HTMLInputElement>(null)
+  const replaceIndex = useRef<number | null>(null)
+  const [pastePending, setPastePending] = useState(0)
+  const pasteOwner = useRef(0)
+  useEffect(() => () => { pasteOwner.current++ }, [])
+  const liveFiles = useRef(files)
+  useLayoutEffect(() => { liveFiles.current = files }, [files])
+  const processing = files.some(file => ["waiting", "reading"].includes(transfer.state(file)?.phase ?? ""))
+  const missingFiles = files.some(file => "kind" in file && file.kind === "reselect")
   const reviewAttachments = files.some(isNewChatVisualFile)
   const primaryAction = reviewAttachments ? onCommit : onSend
   const selectedIds = useMemo(
@@ -91,7 +105,7 @@ export function BotNewChat({
             selectedIds={selectedIds}
             pendingNames={pendingNames}
             selectedCount={recipients.length}
-            disabled={busy}
+            disabled={busy || Boolean(pastePending)}
             onSelect={onSelect}
             onCommit={onCommit}
             onRemoveLast={() => {
@@ -115,6 +129,7 @@ export function BotNewChat({
         </p>
       )}
       <div className="flex min-h-0 flex-1 items-center justify-center" role="status">
+        {pastePending > 0 && <span>正在读取剪贴板…</span>}
         {busy && (
           <span className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 size={16} className="animate-spin" />
@@ -141,6 +156,18 @@ export function BotNewChat({
                 className="inline-flex max-w-full items-center gap-2 rounded-xl bg-muted px-3 py-1.5 text-xs"
               >
                 <span className="truncate">{file.name}</span>
+                {transfer.state(file) && <span role="status">{{
+                  waiting: "等待处理", reading: "读取或解析中", failed: "读取失败", cancelled: "已取消", ready: "已就绪"
+                }[transfer.state(file)!.phase]}</span>}
+                {["waiting", "reading"].includes(transfer.state(file)?.phase ?? "") &&
+                  <button type="button" aria-label={`取消读取 ${file.name}`} onClick={() => transfer.cancel(file)}>取消</button>}
+                {"kind" in file && file.kind === "reselect" && <span role="status">原件需重新选择</span>}
+                {!busy && !("kind" in file) && ["failed", "cancelled"].includes(transfer.state(file)?.phase ?? "") &&
+                  <button type="button" onClick={() => { void transfer.retry(file).catch(cause =>
+                    onFileError(cause instanceof Error ? cause.message : "文件重试失败")) }}>重试</button>}
+                {!busy && (("kind" in file && file.kind === "reselect") ||
+                  ["failed", "cancelled"].includes(transfer.state(file)?.phase ?? "")) &&
+                  <button type="button" onClick={() => { replaceIndex.current = index; picker.current?.click() }}>重新选择</button>}
                 <button
                   type="button"
                   aria-label={`移除附件 ${file.name}`}
@@ -161,14 +188,17 @@ export function BotNewChat({
           onChange={(event) => {
             const selected = Array.from(event.currentTarget.files ?? [])
             event.currentTarget.value = ""
-            if (!busy && selected.length) onFiles([...files, ...selected])
+            const index = replaceIndex.current
+            replaceIndex.current = null
+            if (!busy && selected.length) onFiles(index === null ? [...files, ...selected] :
+              files.map((file, i) => index === i ? selected[0] : file))
           }}
         />
         <button
           className="bot-icon-button"
           aria-label="添加新聊天附件"
           disabled={busy}
-          onClick={() => picker.current?.click()}
+          onClick={() => { replaceIndex.current = null; picker.current?.click() }}
         >
           <Plus size={20} />
         </button>
@@ -178,8 +208,40 @@ export function BotNewChat({
             recipients.length ? `发消息给 ${recipients.map(nameOf).join("和")}…` : "发消息给 Bot…"
           }
           value={draft}
-          disabled={busy}
+          disabled={busy && !processing}
           onChange={(event) => onDraft(event.target.value)}
+          onPaste={event => {
+            if (busy) return
+            const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted, true)
+            if (!paste.handled) return
+            event.preventDefault()
+            if (paste.text) {
+              const element = event.currentTarget
+              const start = element.selectionStart
+              const end = element.selectionEnd
+              onDraft(element.value.slice(0, start) + paste.text + element.value.slice(end))
+              queueMicrotask(() => element.setSelectionRange(start + paste.text.length, start + paste.text.length))
+            }
+            const owner = pasteOwner.current
+            setPastePending(n => n + 1)
+            void paste.inputs.then(inputs => {
+              return Promise.all(inputs.map(async (input): Promise<NewChatFile[]> => {
+                if (input.kind === "file") return [input.file]
+                const image = input.kind === "clipboard-request" ? await input.metadata : input.kind === "clipboard" ? input : undefined
+                return image ? [{ kind: "clipboard", name: image.filename, size: image.size, token: image.token }] : []
+              }))
+            }).then(results => {
+              const added = results.flat()
+              if (owner !== pasteOwner.current) {
+                for (const file of added) if ("kind" in file && file.kind === "clipboard") window.api.file.forgetClipboardImage(file.token)
+              } else if (added.length) {
+                const next = [...liveFiles.current, ...added]
+                liveFiles.current = next
+                onFiles(next)
+              }
+            }).catch(cause => onFileError(cause instanceof Error ? cause.message : "剪贴板图片读取失败"))
+              .finally(() => { if (owner === pasteOwner.current) setPastePending(n => n - 1) })
+          }}
           onKeyDown={(event) => {
             if (
               event.key !== "Enter" ||
@@ -189,7 +251,7 @@ export function BotNewChat({
             )
               return
             event.preventDefault()
-            if (!busy && recipients.length && (draft.trim() || files.length)) primaryAction()
+            if (!busy && !processing && !pastePending && !missingFiles && recipients.length && (draft.trim() || files.length)) primaryAction()
           }}
           rows={1}
         />
@@ -199,7 +261,7 @@ export function BotNewChat({
             ? "shrink-0 rounded-full bg-foreground px-3 py-2 text-xs text-background disabled:opacity-30"
             : "bot-group-send"}
           aria-label={reviewAttachments ? "查看附件发送范围" : "发送新聊天消息"}
-          disabled={busy || !recipients.length || (!draft.trim() && !files.length)}
+          disabled={busy || processing || Boolean(pastePending) || missingFiles || !recipients.length || (!draft.trim() && !files.length)}
           onClick={primaryAction}
         >
           {reviewAttachments ? "查看附件发送范围" : <ArrowUp size={20} />}

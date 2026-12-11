@@ -34,7 +34,8 @@ export class DocumentImages {
 
   candidates = 0
 
-  constructor(private readonly selected?: ReadonlyMap<number, number>) {}
+  constructor(private readonly selected?: ReadonlyMap<number, number>,
+    private readonly checkCancelled?: () => void) {}
 
   omit(reason: string) {
     this.omissions.add(reason)
@@ -46,6 +47,7 @@ export class DocumentImages {
   }
 
   private candidate(mime: string) {
+    this.checkCancelled?.()
     const extension = formats[mime.toLowerCase()]
     if (!extension) return this.omit("图片格式不支持")
     const sourceIndex = this.candidates++

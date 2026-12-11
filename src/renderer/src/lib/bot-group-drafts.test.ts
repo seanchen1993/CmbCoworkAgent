@@ -25,6 +25,17 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+it("holds direct new-chat group sends while a restored group attachment still needs reselection", async () => {
+  const key = groupDraftKey("local", group.id)
+  localStorage.setItem("attachment-jobs:v1:bot-group:" + key,
+    JSON.stringify([{ id: "old", attempt: 1, filename: "pending.txt", state: "reading" }]))
+  const client = { hostId: "local", sendGroup: vi.fn() } as unknown as BotClient
+  useBotGroupDrafts.getState().edit(key, { text: "new message", targets: ["a"] })
+  await sendGroupDraft(client, group)
+  expect(client.sendGroup).not.toHaveBeenCalled()
+  expect(useBotGroupDrafts.getState().drafts[key].error).toContain("待处理")
+})
+
 describe("durable group drafts", () => {
   const file: FileAttachment = {
     filename: "source.csv",

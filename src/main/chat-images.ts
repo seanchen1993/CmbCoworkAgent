@@ -71,28 +71,32 @@ function holdImageFile(threadId: string, root: string, id: string) {
 }
 
 export async function stageChatImage(threadId: string, name: string, bytes: ArrayBuffer,
-  options?: { deduplicationKey?: string; beforePublish?: () => void; draftWorkspace?: string }):
+  options?: { deduplicationKey?: string; beforePublish?: () => void; draftWorkspace?: string; signal?: AbortSignal }):
 Promise<FileAttachment> {
   const root = scope(threadId)
   const id = options?.deduplicationKey ? chatImageIdForKey(options.deduplicationKey) : randomUUID()
   const tempPath = join(root, randomUUID() + ".tmp")
   const size = bytes.byteLength
+  options?.signal?.throwIfAborted()
   try {
     await mkdir(root, { recursive: true, mode: 0o700 })
-    const result = await decodeChatImage(name, bytes, tempPath)
+    const result = await decodeChatImage(name, bytes, tempPath, options?.signal)
     if (scope(threadId) !== root) throw new Error("会话已变更")
+    options?.signal?.throwIfAborted()
     options?.beforePublish?.()
     publishingImages.add(join(root, id + ".webp"))
     await rename(tempPath, join(root, id + ".webp"))
-    if (options?.draftWorkspace !== undefined) {
-      try {
+    try {
+      options?.signal?.throwIfAborted()
+      if (options?.draftWorkspace !== undefined) {
         options.beforePublish?.()
         getDb().run("INSERT INTO chat_image_input_owners VALUES (?, '', ?, ?)",
           [threadId, id, options.draftWorkspace])
-      } catch (error) {
-        await rm(join(root, id + ".webp"), { force: true })
-        throw error
       }
+    } catch (error) {
+      // A deduplicated Bot asset can already have a different holder. Its hold releases it.
+      if (!options?.deduplicationKey) await rm(join(root, id + ".webp"), { force: true })
+      throw error
     }
     const image: ChatImageRef = { id, filename: basename(name), width: result.width, height: result.height }
     return { image, filename: image.filename, filePath: "", content: "",

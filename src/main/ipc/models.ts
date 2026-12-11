@@ -1,3 +1,4 @@
+import { registerFileJobs } from "../file-jobs"
 import {
   IpcMain,
   dialog,
@@ -4540,6 +4541,7 @@ export function registerModelHandlers(
   getMainWindow: () => BrowserWindow | null = () => null,
   trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
 ): void {
+  registerFileJobs(ipcMain, getMainWindow)
   const workspaceScanCleanupOwners = new Set<number>()
   // List all effective models.
   ipcMain.handle("models:list", () => {

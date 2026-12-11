@@ -4,6 +4,7 @@ import { BOT_INPUT_FILE_ID_PATTERN } from "../../../shared/bots/input-files"
 
 export const BOT_CONVERSATION_DRAFT_PREFIX = "cmb-bot-conversation-draft-v1:"
 export const ORDINARY_IMAGE_DRAFT_PREFIX = "cmb-ordinary-image-draft-v1:"
+export const FILE_JOB_DRAFT_PREFIX = "attachment-jobs:v1:"
 
 export function clearOrdinaryImageDrafts(threadId: string): void {
   const storage = globalThis.localStorage
@@ -12,6 +13,12 @@ export function clearOrdinaryImageDrafts(threadId: string): void {
   for (let i = storage.length - 1; i >= 0; i--) {
     const key = storage.key(i)
     if (key?.startsWith(prefix)) storage.removeItem(key)
+    if (key?.startsWith(FILE_JOB_DRAFT_PREFIX + "[")) {
+      try {
+        const identity = JSON.parse(key.slice(FILE_JOB_DRAFT_PREFIX.length))
+        if (identity[1] === threadId) storage.removeItem(key)
+      } catch { /* Other draft identities have separate cleanup paths. */ }
+    }
   }
 }
 
@@ -35,6 +42,10 @@ export const botDraftContentSchema = z.object({
     .array(
       z.object({
         filename: z.string().max(512),
+        draftJobId: z.string().uuid().optional(),
+        draftWorkspaceJob: z.string().max(32_768).optional(),
+        draftJobWorkspace: z.string().max(32_768).optional(),
+        previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
         filePath: z.string().max(4096),
         // Ordinary attachment parsing appends its truncation notice after the
         // 24k content budget. Preserve that valid output when linking a draft.

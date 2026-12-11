@@ -12,7 +12,9 @@ const { submittedAttachmentImages } = requireTypeScript("../src/shared/file-atta
 const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachment-message-parts.ts", import.meta.url)
 
 import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.mjs"
+import { verifyFileJobs } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
+const onlyFileJobs = process.argv.includes("--file-jobs")
 const profile = await mkdtemp(join(tmpdir(), "chat-attachment-e2e-"))
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(path|systemroot|windir|comspec|pathext|os|processor_architecture|number_of_processors|programfiles.*)$/i.test(key)))
@@ -47,6 +49,7 @@ try {
   }))
   for (const project of projects) await mkdir(join(profile, project.projectDir))
   await writeFile(join(env.CMB_COWORK_AGENT_HOME, "harness-board-projects.json"), JSON.stringify({ version: 1, projects }))
+  await seedFeatureWorkspace(profile)
   app = await _electron.launch({
     executablePath: packaged || (process.platform === "win32"
       ? join(root, "tests/support/electron-launcher.cmd") : env.CMB_E2E_ELECTRON_BIN),
@@ -59,6 +62,17 @@ try {
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
+  if (onlyFileJobs) await verifySentImageHistory(page, profile, bytes)
+  else await verifyAllAttachments(page, bytes)
+} finally {
+  try {
+    await app?.close()
+  } finally {
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+}
+
+async function verifyAllAttachments(page, bytes) {
   const docx = visualDocx([bytes, bytes, bytes, bytes])
   await writeFile(join(profile, "word.docx"), docx)
   await writeFile(join(profile, "script.html"), "<script>document.body.append('scripted report')</script>")
@@ -162,13 +176,6 @@ try {
   await verifyImageSendPresentation(app, page, result.threadId, profile, bytes)
   await verifyBotDraftComposerPreview(page, bytes)
   console.log("Attachment previews, image send, cancellation, reload, stop and workspace recovery passed")
-
-} finally {
-  try {
-    await app?.close()
-  } finally {
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-  }
 }
 
 async function verifyBotAttachmentPreviews(page, bytes, docx) {
@@ -248,7 +255,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
-      const content = raw.includes("A2 mixed recipient report") ? "(pass)" : answer
+      const content = raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ? "(pass)" : answer
       const base = { id: "inline-image-reply", created: 1, model: body.model }
       const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
         name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
@@ -291,6 +298,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await api.workspace.set(thread.thread_id, workspacePath)
       return thread.thread_id
     }, { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, workspacePath, title })
+    await verifyFileJobs({ app, page, workspacePath, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
+    if (onlyFileJobs) return
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(title, { exact: true }).first().click()
     const chat = page.locator(`[data-chat-thread-id="${threadId}"]`)
@@ -1402,7 +1411,7 @@ async function verifyProjectImageAttachments(page, workspacePath, bytes, modelRe
   )
 }
 
-async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
+async function seedFeatureWorkspace(workspacePath) {
   // Bind the fixture feature to its isolated directory through the production workspace store.
   await writeFile(
     join(env.CMB_COWORK_AGENT_HOME, "harness-board-features.v2.json"),
@@ -1419,6 +1428,9 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
       ]
     })
   )
+}
+
+async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
   const result = await page.evaluate(
     async ({ workspacePath, png, docx }) => {
       const api = window.api

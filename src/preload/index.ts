@@ -1,3 +1,4 @@
+import { createFileJobsBridge } from "./file-jobs"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -2373,6 +2374,7 @@ const api = {
     }
   },
   file: {
+    ...createFileJobsBridge(),
     readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
     previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
@@ -2418,8 +2420,8 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseBytes", request)
     },
-    select: (): Promise<AttachmentFileSelectionResult> => {
-      return ipcRenderer.invoke("file:select")
+    select: (scope?: import("../shared/file-jobs").FileJobScope): Promise<AttachmentFileSelectionResult> => {
+      return scope ? ipcRenderer.invoke("file-jobs:select", scope) : ipcRenderer.invoke("file:select")
     },
     selectDirectory: (options?: {
       title?: string

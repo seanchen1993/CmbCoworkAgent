@@ -19,6 +19,19 @@ afterEach(() => {
 })
 
 describe("bounded @file attachment reads", () => {
+  it("consumes an exact typed reference to an already prepared workspace job without fetching a second original", async () => {
+    const prepared = { filename: "report.docx", filePath: "bot-input:opaque", draftWorkspaceJob: "/work/report.docx",
+      botInputId: "current-input", size: 20, content: "Row 2", mimeType: "application/octet-stream", truncated: false }
+    const files = [{ path: "report.docx", is_dir: false, size: 20 }] as FileInfo[]
+    const rawMessage = "compare @report.docx"
+    expect(workspaceMentionDraftView(rawMessage, [], [], "/work", files, [prepared]).paths).toEqual([])
+    const read = vi.fn()
+    const resolved = await resolveAtFileAttachments({ rawMessage, attachments: [prepared], mentionedFiles: [], workspacePath: "/work",
+      workspaceFiles: files, maxAttachments: 256, maxTotalChars: 24_000, readWorkspaceAttachment: read, readWorkspaceFile: read })
+    expect(resolved.cleanedMessage).toBe("compare report.docx")
+    expect(resolved.attachments).toEqual([prepared])
+    expect(read).not.toHaveBeenCalled()
+  })
   it("plans workspace references alone and mixed with a dropped photo across model changes", async () => {
     const { attachmentVisualCount, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles } =
       await import("../../../../shared/attachment-delivery")

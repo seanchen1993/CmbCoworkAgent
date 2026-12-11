@@ -1,0 +1,41 @@
+import type { FileAttachment } from "./file-attachment"
+
+export type FileJobScope =
+  | { kind: "thread"; threadId: string; workspacePath: string | null }
+  | { kind: "bot"; botId: string; groupId?: string; workId?: string; threadId?: string }
+
+export type FileJobSource =
+  | { kind: "bytes"; filename: string; size: number }
+  | { kind: "selected"; grant: string; filePath: string }
+  | { kind: "workspace"; filePath: string }
+
+export interface FileJobItem {
+  attachmentId: string
+  attempt: number
+  source: FileJobSource
+}
+
+export interface FileJobTicket {
+  token: string
+  attachmentId: string
+  attempt: number
+}
+
+export interface FileJobBudget {
+  count: number
+  bytes: number
+  chars: number
+  images: number
+  imageBytes?: number
+}
+
+export interface FileJobsApi {
+  reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>
+  activateJob(ticket: FileJobTicket): Promise<void>
+  runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number): Promise<FileAttachment>
+  cancelJob(ticket: FileJobTicket): Promise<void>
+  acceptJob(ticket: FileJobTicket): Promise<void>
+  clipboardImage(): Promise<{ filename: string; size: number; token: string } | null>
+  readClipboardImage(token: string, ticket: FileJobTicket): Promise<ArrayBuffer>
+  forgetClipboardImage(token: string): void
+}

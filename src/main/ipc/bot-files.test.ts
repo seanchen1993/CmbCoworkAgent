@@ -247,6 +247,38 @@ it("keeps full photo detail among 255 tiny document figures and learns the legac
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+it("cancels queued and running decodes independently and gives the freed slot to the next image", async () => {
+  const png = await pngBytes()
+  const gate = new Int32Array(new SharedArrayBuffer(4))
+  fixture.sendImageGate.mockReturnValue(gate.buffer)
+  const running = new AbortController()
+  const waiting = new AbortController()
+  const jobs: Array<ReturnType<typeof decodeChatImage>> = []
+  try {
+    for (const signal of [running.signal, undefined, undefined]) {
+      jobs.push(decodeChatImage("image.png", png.slice(0), undefined, signal))
+      await vi.waitFor(() => expect(fixture.sendImageGate).toHaveBeenCalledTimes(jobs.length))
+    }
+    const original = png.slice(0)
+    const queued = decodeChatImage("removed.png", original, undefined, waiting.signal)
+    const next = decodeChatImage("next.png", png.slice(0), undefined, new AbortController().signal)
+    waiting.abort()
+    await expect(queued).rejects.toMatchObject({ name: "AbortError" })
+    expect(original.byteLength).toBe(png.byteLength)
+    running.abort()
+    await expect(jobs[0]).rejects.toMatchObject({ name: "AbortError" })
+    await vi.waitFor(() => expect(fixture.sendImageGate).toHaveBeenCalledTimes(4))
+    Atomics.store(gate, 0, 1)
+    Atomics.notify(gate, 0)
+    await expect(next).resolves.toHaveProperty("normalizedBytes")
+  } finally {
+    Atomics.store(gate, 0, 1)
+    Atomics.notify(gate, 0)
+    await Promise.allSettled(jobs)
+  }
+  expect((await Promise.allSettled(jobs)).map(job => job.status)).toEqual(["rejected", "fulfilled", "fulfilled"])
+})
+
 it("queues history reads before opening snapshots without taking an image send slot", async () => {
   const png = await pngBytes()
   const bytes = Buffer.from(png)

@@ -60,7 +60,7 @@ describe("attachment read authorization boundary", () => {
     expect(parserProtocol).toContain("MAX_ATTACHMENT_FILE_BYTES")
     expect(workerClient).toContain("maxOldGenerationSizeMb: 128")
     expect(workerClient).toContain("FILE_ATTACHMENT_PARSE_TIMEOUT_MS")
-    expect(workerClient).toContain("void worker.terminate()")
+    expect(workerClient).toContain("await worker.terminate()")
     expect(parser).toContain("MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES")
     expect(parser).toContain("assertBoundedOfficeArchive(buffer)")
   })

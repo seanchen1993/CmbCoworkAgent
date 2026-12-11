@@ -1,4 +1,6 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
+import { FileJobChip } from "@/components/chat/FileJobChip"
+import { useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
 import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
@@ -229,6 +231,53 @@ export function BotGroupConversation({
     }),
     [filePreviewThreadId, fileWorkspace, client, group.id]
   )
+  const jobScope = useMemo(() => client.hostId === "local" && attachmentBotId
+    ? { kind: "bot" as const, botId: attachmentBotId, groupId: group.id } : null,
+  [client.hostId, attachmentBotId, group.id])
+  const jobs = useComposerFileJobs({
+    scope: jobScope,
+    key: "bot-group:" + draftKey,
+    budget: () => {
+      const files = useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? []
+      return { count: files.length, bytes: files.reduce((sum, f) => sum + f.size, 0),
+        chars: files.reduce((sum, f) => sum + f.content.length, 0),
+        images: files.reduce((sum, f) => sum + attachmentVisualCount(f), 0),
+        imageBytes: files.reduce((sum, f) => sum + (f.previewImageBytes?.reduce<number>((n, size) => n + (size ?? 0), 0) ?? 0), 0) }
+    },
+    retract: id => {
+      const current = useBotGroupDrafts.getState().drafts[draftKey]
+      if (current) editDraft({ attachments: current.attachments.filter(file =>
+        (file as FileAttachment & { draftJobId?: string }).draftJobId !== id) })
+    },
+    publish: (_file, insert) => {
+      const current = useBotGroupDrafts.getState().drafts[draftKey]
+      if (!current || current.sending) throw new Error("群聊草稿已变更，请重新选择附件")
+      editDraft({ attachments: insert(current.attachments) })
+      const error = useBotGroupDrafts.getState().drafts[draftKey]?.storageError
+      if (error) {
+        editDraft({ attachments: current.attachments })
+        throw new Error(error)
+      }
+    }
+  })
+  const addJobs = async (inputs: ComposerFileInput[]) => {
+    if (!inputs.length || useBotGroupDrafts.getState().drafts[draftKey]?.sending) return
+    try {
+      if (!useBotGroupDrafts.getState().drafts[draftKey]) editDraft({ attachments: [] })
+      setError(null)
+      await jobs.add(inputs)
+    } catch (cause) { setError(botErrorMessage(cause, "添加群附件失败")) }
+  }
+  const pickJobs = async (replacement?: string) => {
+    if (!jobScope) return
+    try {
+      const picked = await window.api.file.select(jobScope)
+      if (picked.error) throw new Error(picked.error)
+      const inputs = picked.files.map(file => ({ kind: "selected" as const, ...file }))
+      if (replacement && inputs.length) await jobs.reselect(replacement, inputs[0])
+      else await addJobs(inputs)
+    } catch (cause) { setError(botErrorMessage(cause, "选择群附件失败")) }
+  }
   const [attaching, setAttaching] = useState(false)
   const attachmentLock = useRef(false)
   const attachmentGeneration = useRef(0)
@@ -241,6 +290,11 @@ export function BotGroupConversation({
     }
   }, [client, group.id])
   const attach = async (dropped?: File[]) => {
+    if (jobScope) {
+      if (dropped) await addJobs(dropped.map(file => ({ kind: "file", file })))
+      else await pickJobs()
+      return
+    }
     if (attachmentLock.current || useBotGroupDrafts.getState().drafts[draftKey]?.sending) return
     const member = members.find((bot) => !bot.archived && !bot.deleting)
     if (!member) {
@@ -462,7 +516,7 @@ export function BotGroupConversation({
       (!input.trim() && !draft.attachments.length) ||
       (!retrying && !targets.length) ||
       draft.sending ||
-      attachmentLock.current
+      attachmentLock.current || jobs.hasUnresolved()
     )
       return
     cancelSearchReveal()
@@ -1002,6 +1056,9 @@ export function BotGroupConversation({
               members={members}
               busy={busy}
               attaching={attaching}
+              jobs={jobs}
+              onReselect={id => void pickJobs(id)}
+              onPasteInputs={jobScope ? addJobs : undefined}
               inputRef={inputRef}
               editDraft={editDraft}
               attach={attach}
@@ -1094,6 +1151,9 @@ function GroupComposer({
   members,
   busy,
   attaching,
+  jobs,
+  onReselect,
+  onPasteInputs,
   inputRef,
   editDraft,
   attach,
@@ -1108,6 +1168,9 @@ function GroupComposer({
   members: BotDefinition[]
   busy: boolean
   attaching: boolean
+  jobs: ReturnType<typeof useComposerFileJobs>
+  onReselect: (id: string) => void
+  onPasteInputs?: (inputs: ComposerFileInput[]) => void
   inputRef: RefObject<BotGroupInputControl | null>
   editDraft: (patch: Parameters<ReturnType<typeof useBotGroupDrafts.getState>["edit"]>[1]) => void
   attach: (files?: File[]) => Promise<void>
@@ -1202,10 +1265,13 @@ function GroupComposer({
       )}
       {!retrying && draft.attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
-      {draft.attachments.length > 0 && (
-        <div className="flex flex-wrap gap-2 pb-2">
-          {draft.attachments.map((file) => (
-            <span
+      {(draft.attachments.length > 0 || jobs.blocked) && (
+        <ul className="flex flex-wrap gap-2 pb-2">
+          {orderedComposerFileRows(draft.attachments, jobs.rows).map(row => {
+            if ("job" in row) return <FileJobChip key={row.job.id} job={row.job} controller={jobs} onReselect={onReselect} />
+            const file = row.file
+            return (
+            <li
               key={botAttachmentIdentity(file)}
               className="inline-flex max-w-full items-center gap-2 rounded-xl bg-muted px-3 py-1.5 text-xs"
             >
@@ -1224,9 +1290,9 @@ function GroupComposer({
               >
                 <X size={13} />
               </button>
-            </span>
-          ))}
-        </div>
+            </li>
+          )})}
+        </ul>
       )}
       <div
         className="bot-group-composer-fields"
@@ -1259,6 +1325,7 @@ function GroupComposer({
             return true
           }}
           onPasteFiles={(files) => void attach(files)}
+          onPasteInputs={onPasteInputs}
         />
         {(input.trim().length > 0 || draft.attachments.length > 0 || draft.sending) && (
           <button
@@ -1266,7 +1333,7 @@ function GroupComposer({
             className="bot-group-send"
             disabled={
               draft.sending ||
-              attaching ||
+              attaching || jobs.blocked ||
               (!input.trim() && !draft.attachments.length) ||
               (!retrying && !targets.length)
             }
