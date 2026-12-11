@@ -1,4 +1,4 @@
-import { providerInputProjection } from "../bots/provider-input-projection"
+import { forkProviderInputProjection } from "../bots/provider-input-projection"
 import { attachmentArchiveHistory } from "../agent/chat-image-middleware"
 import { captureImageScopeCleanup } from "../chat-images"
 import { attachmentClosingStart } from "../../shared/user-attachment-display"
@@ -7,7 +7,7 @@ import { saveWorkspaceProject } from "../db/chat-project"
 import { notifyChatProjectEdit } from "../services/chat-project-reporter"
 import { createBotThreadReplyResolver } from "../bots/thread-message-replies"
 import { copyForkInputProjections, readForkReplyOrigins } from "../bots/fork-input-projection"
-import { BOT_PREPARED_USER_REQUEST_KEY, hasBotAttachmentOrigin } from "../agent/agent-run-service"
+import { BOT_PREPARED_USER_REQUEST_KEY, botAttachmentOrigin } from "../agent/agent-run-service"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { BOT_FORK_DELIVERY_BOUNDARY, botHistoricalMessageReader, botHistoryHidesTitle, botLegacyHistoryRequests,
   decorateBotHistoryPage, protectedBotHistoryTitle, renamedBotHistoryTitleMetadata } from "../bots/history-input-projection"
@@ -669,7 +669,7 @@ async function copyForkedThreadMessages(input: {
   sourceRow: ThreadSummaryRow
 }): Promise<void> {
   if (input.visibleMessages.length === 0) return
-  const botInputs = providerInputProjection(input.sourceThreadId, input.sourceRow)
+  const botInputs = forkProviderInputProjection(input.sourceThreadId, input.sourceRow)
   for (
     let offset = 0;
     offset < input.visibleMessages.length;
@@ -750,13 +750,14 @@ async function copyForkedThreadMessages(input: {
         persistedMessages,
         excludedInputIds: ids => {
           const excluded = getUnconfirmedDesktopAttachmentMessageIds(input.sourceThreadId, ids)
-          const knownBotAttachments = visibleBatch.flatMap(message => {
-            if (normalizeIpcMessageRole(message.role) !== "user" || typeof message.rawIndex !== "number") return []
+          const known: string[] = [], ambiguous: string[] = []
+          for (const message of visibleBatch) {
+            if (normalizeIpcMessageRole(message.role) !== "user" || typeof message.rawIndex !== "number") continue
             const checkpoint = input.checkpointMessages?.[message.rawIndex]
-            return checkpoint && hasBotAttachmentOrigin(getCheckpointMessageAdditionalKwargs(checkpoint))
-              ? [message.id, message.renderId || message.id] : []
-          })
-          for (const [id, decision] of botInputs(ids, knownBotAttachments)) if (decision === null) excluded.add(id)
+            const origin = checkpoint && botAttachmentOrigin(getCheckpointMessageAdditionalKwargs(checkpoint))
+            if (origin) (origin === "attachment" ? known : ambiguous).push(message.id, message.renderId || message.id)
+          }
+          for (const [id, decision] of botInputs(ids, known, ambiguous)) if (decision === null) excluded.add(id)
           return excluded
         },
         prepared: inputs.filter(message => message.text !== null || legacy.has(message.id))
@@ -1938,7 +1939,7 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
                   ]
                 )
             : undefined
-          const forkBotInputs = providerInputProjection(sourceThreadId, sourceRow)
+          const forkBotInputs = forkProviderInputProjection(sourceThreadId, sourceRow)
           for (const { checkpoint } of checkpointHistory) {
             const isSelected = checkpoint.id === checkpointId
             // The synthetic latest tail must not make an invalid persisted cutoff valid.

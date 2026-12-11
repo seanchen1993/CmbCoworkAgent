@@ -1,7 +1,7 @@
 import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobTicket } from "../../../shared/file-jobs"
-import { fileJobId, type ComposerFileInput } from "./composer-file-jobs"
+import { draftFigureBudget, prepareFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
   isVisualDocumentPath,
@@ -306,12 +306,15 @@ export class BotDraftFileTransfer {
         ...n, count: n.count + 1, bytes: n.bytes + f.size, chars: n.chars + f.content.length,
         images: n.images + (isChatImagePath(f.filename) ? 1 : f.embeddedImageCount ?? 0),
         imageBytes: n.imageBytes + (f.previewImageBytes?.reduce<number>((a, b) => a + (b ?? 0), 0) ?? 0)
-      }), { jobIds: [...jobIds], count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 })
+      }), { ...draftFigureBudget(attachments, true), jobIds: [...jobIds], count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 })
     }
     if (needed.length) {
       let tickets
       try {
-        tickets = await api.reserveJobs({ kind: "bot", botId, groupId }, needed.map((file,i) => ({
+        const scope = { kind: "bot" as const, botId, groupId }
+        if (budget().unmeasuredInputs?.length) await prepareFigureBudget(scope, budget, () => needed.some((file, i) => live(file, states[i])))
+        if (!isCurrent()) throw new Error("草稿已变更，请重新选择附件")
+        tickets = await api.reserveJobs(scope, needed.map((file,i) => ({
           attachmentId: states[i].id, attempt: states[i].attempt,
           source: { kind: "bytes", filename: file.name, size: file.size }
         })), budget())
@@ -333,6 +336,8 @@ export class BotDraftFileTransfer {
           this.notify()
           if ("kind" in file && file.kind !== "clipboard") throw new Error("请重新选择附件原件。")
           const bytes = "kind" in file ? await api.readClipboardImage(file.token, ticket) : await readFileJobBytes(file, state.controller.signal)
+          check()
+          if (budget().unmeasuredInputs?.length) await prepareFigureBudget({ kind: "bot", botId, groupId }, budget, () => live(file, state))
           check()
           const currentBudget = budget()
           const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars), currentBudget)

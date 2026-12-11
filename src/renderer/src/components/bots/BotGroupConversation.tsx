@@ -1,6 +1,6 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { FileJobChip } from "@/components/chat/FileJobChip"
-import { fileJobId, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { draftFigureBudget, fileJobId, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
 import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
@@ -239,7 +239,7 @@ export function BotGroupConversation({
     key: "bot-group:" + draftKey,
     budget: () => {
       const files = useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? []
-      return { jobIds: files.flatMap(file => fileJobId(file) ?? []),
+      return { ...draftFigureBudget(files, true), jobIds: files.flatMap(file => fileJobId(file) ?? []),
         count: files.length, bytes: files.reduce((sum, f) => sum + f.size, 0),
         chars: files.reduce((sum, f) => sum + f.content.length, 0),
         images: files.reduce((sum, f) => sum + attachmentVisualCount(f), 0),

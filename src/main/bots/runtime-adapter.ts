@@ -808,6 +808,8 @@ export function createLocalBotRunPort(
               : {}),
             message: {
               id: message.requestId,
+              botAttachmentInput: (message.origin.kind === "user" || message.origin.kind === "work") &&
+                Boolean(message.origin.inputFileIds?.length),
               ...(message.workId ? { botCanDispatch: stillAllowed } : {}),
               content: (mentionContext
                 ? browserPrefix +
@@ -1776,6 +1778,7 @@ export function createLocalBotRunPort(
               }),
               {
                 source: "bot",
+                botAttachmentInput: hasInputFiles || files.length > 0 || !!botFrozenScope(task),
                 ...(frozenScope ? {
                   botAttachmentDelivery: frozenScope, validateBotChatImageAccess,
                   onBotAttachmentDeliveryAttempt: () => getHost().attachmentTransportEvent(task.id, "attempt"),

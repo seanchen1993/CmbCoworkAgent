@@ -38,6 +38,24 @@ export function botInputImageCount(file: BotInputFile): number {
     ? count : 0
 }
 
+export function storedBotFigureSizes(file: BotInputFile) {
+  const count = botInputImageCount(file)
+  if (!Number.isSafeInteger(count) || count < 0 || count > MAX_CHAT_IMAGE_REFERENCES)
+    throw new Error("草稿图片数量超过上限")
+  const sizes = file.attachment?.previewImageBytes
+  if (!sizes || sizes.length !== count || Array.from(sizes).some(size =>
+    typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > 2 * 1024 * 1024)) return undefined
+  return sizes as number[]
+}
+
+/** Unknown legacy renditions have a 2 MiB per-figure upper bound. */
+export function botPreviewBudget(files: readonly BotInputFile[]) {
+  return files.reduce((sum, file) => {
+    const sizes = storedBotFigureSizes(file)
+    return sum + (sizes ? sizes.reduce((bytes, size) => bytes + size, 0) : botInputImageCount(file) * 2 * 1024 * 1024)
+  }, 0)
+}
+
 export function hasBotInputImages(file: BotInputFile): boolean {
   return botInputImageCount(file) > 0
 }

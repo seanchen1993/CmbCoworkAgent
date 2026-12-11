@@ -10,7 +10,7 @@ import {
   getThreadMessagesForForkReplay
 } from "../db"
 import { withCheckpointer } from "../agent/runtime"
-import { BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
+import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
 import type { SqlJsSaver } from "../checkpointer/sqljs-saver"
 import { forkReplayMessageDigest, readGraphInputForkReplay } from "../checkpointer/fork-replay-proof"
 import type { Message } from "../types"
@@ -337,6 +337,7 @@ export async function getDurableRuntimeTail(
           projected.additional_kwargs[BOT_PREPARED_USER_REQUEST_KEY] = content
         }
         const receipt = message.role === "user" ? images.get(message.id) : undefined
+        if (projected && receipt?.source === "bot") projected.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = true
         if (projected && receipt && receipt.source !== "bot" && typeof content !== "string") {
           if (receipt.preparedText !== undefined) projected.content = receipt.preparedText
           if (receipt.images.length) projected.additional_kwargs.cmb_chat_images = receipt.images

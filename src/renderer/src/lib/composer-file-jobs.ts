@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
-  attachmentSourceBudgetError, chatUploadExtensions, isChatImagePath } from "../../../shared/file-attachment"
+  attachmentImages, attachmentSourceBudgetError, chatUploadExtensions, isChatImagePath } from "../../../shared/file-attachment"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { readFileJobBytes } from "../../../shared/read-file-job"
@@ -16,7 +16,23 @@ interface WorkspaceSubmission {
   replacedCount: number
   claim: () => void
 }
-type Budget = FileJobBudget
+type Budget = FileJobBudget & { unmeasuredInputs?: string[] }
+
+export function draftFigureBudget(files: readonly FileAttachment[], bot: boolean) {
+  if (!bot) return { imageRefs: files.flatMap(file => attachmentImages(file).map(image => image.id)) }
+  const visual = files.filter(file => file.botInputId && (isChatImagePath(file.filename) || file.embeddedImageCount))
+  return { imageRefs: visual.map(file => file.botInputId!),
+    unmeasuredInputs: visual.filter(file => !file.previewImageBytes?.length ||
+      file.previewImageBytes.length !== (isChatImagePath(file.filename) ? 1 : file.embeddedImageCount) ||
+      file.previewImageBytes.some(size => !size)).map(file => file.botInputId!) }
+}
+
+export async function prepareFigureBudget(scope: FileJobScope, budget: () => Budget, current: () => boolean) {
+  for (const id of budget().unmeasuredInputs ?? []) {
+    if (!current()) return
+    if (budget().unmeasuredInputs?.includes(id)) await window.api.file.measureDraftImages(scope, [id])
+  }
+}
 type JobState = "waiting" | "reading" | "ready" | "failed" | "cancelled"
 export interface ComposerFileRow {
   id: string
@@ -248,6 +264,8 @@ export class ComposerFileJobs {
     const running: Promise<void>[] = []
     try {
       if (prior.length) await Promise.all(prior)
+      if (budget().unmeasuredInputs?.length) await prepareFigureBudget(scope, budget,
+        () => reservable.some(row => this.current(row.id, row.attempt)))
       const current = reservable.filter(row => this.current(row.id, row.attempt))
       if (!current.length) return
       const paths = shareMentionText ? current.flatMap(row => {
@@ -317,7 +335,10 @@ export class ComposerFileJobs {
         finally { if (this.reads.get(id) === read) this.reads.delete(id) }
       } else if (input.kind === "clipboard") bytes = await api.readClipboardImage(input.token, ticket)
       if (!this.current(id, attempt)) return
-      const currentBudget = this.options().budget()
+      const { scope, budget } = this.options()
+      if (scope && budget().unmeasuredInputs?.length) await prepareFigureBudget(scope, budget, () => this.current(id, attempt))
+      if (!this.current(id, attempt)) return
+      const currentBudget = budget()
       const available = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
       const maxLength = input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
       const result = await api.runJob(ticket, bytes, maxLength, currentBudget)

@@ -1,3 +1,4 @@
+import { BotAttachmentHistoryUnavailableError } from "./agent-run-service"
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
@@ -273,7 +274,10 @@ export async function inheritForkSummarization(input: {
         if (batch.length !== allowed.length || batch.some((message, i) => message !== allowed[i])) return
         if (end < event.cutoffIndex) await setImmediate()
       }
-    } catch { return }
+    } catch (error) {
+      if (error instanceof BotAttachmentHistoryUnavailableError) throw error
+      return
+    }
   }
   // A cutoff may end immediately before an assistant or user message, but
   // starting the effective tail with a tool result would orphan its call.

@@ -3,7 +3,7 @@ import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
 import { countTokensApproximately, createMiddleware, SystemMessage } from "langchain"
 import type { ProviderInputProjection } from "../bots/provider-input-projection"
-import { BOT_PREPARED_USER_REQUEST_KEY, hasBotAttachmentOrigin } from "./agent-run-service"
+import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY, botAttachmentOrigin } from "./agent-run-service"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
 import { boundChatImageReceipt, getChatImageSize, getUnconfirmedDesktopAttachmentMessageIds, readChatImage } from "../chat-images"
@@ -144,6 +144,7 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
     }
     if (!hasPixels && projected === text && !Array.isArray(declared) && !anchorChanged) return message
     delete additional.cmb_chat_images
+    if (additional.cmb_chat_images_source === "bot") additional[BOT_ATTACHMENT_INPUT_KEY] = true
     delete additional.cmb_chat_images_source
     return new HumanMessage({ content: projected, id: message.id, name: message.name, additional_kwargs: additional })
   })
@@ -165,9 +166,12 @@ export function providerAttachmentHistory(threadId: string, messages: BaseMessag
   const bot = options.botHistory
   const history = bot ? inputs.filter(input => input.id !== bot.currentId) : []
   const botIds = [...new Set(history.flatMap(input => [input.id, input.sourceId]))]
-  const knownBotAttachments = history.flatMap(input => hasBotAttachmentOrigin(input.message.additional_kwargs)
-    ? [input.id, input.sourceId] : [])
-  const decisions = botIds.length ? bot?.projections(botIds, knownBotAttachments) : undefined
+  const known: string[] = [], ambiguous: string[] = []
+  for (const input of history) {
+    const origin = botAttachmentOrigin(input.message.additional_kwargs)
+    if (origin) (origin === "attachment" ? known : ambiguous).push(input.id, input.sourceId)
+  }
+  const decisions = botIds.length ? bot?.projections(botIds, known, ambiguous) : undefined
   const blocked = new Set<BaseMessage>()
   for (const { message, id, sourceId } of inputs) {
     if (desktop?.has(id) || desktop?.has(sourceId) ||

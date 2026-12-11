@@ -395,6 +395,17 @@ export function getLocalBotHost(): LocalBotHost {
     })
     setWorkConversationLookup((threadId) => host?.conversationLinks.forThread(threadId) ?? null)
     setBotHistoryInputSource({
+      nativeBotId(threadId, row) {
+        const metadata = JSON.parse(row.metadata || "{}")
+        if (metadata.botHostId !== "local" || metadata.botWorkId || metadata.botMockBindingId ||
+            typeof metadata.botId !== "string") return
+        const local = getLocalBotHost()
+        if (typeof metadata.botGroupId === "string")
+          return threadId === `group-${metadata.botGroupId}-${metadata.botId}` ?
+            local.getGroupMember(metadata.botGroupId, metadata.botId).id : undefined
+        const bot = local.getBot(metadata.botId)
+        return bot.threadId === threadId ? bot.id : undefined
+      },
       forkInputs: readForkInputProjections,
       rememberPreviewSizes: (file, sizes) => getLocalBotHost().rememberPreviewSizes(file, sizes),
       imageInputs: (bot, work, message) => getLocalBotHost().desktopMessagePreviewInputs(bot, message, work),

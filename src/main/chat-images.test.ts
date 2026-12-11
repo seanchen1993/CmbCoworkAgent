@@ -5,6 +5,10 @@ import { promises as nativeFs } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { createServer } from "node:http"
+import { EventEmitter } from "node:events"
+import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
+import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../shared/chat-image-budget"
+import type { FileJobTicket } from "../shared/file-jobs"
 import { fileURLToPath } from "node:url"
 import { Worker, type WorkerOptions } from "node:worker_threads"
 import { transformSync } from "esbuild"
@@ -119,6 +123,7 @@ describe("chat image input", () => {
 
   it.each([
     { name: "ordinary", metadata: {}, count: 20 },
+    { name: "legacy-near-limit", metadata: {}, count: 16 },
     { name: "project-chat", metadata: { harnessProjectSession: { projectId: "p", kind: "chat" } }, count: 1 },
     { name: "project-feature", metadata: { harnessFeature: { projectId: "p", slug: "feature" } }, count: 1 }
   ])("persists zero delivered pixels and authorized previews through replay and fork ($name)", async ({ name, metadata, count }) => {
@@ -141,6 +146,44 @@ describe("chat image input", () => {
         documentImages: Array.from({ length: count }, (_, i) => ({ index: i, sourceIndex: i,
           extension: ".png", bytes: Uint8Array.from(pixels).buffer }))
       }, scope)
+      if (name === "legacy-near-limit") {
+        delete file.previewImageBytes
+        const ids = submittedAttachmentImages([file]).map(ref => ref.id)
+        const root = join(directory, "chat-images")
+        const leaves = readdirSync(root, { encoding: "utf8", recursive: true })
+        // Add a legal, ignorable RIFF chunk. Pixels stay decodable and the same file
+        // sizes are measured by quota admission and by the authorized history gallery.
+        const targetSize = (MAX_MODEL_REQUEST_IMAGE_BYTES - 32) / ids.length
+        for (const id of ids) {
+          const path = join(root, leaves.find(leaf => leaf.endsWith(id + ".webp"))!)
+          const original = readFileSync(path)
+          const padded = Buffer.alloc(targetSize)
+          original.copy(padded)
+          padded.writeUInt32LE(targetSize - 8, 4)
+          padded.write("JUNK", original.length)
+          padded.writeUInt32LE(targetSize - original.length - 8, original.length + 4)
+          writeFileSync(path, padded)
+        }
+        expect(ids.reduce((sum, id) => sum + getChatImageSize(threadId, id)!, 0)).toBe(MAX_MODEL_REQUEST_IMAGE_BYTES - 32)
+        const { registerFileJobs } = await import("./file-jobs")
+        const frame = { url: "file:///app/index.html" }
+        const sender = Object.assign(new EventEmitter(), { id: 57, mainFrame: frame, isDestroyed: () => false })
+        const event = { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent
+        const win = { webContents: sender, isDestroyed: () => false } as unknown as BrowserWindow
+        const handlers = new Map<string, (...args: unknown[]) => unknown>()
+        const ipc = { handle: (name: string, fn: (...args: unknown[]) => unknown) => handlers.set(name, fn) }
+        const stop = registerFileJobs(ipc as unknown as IpcMain, () => win)
+        const call = async (name: string, ...args: unknown[]) => handlers.get("file-jobs:" + name)!(event, ...args)
+        try {
+          const budget = { count: 1, bytes: file.size, chars: file.content.length, images: count, imageBytes: 0, imageRefs: ids, jobIds: [] }
+          const [ticket] = await call("reserve", { kind: "thread", threadId, workspacePath: null }, [{
+            attachmentId: crypto.randomUUID(), attempt: 1, source: { kind: "bytes", filename: "extra.png", size: pixels.length }
+          }], budget) as FileJobTicket[]
+          await call("activate", ticket)
+          await expect(call("run", ticket, Uint8Array.from(pixels).buffer, 0, budget)).rejects.toThrow(/24 MiB|上限|额度/)
+          expect(readdirSync(root, { encoding: "utf8", recursive: true }).sort()).toEqual(leaves.sort())
+        } finally { stop() }
+      }
       const inputs = { files: [file], userText: "", allowTextOnly: false }
       const preflight = { ...inputs, threadId, workspacePath: null, modelId: "custom:plain" }
       const checked = await preflightOrdinaryAttachmentDelivery(preflight, assertSender)
@@ -218,6 +261,12 @@ describe("chat image input", () => {
       expect(manifest.every(ref => ref.available)).toBe(true)
       expect(await previewMessageFigures(threadId, messageId, { kind: "thumbnail", ids: [manifest[0].id] },
         preview.assertCurrent)).toEqual([expect.objectContaining({ url: expect.stringMatching(/^data:image/) })])
+      if (name === "legacy-near-limit") {
+        const [last] = await previewMessageFigures(threadId, messageId, { kind: "full", ids: [manifest[count - 1].id] },
+          preview.assertCurrent)
+        expect(last?.url).toMatch(/^data:image\/webp;base64,/)
+        expect(await sharp(Buffer.from(last.url!.split(",")[1], "base64")).metadata()).toMatchObject({ width: 2, height: 2 })
+      }
       await copyBoundChatImages(threadId, fork, messageId)
       db.deleteThread(threadId)
       await sweepChatImageStorage()
@@ -268,13 +317,12 @@ describe("chat image input", () => {
     }
   }, 30_000)
 
-  it.each(["unknown", "rejected"] as const)("retains a distinct provider result after %s and refuses replay", result => {
-    const file = { filename: "report.png", content: "", filePath: "", mimeType: "image/webp",
-      size: 10, truncated: false, image: { ...request.chatImages[0], width: 1, height: 1 } }
-    const input = { ...request, userMessageId: crypto.randomUUID(), attachmentInputs: {
+  it.each(["unknown", "rejected"] as const)("retains a distinct provider result after %s and refuses replay", async result => {
+    const pixels = await sharp({ create: { width: 1, height: 1, channels: 3, background: "blue" } }).png().toBuffer()
+    const file = await stageChatImage(request.threadId, "report.png", Uint8Array.from(pixels).buffer, { draftWorkspace: "" })
+    const input = { ...request, chatImages: [{ ...file.image!, slot: 0 }], userMessageId: crypto.randomUUID(), attachmentInputs: {
       files: [file], userText: "question", allowTextOnly: true }, attachmentDelivery: {
       version: 1 as const, mode: "text" as const, modelId: "plain", capability: "text" as const, omittedImages: 1 } }
-    db.getDb().run("INSERT OR IGNORE INTO chat_image_input_owners VALUES (?, '', ?, '')", ["parent", file.image.id])
     const claim = beginChatImageSubmission(input)
     if (!claim || !("owner" in claim)) throw new Error("missing claim")
     claim.owner.accept(input.message, [])

@@ -1,10 +1,10 @@
-import { BotImageImportBatch, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
+import { BotImageImportBatch, measureBotDraftImages, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
 import type { BotPreviewScope, PreviewQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { registerBotFileJobAdapter } from "../file-jobs"
 
-import { botImageMime, botInputImageCount } from "../../shared/bots/input-files"
+import { botImageMime, botInputImageCount, storedBotFigureSizes } from "../../shared/bots/input-files"
 
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { isSupportedFile } from "../file-parser"
@@ -722,9 +722,25 @@ export function registerBotFileHandlers(
       if (currentThread !== workspace) throw new BotError("CONFLICT", "工作区已变更，请重新选择附件")
     }
     assertOwner()
+    const lookupDraftInput = (id: string) => {
+      assertOwner()
+      imageWindow(event)
+      return host.desktopAttachmentPreviewInput(bot.id, botIdentifier(id), group, work?.id)
+    }
     const cleanups = new Map<string, () => Promise<void>>()
     return {
       assertCurrent: assertOwner,
+      measureDraftImages: ids => measureBotDraftImages(ids, lookupDraftInput, (file, sizes) => host.rememberPreviewSizes(file, sizes)),
+      draftImages: ids => {
+        let bytes = 0, count = 0
+        for (const id of ids) {
+          const sizes = storedBotFigureSizes(lookupDraftInput(id))
+          if (!sizes) throw new Error("草稿原件尺寸尚未核实，请重试或重新选择附件")
+          count += sizes.length
+          bytes += sizes.reduce((sum, size) => sum + size, 0)
+        }
+        return { count, bytes }
+      },
       workspaceSource: async value => {
         assertOwner()
         if (group || scope.threadId !== threadId)

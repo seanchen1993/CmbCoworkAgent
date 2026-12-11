@@ -3,8 +3,10 @@ import { createHash } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { LocalBotHost } from "./host"
+import * as imageImport from "./image-import"
 import { BotStore } from "./store"
 import { projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
@@ -14,7 +16,7 @@ import { botDraftExcerpts } from "../../shared/bots/attachment-excerpts"
 import type { FileAttachment } from "../../shared/file-attachment"
 
 const report: FileAttachment = { filename: "report.docx", size: 1234, truncated: false,
-  filePath: "", mimeType: "application/docx", content: "销售表：42 【图 1】", embeddedImageCount: 20,
+  filePath: "", mimeType: "application/docx", content: "销售表：42 【图 1】", embeddedImageCount: 20, previewImageBytes: Array(20).fill(70),
   textSource: { firstAuthorOffset: 0 } }
 
 function fixture(clock?: () => number, path = ":memory:") {
@@ -38,6 +40,46 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it.each(["private", "group"])("measures a pre-existing %s draft before its first text-only receipt", async surface => {
+    const f = fixture()
+    const endpoint = f.store.attachmentEndpoint
+    const host = new LocalBotHost(f.store, { onAvailable: () => () => {}, acquire: () => null })
+    f.store.attachmentEndpoint = endpoint
+    const old = { ...report, previewImageBytes: undefined }
+    const group = surface === "group"
+    const file = group ? f.store.retainGroupImage(f.group.id, old, "/old/report.docx")
+      : f.store.retainInputFile(f.b.id, old, "/old/report.docx")
+    const ids = [file.botInputId!], userText = "Review"
+    const input = { ...(group ? { groupId: f.group.id, targetBotIds: [f.b.id] } : { botId: f.b.id }),
+      inputIds: ids, userText }
+    const measure = vi.spyOn(imageImport, "measureBotDraftImages").mockImplementation(async (ids, lookup, remember) => {
+      for (const id of ids) remember(lookup(id), Array(20).fill(70))
+    })
+    try {
+      const recipients = await host.preflightAttachments(input)
+      expect(recipients[0].scope.mode).toBe("text")
+      expect(measure).toHaveBeenCalledOnce()
+      const stored = f.store.preflightAttachmentSources(input).files[0]
+      expect(stored.attachment?.previewImageBytes).toEqual(Array(20).fill(70))
+      const message = userText + buildAttachmentMessageParts([file]).attachmentModelBlocks
+      const submit = () => group ? f.store.sendGroup({ groupId: f.group.id, targetBotIds: [f.b.id],
+        text: message, inputImageIds: ids, requestId: "old-group", attachmentSubmission: { userText, recipients } })
+        : f.store.enqueue({ botId: f.b.id, requestId: "old-private", message, inputFileIds: ids,
+          attachmentSubmission: { userText, recipients } })
+      f.store.rememberPreviewSizes(stored, Array(20).fill(1_429_752))
+      expect(submit).toThrow("24 MiB")
+      f.store.rememberPreviewSizes(stored, Array(20).fill(70))
+      const accepted = submit()
+      f.store.rememberPreviewSizes(stored, Array(20).fill(1_429_752))
+      if (group) expect(submit()).toBe(false)
+      else expect(submit()).toEqual(accepted)
+    } finally {
+      measure.mockRestore()
+      await host.stop()
+      f.db.close()
+    }
+  })
+
   it("persists mixed scopes, sends no raw file to the quoted author, and retries only the failed recipient", () => {
     const f = fixture()
     try {

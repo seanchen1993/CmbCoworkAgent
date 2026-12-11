@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { BotInputFile } from "../../shared/bots/input-files"
 
-import { previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages } from "./image-import"
+import { measureBotDraftImages, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages } from "./image-import"
 import { inputFileSnapshot } from "./input-files"
 
 const fixture = vi.hoisted(() => ({ decode: vi.fn(), parse: vi.fn(), close: vi.fn(), path: "" }))
@@ -41,6 +41,29 @@ it("retains four document previews in order and closes the source descriptor", a
   expect(images.every(image => image.group === "report.docx（input-00000000-0000-0000-0000-000000000001）")).toBe(true)
   expect(fixture.close).toHaveBeenCalledOnce()
 })
+it("measures twenty small older figures once during concurrent uploads and rejects revoked originals", async () => {
+  const file = { id: "older", blockHash: "selected", file: { filename: "report.docx", size: 1 },
+    attachment: { embeddedImageCount: 20 } } as BotInputFile
+  fixture.parse.mockResolvedValue({ documentImages: Array.from({ length: 20 }, (_, index) => ({
+    index, extension: ".png", bytes: new ArrayBuffer(1)
+  })) })
+  fixture.decode.mockResolvedValue({ data: new Uint8Array(70) })
+  const remember = vi.fn((file: BotInputFile, sizes: (number | null)[]) => { file.attachment!.previewImageBytes = sizes })
+  const measure = () => measureBotDraftImages([file.id], () => file, remember)
+  await Promise.all([measure(), measure()])
+  expect(fixture.parse).toHaveBeenCalledOnce()
+  expect(fixture.decode).toHaveBeenCalledTimes(20)
+  expect(remember).toHaveBeenCalledOnce()
+  expect(file.attachment!.previewImageBytes).toEqual(Array(20).fill(70))
+  delete file.attachment!.previewImageBytes
+  let allowed = true
+  const lookup = () => { if (!allowed) throw Error("revoked"); return file }
+  fixture.decode.mockImplementationOnce(async () => { allowed = false; return { data: new Uint8Array(70) } })
+  await expect(measureBotDraftImages([file.id], lookup, remember)).rejects.toThrow("revoked")
+  expect(fixture.decode).toHaveBeenCalledTimes(21)
+  expect(remember).toHaveBeenCalledTimes(1)
+})
+
 it("bounds aggregate normalized preview bytes even when source bytes are small", async () => {
   await expect(preview(13)).rejects.toThrow("图片预览合计超过客户端字节上限")
   expect(fixture.decode).toHaveBeenCalledTimes(12)

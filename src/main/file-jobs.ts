@@ -1,3 +1,5 @@
+import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
+import { captureOrdinaryImageDraft, stageOrdinaryDocument } from "./workspace-chat-image"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
@@ -15,6 +17,8 @@ type Location = { root: string; path: string }
 
 export interface FileJobAdapter {
   assertCurrent(): void
+  draftImages?(ids: string[]): { count: number; bytes: number }
+  measureDraftImages?(ids: string[]): Promise<void>
   workspaceSource(filePath: string): Promise<Location>
   run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number;
     signal: AbortSignal; assertCurrent(): void }): Promise<FileAttachment>
@@ -44,18 +48,17 @@ function scopeKey(owner: number, scope: FileJobScope) {
   throw new Error("附件草稿归属无效")
 }
 
-async function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWindow: () => void): Promise<FileJobAdapter> {
+function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWindow: () => void): FileJobAdapter {
   checkWindow()
   if (scope.kind === "bot") {
     if (!captureBot) throw new Error("Bot 文件入口不可用")
     return captureBot(scope, event)
   }
-  const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
   const draft = captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, checkWindow)
-  const { discardChatDraftImage, getChatImageSize, stageChatImage } = await import("./chat-images")
   const threadId = scope.threadId
   return {
     assertCurrent: draft.assertCurrent,
+    draftImages: ids => ({ count: ids.length, bytes: draftChatImageBytes(threadId, ids) }),
     async workspaceSource(filePath) {
       if (!draft.root) throw new Error("请先选择工作区")
       const { resolveWorkspacePreviewCandidate } = await import("./workspace-file-preview/reader")
@@ -91,6 +94,24 @@ async function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, ch
       for (const ref of attachmentImages(file)) await discardChatDraftImage(threadId, draft.root, ref.id)
     }
   }
+}
+
+function validateImageRefs(ids: string[]) {
+  if (!Array.isArray(ids) || ids.length > MAX_ATTACHMENT_PICKER_FILES || new Set(ids).size !== ids.length ||
+      Array.from(ids).some(id => !validId(id))) throw new Error("草稿图片引用无效")
+}
+
+function trustedDraftBudget(adapter: FileJobAdapter, budget: FileJobBudget) {
+  validateFileJobBudget(budget)
+  if (budget.imageRefs === undefined) {
+    // Previous bridges supplied no identity. A normalized figure cannot exceed 2 MiB.
+    return { ...budget, imageBytes: Math.max(budget.imageBytes ?? 0, budget.images * 2 * 1024 * 1024) }
+  }
+  validateImageRefs(budget.imageRefs)
+  adapter.assertCurrent()
+  const sizes = budget.imageRefs.length ? adapter.draftImages?.(budget.imageRefs) : { count: 0, bytes: 0 }
+  if (!sizes || sizes.count !== budget.images) throw new Error("草稿图片不完整，请重新选择附件")
+  return { ...budget, imageBytes: sizes.bytes }
 }
 
 function fingerprint(file: StableFileHandle) {
@@ -136,6 +157,15 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   }
   const win = (event: IpcMainInvokeEvent) => assertChatAttachmentWindow(event, getWindow)
 
+  ipc.handle("file-jobs:measure-draft-images", async (event, scope: FileJobScope, ids: string[]) => {
+    win(event)
+    scopeKey(event.sender.id, scope)
+    validateImageRefs(ids)
+    const adapter = captureAdapter(scope, event, () => { win(event) })
+    if (!adapter.measureDraftImages) throw new Error("此草稿不支持测量 Bot 原件")
+    await adapter.measureDraftImages(ids)
+    adapter.assertCurrent()
+  })
   ipc.handle("file-jobs:allow-paste", event => { win(event) })
   ipc.handle("file-jobs:allow-clipboard-bytes", (event, ticket: FileJobTicket, size: number) => {
     win(event)
@@ -184,10 +214,11 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     const owner = event.sender.id, draft = scopeKey(owner, scope)
     if (!Array.isArray(items) || !items.length || items.length > MAX_ATTACHMENT_PICKER_FILES ||
         preparing + items.length > 512) throw new Error("文件作业队列已满")
+    const adapter = captureAdapter(scope, event, () => { win(event) })
+    existing = trustedDraftBudget(adapter, existing)
     const releaseBudget = jobs.prepareReservation(draft, existing)
     preparing += items.length
     try {
-      const adapter = await captureAdapter(scope, event, () => { win(event) })
       const check = () => { win(event); adapter.assertCurrent() }
       const tasks: PreparedFileJob[] = []
       const usedPicks = new Set<string>()
@@ -216,7 +247,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
             (scope.kind === "thread" && source.kind !== "workspace" &&
               !chatUploadExtensions.includes(path.extname(filename).toLowerCase()))) throw new Error("附件格式或大小无效")
         const saved = snap
-        tasks.push({ item, size, handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check, rollback: file => adapter.rollback(file),
+        tasks.push({ item, size, trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check, rollback: file => adapter.rollback(file),
           async run(input, maxLength, signal) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
             assertCurrent()

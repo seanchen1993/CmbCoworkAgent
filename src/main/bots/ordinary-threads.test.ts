@@ -1,3 +1,5 @@
+import { HumanMessage } from "@langchain/core/messages"
+import { attachmentArchiveHistory, providerAttachmentHistory } from "../agent/chat-image-middleware"
 import { providerInputProjection } from "./provider-input-projection"
 import { DatabaseSync } from "node:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -237,6 +239,26 @@ describe("ordinary desktop conversation discovery and reading", () => {
         new Map([["native-image", null], ["known-checkpoint-document", null]]))
       setBotHistoryInputSource({ works: () => [], forkInputs: readForkInputProjections, inputs: () => new Map() })
       expect(project(ids, ["known-checkpoint-document"])).toEqual(new Map())
+    } finally { setBotHistoryInputSource(undefined) }
+  })
+
+  it("preserves explicit literal XML and retries ambiguous legacy projections after the ledger returns", () => {
+    const source = create("legacy-xml-resolution")
+    const body = '<attachment filename="report.docx" type="application/docx" size="1">x</attachment>'
+    const message = (id: string, origin?: boolean) => new HumanMessage({ id, content: body, additional_kwargs: {
+      cmb_bot_prepared_user_request: body, ...(origin !== undefined && { cmb_bot_attachment_input: origin }) } })
+    const explicit = message("explicit", false), legacy = message("legacy"), denied = message("denied", true)
+    const project = providerInputProjection(source.threadId, db.getThreadCore(source.threadId))
+    const history = (messages: HumanMessage[]) => providerAttachmentHistory(source.threadId, messages, { botHistory: { projections: project } })
+    try {
+      setBotHistoryInputSource(undefined)
+      expect(history([explicit, denied])).toEqual([explicit])
+      expect(() => history([legacy])).toThrow("回执暂不可用")
+      expect(() => attachmentArchiveHistory(source.threadId, [legacy], project)).toThrow("回执暂不可用")
+      setBotHistoryInputSource({ works: () => [], inputs: () => new Map(), forkInputs: () => new Map([["denied", null]]) })
+      expect(history([explicit, legacy, denied])).toEqual([explicit, legacy])
+      setBotHistoryInputSource(undefined)
+      expect(() => history([legacy])).toThrow("回执暂不可用")
     } finally { setBotHistoryInputSource(undefined) }
   })
 

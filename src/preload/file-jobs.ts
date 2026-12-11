@@ -14,6 +14,7 @@ export function createFileJobsBridge(): FileJobsApi {
     setTimeout(() => { canPaste = false }, 0)
   }, true)
   return {
+    measureDraftImages: (scope, ids) => ipcRenderer.invoke("file-jobs:measure-draft-images", scope, ids),
     reserveJobs: (scope, items, existing) => ipcRenderer.invoke("file-jobs:reserve", scope, items, existing),
     activateJob: ticket => ipcRenderer.invoke("file-jobs:activate", ticket),
     runJob: (ticket, bytes, maxLength, existing) => ipcRenderer.invoke("file-jobs:run", ticket, bytes, maxLength, existing),

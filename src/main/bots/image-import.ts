@@ -3,7 +3,7 @@ import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "../
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { botPreviewFigureId, type PreviewFigure, type PreviewQuery } from "../../shared/attachment-preview"
 import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
-import { botInputImageCount, isBotImageInput } from "../../shared/bots/input-files"
+import { botInputImageCount, isBotImageInput, storedBotFigureSizes } from "../../shared/bots/input-files"
 import { BotError } from "../../shared/bots/contracts"
 import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises"
@@ -152,10 +152,35 @@ class PreviewBudgetError extends Error {
   constructor() { super("图片预览合计超过客户端字节上限") }
 }
 
+/** Called only when a new upload needs the normalized lengths of authorized older originals. */
+export async function measureBotDraftImages(ids: string[], lookup: (id: string) => BotInputFile,
+  remember: RememberPreviewSizes) {
+  await withPreviewRead(async () => {
+    let count = 0, bytes = 0
+    for (const id of ids) {
+      const file = lookup(id)
+      count += botInputImageCount(file)
+      if (count > MAX_CHAT_IMAGE_REFERENCES) throw new Error("草稿图片数量超过上限")
+      let sizes = storedBotFigureSizes(file)
+      if (!sizes) {
+        const check = () => revalidatePreviewFiles([file], () => [lookup(id)])
+        sizes = []
+        await readBotAttachmentImages(file, "draft-budget:" + id,
+          { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES - bytes, decodedSizes: sizes, metadataOnly: check })
+        check()
+        if (sizes.length !== botInputImageCount(file)) throw new Error("无法核实草稿图片，请重新选择附件")
+        remember(file, sizes)
+      }
+      bytes += sizes.reduce((sum, size) => sum + size, 0)
+      if (bytes > MAX_MODEL_REQUEST_IMAGE_BYTES) throw new PreviewBudgetError()
+    }
+  })
+}
+
 export async function readBotAttachmentImages(
   file: BotInputFile,
   lane: string,
-  budget: { remainingBytes: number; decodedSizes?: number[] } = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
+  budget: { remainingBytes: number; decodedSizes?: number[]; metadataOnly?: () => void } = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
 ): Promise<DraftAttachmentImage[]> {
   const { filename, size } = file.file
   const direct = Boolean(botImageMime(filename, size))
@@ -166,18 +191,23 @@ export async function readBotAttachmentImages(
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   const images: DraftAttachmentImage[] = []
   const add = async (name: string, source: ArrayBuffer, label: string, group?: string) => {
+    budget.metadataOnly?.()
     if (budget.remainingBytes <= 0) throw new PreviewBudgetError()
     const { data } = await decodePreviewImage(name, source)
     if (!data) throw new Error("图片预览不可用")
     if (data.byteLength > budget.remainingBytes) throw new PreviewBudgetError()
     budget.remainingBytes -= data.byteLength
     budget.decodedSizes?.push(data.byteLength)
-    images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64"), group })
+    if (!budget.metadataOnly) images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64"), group })
   }
   if (direct) await add(filename, bytes, filename)
   else {
     const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
-    const parsed = await getFileAttachmentParserClient("preview").parse({ kind: "bytes", fileName: filename, bytes }, 1, lane, true)
+    budget.metadataOnly?.()
+    const count = file.attachment!.embeddedImageCount!
+    const select = budget.metadataOnly && file.attachment?.embeddedImageSources
+      ? { indices: Array.from({ length: count }, (_, i) => i), count, sources: file.attachment.embeddedImageSources } : true
+    const parsed = await getFileAttachmentParserClient("preview").parse({ kind: "bytes", fileName: filename, bytes }, 1, lane, select)
     if (parsed.documentImages?.length !== file.attachment?.embeddedImageCount)
       throw new Error("文档内嵌图片读取不完整")
     const group = filename + "（" + file.id + "）"

@@ -13,11 +13,18 @@ import type { CurrentRunQueuedMessage } from "./current-run-message-queue"
 /** Model-facing request text from trusted Bot preparation. The visible transcript is separate. */
 export const BOT_PREPARED_USER_REQUEST_KEY = "cmb_bot_prepared_user_request"
 
-/** Older text-only checkpoints identify a Bot attachment through its trusted prepared body. */
-export function hasBotAttachmentOrigin(metadata: Record<string, unknown> | undefined): boolean {
+export class BotAttachmentHistoryUnavailableError extends Error {
+  constructor() { super("Bot 消息附件回执暂不可用，请稍后重试。") }
+}
+
+export const BOT_ATTACHMENT_INPUT_KEY = "cmb_bot_attachment_input"
+
+/** Receipt identity is supplied only by the host. A legacy prepared string alone is ambiguous. */
+export function botAttachmentOrigin(metadata: Record<string, unknown> | undefined): "attachment" | "ambiguous" | undefined {
+  if (metadata?.cmb_chat_images_source === "bot" || metadata?.[BOT_ATTACHMENT_INPUT_KEY] === true) return "attachment"
+  if (metadata?.[BOT_ATTACHMENT_INPUT_KEY] === false) return
   const prepared = metadata?.[BOT_PREPARED_USER_REQUEST_KEY]
-  return metadata?.cmb_chat_images_source === "bot" ||
-    (typeof prepared === "string" && /<attachment(?:\s|>)/i.test(prepared))
+  return typeof prepared === "string" && /<attachment(?:\s|>)/i.test(prepared) ? "ambiguous" : undefined
 }
 
 export interface AgentRunSteerRequest {
@@ -232,6 +239,7 @@ export interface AgentRunExecutionContext {
     memoryUserText?: string
     extraSystemPrompt?: string
   } | undefined
+  botAttachmentInput?: boolean
   botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onBotAttachmentDeliveryConfirmed?: () => void
   onBotAttachmentDeliveryAttempt?: () => void

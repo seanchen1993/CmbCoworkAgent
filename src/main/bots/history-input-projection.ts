@@ -23,6 +23,7 @@ export type HistoricalBotMessageOrigin = import("../../shared/bots/contracts").B
   imageSelection?: { botId: string; workId: string; ids: string[] }
 }
 type HistorySource = {
+  nativeBotId?(threadId: string, row: ThreadIncarnationRow): string | undefined
   rememberPreviewSizes?: import("./image-import").RememberPreviewSizes
   imageInputs?(botId: string, workId: string, messageId: string): import("../../shared/bots/input-files").BotInputFile[]
   forkInputs?(threadId: string, ids: readonly string[]): ReadonlyMap<string, string | null>
@@ -253,14 +254,16 @@ export function botHistoryInputProjection(
     if (!workIds.has(current.botId)) workIds.set(current.botId, new Set())
     workIds.get(current.botId)!.add(current.workId)
   }
-  if (!workIds.size && !current && !history.forkInputs) return undefined
+  const nativeBot = current ? undefined : history.nativeBotId?.(threadId, row)
+  if (!workIds.size && !nativeBot && !current && !history.forkInputs) return undefined
   return (ids, purpose) => {
     const result = new Map<string, string | null>(history.forkInputs?.(threadId, ids))
     const merge = (decisions: ReadonlyMap<string, string | null>) => {
       for (const [id, text] of decisions) if (result.get(id) !== null) result.set(id, text)
     }
     for (const [botId, workIdsForBot] of workIds) merge(history.inputs(botId, threadId, ids, [...workIdsForBot], purpose))
-    if (current && !current.workId) merge(history.inputs(current.botId, threadId, ids, undefined, purpose))
+    const privateBot = current && !current.workId ? current.botId : nativeBot
+    if (privateBot) merge(history.inputs(privateBot, threadId, ids, undefined, purpose))
     return result
   }
 }

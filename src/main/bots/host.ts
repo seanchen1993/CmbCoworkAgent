@@ -23,6 +23,8 @@ import type {
   BotWorkUnlinkInput
 } from "../../shared/bots/thread-history"
 import type { AgentRunTerminal } from "../agent/agent-run-service"
+import { botInputImageCount, botPreviewBudget, storedBotFigureSizes } from "../../shared/bots/input-files"
+import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { inputFileSnapshot, pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles } from "./input-files"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { hashBotFile } from "./file-copy"
@@ -2104,7 +2106,7 @@ export class LocalBotHost {
     return this.store.attachmentEndpoint!(this.getBot(botId), workId ? this.getWork(botId, workId) : null)
   }
 
-  async preflightAttachments(input: BotAttachmentPreflight) {
+  async preflightAttachments(input: BotAttachmentPreflight, assertSender?: () => void) {
     this.requireRunning()
     const row = () => {
       const work = input.botId && input.workId ? this.getWork(input.botId, input.workId) : undefined
@@ -2122,6 +2124,21 @@ export class LocalBotHost {
         this.store.rememberAttachmentTextSource(file, source, !!input.groupId)
       }
     }
+    assertSender?.()
+    if (botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES && files.some(file =>
+      botInputImageCount(file) && !storedBotFigureSizes(file))) {
+      const { measureBotDraftImages } = await import("./image-import")
+      const lookup = (id: string) => {
+        assertSender?.()
+        this.requireRunning()
+        const current = this.store.preflightAttachmentSources(input, row()).files.find(file => file.id === id)
+        if (!current) throw new BotError("CONFLICT", "草稿附件授权已变更")
+        return current
+      }
+      await measureBotDraftImages(files.filter(file => botInputImageCount(file)).map(file => file.id), lookup,
+        (file, sizes) => this.rememberPreviewSizes(file, sizes))
+    }
+    assertSender?.()
     return this.store.preflightAttachments(input, row())
   }
   queryGroupAttachmentSubmission(groupId: string, requestId: string) {

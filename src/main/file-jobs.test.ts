@@ -60,6 +60,21 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(rollback).not.toHaveBeenCalled()
   })
 
+  it("settles new visual bytes against trusted old originals despite a zero-byte UI snapshot", async () => {
+    const snapshot = { ...initial, images: 17, count: 1, jobIds: [], imageRefs: ["old"], imageBytes: 0 }
+    adapter.draftImages = vi.fn(() => ({ count: 17, bytes: 24_305_784 }))
+    run.mockResolvedValue({ filename: "more.png", mimeType: "image/png", size: 1, content: "", truncated: false,
+      filePath: "", embeddedImageCount: 1, previewImageBytes: [1_429_752] })
+    const item = { attachmentId: "more", attempt: 1, source: { kind: "bytes", filename: "more.png", size: 1 } }
+    const [ticket] = await call("reserve", scope, [item], snapshot) as unknown[]
+    await call("activate", ticket)
+    await expect(call("run", ticket, new ArrayBuffer(1), 24_000, snapshot)).rejects.toThrow("24 MiB")
+    await expect(call("accept", ticket)).rejects.toThrow("失效")
+    expect(rollback).toHaveBeenCalledOnce()
+    expect(adapter.draftImages).toHaveBeenCalledTimes(2)
+    await expect(call("reserve", scope, [item], { ...snapshot, imageRefs: [] })).rejects.toThrow("不完整")
+  })
+
   it("gives a new file all 25 characters after removing a handed-off 23,999-character file", async () => {
     const snapshot = { ...initial, jobIds: [] }
     const source = (attachmentId: string, size: number) => ({ attachmentId, attempt: 1,

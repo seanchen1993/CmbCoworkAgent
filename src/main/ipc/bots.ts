@@ -540,7 +540,8 @@ export function registerBotHandlers(
     hostFor(hostId).groupMessages(botIdentifier(id), parseGroupHistoryCursor(cursor))
   )
   ipcMain.handle("bots:attachments:preflight", (event, hostId: unknown, input: unknown) =>
-    desktopAttachmentHost(event, hostId).preflightAttachments(parseBotAttachmentPreflight(input)))
+    desktopAttachmentHost(event, hostId).preflightAttachments(parseBotAttachmentPreflight(input),
+      () => { desktopAttachmentHost(event, hostId) }))
   ipcMain.handle("bots:attachments:group-receipt", (event, hostId, groupId, requestId) =>
     desktopAttachmentHost(event, hostId).queryGroupAttachmentSubmission(botIdentifier(groupId), botIdentifier(requestId)))
   ipcMain.handle("bots:attachments:retry", (event, hostId, groupId, messageId, botId, attempt) => {

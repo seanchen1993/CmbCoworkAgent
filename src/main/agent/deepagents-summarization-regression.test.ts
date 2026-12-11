@@ -3134,12 +3134,13 @@ Continue with the latest explicit user request. Reuse the recorded file paths, s
         setCurrentRunMessageQueueOwner(id, runToken)
         try {
           expect(queueCurrentRunMessage(id, {
-            id, content: effective, displayContent: visible, botPreparedUserRequest: approved
+            id, content: effective, displayContent: visible, botPreparedUserRequest: approved, botAttachmentInput: false
           }, runToken)).toBe(true)
           const beforeModel = createCurrentRunMessageQueueMiddleware(runToken).beforeModel as unknown as (
             state: { messages: BaseMessage[] }, runtime: { configurable: { thread_id: string } }
           ) => Promise<{ messages: BaseMessage[] }>
           message = (await beforeModel({ messages: [] }, { configurable: { thread_id: id } })).messages[0]
+          expect(message.additional_kwargs.cmb_bot_attachment_input).toBe(false)
         } finally {
           clearCurrentRunMessageQueue(id, runToken)
         }

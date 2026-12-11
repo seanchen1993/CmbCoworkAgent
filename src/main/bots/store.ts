@@ -11,7 +11,8 @@ import type { BotWorkDeletionIdentity, BotWorkDeletionRecord } from "./work-dele
 import type { BotInputHistoryResolver } from "./attachment-storage"
 import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
-import { BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
+import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
+import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
@@ -434,6 +435,8 @@ export class BotStore {
       throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
+    if (botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
+      throw new BotError("CONFLICT", "草稿图片累计超过 24 MiB，请调整附件后重试")
     return botDeliveryPlan(bot.id, files, userText, this.attachmentEndpoint(bot, work), allowTextOnly, excerpts)
   }
 

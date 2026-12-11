@@ -269,7 +269,7 @@ import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-event
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
-import { fileJobId, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { draftFigureBudget, fileJobId, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { FileJobChip } from "./FileJobChip"
 import type { FileJobScope } from "../../../../shared/file-jobs"
 import { usePromptHistory } from "./usePromptHistory"
@@ -3015,6 +3015,7 @@ export function ChatContainer({
     workspacePath,
     key: JSON.stringify([surface, threadId, workspacePath, fileJobScope, currentThread && threadDraftIncarnation(currentThread)]),
     budget: () => ({
+      ...draftFigureBudget(attachmentsRef.current, fileJobScope?.kind === "bot"),
       jobIds: attachmentsRef.current.flatMap(file => fileJobId(file) ?? []),
       count: attachmentsRef.current.length + mentionedFilesRef.current.length,
       bytes: attachmentsRef.current.reduce((n, file) => n + file.size, 0),

@@ -8,6 +8,7 @@ import type { FileJobBudget, FileJobItem, FileJobTicket } from "../shared/file-j
 
 export interface PreparedFileJob {
   item: FileJobItem
+  trustedBudget?(budget: FileJobBudget): FileJobBudget
   handoffScope: string
   size: number
   assertCurrent(): void
@@ -200,6 +201,7 @@ export class FileJobManager {
       if (!Number.isSafeInteger(maxLength) || maxLength < 0 || maxLength > MAX_ATTACHMENT_TOTAL_CHARS)
         throw new Error("无效的附件正文额度")
       if (existing !== undefined) {
+        existing = entry.task.trustedBudget?.(existing) ?? existing
         validateFileJobBudget(existing)
         Object.assign(entry.budget, this.currentBudget(entry.draft, entry.budget, existing))
         validateFileJobBudget(entry.budget)

@@ -29,9 +29,12 @@ export interface FileJobBudget {
   imageBytes?: number
   /** Published file jobs already included in this draft's totals. */
   jobIds?: string[]
+  /** Ordinary staged figure IDs or Bot retained input IDs in this scope. */
+  imageRefs?: string[]
 }
 
 export interface FileJobsApi {
+  measureDraftImages(scope: FileJobScope, ids: string[]): Promise<void>
   reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>
   activateJob(ticket: FileJobTicket): Promise<void>
   runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number, existing?: FileJobBudget): Promise<FileAttachment>

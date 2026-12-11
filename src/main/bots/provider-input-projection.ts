@@ -1,29 +1,44 @@
+import { BotAttachmentHistoryUnavailableError } from "../agent/agent-run-service"
 import { getDb } from "../db"
 import { getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } from "../chat-images"
 import type { ThreadIncarnationRow } from "../services/thread-incarnation"
 import { readForkInputProjections } from "./fork-input-projection"
 import { botHistoryInputProjection } from "./history-input-projection"
 
-export type ProviderInputProjection = (ids: readonly string[], knownBotAttachments?: readonly string[]) =>
+export type ProviderInputProjection = (ids: readonly string[], knownBotAttachments?: readonly string[],
+  ambiguousLegacyInputs?: readonly string[]) =>
   ReadonlyMap<string, string | null>
 
 /** A temporarily unavailable Bot control database cannot authorize its recorded attachment messages. */
 export function providerInputProjection(threadId: string, row?: ThreadIncarnationRow | null,
   current?: { botId: string; workId?: string }, currentInputs?: ProviderInputProjection): ProviderInputProjection {
-  let lookup: ((ids: readonly string[]) => ReadonlyMap<string, string | null>) | undefined
-  return (ids, knownBotAttachments = []) => {
+  return resolveProviderInputs(threadId, row, false, current, currentInputs)
+}
+
+export function forkProviderInputProjection(threadId: string, row: ThreadIncarnationRow): ProviderInputProjection {
+  return resolveProviderInputs(threadId, row, true)
+}
+
+function resolveProviderInputs(threadId: string, row: ThreadIncarnationRow | null | undefined,
+  forFork: boolean, current?: { botId: string; workId?: string }, currentInputs?: ProviderInputProjection): ProviderInputProjection {
+  return (ids, knownBotAttachments = [], ambiguousLegacyInputs = []) => {
     if (!ids.length) return new Map()
     try {
-      lookup ??= (row && botHistoryInputProjection(threadId, row, current)) || currentInputs
+      const lookup = (row && botHistoryInputProjection(threadId, row, current)) || currentInputs
       if (lookup) return lookup(ids)
     } catch {
       // Retry discovery on the next request; the native message DB can still prove omissions.
-      lookup = undefined
     }
     const decisions = readForkInputProjections(threadId, ids)
+    const known = new Set(knownBotAttachments)
     for (const [id, receipt] of getChatImageHistoryProjections(threadId, ids))
-      if (receipt === null || receipt.source === "bot") decisions.set(id, null)
-    for (const id of knownBotAttachments) decisions.set(id, null)
+      if (receipt === null) decisions.set(id, null)
+      else if (receipt.source === "bot") known.add(id)
+    // A live request can omit a known attachment until its delivery is verified. A fork
+    // would make that transient omission permanent. XML alone cannot even prove attachment identity.
+    for (const id of [...ambiguousLegacyInputs, ...(forFork ? known : [])])
+      if (!decisions.has(id)) throw new BotAttachmentHistoryUnavailableError()
+    for (const id of known) if (!decisions.has(id)) decisions.set(id, null)
     return decisions
   }
 }

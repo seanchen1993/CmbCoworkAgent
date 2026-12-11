@@ -3766,6 +3766,88 @@ async function testForkPreservesBotHistoryProjection(): Promise<void> {
   }
 }
 
+async function testForkBotAttachmentIdentity(): Promise<void> {
+  const db = await import("../src/main/db/index.ts")
+  const { DatabaseSync } = await import("node:sqlite")
+  const { NativeSqliteAdapter } = await import("../src/main/db/native-sqlite-adapter.ts")
+  const { BotStore } = await import("../src/main/bots/store.ts")
+  const { SqlJsSaver } = await import("../src/main/checkpointer/sqljs-saver.ts")
+  const { getThreadCheckpointPath, deleteThreadCheckpoint } = await import("../src/main/storage.ts")
+  const { forkThread } = await import("../src/main/ipc/threads.ts")
+  const { setBotHistoryInputSource } = await import("../src/main/bots/history-input-projection.ts")
+  const { readForkInputProjections } = await import("../src/main/bots/fork-input-projection.ts")
+  const { buildAttachmentMessageParts } = await import("../src/shared/attachment-message-parts.ts")
+  const { captureThreadIncarnation } = await import("../src/main/services/thread-incarnation.ts")
+  const { dirname } = await import("node:path")
+  await db.initializeDatabase()
+  const control = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const store = new BotStore(control)
+  const ids: string[] = []
+  try {
+    const bot = store.create({ name: "Reader", instructions: "", color: "#123456", modelRef: null })
+    for (const legacy of [false, true]) {
+      const id = "fork-receipt-identity-" + legacy
+      ids.push(id)
+      const row = db.createThread(id, { title: "Original", agentMode: "normal" })
+      const ref = { kind: "local_thread" as const, threadId: id, incarnation: captureThreadIncarnation(row) }
+      const work = store.conversations.prepare({ botId: bot.id, operationId: id, conversation: ref, title: "Review", goal: "Review" })
+      store.conversations.bound(bot.id, work.id, ref)
+      const file = store.retainInputFile(bot.id, { filename: "report.docx", filePath: "", content: "42",
+        size: 16, mimeType: "application/docx", truncated: false, embeddedImageCount: 1,
+        textSource: { firstAuthorOffset: 0 } }, "/retained/report", work.id)
+      const body = buildAttachmentMessageParts([file]).attachmentModelBlocks.trim()
+      const prepared = (key: string, content: string, real: boolean) => ({ id: key, type: "human", content,
+        additional_kwargs: { cmb_bot_prepared_user_request: content, ...(!legacy && { cmb_bot_attachment_input: real }) } })
+      const literal = "How should I document the literal XML <attachment> in a schema?"
+      const messages = [prepared("literal-user", literal, false), prepared("copied-xml", body, false)]
+      if (legacy) {
+        store.attachmentEndpoint = () => ({ modelId: "custom:text", capability: "text" })
+        const inputIds = [file.botInputId!]
+        const recipients = store.preflightAttachments({ botId: bot.id, workId: work.id, inputIds, userText: "" })
+        const task = store.enqueue({ botId: bot.id, workId: work.id, requestId: "actual-input", inputFileIds: inputIds,
+          message: body, attachmentSubmission: { userText: "", recipients } })
+        store.transition(task.id, "running")
+        store.attachmentTransportEvent(task.id, "attempt")
+        store.attachmentTransportEvent(task.id, "rejected", 400)
+        store.transition(task.id, "failed")
+        messages.push(prepared(task.requestId, body, true))
+      }
+      const checkpoint = makeCheckpoint("boundary-" + legacy)
+      checkpoint.channel_values.messages = [...messages, { id: "answer", type: "ai", content: "Answer" }]
+      const filePath = getThreadCheckpointPath(id)
+      const saver = new SqlJsSaver(filePath)
+      await saver.put({ configurable: { thread_id: id, checkpoint_ns: "" } }, checkpoint, makeForkBoundaryMetadata(checkpoint.id, "answer"))
+      await saver.flushStrict()
+      await saver.close()
+      setBotHistoryInputSource(undefined)
+      if (legacy) {
+        const rows = () => db.getDb().exec("SELECT thread_id FROM threads ORDER BY thread_id")[0].values
+        const files = async () => (await readdir(dirname(filePath)))
+          .filter(filename => filename !== id + ".sqlite-shm" && filename !== id + ".sqlite-wal")
+        const beforeRows = rows(), beforeFiles = await files()
+        await assert.rejects(forkThread({ sourceThreadId: id }), /回执暂不可用/)
+        assert.deepEqual(rows(), beforeRows)
+        assert.deepEqual((await files()).sort(), beforeFiles.sort())
+        setBotHistoryInputSource({ works: thread => store.desktopDeliveryWorks(thread), forkInputs: readForkInputProjections,
+          inputs: (...args) => store.inputProjections(...args) })
+      }
+      const fork = await forkThread({ sourceThreadId: id })
+      ids.push(fork.thread.thread_id)
+      assert.deepEqual(readForkInputProjections(fork.thread.thread_id, ["literal-user", "copied-xml", "actual-input"]),
+        new Map(legacy ? [["actual-input", null]] : []))
+      assert.equal(db.getThreadMessagesByIds(fork.thread.thread_id, ["literal-user"])[0].content, literal)
+      assert.equal(db.getThreadMessagesByIds(fork.thread.thread_id, ["copied-xml"])[0].content, body)
+    }
+  } finally {
+    setBotHistoryInputSource(undefined)
+    for (const id of ids) {
+      db.deleteThread(id)
+      await closeAndDeleteThreadCheckpoint(id, deleteThreadCheckpoint)
+    }
+    control.close()
+  }
+}
+
 async function testNativeWorkForkTitleBeforeOpeningAndAfterRename(): Promise<void> {
   const { DatabaseSync } = await import("node:sqlite")
   const { NativeSqliteAdapter } = await import("../src/main/db/native-sqlite-adapter.ts")
@@ -3885,6 +3967,7 @@ async function main(): Promise<void> {
         }
       })
       try {
+        await testForkBotAttachmentIdentity()
         await testForkPreservesBotHistoryProjection()
         await testNativeWorkForkTitleBeforeOpeningAndAfterRename()
         await testForkThreadCopiesCheckpointThreadRowAndTranscript()

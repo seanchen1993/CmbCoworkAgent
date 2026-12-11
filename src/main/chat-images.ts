@@ -127,6 +127,18 @@ function imageSizeInScope(root: string, id: string): number | undefined {
   return undefined
 }
 
+export function draftChatImageBytes(threadId: string, ids: readonly string[], messageId?: string) {
+  let bytes = 0
+  for (const id of ids) {
+    assertImageInputOwner(threadId, id, messageId)
+    const size = getChatImageSize(threadId, id)
+    if (size === undefined) throw new Error("草稿图片已失效，请重新添加")
+    bytes += size
+  }
+  if (bytes > MAX_MODEL_REQUEST_IMAGE_BYTES) throw new Error("草稿图片累计超过 24 MiB")
+  return bytes
+}
+
 export async function readDraftChatImage(threadId: string, id: string, assertCurrent: () => void): Promise<string> {
   const assertOwner = () => {
     assertCurrent()
@@ -668,7 +680,8 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
   const db = getDb()
   const recovered = stored?.receipt
   if (!stored) {
-    for (const ref of chatImages) assertImageInputOwner(threadId, ref.id, userMessageId)
+    if (delivery) draftChatImageBytes(threadId, chatImages.map(ref => ref.id), userMessageId)
+    else for (const ref of chatImages) assertImageInputOwner(threadId, ref.id, userMessageId)
     db.run("INSERT INTO chat_image_messages (thread_id, message_id, request_digest, images_json) VALUES (?, ?, ?, ?)",
       [threadId, userMessageId, digest, JSON.stringify({ submissionId: userMessageId, phase: "reserved", scope: sourceScope, images: [] })])
   }

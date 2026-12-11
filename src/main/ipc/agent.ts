@@ -511,7 +511,7 @@ import { isKnowledgeDepositionBlocked } from "../services/knowledge-base-manager
 import { emitAppAttention } from "../app-attention-events"
 import { finishTraceInBackground } from "../agent/trace/collector"
 import {
-  BOT_PREPARED_USER_REQUEST_KEY,
+  BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY,
   createBrowserWindowAgentRunDelivery,
   registerActiveAgentRunCanceller,
   registerActiveAgentRunInspector,
@@ -6244,6 +6244,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             ...(peerFeedback
               ? { peerFeedback }
               : {
+                  ...(request.owner === "bot" ? { botAttachmentInput: message.botAttachmentInput } : {}),
                   ...(botPreparedUserRequest !== undefined ? { botPreparedUserRequest } : {}),
                   displayContent: neutralizeWorkflowPlumbingUserText(
                     messageDisplayContent || messageContent
@@ -9201,6 +9202,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   }
                 })
 
+          if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
+            userHumanMessage.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = runExecutionContext.botAttachmentInput
           if (frozenAttachment && userHumanMessage) {
             userHumanMessage.additional_kwargs.cmb_attachment_delivery = frozenAttachment
             if (runExecutionContext.source === "bot") userHumanMessage.additional_kwargs.cmb_chat_images_source = "bot"
