@@ -569,7 +569,7 @@ async function writeTypedBotFiles(root, folder, label) {
     kept: `${label}_${name}_KEPT`, omitted: `${label}_${name}_OMITTED`
   }))
   for (const file of files) {
-    const text = (file.head.padEnd(11_500, "x") + file.kept).padEnd(12_300, "y") + file.omitted
+    const text = (file.head.padEnd(11_000, "x") + file.kept).padEnd(12_300, "y") + file.omitted
     await writeFile(join(root, file.path), text.padEnd(29_000, "z"))
   }
   return files
@@ -596,15 +596,27 @@ async function verifyTypedBotWorkspaceFiles(editor, requests, model, files, ques
   for (let i = 0; i < 900 && !findTurn(); i++) await new Promise(resolve => setTimeout(resolve, 100))
   const turn = findTurn()
   assert.ok(turn, `The two exact typed paths must reach ${model}`)
+  const content = JSON.parse(turn)
+  const text = typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n")
   let last = -1
+  const lengths = []
   for (const { path, head, kept, omitted } of files) {
-    const offset = turn.indexOf(head)
+    const offset = text.indexOf(head)
     assert.ok(offset > last, `@${path} must occur once, in selection order`)
-    assert.equal(offset, turn.lastIndexOf(head))
-    assert.ok(turn.includes(kept), `@${path} must get its own 12k excerpt`)
-    assert.ok(!turn.includes(omitted), `@${path} must stay within its excerpt budget`)
+    assert.equal(offset, text.lastIndexOf(head))
+    const opener = text.lastIndexOf("<attachment ", offset)
+    const end = text.indexOf("\n</attachment>", offset)
+    assert.ok(opener >= 0 && end > offset)
+    assert.match(text.slice(opener, offset), /truncated="true">\nOriginal file retained (?:in your workspace:|at )/)
+    assert.ok(text.slice(offset, end).includes(kept), `@${path} must retain at least 11,000 original characters`)
+    assert.ok(!text.includes(omitted), `@${path} must stay within its excerpt budget`)
+    // Each 12k allocation also pays for the authorized reference to its retained original.
+    const chars = end - offset
+    assert.ok(chars >= 11_000 && chars <= 12_000, `@${path} delivered ${chars} original characters`)
+    lengths.push(chars)
     last = offset
   }
+  assert.ok(Math.abs(lengths[0] - lengths[1]) < 32, "Both equally large inputs must share the budget evenly")
 }
 
 async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
