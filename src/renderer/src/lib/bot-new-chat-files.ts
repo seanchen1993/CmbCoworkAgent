@@ -1,4 +1,7 @@
 import type { BotClient } from "../../../shared/bots/contracts"
+import { readFileJobBytes } from "../../../shared/read-file-job"
+import type { FileJobTicket } from "../../../shared/file-jobs"
+import type { ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
   isVisualDocumentPath,
@@ -10,7 +13,38 @@ import {
 } from "../../../shared/file-attachment"
 
 export type NewChatFile = File | { kind: "clipboard"; name: string; size: number; token: string } |
-  { kind: "reselect"; name: string; size: number }
+  { kind: "reselect"; name: string; size: number; detail?: string } |
+  { kind: "paste-pending"; name: string; size: number }
+export type EditNewChatFiles = (update: (current: NewChatFile[]) => NewChatFile[]) => boolean
+
+/** Insert at the gesture, then resolve that same position even if another input finishes first. */
+export async function addNewChatPaste(inputs: Promise<ComposerFileInput[]>, edit: EditNewChatFiles): Promise<void> {
+  const slot = { kind: "paste-pending" as const, name: "剪贴板附件", size: 0 }
+  edit(files => [...files, slot])
+  const added: NewChatFile[] = []
+  try {
+    for (const input of await inputs) {
+      if (input.kind === "file") added.push(input.file)
+      else {
+        const image = input.kind === "clipboard-request" ? await input.metadata : input.kind === "clipboard" ? input : null
+        if (!image) throw new Error("剪贴板图片已不可用")
+        added.push({ kind: "clipboard", name: image.filename, size: image.size, token: image.token })
+      }
+    }
+    if (!added.length) throw new Error("剪贴板中没有可用的附件")
+    let found = false
+    const saved = edit(files => {
+      found = files.includes(slot)
+      return found ? files.flatMap(file => file === slot ? added : [file]) : files
+    })
+    if (saved && found) return
+    throw new Error("无法添加剪贴板附件，请检查文件大小和数量")
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "剪贴板附件读取失败"
+    edit(files => files.includes(slot) ? files.map(file => file === slot ? { ...slot, kind: "reselect", detail } : file) : files)
+  }
+  for (const file of added) if ("kind" in file && file.kind === "clipboard") window.api.file.forgetClipboardImage(file.token)
+}
 
 /** New chat has no destination yet. Persist labels only, never a path or a clipboard capability. */
 export function newChatFileLabels(hostId: string, files?: readonly NewChatFile[]): NewChatFile[] {
@@ -28,7 +62,14 @@ export function newChatFileLabels(hostId: string, files?: readonly NewChatFile[]
       ? [{ kind: "reselect" as const, name: item.name, size: item.size }] : [])
   } catch { return [] }
 }
-type TransferState = { id: string; attempt: number; phase: "waiting" | "reading" | "ready" | "failed" | "cancelled"; detail?: string; ticket?: import("../../../shared/file-jobs").FileJobTicket }
+type TransferState = {
+  id: string
+  attempt: number
+  phase: "waiting" | "reading" | "ready" | "failed" | "cancelled"
+  controller: AbortController
+  detail?: string
+  ticket?: FileJobTicket
+}
 
 /** The new-chat picker has browser Files, before the destination can measure their image content. */
 export function isNewChatVisualFile(file: NewChatFile): boolean {
@@ -45,17 +86,52 @@ export function validateNewChatFiles(files: readonly NewChatFile[], existingCoun
     throw new Error("单个附件不能超过 5 MiB。")
 }
 
+type NewChatTarget = { text: string; attachments: FileAttachment[] }
+
+/** Remove only this handoff from a draft that may have changed while its IPC was pending. */
+export function rollbackNewChatHandoff(
+  previous: NewChatTarget, staged: NewChatTarget, current: NewChatTarget, added: readonly FileAttachment[]
+): NewChatTarget {
+  let text = current.text
+  if (text === staged.text) text = previous.text
+  else if (staged.text && text.startsWith(staged.text)) text = previous.text + text.slice(staged.text.length)
+  else if (previous.text && staged.text.startsWith(previous.text) && staged.text !== previous.text) {
+    const append = staged.text.slice(previous.text.length)
+    if (text.endsWith(append)) text = text.slice(0, -append.length)
+  }
+  const includes = (files: readonly FileAttachment[], file: FileAttachment) =>
+    files.some(item => item === file || Boolean(file.botInputId && file.botInputId === item.botInputId))
+  const remaining = current.attachments.filter(file => !includes(added, file))
+  const replaced = previous.attachments.filter(file => !includes(staged.attachments, file) && !includes(remaining, file))
+  return { text, attachments: [...replaced, ...remaining] }
+}
+
 /** Only the selected recipient receives bytes. Successful partial imports survive a retry. */
 export class BotDraftFileTransfer {
   private scope = ""
   private retained = new Map<NewChatFile, FileAttachment>()
   private states = new Map<NewChatFile, TransferState>()
-  private retryContext?: { botId: string; groupId?: string; existing: readonly FileAttachment[]; isCurrent: () => boolean }
+  private retryContext?: { client: BotClient; botId: string; groupId?: string; existing: readonly FileAttachment[]; isCurrent: () => boolean }
   private revision = 0
   private listeners = new Set<() => void>()
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   snapshot = () => this.revision
   state(file: NewChatFile) { return this.states.get(file) }
+  blocked(files: readonly NewChatFile[]): boolean {
+    return files.some(file => {
+      const state = this.states.get(file)
+      return ("kind" in file && file.kind !== "clipboard") || Boolean(state && state.phase !== "ready")
+    })
+  }
+  private begin(file: NewChatFile): TransferState {
+    const last = this.states.get(file)
+    const state: TransferState = {
+      id: last?.id ?? crypto.randomUUID(), attempt: (last?.attempt ?? 0) + 1,
+      phase: "waiting", controller: new AbortController()
+    }
+    this.states.set(file, state)
+    return state
+  }
   private notify() {
     this.revision++
     for (const listener of this.listeners) listener()
@@ -64,34 +140,69 @@ export class BotDraftFileTransfer {
     const state = this.states.get(file)
     if (!state) return
     state.phase = "cancelled"
+    state.controller.abort()
     this.retained.delete(file)
     const ticket = state.ticket
-    if (ticket) void window.api.file.cancelJob(ticket).catch(() => undefined)
+    if (ticket) {
+      delete state.ticket
+      void window.api.file.cancelJob(ticket).catch(() => undefined)
+    }
     this.notify()
   }
   /** The target has persisted the draft; only its retained inputs survive clearing the source. */
   async accept(): Promise<void> {
-    for (const [file, state] of this.states) {
-      if (!state.ticket || state.phase !== "ready") continue
-      try { await window.api.file.acceptJob(state.ticket); delete state.ticket }
-      catch (error) { this.cancel(file); throw error }
+    if (this.blocked([...this.states.keys()])) throw new Error("附件尚未就绪，无法移交。")
+    const entries = [...this.states].filter(([, state]) => state.ticket && state.phase === "ready")
+    if (!entries.length) return
+    try {
+      await window.api.file.acceptJobs(entries.map(([, state]) => state.ticket!))
+      for (const [, state] of entries) delete state.ticket
+    } catch (error) {
+      for (const [file, state] of entries) if (this.states.get(file) === state) this.cancel(file)
+      throw error
     }
   }
 
   async retry(file: NewChatFile): Promise<void> {
     const scope = this.retryContext
     const previous = this.states.get(file)
-    if (!scope || !previous || !["failed", "cancelled"].includes(previous.phase)) return
+    if (!previous || !["failed", "cancelled"].includes(previous.phase)) return
     if ("kind" in file) throw new Error("剪贴板或原文件需重新选择。")
+    if (!scope || !scope.isCurrent()) {
+      this.states.delete(file)
+      this.notify()
+      return
+    }
     const others = [...this.retained.entries()].filter(([other]) => other !== file).map(([, value]) => value)
-    await this.retainLocal(scope.botId, scope.groupId, [file], [...scope.existing, ...others], scope.isCurrent)
+    await this.prepare(scope.client, scope.botId, scope.groupId, [file], [...scope.existing, ...others], scope.isCurrent)
   }
 
   clear(): void {
+    this.keep([])
     this.scope = ""
     this.retryContext = undefined
-    for (const file of this.states.keys()) this.cancel(file)
-    this.states.clear()
+  }
+
+  close(): void {
+    this.retryContext = undefined
+    for (const [file, state] of this.states) {
+      if (state.phase === "waiting" || state.phase === "reading") this.cancel(file)
+      if (state.phase === "ready" && state.ticket) {
+        this.cancel(file)
+        this.states.delete(file)
+      }
+    }
+  }
+
+  resetDestination(): void {
+    this.scope = ""
+    this.retryContext = undefined
+    for (const [file, state] of this.states) {
+      if (state.phase === "failed" || state.phase === "cancelled") continue
+      const ready = state.phase === "ready"
+      this.cancel(file)
+      if (ready) this.states.delete(file)
+    }
     this.retained.clear()
   }
 
@@ -112,17 +223,22 @@ export class BotDraftFileTransfer {
     existing: readonly FileAttachment[],
     isCurrent: () => boolean
   ): Promise<FileAttachment[]> {
-    if (files.some(file => "kind" in file && file.kind === "reselect")) throw new Error("请重新选择附件原件。")
+    if (this.blocked(files)) throw new Error("请等待附件就绪，或逐项重试、重新选择或移除。")
     validateNewChatFiles(files, existing.length, existing.reduce((total, file) => total + file.size, 0))
     const scope = JSON.stringify([client.hostId, groupId ? "group" : "bot", groupId ?? botId])
     if (scope !== this.scope) {
-      this.clear()
+      this.resetDestination()
       this.scope = scope
     }
     // Removed files must not keep their blobs alive for the rest of the workspace session.
     this.keep(files)
+    this.retryContext = { client, botId, groupId, existing, isCurrent }
+    return this.prepare(client, botId, groupId, files, existing, isCurrent)
+  }
+
+  private async prepare(client: BotClient, botId: string, groupId: string | undefined, files: readonly NewChatFile[],
+    existing: readonly FileAttachment[], isCurrent: () => boolean): Promise<FileAttachment[]> {
     if (client.hostId === "local" && typeof window !== "undefined" && typeof window.api?.file?.reserveJobs === "function") {
-      this.retryContext = { botId, groupId, existing, isCurrent }
       return this.retainLocal(botId, groupId, files, existing, isCurrent)
     }
     let remaining = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - existing.reduce((sum, file) => sum + file.content.length, 0))
@@ -133,19 +249,26 @@ export class BotDraftFileTransfer {
         throw new Error("附件正文字数已达上限，可添加图片或含图文档。")
       let attachment = this.retained.get(file)
       if (!attachment) {
-        if ("kind" in file) throw new Error("剪贴板图片需在本机会话中重新粘贴。")
-        const bytes = await file.arrayBuffer()
-        if (!isCurrent()) throw new Error("收件人已切换，请重新选择。")
-        const imported = await client.attachFileBytes(
-          botId,
-          [{ fileName: file.name, bytes }],
-          remaining,
-          groupId
-        )
-        if (!isCurrent()) throw new Error("收件人已切换，请重新选择。")
-        attachment = imported[0]
-        if (imported.length !== 1 || !attachment) throw new Error("附件未能保留，请重试。")
-        this.retained.set(file, attachment)
+        const state = this.begin(file)
+        state.phase = "reading"
+        this.notify()
+        const check = () => {
+          if (state.controller.signal.aborted || !isCurrent()) throw new Error("文件已取消或收件人已切换，请重新选择。")
+        }
+        try {
+          if ("kind" in file) throw new Error("剪贴板图片需在本机会话中重新粘贴。")
+          const bytes = await readFileJobBytes(file, state.controller.signal)
+          check()
+          const imported = await client.attachFileBytes(botId, [{ fileName: file.name, bytes }], remaining, groupId)
+          check()
+          attachment = imported[0]
+          if (imported.length !== 1 || !attachment) throw new Error("附件未能保留，请重试。")
+          this.retained.set(file, attachment)
+          state.phase = "ready"
+        } catch (error) {
+          if (!state.controller.signal.aborted) state.phase = "failed"
+          throw error
+        } finally { this.notify() }
       }
       if (attachment.content.length > remaining)
         throw new Error("附件正文超过 24,000 字符，请减少附件后重试。")
@@ -159,12 +282,7 @@ export class BotDraftFileTransfer {
     existing: readonly FileAttachment[], isCurrent: () => boolean): Promise<FileAttachment[]> {
     const api = window.api.file
     const needed = files.filter(file => !this.retained.has(file))
-    const states = needed.map(file => {
-      const last = this.states.get(file)
-      const state: TransferState = { id: last?.id ?? crypto.randomUUID(), attempt: (last?.attempt ?? 0) + 1, phase: "waiting" }
-      this.states.set(file, state)
-      return state
-    })
+    const states = needed.map(file => this.begin(file))
     this.notify()
     const live = (file: NewChatFile, s: TransferState) => isCurrent() && this.states.get(file) === s && s.phase !== "cancelled"
     const used = () => [...existing, ...files.flatMap(file => this.retained.get(file) ?? [])]
@@ -195,8 +313,8 @@ export class BotDraftFileTransfer {
           check()
           state.phase = "reading"
           this.notify()
-          if ("kind" in file && file.kind === "reselect") throw new Error("请重新选择附件原件。")
-          const bytes = "kind" in file ? await api.readClipboardImage(file.token, ticket) : await file.arrayBuffer()
+          if ("kind" in file && file.kind !== "clipboard") throw new Error("请重新选择附件原件。")
+          const bytes = "kind" in file ? await api.readClipboardImage(file.token, ticket) : await readFileJobBytes(file, state.controller.signal)
           check()
           const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - budget().chars))
           check()

@@ -35,6 +35,7 @@ export interface FileJobsApi {
   runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number): Promise<FileAttachment>
   cancelJob(ticket: FileJobTicket): Promise<void>
   acceptJob(ticket: FileJobTicket): Promise<void>
+  acceptJobs(tickets: FileJobTicket[]): Promise<void>
   clipboardImage(): Promise<{ filename: string; size: number; token: string } | null>
   readClipboardImage(token: string, ticket: FileJobTicket): Promise<ArrayBuffer>
   forgetClipboardImage(token: string): void

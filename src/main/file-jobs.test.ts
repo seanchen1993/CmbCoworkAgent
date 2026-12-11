@@ -46,6 +46,20 @@ describe("file job IPC with native selection and workspace adapters", () => {
     sender.removeAllListeners()
     await rm(root, { recursive: true, force: true })
   })
+  it("requires one recipient for atomic handoff even when the group shares its budget", async () => {
+    const tickets: unknown[] = []
+    for (const botId of ["first", "second"]) {
+      const item = { attachmentId: botId, attempt: 1, source: { kind: "bytes", filename: "a.txt", size: 3 } }
+      const [ticket] = await call("reserve", { kind: "bot", groupId: "group", botId }, [item], initial) as unknown[]
+      await call("activate", ticket)
+      await call("run", ticket, new TextEncoder().encode("abc").buffer)
+      tickets.push(ticket)
+    }
+    await expect(call("accept-batch", tickets)).rejects.toThrow("同一草稿")
+    for (const ticket of tickets) await call("accept-batch", [ticket])
+    expect(rollback).not.toHaveBeenCalled()
+  })
+
   it("pins the selected file, binds its grant to one draft, and consumes it once", async () => {
     const filePath = path.join(root, "picked.txt")
     await writeFile(filePath, "old")

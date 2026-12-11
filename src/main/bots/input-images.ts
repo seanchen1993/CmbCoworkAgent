@@ -62,28 +62,21 @@ export async function prepareBotInputImages(
             ])
             const key = "bot-visual:" + botStageKey(task, file)
             const client = getFileAttachmentParserClient()
-            const cancel = () => client.cancelLatest(key)
-            signal.addEventListener("abort", cancel, { once: true })
-            try {
-              signal.throwIfAborted()
-              const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input },
-                undefined, key, true)
-              if (parsed.documentImages?.length !== botInputImageCount(file))
-                throw new Error("文档内嵌图片与上传版本不一致，请重新上传")
-              return parsed.documentImages.map(image => ({
-                ...image, name: "embedded" + image.extension,
-                filename: documentImageLabel(file.file.filename.slice(0, 430), image.index) + "（" + file.id + "）"
-              }))
-            } finally {
-              signal.removeEventListener("abort", cancel)
-            }
+            const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input },
+              undefined, key, true, signal)
+            if (parsed.documentImages?.length !== botInputImageCount(file))
+              throw new Error("文档内嵌图片与上传版本不一致，请重新上传")
+            return parsed.documentImages.map(image => ({
+              ...image, name: "embedded" + image.extension,
+              filename: documentImageLabel(file.file.filename.slice(0, 430), image.index) + "（" + file.id + "）"
+            }))
           })()
       for (const image of images) {
         signal.throwIfAborted()
         const key = imageKey(task, file, image.index)
         if (releases) releases.add(holdBotImageStage(threadId, key))
         const staged = await stage(threadId, image.name, image.bytes,
-          { deduplicationKey: key, beforePublish: () => signal.throwIfAborted() })
+          { deduplicationKey: key, signal })
         signal.throwIfAborted()
         if (!staged.image) throw new Error("图片解码失败")
         refs.push({ id: staged.image.id, filename: direct ? staged.filename : image.filename, slot: refs.length })

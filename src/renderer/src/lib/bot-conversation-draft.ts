@@ -74,10 +74,11 @@ const ordinaryImageDraft = draftFields.extend({
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 
-/** Restore only user-selected image descriptors for this incarnation and workspace. */
+/** Restore the file composer for this incarnation and workspace, including unready jobs. */
 export function bindOrdinaryImageDraft(context: DraftContext,
   row: Pick<Thread, "thread_id" | "created_at" | "metadata">, workspace: string | null,
-  onError: (error: string | null) => void): () => void {
+  onError: (error: string | null) => void,
+  jobs?: { hasUnresolved(): boolean; subscribe(listener: () => void): () => void }): () => void {
   const id = row.thread_id
   const root = normalizeGitWorkspacePathKey(workspace ?? "")
   const incarnation = threadIncarnationKey(threadDraftIncarnation(row))
@@ -91,7 +92,7 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   }
   if (state.draftAttachments.some(file => !inWorkspace(file)))
     context.getThreadActions(id).setDraftAttachments(state.draftAttachments.filter(inWorkspace))
-  return bindDraft(context, id, () => {
+  const restore = () => {
     let fromStorage = false
     const error = restoreDraft(context, id, () => {
       const record = loadBotDraftRecord(key, ordinaryImageDraft)
@@ -100,7 +101,8 @@ export function bindOrdinaryImageDraft(context: DraftContext,
       return record
     })
     const restored = context.getThreadState(id)
-    if (!error && fromStorage && ownsParkedImageComposer(restored, restored.queuedMessages ?? [], workspace, incarnation)) {
+    if (!error && fromStorage && !jobs?.hasUnresolved() &&
+        ownsParkedImageComposer(restored, restored.queuedMessages ?? [], workspace, incarnation)) {
       const actions = context.getThreadActions(id)
       actions.setDraftInput("")
       actions.setDraftAttachments([])
@@ -110,18 +112,28 @@ export function bindOrdinaryImageDraft(context: DraftContext,
       actions.setDraftBotReplyTo(null)
     }
     return error
-  }, () => {
+  }
+  let pending = jobs?.hasUnresolved() ?? false
+  const save = () => {
     if (isThreadRetired(id) || normalizeGitWorkspacePathKey(context.getThreadState(id).workspacePath ?? "") !== root)
       return null
     const { draft } = composerDraft(context, id)
-    const hasStagedFiles = draft.attachments.some(file =>
+    const hasStagedFiles = pending || draft.attachments.some(file =>
       ("draftJobId" in file && Boolean(file.draftJobId)) || attachmentImages(file).some(image => image.draftWorkspace === root))
     if (!hasStagedFiles && !saved) return null
     const error = saveBotDraftRecord<unknown>(key, hasStagedFiles ? draft : { version: 2, text: "", attachments: [] },
       ordinaryImageDraft, !hasStagedFiles)
     if (!error) saved = hasStagedFiles
     return error
-  }, onError)
+  }
+  const stopDraft = bindDraft(context, id, restore, save, onError)
+  const stopJobs = jobs?.subscribe(() => {
+    const next = jobs.hasUnresolved()
+    if (pending === next) return
+    pending = next
+    onError(save())
+  })
+  return () => { stopJobs?.(); stopDraft() }
 }
 
 function sameIncarnation(a: BotOrdinaryThreadRef["incarnation"], b: BotOrdinaryThreadRef["incarnation"]): boolean {

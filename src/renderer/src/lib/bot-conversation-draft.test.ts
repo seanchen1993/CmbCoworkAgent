@@ -146,6 +146,43 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   recovered.close()
 })
 
+it.each(["before selecting a file", "while the only file is pending"])("recovers a question typed %s without a ready attachment", when => {
+  const row: Thread = { thread_id: "pending-job", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  let pending = false
+  const listeners = new Set<() => void>()
+  const jobs = { hasUnresolved: () => pending, subscribe: (listener: () => void) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  } }
+  const changed = (blocked: boolean) => { pending = blocked; for (const listener of listeners) listener() }
+  const open = (workspace: string, thread = row) => {
+    const session = fixture()
+    session.publish({ workspacePath: workspace })
+    const close = bindOrdinaryImageDraft(session.context, thread, workspace, () => {}, jobs)
+    return { session, close }
+  }
+  const draft = open("/work")
+  if (when === "before selecting a file") draft.session.publish({ draftInput: "Compare these findings" })
+  changed(true)
+  if (when !== "before selecting a file") draft.session.publish({ draftInput: "Compare these findings" })
+  expect(draft.session.state().draftAttachments).toEqual([])
+  draft.close()
+  const other = open("/elsewhere")
+  expect(other.session.state().draftInput).toBe("")
+  other.close()
+  const reopened = open("/work")
+  expect(reopened.session.state().draftInput).toBe("Compare these findings")
+  changed(true) // A cancelled row stays visible and blocks sending until removed or reselected.
+  changed(false)
+  expect(reopened.session.state().draftInput).toBe("Compare these findings")
+  expect([...values.entries()].some(([key, value]) => key.includes("/work") && value.includes("Compare these findings"))).toBe(false)
+  reopened.session.publish({ draftInput: "" })
+  reopened.close()
+  const fresh = open("/work")
+  expect(fresh.session.state().draftInput).toBe("")
+  fresh.close()
+})
+
 it("restores a ready text job with its selection ID and workspace identity after renderer restart", () => {
   const row: Thread = { thread_id: "job-draft", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
   const selected = { ...file, draftJobId: "10000000-2000-4000-8000-000000000125",

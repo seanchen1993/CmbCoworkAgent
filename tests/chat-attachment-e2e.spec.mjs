@@ -561,11 +561,27 @@ async function verifyRoutedBotAttachment(page, png, requests, question, releaseW
   console.log("A2 selected-skill dispatcher sent no pixels and the worker's HTTP response confirmed the original submission")
 }
 
+async function verifyTypedBotWorkspaceFile(editor, requests, model, relativePath, question, marker) {
+  const start = requests.length
+  // Keep the caret outside the @ token and submit without clicking a suggestion.
+  await editor.fill(`@${relativePath} ${question}`)
+  await editor.press("Enter")
+  const findTurn = () => requests.slice(start).filter(body => body.model === model)
+    .map(body => JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content))
+    .find(content => content?.includes(question))
+  for (let i = 0; i < 900 && !findTurn(); i++) await new Promise(resolve => setTimeout(resolve, 100))
+  const turn = findTurn()
+  assert.ok(turn?.includes(marker), `The exact typed @${relativePath} must carry its authorized file contents on ${model}`)
+  assert.equal(turn.indexOf(marker), turn.lastIndexOf(marker), "The same @file was attached twice")
+}
+
 async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const title = "A2 linked excerpt draft", botName = "A2 excerpt recipient"
   const text = "A2 saved excerpt without an original file.".padEnd(24_000, "x")
   const docName = "budget-mention.docx"
   await writeFile(join(workspacePath, docName), visualDocx([png]))
+  await mkdir(join(workspacePath, "nested-work"), { recursive: true })
+  await writeFile(join(workspacePath, "nested-work", "typed.txt"), "WORK_TYPED_FILE_1481")
   const thread = await page.evaluate(async ({ title, botName, workspacePath }) => {
     await window.api.bots.create({ name: botName, modelRef: "custom:attachment-text", instructions: "Read the existing excerpt",
       color: "#168bea", memoryMode: "disabled" })
@@ -578,7 +594,8 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
   await dropDeliveryFiles(page, chat.locator("textarea.composer-textarea"), [
     { filename: "archived.txt", bytes: Array.from(Buffer.from(text)) }])
-  await chat.getByText("archived.txt", { exact: true }).first().waitFor()
+  await chat.getByRole("listitem").filter({ hasNot: page.getByRole("status") })
+    .getByRole("button", { name: "移除附件 archived.txt", exact: true }).waitFor()
   await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).click()
   const dialog = page.getByRole("dialog")
   await dialog.getByRole("combobox").selectOption({ label: botName })
@@ -602,7 +619,9 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.match(users, /Only extracted text is available/)
   assert.doesNotMatch(users, /Row 2/)
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
-  console.log("Linked work: the full 24,000-character excerpt reached HTTP, and the dropped photo and workspace document omitted their images")
+  await verifyTypedBotWorkspaceFile(editor, requests, "attachment-text", "nested-work/typed.txt",
+    "Read the typed work reference.", "WORK_TYPED_FILE_1481")
+  console.log("Linked work: the full excerpt, selected workspace document and exact typed workspace file reached HTTP")
 }
 
 async function verifyBotTextDelivery(page, png, requests) {
@@ -687,7 +706,8 @@ async function verifyBotTextDelivery(page, png, requests) {
   const noteQuestion = "Compare the selected nonvisual attachment."
   const privateText = "Private fixture row 314159"
   await dropDeliveryFiles(page, composer, [{ filename: "private-notes.txt", bytes: Array.from(Buffer.from(privateText)) }])
-  await composer.getByText("private-notes.txt", { exact: true }).first().waitFor()
+  await composer.getByRole("listitem").filter({ hasNot: page.getByRole("status") })
+    .getByRole("button", { name: "移除附件 private-notes.txt", exact: true }).waitFor()
   await input.fill(noteQuestion)
   await input.press("Enter")
   const publicRow = page.locator('.bot-group-message[data-user="true"]').filter({ hasText: noteQuestion })
@@ -715,6 +735,8 @@ async function verifyBotTextDelivery(page, png, requests) {
   const privateWorkspace = join(env.CMB_COWORK_AGENT_HOME, "bots", "workspaces", state.a)
   await mkdir(privateWorkspace, { recursive: true })
   await writeFile(join(privateWorkspace, "quota-photo.png"), png)
+  await mkdir(join(privateWorkspace, "nested-private"), { recursive: true })
+  await writeFile(join(privateWorkspace, "nested-private", "typed.txt"), "PRIVATE_TYPED_FILE_1493")
   await page.getByRole("button", { name: "A2 visual", exact: true }).click()
   const privateChat = page.locator('[data-chat-surface="bot"]')
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
@@ -732,6 +754,8 @@ async function verifyBotTextDelivery(page, png, requests) {
   const photoRequest = matches("image-history", quotaText)[0]?.messages.filter(m => m.role === "user").at(-1)?.content
   assert.ok(Array.isArray(photoRequest), "A private Bot must receive the full-budget excerpt and @photo")
   assert.equal(photoRequest.filter(part => part.type === "image_url").length, 1)
+  await verifyTypedBotWorkspaceFile(privateEditor, requests, "image-history", "nested-private/typed.txt",
+    "Read the typed private reference.", "PRIVATE_TYPED_FILE_1493")
   await verifyNewChatDeliveryReview(page, png, requests)
   console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
 }
@@ -1668,6 +1692,8 @@ async function submitDocuments(page, drop, composer, files, question) {
     for (const count of [1, 20])
       await page.getByRole("button", { name: `含 ${count} 张图`, exact: true }).waitFor()
     await composer.fill(question)
+    // Each job becomes ready independently. Submit after the last file's scope is visible.
+    await page.getByRole("status").filter({ hasText: /附件 4 · illustrated-report\.docx .*20 张图/ }).first().waitFor()
     await composer.press("Enter")
   } finally {
     await dataTransfer.dispose()

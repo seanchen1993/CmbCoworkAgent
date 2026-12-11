@@ -14,6 +14,7 @@ import React,{useState} from 'react';import {createRoot} from 'react-dom/client'
 import {BotsWorkspace} from './src/renderer/src/components/bots/BotsWorkspace';
 import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
+import {BotDraftFileTransfer} from './src/renderer/src/lib/bot-new-chat-files';
 const f=window.fixture={change:null,host:null,groups:[],imports:[],sent:[],creates:[],privateSent:[],opens:[],updates:[],createCalls:0,failBotCreate:false,failQueue:false,failImport:false,failGroupSend:false,deferCreate:false,deferBotCreate:false,releaseBot:null,release:null,store:useBotViewStore,groupStore:useBotGroupDrafts};
 const clientFor=hostId=>({hostId,
  create:async input=>{f.createCalls++;if(f.failBotCreate){f.failBotCreate=false;if(f.deferBotCreate){f.deferBotCreate=false;await new Promise(resolve=>f.releaseBot=resolve)}throw new Error('synthetic create failed')}const bot={...input,id:'created-'+hostId+'-'+(f.creates.length+1),hostId,threadId:'created-thread-'+(f.creates.length+1),archived:false,deleting:false,version:1,createdAt:1,updatedAt:1};f.creates.push(bot);f.snapshots[hostId]={...f.snapshots[hostId],bots:[...f.snapshots[hostId].bots,bot]};if(f.deferBotCreate){f.deferBotCreate=false;await new Promise(resolve=>f.releaseBot=resolve)}return bot},
@@ -25,8 +26,55 @@ const clientFor=hostId=>({hostId,
  attachFileBytes:async(botId,files,remaining,groupId)=>{f.imports.push({hostId,botId,groupId,files:await Promise.all(files.map(async x=>({name:x.fileName,bytes:Array.from(new Uint8Array(x.bytes))})))});if(f.failImport)throw new Error('synthetic import failure');return files.map(x=>({filename:x.fileName,filePath:'synthetic/'+x.fileName,content:'synthetic bytes only',mimeType:'text/plain',size:x.bytes.byteLength,truncated:false}))},
  sendGroup:async input=>{f.sent.push({hostId,...input});if(f.failGroupSend){f.failGroupSend=false;throw new Error('synthetic group send failed')}return []}
 });
-const clients={synthetic:clientFor('synthetic'),other:clientFor('other')};f.retryGroup=id=>{const group=f.groups.find(g=>g.id===id);return sendGroupDraft(clients[group.hostId],group)};
+const clients={synthetic:clientFor('synthetic'),other:clientFor('other'),local:clientFor('local')};f.retryGroup=id=>{const group=f.groups.find(g=>g.id===id);return sendGroupDraft(clients[group.hostId],group)};
 window.api={models:{getUserInfo:async()=>null}};window.electron={onNotifyMsg:()=>()=>{}};
+f.rejectFileHandoff=(concurrentEdit)=>{
+  f.cancelled=[];f.accepted=[];
+  window.api.file={
+    reserveJobs:async (_scope,items)=>items.map(item=>({attachmentId:item.attachmentId,attempt:item.attempt,token:item.source.filename})),
+    activateJob:async()=>{},
+    runJob:async(ticket,bytes)=>({filename:ticket.token,filePath:'synthetic/'+ticket.token,content:'text',mimeType:'text/plain',size:bytes.byteLength,truncated:false}),
+    cancelJob:async ticket=>{f.cancelled.push(ticket.token)},
+    acceptJobs:async tickets=>{
+      if(concurrentEdit==='group'){
+        const store=f.groupStore.getState(),key=JSON.stringify(['local',f.groups[0].id]),draft=store.drafts[key];
+        store.edit(key,{text:draft.text+'later text',attachments:[...draft.attachments,{...draft.attachments[0],filePath:'synthetic/later'}]});
+      }else{
+        const target=f.threads[f.creates[0].threadId];
+        f.accepted.push({names:tickets.map(x=>x.token),queued:target.queuedMessages.length});
+        if(concurrentEdit==='private'){
+          target.draftInput='rewritten text';
+          target.draftAttachments=[...target.draftAttachments,{...target.draftAttachments[0],filePath:'synthetic/later'}];
+        }
+      }
+      throw new Error('synthetic handoff rejected')
+    }
+  };
+};
+f.nativeAbortProbe = async () => {
+      const transfer = new BotDraftFileTransfer()
+      const file = new File([new Uint8Array(1024 * 1024)], "abort.txt")
+      const reader = FileReader.prototype.readAsArrayBuffer
+      let nativeAbort = false, publishes = 0
+      FileReader.prototype.readAsArrayBuffer = function(blob) {
+        this.addEventListener("abort", () => { nativeAbort = true }, { once: true })
+        this.addEventListener("loadstart", () => transfer.cancel(file), { once: true })
+        return reader.call(this, blob)
+      }
+      const api = (window as any).api
+      api.file = {
+        reserveJobs: async (_scope: unknown, items: any[]) => items.map(item => ({ ...item, token: "test" })),
+        activateJob: async () => {}, cancelJob: async () => {}, runJob: async () => { publishes++ }
+      }
+      try {
+        await transfer.retain({ hostId: "local" }, "bot", undefined, [file], [], () => true).catch(() => {})
+        return { nativeAbort, publishes, phase: transfer.state(file).phase, blocked: transfer.blocked([file]) }
+      } finally {
+        FileReader.prototype.readAsArrayBuffer = reader
+        transfer.clear()
+        delete api.file
+      }
+};
 function Fixture(){const [view,setView]=useState('bots'),[host,setHost]=useState('synthetic');f.change=setView;f.host=setHost;return <div data-fixture-host={host}>{view==='bots'?<BotsWorkspace client={clients[host]}/>:<button onClick={()=>setView('bots')}>Return synthetic Bots</button>}</div>}
 createRoot(document.getElementById('root')).render(<Fixture/>);
 `
@@ -278,6 +326,10 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const recipients = page.getByRole("combobox", { name: "选择聊天收件人", exact: true })
     await recipients.press("Enter")
     await page.getByRole("alert").getByText("synthetic import failure", { exact: true }).waitFor()
+    assert.equal(await page.getByRole("button", { name: "发送新聊天消息", exact: true }).isDisabled(), true)
+    assert.equal(await recipients.isDisabled(), true)
+    await draft.press("Enter")
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").imports.length), 1)
     assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     assert.equal(await page.evaluate(() => (window as any).fixture.groups.length), 1)
@@ -286,6 +338,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
     await page.evaluate(() => ((window as any).fixture.failImport = false))
+    assert.equal(await recipients.isDisabled(), true)
+    await page.getByRole("button", { name: "重试", exact: true }).click()
     await recipients.press("Enter")
     await page
       .locator(".bot-new-chat")
@@ -1092,6 +1146,56 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         target: ["Existing group draft with attachment", 1]
       }
     )
+    await resetFixture()
+    await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
+    await page.locator('[data-fixture-host="local"]').waitFor()
+    await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+    await page.keyboard.press("Control+Shift+N")
+    await page.evaluate(() => Reflect.get(window, "fixture").rejectFileHandoff())
+    await stageNewRecipient("Atomic handoff", "Keep both sources", "one.txt")
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "two.txt", mimeType: "text/plain", buffer: Buffer.from("second")
+    })
+    await draft.press("Enter")
+    await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
+    await page.getByRole("alert").getByText("synthetic handoff rejected", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      return [f.accepted, f.cancelled.sort(), f.privateSent.length, f.threads[f.creates[0].threadId].queuedMessages.length]
+    }), [[{ names: ["one.txt", "two.txt"], queued: 1 }], ["one.txt", "two.txt"], 0, 0])
+    assert.equal(await page.getByRole("button", { name: "重试", exact: true }).count(), 2)
+    assert.equal(await page.getByRole("button", { name: "发送新聊天消息", exact: true }).isDisabled(), true)
+    for (const target of ["private", "group"]) {
+      await resetFixture()
+      await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
+      await page.locator('[data-fixture-host="local"]').waitFor()
+      await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+      await page.keyboard.press("Control+Shift+N")
+      await page.evaluate(target => Reflect.get(window, "fixture").rejectFileHandoff(target), target)
+      if (target === "private") {
+        await stageNewRecipient("Edited target", "handoff", "report.docx")
+        await draft.press("Enter")
+        await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
+      } else {
+        await draft.fill("handoff")
+        await recipients.fill("Synthetic")
+        await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+        await page.locator('input[type="file"]').setInputFiles({
+          name: "report.docx", mimeType: "application/octet-stream", buffer: Buffer.from("fixture")
+        })
+        await draft.press("Enter")
+      }
+      await page.getByRole("alert").getByText("synthetic handoff rejected", { exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(target => {
+        const f = Reflect.get(window, "fixture")
+        const current = target === "group" ? f.groupStore.getState().drafts[JSON.stringify(["local", f.groups[0].id])] :
+          f.threads[f.creates[0].threadId]
+        return [current.text ?? current.draftInput, (current.attachments ?? current.draftAttachments).map((file: { filePath: string }) => file.filePath)]
+      }, target), [target === "group" ? "later text" : "rewritten text", ["synthetic/later"]])
+    }
+    // Abort a native Chromium FileReader while it is actively reading for a local new-chat job.
+    assert.deepEqual(await page.evaluate(() => Reflect.get(window, "fixture").nativeAbortProbe()),
+      { nativeAbort: true, publishes: 0, phase: "cancelled", blocked: true })
     assert.deepEqual(errors, [])
     console.log(
       "PASS actual new-chat draft/File/host handoff; editor pending-key ownership, editable retry, failure release, different-key and ordinary-profile controls, late-cache identity isolation; immutable all-new/mixed/existing group File transfer and persistent retry"

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { ComposerFileJobs, fileJobId, orderedComposerFileRows, readComposerPaste } from "./composer-file-jobs"
+import { ComposerFileJobs, fileJobId, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
+import { searchWorkspaceMentionFiles } from "../features/mentions/at-file-mention-index"
+import { workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
+import type { FileInfo } from "../types"
 import { MAX_ATTACHMENT_TOTAL_BYTES, type FileAttachment } from "../../../shared/file-attachment"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
@@ -48,6 +51,36 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("ordered composer file jobs", () => {
+  it.each([false, true])("sends private/work Bot workspace IDs from suggestions and typed paths (work=%s)", async work => {
+    const scope = { kind: "bot" as const, botId: "bot", ...(work ? { workId: "work" } : {}) }
+    const index = [{ path: "/nested/report.txt", is_dir: false } as FileInfo]
+    const selected = (await searchWorkspaceMentionFiles(index, "report", { allowImages: true }))[0]
+    const typed = workspaceMentionDraftView("@nested/report.txt explain", [], [], "/host", index, [])
+    expect(selected.workspaceFilePath).toBe("/nested/report.txt")
+    for (const path of [selected.workspaceFilePath, ...typed.paths]) {
+      expect(workspaceCandidateInput(path, scope)).toEqual({ kind: "workspace", filePath: "nested/report.txt" })
+      expect(workspaceCandidateInput(path, { kind: "thread", threadId: "t", workspacePath: "/host" }))
+        .toEqual({ kind: "workspace", filePath: "/nested/report.txt" })
+    }
+    expect(typed.paths).toHaveLength(1)
+    expect(workspaceCandidateInput("//remote/path", scope)).toEqual({ kind: "workspace", filePath: "//remote/path" })
+  })
+  it.each(["cancel", "dispose"] as const)("aborts an in-flight native read before revoking its host permit on %s", async action => {
+    const { api, jobs } = fixture()
+    const events: string[] = []
+    vi.stubGlobal("FileReader", class {
+      readAsArrayBuffer() { events.push("read") }
+      abort() { events.push("abort") }
+    })
+    api.cancelJob.mockImplementation(async () => { events.push("revoke") })
+    const running = jobs.add([upload("reader.txt")])
+    await vi.waitFor(() => expect(events).toEqual(["read"]))
+    if (action === "cancel") jobs.cancel(jobs.snapshot()[0].id)
+    else jobs.dispose()
+    await running
+    expect(events).toEqual(["read", "abort", "revoke"])
+    expect(api.runJob).not.toHaveBeenCalled()
+  })
   it("publishes a fast item independently while keeping the selected order across duplicate labels", async () => {
     const { jobs, api, files } = fixture()
     const held = deferred<ArrayBuffer>()

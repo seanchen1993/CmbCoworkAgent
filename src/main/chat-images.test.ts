@@ -52,7 +52,7 @@ import {
 } from "./chat-images"
 import * as db from "./db"
 
-const state = vi.hoisted(() => ({ path: "", linkedLeaf: "" }))
+const state = vi.hoisted(() => ({ path: "", linkedLeaf: "", decodeGate: undefined as SharedArrayBuffer | undefined }))
 vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>()
   return {
@@ -77,7 +77,11 @@ vi.mock("./chat-image-worker?nodeWorker", () => ({
     const file = fileURLToPath(new URL("./chat-image-worker.ts", import.meta.url))
     const code = transformSync(readFileSync(file, "utf8"), { loader: "ts", format: "cjs" }).code
     const load = 'require("module").createRequire(' + JSON.stringify(file) + ')'
-    return new Worker("(function(require) {" + code + "})(" + load + ")", { ...options, eval: true })
+    const gate = !options.workerData.tempPath && state.decodeGate
+    const pause = gate ? 'Atomics.wait(new Int32Array(require("node:worker_threads").workerData.gate), 0, 0, 15000);' : ""
+    return new Worker(pause + "(function(require) {" + code + "})(" + load + ")", {
+      ...options, workerData: { ...options.workerData, gate }, eval: true
+    })
   }
 }))
 
@@ -1399,6 +1403,55 @@ describe("chat image input", () => {
     await sweepChatImageStorage()
     await expect(readChatImage("parent", interrupted.image!.id)).rejects.toThrow()
   })
+
+  it("waits for a decoder when a private Bot task stages its approved original during three uploads", async () => {
+    const { createHash } = await import("node:crypto")
+    const { BotStore } = await import("./bots/store")
+    const { prepareBotInputImages } = await import("./bots/input-images")
+    const { decodeChatImage } = await import("./chat-image-decoder")
+    const store = new BotStore(db.getDb())
+    const bot = store.create({ name: "Queued private image", instructions: "", color: "#123456", modelRef: null })
+    const pixels = await sharp({ create: { width: 2, height: 1, channels: 3, background: "red" } }).png().toBuffer()
+    const dir = join(directory, ".bot-deliveries", createHash("sha256").update(pixels).digest("hex"))
+    await nativeFs.mkdir(dir, { recursive: true })
+    const filePath = join(dir, "photo.png")
+    await nativeFs.writeFile(filePath, pixels)
+    const selected = store.retainInputFile(bot.id, { filename: "photo.png", filePath: "", content: "",
+      size: pixels.length, truncated: false, mimeType: "image/png" }, filePath)
+    const files = store.inputFiles(bot.id, [selected.botInputId!])
+    const body = buildAttachmentMessageParts([selected]).attachmentModelBlocks
+    const task = store.enqueue({ botId: bot.id, requestId: "queued-decode", message: body, inputFileIds: [files[0].id] })
+    const gate = new Int32Array(new SharedArrayBuffer(4))
+    state.decodeGate = gate.buffer
+    const uploads: Array<ReturnType<typeof decodeChatImage>> = []
+    const controller = new AbortController()
+    try {
+      for (let i = 0; i < 3; i++) {
+        const data = Uint8Array.from(pixels).buffer
+        uploads.push(decodeChatImage("upload.png", data))
+        await vi.waitFor(() => expect(data.byteLength).toBe(0), { timeout: 5000 })
+      }
+      await expect(decodeChatImage("excess.png", Uint8Array.from(pixels).buffer)).rejects.toThrow("其他图片正在处理")
+      const staging = Promise.withResolvers<AbortSignal | undefined>()
+      const result = prepareBotInputImages(task, "parent", body, files, controller.signal, (...args) => {
+        staging.resolve(args[3]?.signal)
+        return stageChatImage(...args)
+      })
+      const staged = expect(result).resolves.toMatchObject([{ slot: 0, filename: "photo.png" }])
+      try {
+        expect(await staging.promise).toBe(controller.signal)
+      } finally {
+        Atomics.store(gate, 0, 1)
+        Atomics.notify(gate, 0)
+        await staged
+      }
+    } finally {
+      state.decodeGate = undefined
+      Atomics.store(gate, 0, 1)
+      Atomics.notify(gate, 0)
+      await Promise.allSettled(uploads)
+    }
+  }, 30_000)
 
   it("rolls back the written file and draft owner when the job is cancelled during publish", async () => {
     const threadId = "b-cancel-image-write"

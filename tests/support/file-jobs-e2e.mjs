@@ -82,6 +82,36 @@ async function verifyBitmapPaste(app, page, editor, png) {
   }
 }
 
+async function verifyPendingDraftReload(page, threadId, title, project = false) {
+  const chart = page.locator(`[data-chat-thread-id="${threadId}"]`)
+  const editor = chart.locator("textarea.composer-textarea")
+  const name = "unfinished-only.txt"
+  const question = "待处理附件的问题 " + title
+  // Stop before the file's native read so there can be no ready attachment that
+  // would independently activate the ordinary draft snapshot.
+  await page.evaluate(name => {
+    const read = FileReader.prototype.readAsArrayBuffer
+    FileReader.prototype.readAsArrayBuffer = function (file) {
+      if (file.name !== name) return read.call(this, file)
+    }
+  }, name)
+  await dispatchFiles(page, editor, [[name, "must not reach the endpoint"]])
+  await chart.getByRole("button", { name: "取消读取 " + name }).waitFor()
+  await editor.fill(question)
+  await page.reload({ waitUntil: "domcontentloaded" })
+  if (project) await page.getByRole("tab", { name: "项目模式" }).click()
+  await page.getByText(title, { exact: true }).first().click()
+  await chart.getByRole("button", { name: "重新选择 " + name }).waitFor()
+  assert.equal(await editor.inputValue(), question)
+  assert.equal(await chart.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true)
+  await chart.getByRole("button", { name: "移除附件 " + name, exact: true }).click()
+  assert.equal(await editor.inputValue(), question)
+  const leftovers = await page.evaluate(id => Object.keys(localStorage).filter(key =>
+    key.includes(JSON.stringify(id)) && /^(attachment-jobs:v1:|cmb-ordinary-image-draft-v1:)/.test(key)), threadId)
+  assert.deepEqual(leftovers, [], "discarding the last incomplete file clears both persistent records")
+  await editor.fill("")
+}
+
 async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   const title = "B file job ordinary"
   const question = "B ordinary ordered files"
@@ -98,14 +128,36 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   await page.getByText(title, { exact: true }).first().click()
   const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
   const editor = chat.locator("textarea.composer-textarea")
+  await verifyPendingDraftReload(page, thread, title)
   await page.evaluate(() => {
-    const original = File.prototype.arrayBuffer
-    const state = { slow: 0, retry: 0, oversize: 0, release: null }
-    File.prototype.arrayBuffer = async function () {
+    const read = FileReader.prototype.readAsArrayBuffer
+    const legacy = File.prototype.arrayBuffer
+    const state = { slow: 0, retry: 0, oversize: 0, completed: 0, aborted: 0, activeAtCancel: false, start: null }
+    File.prototype.arrayBuffer = function () {
       if (this.name === "oversize.txt") state.oversize++
-      if (this.name === "slow.txt" && !state.slow++) await new Promise(resolve => { state.release = resolve })
-      if (this.name === "retry.txt" && !state.retry++) throw new Error("fixture dropped read")
-      return original.call(this)
+      return legacy.call(this)
+    }
+    FileReader.prototype.readAsArrayBuffer = function (file) {
+      if (file.name === "oversize.txt") state.oversize++
+      if (file.name === "slow.txt" && !state.slow++) {
+        // Defer this native read until its fast sibling is visible. Clicking on native
+        // loadstart keeps cancellation deterministic even when a tiny Blob finishes in one tick.
+        this.addEventListener("loadstart", () => {
+          state.activeAtCancel = this.readyState === FileReader.LOADING
+          document.querySelector('[aria-label="取消读取 slow.txt"]')?.click()
+        }, { once: true })
+        this.addEventListener("abort", () => { state.aborted++ }, { once: true })
+        this.addEventListener("load", () => { state.completed++ }, { once: true })
+        state.start = () => read.call(this, file)
+        return
+      }
+      if (file.name === "retry.txt" && !state.retry++)
+        this.addEventListener("loadstart", () => this.abort(), { once: true })
+      return read.call(this, file)
+    }
+    state.restore = () => {
+      FileReader.prototype.readAsArrayBuffer = read
+      File.prototype.arrayBuffer = legacy
     }
     window.bFileJobProbe = state
   })
@@ -127,7 +179,10 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   await dispatchFiles(page, editor, [["slow.txt", "FIRST_SOURCE_311"], ["fast.txt", "SECOND_SOURCE_312"], ["retry.txt", "THIRD_SOURCE_313"]])
   await ready("fast.txt").waitFor()
   await row("retry.txt").getByRole("button", { name: /重试/ }).waitFor()
-  await chat.getByRole("button", { name: "取消读取 slow.txt" }).click()
+  await chat.getByRole("button", { name: "取消读取 slow.txt" }).waitFor()
+  await page.evaluate(() => window.bFileJobProbe.start())
+  await page.waitForFunction(() => window.bFileJobProbe.aborted === 1)
+  assert.equal(await page.evaluate(() => window.bFileJobProbe.activeAtCancel), true)
   await editor.fill(question)
   await editor.press("Enter")
   await row("slow.txt").getByRole("button", { name: /重试/ }).waitFor()
@@ -137,7 +192,11 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   await row("retry.txt").getByRole("button", { name: /重试/ }).click()
   await ready("slow.txt").waitFor()
   await ready("retry.txt").waitFor()
-  await page.evaluate(() => window.bFileJobProbe.release())
+  assert.deepEqual(await page.evaluate(() => {
+    const probe = window.bFileJobProbe
+    probe.restore()
+    return [probe.slow, probe.aborted, probe.completed, probe.oversize]
+  }), [2, 1, 0, 0], "the first native read aborted before completion and the retry used a new FileReader")
   await setNextPickerResult(app, join(workspacePath, picker))
   await chat.getByRole("button", { name: "添加文件", exact: true }).click()
   await ready(picker).waitFor()
@@ -251,6 +310,7 @@ async function verifyProjectJobs({ page, workspacePath, requests, png }) {
     await editor.waitFor()
     assert.equal(await chat.getAttribute("data-chat-surface"),
       thread.kind === "project" ? "harness-feature-session" : "harness-project")
+    await verifyPendingDraftReload(page, thread.id, thread.title, true)
     const filename = "project-" + thread.kind + ".docx"
     const question = "B ordered file in " + thread.kind
     await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])

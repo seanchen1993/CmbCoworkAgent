@@ -8,6 +8,7 @@ import type { FileJobBudget, FileJobItem, FileJobTicket } from "../shared/file-j
 
 export interface PreparedFileJob {
   item: FileJobItem
+  handoffScope: string
   size: number
   assertCurrent(): void
   run(bytes: ArrayBuffer | undefined, maxLength: number, signal: AbortSignal): Promise<FileAttachment>
@@ -162,7 +163,8 @@ export class FileJobManager {
       Object.assign(entry.budget, { chars, images, imageBytes })
       entry.result = result
       entry.phase = "ready"
-      entry.expires = Date.now() + 60_000
+      // The draft now owns a bounded result until handoff, explicit release or scope loss.
+      entry.expires = Infinity
       return result
     } catch (error) {
       try { if (result) await entry.task.rollback(result) } finally { this.remove(entry, false) }
@@ -174,13 +176,25 @@ export class FileJobManager {
   }
 
   async accept(owner: number, ticket: FileJobTicket) {
-    const entry = this.lookup(owner, ticket)
-    if (entry.phase !== "ready") throw new Error("文件作业尚未就绪")
-    try { entry.task.assertCurrent() } catch (error) {
-      await this.cancel(owner, ticket)
-      throw error
+    return this.acceptJobs(owner, [ticket])
+  }
+
+  async acceptJobs(owner: number, tickets: FileJobTicket[]) {
+    if (!Array.isArray(tickets) || !tickets.length || tickets.length > MAX_ATTACHMENT_PICKER_FILES)
+      throw new Error("无效的文件作业批次")
+    const entries = tickets.map(ticket => this.lookup(owner, ticket))
+    if (new Set(entries).size !== entries.length || entries.some(entry =>
+      entry.draft !== entries[0].draft || entry.task.handoffScope !== entries[0].task.handoffScope))
+      throw new Error("文件作业不属于同一草稿或已重复")
+    for (const entry of entries) {
+      if (entry.phase !== "ready") throw new Error("文件作业尚未就绪")
+      try { entry.task.assertCurrent() } catch (error) {
+        await this.cancel(owner, entry.ticket)
+        throw error
+      }
     }
-    this.remove(entry, true)
+    // No await between successful validation and transferring every result.
+    for (const entry of entries) this.remove(entry, true)
   }
 
   private remove(entry: Entry, accepted: boolean) {

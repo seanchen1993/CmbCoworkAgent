@@ -269,7 +269,7 @@ import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-event
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
-import { fileJobId, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { fileJobId, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { FileJobChip } from "./FileJobChip"
 import type { FileJobScope } from "../../../../shared/file-jobs"
 import { usePromptHistory } from "./usePromptHistory"
@@ -6707,9 +6707,9 @@ export function ChatContainer({
         normalizeGitWorkspacePathKey(workspacePath ?? "")) return
     return bindOrdinaryImageDraft(threadContext, currentThread, workspacePath, error => {
       if (error) toast.error(error)
-    })
+    }, fileJobs.controller)
   }, [allowWorkspaceImages, historyOnly, restoredBotDraft, historyLoading, currentThread,
-    imageDraftBinding, threadContext, workspacePath])
+    imageDraftBinding, threadContext, workspacePath, fileJobs.controller])
   const atFileMentions = useAtFileMentions({
     allowImages: allowWorkspaceImages || Boolean(inspectBotMention),
     input,
@@ -7014,7 +7014,7 @@ export function ChatContainer({
 
       clearError()
       if (fileJobScope && !sideComposer) {
-        void handleAttachmentInputs([{ kind: "workspace", filePath: selection.mentionedFile.workspaceFilePath }])
+        void handleAttachmentInputs([workspaceCandidateInput(selection.mentionedFile.workspaceFilePath, fileJobScope)])
       } else setMentionedFiles((prev) => {
         if (prev.some((candidate) => candidate.absolutePath === selection.mentionedFile.absolutePath)) {
           return prev
@@ -7606,7 +7606,7 @@ export function ChatContainer({
         const paths = workspaceMentionDraftView(trimmedInput, selectedBotMentions, mentionedFiles,
           workspacePath, workspaceFiles, attachments).paths
         if (paths.length) {
-          const added = new Set<string>(await fileJobs.add(paths.map(filePath => ({ kind: "workspace", filePath }))))
+          const added = new Set<string>(await fileJobs.add(paths.map(filePath => workspaceCandidateInput(filePath, fileJobScope))))
           const draft = threadContext.getThreadState(threadId)
           if (fileJobs.hasUnresolved() || !chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||
               draft.draftInput !== input || draft.draftMentionedWorkspaceFiles !== mentionedFiles ||

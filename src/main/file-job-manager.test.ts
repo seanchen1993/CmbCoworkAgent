@@ -6,7 +6,7 @@ const empty = { count: 0, bytes: 0, images: 0, chars: 0 }
 const file = { filename: "report.txt", filePath: "", content: "author", size: 6, truncated: false, mimeType: "text/plain" }
 function task(id: string, attempt = 1): PreparedFileJob {
   return { item: { attachmentId: id, attempt, source: { kind: "bytes", filename: "report.txt", size: 6 } },
-    size: 6, assertCurrent: vi.fn(), run: vi.fn(async () => file), rollback: vi.fn(async () => undefined) }
+    size: 6, handoffScope: "current", assertCurrent: vi.fn(), run: vi.fn(async () => file), rollback: vi.fn(async () => undefined) }
 }
 
 describe("main process draft file jobs", () => {
@@ -79,6 +79,31 @@ describe("main process draft file jobs", () => {
     await manager.sweep(5)
     expect(first.rollback).toHaveBeenCalledTimes(1)
     expect(second.rollback).toHaveBeenCalledTimes(1)
+  })
+
+  it("holds ready results beyond 65 seconds and transfers only a complete current draft batch", async () => {
+    const manager = new FileJobManager()
+    const first = task("first"), other = task("other"), external = task("external")
+    const [a, b] = manager.reserve(1, "draft", [first, other], empty)
+    const [c] = manager.reserve(1, "another", [external], empty)
+    for (const ticket of [a, c]) {
+      await manager.activate(1, ticket)
+      await manager.run(1, ticket)
+    }
+    await manager.sweep(undefined, Date.now() + 65_000)
+    await expect(manager.acceptJobs(1, [a, b])).rejects.toThrow("尚未就绪")
+    await expect(manager.acceptJobs(2, [a, c])).rejects.toThrow("失效")
+    await expect(manager.acceptJobs(1, [a, c])).rejects.toThrow("同一草稿")
+    await expect(manager.acceptJobs(1, [a, a])).rejects.toThrow("重复")
+    await manager.activate(1, b)
+    await manager.run(1, b)
+    await manager.acceptJobs(1, [a, b])
+    expect(first.run).toHaveBeenCalledTimes(1)
+    expect(other.run).toHaveBeenCalledTimes(1)
+    external.assertCurrent = () => { throw new Error("revoked") }
+    await manager.sweep()
+    expect(external.rollback).toHaveBeenCalledTimes(1)
+    expect(first.rollback).not.toHaveBeenCalled()
   })
 
   it("settles normalized pixels and text against other concurrently completed files", async () => {

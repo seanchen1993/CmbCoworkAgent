@@ -1,4 +1,5 @@
 import { ipcRenderer } from "electron"
+import { readFileJobBytes } from "../shared/read-file-job"
 import type { FileJobsApi } from "../shared/file-jobs"
 import { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
 
@@ -7,6 +8,7 @@ import { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
 export function createFileJobsBridge(): FileJobsApi {
   let canPaste = false
   const held = new Map<string, Blob>()
+  const reading = new Map<string, AbortController>()
   if (typeof window !== "undefined") window.addEventListener("paste", event => {
     canPaste = event.isTrusted && window === window.top
     setTimeout(() => { canPaste = false }, 0)
@@ -15,8 +17,12 @@ export function createFileJobsBridge(): FileJobsApi {
     reserveJobs: (scope, items, existing) => ipcRenderer.invoke("file-jobs:reserve", scope, items, existing),
     activateJob: ticket => ipcRenderer.invoke("file-jobs:activate", ticket),
     runJob: (ticket, bytes, maxLength) => ipcRenderer.invoke("file-jobs:run", ticket, bytes, maxLength),
-    cancelJob: ticket => ipcRenderer.invoke("file-jobs:cancel", ticket),
+    cancelJob: ticket => {
+      reading.get(ticket.token)?.abort(new Error("文件作业已取消"))
+      return ipcRenderer.invoke("file-jobs:cancel", ticket)
+    },
     acceptJob: ticket => ipcRenderer.invoke("file-jobs:accept", ticket),
+    acceptJobs: tickets => ipcRenderer.invoke("file-jobs:accept-batch", tickets),
     async clipboardImage() {
       if (!canPaste || !navigator.clipboard?.read) return null
       canPaste = false
@@ -39,8 +45,12 @@ export function createFileJobsBridge(): FileJobsApi {
       const blob = held.get(token)
       held.delete(token)
       if (!blob) throw new Error("剪贴板图片已失效，请重新粘贴")
-      await ipcRenderer.invoke("file-jobs:allow-clipboard-bytes", ticket, blob.size)
-      return blob.arrayBuffer()
+      const controller = new AbortController()
+      reading.set(ticket.token, controller)
+      try {
+        await ipcRenderer.invoke("file-jobs:allow-clipboard-bytes", ticket, blob.size)
+        return await readFileJobBytes(blob, controller.signal)
+      } finally { reading.delete(ticket.token) }
     },
     forgetClipboardImage(token) { held.delete(token) }
   }

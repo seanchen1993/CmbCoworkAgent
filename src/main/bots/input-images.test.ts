@@ -330,13 +330,15 @@ it("extracts ordered pixels from the authorized immutable Word version and binds
     const body = buildAttachmentMessageParts([selected], true).attachmentModelBlocks
     const task = store.enqueue({ botId: bot.id, requestId: "word", message: body, inputFileIds: [file.id] })
     const approved = [...botBoundImageIds(task, [file])]
-    const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer) => {
+    const signal = new AbortController().signal
+    const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer, options?: { signal?: AbortSignal }) => {
+      expect(options?.signal).toBe(signal)
       const index = pixels.findIndex(pixel => pixel.equals(Buffer.from(bytes)))
       expect(index).toBeGreaterThanOrEqual(0)
       return { ...png, image: { id: approved[index], filename, width: 1, height: 1 } }
     })
     const invoke = (message: string) => prepareBotInputImages(task, task.threadId, message, [file],
-      new AbortController().signal, stage)
+      signal, stage)
     expect(await invoke("hook removed the Word attachment")).toEqual([])
     expect(await invoke(body + body)).toEqual([])
     expect(stage).not.toHaveBeenCalled()

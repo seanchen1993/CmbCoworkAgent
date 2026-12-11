@@ -2,7 +2,7 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels } from "./bot-new-chat-files"
+import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
 const retained = (name: string): FileAttachment => ({
@@ -15,6 +15,42 @@ const retained = (name: string): FileAttachment => ({
 })
 
 describe("new Bot chat attachment handoff", () => {
+  it("keeps paste gesture positions across slower metadata, drag and picker, and releases a closed slot", async () => {
+    const forgetClipboardImage = vi.fn()
+    vi.stubGlobal("window", { api: { file: { forgetClipboardImage } } })
+    let files: NewChatFile[] = []
+    const edit: EditNewChatFiles = update => { files = update(files); return true }
+    const metadata = (name: string) => ({ filename: name, size: 1, token: name })
+    let finish!: (image: ReturnType<typeof metadata>) => void
+    const paste = () => addNewChatPaste(Promise.resolve([{ kind: "clipboard-request",
+      metadata: new Promise(resolve => { finish = resolve }) }]), edit)
+    try {
+      const first = paste()
+      const resolveFirst = finish
+      const second = paste()
+      const resolveSecond = finish
+      const transfer = new BotDraftFileTransfer()
+      expect(transfer.blocked(files)).toBe(true)
+      edit(items => [...items, new File(["d"], "drop.md"), new File(["p"], "picker.md")])
+      resolveSecond(metadata("b.png"))
+      await second
+      expect(files.map(file => file.name)).toEqual(["剪贴板附件", "b.png", "drop.md", "picker.md"])
+      resolveFirst(metadata("a.png"))
+      await first
+      expect(files.map(file => file.name)).toEqual(["a.png", "b.png", "drop.md", "picker.md"])
+      expect(transfer.blocked(files)).toBe(false)
+      await addNewChatPaste(Promise.resolve([{ kind: "clipboard-request", metadata: Promise.reject(new Error("clipboard changed")) }]), edit)
+      expect(files.at(-1)).toMatchObject({ kind: "reselect", detail: "clipboard changed" })
+      expect(transfer.blocked(files)).toBe(true)
+      const late = paste()
+      edit(items => items.filter(file => !("kind" in file && file.kind === "paste-pending")))
+      finish(metadata("discard.png"))
+      await late
+      expect(forgetClipboardImage).toHaveBeenCalledExactlyOnceWith("discard.png")
+      expect(files.map(file => file.name)).not.toContain("discard.png")
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it("restores only labels until the user reselects files for a new recipient", async () => {
     const values = new Map<string,string>()
     vi.stubGlobal("localStorage", { getItem: (k: string) => values.get(k), setItem: (k: string,v: string) => values.set(k,v),
@@ -46,7 +82,7 @@ describe("new Bot chat attachment handoff", () => {
       })),
       activateJob: vi.fn((ticket: FileJobTicket) => ticket.token === "0-1" ? waiting : Promise.resolve()),
       runJob: vi.fn(async (ticket: FileJobTicket) => retained(ticket.token === "1-1" ? fast.name : slow.name)),
-      cancelJob: vi.fn(async () => {}), acceptJob: vi.fn(async () => {})
+      cancelJob: vi.fn(async () => {}), acceptJobs: vi.fn<(batch: FileJobTicket[]) => Promise<void>>().mockResolvedValue(undefined)
     }
     vi.stubGlobal("window", { api: { file: api } })
     try {
@@ -59,12 +95,18 @@ describe("new Bot chat attachment handoff", () => {
       release()
       await expect(first).rejects.toThrow("取消")
       expect(api.cancelJob).toHaveBeenCalledWith(tickets[0])
+      expect(transfer.blocked(files)).toBe(true)
+      await expect(transfer.retain(client, "bot", "group", files, [], () => true)).rejects.toThrow("逐项重试")
+      await expect(transfer.accept()).rejects.toThrow("无法移交")
+      expect(api.reserveJobs).toHaveBeenCalledTimes(1)
+      await transfer.retry(slow)
       expect(await transfer.retain(client, "bot", "group", files, [], () => true)).toMatchObject([
         { filename: slow.name }, { filename: fast.name }])
       expect(api.runJob).toHaveBeenCalledTimes(2)
-      expect(api.acceptJob).not.toHaveBeenCalled()
+      expect(api.acceptJobs).not.toHaveBeenCalled()
       await transfer.accept()
-      expect(api.acceptJob).toHaveBeenCalledTimes(2)
+      expect(api.acceptJobs).toHaveBeenCalledTimes(1)
+      expect(api.acceptJobs.mock.calls[0][0]).toEqual([tickets[2], tickets[1]])
     } finally { release(); vi.unstubAllGlobals() }
   })
   it("reviews the visual filename accepted by the Host and sends plain text directly", () => {
@@ -89,6 +131,9 @@ describe("new Bot chat attachment handoff", () => {
     await expect(transfer.retain(client, "a", undefined, [a, b], [], () => true)).rejects.toThrow(
       "parser unavailable"
     )
+    await expect(transfer.retain(client, "a", undefined, [a, b], [], () => true)).rejects.toThrow("逐项重试")
+    expect(attachFileBytes).toHaveBeenCalledTimes(2)
+    await transfer.retry(b)
     const result = await transfer.retain(client, "a", undefined, [a, b], [], () => true)
     expect(result.map((file) => file.filename)).toEqual(["a.txt", "b.txt"])
     expect(attachFileBytes).toHaveBeenCalledTimes(3)

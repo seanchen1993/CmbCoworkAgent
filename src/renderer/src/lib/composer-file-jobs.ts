@@ -4,6 +4,7 @@ import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_
   attachmentSourceBudgetError, chatUploadExtensions } from "../../../shared/file-attachment"
 import type { FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
+import { readFileJobBytes } from "../../../shared/read-file-job"
 
 type ClipboardImage = { filename: string; token: string; size: number }
 export type ComposerFileInput = { kind: "file"; file: File } |
@@ -32,6 +33,13 @@ interface JobOptions {
   validate?(file: FileAttachment): void
 }
 const pendingMessage = "读取尚未完成，请重新选择原文件。"
+
+/** The workspace suggestion index uses a leading slash as a display marker.
+ * The Bot host accepts relative file IDs. Adjust only indexed candidates, never IPC grants. */
+export function workspaceCandidateInput(filePath: string, scope: FileJobScope): ComposerFileInput {
+  const relative = scope.kind === "bot" && /^\/(?![\\/])/.test(filePath) ? filePath.slice(1) : filePath
+  return { kind: "workspace", filePath: relative }
+}
 
 function inputName(input: ComposerFileInput) {
   if (input.kind === "clipboard-request") return "剪贴板图片"
@@ -91,6 +99,7 @@ export class ComposerFileJobs {
   private readonly tickets = new Map<string, FileJobTicket>()
   private readonly transfers = new Map<string, () => void>()
   private readonly reservations = new Map<string, Promise<void>>()
+  private readonly reads = new Map<string, AbortController>()
   private live = true
   private bound?: JobOptions
   configure(options: JobOptions) { this.bound = options }
@@ -118,6 +127,8 @@ export class ComposerFileJobs {
       (row.state === "waiting" || row.state === "reading"))
   }
   private release(id: string) {
+    this.reads.get(id)?.abort()
+    this.reads.delete(id)
     const retract = this.transfers.get(id)
     if (retract) retract()
     else if (this.rows.some(row => row.id === id && row.state !== "ready")) this.bound?.retract(id)
@@ -260,9 +271,15 @@ export class ComposerFileJobs {
       await api.activateJob(ticket)
       if (!this.current(id, attempt)) return
       this.patch(id, { state: "reading" })
+      if (!this.current(id, attempt)) return
       const input = this.inputs.get(id)!
-      const bytes = input.kind === "file" ? await input.file.arrayBuffer() :
-        input.kind === "clipboard" ? await api.readClipboardImage(input.token, ticket) : undefined
+      let bytes: ArrayBuffer | undefined
+      if (input.kind === "file") {
+        const read = new AbortController()
+        this.reads.set(id, read)
+        try { bytes = await readFileJobBytes(input.file, read.signal) }
+        finally { if (this.reads.get(id) === read) this.reads.delete(id) }
+      } else if (input.kind === "clipboard") bytes = await api.readClipboardImage(input.token, ticket)
       if (!this.current(id, attempt)) return
       const maxLength = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - this.options().budget().chars)
       const result = await api.runJob(ticket, bytes, maxLength)

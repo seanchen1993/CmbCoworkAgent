@@ -28,7 +28,7 @@ function validId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\0")
 }
 
-function pickerScope(draft: string, scope: FileJobScope) {
+function fileAuthorityScope(draft: string, scope: FileJobScope) {
   return scope.kind === "bot" ? JSON.stringify([draft, scope.botId, scope.threadId]) : draft
 }
 
@@ -165,7 +165,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         if (file.size > MAX_ATTACHMENT_FILE_BYTES) throw new Error("单个附件不能超过 5 MiB")
         validateFileJobBudget({ count: pending.length + 1, bytes: totalBytes, chars: 0, images: 0 })
         pending.push({ location, size: file.size, filename: path.basename(filePath), identity: fingerprint(file),
-          owner, draft: pickerScope(draft, scope), assertCurrent: adapter.assertCurrent, expires: Date.now() + 300_000 })
+          owner, draft: fileAuthorityScope(draft, scope), assertCurrent: adapter.assertCurrent, expires: Date.now() + 300_000 })
       } finally { await file.close() }
     }
     win(event)
@@ -198,7 +198,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         let snap: Awaited<ReturnType<typeof snapshot>> | undefined
         if (source?.kind === "selected") {
           const pick = picks.get(source.grant)
-          if (!pick || pick.owner !== owner || pick.draft !== pickerScope(draft, scope) || pick.expires <= Date.now() ||
+          if (!pick || pick.owner !== owner || pick.draft !== fileAuthorityScope(draft, scope) || pick.expires <= Date.now() ||
               pick.location.path !== source.filePath || usedPicks.has(source.grant))
             throw new Error("文件选择已失效，请重新选择")
           pick.assertCurrent()
@@ -216,7 +216,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
             (scope.kind === "thread" && source.kind !== "workspace" &&
               !chatUploadExtensions.includes(path.extname(filename).toLowerCase()))) throw new Error("附件格式或大小无效")
         const saved = snap
-        tasks.push({ item, size, assertCurrent: check, rollback: file => adapter.rollback(file),
+        tasks.push({ item, size, handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check, rollback: file => adapter.rollback(file),
           async run(input, maxLength, signal) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
             assertCurrent()
@@ -260,5 +260,9 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   })
   ipc.handle("file-jobs:cancel", (event, ticket: FileJobTicket) => { win(event); return jobs.cancel(event.sender.id, ticket) })
   ipc.handle("file-jobs:accept", (event, ticket: FileJobTicket) => { win(event); return jobs.accept(event.sender.id, ticket) })
+  ipc.handle("file-jobs:accept-batch", (event, tickets: FileJobTicket[]) => {
+    win(event)
+    return jobs.acceptJobs(event.sender.id, tickets)
+  })
   return () => clearInterval(timer)
 }
