@@ -5,6 +5,8 @@ import {
   FEATURE_DELIVERY_PHASES,
   FEATURE_DELIVERY_STATES,
   featureDeliveryPhaseDates,
+  isFeatureDeliveryPhaseComplete,
+  type FeatureDeliveryDurationStats,
   type FeatureDeliveryFilters,
   type FeatureDeliveryOrgOptions,
   type FeatureDeliveryPage,
@@ -242,9 +244,18 @@ function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): Fe
   }
 }
 
+function summarizeDurations(sortedValues: number[]): FeatureDeliveryDurationStats {
+  const sampleCount = sortedValues.length
+  return {
+    mean: sampleCount ? sortedValues.reduce((sum, value) => sum + value, 0) / sampleCount : null,
+    p90: sortedValues[Math.ceil(sampleCount * 0.9) - 1] ?? null,
+    sampleCount
+  }
+}
+
 export function summarizeFeatureDelivery(rows: FeatureDeliveryRow[]): FeatureDeliverySummary {
   const counts = { 待立项: 0, 开发中: 0, 测试中: 0, 待上线: 0, 已交付: 0 }
-  const samples: Record<FeatureDeliveryPhase, number[]> = {
+  const samples: Record<FeatureDeliveryPhase, { value: number; completed: boolean }[]> = {
     pendingDays: [],
     developmentDays: [],
     testingDays: [],
@@ -254,18 +265,24 @@ export function summarizeFeatureDelivery(rows: FeatureDeliveryRow[]): FeatureDel
     counts[row.state]++
     for (const phase of phases) {
       const value = row[phase]
-      if (value !== null) samples[phase].push(value)
+      if (value !== null) {
+        samples[phase].push({ value, completed: isFeatureDeliveryPhaseComplete(row.state, phase) })
+      }
     }
   }
   const durations = {} as FeatureDeliverySummary["durations"]
+  const completedDurations = {} as FeatureDeliverySummary["completedDurations"]
   for (const phase of phases) {
-    const values = samples[phase].sort((a, b) => a - b)
-    durations[phase] = {
-      mean: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
-      p90: values[Math.ceil(values.length * 0.9) - 1] ?? null
+    const all: number[] = []
+    const completed: number[] = []
+    for (const sample of samples[phase].sort((a, b) => a.value - b.value)) {
+      all.push(sample.value)
+      if (sample.completed) completed.push(sample.value)
     }
+    durations[phase] = summarizeDurations(all)
+    completedDurations[phase] = summarizeDurations(completed)
   }
-  return { counts, durations, total: rows.length }
+  return { counts, durations, completedDurations, total: rows.length }
 }
 
 async function readRelatedProjects(
@@ -431,7 +448,7 @@ export async function exportFeatureDelivery(
     sheets.push(
       {
         name: sheetName(label, "概况"),
-        summaryRows,
+        summaryRows: [...summaryRows, ["耗时统计范围", "含进行中"]],
         header: [
           "特性类型",
           ...FEATURE_DELIVERY_STATES,

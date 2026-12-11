@@ -58,9 +58,16 @@ export interface FeatureDeliveryRow {
   issues: string[]
 }
 
+export interface FeatureDeliveryDurationStats {
+  mean: number | null
+  p90: number | null
+  sampleCount: number
+}
+
 export interface FeatureDeliverySummary {
   counts: Record<FeatureDeliveryState, number>
-  durations: Record<FeatureDeliveryPhase, { mean: number | null; p90: number | null }>
+  durations: Record<FeatureDeliveryPhase, FeatureDeliveryDurationStats>
+  completedDurations: Record<FeatureDeliveryPhase, FeatureDeliveryDurationStats>
   total: number
 }
 
@@ -80,6 +87,16 @@ const PHASE_ENDPOINTS = {
   testingDays: ["testDate", "testEndDate", "测试中"],
   releaseDays: ["testEndDate", "onlineDate", "待上线"]
 } as const
+
+export function isFeatureDeliveryPhaseComplete(
+  state: FeatureDeliveryState,
+  phase: FeatureDeliveryPhase
+): boolean {
+  return (
+    FEATURE_DELIVERY_STATES.indexOf(state) >
+    FEATURE_DELIVERY_STATES.indexOf(PHASE_ENDPOINTS[phase][2])
+  )
+}
 
 export function featureDeliveryPhaseDates(
   row: Pick<FeatureDeliveryRow, "state" | keyof typeof FEATURE_DELIVERY_DATE_LABELS>,

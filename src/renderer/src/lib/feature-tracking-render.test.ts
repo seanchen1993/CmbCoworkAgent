@@ -62,10 +62,16 @@ describe("feature tracking", () => {
         summary: {
           counts: { 待立项: 3, 开发中: 2, 测试中: 1, 待上线: 0, 已交付: 2 },
           durations: {
-            pendingDays: { mean: 0, p90: 0 },
-            developmentDays: { mean: 1, p90: 1.2 },
-            testingDays: { mean: 2.5, p90: 3 },
-            releaseDays: { mean: null, p90: null }
+            pendingDays: { mean: 7.75, p90: 8, sampleCount: 8 },
+            developmentDays: { mean: 1, p90: 1.2, sampleCount: 5 },
+            testingDays: { mean: 2.5, p90: 3, sampleCount: 3 },
+            releaseDays: { mean: null, p90: null, sampleCount: 0 }
+          },
+          completedDurations: {
+            pendingDays: { mean: 0, p90: 0, sampleCount: 5 },
+            developmentDays: { mean: 1.2, p90: 1.4, sampleCount: 3 },
+            testingDays: { mean: 2.5, p90: 3, sampleCount: 2 },
+            releaseDays: { mean: null, p90: null, sampleCount: 0 }
           },
           total: 8
         },
@@ -78,10 +84,10 @@ describe("feature tracking", () => {
     )
     const buttons = html.match(/<button[^>]*aria-label="筛选[^>]*>/g) ?? []
     expect(buttons).toHaveLength(5)
-    for (const button of buttons) expect(button).toMatch(/class="[^"]*\sunderline(?=\s|")/)
     expect(buttons.find((button) => button.includes('aria-pressed="true"'))).toContain(
       "筛选待上线特性"
     )
+    expect(html.match(/lucide-x/g)).toHaveLength(1)
     expect(html).not.toContain("点击数字筛选下方明细")
     expect(html).not.toContain("口径说明")
     const tooltipTriggers = html.match(/<button[^>]*data-slot="tooltip-trigger"[^>]*>/g) ?? []
@@ -97,16 +103,66 @@ describe("feature tracking", () => {
         tooltipTriggers.some((trigger) => trigger.includes(`aria-label="查看${label}口径"`))
       ).toBe(true)
     }
-    expect(html).toContain("各阶段耗时（工作日）")
+    expect(html).toContain("耗时统计：")
+    expect(html).not.toContain('aria-label="耗时统计范围"')
+    expect(html).toContain(">仅统计已完成该阶段特性<")
+    expect(html).toContain(">全部特性<")
     expect(html).not.toContain("特性审批通过 → 项目立项")
     expect(html).not.toContain("项目立项 → 首次发起测试")
     expect(html).not.toContain("首次发起测试 → 同一测试结束")
     expect(html).not.toContain("测试结束 → 首次上线")
-    expect(html.match(/>平均耗时</g)).toHaveLength(4)
+    expect(html.match(/>平均</g)).toHaveLength(4)
     expect(html.match(/>P90</g)).toHaveLength(4)
     expect(html).toContain(">0.00<")
     expect(html).toContain(">2.50<")
     expect(html).toContain(">—<")
+    expect(html).toContain("7.75")
+    expect(html).toContain("8.00")
+    expect(html).not.toContain("条样本")
     expect(html).not.toContain("<table")
+  })
+
+  it("toggles off or clears the selected state filter when clicked again", () => {
+    const onSelectState = vi.fn()
+    const tree = FeatureDeliveryOverview({
+      summary: {
+        counts: { 待立项: 3, 开发中: 2, 测试中: 1, 待上线: 0, 已交付: 2 },
+        durations: {
+          pendingDays: { mean: 7.75, p90: 8, sampleCount: 8 },
+          developmentDays: { mean: 1, p90: 1.2, sampleCount: 5 },
+          testingDays: { mean: 2.5, p90: 3, sampleCount: 3 },
+          releaseDays: { mean: null, p90: null, sampleCount: 0 }
+        },
+        completedDurations: {
+          pendingDays: { mean: 0, p90: 0, sampleCount: 5 },
+          developmentDays: { mean: 1.2, p90: 1.4, sampleCount: 3 },
+          testingDays: { mean: 2.5, p90: 3, sampleCount: 2 },
+          releaseDays: { mean: null, p90: null, sampleCount: 0 }
+        },
+        total: 8
+      },
+      detailState: "待上线",
+      onSelectState,
+      onRetry: vi.fn(),
+      exporting: false,
+      onExport: vi.fn()
+    })
+    const buttons: Array<{ "aria-label"?: string; onClick?: () => void }> = []
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== "object") return
+      if (Array.isArray(node)) {
+        node.forEach(walk)
+        return
+      }
+      const element = node as { type?: unknown; props?: Record<string, unknown> }
+      if (element.type === "button" && element.props) {
+        buttons.push(element.props as { "aria-label"?: string; onClick?: () => void })
+      }
+      if (element.props?.children) walk(element.props.children)
+    }
+    walk(tree)
+    buttons.find((btn) => btn["aria-label"]?.startsWith("筛选待上线特性"))?.onClick?.()
+    buttons.find((btn) => btn["aria-label"]?.startsWith("筛选待立项特性"))?.onClick?.()
+    expect(onSelectState.mock.calls).toEqual([[undefined], ["待立项"]])
   })
 })

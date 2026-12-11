@@ -238,6 +238,9 @@ describe("feature delivery", () => {
     const XLSX = await import("xlsx")
     const workbook = XLSX.read(await buildDashboardExcelBuffer(selected), { type: "buffer" })
     expect(workbook.SheetNames).toEqual(selected.map((sheet) => sheet.name))
+    expect(XLSX.utils.sheet_to_json<string[]>(workbook.Sheets["甲室概况"], { header: 1 })).toContainEqual(
+      ["耗时统计范围", "含进行中"]
+    )
     for (const name of ["甲室概况", "甲室明细", "甲室-应用开发组概况", "甲室-应用开发组明细"]) {
       expect(XLSX.utils.sheet_to_json<string[]>(workbook.Sheets[name], { header: 1 })).toContainEqual(
         ["实施组筛选", "甲室／应用开发组"]
@@ -355,15 +358,21 @@ describe("feature delivery", () => {
     expect(exports.map((sheet) => sheet.name)).toContain("甲室-基础组明细")
   })
 
-  it("uses nearest-rank P90 and includes valid samples from all states", async () => {
+  it("calculates nearest-rank P90 for completed and ongoing samples from the same records", async () => {
     const { rows } = await fetchFeatureDelivery(filters, mockDependencies(), 1, 20)
     const summary = summarizeFeatureDelivery([
       { ...rows[0], pendingDays: 0 },
       { ...rows[0], pendingDays: 10 },
       { ...rows[0], pendingDays: null },
-      { ...rows[0], state: "开发中", pendingDays: 100 }
+      { ...rows[0], state: "开发中", pendingDays: 100 },
+      { ...rows[0], state: "待立项", pendingDays: 1 }
     ])
-    expect(summary.durations.pendingDays).toEqual({ mean: 110 / 3, p90: 100 })
+    expect(summary.durations.pendingDays).toEqual({ mean: 111 / 4, p90: 100, sampleCount: 4 })
+    expect(summary.completedDurations.pendingDays).toEqual({
+      mean: 110 / 3,
+      p90: 100,
+      sampleCount: 3
+    })
   })
 
   it("leaves split durations empty if the delivered project has no end for the selected test", async () => {
@@ -390,8 +399,11 @@ describe("feature delivery", () => {
       20
     )
     expect(result.rows[0]).toMatchObject({ state: "已交付", testingDays: null, releaseDays: null })
-    expect(result.summary.durations.testingDays).toEqual({ mean: null, p90: null })
-    expect(result.summary.durations.releaseDays).toEqual({ mean: null, p90: null })
+    const empty = { mean: null, p90: null, sampleCount: 0 }
+    expect(result.summary.durations.testingDays).toEqual(empty)
+    expect(result.summary.durations.releaseDays).toEqual(empty)
+    expect(result.summary.completedDurations.testingDays).toEqual(empty)
+    expect(result.summary.completedDurations.releaseDays).toEqual(empty)
   })
 
   it("calculates ongoing phases through the same cutoff shown in the date tooltip", async () => {
@@ -433,6 +445,12 @@ describe("feature delivery", () => {
       })
       expect(summary.durations.testingDays.p90).toBe(testing.testingDays)
       expect(summary.durations.releaseDays.p90).toBe(awaitingRelease.releaseDays)
+      expect(Object.values(summary.durations).map((stats) => stats.sampleCount)).toEqual([6, 4, 3, 2])
+      expect(Object.values(summary.completedDurations).map((stats) => stats.sampleCount)).toEqual([
+        4, 3, 2, 1
+      ])
+      expect(summary.completedDurations.testingDays.p90).toBe(awaitingRelease.testingDays)
+      expect(summary.completedDurations.releaseDays.p90).toBe(rows[0].releaseDays)
 
       clock.mockReturnValue(Date.parse("2026-12-08T16:00:00+08:00"))
       const sheets = await exportFeatureDelivery(filters, deps)
