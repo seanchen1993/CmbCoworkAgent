@@ -841,10 +841,10 @@ export function BrowserPanel({
     workspacePath
   ])
 
-  const captureScreenshot = useCallback(async () => {
+  const captureScreenshot = useCallback(async (fullPage = false) => {
     setIsCapturing(true)
     try {
-      const result = await window.api.browser.captureScreenshot()
+      const result = await window.api.browser.captureScreenshot({ fullPage })
       if (!result.success || !result.dataUrl) {
         reportBrowserError(result.error || "截图失败")
         return
@@ -1011,6 +1011,8 @@ export function BrowserPanel({
               browserCreated={state.created}
               compact={compact}
               zoomFactor={state.zoomFactor}
+              isCapturing={isCapturing}
+              onCaptureFullPage={() => void captureScreenshot(true)}
               onZoomChange={(zoomFactor) => void updateBrowserZoom(zoomFactor)}
             />
             {deviceToolbarToggle}
@@ -1253,7 +1255,7 @@ export function BrowserPanel({
             popoverContent="截图"
             aria-label="截图"
             disabled={isCapturing || !state.created}
-            onClick={captureScreenshot}
+            onClick={() => void captureScreenshot()}
           />
           <IconPopoverButton
             className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}

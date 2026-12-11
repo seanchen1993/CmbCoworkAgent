@@ -18,6 +18,7 @@ import {
   type BrowserRecordingDraftUpdateInput,
   type BrowserRecordingEnvironment,
   type BrowserRecordingSession,
+  type BrowserScreenshotOptions,
   type BrowserScreenshotResult,
   type BrowserScriptExecutionInput,
   type BrowserScriptExecutionState,
@@ -113,8 +114,8 @@ export function createBrowserApi() {
       ipcRenderer.invoke("browser:isProfileImportRuntimeEnabled") as Promise<boolean>,
     saveCdpConfig: (updates: Partial<BrowserCdpConfig>) =>
       ipcRenderer.invoke("browser:saveCdpConfig", updates) as Promise<BrowserCdpConfig>,
-    captureScreenshot: () =>
-      ipcRenderer.invoke("browser:captureScreenshot") as Promise<BrowserScreenshotResult>,
+    captureScreenshot: (options?: BrowserScreenshotOptions) =>
+      ipcRenderer.invoke("browser:captureScreenshot", options) as Promise<BrowserScreenshotResult>,
     importProfileData: (options: BrowserProfileImportOptions) =>
       ipcRenderer.invoke(
         "browser:importProfileData",

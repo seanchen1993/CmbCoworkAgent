@@ -44,11 +44,12 @@ export default async function captureJourney(api, service, url, workspace) {
     document.querySelectorAll("section")[${index}].scrollIntoView({ block: "start", behavior: "instant" });
     return document.elementFromPoint(10, 10).closest("section")?.textContent;
   }`
-  function verifyPage(bytes, color) {
+  function verifyPage(bytes, color, fullPage = false) {
     assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a")
     const image = nativeImage.createFromBuffer(bytes)
     const { width, height } = image.getSize()
     assert.ok(width > 500 && height > 300)
+    if (fullPage) assert.ok(height > 1500, `expected a tall document, got ${width}×${height}`)
     const bgra = image.toBitmap()
     const scale = Math.round(Math.sqrt(bgra.length / (width * height * 4)))
     const stride = width * scale
@@ -56,7 +57,8 @@ export default async function captureJourney(api, service, url, workspace) {
     for (const [x, y] of [[1, 1], [stride - 2, 1], [1, rows - 2], [stride - 2, rows - 2], [stride >> 1, rows >> 1]]) {
       const offset = (y * stride + x) * 4
       const actual = [2, 1, 0].map(i => bgra[offset + i])
-      const expected = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16))
+      const band = fullPage ? colors[Math.floor(y * colors.length / rows)] : color
+      const expected = [1, 3, 5].map(i => parseInt(band.slice(i, i + 2), 16))
       // macOS can color-manage sRGB into the display profile. Each fixture has a distinct dominant channel.
       const channel = expected.indexOf(Math.max(...expected))
       assert.ok(actual[channel] > Math.max(...actual.filter((_, i) => i !== channel)) + 60,
@@ -90,13 +92,14 @@ export default async function captureJourney(api, service, url, workspace) {
     assert.equal((await act(rooms[0], { action: "screenshot", pageId: pages[1].pageId })).ok, false)
     assert.equal((await act(rooms[1], { action: "screenshot" })).ok, false)
     await Promise.all(pages.map(async ({ room, pageId }, index) => {
-      const capture = await act(room, { action: "screenshot", pageId })
+      const fullPage = index === 1
+      const capture = await act(room, { action: "screenshot", pageId, ...(fullPage && { fullPage }) })
       assert.equal(capture.pageId, pageId)
       assert.equal(capture.mimeType, "image/png")
       const dir = workspace("capture-" + room)
       const file = join(dir, capture.file)
       const original = await readFile(file)
-      verifyPage(original, colors[index])
+      verifyPage(original, colors[index], fullPage)
       const [deliver] = createBotDeliveryTools(dir, signal)
       const receipt = JSON.parse(await deliver.invoke({ files: [capture.file] }))
       assert.equal(receipt.files.length, 1)
@@ -107,7 +110,7 @@ export default async function captureJourney(api, service, url, workspace) {
       const response = await fetch(mock.url + "file?room=" + room + "&id=" + deliveryId)
       assert.ok(response.ok)
       const received = Buffer.from(await response.arrayBuffer())
-      verifyPage(received, colors[index])
+      verifyPage(received, colors[index], fullPage)
       assert.equal(hash(received), hash(original))
       const other = await fetch(mock.url + "file?room=" + rooms[1 - index] + "&id=" + deliveryId)
       assert.equal(other.status, 404)
@@ -116,6 +119,26 @@ export default async function captureJourney(api, service, url, workspace) {
     const ordinary = await workbench.captureScreenshot()
     assert.ok(ordinary.success, ordinary.error)
     verifyPage(nativeImage.createFromDataURL(ordinary.dataUrl).toPNG(), colors[2])
+    const before = await regular.executeJavaScript("({ x: scrollX, y: scrollY, width: innerWidth, height: document.documentElement.scrollHeight })")
+    const full = await workbench.captureScreenshot({ fullPage: true })
+    assert.ok(full.success, full.error)
+    const fullPng = Buffer.from(full.dataUrl.split(",")[1], "base64")
+    verifyPage(fullPng, colors[2], true)
+    assert.equal(fullPng.readUInt32BE(16), before.width)
+    assert.equal(fullPng.readUInt32BE(20), before.height)
+    assert.deepEqual(await regular.executeJavaScript("({ x: scrollX, y: scrollY })"), { x: before.x, y: before.y })
+    workbench.setBounds({ x: 0, y: 0, width: 480, height: 270 })
+    workbench.setZoomFactor(0.25)
+    for (let i = 0; i < 50 && await regular.executeJavaScript("innerWidth") !== 1920; i++) await wait(20)
+    assert.equal(await regular.executeJavaScript("innerWidth"), 1920)
+    await regular.executeJavaScript("(" + selectSection(2) + ")()")
+    const desktop = await workbench.captureScreenshot({ fullPage: true })
+    assert.ok(desktop.success, desktop.error)
+    const desktopPng = Buffer.from(desktop.dataUrl.split(",")[1], "base64")
+    assert.equal(desktopPng.readUInt32BE(16), 1920)
+    assert.equal(desktopPng.readUInt32BE(20), 4860)
+    verifyPage(desktopPng, colors[2], true)
+    assert.equal(await regular.executeJavaScript("scrollY"), 3240)
     assert.equal(shell.isFocused(), false)
     console.log("BOT_PAGE_PNG_DELIVERY_PASS: same URL, three colors, two group downloads verified")
   } finally {

@@ -133,6 +133,10 @@ export interface BrowserAttachOptions extends BrowserNavigateOptions {
   viewportId?: string
 }
 
+export interface BrowserScreenshotOptions {
+  fullPage?: boolean
+}
+
 export interface BrowserScreenshotResult {
   success: boolean
   dataUrl?: string

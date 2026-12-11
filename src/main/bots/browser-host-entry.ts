@@ -3,6 +3,7 @@ import { showBotBrowserWindow } from "./browser-window-focus"
 import { BotBrowserWindow as BrowserWindow } from "./browser-host-window"
 import { isAbsolute } from "node:path"
 
+import { captureFullPagePng } from "../browser/core/capture-web-page"
 import { readWpsDocumentText } from "../browser/core/wps-document"
 
 const profile = process.env.CMB_BOT_BROWSER_PROFILE
@@ -185,13 +186,14 @@ else {
                 action === "get-title" ||
                 action === "get-state" ||
                 action === "capture" ||
-                action === "capture-png") &&
+                action === "capture-png" ||
+                action === "capture-full-page-png") &&
               typeof targetId === "string"
             ) {
               const target = targets.get(targetId)
               const window = target?.window
               if (!window || window.isDestroyed()) throw new Error("浏览器页面已关闭")
-              if (action === "capture" || action === "capture-png") {
+              if (action === "capture" || action === "capture-png" || action === "capture-full-page-png") {
                 // A parent's RPC timeout cannot cancel Electron's native capture promise.
                 if (target!.capturing) throw new Error("Bot 浏览器正在截图，请稍候")
                 const contents = window.webContents
@@ -199,23 +201,26 @@ else {
                 contents.setBackgroundThrottling(false)
                 target!.capturing = true
                 const capture = Promise.resolve()
-                  .then(() => contents.capturePage(undefined, { stayHidden: true }))
+                  .then(async () => {
+                    if (action === "capture-full-page-png") return captureFullPagePng(contents)
+                    const image = await contents.capturePage(undefined, { stayHidden: true })
+                    if (image.isEmpty()) throw new Error("Bot 浏览器截图为空")
+                    return action === "capture-png"
+                      ? image.toPNG()
+                      : (image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image).toJPEG(60)
+                  })
                   .finally(() => {
                     // A timed-out native promise still owns this target until it settles.
                     target!.capturing = false
                   })
                 let timer: ReturnType<typeof setTimeout> | undefined
                 try {
-                  const image = await Promise.race([
+                  const bytes = await Promise.race([
                     capture,
                     new Promise<never>((_, reject) => {
-                      timer = setTimeout(() => reject(new Error("Bot 浏览器截图超时")), 4000)
+                      timer = setTimeout(() => reject(new Error("Bot 浏览器截图超时")), action === "capture-full-page-png" ? 14_000 : 4000)
                     })
                   ])
-                  if (image.isEmpty()) throw new Error("Bot 浏览器截图为空")
-                  const bytes = action === "capture-png"
-                    ? image.toPNG()
-                    : (image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image).toJPEG(60)
                   if (!bytes.length) throw new Error("Bot 浏览器截图为空")
                   if (bytes.length > 18 * 1024 * 1024) throw new Error("Bot 浏览器截图过大")
                   return bytes.toString("base64")

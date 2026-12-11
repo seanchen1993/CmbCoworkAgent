@@ -15,8 +15,8 @@ export interface BotBrowserEngine {
   /** Browser-owned metadata must remain readable while a page's JavaScript dialog is open. */
   getTitle(page: Page): Promise<string>
   getPageState(page: Page): Promise<{ title: string; canGoBack: boolean; canGoForward: boolean }>
-  /** Capture the owned viewport. Previews are bounded JPEGs and task attachments are native-size PNGs. */
-  capturePage(page: Page, format?: "preview" | "png"): Promise<Buffer>
+  /** Capture the owned page. Previews remain viewport JPEGs; task attachments are PNGs. */
+  capturePage(page: Page, format?: "preview" | "png" | "fullPagePng"): Promise<Buffer>
   show(page: Page, generation?: number, instruction?: string): Promise<void>
   onWindowHidden(listener: (page: Page, generation: number) => void): () => void
   /** Exclude trusted browser chrome from task-owned content pages. */

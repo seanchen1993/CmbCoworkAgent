@@ -39,6 +39,7 @@ import type {
   BrowserPanelCloseRequest,
   BrowserProfileImportSkipReason,
   BrowserProfileImportSkippedWebsite,
+  BrowserScreenshotOptions,
   BrowserScreenshotResult,
   BrowserState,
   BrowserViewportUpdate
@@ -49,6 +50,7 @@ import type {
   BrowserSessionImportCounts
 } from "./browser-session-data"
 import { getBuiltinBrowserSession } from "./browser-profile-session"
+import { captureFullPagePng } from "./capture-web-page"
 import { readWpsDocumentText } from "./wps-document"
 
 const MAX_BROWSER_CONSOLE_ENTRIES = 200
@@ -943,12 +945,17 @@ export class BrowserService {
     return this.getState()
   }
 
-  async captureScreenshot(): Promise<BrowserScreenshotResult> {
+  async captureScreenshot(options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult> {
     const session = this.getActiveSession()
     if (!session) return { success: false, error: "Browser session has not been created" }
 
     try {
-      const image = await session.view.webContents.capturePage()
+      const contents = session.view.webContents
+      if (options?.fullPage === true) {
+        const png = await captureFullPagePng(contents)
+        return { success: true, dataUrl: `data:image/png;base64,${png.toString("base64")}` }
+      }
+      const image = await contents.capturePage()
       return { success: true, dataUrl: image.toDataURL() }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }

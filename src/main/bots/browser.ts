@@ -46,6 +46,7 @@ export interface BotBrowserAction {
   textOffset?: number
   maxTextChars?: number
   pageId?: string
+  fullPage?: boolean
   newTab?: boolean
   url?: string
   role?: BotBrowserRole
@@ -733,7 +734,7 @@ export class BotBrowserService {
           const directory = await realpath(this.workspace(botId))
           check()
           const url = page.url()
-          const image = await this.engine!.capturePage(page, "png")
+          const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png")
           check()
           if (page.url() !== url) throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
           if (image.length < 24 || image.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
