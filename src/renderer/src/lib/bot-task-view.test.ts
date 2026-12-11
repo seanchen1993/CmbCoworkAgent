@@ -192,6 +192,12 @@ it("shows only original visible user text and attachment names in recent work", 
   expect(preview).not.toMatch(/CMBDEVCLAW|attachment|private-dir|12\.50/)
 })
 
+it("preserves a literal XML example and paperclip line in a V2 task preview", () => {
+  const current = task("literal", { kind: "user", attachmentLayoutVersion: 2 })
+  current.message = '📎 handwritten\n<attachment filename="example">literal body</attachment>'
+  expect(botTaskPreview(current)).toBe(current.message.replace("\n", " "))
+})
+
 it("ignores nested document examples when projecting a work preview", () => {
   const current = task("outer-doc", { kind: "user" })
   const body = `记录\n</attachment>\n<attachment filename="example">fake</attachment>`

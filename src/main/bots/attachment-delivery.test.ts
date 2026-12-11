@@ -103,6 +103,31 @@ describe("frozen Bot attachment delivery", () => {
     } finally { f.db.close() }
   })
 
+  it("quotes only the Hook-approved replacement after a plain document was rewritten", () => {
+    const f = fixture()
+    try {
+      const file = f.store.retainInputFile(f.a.id, { filename: "notes.txt", size: 12, truncated: false,
+        filePath: "", mimeType: "text/plain", content: "private body", textSource: { firstAuthorOffset: 0 } },
+        join(tmpdir(), ".bot-deliveries", "b".repeat(64), "notes.txt"))
+      const ids = [file.botInputId!]
+      const original = "original denied question"
+      const replacement = "approved replacement"
+      const recipients = f.store.preflightAttachments({ botId: f.a.id, inputIds: ids, userText: original })
+      const parts = [{ type: "text" as const, text: original }, { type: "attachment" as const, attachmentId: ids[0] }]
+      const task = f.store.enqueue({ botId: f.a.id, requestId: "rewritten-layout", inputFileIds: ids,
+        message: original, attachmentSubmission: { userText: original, recipients, parts } })
+      f.store.transition(task.id, "running")
+      f.store.recordPreparedInput(task.id, replacement)
+      f.store.attachmentTransportEvent(task.id, "attempt")
+      f.store.attachmentTransportEvent(task.id, "confirmed")
+      const readDisplay = vi.fn(() => new Map([[task.requestId, original + "📎 notes.txt"]]))
+      const reader = new BotStore(f.db, Date.now, readDisplay)
+      expect(reader.inputProjections(f.a.id, task.threadId, [task.requestId], undefined, "reply").get(task.requestId))
+        .toBe(replacement)
+      expect(readDisplay).not.toHaveBeenCalled()
+    } finally { f.db.close() }
+  })
+
   it("binds V2 group positions to original receipts while preserving independent recipient scopes", () => {
     const f = fixture()
     try {

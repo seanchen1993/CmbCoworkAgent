@@ -49,10 +49,10 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
   return compileAttachmentMessageV2(parts, [...inputs, ...retained.map(e => ({ ...excerptFile(e), attachmentId: "excerpt-" + e.position }))], textOnly)
 }
 
-export function botV2InputIds(task: BotTask, files: readonly BotInputFile[], body: string) {
+export function botV2InputIds(task: BotTask, files: readonly BotInputFile[], body: string, compiledBody?: string) {
   const parts = botTaskParts(task)
   if (!parts) return
-  const expected = compileBotParts(task, parts, files).message.trim()
+  const expected = compiledBody ?? compileBotParts(task, parts, files).message.trim()
   const at = expected ? body.indexOf(expected) : -1
   if (at < 0 || body.indexOf(expected, at + expected.length) >= 0) return []
   const origin = task.origin

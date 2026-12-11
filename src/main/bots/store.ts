@@ -16,7 +16,7 @@ import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBot
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { assertBotParts, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
-import { botV2InputIds, compileBotParts } from "./input-images"
+import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
   inputAttachmentHash,
@@ -3041,8 +3041,10 @@ export class BotStore {
     if (admitted === null) throw new BotError("CONFLICT", "当前用户请求尚未获准执行")
     const body = (text: string) => {
       const request = this.replyInputBody(text, task.origin)
-      return usesBotAttachmentLayout(task.origin) ? request.trim() :
-        cleanUserAttachmentContentForDisplay(request).replace(/^📎[^\n]*(?:\n|$)/gm, "").trim()
+      if (usesBotAttachmentLayout(task.origin)) return request.trim()
+      const legacy = cleanUserAttachmentContentForDisplay(request)
+      return task.origin.kind === "user" && task.origin.inputFileIds?.length
+        ? legacy.replace(/^📎[^\n]*(?:\n|$)/gm, "").trim() : legacy.trim()
     }
     const original = body(task.message)
     const request = admitted === undefined ? original : body(admitted)
@@ -3458,7 +3460,9 @@ export class BotStore {
         const origin: BotTaskOrigin = row.origin_json ? JSON.parse(String(row.origin_json)) : { kind: "user" }
         if (projected !== undefined || (origin.kind === "user" && (origin.replyTo || origin.explicitSkill || origin.attachmentLayoutVersion === 2))) {
           const retainedOrigin = { kind: "user", ...(origin.kind === "user" && origin.replyTo ? { replyTo: origin.replyTo } : {}),
-            ...(origin.kind === "user" && origin.attachmentLayoutVersion === 2 ? { attachmentLayoutVersion: 2 } : {}),
+            ...(usesBotAttachmentLayout(origin) ? { attachmentLayoutVersion: 2 } : {}),
+            ...((origin.kind === "user" || origin.kind === "work") && origin.attachmentDisplayAdmitted
+              ? { attachmentDisplayAdmitted: true } : {}),
             ...(origin.kind === "user" && origin.explicitSkill ? { explicitSkill: origin.explicitSkill } : {}) }
           this.db.run(`INSERT INTO bot_exchange_archive
             (id,bot_id,request_id,state,created_at,updated_at,origin_json,thread_id,work_id,audience_key,input_projection)
@@ -4203,7 +4207,7 @@ export class BotStore {
     // withdrawal before dispatch) cannot inherit the previous attempt's grants.
     // Already injected/checkpoint-owned history keeps its actual admission.
     this.db.run(`UPDATE bot_tasks SET input_preparation_required=1,prepared_input=NULL,work_review_prepared=0,
-      origin_json=json_remove(origin_json,'$.allowedInputFileIds') WHERE id=?
+      origin_json=json_remove(origin_json,'$.allowedInputFileIds','$.attachmentDisplayAdmitted') WHERE id=?
       ${onlyIfPrepared ? "AND (input_preparation_required=1 OR work_review_prepared=1 OR prepared_input IS NOT NULL OR json_type(origin_json,'$.allowedInputFileIds') IS NOT NULL)" : ""}`, [task.id])
   }
 
@@ -4232,10 +4236,12 @@ export class BotStore {
     // null is the Runtime's internal Goal receipt: clear attachment grants only,
     // without treating its empty sentinel as a rewrite of the user's request.
     const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
+    const parts = botTaskParts(task)
+    const compiledBody = parts ? compileBotParts(task, parts, files).message.trim() : undefined
     if (origin.kind === "user" && origin.attachmentSubmission?.excerpts?.length) {
       const submission = origin.attachmentSubmission
       if (!submission.parts) assertPreparedBotExcerpts(submission, body)
-      else if (!body?.includes(compileBotParts(task, submission.parts, files).message.trim()))
+      else if (!compiledBody || !body?.includes(compiledBody))
         throw new BotError("CONFLICT", "输入处理改变了冻结的附件摘要，请核对后重新发送")
     }
     const routing = origin.kind === "user" && origin.attachmentDelivery && selectedMainBotSkill(task)
@@ -4244,10 +4250,12 @@ export class BotStore {
       if (at < 0 || body!.indexOf(label, at + label.length) >= 0)
         throw new BotError("CONFLICT", "技能分派输入处理改变了冻结附件，请核对后重新发送")
       return origin.attachmentDelivery!.mode === "images" || !hasBotInputImages(file)
-    }).map(file => file.id) : botV2InputIds(task, files, body ?? "") ?? retainedInputFileIds(files, body ?? "", task)
+    }).map(file => file.id) : botV2InputIds(task, files, body ?? "", compiledBody) ?? retainedInputFileIds(files, body ?? "", task)
     this.transaction(() => {
       this.db.run("UPDATE bot_tasks SET origin_json=?,work_review_prepared=? WHERE id=?",
-        [JSON.stringify({ ...origin, allowedInputFileIds }), body === null ? 0 : 1, taskId])
+        [JSON.stringify({ ...origin, allowedInputFileIds,
+          attachmentDisplayAdmitted: compiledBody && compiledBody === body?.trim() ? true : undefined
+        }), body === null ? 0 : 1, taskId])
       if (body === null) return
       this.db.run("UPDATE bot_tasks SET prepared_input=? WHERE id=?", [body === task.message ? null : body, taskId])
       if (task.state !== "queued") this.supersedeUnpublishedWorkResults(task, body)
@@ -4333,8 +4341,7 @@ export class BotStore {
            " OR (json_extract(origin_json,'$.kind')='user' AND json_type(origin_json,'$.replyTo')='object')" : ""})${workFilter}`, args)
       const layoutReplies: string[] = []
       const noteLayout = (id: string, origin?: BotTaskOrigin) => {
-        if (origin?.kind === "user" ? origin.attachmentSubmission?.parts :
-          (origin?.kind === "group" || origin?.kind === "work") && origin.attachmentParts) layoutReplies.push(id)
+        if ((origin?.kind === "user" || origin?.kind === "work") && origin.attachmentDisplayAdmitted) layoutReplies.push(id)
       }
       const unchangedIds = archived.filter(row => row.input_projection === null).map(row => String(row.request_id))
       const unchanged = unchangedIds.length ? this.readTranscript?.(threadId, unchangedIds) : undefined
@@ -5533,7 +5540,8 @@ export class BotStore {
           origin.kind === "notification" &&
           ["command", "reaction"].includes(origin.notificationKind)
         ) &&
-        !(origin.kind === "user" && (origin.replyTo || origin.explicitSkill || origin.mentions?.length || origin.inputFileIds?.length))
+        !(origin.kind === "user" && (origin.attachmentLayoutVersion === 2 || origin.replyTo || origin.explicitSkill ||
+          origin.mentions?.length || origin.inputFileIds?.length))
       )
         return []
       const state = row.state as BotTaskState

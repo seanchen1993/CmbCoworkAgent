@@ -229,6 +229,8 @@ export type BotTaskOrigin =
       imageAdmission?: "pending" | "accepted" | "withdrawn"
       attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
       attachmentSubmission?: BotAttachmentSubmission
+      /** The admitted body exactly matches the compiled attachment layout. */
+      attachmentDisplayAdmitted?: true
       attachmentDeliveryConfirmed?: true
       attachmentTargetTaskId?: string
       attachmentTransport?: "started" | "unknown" | "rejected"
@@ -237,6 +239,7 @@ export type BotTaskOrigin =
   | { kind: "introduction" }
   | {
       kind: "work"
+      attachmentDisplayAdmitted?: true
       attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       sourceTaskId: string
       /** The worker owns the actual model request for the desktop skill router's frozen submission. */

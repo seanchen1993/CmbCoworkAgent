@@ -9,6 +9,7 @@ import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import type { Message } from "../types"
 import { verifyWorkDeletionThread } from "./conversation-link-authority"
 import { botAttachmentReceiptStatus, parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
+import { attachmentDisplayText } from "../../shared/user-attachment-display"
 
 export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "conversation"> & {
   workspace?: { path: string }
@@ -150,8 +151,11 @@ export async function decorateBotHistoryPage<T extends { messages: Message[] }>(
   const read = ids.length ? botHistoricalMessageReader(threadId, readRow) : undefined
   const origins = read?.(ids) ?? new Map<string, BotHistoryInputOrigin>()
   if (readForkReplies) {
-    const forkIds = page.messages.flatMap(message => message.role === "user" && !origins.get(message.id)?.replyTo &&
-      typeof message.content === "string" && parseBotMessageReply(message.content) ? [message.id] : [])
+    const forkIds = page.messages.flatMap(message => {
+      if (message.role !== "user" || origins.get(message.id)?.replyTo) return []
+      const text = attachmentDisplayText(message.content) ?? message.content
+      return typeof text === "string" && parseBotMessageReply(text) ? [message.id] : []
+    })
     if (forkIds.length) for (const [id, replyTo] of readForkReplies(threadId, forkIds))
       origins.set(id, { ...origins.get(id), replyTo })
   }

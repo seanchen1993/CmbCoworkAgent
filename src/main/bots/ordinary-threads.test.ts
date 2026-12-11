@@ -9,8 +9,9 @@ import { beforeAll, afterAll, afterEach, describe, it, expect, vi } from "vitest
 import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
 import { createBotWorkTools } from "./work-tools"
-import { botHistoryHidesTitle, protectedBotHistoryTitle, setBotHistoryInputSource } from "./history-input-projection"
-import { copyForkInputProjections, readForkInputProjections } from "./fork-input-projection"
+import { botHistoryHidesTitle, decorateBotHistoryPage, protectedBotHistoryTitle, setBotHistoryInputSource } from "./history-input-projection"
+import { copyForkInputProjections, readForkInputProjections, readForkReplyOrigins } from "./fork-input-projection"
+import { attachmentDisplayBlock } from "../../shared/user-attachment-display"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { captureThreadIncarnation } from "../services/thread-incarnation"
 import { botThreadHistoryHref, parseBotThreadHistoryHref } from "../../shared/bots/thread-history"
@@ -260,6 +261,27 @@ describe("ordinary desktop conversation discovery and reading", () => {
       setBotHistoryInputSource(undefined)
       expect(() => history([legacy])).toThrow("回执暂不可用")
     } finally { setBotHistoryInputSource(undefined) }
+  })
+
+  it("keeps a verified quoted V2 body and its static reply identity across two forks", async () => {
+    const source = create("layout-reply-source"), first = create("layout-reply-fork"), next = create("layout-reply-nested")
+    const quote = { id: "previous", ordinal: 1, role: "assistant" as const, text: "reference only" }
+    const literal = '<attachment filename="typed.xml">user example</attachment>'
+    const content = [attachmentDisplayBlock(formatBotMessageReply(literal, quote))]
+    db.upsertThreadMessages(source.threadId, [{ ...message("reply", ""), content }])
+    const identity = { id: quote.id, ordinal: quote.ordinal, role: quote.role }
+    db.getDb().run("UPDATE thread_messages SET bot_fork_reply_origin=? WHERE thread_id=? AND message_id=?",
+      [JSON.stringify(identity), source.threadId, "reply"])
+    for (const [from, to] of [[source, first], [first, next]]) {
+      const messages = db.getThreadMessages(from.threadId)
+      db.upsertThreadMessages(to.threadId, messages)
+      copyForkInputProjections({ sourceThreadId: from.threadId, targetThreadId: to.threadId,
+        messages, persistedMessages: messages, prepared: [] })
+      expect(readForkReplyOrigins(to.threadId, ["reply"]).get("reply")).toEqual(identity)
+      expect(readForkInputProjections(to.threadId, ["reply"]).get("reply")).toBe(literal)
+      const page = await decorateBotHistoryPage(to.threadId, { messages }, () => db.getThreadCore(to.threadId), readForkReplyOrigins)
+      expect(page.messages[0].botHistoryInputOrigin?.replyTo).toEqual(identity)
+    }
   })
 
   it("inherits a denied delivery ahead of a prepared checkpoint through repeated forks and provider IDs", () => {
