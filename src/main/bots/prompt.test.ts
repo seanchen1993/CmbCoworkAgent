@@ -83,6 +83,27 @@ describe("Bot asynchronous assignment guidance", () => {
     expect(BOT_COMMUNICATION_PROMPT).toContain("Send other revisions to the original task with bot_work_send")
     expect(prompt).not.toContain("bot_work_continue first")
     expect(prompt).not.toContain("check each requested acceptance criterion")
+    expect(prompt).not.toContain("Project-mode Feature rules")
+    expect(prompt).not.toContain("Project-mode Feature boundary")
+  })
+
+  it("enables project-mode Feature prompt rules only when task.spaceId is set", () => {
+    const projectMain: BotTask = { ...task, spaceId: "space-1" }
+    const projectMainPrompt = buildBotPrompt(bot, projectMain, "/workspace")
+    expect(projectMainPrompt).toContain("Project-mode Feature rules")
+    expect(projectMainPrompt).toContain("bot_feature_update")
+    expect(projectMainPrompt).toContain("NEVER implement Feature code or PRDs yourself")
+    expect(projectMainPrompt).toContain("request_user_input, human_gate, biz_retry, approval, or git_commit")
+
+    const projectWork: BotTask = { ...task, spaceId: "space-1", workId: "w-1" }
+    const projectWorkPrompt = buildBotPrompt(bot, projectWork, "/workspace")
+    expect(projectWorkPrompt).toContain("Project-mode Feature boundary")
+    expect(projectWorkPrompt).toContain("never make human decisions")
+
+    const nonProjectWork: BotTask = { ...task, workId: "w-2" }
+    const nonProjectWorkPrompt = buildBotPrompt(bot, nonProjectWork, "/workspace")
+    expect(nonProjectWorkPrompt).not.toContain("Project-mode Feature rules")
+    expect(nonProjectWorkPrompt).not.toContain("Project-mode Feature boundary")
   })
 
   const report: BotTask["origin"] = {

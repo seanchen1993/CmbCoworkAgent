@@ -126,7 +126,7 @@ describe("M3 Feature 看板入口", () => {
   it("F05 Feature 完成标记与看板待办及已完成任务的操作并存", () => {
     const featureSnapshot: BotWorkFeatureSnapshot = { projectId: "p", slug: "linked", stageName: "设计",
       featureStatus: "done", updatedAt: 2, attentions: [] }
-    for (const [boardStatus, action] of [["todo", "交给 Bot 启动"], ["done", "重新打开"]] as const) {
+    for (const [boardStatus, action] of [["todo", "开始托管"], ["done", "重新打开"]] as const) {
       const work = boardWork({ projectId: "p", featureSlug: "linked", boardStatus, featureSnapshot })
       const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp }))
       expect(card).toContain("设计 · 已完成")

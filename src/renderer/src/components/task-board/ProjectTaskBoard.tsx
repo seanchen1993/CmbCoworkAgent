@@ -1,14 +1,15 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
-import { Bot, ChevronDown, ChevronRight, Plus, Search } from "lucide-react"
+import { Bot, ChevronDown, ChevronRight, Plus, Search, Settings2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardWorkSummary } from "../../../../shared/bots/work"
-import { BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
+import { ACTIVE_BOARD_COLUMNS, BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
 import { FeatureBatchImportDialog } from "./FeatureBatchImportDialog"
 import { TaskCard } from "./TaskCard"
 import {
@@ -27,7 +28,7 @@ const TaskDetailDrawer = lazy(() => import("./TaskDetailDrawer").then(module => 
 
 export function ProjectTaskBoard({
   scope, projectId, client, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
-  preferences = EMPTY_BOARD_PREFERENCES, onPreferencesChange, deletedProject = false
+  preferences = EMPTY_BOARD_PREFERENCES, onPreferencesChange, deletedProject = false, hideViewSettings = false
 }: {
   scope: BotBoardScope
   projectId?: string
@@ -38,9 +39,10 @@ export function ProjectTaskBoard({
   preferences?: BoardPreferences
   onPreferencesChange?: (patch: Partial<BoardPreferences>) => void
   deletedProject?: boolean
+  hideViewSettings?: boolean
 }) {
   const [localPreferences, setLocalPreferences] = useState(preferences)
-  const { search, hideChatOrigin, selectedWorkId } = onPreferencesChange ? preferences : localPreferences
+  const { search, hideChatOrigin, selectedWorkId, showClosedColumns = false } = onPreferencesChange ? preferences : localPreferences
   const update = (patch: Partial<BoardPreferences>) => {
     if (onPreferencesChange) onPreferencesChange(patch)
     else setLocalPreferences(current => ({ ...current, ...patch }))
@@ -60,6 +62,7 @@ export function ProjectTaskBoard({
   const [batching, setBatching] = useState(false)
   const [dragged, setDragged] = useState<BotBoardWorkSummary | null>(null)
   const [starting, setStarting] = useState(false)
+  const [mutatingCardId, setMutatingCardId] = useState<string | null>(null)
   const board = client.board
   const [importing, setImporting] = useState(false)
   const readNotice = useMemo(() => projectId && !deletedProject && board
@@ -100,15 +103,47 @@ export function ProjectTaskBoard({
       refresh()
     }
   }
+  const cancelCard = async (work: BotBoardWorkSummary) => {
+    if (!board || mutatingCardId) return
+    setMutatingCardId(work.id)
+    try {
+      await board.cancel(boardOperation(work))
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "无法取消任务。"))
+    } finally {
+      setMutatingCardId(null)
+      refresh()
+    }
+  }
+  const deleteCard = async (work: BotBoardWorkSummary) => {
+    if (!board?.delete || mutatingCardId) return
+    setMutatingCardId(work.id)
+    try {
+      await board.delete(boardOperation(work))
+      if (selectedWorkId === work.id) update({ selectedWorkId: null })
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "无法删除任务。"))
+    } finally {
+      setMutatingCardId(null)
+      refresh()
+    }
+  }
   const renderCard = (work: BotBoardWorkSummary) => (
     <TaskCard key={work.id} work={work} bot={botById.get(work.botId)}
+      busy={mutatingCardId === work.id}
       onOpen={() => update({ selectedWorkId: work.id })}
+      onQuickStart={work.boardStatus === "todo" && !deletedProject && !starting ? () => void start(work) : undefined}
+      onCancel={board && !deletedProject ? () => void cancelCard(work) : undefined}
+      onDelete={board?.delete ? () => void deleteCard(work) : undefined}
       onDragStart={work.boardStatus === "todo" && !starting ? event => {
         event.dataTransfer.effectAllowed = "move"
         event.dataTransfer.setData("application/x-cmb-board-task", work.id)
         setDragged(work)
       } : undefined} onDragEnd={() => setDragged(null)} />
   )
+  const closedCount = (page?.done.items.length ?? 0) + (page?.cancelled.items.length ?? 0)
+  const closedHasMore = Boolean(page?.done.nextCursor || page?.cancelled.nextCursor)
+  const columns = showClosedColumns ? BOARD_COLUMNS : ACTIVE_BOARD_COLUMNS
 
   if (!board) return <p className="p-5 text-sm text-muted-foreground">当前 Bot 服务未提供任务看板。</p>
   return (
@@ -123,6 +158,25 @@ export function ProjectTaskBoard({
           <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
           隐藏聊天交办
         </label>
+        {!hideViewSettings && (
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button type="button" size="icon" variant="ghost" className="size-8 text-muted-foreground hover:text-foreground" aria-label="视图设置" title="视图设置">
+                <Settings2 className="size-4" aria-hidden="true" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="start" className="w-60 rounded-xl p-1.5" aria-label="视图设置">
+              <p className="px-2 py-1 text-xs font-medium text-muted-foreground">任务列表</p>
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-muted">
+                <span>
+                  显示已完成/已取消任务
+                  {closedCount > 0 && <span className="ml-1 tabular-nums text-muted-foreground">({closedCount}{closedHasMore ? "+" : ""})</span>}
+                </span>
+                <Switch checked={showClosedColumns} onCheckedChange={checked => update({ showClosedColumns: checked })} />
+              </label>
+            </PopoverContent>
+          </Popover>
+        )}
         {projectId && !deletedProject && <Button className="ml-auto" size="sm" variant="outline"
           disabled={creation !== "ready" && creation !== "bind"} onClick={openImport}>从 Feature 导入</Button>}
         <Button className={projectId && !deletedProject ? undefined : "ml-auto"} size="sm" disabled={creation !== "ready"} onClick={() => setCreating(true)}>
@@ -154,13 +208,17 @@ export function ProjectTaskBoard({
       </div>}
       {!page && !error && <p role="status" className="px-4 pt-3 text-sm text-muted-foreground">正在读取任务…</p>}
       <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 py-3">
-        {BOARD_COLUMNS.map(status => {
+        {columns.map(status => {
           const column = page?.[status]
           const { visible, aged } = splitBoardColumn(column?.items ?? [], appliedHideChatOrigin)
           const acceptsDrag = status === "in_progress" && dragged !== null
           return (
             <section key={status} aria-label={BOARD_LABELS[status]}
-              className={cn("flex w-56 shrink-0 flex-col rounded-xl border border-border bg-muted/30", acceptsDrag && "border-primary bg-primary/5")}
+              className={cn(
+                "flex min-w-60 flex-1 flex-col rounded-xl border border-border bg-muted/30",
+                showClosedColumns && "min-w-56",
+                acceptsDrag && "border-primary bg-primary/5"
+              )}
               onDragOver={acceptsDrag ? event => {
                 event.preventDefault()
                 event.dataTransfer.dropEffect = "move"

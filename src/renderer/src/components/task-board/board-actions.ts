@@ -1,12 +1,15 @@
 import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotFeatureSession } from "../../../../shared/bots/feature"
 import type {
   BotBoardClient,
   BotBoardWorkItem,
   BotBoardWorkOperation,
   BotBoardWorkSummary,
   BotProjectConfig,
+  BotWorkFeatureSnapshot,
   BotWorkQuestion
 } from "../../../../shared/bots/work"
+import type { ManagedRunModelSelection } from "../../../../shared/managed-run-model"
 import { isBotRoutineSilent } from "../../../../shared/bots/routine-silence"
 import { projectCoordinatorTranscriptNoise } from "../../../../shared/internal-notification-turn"
 import { isVisibleTranscriptMessage } from "../../../../shared/transcript-visibility"
@@ -15,9 +18,19 @@ import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { buildManagedSessionPreview } from "@/lib/managed-session-preview"
 import { hasUnfinishedBoardExecution, isAgedChatWork } from "./board-format"
 
-export const EMPTY_BOARD_PREFERENCES = { search: "", hideChatOrigin: false, selectedWorkId: null as string | null }
+export interface BoardPreferences {
+  search: string
+  hideChatOrigin: boolean
+  selectedWorkId: string | null
+  showClosedColumns?: boolean
+}
 
-export type BoardPreferences = typeof EMPTY_BOARD_PREFERENCES
+export const EMPTY_BOARD_PREFERENCES: BoardPreferences = {
+  search: "",
+  hideChatOrigin: false,
+  selectedWorkId: null,
+  showClosedColumns: false
+}
 
 export function boardCreationState(projectId: string | undefined, config: BotProjectConfig | null | undefined, deleted = false) {
   if (!projectId) return "ready"
@@ -67,6 +80,103 @@ export function openBoardExecution(work: BotBoardWorkItem, open: OpenWorkThread)
 
 export function boardOperation(work: Pick<BotBoardWorkItem, "id" | "version">): BotBoardWorkOperation {
   return { workId: work.id, expectedVersion: work.version, operationId: crypto.randomUUID() }
+}
+
+export const NEW_FEATURE_SESSION_TARGET = "__new__"
+
+export const FEATURE_SESSION_PHASE_LABELS: Record<BotFeatureSession["phase"], string> = {
+  idle: "空闲",
+  running: "执行中",
+  question: "待回答",
+  approval: "待审批",
+  decision: "待项目确认",
+  interrupted: "已中断",
+  failed: "执行失败",
+  unavailable: "不可用",
+  unknown: "状态暂不可用"
+}
+
+export const FEATURE_MODEL_OPTIONS: ReadonlyArray<{ value: ManagedRunModelSelection; label: string }> = [
+  { value: "default", label: "默认模型" },
+  { value: "ultra", label: "Pro 模型" },
+  { value: "idle-ultra", label: "闲时模型" }
+]
+
+const PRIORITY_FEATURE_SESSION_PHASES = new Set<BotFeatureSession["phase"]>([
+  "running",
+  "question",
+  "approval",
+  "decision"
+])
+
+export function isFeatureBoardWork(work: Pick<BotBoardWorkSummary, "projectId" | "featureSlug">): boolean {
+  return Boolean(work.projectId && work.featureSlug)
+}
+
+export function mergeFeatureSnapshot(
+  work: Pick<BotBoardWorkSummary, "projectId" | "featureSlug" | "featureSnapshot">,
+  detail?: BotWorkFeatureSnapshot | null
+): BotWorkFeatureSnapshot | null {
+  if (!work.projectId || !work.featureSlug) return null
+  const projected = work.featureSnapshot ?? null
+  const current = projected && (!detail || projected.updatedAt >= detail.updatedAt) ? projected : detail
+  return {
+    projectId: work.projectId,
+    slug: work.featureSlug,
+    attentions: current?.attentions ?? [],
+    updatedAt: current?.updatedAt ?? 0,
+    ...current,
+    title: detail?.title ?? current?.title,
+    sessions: detail?.sessions ?? current?.sessions
+  }
+}
+
+export function resolveDefaultFeatureTargetThreadId(
+  snapshot: Pick<BotWorkFeatureSnapshot, "managedRun" | "sessions"> | null | undefined
+): string {
+  const managed = snapshot?.managedRun
+  if (managed?.status === "running" && managed.currentThreadId) {
+    return managed.currentThreadId
+  }
+  const sessions = (snapshot?.sessions ?? []).filter(session => session.phase !== "unavailable")
+  if (!sessions.length) return NEW_FEATURE_SESSION_TARGET
+  const priority = sessions.find(session => PRIORITY_FEATURE_SESSION_PHASES.has(session.phase))
+  return priority?.threadId ?? sessions[0].threadId
+}
+
+export function resolveEffectiveFeatureTarget(
+  snapshot: Pick<BotWorkFeatureSnapshot, "managedRun" | "sessions"> | null | undefined,
+  selectedThreadId?: string | null
+): { targetThreadId: string; locked: boolean } {
+  const managed = snapshot?.managedRun
+  if (managed?.status === "running") {
+    return {
+      targetThreadId: managed.currentThreadId ?? resolveDefaultFeatureTargetThreadId(snapshot),
+      locked: true
+    }
+  }
+  if (selectedThreadId === NEW_FEATURE_SESSION_TARGET) {
+    return { targetThreadId: NEW_FEATURE_SESSION_TARGET, locked: false }
+  }
+  const sessions = (snapshot?.sessions ?? []).filter(session => session.phase !== "unavailable")
+  if (selectedThreadId && sessions.some(session => session.threadId === selectedThreadId)) {
+    return { targetThreadId: selectedThreadId, locked: false }
+  }
+  return { targetThreadId: resolveDefaultFeatureTargetThreadId(snapshot), locked: false }
+}
+
+export function resolveFeatureOpenThreadId(
+  snapshot: Pick<BotWorkFeatureSnapshot, "managedRun" | "sessions" | "attentions"> | null | undefined
+): string | undefined {
+  if (!snapshot) return undefined
+  const managed = snapshot.managedRun
+  if (managed?.status === "running" && managed.currentThreadId) return managed.currentThreadId
+  const sessions = (snapshot.sessions ?? []).filter(session => session.phase !== "unavailable")
+  const priority = sessions.find(session => PRIORITY_FEATURE_SESSION_PHASES.has(session.phase))
+  if (priority) return priority.threadId
+  if (sessions[0]) return sessions[0].threadId
+  if (managed?.currentThreadId) return managed.currentThreadId
+  return snapshot.attentions?.find(attention => Boolean(attention.threadId))?.threadId
 }
 
 export async function readBoardQuestion(

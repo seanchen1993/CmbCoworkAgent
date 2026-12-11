@@ -2,8 +2,9 @@ import { createHash } from "node:crypto"
 import { z } from "zod"
 import { BotError, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
-  BatchCreateFromFeaturesInput, BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation, BotWorkBlockedInfo, BotWorkCompletionRule,
-  BotWorkItem, BotWorkLastCheck, BotWorkOutcomeReport, CreateBotDraftWorkInput
+  BatchCreateFromFeaturesInput, BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardCommentInput,
+  BotBoardControlFeatureInput, BotBoardStartWorkInput, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation,
+  BotWorkBlockedInfo, BotWorkCompletionRule, BotWorkItem, BotWorkLastCheck, BotWorkOutcomeReport, CreateBotDraftWorkInput
 } from "../../shared/bots/work"
 import { isActiveFeatureConstraint } from "./feature-store"
 import type { BotStore } from "./store"
@@ -57,11 +58,32 @@ export function parseBatchCreateFromFeatures(input: unknown): BatchCreateFromFea
   return { ...parsed, slugs: [...new Set(parsed.slugs)] }
 }
 
+const modelSelectionSchema = z.enum(["default", "ultra", "idle-ultra"])
+const featureStartSchema = z.object({
+  mode: z.enum(["manage", "session"]),
+  modelSelection: modelSelectionSchema.optional(),
+  message: z.string().trim().min(1).max(30000).optional()
+}).strict()
+
 export function parseBoardOperation(input: unknown): BotBoardWorkOperation {
   return parse(operation.strict(), input)
 }
-export function parseBoardComment(input: unknown) {
-  return parse(operation.extend({ message: z.string().trim().min(1).max(30000) }).strict(), input)
+export function parseBoardStartWork(input: unknown): BotBoardStartWorkInput {
+  return parse(operation.extend({ featureStart: featureStartSchema.optional() }).strict(), input)
+}
+export function parseBoardComment(input: unknown): BotBoardCommentInput {
+  return parse(operation.extend({
+    message: z.string().trim().min(1).max(30000),
+    targetThreadId: identifier.optional()
+  }).strict(), input)
+}
+export function parseBoardControlFeature(input: unknown): BotBoardControlFeatureInput {
+  return parse(operation.extend({
+    action: z.enum(["manage", "session", "stop", "interrupt"]),
+    modelSelection: modelSelectionSchema.optional(),
+    threadId: identifier.optional(),
+    message: z.string().trim().min(1).max(30000).optional()
+  }).strict(), input)
 }
 export function parseBoardMeta(input: unknown) {
   return parse(operation.extend({ meta: metaSchema }).strict(), input)
@@ -106,15 +128,17 @@ export class BotWorkBoardLifecycle {
     })
   }
 
-  startWork(input: BotBoardWorkOperation): BotBoardWorkItem {
+  startWork(input: BotBoardStartWorkInput): BotBoardWorkItem {
     return this.apply("start", input, work => {
       this.requireStatus(work, "todo")
       this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
-      this.enqueue(work, work.goal, "start", input.operationId)
+      if (!work.featureSlug) {
+        this.enqueue(work, work.goal, "start", input.operationId)
+      }
     })
   }
 
-  commentWork(input: BotBoardWorkOperation & { message: string }): BotBoardWorkItem {
+  commentWork(input: BotBoardCommentInput): BotBoardWorkItem {
     return this.apply("comment", input, work => {
       const status = work.boardStatus
       if (status === "todo")
@@ -127,14 +151,37 @@ export class BotWorkBoardLifecycle {
         throw new BotError("CONFLICT", "请先在上方完成或跳过浏览器接管")
 
       // The queued user turn stays behind the original question until it is answered.
-      if (status === "in_review" || (status === "blocked" && work.blockedInfo?.kind !== "user_input")) {
+      if (status === "in_review" || (status === "blocked" && (Boolean(work.featureSlug) || work.blockedInfo?.kind !== "user_input"))) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, "in_progress",
           { bumpEpoch: true, clearDispatchStop: true })
       } else if (status === "in_progress" && work.dispatchStopped) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, status,
           { clearDispatchStop: true })
       }
-      this.enqueue(work, input.message, "comment", input.operationId)
+      if (!work.featureSlug) {
+        this.enqueue(work, input.message, "comment", input.operationId)
+      }
+    })
+  }
+
+  prepareControlFeatureWork(input: BotBoardControlFeatureInput): BotBoardWorkItem {
+    return this.apply("controlFeature", input, work => {
+      if (!work.projectId || !work.featureSlug)
+        throw new BotError("CONFLICT", "仅特性卡支持此操作")
+      if (input.action === "manage" || input.action === "session") {
+        const status = work.boardStatus
+        if (status === "done" || status === "cancelled")
+          throw new BotError("CONFLICT", "任务已结单，请先重新打开任务")
+        if (status === "todo") {
+          this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
+        } else if (status === "in_review" || status === "blocked") {
+          this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, "in_progress",
+            { bumpEpoch: true, clearDispatchStop: true })
+        } else if (status === "in_progress" && work.dispatchStopped) {
+          this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, status,
+            { clearDispatchStop: true })
+        }
+      }
     })
   }
 
@@ -197,7 +244,9 @@ export class BotWorkBoardLifecycle {
       this.requireDeliveryReview(work)
       this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "in_progress",
         { bumpEpoch: true, clearDispatchStop: true })
-      this.enqueue(work, input.feedback, "reject", input.operationId)
+      if (!work.featureSlug) {
+        this.enqueue(work, input.feedback, "reject", input.operationId)
+      }
     })
   }
 

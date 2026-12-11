@@ -84,6 +84,13 @@ function userInputResponse(response: unknown) {
   return response
 }
 
+function boardQuestionTaskIdentifier(value: unknown): string {
+  if (typeof value === "string" && value.startsWith("feature-thread:")) {
+    return `feature-thread:${botIdentifier(value.slice("feature-thread:".length))}`
+  }
+  return botIdentifier(value)
+}
+
 export function registerBotHandlers(
   ipcMain: IpcMain,
   deleteThread?: ThreadDeletionService,
@@ -200,11 +207,22 @@ export function registerBotHandlers(
   ipcMain.handle("bots:board:answerQuestion", (event, hostId, workId, taskId, response: unknown) => {
     const host = desktopHost(event, hostId)
     const reply = userInputResponse(response)
-    return host.boardAnswerQuestion(botIdentifier(workId), botIdentifier(taskId), reply)
+    return host.boardAnswerQuestion(botIdentifier(workId), boardQuestionTaskIdentifier(taskId), reply)
+  })
+  ipcMain.handle("bots:board:pendingApproval", (event, hostId, workId) =>
+    desktopHost(event, hostId).boardPendingApproval(botIdentifier(workId)))
+  ipcMain.handle("bots:board:decideApproval", (event, hostId, workId, requestId: unknown, decision: unknown) => {
+    const host = desktopHost(event, hostId)
+    if (decision !== "approve" && decision !== "reject")
+      throw new BotError("INVALID_INPUT", "审批决策无效")
+    if (typeof requestId !== "string" || !/^[A-Za-z0-9_.:-]{1,256}$/.test(requestId))
+      throw new BotError("INVALID_INPUT", "审批请求标识无效")
+    return host.boardDecideApproval(botIdentifier(workId), requestId, decision, event.sender.id)
   })
   ipcMain.handle("bots:board:createDraft", (event, hostId, input) => desktopHost(event, hostId).createDraftWork(input))
   ipcMain.handle("bots:board:start", (event, hostId, input) => desktopHost(event, hostId).startWork(input))
   ipcMain.handle("bots:board:comment", (event, hostId, input) => desktopHost(event, hostId).commentBoardWork(input))
+  ipcMain.handle("bots:board:controlFeature", (event, hostId, input) => desktopHost(event, hostId).controlFeatureWork(input))
   ipcMain.handle("bots:board:updateMeta", (event, hostId, input) => desktopHost(event, hostId).updateBoardWorkMeta(input))
   ipcMain.handle("bots:board:complete", (event, hostId, input) => desktopHost(event, hostId).completeWorkManually(input))
   ipcMain.handle("bots:board:batchComplete", (event, hostId, input) => desktopHost(event, hostId).batchComplete(input))
@@ -212,6 +230,11 @@ export function registerBotHandlers(
   ipcMain.handle("bots:board:rejectReview", (event, hostId, input) => desktopHost(event, hostId).rejectWorkReview(input))
   ipcMain.handle("bots:board:cancel", (event, hostId, input) => desktopHost(event, hostId).cancelWork(input))
   ipcMain.handle("bots:board:reopen", (event, hostId, input) => desktopHost(event, hostId).reopenWork(input))
+  ipcMain.handle("bots:board:delete", (event, hostId, input) =>
+    desktopHost(event, hostId).boardDeleteWork(
+      input,
+      deleteThread ? (threadId) => deleteThread(event, threadId, { requireIdle: true }) : undefined
+    ))
   const desktopAttachmentHost = (event: IpcMainInvokeEvent, hostId: unknown) => {
     if (getChatWindow) assertChatAttachmentWindow(event, getChatWindow)
     return desktopHost(event, hostId)

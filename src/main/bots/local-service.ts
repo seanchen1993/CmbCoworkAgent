@@ -1,5 +1,5 @@
 import { sweepBotImageInputs } from "./image-import"
-import { getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
+import { getFeatureThreadSummaries, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { createBotNotificationDispatcher } from "./notification-dispatch"
 import { BotError } from "../../shared/bots/contracts"
@@ -361,6 +361,9 @@ export function getLocalBotHost(): LocalBotHost {
         },
         subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
         bindWorkUserInputResponse,
+        featureThreadIds: (projectId, slug) =>
+          getFeatureThreadSummaries(projectId, slug).map((row) => row.thread_id),
+        pendingThreadUserInput: (threadId) => getPendingUserInputForThread(threadId),
         pendingUserInput: (task) => {
           const lease = getLocalThreadRunLease(task.threadId)
           return lease?.owner === "bot" && lease.runId === task.id

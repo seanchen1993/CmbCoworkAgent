@@ -50,8 +50,15 @@ export type BotReturnTarget = HarnessBoardReturn | {
 export type BotConversationDestination = { kind: "work"; workId: string; botId: string; projectId?: string } |
   { kind: "project"; projectId: string }
 
+export type BotSurfacePreference = "remember" | "board" | "bots"
+export type AttentionViewMode = "inbox" | "board"
+
 export interface BotViewState {
   surface: "board" | "bots"
+  defaultSurfacePreference?: BotSurfacePreference
+  lastTopLevelSurface?: "board" | "bots"
+  attentionViewMode?: AttentionViewMode
+  showClosedBoardColumns?: boolean
   boardEnabled?: boolean
   boardScope: BotBoardScope
   boardProjectId: string | null
@@ -118,6 +125,10 @@ export function botMainConversationSelection(
 
 export const DEFAULT_BOT_VIEW: BotViewState = {
   surface: "board",
+  defaultSurfacePreference: "remember",
+  lastTopLevelSurface: "board",
+  attentionViewMode: "inbox",
+  showClosedBoardColumns: false,
   boardEnabled: true,
   boardScope: "all",
   boardProjectId: null,
@@ -168,14 +179,20 @@ export function boardWorkConversation(work: BotBoardWorkItem, target: "execution
 }
 
 export function boardPreferences(view: BotViewState): BoardPreferences {
-  return { search: view.boardSearch, hideChatOrigin: view.hideChatOrigin, selectedWorkId: view.selectedBoardWorkId }
+  return {
+    search: view.boardSearch,
+    hideChatOrigin: view.hideChatOrigin,
+    selectedWorkId: view.selectedBoardWorkId,
+    showClosedColumns: Boolean(view.showClosedBoardColumns)
+  }
 }
 
 export function boardPreferencesPatch(patch: Partial<BoardPreferences>): Partial<BotViewState> {
   return {
     ...(patch.search === undefined ? {} : { boardSearch: patch.search }),
     ...(patch.hideChatOrigin === undefined ? {} : { hideChatOrigin: patch.hideChatOrigin }),
-    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId })
+    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId }),
+    ...(patch.showClosedColumns === undefined ? {} : { showClosedBoardColumns: patch.showClosedColumns })
   }
 }
 
@@ -206,13 +223,60 @@ export function botHubSurface(view: BotViewState): BotViewState["surface"] {
   return view.boardEnabled === false ? "bots" : view.surface
 }
 
+export function switchBotSurface(surface: "board" | "bots"): Partial<BotViewState> {
+  return {
+    surface,
+    lastTopLevelSurface: surface,
+    boardEnabled: true,
+    destination: null,
+    returnTarget: null
+  }
+}
+
+export function resolveEntryBotSurface(view: BotViewState | undefined): BotViewState["surface"] {
+  const current = view ?? DEFAULT_BOT_VIEW
+  const preference = current.defaultSurfacePreference ?? "remember"
+  if (preference === "board") return "board"
+  if (preference === "bots") return "bots"
+  if (current.boardEnabled === false) return "bots"
+  return current.lastTopLevelSurface ?? botHubSurface(current)
+}
+
+export function enterBotsHubPatch(view: BotViewState | undefined): Partial<BotViewState> {
+  return {
+    surface: resolveEntryBotSurface(view),
+    boardEnabled: true,
+    destination: null,
+    returnTarget: null
+  }
+}
+
 type PersistedBotViews = { hosts: Record<string, BotViewState> }
 
 export function migrateBotViews(persisted: unknown): PersistedBotViews {
   const previous = persisted as { hosts?: Record<string, Partial<BotViewState>> } | undefined
-  return { hosts: Object.fromEntries(Object.entries(previous?.hosts ?? {}).map(([id, view]) => [
-    id, { ...DEFAULT_BOT_VIEW, ...view }
-  ])) }
+  return {
+    hosts: Object.fromEntries(
+      Object.entries(previous?.hosts ?? {}).map(([id, view]) => {
+        const migratedFromDisabled = view?.boardEnabled === false
+        const surface: BotViewState["surface"] = migratedFromDisabled
+          ? "bots"
+          : (view?.surface ?? DEFAULT_BOT_VIEW.surface)
+        return [
+          id,
+          {
+            ...DEFAULT_BOT_VIEW,
+            ...view,
+            surface,
+            boardEnabled: true,
+            lastTopLevelSurface: view?.lastTopLevelSurface ?? surface,
+            defaultSurfacePreference: view?.defaultSurfacePreference ?? "remember",
+            attentionViewMode: view?.attentionViewMode === "board" ? "board" : "inbox"
+          }
+        ]
+      })
+    )
+  }
 }
 
 // Leaves room for the native macOS traffic lights, including their hit targets.

@@ -1,6 +1,7 @@
 import type { BotWorkConversationLink } from "./conversation"
 import type { BotTask, BotTaskState, BotConversationActivity, BotMessageMention, BotSchedule, BotScheduleInput, BotTaskWakeup } from "./contracts"
 import type { BotMockSource } from "./mock-channel"
+import type { ManagedRunModelSelection } from "../managed-run-model"
 import type { UserInputRequest, UserInputResponse } from "../../main/types"
 
 /** The model/user selects a target; only the host resolves and pins its real directory. */
@@ -302,6 +303,24 @@ export interface BotBoardWorkOperation {
   operationId: string
   expectedVersion: number
 }
+export type BotBoardFeatureStartOption = {
+  mode: "manage" | "session"
+  modelSelection?: ManagedRunModelSelection
+  message?: string
+}
+export type BotBoardStartWorkInput = BotBoardWorkOperation & {
+  featureStart?: BotBoardFeatureStartOption
+}
+export type BotBoardCommentInput = BotBoardWorkOperation & {
+  message: string
+  targetThreadId?: string
+}
+export type BotBoardControlFeatureInput = BotBoardWorkOperation & {
+  action: "manage" | "session" | "stop" | "interrupt"
+  modelSelection?: ManagedRunModelSelection
+  threadId?: string
+  message?: string
+}
 export type BotBoardUpdateMetaInput = BotBoardWorkOperation & { meta: BotBoardWorkMeta }
 export type BotBoardRejectInput = BotBoardWorkOperation & { feedback: string }
 export type BotBoardBatchCompleteInput = { workIds: string[]; operationId: string }
@@ -344,6 +363,34 @@ export interface BotBoardProject {
   archived: boolean
 }
 
+export interface BotBoardPendingApprovalGitCommit {
+  workspacePath?: string
+  independentWork?: boolean
+  suggestedMessage?: string
+  suggestedFilePaths?: string[]
+  suggestedFileBasePath?: string
+  suggestedGitWorktreePath?: string
+  commitBindingVersion?: string
+  reviewReason?: string
+  suggestedGitRepositories?: Array<{
+    path: string
+    displayPath: string
+    gitRoot: string
+  }>
+  suggestedFileSelectionSource?: "pathspec" | "staged"
+}
+export interface BotBoardPendingApproval {
+  requestId: string
+  workId: string
+  threadId: string
+  kind: "tool" | "git_commit"
+  toolName: string
+  summary: string
+  detail?: string
+  source?: "work" | "feature_session"
+  gitCommit?: BotBoardPendingApprovalGitCommit
+}
+
 export interface BotBoardClient {
   listImportableFeatures(projectId: string): Promise<BotBoardImportableFeature[]>
   batchCreateFromFeatures(input: BatchCreateFromFeaturesInput): Promise<BatchCreateFromFeaturesResult>
@@ -362,9 +409,12 @@ export interface BotBoardClient {
   get(workId: string): Promise<BotBoardWorkItem>
   pendingQuestion(workId: string): Promise<Extract<BotWorkInteraction, { kind: "question" }> | null>
   answerQuestion(workId: string, taskId: string, response: UserInputResponse): Promise<void>
+  pendingApproval?(workId: string): Promise<BotBoardPendingApproval | null>
+  decideApproval?(workId: string, requestId: string, decision: "approve" | "reject"): Promise<void>
   createDraft(input: CreateBotDraftWorkInput): Promise<BotBoardWorkItem>
-  start(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
-  comment(input: BotBoardWorkOperation & { message: string }): Promise<BotBoardWorkItem>
+  start(input: BotBoardStartWorkInput): Promise<BotBoardWorkItem>
+  comment(input: BotBoardCommentInput): Promise<BotBoardWorkItem>
+  controlFeature?(input: BotBoardControlFeatureInput): Promise<BotBoardWorkItem>
   updateMeta(input: BotBoardUpdateMetaInput): Promise<BotBoardWorkItem>
   complete(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
   batchComplete(input: BotBoardBatchCompleteInput): Promise<BotBoardBatchCompleteResult>
@@ -372,6 +422,7 @@ export interface BotBoardClient {
   rejectReview(input: BotBoardRejectInput): Promise<BotBoardWorkItem>
   cancel(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
   reopen(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
+  delete(input: BotBoardWorkOperation): Promise<void>
 }
 export interface BotWorkDispatchSource {
   taskId: string

@@ -3,6 +3,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkItem } from "../../../../shared/bots/work"
 import { ProjectTaskBoard } from "../task-board/ProjectTaskBoard"
+import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 import { useProjectActiveCount } from "../task-board/use-task-board"
 import { BoardBotConversation } from "../bots/BoardBotConversation"
 import type { HarnessBoardReturn } from "../bots/view-store"
@@ -38,12 +39,13 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
   return (
     <Tabs value={tab} onValueChange={next => { if (next === "features" || next === "tasks" || next === "chat") setTab(next) }}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
-      <div className="flex shrink-0 flex-wrap items-end justify-between gap-x-2 border-b border-border bg-muted/40 px-2 pt-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-border bg-muted/40 px-2 pt-2">
         <TabsList aria-label="项目详情" className="-mb-px h-auto justify-start gap-1 rounded-none bg-transparent p-0">
           <TabsTrigger className={tabClass} value="features">特性列表 ({featureCount})</TabsTrigger>
           <TabsTrigger className={tabClass} value="tasks">任务看板{count === undefined ? "" : ` (${count})`}</TabsTrigger>
           <TabsTrigger className={tabClass} value="chat">对话</TabsTrigger>
         </TabsList>
+        <ProjectZhaohuBadge client={client} projectId={projectId} projectName={projectName} className="mb-1.5" />
       </div>
       <TabsContent value="features" className="mt-0 min-h-0 flex-1 p-4 data-[state=active]:flex data-[state=active]:flex-col">{featureList}</TabsContent>
       <TabsContent value="tasks" className="mt-0 min-h-0 min-w-0 flex-1 data-[state=active]:flex">

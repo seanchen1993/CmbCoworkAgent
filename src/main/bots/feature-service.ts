@@ -1,4 +1,4 @@
-import type { BotWorkFeatureAttention, BotWorkFeatureSnapshot } from "../../shared/bots/work"
+import type { BotBoardWorkItem, BotWorkFeatureAttention, BotWorkFeatureSnapshot } from "../../shared/bots/work"
 import { botTraceForTask } from "./trace-attribution"
 import { botImCardRoute } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
@@ -66,6 +66,14 @@ import {
 } from "../services/im/feature-binding-service"
 export { featureDelivery } from "./feature-window"
 
+export const BOARD_FEATURE_TASK_PREFIX = "board:"
+export function boardFeatureTaskId(operationId: string): string {
+  return `${BOARD_FEATURE_TASK_PREFIX}${operationId}`
+}
+export function isBoardFeatureTaskId(taskId: string): boolean {
+  return taskId.startsWith(BOARD_FEATURE_TASK_PREFIX)
+}
+
 function projectThread(owner: { projectId: string; slug: string }, row: ThreadSummaryRow | null) {
   if (!row) throw new Error("原项目会话已删除")
   const meta = JSON.parse(row.metadata || "{}")
@@ -106,8 +114,33 @@ function verifySessionAccess(
   if ((claim && claim.followId !== owner?.id) || (thread.followId && thread.followId !== owner?.id))
     throw new Error("该项目会话属于其他对话")
   if (claim && claim.incarnation !== thread.incarnation) throw new Error("原项目会话已被替换")
-  if (owner && !claim && (thread.feature.runId || thread.followId)) throw new Error("该会话不属于当前交办")
   return thread
+}
+export function listAccessibleFeatureThreads(
+  host: LocalBotHost,
+  projectId: string,
+  slug: string,
+  owner?: FeatureOwner
+): ProjectThread[] {
+  const identity = { projectId, slug }
+  const rows = getFeatureThreadSummaries(projectId, slug)
+  const claims = host.featureStore.sessionClaims(rows.map((row) => row.thread_id))
+  const threads: ProjectThread[] = []
+  for (const row of rows) {
+    try {
+      threads.push(
+        verifySessionAccess(
+          owner,
+          projectThread(identity, row),
+          claims.get(row.thread_id),
+          row.channelGrantState
+        )
+      )
+    } catch {
+      // Skip threads belonging to another conversation or channel grant.
+    }
+  }
+  return threads
 }
 export function checkFeatureThread(host: LocalBotHost, owner: FeatureOwner, threadId: string) {
   host.featureStore.owner(owner.id)
@@ -170,6 +203,7 @@ function sessionStatus(
     title: thread.row.title || "项目会话",
     phase,
     nodeId,
+    ...(typeof thread.row.updated_at === "number" ? { updatedAt: thread.row.updated_at } : {}),
     ...(phase === "running" && background && background.phase !== "idle"
       ? { activity: background.label }
       : {}),
@@ -280,7 +314,7 @@ export function buildFeatureSnapshotSync(
     const phase = host.featureTurns.phase(threadId)
     if (hasPendingHumanGateForThread(threadId) && !attentions.some(item => item.kind === "human_gate" && item.threadId === threadId))
       attentions.push({ kind: "human_gate", label: "待项目确认", threadId })
-    if (phase === "approval" || hasPendingApprovalForRuntimeThread(threadId))
+    if (phase === "approval" || hasPendingApprovalForRuntimeThread(threadId) || approvalDecisionBroker.list(threadId).length > 0)
       attentions.push({ kind: "approval", label: "待审批", threadId })
     if (phase === "question" || summarizePendingUserInputForRuntimeThread(threadId).count)
       attentions.push({ kind: "question", label: "待回答", threadId })
@@ -357,30 +391,49 @@ function nativeRun(owner: FeatureOwner, runId: string) {
     return null
   }
 }
-function executionOwner(host: LocalBotHost, op: FeatureReceipt) {
+interface ExecutionOwnerContext {
+  owner: FeatureOwner
+  task?: BotTask
+  work: BotBoardWorkItem
+  replyThreadId: string
+}
+function executionOwner(host: LocalBotHost, op: FeatureReceipt): ExecutionOwnerContext {
   const owner = host.featureStore.owner(op.followId)
-  const task = host.featureTask(op.taskId)
   const bot = host.getBot(owner.botId)
-  if (
-    bot.archived ||
-    bot.deleting ||
-    task.workId !== owner.workId ||
-    task.botId !== owner.botId ||
-    botTaskAudience(task) !== owner.audience
-  )
+  if (bot.archived || bot.deleting)
     throw new Error("原交办会话已失效")
   const work = host.workFeatureOwner(owner.workId)
-  if (!work || work.spaceId !== task.spaceId || work.threadId !== task.threadId ||
-      (work.conversation && work.conversation.state !== "bound"))
+  if (!work || (work.conversation && work.conversation.state !== "bound"))
     throw new Error("原任务会话已失效")
   host.assertProjectWritable(owner, owner.projectId)
+  if (isBoardFeatureTaskId(op.taskId)) {
+    const config = host.getProjectConfig(owner.projectId)
+    const replyThreadId = config?.mainThreadId ?? work.parentThreadId
+    return { owner, task: undefined, work, replyThreadId }
+  }
+  const task = host.featureTask(op.taskId)
+  if (
+    task.botId !== owner.botId ||
+    botTaskAudience(task) !== owner.audience ||
+    work.spaceId !== task.spaceId
+  )
+    throw new Error("原交办会话已失效")
+  const isProjectMainTask = !task.workId && Boolean(task.spaceId) && task.threadId === work.parentThreadId
+  const isLegacyWorkTask = task.workId === owner.workId && work.threadId === task.threadId
+  if (!isProjectMainTask && !isLegacyWorkTask)
+    throw new Error("原任务会话已失效")
   if (task.mockSource) {
     if (task.mockSource.transport !== "im") throw new Error("无效的渠道来源")
     host.imChannel.validateSource(task.mockSource, owner.botId)
     if (host.imGateway.binding(task.mockSource.bindingId)?.binding.state !== "active")
       throw new Error("原招乎绑定已解除")
   }
-  return { owner, task }
+  const replyThreadId = isProjectMainTask
+    ? task.threadId
+    : getThreadCore(task.threadId)
+      ? task.threadId
+      : work.parentThreadId
+  return { owner, task, work, replyThreadId }
 }
 /** Once the work releases dispatch, an existing managed run keeps using its native path. */
 function featureWorkDispatchStopped(host: LocalBotHost, workId: string): boolean {
@@ -418,25 +471,48 @@ export function bindManagedFeatureSession(
 }
 function notice(
   host: LocalBotHost,
-  owner: FeatureOwner,
-  task: BotTask,
+  source: ExecutionOwnerContext,
   key: string,
   text: string,
   workspace?: string
 ) {
+  const { owner, task, work, replyThreadId } = source
   if (featureWorkDispatchStopped(host, owner.workId)) return
   const id = createHash("sha256")
     .update(JSON.stringify([owner.id, key]))
     .digest("hex")
   const body = `【${owner.title}】${text}`.slice(0, 30000)
   const publicText = botImReplyText(body, [], workspace ? [workspace] : [])
-  host.imChannel.featureNotice(task, id, publicText)
-  if (getThreadCore(task.threadId))
-    upsertThreadMessages(task.threadId, [
+  if (task) {
+    host.imChannel.featureNotice(task, id, publicText)
+  }
+  if (
+    (!task || (task.spaceId && !task.mockSource)) &&
+    work.spaceId &&
+    work.syncToGroup &&
+    typeof host.spaceImTargets === "function"
+  ) {
+    for (const route of host.spaceImTargets(work.spaceId, owner.botId)) {
+      const payload =
+        route.binding.kind === "dm"
+          ? `[${host.projectName?.(owner.projectId) ?? owner.projectName}] ${publicText}`
+          : publicText
+      host.imChannel.featureSpaceNotice?.(
+        owner.botId,
+        route.id,
+        id,
+        payload,
+        owner.workId,
+        replyThreadId
+      )
+    }
+  }
+  if (replyThreadId && getThreadCore(replyThreadId))
+    upsertThreadMessages(replyThreadId, [
       {
         id: `feature-${id}`,
         role: "assistant",
-        content: task.mockSource && !task.mockSource.personal ? publicText : body,
+        content: task?.mockSource && !task.mockSource.personal ? publicText : body,
         created_at: new Date()
       }
     ])
@@ -454,14 +530,14 @@ export function publishFeatureRun(run: ManagedRunSummary) {
   if (!run.botOperationId) return
   const op = host.featureStore.findReceipt(run.botOperationId)
   if (!op || op.runId !== run.runId || op.state !== "active") return
-  let source: ReturnType<typeof executionOwner>
+  let source: ExecutionOwnerContext
   try {
     source = executionOwner(host, op)
   } catch (error) {
     host.featureStore.finish(op.id, error instanceof Error ? error.message : "来源已失效")
     return
   }
-  const { owner, task } = source
+  const { owner } = source
   if (owner.projectId !== run.projectId || owner.slug !== run.featureId) return
   if (run.status === "running") {
     host.featureChanged(owner)
@@ -469,16 +545,20 @@ export function publishFeatureRun(run: ManagedRunSummary) {
   }
   const message =
     MANAGED_RUN_STATUS_LABELS[run.status] + (run.failureReason ? "。" + run.failureReason : "")
-  notice(host, owner, task, [run.runId, run.status].join("/"), message, run.workspacePath)
+  notice(host, source, [run.runId, run.status].join("/"), message, run.workspacePath)
   host.featureStore.finish(
     op.id,
     run.status === "failed" || run.status === "corrupt" ? message : undefined,
     run.status === "cancelled" ? "stopped" : undefined
   )
 }
-function featureImBinding(host: LocalBotHost, task: BotTask) {
-  if (task.mockSource) return host.imGateway.binding(task.mockSource.bindingId)
-  return task.spaceId ? undefined : host.imGateway.personalBinding(task.botId, task.createdAt)
+function featureImBinding(host: LocalBotHost, source: ExecutionOwnerContext) {
+  const { owner, task, work } = source
+  if (task?.mockSource) return host.imGateway.binding(task.mockSource.bindingId)
+  if (work.spaceId && work.syncToGroup && typeof host.spaceImTargets === "function") {
+    return host.spaceImTargets(work.spaceId, owner.botId)[0]
+  }
+  return task && !task.spaceId ? host.imGateway.personalBinding(task.botId, task.createdAt) : undefined
 }
 
 function featureDecisionRoute(
@@ -487,10 +567,11 @@ function featureDecisionRoute(
   decisionId: string,
   threadId: string
 ): BotInteractionRoute | undefined {
-  const { owner, task } = executionOwner(host, op)
+  const source = executionOwner(host, op)
+  const { owner, task } = source
   const thread = checkFeatureThread(host, owner, threadId)
-  const registered = featureImBinding(host, task)
-  const event = task.mockSource?.eventId ? host.imGateway.event(task.mockSource.eventId) : undefined
+  const registered = featureImBinding(host, source)
+  const event = task?.mockSource?.eventId ? host.imGateway.event(task.mockSource.eventId) : undefined
   if (!registered?.binding.conversationKey)
     return
   const isCurrent = () => {
@@ -537,8 +618,7 @@ function featureDecisionRoute(
         if (isCurrent())
           notice(
             host,
-            owner,
-            task,
+            source,
             decisionId,
             "托管正在等待你选择下一步。招乎提示发送失败，请在 App 的项目模式中处理。"
           )
@@ -585,11 +665,10 @@ export function observeDecisions() {
       note.type === "human_gate"
         ? botInteractionRoutes.get(note.sourceThreadId)?.featureGate
         : botFeatureDecisionRoutes.get(note.notificationId)?.featureGate
-    if (pending && !remoteGate && (!task.mockSource || isNotificationPendingForTarget(note, "im")))
+    if (pending && !remoteGate && (!task?.mockSource || isNotificationPendingForTarget(note, "im")))
       notice(
         host,
-        owner,
-        task,
+        source,
         note.notificationId,
         `${note.type === "human_gate" ? "项目阶段等待确认" : "托管遇到问题，等待选择下一步"}。${note.message}\n请在 App 的项目模式中处理。`,
         thread.workspace
@@ -613,9 +692,9 @@ export function recoverFeatureOperations(host: LocalBotHost, operations: Feature
           continue
         }
       }
-      const { owner, task } = executionOwner(host, op)
+      const source = executionOwner(host, op)
       const reason = "应用已重启，本轮项目交办已中断。请核对项目会话后继续。"
-      notice(host, owner, task, op.id + "/interrupted", reason)
+      notice(host, source, op.id + "/interrupted", reason)
       host.featureStore.finish(op.id, reason)
     } catch (error) {
       host.featureStore.finish(op.id, error instanceof Error ? error.message : "来源已失效")
@@ -634,14 +713,15 @@ export async function startFeatureTurn(
     store = host.featureStore,
     op = store.receipt(operationId)
   if (op.state !== "active") throw new Error("原 Feature 操作已结束")
-  const { owner, task } = executionOwner(host, op)
+  const ownerCtx = executionOwner(host, op)
+  const { owner, task, work, replyThreadId } = ownerCtx
   observeDecisions()
   const threadId = request.threadId
   const thread = checkFeatureThread(host, owner, threadId)
   if (op.runId ? thread.feature.runId !== op.runId : op.threadId !== threadId)
     throw new Error("Feature 会话执行归属已变化")
   const valid = await (
-    task.mockSource ? imFeatureBindingService : desktopFeatureCatalog
+    task?.mockSource ? imFeatureBindingService : desktopFeatureCatalog
   ).validateFeature(owner.projectId, owner.slug, thread.workspace)
   if (!valid.valid) throw new Error(valid.message)
   if (op.action === "continue")
@@ -659,8 +739,8 @@ export async function startFeatureTurn(
   }
   verify()
   if (store.receipt(op.id).state !== "active") throw new Error("原 Feature 操作已结束")
-  const registered = featureImBinding(host, task)
-  const source = task.mockSource
+  const registered = featureImBinding(host, ownerCtx)
+  const source = task?.mockSource
   const event = source?.eventId ? host.imGateway.event(source.eventId) : undefined
   const root = botDirectory(
     join(getCmbCoworkAgentDataRoot(), "bots"),
@@ -684,8 +764,7 @@ export async function startFeatureTurn(
     if (registered?.binding.kind !== "group" || !routeIsCurrent()) return
     notice(
       host,
-      owner,
-      task,
+      ownerCtx,
       "question/" + requestId,
       "项目会话正在等你回答。请在 App 中打开这项任务继续。"
     )
@@ -701,7 +780,7 @@ export async function startFeatureTurn(
         ...botImCardRoute(registered.binding, event?.payload.event.eventId),
         senderId: event?.payload.route.senderId,
         onQuestionUndeliverable: questionDesktopNotice,
-        ...(source
+        ...(source || work.spaceId
           ? {
               featureGate: {
                 projectId: owner.projectId,
@@ -714,8 +793,7 @@ export async function startFeatureTurn(
                   if (routeIsCurrent())
                     notice(
                       host,
-                      owner,
-                      task,
+                      ownerCtx,
                       gateId,
                       "项目阶段等待确认。请在 App 的项目模式中处理。"
                     )
@@ -759,8 +837,7 @@ export async function startFeatureTurn(
         verify()
         notice(
           host,
-          owner,
-          task,
+          ownerCtx,
           "approval/" + approval.id,
           "项目会话正在等待本机操作审批。请在 App 的群内任务中打开对应的项目会话，确认后会继续执行。"
         )
@@ -787,7 +864,7 @@ export async function startFeatureTurn(
     handle = await startAgentRun(request, delivery, {
       ...base,
       source: "desktop",
-      botTrace: botTraceForTask(task),
+      ...(task ? { botTrace: botTraceForTask(task) } : {}),
       signal,
       ...(registered ? { allowDeferredUserInputRenderer: true } : {}),
       ...(source && !source.personal
@@ -820,27 +897,29 @@ export async function startFeatureTurn(
             const key = createHash("sha256")
               .update(JSON.stringify([op.id, threadId, callId]))
               .digest("hex")
-            host.imChannel.publishFiles(task, key, copies)
+            if (task) host.imChannel.publishFiles(task, key, copies)
             const created_at = new Date()
-            upsertThreadMessages(task.threadId, [
-              {
-                id: `feature-files-${key}`,
-                role: "assistant",
-                content: "",
-                created_at,
-                tool_calls: [
-                  { id: key, name: "bot_deliver_files", args: { files: copies.map((f) => f.name) } }
-                ]
-              },
-              {
-                id: `feature-receipt-${key}`,
-                role: "tool",
-                name: "bot_deliver_files",
-                tool_call_id: key,
-                content: JSON.stringify({ kind: "bot-file-delivery", files: copies }),
-                created_at
-              }
-            ])
+            if (replyThreadId && getThreadCore(replyThreadId)) {
+              upsertThreadMessages(replyThreadId, [
+                {
+                  id: `feature-files-${key}`,
+                  role: "assistant",
+                  content: "",
+                  created_at,
+                  tool_calls: [
+                    { id: key, name: "bot_deliver_files", args: { files: copies.map((f) => f.name) } }
+                  ]
+                },
+                {
+                  id: `feature-receipt-${key}`,
+                  role: "tool",
+                  name: "bot_deliver_files",
+                  tool_call_id: key,
+                  content: JSON.stringify({ kind: "bot-file-delivery", files: copies }),
+                  created_at
+                }
+              ])
+            }
             host.featureChanged(owner)
             notifyRemoteThreadChanged()
           },
@@ -889,8 +968,7 @@ export async function startFeatureTurn(
       }
       notice(
         host,
-        owner,
-        task,
+        ownerCtx,
         `${op.id}/${request.userMessageId}/result`,
         reply,
         thread.workspace

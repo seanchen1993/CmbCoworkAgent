@@ -240,6 +240,11 @@
   min-height: 68px;
   padding: 12px 14px 20px var(--bot-toolbar-left);
 }
+.bots-sidebar-toolbar[data-has-surface-switcher="true"] {
+  --bot-toolbar-left: 14px;
+  min-height: 44px;
+  padding: 4px 14px 12px;
+}
 /* Three 36px buttons need at least 116px with the minimum gap. */
 @container bot-sidebar-toolbar (width < 116px) {
   .bots-sidebar-toolbar > .bot-toolbar-back {

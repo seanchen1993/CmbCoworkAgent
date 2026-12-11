@@ -10,6 +10,7 @@ import { BotConversation } from "./BotConversation"
 import { useBots } from "./use-bots"
 import { projectConversationSelection, useBotViewStore, DEFAULT_BOT_VIEW, type BotConversationDestination } from "./view-store"
 import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
+import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 
 export function BoardBotConversation({
   client, destination, onOpenWork, onReturn, returnLabel, embedded, projectName, onRequestBindBot
@@ -108,23 +109,31 @@ export function BoardBotConversation({
   return (
     <div className="bots-workspace flex min-h-0 min-w-0 flex-1 flex-col">
       {item ? (
-        <div className="@container shrink-0 border-b border-border/60 text-muted-foreground" data-bot-task-header="">
-          <ConversationTaskTrail work={item} bot={bot} group={Boolean(item.source)}
-            originName={item.workspace?.kind === "project" ? item.workspace.projectName : bot.name}
-            backLabel={hasReturnTarget && returnLabel ? returnLabel : "返回原对话"}
-            onBack={(hasReturnTarget ? onReturn : undefined) ?? (() => {
-              if (item.projectId) onOpenWork({ kind: "project", projectId: item.projectId })
-              else returnToBotTask({ bot, work: item, workspacePath: item.workspace?.path ?? "", imConversation })
-            })} />
-        </div>
+        <>
+          {!embedded && <div className="app-drag-region h-9 shrink-0" />}
+          <div className="@container shrink-0 border-b border-border/60 text-muted-foreground" data-bot-task-header="">
+            <ConversationTaskTrail work={item} bot={bot} group={Boolean(item.source)}
+              originName={item.workspace?.kind === "project" ? item.workspace.projectName : bot.name}
+              backLabel={hasReturnTarget && returnLabel ? returnLabel : "返回原对话"}
+              onBack={(hasReturnTarget ? onReturn : undefined) ?? (() => {
+                if (item.projectId) onOpenWork({ kind: "project", projectId: item.projectId })
+                else returnToBotTask({ bot, work: item, workspacePath: item.workspace?.path ?? "", imConversation })
+              })} />
+          </div>
+        </>
       ) : (
         <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
           <BotAvatar color={bot.color} shape={bot.shape} size={28} />
-          <h2 className="min-w-0 truncate text-sm font-medium">{projectName || projectConversation?.projectName || "项目主会话"}</h2>
+          <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{projectName || projectConversation?.projectName || "项目主会话"}</h2>
           {!embedded && <span className="truncate text-xs text-muted-foreground">{bot.name}</span>}
-          {groupChannel && <span className="truncate rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground">
-            {groupChannel.label || "招乎群"}{groupChannel.connected ? "" : " · 离线"}
-          </span>}
+          {projectId && (
+            <ProjectZhaohuBadge
+              client={client}
+              projectId={projectId}
+              projectName={projectName || projectConversation?.projectName}
+              onOpenOverview={onRequestBindBot}
+            />
+          )}
         </header>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
