@@ -1,4 +1,5 @@
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
@@ -3718,7 +3719,7 @@ export function getSystemPrompt(
     : `${workspacePath}/src/index.ts`
 
   const shellGuidance = isBashLike
-    ? "- Use Unix/bash commands for shell operations (ls, cat, grep, etc.)"
+    ? BASH_NULL_GUIDANCE
     : isPowerShell
       ? `- **CRITICAL: Commands run in PowerShell (not bash).** You MUST use PowerShell syntax:
   - Chain commands: use \`; \` instead of \`&&\` (PowerShell 5.1 does NOT support \`&&\`)
@@ -6208,9 +6209,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     includeTimestampRule: runtimePolicy.includeTimestampRule
   })
   const subagentShellGuidance = isBashLike
-    ? "- Use Unix/bash commands for shell operations (ls, cat, grep, etc.)"
+    ? BASH_NULL_GUIDANCE
     : isPowerShell
-      ? `- **CRITICAL: Commands run in PowerShell (not bash).** Use \`; \` instead of \`&&\`, \`$env:VAR\` instead of \`$VAR\`, \`-and\`/\`-or\` instead of \`&&\`/\`||\`. NEVER use bash syntax.`
+      ? `- **CRITICAL: Commands run in PowerShell (not bash).** Use \`; \` instead of \`&&\`, \`$env:VAR\` instead of \`$VAR\`, \`-and\`/\`-or\` instead of \`&&\`/\`||\`. Use \`$null\` for unwanted output. NEVER use bash syntax.`
       : "- Use cmd.exe syntax for shell commands (e.g., dir instead of ls, type instead of cat)\n- Use && to chain commands, use ^ for line continuation, use %VAR% for environment variables"
 
   const filesystemSystemPrompt = `\n\nYou have access to a filesystem. All file paths use fully qualified absolute system paths.

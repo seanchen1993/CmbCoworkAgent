@@ -26,6 +26,7 @@ export interface ShellFileChange {
     | "excluded-output"
 }
 export interface ShellFileCapture {
+  discard(): void
   finish(): Promise<{ changes: ShellFileChange[] }>
 }
 interface Limits {
@@ -887,6 +888,7 @@ export async function beginShellFileCapture(options: {
       }
     }
     return {
+      discard: release,
       finish: () =>
         (finished ??= bounded(finish(), limits.afterMs).catch((error) => {
           release()
