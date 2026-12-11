@@ -1,7 +1,9 @@
 import { createHash } from "crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { join } from "path"
-import { MultiServerMCPClient } from "@langchain/mcp-adapters"
+import { MultiServerMCPClient, type Connection } from "@langchain/mcp-adapters"
+import { usesBundledPlaywrightCatalog } from "../browser/cdp/browser-playwright-mcp-connector"
+import playwrightCatalog from "../browser/cdp/playwright-mcp-catalog.generated.json"
 import { shouldSuppressInAppBrowserMcpTool } from "../browser/cdp/in-app-browser-mcp-tools"
 import { buildMcpServerConfig } from "../ipc/mcp"
 import { getEnabledMcpConnectors, getPlugins, getUserInfo, parseMcpJsonFile } from "../storage"
@@ -9,6 +11,7 @@ import type { PluginMcpServerConfig } from "../types"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { buildAliasMaps, buildCapabilityAliases, type McpCapabilitySeed } from "./aliasing"
 import { resolveMcpConnectorKind } from "./connector-kind"
+import { DeferredPlaywrightClient } from "./deferred-playwright-client"
 import type {
   McpCapabilityAliasMaps,
   McpFallbackPolicy,
@@ -31,11 +34,13 @@ interface CapabilitySource {
   pluginId?: string
   fallback?: McpFallbackPolicy
   serverConfig: Record<string, unknown>
+  bundledPlaywright?: boolean
 }
 
 interface CapabilityCache {
   fingerprint: string
-  client: MultiServerMCPClient
+  client: MultiServerMCPClient | null
+  browserClients: Map<string, DeferredPlaywrightClient>
   tools: McpCapabilityTool[]
   aliasMaps: McpCapabilityAliasMaps
 }
@@ -124,6 +129,7 @@ function toConnectorSources(): CapabilitySource[] {
       visibility: connector.lazyLoad ? "lazy" : "eager",
       priority: 100,
       scope: "global" as const,
+      bundledPlaywright: usesBundledPlaywrightCatalog(connector),
       serverConfig: isStdio
         ? buildMcpServerConfig({
             kind: "stdio",
@@ -159,6 +165,7 @@ function buildFingerprint(sources: CapabilitySource[]): string {
         scope: source.scope,
         pluginId: source.pluginId,
         fallback: source.fallback,
+        bundledPlaywrightVersion: source.bundledPlaywright ? playwrightCatalog.version : undefined,
         serverConfig: source.serverConfig
       }))
   )
@@ -224,6 +231,8 @@ async function listServerTools(
 class ManagedMcpCapabilityService implements McpCapabilityService {
   private cache: CapabilityCache | null = null
   private initPromise: Promise<void> | null = null
+  private generation = 0
+  private closed = false
   private readonly schemaCache = new SchemaCache()
 
   async listTools(): Promise<McpCapabilityTool[]> {
@@ -254,16 +263,16 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     await waitForAbort(this.ensureInitialized(), signal)
     signal?.throwIfAborted()
 
+    const cache = this.cache
     const tool = this.resolveTool(idOrAlias)
-    if (!tool) {
+    if (!cache || !tool) {
       throw new Error(`MCP tool not found: ${idOrAlias}`)
     }
 
-    const client = this.cache?.client
+    const client = cache.browserClients.get(tool.providerKey) ?? cache.client
     if (!client) {
       throw new Error("MCP runtime is not initialized")
     }
-
     const serverClient = await waitForAbort(client.getClient(tool.providerKey), signal)
     if (!serverClient) {
       throw new Error(`MCP client is unavailable for provider ${tool.providerDisplayName}`)
@@ -271,6 +280,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
     const raw = await invokeToolWithRetry(
       async (request) => {
+        if (this.cache !== cache) throw new Error("MCP configuration changed before invocation")
         if (!signal) return serverClient.callTool(request)
         // The SDK retains its abort listener after a request settles. Give
         // each attempt its own signal and disconnect it from the side at settlement.
@@ -278,7 +288,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         const abortRequest = () => requestController.abort(signal.reason)
         signal.addEventListener("abort", abortRequest, { once: true })
         try {
-          return await serverClient.callTool(request, undefined, { signal: requestController.signal })
+          return await serverClient.callTool(request, undefined, {
+            signal: requestController.signal
+          })
         } finally {
           signal.removeEventListener("abort", abortRequest)
         }
@@ -308,42 +320,33 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     }
 
     const previous = this.cache
+    this.generation++
     this.cache = null
     this.schemaCache.clear()
 
-    if (previous?.client) {
-      try {
-        await previous.client.close()
-      } catch (error) {
-        console.warn("[MCP] failed to close previous MCP client during invalidation:", error)
-      }
-    }
+    if (previous) await this.closeClients(previous)
   }
 
   async close(): Promise<void> {
+    this.closed = true
     await this.invalidate("close")
+    await this.initPromise
   }
 
   private async ensureInitialized(): Promise<void> {
-    const fingerprint = buildFingerprint(this.readSources())
-    if (this.cache?.fingerprint === fingerprint) {
-      return
-    }
-
-    if (this.initPromise) {
-      await this.initPromise
-      const refreshedFingerprint = buildFingerprint(this.readSources())
-      if (this.cache?.fingerprint === refreshedFingerprint) {
-        return
+    while (!this.closed) {
+      const sources = this.readSources()
+      const fingerprint = sources.length ? buildFingerprint(sources) : ""
+      if (this.cache?.fingerprint === fingerprint) return
+      if (!this.initPromise) {
+        this.initPromise = this.rebuild(sources, fingerprint, this.generation).finally(() => {
+          this.initPromise = null
+        })
       }
-    }
-
-    this.initPromise = this.rebuild()
-    try {
       await this.initPromise
-    } finally {
-      this.initPromise = null
+      if (this.cache?.fingerprint === fingerprint) return
     }
+    throw new Error("MCP capability service has been closed")
   }
 
   private readSources(): CapabilitySource[] {
@@ -363,41 +366,61 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     return null
   }
 
-  private async rebuild(): Promise<void> {
-    const sources = this.readSources()
-    const fingerprint = buildFingerprint(sources)
+  private async closeClients(
+    cache: Pick<CapabilityCache, "client" | "browserClients">
+  ): Promise<void> {
+    const results = await Promise.allSettled([
+      cache.client?.close(),
+      ...Array.from(cache.browserClients.values(), (browser) => browser.close())
+    ])
+    for (const result of results) {
+      if (result.status === "rejected") console.warn("[MCP] failed to close client:", result.reason)
+    }
+  }
 
+  private async rebuild(
+    sources: CapabilitySource[],
+    fingerprint: string,
+    generation: number
+  ): Promise<void> {
     console.log(
       "[MCP] capability sources",
       sources.map((source) => source.providerDisplayName)
     )
 
-    if (sources.length === 0) {
-      await this.invalidate("no_sources")
-      return
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const mcpServers: Record<string, any> = {}
+    const mcpServers: Record<string, Connection> = {}
+    const browserClients = new Map<string, DeferredPlaywrightClient>()
     for (const source of sources) {
-      mcpServers[source.providerKey] = source.serverConfig
+      const config = source.serverConfig as Connection
+      if (source.bundledPlaywright) {
+        browserClients.set(
+          source.providerKey,
+          new DeferredPlaywrightClient(source.providerKey, config)
+        )
+      } else {
+        mcpServers[source.providerKey] = config
+      }
     }
 
-    const client = new MultiServerMCPClient({
-      throwOnLoadError: false,
-      onConnectionError: ({ serverName, error }) => {
-        console.error(`[MCP] failed to connect "${serverName}":`, error)
-      },
-      useStandardContentBlocks: true,
-      mcpServers
-    })
+    const client = Object.keys(mcpServers).length
+      ? new MultiServerMCPClient({
+          throwOnLoadError: false,
+          onConnectionError: ({ serverName, error }) => {
+            console.error(`[MCP] failed to connect "${serverName}":`, error)
+          },
+          useStandardContentBlocks: true,
+          mcpServers
+        })
+      : null
 
     try {
-      await client.initializeConnections()
+      await client?.initializeConnections()
       const seeds: McpCapabilitySeed[] = []
 
       for (const source of sources) {
-        const serverTools = await listServerTools(client, source.providerKey)
+        const serverTools: Array<Record<string, unknown>> = source.bundledPlaywright
+          ? playwrightCatalog.tools
+          : await listServerTools(client!, source.providerKey)
         console.log(`[MCP] "${source.providerDisplayName}" returned ${serverTools.length} tools`)
         for (const rawTool of serverTools) {
           const toolName = typeof rawTool.name === "string" ? rawTool.name : ""
@@ -445,29 +468,24 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       })
 
       const previous = this.cache
+      if (generation !== this.generation) {
+        await this.closeClients({ client, browserClients })
+        return
+      }
       this.cache = {
         fingerprint,
         client,
+        browserClients,
         tools,
         aliasMaps: buildAliasMaps(tools)
       }
 
-      if (previous?.client && previous.client !== client) {
-        try {
-          await previous.client.close()
-        } catch (error) {
-          console.warn("[MCP] failed to close previous MCP client:", error)
-        }
-      }
+      if (previous) await this.closeClients(previous)
 
       console.log(`[MCP] capability service ready with ${tools.length} tools`)
     } catch (error) {
       console.error("[MCP] capability rebuild failed:", error)
-      try {
-        await client.close()
-      } catch {
-        // ignore close failure on a broken client
-      }
+      await this.closeClients({ client, browserClients })
       throw error
     }
   }
@@ -488,7 +506,7 @@ export async function invalidateGlobalMcpCapabilityService(reason?: string): Pro
 }
 
 export async function closeGlobalMcpCapabilityService(): Promise<void> {
-  if (!globalCapabilityService) return
-  await globalCapabilityService.close()
+  const previous = globalCapabilityService
   globalCapabilityService = null
+  await previous?.close()
 }

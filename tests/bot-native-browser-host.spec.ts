@@ -323,7 +323,7 @@ app.whenReady().then(async () => {
   try {
     const child = spawn(require("electron"), ["--use-mock-keychain", fixture], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "" }
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "", CMB_COWORK_AGENT_HOME: join(root, "agent-data") }
     })
     let output = ""
     child.stdout.on("data", (chunk) => {
@@ -344,6 +344,8 @@ app.whenReady().then(async () => {
       assert.ok(output.includes("BOT_OWNED_AUTOMATION_PASS"), output)
       assert.ok(output.includes("BOT_NATIVE_DIALOG_CLOSE_PASS"), output)
       assert.ok(output.includes("SHARED_WORKBENCH_PASS"), output)
+      assert.ok(output.includes("LAZY_PLAYWRIGHT_PASS"), output)
+      console.log("PASS: catalog discovery spawned 0 browser MCP processes, concurrent first calls shared 1, and disabling closed it")
       assert.ok(output.includes("DELIVERED_BROWSER_PASS"), output)
       assert.ok(output.includes("SAVED_TAB_CAPACITY_PASS"), output)
       console.log("PASS: six released report tabs leave room for new work; selecting an old report only opens that page")

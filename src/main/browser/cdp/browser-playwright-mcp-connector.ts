@@ -1,5 +1,6 @@
 import { dirname, join } from "node:path"
 import { getMcpConnectors, upsertMcpConnector } from "../../storage"
+import type { McpConnectorConfig } from "../../types"
 import { type BrowserCdpConfig } from "../../../shared/browser-types"
 import { getCurrentBrowserCdpPort, workbenchCdpUrl } from "./browser-cdp"
 import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
@@ -8,6 +9,7 @@ const PLAYWRIGHT_MCP_NAME = "In-app-browser"
 const PLAYWRIGHT_MCP_CONNECTOR_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[McpConnector]`
 const MANAGED_PLAYWRIGHT_MCP_LAZY_LOAD = false
 const ELECTRON_RUN_AS_NODE_ENV = "ELECTRON_RUN_AS_NODE"
+let bundledCliPath: string | undefined
 
 /**
  * Resolve the CLI from the dependency bundled with the app. Resolving the
@@ -15,7 +17,24 @@ const ELECTRON_RUN_AS_NODE_ENV = "ELECTRON_RUN_AS_NODE"
  * subpath while still working from app.asar in packaged Electron builds.
  */
 export function resolveBundledPlaywrightMcpCliPath(): string {
-  return join(dirname(require.resolve("@playwright/mcp")), "cli.js")
+  return (bundledCliPath ??= join(dirname(require.resolve("@playwright/mcp")), "cli.js"))
+}
+
+export function usesBundledPlaywrightCatalog(connector: McpConnectorConfig): boolean {
+  const args = connector.args ?? []
+  return (
+    connector.name?.trim().toLowerCase() === PLAYWRIGHT_MCP_NAME.toLowerCase() &&
+    connector.kind === "stdio" &&
+    connector.command?.trim() === process.execPath &&
+    connector.env?.[ELECTRON_RUN_AS_NODE_ENV] === "1" &&
+    args.length === 2 &&
+    args[0] === resolveBundledPlaywrightMcpCliPath() &&
+    // The previous bundled connector used a loopback HTTP endpoint until startup sync.
+    /^--cdp-endpoint=(?:ws|http):\/\/127\.0\.0\.1:\d+(?:\/[^/?#]+)?$/.test(args[1]) &&
+    !Object.entries(connector.env).some(
+      ([key, value]) => value && /^PLAYWRIGHT_MCP_(CAPS|CONFIG)$/i.test(key)
+    )
+  )
 }
 
 function buildManagedPlaywrightMcpEnv(

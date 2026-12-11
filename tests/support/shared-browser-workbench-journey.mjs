@@ -1,8 +1,6 @@
 import assert from "node:assert/strict"
+import { channel } from "node:diagnostics_channel"
 import { createRequire } from "node:module"
-import { dirname, join } from "node:path"
-import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const require = createRequire(import.meta.url)
 const { BrowserWindow } = require("electron")
@@ -11,9 +9,14 @@ const { BrowserWindow } = require("electron")
 export default async function workbenchJourney(api, service, engine, url, workspace) {
   const win = new BrowserWindow({ show: false, focusable: false })
   const panel = new api.BrowserService(() => win)
-  const client = new Client({ name: "workbench-regression", version: "1" })
   const port = api.configureBrowserCdpEndpoint(null, { enabled: true })
   const stop = await api.listenWorkbenchBrowser(port, panel)
+  const capabilities = api.getGlobalMcpCapabilityService()
+  const spawned = []
+  const onSpawn = ({ process: child }) => spawned.push(child)
+  const children = () => spawned.filter(child => child.spawnargs?.includes("--cdp-endpoint=" + api.workbenchCdpUrl(port)))
+  const processEvents = channel("child_process")
+  processEvents.subscribe(onSpawn)
   const act = (scope, input) => service.act(scope, input, new AbortController().signal)
   api.setGlobalBrowserService(panel)
   try {
@@ -25,27 +28,35 @@ export default async function workbenchJourney(api, service, engine, url, worksp
     const ids = await Promise.all(
       tasks.map(async (scope) => JSON.parse(await act(scope, { action: "navigate", url })).pageId)
     )
-    const call = async (name, args) => {
-      const result = await client.callTool({ name, arguments: args })
-      const text = result.content.map((entry) => entry.text).join("\n")
-      assert.ok(!result.isError, text)
-      return text
+    api.upsertMcpConnector({
+      name: "In-app-browser", kind: "stdio", enabled: false,
+      env: { PLAYWRIGHT_MCP_OUTPUT_DIR: workspace("mcp") }
+    })
+    await api.autoRegisterPlaywrightMcpConnector(port)
+    const { tools } = await capabilities.getSnapshot()
+    const browserTools = tools.filter(tool => tool.providerDisplayName === "In-app-browser")
+    const idsByName = new Map(browserTools.map(tool => [tool.toolName, tool.toolId]))
+    assert.ok(idsByName.has("browser_tabs"))
+    assert.ok(browserTools.every(tool => tool.visibility === "eager"))
+    assert.ok(!idsByName.has("browser_take_screenshot"))
+    for (const role of ["communication", "execution"]) {
+      const scoped = api.createBotMcpScope(capabilities, role)
+      assert.equal((await scoped.listTools()).length, 0)
+      await assert.rejects(scoped.invoke(idsByName.get("browser_tabs"), { action: "list" }), /Bot 无权/)
     }
-    const endpoint = api.workbenchCdpUrl(port)
-    await client.connect(
-      new StdioClientTransport({
-        command: process.execPath,
-        args: [
-          join(dirname(require.resolve("@playwright/mcp")), "cli.js"),
-          "--cdp-endpoint=" + endpoint,
-          "--output-dir",
-          workspace("mcp")
-        ],
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
-      })
-    )
-    const list = await call("browser_tabs", { action: "list" })
-    assert.equal(list.split("\n").filter((line) => /^- \d+:/.test(line)).length, 1, list)
+    assert.equal(children().length, 0, "discovery must not spawn Playwright MCP")
+    const call = async (name, args) => {
+      const result = await capabilities.invoke(idsByName.get(name), args)
+      assert.ok(!result.isError, result.text)
+      return result.text
+    }
+    const [list, secondList] = await Promise.all([
+      call("browser_tabs", { action: "list" }), call("browser_tabs", { action: "list" })
+    ])
+    const tabLines = response => response.split("\n").filter(line => /^- \d+:/.test(line))
+    assert.deepEqual(tabLines(list), tabLines(secondList))
+    assert.equal(children().length, 1, "concurrent first calls must share one MCP process")
+    assert.equal(tabLines(list).length, 1, list)
     await call("browser_tabs", { action: "new" })
     await call("browser_navigate", { url })
     await call("browser_evaluate", { function: "() => document.body.dataset.owner = 'manual-tab'" })
@@ -154,8 +165,23 @@ export default async function workbenchJourney(api, service, engine, url, worksp
     console.log(
       "SHARED_WORKBENCH_PASS: MCP tab selection, replay, 2 workbench and 2 Bot pages at the same URL"
     )
+    const { invalidateCapabilities } = await api.syncPlaywrightMcpConnectorForBrowserCdpConfig({ enabled: false })
+    assert.ok(invalidateCapabilities)
+    await capabilities.invalidate("browser disabled")
+    await assert.rejects(capabilities.invoke(idsByName.get("browser_tabs"), { action: "list" }), /not found/)
+    assert.equal(children().length, 1)
+    assert.ok(children()[0].exitCode !== null || children()[0].signalCode !== null)
+    await api.autoRegisterPlaywrightMcpConnector(port)
+    assert.ok(await capabilities.getTool(idsByName.get("browser_tabs")))
+    assert.equal(children().length, 1, "re-enabling must wait for another invocation")
+    await call("browser_tabs", { action: "list" })
+    assert.equal(children().length, 2)
+    await api.closeGlobalMcpCapabilityService()
+    assert.ok(children().every(child => child.exitCode !== null || child.signalCode !== null))
+    console.log("LAZY_PLAYWRIGHT_PASS: " + browserTools.length + " tools, zero processes on discovery, one concurrent startup, released on disable and shutdown")
   } finally {
-    await client.close()
+    processEvents.unsubscribe(onSpawn)
+    await api.closeGlobalMcpCapabilityService()
     await api.disposeSharedBrowserScriptExecutionConnection()
     stop()
     api.setGlobalBrowserService(null)
