@@ -6622,6 +6622,7 @@ describe("Bot steering uses the original runtime", () => {
       message: {
         id: addition.requestId,
         content: addition.message,
+        botAttachmentInput: false,
         allowTrustedTransportSkillMarker: false,
         beforeInject: expect.any(Function)
       }
@@ -6657,6 +6658,7 @@ describe("Bot steering uses the original runtime", () => {
       message: {
         id: addition.requestId,
         content: addition.message,
+        botAttachmentInput: false,
         allowTrustedTransportSkillMarker: false,
         botCanDispatch: expect.any(Function),
         beforeInject: expect.any(Function)
