@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  nativeImage,
   shell,
   WebContentsView,
   type CookiesSetDetails,
@@ -54,6 +55,7 @@ import { readWpsDocumentText } from "./wps-document"
 
 const MAX_BROWSER_CONSOLE_ENTRIES = 200
 const MAX_BROWSER_CONSOLE_MESSAGE_CHARS = 4_000
+const MAX_BROWSER_SCREENSHOT_PIXELS = 32_000_000
 const MIN_BROWSER_ZOOM_FACTOR = 0.25
 const MAX_BROWSER_ZOOM_FACTOR = 5
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
@@ -954,11 +956,42 @@ export class BrowserService {
     if (!session) return { success: false, error: "Browser session has not been created" }
 
     try {
-      const image = await session.view.webContents.capturePage()
+      const webContents = session.view.webContents
+      const debuggerClient = webContents.debugger
+      const attachedHere = !debuggerClient.isAttached()
+      if (attachedHere) debuggerClient.attach("1.3")
+      let png: Buffer
+      try {
+        const { cssContentSize } = (await debuggerClient.sendCommand("Page.getLayoutMetrics")) as {
+          cssContentSize: { x: number; y: number; width: number; height: number }
+        }
+        const { width, height } = cssContentSize
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+          return { success: false, error: "页面尺寸无效，无法截图" }
+        }
+        if (width * height > MAX_BROWSER_SCREENSHOT_PIXELS) {
+          return { success: false, error: "页面过长，整页截图会占用过多内存" }
+        }
+        const { data } = (await debuggerClient.sendCommand("Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: true,
+          clip: {
+            x: cssContentSize.x,
+            y: cssContentSize.y,
+            width: cssContentSize.width,
+            height: cssContentSize.height,
+            scale: 1
+          }
+        })) as { data: string }
+        png = Buffer.from(data, "base64")
+      } finally {
+        if (attachedHere && debuggerClient.isAttached()) debuggerClient.detach()
+      }
+      const image = nativeImage.createFromBuffer(png)
       if (image.isEmpty()) return { success: false, error: "截图为空" }
       const fileName = `cmbdevclaw-browser-${Date.now()}.png`
       const savePath = resolveAvailableBrowserDownloadPath(this.getDownloadDirectory(), fileName)
-      await writeFile(savePath, image.toPNG())
+      await writeFile(savePath, png)
       const now = new Date().toISOString()
       this.updateDownload({
         id: `browser-screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
