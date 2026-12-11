@@ -63,11 +63,13 @@ function Row({
 export function ProductModeOperationsPanel({
   data,
   loading,
-  error
+  error,
+  onUserClick
 }: {
   data: ProductOperationsData | null
   loading: boolean
   error: string | null
+  onUserClick: (userId: string) => void
 }): React.JSX.Element {
   if (loading) return <div className="p-4 text-sm text-muted-foreground">正在加载产品模式数据…</div>
   if (error)
@@ -175,7 +177,13 @@ export function ProductModeOperationsPanel({
             </div>
             <div className="mt-4 max-h-64 space-y-4 overflow-y-auto pr-2">
               {data.users.map((user, index) => (
-                <div key={user.id} className="flex items-center gap-2 text-[11px]">
+                <button
+                  key={user.id}
+                  type="button"
+                  className="flex w-full items-center gap-2 text-left text-[11px] hover:text-primary focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => onUserClick(user.id)}
+                  aria-label={`查看${user.name}（${user.id}）的用户 Trace 分析`}
+                >
                   <span className="w-5 text-amber-600">{index + 1}</span>
                   <span className="max-w-24 shrink-0 truncate" title={user.name}>
                     {user.name}
@@ -193,7 +201,7 @@ export function ProductModeOperationsPanel({
                     />
                   </div>
                   <span className="w-10 text-right font-medium">{count(user.count)}</span>
-                </div>
+                </button>
               ))}
             </div>
           </div>

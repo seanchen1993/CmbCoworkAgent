@@ -4801,7 +4801,7 @@ function DashboardContent({
               />
             </div>
           ) : activeMainTab === "product-mode" && projectModeAllowed ? (
-            <div className="p-6"><ProductModeOperationsPanel data={productModeData} loading={productModeLoading} error={productModeError} /></div>
+            <div className="p-6"><ProductModeOperationsPanel data={productModeData} loading={productModeLoading} error={productModeError} onUserClick={(sapId) => openUserDetail(sapId, "main")} /></div>
           ) : activeMainTab === "knowledge" && projectModeAllowed ? (
             <div className="p-6">
               <KnowledgeOverviewPanel
