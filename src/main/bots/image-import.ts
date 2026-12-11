@@ -17,9 +17,9 @@ import { openStableFileHandle, readStableFileHandleBounded } from "../services/s
 import { botImageMime, type BotInputFile } from "../../shared/bots/input-files"
 import { inputFileSnapshot } from "./input-files"
 
-export type PrivateImageInput = { attachment: FileAttachment; path: string }
+export type PrivateImageInput = { attachment: FileAttachment; path: string; inputId?: string }
 const active = new Set<string>()
-async function managedRoot(create: boolean): Promise<string> {
+export async function managedRoot(create: boolean): Promise<string> {
   const data = await realpath(getCmbCoworkAgentDataRoot())
   const root = join(data, "bot-image-inputs")
   if (create) await mkdir(root, { recursive: true, mode: 0o700 })
@@ -338,8 +338,10 @@ export async function sweepBotImageInputs(retainedPaths: (root: string) => strin
   const owned = new Set(active)
   for (const path of retainedPaths(root)) owned.add(dirname(dirname(dirname(path))))
   for (const folder of folders) {
-    if (!folder.isDirectory() || !/^[a-f0-9-]{36}$/.test(folder.name)) continue
     const dir = join(root, folder.name)
-    if (!owned.has(dir) && !active.has(dir)) await rm(dir, { recursive: true, force: true })
+    if (!folder.isDirectory() || owned.has(dir) || active.has(dir)) continue
+    if (folder.name.startsWith("job_"))
+      await (await import("./file-job-recovery")).sweepReleasedBotJobDirectory(root, folder.name)
+    else if (/^[a-f0-9-]{36}$/.test(folder.name)) await rm(dir, { recursive: true, force: true })
   }
 }

@@ -104,6 +104,71 @@ afterAll(async () => {
 })
 
 describe("chat image input", () => {
+  it("reclaims only unfinished direct and embedded image assets after reopening SQLite", async () => {
+    const { beginPendingFileJob, registerPendingChatAsset, hasPendingFileJob } = await import("./db/file-job-receipts")
+    const { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } = await import("./file-job-recovery")
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const threadId = "interrupted-image-jobs"
+    const row = db.createThread(threadId)
+    const owner = { threadId, workspacePath: null, incarnation: captureThreadIncarnation(row) }
+    const scope = { kind: "thread" as const, threadId, workspacePath: null }
+    const newJob = () => ({ token: crypto.randomUUID(), owner, scope })
+    const lost = newJob(), accepted = newJob(), live = newJob()
+    // Install one abandoned intent as if another Electron main process had staged it before dying.
+    beginPendingFileJob(db.getDb(), lost)
+    beginFileJob(accepted)
+    beginFileJob(live)
+    const png = await sharp({ create: { width: 3, height: 2, channels: 3, background: "blue" } }).png().toBuffer()
+    const stage = (token: string) => stageChatImage(threadId, "direct.png", Uint8Array.from(png).buffer,
+      { draftWorkspace: "", fileJobToken: token })
+    const abandoned = (await stage(lost.token)).image!.id
+    const doc = await stageOrdinaryDocument(threadId, { filename: "chart.docx", filePath: "", content: "rows",
+      size: 123, mimeType: "application/docx", truncated: false, embeddedImageCount: 2,
+      documentImages: [0, 1].map(index => ({ index, sourceIndex: index, extension: ".png", bytes: Uint8Array.from(png).buffer })) },
+      captureOrdinaryImageDraft(threadId, null, () => undefined), 1000, undefined, lost.token)
+    const [orphan, pinned] = doc.embeddedImages!.map(image => image.id)
+    db.getDb().run("INSERT INTO chat_image_input_owners VALUES (?,'message-pin',?,'')", [threadId, pinned])
+    const delivered = (await stage(accepted.token)).image!.id
+    const ongoing = (await stage(live.token)).image!.id
+    acceptFileJobs(accepted, [{ token: accepted.token, attachmentId: "delivery", attempt: 1 }], false)
+    const started = crypto.randomUUID()
+    registerPendingChatAsset(db.getDb(), lost.token, started)
+    const imageRoot = join(directory, "chat-images")
+    const pathname = readdirSync(imageRoot, { recursive: true, encoding: "utf8" }).find(path => path.endsWith(abandoned + ".webp"))!
+    const partial = join(imageRoot, dirname(pathname), started + ".tmp")
+    writeFileSync(partial, "interrupted decoder")
+    await db.closeDatabase()
+    await db.initializeDatabase()
+    // The private cache path can be replaced while the application is offline. Both
+    // sweepers must leave externally linked directories and retryable evidence intact.
+    const originalFolder = dirname(partial)
+    const previousFolder = originalFolder + "-saved"
+    const external = join(directory, "linked-image-cache")
+    await nativeFs.mkdir(external)
+    await nativeFs.writeFile(join(external, started + ".tmp"), "external")
+    await nativeFs.rename(originalFolder, previousFolder)
+    try {
+      await nativeFs.symlink(external, originalFolder, process.platform === "win32" ? "junction" : "dir")
+      await recoverPendingFileJobs()
+      await sweepChatImageStorage()
+      expect(hasPendingFileJob(db.getDb(), lost.token)).toBe(true)
+      expect(await nativeFs.readFile(join(external, started + ".tmp"), "utf8")).toBe("external")
+      await nativeFs.unlink(originalFolder)
+    } finally {
+      await nativeFs.rename(previousFolder, originalFolder)
+    }
+    await Promise.all([recoverPendingFileJobs(), recoverPendingFileJobs()])
+    expect(hasPendingFileJob(db.getDb(), lost.token)).toBe(false)
+    expect(hasPendingFileJob(db.getDb(), accepted.token)).toBe(false)
+    expect(hasPendingFileJob(db.getDb(), live.token)).toBe(true)
+    await expect(nativeFs.stat(partial)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const id of [abandoned, orphan]) expect(getChatImageSize(threadId, id)).toBeUndefined()
+    for (const id of [pinned, delivered, ongoing]) expect(getChatImageSize(threadId, id)).toBeGreaterThan(0)
+    expect(db.getDb().exec("SELECT message_id FROM chat_image_input_owners WHERE thread_id=? AND asset_id=?",
+      [threadId, pinned])[0].values).toEqual([["message-pin"]])
+    await rollbackPendingFileJob(live.token)
+    expect(getChatImageSize(threadId, ongoing)).toBeUndefined()
+  })
   const request = {
     threadId: "parent",
     userMessageId: "deduplicated",

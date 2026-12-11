@@ -3817,7 +3817,7 @@ export class BotStore {
   }
 
   /** Called only after the main-process picker/drop handler has retained the selected bytes. */
-  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string): FileAttachment {
+  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, inputId?: string): FileAttachment {
     return this.transaction(() => {
       const bot = this.getBot(botId)
       if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "Bot 已不可用")
@@ -3827,7 +3827,7 @@ export class BotStore {
           throw new BotError("CONFLICT", "此工作不能保留桌面输入附件")
         this.assertWorkNotDeleting(work)
       }
-      const id = `input-${randomUUID()}`
+      const id = inputId ?? `input-${randomUUID()}`
       const retained = { ...attachment, botInputId: id }
       const { filename, mimeType, size } = attachment
       this.db.run("INSERT INTO bot_input_files(id,bot_id,payload) VALUES(?,?,?)",
@@ -3838,21 +3838,33 @@ export class BotStore {
   }
 
   /** Called only for the unpublished input id held by a main-process file job. */
-  discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string): boolean {
+  discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string, snapshot?: string): boolean {
     return this.transaction(() => {
       if (groupId) {
+        const row = this.rows("SELECT group_id,json_extract(payload,'$.file.filePath') AS path FROM bot_group_image_inputs WHERE id=?", [id])[0]
+        if (row && (row.group_id !== groupId || (snapshot && row.path !== snapshot))) return false
         if (this.rows("SELECT 1 FROM bot_group_message_images WHERE group_id=? AND instr(inputs_json,?)>0 LIMIT 1",
           [groupId, id]).length) return false
         this.db.run("DELETE FROM bot_group_image_inputs WHERE id=? AND group_id=?", [id, groupId])
       } else {
-        const row = this.rows("SELECT bot_id, json_extract(payload,'$.workId') AS work_id FROM bot_input_files WHERE id=?", [id])[0]
-        if (row && (row.bot_id !== botId || (row.work_id ?? undefined) !== workId)) return false
-        if (this.rows("SELECT 1 FROM bot_tasks WHERE bot_id=? AND instr(origin_json,?)>0 LIMIT 1", [botId, id]).length)
+        const row = this.rows("SELECT bot_id, json_extract(payload,'$.workId') AS work_id, json_extract(payload,'$.filePath') AS path FROM bot_input_files WHERE id=?", [id])[0]
+        if (row && (row.bot_id !== botId || (row.work_id ?? undefined) !== workId || (snapshot && row.path !== snapshot))) return false
+        if (this.rows("SELECT 1 FROM bot_exchange_records WHERE instr(origin_json,?)>0 LIMIT 1", [id]).length)
           return false
         this.db.run("DELETE FROM bot_input_files WHERE id=? AND bot_id=?", [id, botId])
       }
       return true
     })
+  }
+
+  fileJobPathRetained(path: string): boolean {
+    const quoted = JSON.stringify(path)
+    return this.rows(`SELECT 1 FROM bot_input_files WHERE json_extract(payload,'$.filePath')=?
+      UNION ALL SELECT 1 FROM bot_group_image_inputs WHERE json_extract(payload,'$.file.filePath')=?
+      UNION ALL SELECT 1 FROM bot_tasks WHERE instr(delivered_files_json,?) OR instr(continuation_files_json,?)
+      UNION ALL SELECT 1 FROM bot_group_messages WHERE instr(files_json,?)
+      UNION ALL SELECT 1 FROM bot_work_commands WHERE instr(receipt,?) LIMIT 1`,
+      [path, path, quoted, quoted, quoted, quoted]).length > 0
   }
 
   managedImageSnapshotPaths(root: string): string[] {
@@ -3865,15 +3877,15 @@ export class BotStore {
 
   retainImageSelection(botId: string, groupId: string | undefined, workId: string | undefined,
     inputs: import("./image-import").PrivateImageInput[]): FileAttachment[] {
-    return this.transaction(() => inputs.map(({ attachment, path }) => groupId
-      ? this.retainGroupImage(groupId, attachment, path)
-      : this.retainInputFile(botId, attachment, path, workId)))
+    return this.transaction(() => inputs.map(({ attachment, path, inputId }) => groupId
+      ? this.retainGroupImage(groupId, attachment, path, inputId)
+      : this.retainInputFile(botId, attachment, path, workId, inputId)))
   }
 
-  retainGroupImage(groupId: string, attachment: FileAttachment, snapshotPath: string): FileAttachment {
+  retainGroupImage(groupId: string, attachment: FileAttachment, snapshotPath: string, inputId?: string): FileAttachment {
     const group = this.getGroup(groupId)
     if (group.deleting) throw new BotError("CONFLICT", "群聊正在删除")
-    const id = `input-${randomUUID()}`
+    const id = inputId ?? `input-${randomUUID()}`
     const retained = { ...attachment, botInputId: id }
     const file: BotInputFile = {
       id, botId: groupId, attachment: retained, blockHash: inputAttachmentHash(retained),

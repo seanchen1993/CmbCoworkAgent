@@ -19,7 +19,7 @@ async function waitForCall(requests, question, model) {
   throw new Error(`No HTTP delivery for ${model}: ${question}`)
 }
 
-async function dispatchFiles(page, target, files, pastedText) {
+async function dispatchFiles(page, target, files, pastedText, requireFocusedEditor = false) {
   const data = await page.evaluateHandle(({ files, pastedText }) => {
     const transfer = new DataTransfer()
     for (const [name, data, type] of files)
@@ -32,8 +32,14 @@ async function dispatchFiles(page, target, files, pastedText) {
   }, { files, pastedText })
   try {
     if (pastedText === undefined) await target.dispatchEvent("drop", { dataTransfer: data })
-    else await target.evaluate((element, clipboardData) => element.dispatchEvent(new ClipboardEvent("paste",
-      { bubbles: true, cancelable: true, clipboardData })), data)
+    else {
+      const handled = await target.evaluate((element, { clipboardData, requireFocusedEditor }) => {
+        if (requireFocusedEditor && (!element.isContentEditable || element !== document.activeElement))
+          throw new Error("The private Bot editor must be focused and editable before paste")
+        return !element.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }))
+      }, { clipboardData: data, requireFocusedEditor })
+      if (requireFocusedEditor) assert.equal(handled, true, "The focused Bot editor must consume the file paste")
+    }
   } finally { await data.dispose() }
 }
 
@@ -431,8 +437,12 @@ async function verifyBotJobs({ page, png, requests, baseUrl }) {
   const privateChat = page.locator(`[data-chat-surface="bot"][data-chat-thread-id="${privateThread}"]`)
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
   const privateQuestion = "B private pasted content"
-  await privateEditor.fill("")
-  await dispatchFiles(page, privateEditor, [["b-private.txt", "PRIVATE_SOURCE_318", "text/plain"]], privateQuestion)
+  // Opening a newly created Bot starts its introduction. While history refreshes,
+  // ProseMirror temporarily turns the same editor read-only. Paste after its reply is visible.
+  await privateChat.locator('[data-chat-message-row][data-message-role="assistant"]')
+    .getByText("Image history fixture completed.", { exact: true }).waitFor()
+  await privateEditor.click()
+  await dispatchFiles(page, privateEditor, [["b-private.txt", "PRIVATE_SOURCE_318", "text/plain"]], privateQuestion, true)
   await privateChat.getByRole("button", { name: "移除附件 b-private.txt" }).waitFor()
   await privateEditor.press("Enter")
   assert.match(JSON.stringify(await waitForCall(requests, privateQuestion, "image-history")), /PRIVATE_SOURCE_318/)

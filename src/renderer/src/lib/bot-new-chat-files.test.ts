@@ -2,7 +2,8 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
+import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels,
+  rollbackRecordedNewChatHandoff, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
 const retained = (name: string): FileAttachment => ({
@@ -139,6 +140,21 @@ describe("new Bot chat attachment handoff", () => {
       expect(api.acceptJobs.mock.calls[0][0]).toEqual([tickets[2], tickets[1]])
     } finally { release(); vi.unstubAllGlobals() }
   })
+  it("restores the replaced target and later edits if a recorded new-chat batch did not commit", () => {
+    const old = { ...retained("same.txt"), botInputId: "old" }
+    const incoming = { ...old, botInputId: "incoming" }
+    const later = { ...old, botInputId: "later" }
+    const record = {
+      scope: { kind: "bot" as const, botId: "bot", groupId: "group" },
+      items: [{ inputId: "incoming", label: "label", ticket: { token: "ticket", attachmentId: "row", attempt: 1 } }],
+      edit: { sourceText: "question", previousText: "previous", stagedText: "question", replaced: [old] }
+    }
+    expect(rollbackRecordedNewChatHandoff(record, { text: "question + edit", attachments: [incoming, later] }))
+      .toEqual({ text: "previous + edit", attachments: [old, later] })
+    const edited = { text: "other", attachments: [later] }
+    expect(rollbackRecordedNewChatHandoff(record, edited)).toBe(edited)
+  })
+
   it("reviews the visual filename accepted by the Host and sends plain text directly", () => {
     const file = (name: string) => new File(["input"], name)
     expect(isNewChatVisualFile(file("report.DOCX. "))).toBe(true)

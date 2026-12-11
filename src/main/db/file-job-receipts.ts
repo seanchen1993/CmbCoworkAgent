@@ -11,6 +11,12 @@ export interface FileJobReceiptOwner {
   incarnation: ThreadIncarnationSnapshot
 }
 
+export interface PendingFileJob {
+  token: string
+  scope: FileJobScope
+  owner: FileJobReceiptOwner
+}
+
 export function fileJobReceiptScope(scope: FileJobScope, owner: FileJobReceiptOwner) {
   return createHash("sha256").update(JSON.stringify([
     owner.threadId, threadIncarnationKey(owner.incarnation), normalizeGitWorkspacePathKey(owner.workspacePath ?? ""),
@@ -19,6 +25,10 @@ export function fileJobReceiptScope(scope: FileJobScope, owner: FileJobReceiptOw
 }
 
 export function initializeFileJobReceipts(db: NativeSqliteAdapter) {
+  db.run(`CREATE TABLE IF NOT EXISTS file_job_pending (
+    token TEXT PRIMARY KEY NOT NULL, scope_json TEXT NOT NULL, owner_json TEXT NOT NULL,
+    assets TEXT NOT NULL DEFAULT '[]', bot_preparation TEXT
+  )`)
   db.run(`CREATE TABLE IF NOT EXISTS file_job_handoffs (
     token TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, scope TEXT NOT NULL, attachment_id TEXT NOT NULL,
     attempt INTEGER NOT NULL, accepted_at INTEGER NOT NULL
@@ -28,10 +38,33 @@ export function initializeFileJobReceipts(db: NativeSqliteAdapter) {
 
 const retainedLimit = 32_768
 
-/** A token proves only completion of this handoff. Neither file data nor authority is stored here. */
-export function recordFileJobHandoffs(db: NativeSqliteAdapter, threadId: string, scope: string, tickets: FileJobTicket[]) {
+export function beginPendingFileJob(db: NativeSqliteAdapter, job: PendingFileJob) {
+  // Persist only the validated scope fields. An IPC caller may have sent additional properties.
+  const { scope } = job
+  const saved: FileJobScope = scope.kind === "bot"
+    ? { kind: "bot", botId: scope.botId, groupId: scope.groupId, workId: scope.workId, threadId: scope.threadId }
+    : { kind: "thread", threadId: scope.threadId, workspacePath: scope.workspacePath }
+  db.run("INSERT INTO file_job_pending(token,scope_json,owner_json) VALUES(?,?,?)",
+    [job.token, JSON.stringify(saved), JSON.stringify(job.owner)])
+}
+
+export function hasPendingFileJob(db: NativeSqliteAdapter, token: string) {
+  return Boolean(db.exec("SELECT 1 FROM file_job_pending WHERE token=?", [token])[0]?.values.length)
+}
+
+export function registerPendingChatAsset(db: NativeSqliteAdapter, token: string, assetId: string) {
+  db.run("UPDATE file_job_pending SET assets=json_insert(assets,'$[#]',?) WHERE token=?", [assetId, token])
+  if (db.getRowsModified() !== 1) throw new Error("附件作业已失效，请重新选择")
+}
+
+/** Both legacy and durable handoffs consume rollback ownership in the acknowledgement transaction. */
+export function recordFileJobHandoffs(db: NativeSqliteAdapter, threadId: string, scope: string, tickets: FileJobTicket[], durable: boolean) {
   const now = Date.now()
   db.withImmediateWriteTransaction(() => {
+    db.run("DELETE FROM file_job_pending WHERE token IN (SELECT json_extract(value,'$.token') FROM json_each(?))",
+      [JSON.stringify(tickets)])
+    if (db.getRowsModified() !== tickets.length) throw new Error("附件接管状态已变化")
+    if (!durable) return
     const pending = Number(db.exec("SELECT count(*) FROM file_job_handoffs")[0].values[0][0])
     if (pending + tickets.length > retainedLimit)
       throw new Error("未核对的附件接管记录已满，请清理或打开原草稿后重试。")

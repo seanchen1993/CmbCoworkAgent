@@ -2718,8 +2718,10 @@ export class LocalBotHost {
     if (this.store.revision() !== before) this.changed()
   }
 
-  discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string): boolean {
-    return this.store.discardUnacceptedFileJob(botId, groupId, id, workId)
+  fileJobPathRetained(path: string) { return this.store.fileJobPathRetained(path) }
+
+  discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string, snapshot?: string): boolean {
+    return this.store.discardUnacceptedFileJob(botId, groupId, id, workId, snapshot)
   }
 
   retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string): FileAttachment {

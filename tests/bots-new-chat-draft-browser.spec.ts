@@ -14,7 +14,7 @@ import React,{useState} from 'react';import {createRoot} from 'react-dom/client'
 import {BotsWorkspace} from './src/renderer/src/components/bots/BotsWorkspace';
 import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
-import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels} from './src/renderer/src/lib/bot-new-chat-files';
+import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels,newChatFileText} from './src/renderer/src/lib/bot-new-chat-files';
 import {loadBotConversationDraft,saveBotConversationDraft} from './src/renderer/src/lib/bot-conversation-draft';
 import {useThreadContext} from '@/lib/thread-context';
 const f=window.fixture={change:null,host:null,groups:[],imports:[],sent:[],creates:[],privateSent:[],opens:[],updates:[],createCalls:0,failBotCreate:false,failQueue:false,failImport:false,failGroupSend:false,deferCreate:false,deferBotCreate:false,releaseBot:null,release:null,store:useBotViewStore,groupStore:useBotGroupDrafts};
@@ -98,7 +98,7 @@ f.delayedHandoff = (confirmed=true) => {
       target=f.groupStore.getState().drafts[key];
     }else target=loadBotConversationDraft('local',scope.botId).draft;
     return {record,target:target.attachments.map(file=>file.botInputId),text:target.text,
-      labels:newChatFileLabels('local').map(file=>file.name),pending:!!pendingNewChatHandoff(),
+      labels:newChatFileLabels('local').map(file=>file.name),sourceText:newChatFileText('local'),pending:!!pendingNewChatHandoff(),
       accepts:stored('accepts',0),query:stored('query'),forgot:stored('forgot'),opens:f.opens.length,view:f.store.getState().hosts.local};
   };
   f.appendTargetNeighbor=()=>{
@@ -106,9 +106,10 @@ f.delayedHandoff = (confirmed=true) => {
     const append=files=>[...files,{...files[0],botInputId:'input-00000000-0000-4000-8000-000000000099'}];
     if(scope.groupId){
       const key=JSON.stringify(['local',scope.groupId]),store=f.groupStore.getState();
-      store.edit(key,{attachments:append(store.drafts[key].attachments)});
+      store.edit(key,{text:store.drafts[key].text+" (later edit)",attachments:append(store.drafts[key].attachments)});
     }else{
       const ctx=useThreadContext(),current=ctx.getThreadState(threadId);
+      ctx.getThreadActions(threadId).setDraftInput(current.draftInput+" (later edit)");
       ctx.getThreadActions(threadId).setDraftAttachments(append(current.draftAttachments));
       const error=saveBotConversationDraft(ctx,'local',scope.botId,threadId);
       if(error) throw Error(error);
@@ -1321,7 +1322,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         assert.equal(after.accepts, 1, "the two-file batch must reach host acceptance once")
         assert.deepEqual(after.target, outcome === "unconfirmed-reload"
           ? ["input-00000000-0000-4000-8000-000000000099"] : ids)
-        assert.equal(after.text, text)
+        assert.equal(after.text, outcome === "unconfirmed-reload" ? " (later edit)" : text)
+        assert.equal(after.sourceText, outcome === "unconfirmed-reload" ? text : "")
         assert.deepEqual(after.labels, outcome === "unconfirmed-reload" ? ["one.docx", "two.txt"] : [])
         assert.equal(after.pending, false)
         assert.deepEqual(after.forgot, { scope: before.record.scope, tickets })

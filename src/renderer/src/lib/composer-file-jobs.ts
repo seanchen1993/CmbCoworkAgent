@@ -36,8 +36,11 @@ export interface ComposerFileRow {
 }
 type TaggedFile = FileAttachment & { draftJobId?: string; draftJobAttempt?: number; draftWorkspaceJob?: string; draftJobWorkspace?: string }
 export function fileJobId(file: FileAttachment) { return (file as TaggedFile).draftJobId }
+export function matchesDraftJob(file: FileAttachment, id: string, attempt?: number) {
+  return fileJobId(file) === id && (attempt === undefined || (file as TaggedFile).draftJobAttempt === attempt)
+}
 export function holdsFileJob(files: readonly FileAttachment[], ticket: FileJobTicket) {
-  return files.some(file => fileJobId(file) === ticket.attachmentId && (file as TaggedFile).draftJobAttempt === ticket.attempt)
+  return files.some(file => matchesDraftJob(file, ticket.attachmentId, ticket.attempt))
 }
 interface JobOptions {
   scope: FileJobScope | null
@@ -46,7 +49,7 @@ interface JobOptions {
   holds?(ticket: FileJobTicket): boolean
   deferRecovery?: boolean
   workspacePath?: string | null
-  retract(id: string): void
+  retract(id: string, attempt?: number): void
   publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void
   validate?(file: FileAttachment): void
 }
@@ -135,7 +138,7 @@ export class ComposerFileJobs {
   }
   async recoverHandoffs() {
     const options = this.options()
-    if (!this.live || !options.scope || this.recovering) return
+    if (!this.live || this.recovering) return
     const tickets = this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id)).map(row => ({
       token: row.receiptToken!, attachmentId: row.id, attempt: row.attempt
     }))
@@ -143,14 +146,20 @@ export class ComposerFileJobs {
     this.recovering = true
     try {
       for (const ticket of tickets) {
-        const scope = this.rows.find(row => row.id === ticket.attachmentId)?.receiptScope ?? options.scope
+        const row = this.rows.find(row => row.id === ticket.attachmentId && row.receiptToken === ticket.token)
+        if (!row) continue
+        const scope = row.receiptScope ?? options.scope
+        if (!scope) throw new Error("原草稿不可用")
+        this.patch(ticket.attachmentId, { state: "saving", canRetry: false })
         const accepted = await window.api.file.acceptedJobIds?.(scope, [ticket]) ?? []
         if (!this.live) return
         const id = ticket.attachmentId
         const held = options.holds?.(ticket) ?? false
         if (held && accepted.includes(id)) this.patch(id, { state: "ready", receiptToken: undefined, error: undefined })
         else {
-          options.retract(id)
+          if (!accepted.includes(id)) await window.api.file.cancelJob(ticket)
+          if (!this.live) return
+          options.retract(id, ticket.attempt)
           this.patch(id, { state: "failed", error: pendingMessage, receiptToken: undefined, canRetry: false })
         }
         this.forgetReceipts(scope, [ticket])
@@ -221,7 +230,15 @@ export class ComposerFileJobs {
     this.patch(id, { state: "cancelled", error: "已取消", canRetry })
   }
   remove = (id: string) => {
-    if (this.transfers.has(id) || this.rows.some(row => row.id === id && row.receiptToken)) return
+    if (this.transfers.has(id)) return
+    const row = this.rows.find(row => row.id === id)
+    if (row?.receiptToken) {
+      if (row.state !== "failed") return
+      // Removal is local even when the original group member is gone. The host may
+      // release a still-prepared job for this window, but an accepted ticket owns no job.
+      this.options().retract(id, row.attempt)
+      void window.api.file.cancelJob({ token: row.receiptToken, attachmentId: id, attempt: row.attempt }).catch(() => undefined)
+    }
     this.release(id)
     const input = this.inputs.get(id)
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)

@@ -1,6 +1,7 @@
 import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
+import { botDraftContentSchema } from "./bot-draft-storage"
 import { draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
@@ -73,10 +74,34 @@ export function newChatFileLabels(hostId: string, files?: readonly NewChatFile[]
     })
   } catch { return [] }
 }
+/** Only a recovered handoff needs a durable source question. Ordinary edits stay in the session. */
+export function newChatFileText(hostId: string, text?: string, recovered = false): string {
+  const key = "bot-new-chat-file-text:v1:" + hostId
+  try {
+    const existing = localStorage.getItem(key)
+    if (text === undefined) return existing ?? ""
+    if (!recovered && existing === null) return ""
+    if (text) localStorage.setItem(key, text)
+    else localStorage.removeItem(key)
+  } catch (error) {
+    if (recovered) throw error
+    // A live, session-only edit still works when browser storage is unavailable.
+  }
+  return text ?? ""
+}
+
+type HandoffEdit = {
+  sourceText: string
+  previousText?: string
+  stagedText?: string
+  replaced?: FileAttachment[]
+}
+
 export type NewChatHandoff = {
   scope: Extract<FileJobScope, { kind: "bot" }>
   threadId?: string
   queuedId?: string
+  edit?: HandoffEdit
   items: { label: string; inputId: string; ticket: FileJobTicket }[]
 }
 const handoffKey = "bot-new-chat-handoff:v1:local"
@@ -87,11 +112,24 @@ export class NewChatHandoffPendingError extends Error {
 
 export function pendingNewChatHandoff(): NewChatHandoff | null {
   try {
-    const record = JSON.parse(localStorage.getItem(handoffKey) ?? "null")
+    const raw = localStorage.getItem(handoffKey)
+    if (!raw || raw.length > 1_000_000) return null
+    const record = JSON.parse(raw)
     const id = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\0")
     if (record?.scope?.kind !== "bot" || !id(record.scope.botId) || record.scope.threadId || record.scope.workId ||
         (record.scope.groupId ? !id(record.scope.groupId) || record.threadId || record.queuedId : !id(record.threadId)) ||
         (record.queuedId !== undefined && !id(record.queuedId))) return null
+    if (record.edit !== undefined) {
+      const edit = record.edit
+      if (!edit || typeof edit.sourceText !== "string" ||
+          [edit.sourceText, edit.stagedText, edit.previousText].some(value => value !== undefined &&
+            (typeof value !== "string" || value.length > 200_000))) return null
+      if (edit.replaced !== undefined) {
+        const replaced = botDraftContentSchema.shape.attachments.safeParse(edit.replaced)
+        if (!replaced.success) return null
+        edit.replaced = replaced.data
+      }
+    }
     return Array.isArray(record.items) && record.items.length > 0 && record.items.length <= MAX_ATTACHMENT_PICKER_FILES &&
       record.items.every((item: NewChatHandoff["items"][number]) => id(item?.ticket?.token) &&
         id(item.ticket.attachmentId) && Number.isSafeInteger(item.ticket.attempt) && item.ticket.attempt > 0 &&
@@ -111,6 +149,14 @@ export function finishAcceptedNewChatHandoff(record: NewChatHandoff) {
     throw new NewChatHandoffPendingError()
   }
   finishNewChatHandoff(record)
+}
+
+/** Replay the same merge rollback as a live rejection, including later edits to either end. */
+export function rollbackRecordedNewChatHandoff(record: NewChatHandoff, current: NewChatTarget): NewChatTarget {
+  const before = { text: record.edit?.previousText ?? current.text, attachments: record.edit?.replaced ?? [] }
+  const staged = { text: record.edit?.stagedText ?? current.text, attachments: [] }
+  const added = current.attachments.filter(file => record.items.some(item => item.inputId === file.botInputId))
+  return added.length ? rollbackNewChatHandoff(before, staged, current, added) : current
 }
 
 export function remainingNewChatFiles(files: NewChatFile[], record: NewChatHandoff) {
@@ -170,7 +216,7 @@ export class BotDraftFileTransfer {
   isAccepting(file: NewChatFile) { return this.accepting.has(file) }
 
   /** Write the recovery intent before touching the destination draft or its durable queue. */
-  beginHandoff(files: NewChatFile[], threadId?: string, queuedId?: string): NewChatHandoff | undefined {
+  beginHandoff(files: NewChatFile[], edit: HandoffEdit, threadId?: string, queuedId?: string): NewChatHandoff | undefined {
     const context = this.retryContext
     if (context?.client.hostId !== "local" || !window.api.file.acceptedJobIds) return
     const items = files.flatMap(file => {
@@ -181,8 +227,12 @@ export class BotDraftFileTransfer {
     if (!items.length) return
     if (items.length !== files.length || pendingNewChatHandoff()) throw new Error("请先核对待移交的附件。")
     const scope = { kind: "bot" as const, botId: context.botId, groupId: context.groupId }
-    const record = { scope, threadId, queuedId, items }
+    const record = { scope, threadId, queuedId, items, edit }
     localStorage.setItem(handoffKey, JSON.stringify(record))
+    if (pendingNewChatHandoff()?.items[0]?.ticket.token !== items[0].ticket.token) {
+      localStorage.removeItem(handoffKey)
+      throw new Error("附件移交记录无法保存，请检查草稿后重试。")
+    }
     return record
   }
   private retained = new Map<NewChatFile, FileAttachment>()
@@ -250,11 +300,13 @@ export class BotDraftFileTransfer {
     } finally { this.accepting.clear() }
   }
 
-  resolveHandoff(record: NewChatHandoff, accepted: boolean) {
+  async resolveHandoff(record: NewChatHandoff, accepted: boolean) {
     for (const [file, state] of this.states) {
-      if (!state.ticket || !record.items.some(item => item.ticket.token === state.ticket!.token)) continue
-      if (accepted) delete state.ticket
-      else this.cancel(file)
+      const ticket = state.ticket
+      if (!ticket || !record.items.some(item => item.ticket.token === ticket.token)) continue
+      if (!accepted) await window.api.file.cancelJob(ticket)
+      delete state.ticket
+      if (!accepted) this.cancel(file)
     }
   }
 

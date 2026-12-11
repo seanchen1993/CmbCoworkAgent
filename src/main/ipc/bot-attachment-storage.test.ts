@@ -217,6 +217,105 @@ it("binds Bot file jobs to the workspace and removes only the cancelled selectio
   } finally { close(); await host.stop(); database.close() }
 })
 
+it("reopens durable Bot job preparations and retains only adopted inputs or changed physical files", async () => {
+  const { beginPendingFileJob } = await import("../db/file-job-receipts")
+  const { rollbackPendingFileJob } = await import("../file-job-recovery")
+  const { prepareBotFileJob, pendingBotSnapshotPaths } = await import("../bots/file-job-recovery")
+  const { managedRoot, sweepBotImageInputs } = await import("../bots/image-import")
+  await mkdir(join(fixtures.root, "app"), { recursive: true })
+  const root = await realpath(await mkdtemp(join(fixtures.root, "recover-job-")))
+  const privateRoot = await managedRoot(true)
+  const control = join(root, "control.sqlite")
+  let database = new NativeSqliteAdapter(new DatabaseSync(control))
+  let store = new BotStore(database)
+  const bot = store.create({ name: "Recovery", color: "#123456", instructions: "", modelRef: null })
+  const peer = store.create({ name: "Peer", color: "#345678", instructions: "", modelRef: null })
+  const group = store.saveGroup({ name: "Recovery", memberIds: [bot.id, peer.id] })
+  const { work } = store.createWork({ botId: bot.id, operationId: "recovery-work", title: "Work", goal: "Read" },
+    undefined, { kind: "default", path: root })
+  const owner = { threadId: bot.threadId, workspacePath: root, incarnation: { token: crypto.randomUUID(), legacyCreatedAt: 0 } }
+  const signal = new AbortController().signal
+  const sweep = () => sweepBotImageInputs(dir => [...store.managedImageSnapshotPaths(dir), ...pendingBotSnapshotPaths()])
+  const start = async (filename: string, scope: Extract<FileJobScope, { kind: "bot" }>, privateInput: boolean, stagingOnly = false) => {
+    const job = { token: crypto.randomUUID(), owner, scope }
+    beginPendingFileJob(db.getDb(), job)
+    const bytes = Uint8Array.of(52, 50).buffer
+    const prepared = await prepareBotFileJob(job.token, privateInput ? privateRoot : root, filename, bytes,
+      { privateInput, editable: !privateInput }, signal)
+    const attachment = { filename, content: "42", size: 2, filePath: privateInput ? "" : prepared.editableId,
+      mimeType: "text/plain", truncated: false }
+    if (!stagingOnly) {
+      await prepared.publish(() => {})
+      // The final UUID directory already exists, but the separate control transaction has not committed.
+      if (privateInput) {
+        await sweep()
+        expect(await readFile(prepared.snapshot, "utf8")).toBe("42")
+      }
+      store.retainImageSelection(bot.id, scope.groupId, scope.workId,
+        [{ path: prepared.snapshot, attachment, inputId: prepared.inputId }])
+    }
+    return { job, prepared, attachment }
+  }
+  const scope = { kind: "bot", botId: bot.id } as const
+  try {
+    const changed = await start("note.txt", scope, false)
+    const groupDoc = await start("report.docx", { ...scope, groupId: group.id }, true)
+    const workFile = await start("result.txt", { ...scope, workId: work.id }, false)
+    const adopted = await start("sent.txt", scope, false)
+    const alsoOwned = await start("shared.txt", scope, false)
+    const replaced = await start("chart.png", { ...scope, groupId: group.id }, true)
+    const interrupted = await start("pending.txt", scope, false, true)
+    const stagedNeighbor = join(interrupted.prepared.staging, "user-note.txt")
+    await writeFile(stagedNeighbor, "unrelated")
+    const modifiedPath = join(root, changed.prepared.editableId)
+    await writeFile(modifiedPath, "84")
+    await rename(replaced.prepared.snapshot, replaced.prepared.snapshot + ".old")
+    await writeFile(replaced.prepared.snapshot, "42")
+    const otherInput = store.retainInputFile(peer.id, alsoOwned.attachment, alsoOwned.prepared.snapshot)
+    store.enqueue({ botId: bot.id, requestId: "accepted-before-native-cleanup", message: "read",
+      inputFileIds: [adopted.prepared.inputId] })
+    database.close()
+    database = new NativeSqliteAdapter(new DatabaseSync(control))
+    store = new BotStore(database)
+    const jobs = [changed, groupDoc, workFile, adopted, alsoOwned, replaced, interrupted]
+    const reopenedLedger = new NativeSqliteAdapter(new DatabaseSync(join(fixtures.root, "threads.sqlite")))
+    try {
+      for (const { job, prepared } of jobs) {
+        const rows = reopenedLedger.exec("SELECT json_extract(bot_preparation,'$.inputId') FROM file_job_pending WHERE token=?", [job.token])
+        expect(rows[0].values).toEqual([[prepared.inputId]])
+      }
+    } finally { reopenedLedger.close() }
+    await expect(rollbackPendingFileJob(changed.job.token, async () => { throw Error("control offline") })).rejects.toThrow("offline")
+    expect(pendingBotSnapshotPaths()).toContain(changed.prepared.snapshot)
+    fixtures.mediaHost = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    for (const { job } of jobs) {
+      await rollbackPendingFileJob(job.token)
+      await rollbackPendingFileJob(job.token)
+    }
+    await sweep()
+    expect(await readFile(modifiedPath, "utf8")).toBe("84")
+    expect(await readFile(stagedNeighbor, "utf8")).toBe("unrelated")
+    expect(await readFile(replaced.prepared.snapshot, "utf8")).toBe("42")
+    expect(await readFile(adopted.prepared.snapshot, "utf8")).toBe("42")
+    expect(await readFile(alsoOwned.prepared.snapshot, "utf8")).toBe("42")
+    expect(store.inputFiles(peer.id, [otherInput.botInputId!])).toHaveLength(1)
+    expect(store.inputFiles(bot.id, [adopted.prepared.inputId])).toHaveLength(1)
+    for (const { prepared: { snapshot } } of [changed, groupDoc, workFile])
+      await expect(stat(snapshot)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const path of [interrupted.prepared.path, join(root, workFile.prepared.editableId)])
+      await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const { job, prepared } of jobs.filter(item => item !== adopted)) {
+      expect(() => job.scope.groupId ? store.groupImageInputs(group.id, [prepared.inputId])
+        : store.inputFiles(bot.id, [prepared.inputId])).toThrow()
+      expect(pendingBotSnapshotPaths()).not.toContain(prepared.snapshot)
+    }
+  } finally {
+    await fixtures.mediaHost?.stop()
+    fixtures.mediaHost = undefined
+    database.close()
+  }
+})
+
 it("binds ordinary job confirmations to their project and clears them when the thread is deleted", async () => {
   const { database, host, invoke, close } = await createFileJobStorage()
   const threadId = "project-ack-owner"

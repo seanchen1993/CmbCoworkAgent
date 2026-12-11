@@ -1,6 +1,6 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { FileJobChip } from "@/components/chat/FileJobChip"
-import { draftFigureBudget, fileJobId, holdsFileJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
 import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
@@ -247,10 +247,10 @@ export function BotGroupConversation({
         images: files.reduce((sum, f) => sum + attachmentVisualCount(f), 0),
         imageBytes: files.reduce((sum, f) => sum + (f.previewImageBytes?.reduce<number>((n, size) => n + (size ?? 0), 0) ?? 0), 0) }
     },
-    retract: id => {
+    retract: (id, attempt) => {
       const current = useBotGroupDrafts.getState().drafts[draftKey]
       if (current) editDraft({ attachments: current.attachments.filter(file =>
-        (file as FileAttachment & { draftJobId?: string }).draftJobId !== id) })
+        !matchesDraftJob(file, id, attempt)) })
     },
     publish: (_file, insert) => {
       const current = useBotGroupDrafts.getState().drafts[draftKey]
@@ -265,7 +265,7 @@ export function BotGroupConversation({
   })
   useEffect(() => {
     useBotGroupDrafts.getState().restore(draftKey)
-    if (jobScope) void jobs.controller.recoverHandoffs()
+    void jobs.controller.recoverHandoffs()
   }, [draftKey, jobScope, jobs.controller])
   const addJobs = async (inputs: ComposerFileInput[]) => {
     if (!inputs.length || useBotGroupDrafts.getState().drafts[draftKey]?.sending) return

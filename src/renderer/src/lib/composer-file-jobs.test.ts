@@ -175,6 +175,36 @@ describe("ordered composer file jobs", () => {
     await jobs.add([upload("one.txt")])
     expect(api.acceptJob).toHaveBeenCalledWith(expect.anything(), durable)
   })
+  it.each([true, false])("allows local removal after the original group member disappears, with a replacement member %s", async hasMember => {
+    const { api } = fixture()
+    const ticket = { token: "host-proof", attachmentId: "same-id", attempt: 1 }
+    const original = { kind: "bot", groupId: "g", botId: "departed" } as const
+    const { FILE_JOB_DRAFT_PREFIX } = await import("./bot-draft-storage")
+    localStorage.setItem(FILE_JOB_DRAFT_PREFIX + "cold-group", JSON.stringify([{ id: ticket.attachmentId,
+      filename: "file.txt", state: "saving", attempt: 1, receiptToken: ticket.token, receiptScope: original }]))
+    const lookup = vi.fn(async () => { throw new Error("原群成员已退出") })
+    const forget = vi.fn()
+    Object.assign(api, { acceptedJobIds: lookup, forgetAcceptedJobs: forget })
+    const jobs = ComposerFileJobs.forDraft("cold-group")
+    let files = [1, 2, 3].map(attempt => ({ filename: "file.txt", filePath: "", mimeType: "text/plain", size: 1,
+      content: "x", truncated: false, draftJobId: attempt === 3 ? "other" : "same-id", draftJobAttempt: attempt }))
+    const { matchesDraftJob } = await import("./composer-file-jobs")
+    jobs.configure({ scope: hasMember ? { ...original, botId: "current" } : null, key: "cold-group",
+      budget: () => ({ count: 3, chars: 3, bytes: 3, images: 0 }), holds: proof => holdsFileJob(files, proof),
+      retract: (id, attempt) => { files = files.filter(file => !matchesDraftJob(file, id, attempt)) }, publish: vi.fn() })
+    jobs.remove(ticket.attachmentId)
+    expect(files).toHaveLength(3)
+    await jobs.recoverHandoffs()
+    expect(lookup).toHaveBeenCalledWith(original, [ticket])
+    expect(jobs.hasUnresolved()).toBe(true)
+    jobs.remove(ticket.attachmentId)
+    expect(jobs.hasUnresolved()).toBe(false)
+    expect(files.map(file => file.draftJobAttempt)).toEqual([2, 3])
+    expect(api.acceptJob).not.toHaveBeenCalled()
+    expect(forget).not.toHaveBeenCalled()
+    expect(api.cancelJob).toHaveBeenCalledWith(ticket)
+    expect(ComposerFileJobs.forDraft("cold-group").snapshot()).toHaveLength(0)
+  })
   it("keeps receipt proof if local storage becomes unreadable after commit", async () => {
     const { api, jobs } = fixture()
     jobs.configure({ scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" }, key: "current",
@@ -223,7 +253,7 @@ describe("ordered composer file jobs", () => {
       budget: () => ({ count: 1, chars: 2, bytes: 3, images: 0 }), retract: retractSavedDescriptor, publish: vi.fn() })
     Object.assign(api, { acceptedJobIds: async () => [] })
     await next.recoverHandoffs()
-    expect(retractSavedDescriptor).toHaveBeenCalledWith(next.snapshot()[0].id)
+    expect(retractSavedDescriptor).toHaveBeenCalledWith(next.snapshot()[0].id, next.snapshot()[0].attempt)
     expect(next.snapshot()[0]).toMatchObject({ state: "failed", canRetry: false })
   })
   it("retracts an unaccepted handoff, blocks send, and requires re-selection of a consumed grant", async () => {

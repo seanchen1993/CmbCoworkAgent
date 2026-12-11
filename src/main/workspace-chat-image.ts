@@ -76,7 +76,7 @@ function captureDesktopImageScope(threadId: string, workspacePath: string | null
 
 export async function stageOrdinaryDocument(
   threadId: string, parsed: ParsedDocument, scope?: ReturnType<typeof captureOrdinaryImageDraft>, maxLength?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal, fileJobToken?: string
 ): Promise<FileAttachment> {
   const { documentImages, ...attachment } = parsed
   if (maxLength === 0 && attachment.content.length) {
@@ -100,7 +100,7 @@ export async function stageOrdinaryDocument(
     for (const image of documentImages) {
       assertCurrent()
       const result = await stageChatImage(threadId, "embedded" + image.extension, image.bytes,
-        { beforePublish: assertCurrent, draftWorkspace, signal })
+        { beforePublish: assertCurrent, draftWorkspace, signal, fileJobToken })
       if (!result.image) throw new Error("文档内嵌图片解码失败")
       staged.push({ ...result.image, filename: documentImageLabel(attachment.filename, image.index), draftWorkspace })
     }

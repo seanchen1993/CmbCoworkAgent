@@ -72,7 +72,7 @@ import {
 } from "@/lib/bot-conversation-draft"
 import { isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, rollbackNewChatHandoff,
   pendingNewChatHandoff, finishNewChatHandoff, finishAcceptedNewChatHandoff, remainingNewChatFiles,
-  NewChatHandoffPendingError, type NewChatHandoff,
+  NewChatHandoffPendingError, newChatFileText, rollbackRecordedNewChatHandoff, type NewChatHandoff,
   type NewChatFile } from "@/lib/bot-new-chat-files"
 import {
   botChatRecipientKey,
@@ -483,6 +483,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         if ("kind" in old && old.kind === "clipboard" && !files.includes(old)) window.api.file.forgetClipboardImage(old.token)
       }
       newChatFileLabels(client.hostId, files)
+      newChatFileText(client.hostId, files.length ? (useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft).text : "")
       newChatFilesRef.current = files
       updateNewChatDraft({ files })
       newChatTransfer.current.keep(files)
@@ -495,6 +496,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   }
   const editNewChatDraft = (value: string) => {
     newChatDraftRef.current = value
+    const current = useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft
+    newChatFileText(client.hostId, current.files.length ? value : "")
     updateNewChatDraft({ text: value })
   }
   const newChatBusy = newChatState.busy
@@ -532,20 +535,21 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       const accepted = await read(scope, tickets)
       if (!current) return
       if (accepted.length && accepted.length !== tickets.length) throw new Error("附件移交记录不完整，请重试。")
-      newChatTransfer.current.resolveHandoff(record, Boolean(accepted.length))
+      await newChatTransfer.current.resolveHandoff(record, Boolean(accepted.length))
+      if (!current) return
       if (accepted.length) {
         editNewChatFiles(files => remainingNewChatFiles(files, record))
+        consumeTransferredText(record)
       } else {
         // The source labels survived. Remove only this failed batch from its original target.
         const ids = new Set(items.map(item => item.inputId))
-        const keep = (file: { botInputId?: string }) => !file.botInputId || !ids.has(file.botInputId)
         if (scope.groupId) {
           const key = groupDraftKey(client.hostId, scope.groupId)
           useBotGroupDrafts.getState().restore(key)
           const draft = useBotGroupDrafts.getState().drafts[key]
           if (draft?.storageError) throw new Error(draft.storageError)
-          if (draft?.attachments.some(file => !keep(file))) {
-            useBotGroupDrafts.getState().edit(key, { attachments: draft.attachments.filter(keep) })
+          if (draft) {
+            useBotGroupDrafts.getState().edit(key, rollbackRecordedNewChatHandoff(record, draft))
             const error = useBotGroupDrafts.getState().drafts[key]?.storageError
             if (error) throw new Error(error)
           }
@@ -559,17 +563,25 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               actions.deleteQueuedMessage(queuedId)
             }
           } else {
-            const files = threadContext.getThreadState(threadId).draftAttachments
-            if (files.some(file => !keep(file))) {
-              actions.setDraftAttachments(files.filter(keep))
-              const failure = saveBotConversationDraft(threadContext, client.hostId, scope.botId, threadId)
-              if (failure) throw new Error(failure)
-            }
+            const { draftInput, draftAttachments } = threadContext.getThreadState(threadId)
+            const restored = rollbackRecordedNewChatHandoff(record, { text: draftInput, attachments: draftAttachments })
+            actions.setDraftInput(restored.text)
+            actions.setDraftAttachments(restored.attachments)
+            const failure = saveBotConversationDraft(threadContext, client.hostId, scope.botId, threadId)
+            if (failure) throw new Error(failure)
           }
         }
       }
       if (accepted.length) finishAcceptedNewChatHandoff(record)
-      else finishNewChatHandoff(record)
+      else {
+        const source = useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft
+        const text = source.text || record.edit?.sourceText
+        if (text && source.files.length) {
+          if (!source.text) editNewChatDraft(text)
+          newChatFileText(client.hostId, text, true)
+        }
+        finishNewChatHandoff(record)
+      }
       setColdHandoff(null)
     }
     setCheckError(null)
@@ -1171,7 +1183,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           : current?.text || text,
       attachments: replacePrepared ? attachments : [...(current?.attachments ?? []), ...attachments]
     }
-    const handoff = newChatTransfer.current.beginHandoff(files)
+    const handoff = newChatTransfer.current.beginHandoff(files, {
+      sourceText: text, previousText: current?.text ?? "", stagedText: staged.text,
+      ...(replacePrepared && current?.attachments.length ? { replaced: current.attachments } : {})
+    })
     useBotGroupDrafts.getState().edit(key, staged)
     const storageError = useBotGroupDrafts.getState().drafts[key]?.storageError
     try {
@@ -1187,10 +1202,17 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     }
     consumeNewChatFiles(files, handoff)
   }
+  function consumeTransferredText(record: NewChatHandoff) {
+    const text = record.edit?.sourceText
+    if (!text) return
+    const source = useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft
+    if (source.text.startsWith(text)) editNewChatDraft(source.text.slice(text.length))
+  }
   function consumeNewChatFiles(files: NewChatFile[], handoff?: NewChatHandoff) {
     if (!files.length) return
     editNewChatFiles(current => handoff ? remainingNewChatFiles(current, handoff) : current.filter(file => !files.includes(file)))
     if (handoff) {
+      consumeTransferredText(handoff)
       try { finishAcceptedNewChatHandoff(handoff) }
       catch (error) { setColdHandoff(handoff); throw error }
     }
@@ -1374,7 +1396,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               }), confirmTextDelivery) : undefined
           if (attempt !== newChatAttempt.current || text !== newChatDraftRef.current || selectedFiles !== newChatFilesRef.current) return
           const id = crypto.randomUUID()
-          const handoff = newChatTransfer.current.beginHandoff(selectedFiles, bot.threadId, id)
+          const handoff = newChatTransfer.current.beginHandoff(selectedFiles, { sourceText: text }, bot.threadId, id)
           let draft: ReturnType<typeof queueBotChatDraft>
           try {
             draft = queueBotChatDraft(actions, text, attachments, delivery ? { userText: text.trim(), ...delivery } : undefined, id)
@@ -1404,7 +1426,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             text: text.trim() ? (draftInput.trim() ? `${draftInput}\n\n${text}` : text) : draftInput,
             attachments: [...draftAttachments, ...attachments]
           }
-          const handoff = newChatTransfer.current.beginHandoff(selectedFiles, bot.threadId)
+          const handoff = newChatTransfer.current.beginHandoff(selectedFiles, {
+            sourceText: text, previousText: draftInput, stagedText: staged.text
+          }, bot.threadId)
           if (text.trim()) actions.setDraftInput(staged.text)
           if (attachments.length) actions.setDraftAttachments(staged.attachments)
           const saveError = saveBotConversationDraft(

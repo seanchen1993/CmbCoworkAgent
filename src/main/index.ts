@@ -1186,6 +1186,8 @@ if (browserNativeMessagingHostLaunch) {
 
     // Initialize database
     await initializeDatabase()
+    await import("./file-job-recovery").then(jobs => jobs.recoverPendingFileJobs())
+      .catch(error => console.warn("[Main] 未能检查未接管附件，将重试", error?.code))
     void import("./chat-images").then(images => images.sweepChatImageStorage())
       .catch(error => console.warn("[Main] 图片缓存清理失败", error))
     startChatProjectReporter()

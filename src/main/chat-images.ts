@@ -9,13 +9,14 @@ import { createModelImageBlock } from "./models/image-request"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
 import { captureMessageImageHistory, captureOrdinaryImageDraft } from "./workspace-chat-image"
 import { getDb, getThreadCore } from "./db"
-import { captureThreadIncarnation, type ThreadIncarnationRow } from "./services/thread-incarnation"
+import { registerPendingChatAsset, type FileJobReceiptOwner } from "./db/file-job-receipts"
+import { captureThreadIncarnation } from "./services/thread-incarnation"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import type { AgentInvokeParams } from "./types"
 import { validateOrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
 import { chatImageMarker } from "../shared/attachment-message-parts"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
-import { threadIncarnationKey } from "../shared/thread-incarnation"
+import { threadIncarnationKey, type ThreadIncarnationSnapshot } from "../shared/thread-incarnation"
 import { MAX_CHAT_IMAGE_REFERENCES, type DraftAttachmentImage, type SubmittedChatImage, type ChatImageRef,
   type FileAttachment } from "../shared/file-attachment"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../shared/chat-image-budget"
@@ -29,8 +30,8 @@ function isStagedChatImage(header: Buffer, size: number) {
     header.readUInt32LE(4) + 8 === size
 }
 
-function imageDirectoryName(threadId: string, row: ThreadIncarnationRow) {
-  return createHash("sha256").update(JSON.stringify([threadId, captureThreadIncarnation(row)]))
+function imageDirectoryName(threadId: string, incarnation: ThreadIncarnationSnapshot) {
+  return createHash("sha256").update(JSON.stringify([threadId, incarnation]))
     .digest("hex")
 }
 
@@ -38,7 +39,7 @@ function scope(threadId: string) {
   if (typeof threadId !== "string" || !threadId) throw new Error("请先选择会话")
   const row = getThreadCore(threadId)
   if (!row) throw new Error("会话已关闭")
-  return join(getCmbCoworkAgentDataRoot(), "chat-images", imageDirectoryName(threadId, row))
+  return join(getCmbCoworkAgentDataRoot(), "chat-images", imageDirectoryName(threadId, captureThreadIncarnation(row)))
 }
 
 export function chatImageIdForKey(key: string) {
@@ -71,13 +72,15 @@ function holdImageFile(threadId: string, root: string, id: string) {
 }
 
 export async function stageChatImage(threadId: string, name: string, bytes: ArrayBuffer,
-  options?: { deduplicationKey?: string; beforePublish?: () => void; draftWorkspace?: string; signal?: AbortSignal }):
+  options?: { deduplicationKey?: string; beforePublish?: () => void; draftWorkspace?: string; signal?: AbortSignal; fileJobToken?: string }):
 Promise<FileAttachment> {
   const root = scope(threadId)
   const id = options?.deduplicationKey ? chatImageIdForKey(options.deduplicationKey) : randomUUID()
-  const tempPath = join(root, randomUUID() + ".tmp")
+  const tempPath = join(root, (options?.fileJobToken ? id : randomUUID()) + ".tmp")
   const size = bytes.byteLength
   options?.signal?.throwIfAborted()
+  // The private working and final names must be known before the decoder creates either file.
+  if (options?.fileJobToken) registerPendingChatAsset(getDb(), options.fileJobToken, id)
   try {
     await mkdir(root, { recursive: true, mode: 0o700 })
     const result = await decodeChatImage(name, bytes, tempPath, options?.signal)
@@ -519,6 +522,26 @@ export async function discardChatDraftImage(threadId: string, workspace: string 
   db.run("DELETE FROM chat_image_input_owners WHERE thread_id=? AND asset_id=? AND workspace_key=? AND message_id=''",
     [threadId, id, normalizeGitWorkspacePathKey(workspace ?? "")])
   if (db.getRowsModified()) await removeUnownedImage(threadId, root, id)
+}
+
+export async function recoverPendingChatAssets(owner: FileJobReceiptOwner, ids: string[]) {
+  if (!ids.length) return
+  const { threadId, incarnation, workspacePath } = owner
+  const root = join(getCmbCoworkAgentDataRoot(), "chat-images", imageDirectoryName(threadId, incarnation))
+  const key = normalizeGitWorkspacePathKey(workspacePath ?? "")
+  for (const id of ids) {
+    if (!validId.test(id)) throw new Error("附件作业图片标识无效")
+    for (const path of [dirname(root), root]) {
+      const info = lstatSync(path, { throwIfNoEntry: false })
+      if (info && !info.isDirectory()) throw new Error("待清理图片的目录已变更")
+    }
+    const row = getThreadCore(threadId)
+    if (row && threadIncarnationKey(captureThreadIncarnation(row)) === threadIncarnationKey(incarnation))
+      getDb().run("DELETE FROM chat_image_input_owners WHERE thread_id=? AND asset_id=? AND message_id='' AND workspace_key=?",
+        [threadId, id, key])
+    await rm(join(root, id + ".tmp"), { force: true })
+    await removeUnownedImage(threadId, root, id)
+  }
 }
 
 export function getChatImageSubmissionStatus(threadId: string, messageId: string): ChatImageSubmissionStatus {
@@ -979,6 +1002,7 @@ export function captureImageScopeCleanup(threadId: string) {
 /** Recover interrupted removal and decoder writes under the private image root. */
 export async function sweepChatImageStorage() {
   const root = join(getCmbCoworkAgentDataRoot(), "chat-images")
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return
   const entries = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return []
     throw error
@@ -986,9 +1010,9 @@ export async function sweepChatImageStorage() {
   const folders = entries.filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
   if (!folders.length) return
   const rows = getDb().exec("SELECT thread_id, created_at, metadata FROM threads")[0]?.values ?? []
-  const live = new Map(rows.map(([id, created, metadata]) => [imageDirectoryName(String(id), {
+  const live = new Map(rows.map(([id, created, metadata]) => [imageDirectoryName(String(id), captureThreadIncarnation({
     created_at: Number(created), metadata: typeof metadata === "string" ? metadata : null
-  }), String(id)] as const))
+  })), String(id)] as const))
   for (const folder of folders) {
     const path = join(root, folder.name)
     if (!live.has(folder.name)) {

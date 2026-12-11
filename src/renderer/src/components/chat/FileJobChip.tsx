@@ -13,7 +13,8 @@ export function FileJobChip({ job, controller, onReselect }: {
     {active ? <button type="button" aria-label={`取消读取 ${job.filename}`} onClick={() => controller.cancel(job.id)}>取消</button> :
       job.state !== "saving" && <>{job.canRetry &&
         <button type="button" aria-label={`重试 ${job.filename}`} onClick={() => void controller.retry(job.id)}>重试</button>}
-        {!job.receiptToken && <>
+        {job.receiptToken ? <button type="button" aria-label={`从本草稿移除 ${job.filename}`}
+          onClick={() => controller.remove(job.id)}>从本草稿移除</button> : <>
           <button type="button" aria-label={`重新选择 ${job.filename}`} onClick={() => onReselect(job.id)}>重新选择</button>
           <button type="button" aria-label={`移除附件 ${job.filename}`} onClick={() => controller.remove(job.id)}>移除</button>
         </>}</>}

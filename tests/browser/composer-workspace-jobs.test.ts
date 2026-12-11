@@ -20,13 +20,15 @@ function setup(scope: FileJobScope, sizes: number[], restored: boolean) {
   })) : []
   let ready: FileAttachment[] = []
   const reads = vi.fn<(filename: string, cap: number) => void>()
+  const recordHandoff = vi.fn()
+  const rollback = vi.fn(async () => undefined)
   const api: Pick<FileJobsApi, "reserveJobs" | "activateJob" | "cancelJob" | "runJob" | "acceptJob"> = {
     reserveJobs: vi.fn(async (_scope, items, budget) => manager.reserve(owner, "draft", items.map(item => {
       if (item.source.kind !== "workspace") throw new Error("unexpected source")
       const filename = item.source.filePath.replace(/^\//, "")
       const size = files.find(file => file.path === "/" + filename)!.size ?? 0
       return {
-        item, handoffScope: "draft", size, assertCurrent: vi.fn(), rollback: vi.fn(async () => undefined),
+        item, handoffScope: "draft", size, assertCurrent: vi.fn(), recordHandoff, rollback,
         async run(_bytes, cap) {
           reads(filename, cap)
           return { filename, filePath: "", mimeType: "text/plain", content: "x".repeat(Math.min(size, cap)),
@@ -60,7 +62,7 @@ function setup(scope: FileJobScope, sizes: number[], restored: boolean) {
       claim: () => { mentions = mentions.filter(file => !replacing.includes(file)) }
     })
   }
-  return { jobs, reads, submit, api, ready: () => ready, mentions: () => mentions }
+  return { jobs, reads, submit, api, recordHandoff, rollback, ready: () => ready, mentions: () => mentions }
 }
 
 beforeEach(() => {
@@ -103,6 +105,50 @@ describe("workspace references through the composer and host quota manager", () 
     expect(await f.submit()).toEqual([])
     expect(committed).toHaveBeenCalledTimes(1)
     expect(f.reads).toHaveBeenCalledTimes(1)
+  })
+  it("detaches an unverified committed group file locally without rolling it back or removing its neighbor", async () => {
+    const f = setup({ kind: "bot", groupId: "group", botId: "departed-member" }, [19, 29], false)
+    const accept = f.api.acceptJob
+    let loseReply = true
+    f.api.acceptJob = async ticket => {
+      await accept(ticket)
+      if (loseReply) { loseReply = false; throw new Error("ACK lost") }
+    }
+    Object.assign(f.api, { acceptedJobIds: async () => { throw new Error("member left group") } })
+    await f.submit()
+    expect(f.ready()).toHaveLength(2)
+    const failed = f.jobs.snapshot().find(row => row.receiptToken && row.state === "failed")!
+    f.jobs.remove(failed.id)
+    expect(f.jobs.hasUnresolved()).toBe(false)
+    expect(f.ready().map(file => file.filename)).toEqual(["file1.txt"])
+    expect(f.rollback).not.toHaveBeenCalled()
+    expect(f.recordHandoff).toHaveBeenCalledTimes(2)
+  })
+  it("releases a prepared host result after both recording and initial verification failed, before retrying the same id", async () => {
+    const f = setup(thread, [28], false)
+    f.recordHandoff.mockImplementationOnce(() => { throw new Error("SQLite busy") })
+    const lookup = vi.fn().mockRejectedValueOnce(new Error("IPC unavailable")).mockResolvedValue([])
+    Object.assign(f.api, { acceptedJobIds: lookup })
+    await f.submit()
+    const [row] = f.jobs.snapshot()
+    expect(row).toMatchObject({ state: "failed", canRetry: true, attempt: 1 })
+    expect(f.ready()).toHaveLength(1)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const cancel = f.api.cancelJob
+    f.api.cancelJob = async ticket => { await gate; await cancel(ticket) }
+    const verifying = f.jobs.retry(row.id)
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(2))
+    expect(f.jobs.snapshot()[0].state).toBe("saving")
+    await f.jobs.reselect(row.id, { kind: "workspace", filePath: "/file0.txt" })
+    expect(f.reads).toHaveBeenCalledTimes(1)
+    release()
+    await verifying
+    expect(f.rollback).toHaveBeenCalledTimes(1)
+    expect(f.ready()).toEqual([])
+    await f.jobs.reselect(row.id, { kind: "workspace", filePath: "/file0.txt" })
+    expect(f.jobs.snapshot()[0]).toMatchObject({ state: "ready", attempt: 2, id: row.id })
+    expect(f.ready()).toHaveLength(1)
   })
   it.each([129, 256])("replaces %s restored selections without charging their slots twice", async n => {
     const f = setup(thread, Array(n).fill(1), true)

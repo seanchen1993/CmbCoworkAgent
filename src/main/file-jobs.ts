@@ -1,5 +1,6 @@
 import { getDb } from "./db"
-import { fileJobReceiptScope, matchFileJobHandoffs, recordFileJobHandoffs, type FileJobReceiptOwner } from "./db/file-job-receipts"
+import { fileJobReceiptScope, matchFileJobHandoffs, type FileJobReceiptOwner, type PendingFileJob } from "./db/file-job-receipts"
+import { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } from "./file-job-recovery"
 import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
 import { captureOrdinaryImageDraft, stageOrdinaryDocument } from "./workspace-chat-image"
 import { randomUUID } from "node:crypto"
@@ -23,7 +24,8 @@ export interface FileJobAdapter {
   draftImages?(ids: string[]): { count: number; bytes: number; missing?: string[] }
   measureDraftImages?(ids: string[], signal: AbortSignal): Promise<void>
   workspaceSource(filePath: string): Promise<Location>
-  run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number;
+  recoverUnaccepted?(job: PendingFileJob): Promise<void>
+  run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number; jobToken: string;
     signal: AbortSignal; assertCurrent(): void }): Promise<FileAttachment>
   rollback(file: FileAttachment): Promise<void>
 }
@@ -68,11 +70,11 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
       const { resolveWorkspacePreviewCandidate } = await import("./workspace-file-preview/reader")
       return { path: resolveWorkspacePreviewCandidate(filePath, draft.root, "relative").candidate, root: draft.root }
     },
-    async run({ item, filename, bytes, maxLength, signal, assertCurrent }) {
+    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken }) {
       const source = item.source
       const filePath = source.kind === "selected" ? source.filePath : source.kind === "workspace" && draft.root
         ? (await import("./workspace-file-preview/reader")).resolveWorkspacePreviewCandidate(source.filePath, draft.root, "relative").candidate : filename
-      const options = { beforePublish: assertCurrent, signal, draftWorkspace: normalizeGitWorkspacePathKey(draft.root ?? "") }
+      const options = { beforePublish: assertCurrent, signal, draftWorkspace: normalizeGitWorkspacePathKey(draft.root ?? ""), fileJobToken: jobToken }
       let result: FileAttachment
       if (isChatImagePath(filename)) {
         result = await stageChatImage(threadId, filename, bytes, options)
@@ -88,7 +90,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
         assertCurrent()
         result = await stageOrdinaryDocument(threadId, { ...parsed, filename, filePath }, {
           ...draft, assertCurrent: () => { assertCurrent(); return draft.assertCurrent() }
-        }, maxLength, signal)
+        }, maxLength, signal, jobToken)
       }
       const images = attachmentImages(result)
       if (images.length) result.previewImageBytes = images.map(image => getChatImageSize(threadId, image.id) ?? null)
@@ -156,6 +158,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   }
   const timer = setInterval(expire, 5_000)
   timer.unref()
+  const retryRollback = setInterval(() => {
+    void recoverPendingFileJobs().catch(error => console.warn("[FileJob] 未能检查附件清理记录", error?.code))
+  }, 60_000)
+  retryRollback.unref()
   const watch = (event: IpcMainInvokeEvent) => {
     const owner = event.sender.id
     if (!watched.has(owner)) {
@@ -253,8 +259,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               !chatUploadExtensions.includes(path.extname(filename).toLowerCase()))) throw new Error("附件格式或大小无效")
         const saved = snap
         tasks.push({ item, size, trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check, rollback: file => adapter.rollback(file),
-          recordHandoff: tickets => recordFileJobHandoffs(getDb(), adapter.receiptOwner.threadId, fileJobReceiptScope(scope, adapter.receiptOwner), tickets),
-          async run(input, maxLength, signal) {
+          begin: token => beginFileJob({ token, scope, owner: adapter.receiptOwner }),
+          releasePending: token => rollbackPendingFileJob(token, adapter.recoverUnaccepted),
+          recordHandoff: (tickets, durable) => acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable),
+          async run(input, maxLength, signal, jobToken) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
             assertCurrent()
             if (saved) {
@@ -265,7 +273,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
                 if (fingerprint(opened) !== saved.identity) throw new Error("文件已变更，请重新选择")
                 const raw = await readStableFileHandleBounded(opened, saved.size)
                 assertCurrent()
-                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent })
+                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken })
                 try {
                   await opened.assertPathIdentity()
                   const current = await opened.handle.stat({ bigint: true })
@@ -278,7 +286,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               } finally { await opened.close() }
             }
             if (!(input instanceof ArrayBuffer) || input.byteLength !== size) throw new Error("附件大小已变更，请重新选择")
-            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent })
+            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken })
           } })
       }
       await jobs.waitForCancelled(draft, items)
@@ -313,5 +321,5 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   }
   ipc.handle("file-jobs:accepted", (event, scope, tickets) => receipts(event, scope, tickets, false))
   ipc.handle("file-jobs:forget-accepted", (event, scope, tickets) => { receipts(event, scope, tickets, true) })
-  return () => clearInterval(timer)
+  return () => { clearInterval(timer); clearInterval(retryRollback) }
 }

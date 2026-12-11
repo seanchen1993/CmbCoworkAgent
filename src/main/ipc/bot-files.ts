@@ -1,4 +1,5 @@
-import { BotImageImportBatch, measureBotDraftImages, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
+import { prepareBotFileJob, recoverUnacceptedBotFileJob } from "../bots/file-job-recovery"
+import { managedRoot, BotImageImportBatch, measureBotDraftImages, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
 import type { BotPreviewScope, PreviewQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
@@ -33,7 +34,7 @@ import { resolveBotWorkspaceFile } from "../bots/workspace-file"
 import {
   botImportDestination, botImportFilename, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
   MAX_BOT_IMPORT_FILE_BYTES, publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
-  withBotDeliverySnapshotBatch, removeUncommittedSnapshotEntry
+  withBotDeliverySnapshotBatch
 } from "../bots/file-copy"
 import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
 import { parseBotDeliveredFileSource, readDesktopBotDelivery, revalidateDesktopBotDelivery } from "../bots/delivery-receipt"
@@ -727,7 +728,6 @@ export function registerBotFileHandlers(
       imageWindow(event)
       return host.desktopAttachmentPreviewInput(bot.id, botIdentifier(id), group, work?.id)
     }
-    const cleanups = new Map<string, () => Promise<void>>()
     return {
       receiptOwner: { threadId, workspacePath: workspace, incarnation: lease.incarnation },
       assertCurrent: assertOwner,
@@ -751,105 +751,50 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
         return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
       },
-      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent }) {
+      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
         check()
         const filename = item.source.kind === "bytes" ? botImportFilename(sourceName) : sourceName
+        const name = botImportFilename(filename)
         assertCanAttachWithoutText(maxLength, [filename], true)
-        const lane = "bot-file-job:" + randomUUID()
-        const retain = (inputs: Parameters<LocalBotHost["retainImageSelection"]>[3]) => {
-          check()
-          return host.retainImageSelection(bot.id, group, work?.id, inputs)
-        }
-        if (botImageMime(filename, 1) || group) {
-          const images = new BotImageImportBatch()
-          try {
-            if (botImageMime(filename, 1)) {
-              imageWindow(event)
-              await images.add(0, filename, bytes, signal)
-            } else {
-              const attachment = await retainedAttachment({
-                target: { id: "", path: "" }, filename, size: bytes.byteLength, maxChars: maxLength,
-                owner: event.sender.id, signal, lane, privateGroupInput: true, visualOnly: maxLength === 0,
-                // The parser transfers its buffer; the independently authorized group original is still needed.
-                readBytes: async () => bytes.slice(0), assertVisualInput: () => { check(); imageWindow(event) }
-              })
-              check()
-              await images.addManaged(0, attachment, bytes)
-            }
-            const undo = images.unpublishedCleanup()
-            const file = images.commit([], retain)[0]
-            cleanups.set(file.botInputId!, undo)
-            return file
-          } finally { await images.close() }
-        }
-        // The editable path and model-visible filename retain their normal picker/workspace
-        // semantics. An unpublished job alone owns its immutable snapshot until handoff.
+        const directImage = !!botImageMime(filename, 1)
+        const privateInput = directImage || !!group
         const locked = <T>(op: () => Promise<T>): Promise<T> => work
           ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
-        const storage = await locked(async () => workAttachmentStorage(workspace, work) ?? workspace)
-        return withStagedWorkAttachments(storage, async staging => {
-          const batch = { staging, storage, managed: usesManagedWorkAttachmentStorage(work) }
-          const { target, snapshot } = await locked(async () => {
-            check()
-            const target = await botImportDestination(staging, sourceName)
-            await copyBotFileBytes(target.path, bytes, signal)
-            const snapshot = await snapshotBotDeliveryFile(staging, target.path, signal)
-            return { target, snapshot }
-          })
-          const storedName = lane.slice("bot-file-job:".length) + "-" + basename(target.path)
-          const reference = work ? join(batch.storage, ".bot-deliveries", basename(dirname(snapshot.attachmentPath)), storedName)
-            : item.source.kind === "workspace" ? join(workspace, item.source.filePath) : target.id
-          const attachment = await retainedAttachment({
-            target: { id: reference, path: target.path }, filename, size: bytes.byteLength,
-            maxChars: maxLength, owner: event.sender.id, signal, lane, managed: batch.managed,
+        const managed = usesManagedWorkAttachmentStorage(work)
+        const storage = privateInput ? await managedRoot(true)
+          : await locked(async () => workAttachmentStorage(workspace, work) ?? workspace)
+        const prepared = await prepareBotFileJob(jobToken, storage, name, bytes,
+          { privateInput, editable: !privateInput && !managed && item.source.kind !== "workspace" }, signal)
+        const reference = privateInput ? "" : work ? prepared.snapshot : item.source.kind === "workspace"
+          ? join(workspace, item.source.filePath) : prepared.editableId
+        let attachment: FileAttachment
+        if (directImage) {
+          check()
+          imageWindow(event)
+          const mimeType = botImageMime(filename, bytes.byteLength)
+          if (!mimeType) throw new Error("请选择非空且不超过 5 MiB 的 PNG、JPEG 或 WebP 图片")
+          const { normalizedBytes } = await decodeChatImage(filename, bytes, undefined, signal)
+          attachment = { filename, filePath: "", mimeType, size: prepared.size, content: "", truncated: false,
+            textSource: { firstAuthorOffset: null }, previewImageBytes: [normalizedBytes] }
+        } else {
+          attachment = await retainedAttachment({
+            target: { id: reference, path: prepared.path }, filename, size: prepared.size, maxChars: maxLength,
+            owner: event.sender.id, signal, lane: "bot-file-job:" + jobToken, managed, privateGroupInput: privateInput,
             visualOnly: maxLength === 0, assertVisualInput: () => { check(); imageWindow(event) },
-            ...(item.source.kind === "workspace" && !isVisualDocumentPath(filename)
-              ? { readText: (budget: number) => readRetainedWorkspaceText(threadId, batch.staging, target.path, budget, signal) }
+            ...(item.source.kind === "workspace" && !isVisualDocumentPath(filename) && !privateInput
+              ? { readText: (budget: number) => readRetainedWorkspaceText(threadId, prepared.staging, prepared.path, budget, signal) }
               : { readBytes: async () => bytes })
           })
-          check()
-          // Parsing and image decoding do not hold the thread lock. Only workspace mutations do.
-          return locked(async () => {
-            const undoEditable = !batch.managed && item.source.kind !== "workspace"
-              ? await publishStagedBotImport(batch.storage, batch.staging, target.path) : undefined
-            try {
-              return await withBotDeliverySnapshotBatch(batch.storage, async publication => {
-                check()
-                const created: Array<Parameters<typeof removeUncommittedSnapshotEntry>> = []
-                const trackedPublication = { ...publication, remember: (...entry: Parameters<typeof publication.remember>) => {
-                  publication.remember(...entry)
-                  created.push(entry)
-                } }
-                const path = await publishStagedBotDeliveryFile(trackedPublication, batch.staging,
-                  snapshot.attachmentPath, signal, storedName)
-                check()
-                const file = retain([{ attachment, path }])[0]
-                cleanups.set(file.botInputId!, async () => {
-                  try {
-                    for (const [entry, identity] of created.reverse()) {
-                      await removeUncommittedSnapshotEntry(entry, identity).catch((error: NodeJS.ErrnoException) => {
-                        if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY") throw error
-                      })
-                    }
-                  } finally { await undoEditable?.() }
-                })
-                return file
-              })
-            } catch (error) {
-              await undoEditable?.()
-              throw error
-            }
-          })
+        }
+        return locked(async () => {
+          await prepared.publish(check)
+          return host.retainImageSelection(bot.id, group, work?.id, [{ attachment, path: prepared.snapshot,
+            inputId: prepared.inputId }])[0]
         })
       },
-      async rollback(file) {
-        const id = file.botInputId
-        const cleanup = id && cleanups.get(id)
-        if (!id || !cleanup) return
-        if (host.discardUnacceptedFileJob(bot.id, group, id, work?.id)) await cleanup()
-        cleanups.delete(id)
-      }
+      recoverUnaccepted: job => recoverUnacceptedBotFileJob(job, host),
+      async rollback() { /* releasePending rolls back the registered input, including incomplete imports. */ }
     }
   })
   const exportFile = async (

@@ -15,10 +15,12 @@ export interface PreparedFileJob {
   item: FileJobItem
   trustedBudget?(budget: FileJobBudget): ObservedFileJobBudget
   handoffScope: string
-  recordHandoff?(tickets: FileJobTicket[]): void
+  begin?(token: string): void
+  releasePending?(token: string): Promise<void>
+  recordHandoff?(tickets: FileJobTicket[], durable: boolean): void
   size: number
   assertCurrent(): void
-  run(bytes: ArrayBuffer | undefined, maxLength: number, signal: AbortSignal): Promise<FileAttachment>
+  run(bytes: ArrayBuffer | undefined, maxLength: number, signal: AbortSignal, token: string): Promise<FileAttachment>
   rollback(file: FileAttachment): Promise<void>
 }
 
@@ -248,6 +250,7 @@ export class FileJobManager {
     entry.phase = "running"
     entry.expires = Date.now() + 120_000
     let result: FileAttachment | undefined
+    let pending = false
     try {
       entry.task.assertCurrent()
       if (!Number.isSafeInteger(maxLength) || maxLength < 0 || maxLength > MAX_ATTACHMENT_TOTAL_CHARS)
@@ -261,8 +264,11 @@ export class FileJobManager {
       }
       while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
       validateFileJobBudget(entry.budget)
+      entry.controller.signal.throwIfAborted()
+      entry.task.begin?.(entry.ticket.token)
+      pending = true
       result = await entry.task.run(bytes, Math.min(maxLength, MAX_ATTACHMENT_TOTAL_CHARS - entry.budget.chars),
-        entry.controller.signal)
+        entry.controller.signal, entry.ticket.token)
       entry.controller.signal.throwIfAborted()
       entry.task.assertCurrent()
       while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
@@ -277,7 +283,11 @@ export class FileJobManager {
       entry.expires = Infinity
       return result
     } catch (error) {
-      try { if (result) await entry.task.rollback(result) } finally { this.remove(entry, false) }
+      try { if (result) await entry.task.rollback(result) }
+      finally {
+        try { if (pending) await entry.task.releasePending?.(entry.ticket.token) }
+        finally { this.remove(entry, false) }
+      }
       throw error
     } finally {
       this.active--
@@ -319,10 +329,8 @@ export class FileJobManager {
       }
     }
     // Commit the durable acknowledgement and transfer every result without yielding.
-    if (durable) {
-      if (!first.task.recordHandoff) throw new Error("此文件作业不支持持久接管确认")
-      first.task.recordHandoff(entries.map(entry => entry.ticket))
-    }
+    if (durable && !first.task.recordHandoff) throw new Error("此文件作业不支持持久接管确认")
+    first.task.recordHandoff?.(entries.map(entry => entry.ticket), durable)
     for (const entry of entries) this.remove(entry, true)
   }
 
@@ -353,7 +361,10 @@ export class FileJobManager {
     if (entry.phase === "active") this.active--
     this.remove(entry, false)
     this.pump()
-    if (entry.result) await entry.task.rollback(entry.result)
+    if (entry.result) {
+      try { await entry.task.rollback(entry.result) }
+      finally { await entry.task.releasePending?.(entry.ticket.token) }
+    }
   }
 
   async sweep(owner?: number, now = Date.now()) {

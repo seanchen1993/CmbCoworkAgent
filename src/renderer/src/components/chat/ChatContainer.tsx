@@ -269,7 +269,7 @@ import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-event
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
-import { draftFigureBudget, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { FileJobChip } from "./FileJobChip"
 import type { FileJobScope } from "../../../../shared/file-jobs"
 import { usePromptHistory } from "./usePromptHistory"
@@ -3041,10 +3041,10 @@ export function ChatContainer({
       }
       if (!managedUpload && file.image) file.image = { ...file.image, draftWorkspace: normalizeGitWorkspacePathKey(workspacePath ?? "") }
     },
-    retract: id => {
+    retract: (id, attempt) => {
       const actions = threadContext.getThreadActions(threadId)
       const files = threadContext.getThreadState(threadId).draftAttachments
-      const next = files.filter(file => fileJobId(file) !== id)
+      const next = files.filter(file => !matchesDraftJob(file, id, attempt))
       if (next.length !== files.length) {
         if (uploadDraftRef.current === uploadDraft) attachmentsRef.current = next
         actions.setDraftAttachments(next)
