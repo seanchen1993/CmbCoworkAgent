@@ -36,4 +36,3 @@ describe("file job byte reads", () => {
     expect((await outcomes).map(x => x.status)).toEqual(["rejected", "fulfilled", "fulfilled", "fulfilled", "fulfilled"])
   })
 })
-

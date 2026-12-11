@@ -564,7 +564,17 @@ async function verifyRoutedBotAttachment(page, png, requests, question, releaseW
 async function verifyTypedBotWorkspaceFile(editor, requests, model, relativePath, question, marker) {
   const start = requests.length
   // Keep the caret outside the @ token and submit without clicking a suggestion.
-  await editor.fill(`@${relativePath} ${question}`)
+  const draft = `@${relativePath} ${question}`
+  // Finishing the preceding Bot turn refreshes its history and temporarily locks/remounts the editor.
+  const contents = () => editor.evaluate(element => (element.value ?? element.innerText).trim())
+  for (let i = 0; i < 20 && !(await contents()); i++) {
+    await editor.click()
+    await editor.page().keyboard.insertText(draft)
+    if (!(await contents())) await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  assert.equal(await contents(), draft)
+  // Bot names may contain spaces. Dismiss its mention suggestions without accepting any candidate.
+  await editor.press("Escape")
   await editor.press("Enter")
   const findTurn = () => requests.slice(start).filter(body => body.model === model)
     .map(body => JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content))
@@ -619,6 +629,8 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.match(users, /Only extracted text is available/)
   assert.doesNotMatch(users, /Row 2/)
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
+  await chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "archived.txt" })
+    .getByText(/端点已确认/).waitFor({ timeout: 90_000 })
   await verifyTypedBotWorkspaceFile(editor, requests, "attachment-text", "nested-work/typed.txt",
     "Read the typed work reference.", "WORK_TYPED_FILE_1481")
   console.log("Linked work: the full excerpt, selected workspace document and exact typed workspace file reached HTTP")
@@ -754,6 +766,8 @@ async function verifyBotTextDelivery(page, png, requests) {
   const photoRequest = matches("image-history", quotaText)[0]?.messages.filter(m => m.role === "user").at(-1)?.content
   assert.ok(Array.isArray(photoRequest), "A private Bot must receive the full-budget excerpt and @photo")
   assert.equal(photoRequest.filter(part => part.type === "image_url").length, 1)
+  await privateChat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "quota-photo.png" })
+    .getByText(/端点已确认/).waitFor({ timeout: 90_000 })
   await verifyTypedBotWorkspaceFile(privateEditor, requests, "image-history", "nested-private/typed.txt",
     "Read the typed private reference.", "PRIVATE_TYPED_FILE_1493")
   await verifyNewChatDeliveryReview(page, png, requests)
