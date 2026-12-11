@@ -12,7 +12,7 @@ import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import type { BotGroupInputControl } from "@/components/bots/BotGroupMentionInput"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
-import { botAttachmentLabels, botSubmissionParts } from "@/lib/bot-editor-layout"
+import { botAttachmentLabels, botSubmissionParts, clearBotEditorLayout } from "@/lib/bot-editor-layout"
 import { parseBotMessageMentions } from "../../../../shared/bots/message-mentions"
 import type { BotDefinition, BotMessageReply } from "../../../../shared/bots/contracts"
 import { botReplyDisplayText, parseBotMessageReply } from "../../../../shared/bots/message-reply"
@@ -3024,7 +3024,7 @@ export function ChatContainer({
   const compositionDraft = useRef<{ session: InlineComposerSession; value: string; draft: InlineDraft; start: number; end: number } | null>(null)
   const [compositionText, setCompositionText] = useState<string | null>(null)
   const retainedInlineFiles = useMemo(() => new Map<string, FileAttachment>(), [inline])
-  const retainedInlineJobs = useMemo(() => new Map<string, string>(), [inline])
+  const retainedInlineJobs = useMemo(() => new Map<string, { filename: string; attempt: number }>(), [inline])
   const releaseInlineFiles = useCallback((expired: readonly FileAttachment[]) => {
     const visible = new Set(threadContext.getThreadState(threadId).draftAttachments.flatMap(file => attachmentImages(file).map(image => image.id)))
     const ids = [...new Set(expired.flatMap(file => attachmentImages(file).map(image => image.id)))].filter(id => !visible.has(id))
@@ -3057,7 +3057,7 @@ export function ChatContainer({
     for (const id of previousIds) if (!ids.has(id)) {
       const pending = fileJobs.controller.snapshot().find(job => job.id === id && job.state !== "ready")
       if (pending) {
-        retainedInlineJobs.set(id, pending.filename)
+        retainedInlineJobs.set(id, pending)
         fileJobs.controller.remove(id)
       }
     }
@@ -3072,8 +3072,8 @@ export function ChatContainer({
     for (const id of ids) {
       const file = retainedInlineFiles.get(id)
       if (file && !kept.some(item => item.attachmentId === id)) kept.push(file)
-      const filename = retainedInlineJobs.get(id)
-      if (filename && !kept.some(item => item.attachmentId === id)) fileJobs.controller.restoreUnready(id, filename)
+      const job = retainedInlineJobs.get(id)
+      if (job && !kept.some(item => item.attachmentId === id)) fileJobs.controller.restoreUnready(id, job.filename, job.attempt)
     }
     if (kept.length !== current.length || kept.some((file, i) => file !== current[i])) {
       attachmentsRef.current = kept
@@ -6735,7 +6735,7 @@ export function ChatContainer({
   const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
   const botPreflight = managedTurn?.preflightAttachments
   const v2WriteEnabled = attachmentV2WriteEnabled(surface === "bot" ? "bot-private" :
-    surface === "harness-project" ? "project" : surface === "harness-feature-session" ? "feature" : "ordinary")
+    surface === "harness-project" ? "feature" : surface === "harness-feature-session" ? "project" : "ordinary")
   const anchorOrder = JSON.stringify(inlineEnabled && v2WriteEnabled ? inline.parts(input).flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) : [])
   const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean, displayOnly = false) => {
     if (botPreflight) return botPreflight(files, userText, allowTextOnly, displayOnly)
@@ -8080,6 +8080,8 @@ export function ChatContainer({
           : currentDraft.draftInput.trim() === input.trim()
         if (!defaultText && unchangedText &&
           (!managedTurn?.mentionOptions || currentDraft.draftBotMentions === draftBotMentions)) {
+          if (surface === "bot" && currentDraft.draftAttachments === claimedAttachments)
+            clearBotEditorLayout("private:" + threadId)
           if (inlineEnabled) {
             inline.clear()
             releaseInlineFiles([...retainedInlineFiles.values()])
@@ -12418,7 +12420,7 @@ export function ChatContainer({
                               if ("job" in row) return <FileJobChip key={row.job.id} job={row.job} controller={inlineEnabled ? {
                                 cancel: fileJobs.controller.cancel, retry: fileJobs.controller.retry,
                                 remove: id => {
-                                  retainedInlineJobs.set(id, row.job.filename)
+                                  retainedInlineJobs.set(id, row.job)
                                   fileJobs.controller.remove(id)
                                   if (fileJobs.controller.snapshot().some(item => item.id === id)) return
                                   const el = inputRef.current
@@ -12499,6 +12501,7 @@ export function ChatContainer({
                       {managedTurn?.mentionOptions ? (
                         <React.Suspense fallback={<div className="p-4 text-sm text-muted-foreground">正在载入输入框…</div>}>
                         <BotPrivateMentionInput key={threadId} layoutKey={"private:" + threadId} attachments={attachments}
+                          pendingAttachmentIds={fileJobs.rows.filter(row => row.state !== "ready").map(row => row.id)}
                           updateAttachments={files => { attachmentsRef.current = files; setAttachments(files) }}
                           pendingRemoved={id => { const row = fileJobs.controller.snapshot().find(item => item.id === id)
                             if (row) fileJobs.remove(id)
@@ -12590,7 +12593,9 @@ export function ChatContainer({
                           }
                           if (!fileJobScope) return
                           const moved = inlineEnabled && inline.takeCut(event.clipboardData.getData("application/x-cmb-composer-cut"),
-                            id => retainedInlineFiles.has(id) && !attachmentsRef.current.some(file => file.attachmentId === id))
+                            id => (retainedInlineFiles.has(id) || retainedInlineJobs.has(id)) &&
+                              !attachmentsRef.current.some(file => file.attachmentId === id) &&
+                              !inline.current(event.currentTarget.value).parts.some(part => part.type === "attachment" && part.attachmentId === id))
                           if (moved) {
                             const el = event.currentTarget, old = inline.current(el.value)
                             event.preventDefault()

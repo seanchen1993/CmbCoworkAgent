@@ -212,6 +212,11 @@ describe("group editor clipboard", () => {
     return state.apply(state.tr.replaceSelection(slice!).setMeta("uiEvent", "paste"))
   }
 
+  it.each([["🙂".repeat(500), "text"], ["a".repeat(1000), "text"], ["🙂".repeat(1001), "pastedText"]])(
+    "uses the same Unicode paste threshold as the plain composer", (text, expected) => {
+      expect(paste(EditorState.create({ schema }), text).doc.firstChild?.firstChild?.type.name).toBe(expected)
+    })
+
   it("retains interleaved atom identity, literal labels and the full folded paste", () => {
     const text = "中文🙂".repeat(500)
     const state = paste(EditorState.create({ schema }), text)

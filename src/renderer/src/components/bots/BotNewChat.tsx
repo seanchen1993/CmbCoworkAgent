@@ -4,6 +4,9 @@ import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
 import { addNewChatPaste, isNewChatVisualFile, labelId, replaceNewChatFile, type EditNewChatFiles, type NewChatFile, type BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
 import { BotPrivateMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import { readComposerPaste } from "@/lib/composer-file-jobs"
+import { BotUndoFiles } from "@/lib/bot-undo-files"
+import { observeBotLayoutReset } from "@/lib/bot-editor-layout"
+import { reselectNewChatFile } from "@/lib/bot-new-chat-files"
 import { BotChatRecipientPicker } from "./BotChatRecipientPicker"
 import { BotAvatar } from "./BotAvatar"
 import { botChatRecipientKey, type BotChatRecipient } from "@/lib/bot-chat-recipients"
@@ -51,7 +54,12 @@ export function BotNewChat({
   const rich = hostId === "local" && typeof window.api?.file?.reserveJobs === "function"
   const editor = useRef<BotGroupInputControl>(null)
   const previous = useRef(files)
-  const shelved = useRef(new Map<string, NewChatFile>())
+  const shelved = useRef(new BotUndoFiles<NewChatFile>())
+  useLayoutEffect(() => {
+    const cache = shelved.current
+    const stop = observeBotLayoutReset("new:" + hostId, () => cache.clear())
+    return () => { stop(); cache.clear() }
+  }, [hostId])
   useLayoutEffect(() => {
     if (!rich || !editor.current) return
     const old = new Set(previous.current.map(labelId))
@@ -224,19 +232,21 @@ export function BotNewChat({
         </button>
         {rich ? <BotPrivateMentionInput
           key={hostId} layoutKey={"new:" + hostId} ariaLabel="新聊天草稿"
-          text={draft} mentions={[]} members={[]} inputRef={editor}
+          text={draft} mentions={[]} members={[]} inputRef={editor} pendingAttachmentIds={files.map(labelId)}
           placeholder={recipients.length ? `发消息给 ${recipients.map(nameOf).join("和")}…` : "发消息给 Bot…"}
           onEdit={({ text }) => { if (text !== draft) onDraft(text) }}
           pendingRemoved={id => {
             const file = files.find(f => labelId(f) === id)
             if (!file) return
-            shelved.current.set(id, file)
+            // Removing a clipboard file revokes its token; undo may safely restore its label.
+            const recoverable = "kind" in file && file.kind !== "reselect" ? reselectNewChatFile(id, file.name) : file
+            shelved.current.remember(id, recoverable, recoverable.size)
             onFiles(current => current.filter(f => f !== file))
             return file.name
           }}
-          pendingRestored={id => {
-            const file = shelved.current.get(id)
-            if (file) onFiles(current => current.includes(file) ? current : [...current, file])
+          pendingRestored={(id, name) => {
+            const file = shelved.current.take(id) ?? reselectNewChatFile(id, name)
+            onFiles(current => current.some(value => labelId(value) === id) ? current : [...current, file])
           }}
           onCancelReply={() => false} onPasteFiles={added => onFiles(current => [...current, ...added])}
           onPasteError={onFileError} onPasteInputs={inputs => { void addNewChatPaste(Promise.resolve(inputs), onFiles) }}

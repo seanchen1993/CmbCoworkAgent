@@ -13,13 +13,22 @@ async function main() {
 import React,{useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {BotGroupMentionInput,BotPrivateMentionInput} from './src/renderer/src/components/bots/BotGroupMentionInput';
+import {clearBotEditorLayout,pruneBotEditorLayouts} from './src/renderer/src/lib/bot-editor-layout';
 window.electron={process:{platform:'darwin'}};
 const state=window.fixture={edits:[],carets:[],editCaret:null,disabled:false,mode:'group',generation:0};
 const root=createRoot(document.getElementById('root'));
 function Fixture(){
  const ref=useRef(null);
- const [value,setValue]=useState({text:'@Peer saved draft',mentions:[{start:0,end:5,botId:'peer',label:'Peer'}]});
- const props={...value,members:[],inputRef:ref,onEdit:next=>{state.edits.push(next);state.editCaret=ref.current?.selectionStart;setValue(next)},onCancelReply:()=>false,onPasteFiles:()=>{}};
+ const key=JSON.stringify(['local','layout-test']);
+ const bounded=new URLSearchParams(location.search).has('layout');
+ const [value,setValue]=useState(()=>bounded ? JSON.parse(localStorage.getItem('fixture-text')||'{"text":"","mentions":[]}') : {text:'@Peer saved draft',mentions:[{start:0,end:5,botId:'peer',label:'Peer'}]});
+ const [files,setFiles]=useState(()=>bounded?JSON.parse(localStorage.getItem('fixture-files')||'[]'):[]);
+ state.selection=()=>ref.current?.selectionStart;
+ state.add=id=>{const next=[...files,{attachmentId:id,filename:id,size:1,content:'test'}];setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next));ref.current.insertAttachments([id])};
+ state.accept=()=>{clearBotEditorLayout(key);setValue({text:'',mentions:[]});setFiles([]);localStorage.removeItem('fixture-text');localStorage.removeItem('fixture-files')};
+ state.prune=()=>pruneBotEditorLayouts('local',[]);
+ state.key=key;
+ const props={...value,...(bounded?{layoutKey:key,attachments:files,updateAttachments:next=>{setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next))}}:{}),members:[],inputRef:ref,onEdit:next=>{state.edits.push(next);state.editCaret=ref.current?.selectionStart;setValue(next);if(bounded)localStorage.setItem('fixture-text',JSON.stringify(next))},onCancelReply:()=>false,onPasteFiles:()=>{}};
  return state.mode==='group'?<BotGroupMentionInput {...props}/>:<BotPrivateMentionInput {...props} privateChat={{groups:[],files:[],disabled:state.disabled,onSelectFile:()=>{},onKeyDown:()=>{},onCaret:offset=>state.carets.push(offset)}}/>;
 }
 state.render=()=>root.render(<Fixture key={state.mode+state.generation}/>);
@@ -92,6 +101,48 @@ state.render();`
       await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
       assert.equal(await page.evaluate(() => (window as any).fixture.edits.length), 0, `${mode}: reopening is not an edit`)
     }
+    await page.goto(page.url().split("?")[0] + "?layout=1")
+    const rich = page.getByRole("textbox")
+    const atoms = rich.locator("[data-bot-attachment]")
+    await rich.click()
+    await page.evaluate(() => (window as any).fixture.add("first.txt"))
+    await atoms.waitFor()
+    await page.evaluate(() => (window as any).fixture.accept())
+    await atoms.waitFor({ state: "detached" })
+    await rich.press("Control+z")
+    assert.equal(await atoms.count(), 0, "accepting a file-only draft also resets undo")
+    await rich.click()
+    await page.keyboard.insertText("abcd")
+    await rich.press("Home")
+    await rich.press("ArrowRight")
+    await page.evaluate(() => (window as any).fixture.add("second.txt"))
+    await atoms.waitFor()
+    await rich.evaluate(element => {
+      const textNode = Array.from(element.querySelector("p")!.childNodes).find(node => node.nodeType === Node.TEXT_NODE)!
+      const selection = window.getSelection()!
+      selection.setBaseAndExtent(textNode, 1, textNode, 1)
+    })
+    await page.waitForFunction(() => (window as any).fixture.selection() === 1)
+    const selection = await page.evaluate(() => (window as any).fixture.selection())
+    await page.reload()
+    await atoms.waitFor()
+    await page.waitForFunction(expected => (window as any).fixture.selection() === expected, selection)
+    await page.evaluate(() => (window as any).fixture.accept())
+    await atoms.waitFor({ state: "detached" })
+    await rich.click()
+    await page.keyboard.insertText("abcd")
+    await page.reload()
+    await rich.waitFor()
+    assert.equal(await rich.innerText(), "abcd")
+    assert.equal(await atoms.count(), 0, "retyping the accepted text never revives its old files")
+    await page.evaluate(() => (window as any).fixture.add("third.txt"))
+    await atoms.waitFor()
+    await page.evaluate(() => localStorage.removeItem("fixture-files"))
+    await page.reload()
+    await rich.waitFor()
+    assert.equal(await atoms.count(), 0, "a stale sidecar cannot authorize a restored atom")
+    await page.evaluate(() => (window as any).fixture.prune())
+    assert.equal(await page.evaluate(() => localStorage.getItem("bot-editor-v2:"+(window as any).fixture.key)), null)
     assert.deepEqual(errors, [])
     console.log("PASS: group/private restored mention drafts, disabled/enabled transitions, real typing and remount")
   } finally {

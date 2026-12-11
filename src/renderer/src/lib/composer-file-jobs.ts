@@ -220,9 +220,9 @@ export class ComposerFileJobs {
     if (this.hasUnresolved()) this.update(this.rows.map(row => row.state === "ready" || row.state === "saving" ? row :
       { ...row, state: "failed", error: pendingMessage, canRetry: false }), restoreRows(this.key).length > 0)
   }
-  restoreUnready(id: string, filename: string) {
+  restoreUnready(id: string, filename: string, attempt = 1) {
     if (!this.live || this.rows.some(row => row.id === id)) return
-    this.update([...this.rows, { id, filename, attempt: 1, state: "failed", error: pendingMessage }])
+    this.update([...this.rows, { id, filename, attempt, state: "failed", error: pendingMessage }])
   }
   cancel = (id: string) => {
     if (!this.rows.some(row => row.id === id && ["waiting", "reading"].includes(row.state))) return
@@ -442,7 +442,7 @@ export class ComposerFileJobs {
       return result.content.length
     } catch (e) {
       const retract = this.transfers.get(id)
-      if (retract || this.current(id, attempt)) {
+      if ((retract && this.rows.some(row => row.id === id && row.attempt === attempt)) || this.current(id, attempt)) {
         this.transfers.delete(id)
         if (retract) retract()
         this.release(id)

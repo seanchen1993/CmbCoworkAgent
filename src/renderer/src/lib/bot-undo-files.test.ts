@@ -1,0 +1,24 @@
+import { describe, expect, it, vi } from "vitest"
+import { BotUndoFiles } from "./bot-undo-files"
+
+describe("deleted Bot attachments", () => {
+  it("releases payloads on restore, eviction, timeout and accepted drafts", () => {
+    vi.useFakeTimers()
+    try {
+      const cache = new BotUndoFiles<object>()
+      const item = { original: true }
+      for (let i = 0; i < 33; i++) cache.remember(String(i), item, 1)
+      expect(cache.take("0")).toBeUndefined()
+      expect(cache.take("1")).toBe(item)
+      expect(cache.take("1")).toBeUndefined()
+      cache.remember("large", item, 32 * 1024 * 1024)
+      expect(cache.take("32")).toBeUndefined()
+      vi.advanceTimersByTime(120000)
+      expect(cache.take("large")).toBeUndefined()
+      cache.remember("accepted", item, 1)
+      cache.clear()
+      expect(cache.take("accepted")).toBeUndefined()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+})

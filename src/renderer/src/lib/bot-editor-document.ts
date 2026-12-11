@@ -12,7 +12,7 @@ export function groupEditorContent(
   return mentionEditorContent(text, validGroupMentions(text, mentions))
 }
 
-function mentionEditorContent(text: string, mentions: readonly (BotGroupMention | BotMessageMention)[]): JSONContent {
+export function mentionEditorContent(text: string, mentions: readonly (BotGroupMention | BotMessageMention)[]): JSONContent {
   const content: JSONContent[] = [{ type: "paragraph", content: [] }]
   const append = (value: string) => {
     value.split("\n").forEach((line, index) => {

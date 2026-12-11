@@ -49,6 +49,12 @@ export async function addNewChatPaste(inputs: Promise<ComposerFileInput[]>, edit
 }
 
 const labelIds = new WeakMap<NewChatFile, string>()
+export function reselectNewChatFile(id: string, name: string): NewChatFile {
+  const file = { kind: "reselect" as const, name, size: 0 }
+  labelIds.set(file, id)
+  return file
+}
+
 export function replaceNewChatFile(previous: NewChatFile, replacement: NewChatFile): NewChatFile {
   labelIds.set(replacement, labelId(previous))
   return replacement
@@ -419,6 +425,7 @@ export class BotDraftFileTransfer {
           check()
           attachment = imported[0]
           if (imported.length !== 1 || !attachment) throw new Error("附件未能保留，请重试。")
+          attachment = { ...attachment, attachmentId: labelId(file) }
           this.retained.set(file, attachment)
           state.phase = "ready"
         } catch (error) {

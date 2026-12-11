@@ -1326,6 +1326,7 @@ function GroupComposer({
           {attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
         </button>
         <BotGroupMentionInput key={draftKey} layoutKey={draftKey} attachments={draft.attachments}
+          pendingAttachmentIds={jobs.rows.filter(row => row.state !== "ready").map(row => row.id)}
           updateAttachments={attachments => editDraft({ attachments })}
           pendingRemoved={id => { const row = jobs.controller.snapshot().find(item => item.id === id)
             if (row) jobs.remove(id)

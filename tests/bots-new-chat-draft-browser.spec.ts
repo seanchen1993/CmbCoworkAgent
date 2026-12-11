@@ -1182,8 +1182,13 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         }
       f.groups.push(group)
       f.snapshots.synthetic = { ...snapshot, groups: [group] }
+      f.groupStore.getState().edit(JSON.stringify(["synthetic", group.id]), {
+        text: "@甲 请看", mentions: [{ start: 0, end: 2, botId: group.memberIds[0], label: "甲" }]
+      })
     })
-    await draft.fill("Existing group draft with attachment")
+    await draft.fill("左右")
+    await draft.press("End")
+    await draft.press("ArrowLeft")
     await page.locator('input[type="file"]').setInputFiles({
       name: "existing.txt",
       mimeType: "text/plain",
@@ -1204,7 +1209,9 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
           sent: f.sent.length,
           member: f.imports[0].botId,
           bytes: f.imports[0].files[0].bytes,
-          target: [target.text, target.attachments.length]
+          target: [target.text, target.attachments.length, target.mentions[0]?.botId],
+          parts: JSON.parse(localStorage.getItem('bot-editor-v2:["synthetic","preexisting-group"]')!).parts
+            .map((part: { type: string; text?: string }) => part.type === "text" ? part.text : "[file]")
         }
       }),
       {
@@ -1214,9 +1221,38 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         sent: 0,
         member: "synthetic-bot-synthetic",
         bytes: Array.from(Buffer.from("existing group bytes")),
-        target: ["Existing group draft with attachment", 1]
+        target: ["@甲 请看\n\n左右", 1, "synthetic-bot-synthetic"],
+        parts: ["@甲 请看\n\n左右", "[file]"]
       }
     )
+    await resetFixture()
+    await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
+    await page.locator('[data-fixture-host="local"]').waitFor()
+    await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+    await page.keyboard.press("Control+Shift+N")
+    await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      f.rejectFileHandoff()
+      const group = { id: "local-mentioned", hostId: "local", name: "Local mentioned", memberIds: ["synthetic-bot-local"],
+        version: 1, createdAt: 1, updatedAt: 1 }
+      f.groups.push(group)
+      f.snapshots.local = { ...f.snapshots.local, groups: [group] }
+      f.groupStore.getState().edit(JSON.stringify(["local", group.id]), { text: "@甲 请看",
+        mentions: [{ start: 0, end: 2, botId: group.memberIds[0], label: "甲" }] })
+      Reflect.get(window, "api").file.acceptJobs = async () => {}
+    })
+    await draft.fill("左右")
+    await draft.press("End")
+    await draft.press("ArrowLeft")
+    await page.locator('input[type="file"]').setInputFiles({ name: "inside.txt", mimeType: "text/plain", buffer: Buffer.from("x") })
+    await recipients.fill("Local mentioned")
+    await page.getByRole("option", { name: "Local mentioned", exact: true }).click()
+    await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+    assert.deepEqual(await page.evaluate(() => {
+      const layout = JSON.parse(localStorage.getItem('bot-editor-v2:["local","local-mentioned"]')!)
+      return [layout.mentions[0].botId, ...layout.parts.map((part: { type: string; text?: string }) =>
+        part.type === "text" ? part.text : "[file]")]
+    }), ["synthetic-bot-local", "@甲 请看\n\n左", "[file]", "右"])
     await resetFixture()
     await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
     await page.locator('[data-fixture-host="local"]').waitFor()

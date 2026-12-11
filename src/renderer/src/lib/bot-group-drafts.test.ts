@@ -1,4 +1,6 @@
 import { insertGroupMention } from "./bot-group-mentions"
+import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
+import { groupEditorContent } from "./bot-editor-document"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotClient, BotGroup } from "../../../shared/bots/contracts"
 import { groupDraftKey, sendGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
@@ -629,8 +631,12 @@ describe("Bot group composer lifecycle", () => {
     const first = sendGroupDraft(client, group)
     useBotGroupDrafts.getState().edit(key, { text: "" })
     useBotGroupDrafts.getState().edit(key, { text: "Review" })
+    const layout = { doc: groupEditorContent("Review", []), parts: [{ type: "text" as const, text: "Review" }],
+      text: "Review", mentions: [], from: 2, to: 2 }
+    saveBotEditorLayout(key, layout)
     finish()
     await first
+    expect(loadBotEditorLayout(key, "Review")).toMatchObject({ from: 2 })
     expect(useBotGroupDrafts.getState().drafts[key].text).toBe("Review")
     const second = sendGroupDraft(client, group)
     const remoteKey = groupDraftKey("remote", group.id)
@@ -640,5 +646,6 @@ describe("Bot group composer lifecycle", () => {
     await second
     expect(useBotGroupDrafts.getState().drafts[key]).toBeUndefined()
     expect(useBotGroupDrafts.getState().drafts[remoteKey].text).toBe("Remote draft")
+    expect(loadBotEditorLayout(key, "Review")).toBeUndefined()
   })
 })

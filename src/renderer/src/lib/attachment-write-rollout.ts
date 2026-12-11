@@ -11,4 +11,5 @@ export function attachmentV2WriteEnabled(entry: AttachmentWriteEntry): boolean {
 export function legacyLiteralAttachmentError(text: string): string | undefined {
   if (!userAttachmentSpans(text).next().done)
     return "当前入口使用旧版附件格式，无法按原文发送含附件标记的正文。草稿已保留。"
+  return undefined
 }

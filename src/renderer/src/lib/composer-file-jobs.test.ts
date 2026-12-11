@@ -119,6 +119,32 @@ describe("ordered composer file jobs", () => {
     expect(jobs.snapshot()[0]).toMatchObject({ id, state: "ready", attempt: 2 })
   })
 
+  it("keeps a moved job's identity and attempt across reselection and a stale rejection", async () => {
+    const { jobs, api, files } = fixture()
+    const oldRun = deferred<Awaited<ReturnType<typeof api.runJob>>>()
+    const ack = deferred<void>()
+    api.runJob.mockRejectedValueOnce(new Error("first failure")).mockReturnValueOnce(oldRun.promise)
+    api.acceptJob.mockReturnValueOnce(ack.promise)
+    await jobs.add([upload("before.txt")])
+    const id = jobs.snapshot()[0].id
+    const retry = jobs.retry(id)
+    await vi.waitFor(() => expect(api.runJob).toHaveBeenCalledTimes(2))
+    const pending = jobs.snapshot()[0]
+    jobs.remove(id)
+    jobs.restoreUnready(id, pending.filename, pending.attempt)
+    expect(jobs.snapshot()[0]).toMatchObject({ id, attempt: 2, state: "failed" })
+    expect(jobs.hasUnresolved()).toBe(true)
+    const replacement = jobs.reselect(id, upload("after.txt"))
+    await vi.waitFor(() => expect(jobs.snapshot()[0]).toMatchObject({ id, attempt: 3, state: "saving" }))
+    oldRun.reject(new Error("late previous failure"))
+    await retry
+    expect(files().map(file => file.filename)).toEqual(["after.txt"])
+    ack.resolve()
+    await replacement
+    expect(jobs.snapshot()[0]).toMatchObject({ id, attempt: 3, state: "ready" })
+    expect(jobs.hasUnresolved()).toBe(false)
+  })
+
   it("waits for a stale reservation and its cancellation only for the retried row", async () => {
     const { jobs, api, files } = fixture()
     const held = deferred<FileJobTicket[]>()

@@ -8,6 +8,7 @@ import { Plugin, TextSelection } from "@tiptap/pm/state"
 import type { EditorView } from "@tiptap/pm/view"
 import { Slice, type Node as EditorNode } from "@tiptap/pm/model"
 import { groupEditorContent, mentionEditorDraft } from "./bot-editor-document"
+import { pasteCharacterCount } from "./inline-composer"
 export { botEditorParts, groupEditorContent, privateEditorContent, privateEditorDraft, groupEditorDraft } from "./bot-editor-document"
 
 /** Insert the text part through the editor's normal parser; consume a file gesture only once. */
@@ -203,7 +204,7 @@ const PastedTextNode = Node.create({
   parseHTML: () => [],
   renderText: ({ node }) => String(node.attrs.text),
   renderHTML: ({ node }) => ["details", { class: "bot-pasted-text", contenteditable: "false" },
-    ["summary", {}, `粘贴的文本（${String(node.attrs.text).length} 字）`], ["pre", {}, String(node.attrs.text)]]
+    ["summary", {}, `粘贴的文本（${pasteCharacterCount(String(node.attrs.text))} 字符）`], ["pre", {}, String(node.attrs.text)]]
 })
 
 export function groupEditorClipboardPlugin() {
@@ -213,7 +214,7 @@ export function groupEditorClipboardPlugin() {
         // PM's default parser collapses consecutive newlines. Keep the prompt's
         // exact paragraphs, then use native paste selection/history semantics.
         const normalized = text.replace(/\r\n?/g, "\n")
-        if (normalized.length >= 1000 && context.doc.type.schema.nodes.pastedText) {
+        if (pasteCharacterCount(normalized) > 1000 && context.doc.type.schema.nodes.pastedText) {
           const atom = context.doc.type.schema.nodeFromJSON({ type: "doc", content: [
             { type: "paragraph", content: [{ type: "pastedText", attrs: { text: normalized } }] }
           ] })

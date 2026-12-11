@@ -83,7 +83,7 @@ import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
-import { botSubmissionParts, transferBotEditorLayout } from "@/lib/bot-editor-layout"
+import { botSubmissionParts, clearBotEditorLayout, transferBotEditorLayout } from "@/lib/bot-editor-layout"
 import { BotStorefrontIcon } from "./BotStorefrontIcon"
 import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../shared/bots/contracts"
 import type {
@@ -1182,22 +1182,24 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         ? text
         : current?.text.trim() && text.trim()
           ? `${current.text}\n\n${text}`
-          : current?.text || text,
+          : text.trim() ? text : current?.text || text,
       attachments: replacePrepared ? attachments : [...(current?.attachments ?? []), ...attachments]
     }
     const handoff = newChatTransfer.current.beginHandoff(files, {
       sourceText: text, previousText: current?.text ?? "", stagedText: staged.text,
       ...(replacePrepared && current?.attachments.length ? { replaced: current.attachments } : {})
     })
-    transferBotEditorLayout("new:" + client.hostId, key, text, replacePrepared ? "" : current?.text ?? "", staged.text, attachments,
-      replacePrepared ? [] : current?.attachments ?? [])
-    useBotGroupDrafts.getState().edit(key, staged)
-    const storageError = useBotGroupDrafts.getState().drafts[key]?.storageError
+    let rollbackLayout: (() => void) | undefined
     try {
+      rollbackLayout = transferBotEditorLayout("new:" + client.hostId, key, text, replacePrepared ? "" : current?.text ?? "",
+        staged.text, attachments, replacePrepared ? [] : current?.attachments ?? [], replacePrepared ? [] : current?.mentions)
+      useBotGroupDrafts.getState().edit(key, staged)
+      const storageError = useBotGroupDrafts.getState().drafts[key]?.storageError
       if (storageError) throw new Error(storageError)
       await newChatTransfer.current.accept(handoff)
     } catch (error) {
       if (handoff && error instanceof NewChatHandoffPendingError) { setColdHandoff(handoff); throw error }
+      rollbackLayout?.()
       const latest = useBotGroupDrafts.getState().drafts[key]
       if (latest) useBotGroupDrafts.getState().edit(key, rollbackNewChatHandoff(
         { text: current?.text ?? "", attachments: current?.attachments ?? [] }, staged, latest, attachments))
@@ -1208,9 +1210,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   }
   function consumeTransferredText(record: NewChatHandoff) {
     const text = record.edit?.sourceText
-    if (!text) return
     const source = useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft
-    if (source.text.startsWith(text)) editNewChatDraft(source.text.slice(text.length))
+    if (text !== undefined && !source.files.length && source.text === text)
+      clearBotEditorLayout("new:" + client.hostId)
+    if (text && source.text.startsWith(text)) editNewChatDraft(source.text.slice(text.length))
   }
   function consumeNewChatFiles(files: NewChatFile[], handoff?: NewChatHandoff) {
     if (!files.length) return
@@ -1222,6 +1225,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     }
   }
   const clearNewChatDraft = () => {
+    clearBotEditorLayout("new:" + client.hostId)
     editNewChatDraft("")
     editNewChatFiles([])
     newChatTransfer.current.clear()
@@ -1430,7 +1434,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           ).send(draft)
           if (attempt !== newChatAttempt.current) return
         } else {
-          const { draftInput, draftAttachments } = threadContext.getThreadState(bot.threadId)
+          const { draftInput, draftAttachments, draftBotMentions } = threadContext.getThreadState(bot.threadId)
           const staged = {
             text: text.trim() ? (draftInput.trim() ? `${draftInput}\n\n${text}` : text) : draftInput,
             attachments: [...draftAttachments, ...attachments]
@@ -1438,21 +1442,18 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const handoff = newChatTransfer.current.beginHandoff(selectedFiles, {
             sourceText: text, previousText: draftInput, stagedText: staged.text
           }, bot.threadId)
-          transferBotEditorLayout("new:" + client.hostId, "private:" + bot.threadId, text, draftInput, staged.text,
-            attachments, draftAttachments)
-          if (text.trim()) actions.setDraftInput(staged.text)
-          if (attachments.length) actions.setDraftAttachments(staged.attachments)
-          const saveError = saveBotConversationDraft(
-            threadContext,
-            client.hostId,
-            bot.id,
-            bot.threadId
-          )
+          let rollbackLayout: (() => void) | undefined
           try {
+            rollbackLayout = transferBotEditorLayout("new:" + client.hostId, "private:" + bot.threadId, text,
+              draftInput, staged.text, attachments, draftAttachments, draftBotMentions)
+            if (text.trim()) actions.setDraftInput(staged.text)
+            if (attachments.length) actions.setDraftAttachments(staged.attachments)
+            const saveError = saveBotConversationDraft(threadContext, client.hostId, bot.id, bot.threadId)
             if (saveError) throw new Error(saveError)
             await newChatTransfer.current.accept(handoff)
           } catch (cause) {
             if (handoff && cause instanceof NewChatHandoffPendingError) { setColdHandoff(handoff); throw cause }
+            rollbackLayout?.()
             const latest = threadContext.getThreadState(bot.threadId)
             const rolledBack = rollbackNewChatHandoff(
               { text: draftInput, attachments: draftAttachments }, staged,

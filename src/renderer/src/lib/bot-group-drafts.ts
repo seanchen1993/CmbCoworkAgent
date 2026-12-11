@@ -1,7 +1,7 @@
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
-import { botSubmissionParts } from "./bot-editor-layout"
+import { botSubmissionParts, clearBotEditorLayout } from "./bot-editor-layout"
 import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
@@ -297,6 +297,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     const current = state.drafts[key]
     // A deleted group must not be resurrected by a late response.
     if (!current || current.request?.id !== request.id) return state
+    if (!error && current.revision === request.revision) clearBotEditorLayout(key)
     return {
       drafts: {
         ...state.drafts,

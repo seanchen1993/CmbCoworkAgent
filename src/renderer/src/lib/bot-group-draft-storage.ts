@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
+import { pruneBotEditorLayouts } from "./bot-editor-layout"
 import {
   FILE_JOB_DRAFT_PREFIX,
   botDraftContentSchema,
@@ -84,6 +85,7 @@ export function loadGroupDraft(key: string): { draft?: SavedGroupDraft; error?: 
 }
 
 export function pruneSavedGroupDrafts(hostId: string, groupIds: readonly string[]): void {
+  pruneBotEditorLayouts(hostId, groupIds)
   pruneBotDraftRecords(prefix, hostId, groupIds)
   pruneBotDraftRecords(FILE_JOB_DRAFT_PREFIX + "bot-group:", hostId, groupIds)
 }

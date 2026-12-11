@@ -678,7 +678,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const routing = submit.body.statements.slice(0, parentStart).map(statement => statement.getText(source))
   const evaluate = new Function(...Object.keys(bindings), `
     ${predicates.join("\n")}
-    return { sideEntryAvailable, isBtwInput, slashMode: slash.mode, mentionPickerDisabled: atFileMentions.disabled, submit: async (e, defaultText = "") => {
+    return { v2WriteEnabled, sideEntryAvailable, isBtwInput, slashMode: slash.mode, mentionPickerDisabled: atFileMentions.disabled, submit: async (e, defaultText = "") => {
       ${routing.join("\n")}
       return "parent";
     } };
@@ -722,6 +722,7 @@ function bindSideReceipt() {
   const setError = vi.fn()
   const bindings = {
     input,
+    surface: "btw",
     sideComposer: true,
     inlineEnabled: false,
     compactEnabled: false,
@@ -944,6 +945,18 @@ describe("Chat composer rendered decision guards", () => {
     expect(await submit({ preventDefault: vi.fn() })).toBe("parent")
     expect(openSideQuestion).not.toHaveBeenCalled()
     expect(error).not.toHaveBeenCalled()
+  })
+
+  it("uses the project and feature rollout keys for the board's actual chat surfaces", () => {
+    const board = readFileSync(resolve("src/renderer/src/components/harness-board/HarnessBoardView.tsx"), "utf8")
+    const surfaces = /chatSurface=\{featureSlug \? "([^"]+)" : "([^"]+)"\}/.exec(board)
+    expect(surfaces).toBeTruthy()
+    const [, featureSurface, projectSurface] = surfaces!
+    for (const [entry, surface, other] of [["feature", featureSurface, projectSurface], ["project", projectSurface, featureSurface]]) {
+      const enabled = (key: string) => key !== entry
+      expect(bindSideSubmit({ surface, attachmentV2WriteEnabled: enabled }).v2WriteEnabled).toBe(false)
+      expect(bindSideSubmit({ surface: other, attachmentV2WriteEnabled: enabled }).v2WriteEnabled).toBe(true)
+    }
   })
 
   it.each([{ desktopBtw: false }, { hasPendingFilePayload: true }])(

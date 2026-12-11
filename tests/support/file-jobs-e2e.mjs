@@ -192,11 +192,45 @@ async function verifyPendingDraftReload(page, threadId, title, project = false) 
   await chart.getByRole("button", { name: "取消读取 " + name }).waitFor()
   await editor.press("End")
   await page.keyboard.insertText(question)
+  const job = () => page.evaluate(id => {
+    const key = Object.keys(localStorage).find(key => key.startsWith("attachment-jobs:v1:") && key.includes(JSON.stringify(id)))
+    return key && JSON.parse(localStorage.getItem(key))[0]
+  }, threadId)
+  const original = await job()
+  assert.ok(original?.id)
+  const move = async toEnd => {
+    const clipboard = await editor.evaluateHandle(el => {
+      const label = "[附件 1]", start = el.value.indexOf(label)
+      if (start < 0) throw Error("Missing inline attachment")
+      el.setSelectionRange(start, start + label.length)
+      const data = new DataTransfer()
+      el.dispatchEvent(new ClipboardEvent("cut", { clipboardData: data, bubbles: true, cancelable: true }))
+      return data
+    })
+    try {
+      await chart.getByTitle(name, { exact: true }).waitFor({ state: "detached" })
+      assert.equal(await editor.inputValue(), question)
+      await editor.evaluate((el, { data, toEnd }) => {
+        const pos = toEnd ? el.value.length : 0
+        el.setSelectionRange(pos, pos)
+        el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+      }, { data: clipboard, toEnd })
+    } finally { await clipboard.dispose() }
+    await chart.getByRole("button", { name: "重新选择 " + name }).waitFor()
+    assert.equal(await editor.inputValue(), toEnd ? question + "[附件 1]" : "[附件 1]" + question)
+    const restored = await job()
+    assert.equal(restored.id, original.id)
+    assert.equal(restored.attempt, original.attempt)
+    assert.equal(restored.state, "failed")
+    assert.equal(await chart.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true)
+  }
+  await move(true)
   await page.reload({ waitUntil: "domcontentloaded" })
   if (project) await page.getByRole("tab", { name: "项目模式" }).click()
   await page.getByText(title, { exact: true }).first().click()
   await chart.getByRole("button", { name: "重新选择 " + name }).waitFor()
-  assert.equal(await editor.inputValue(), "[附件 1]" + question)
+  assert.equal(await editor.inputValue(), question + "[附件 1]")
+  await move(false)
   assert.equal(await chart.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true)
   await chart.getByRole("button", { name: "移除附件 " + name, exact: true }).click()
   assert.equal(await editor.inputValue(), question)

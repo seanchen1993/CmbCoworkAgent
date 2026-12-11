@@ -1,5 +1,6 @@
 import type { JSONContent } from "@tiptap/core"
-import { botEditorParts, groupEditorContent } from "./bot-editor-document"
+import { botEditorParts, mentionEditorContent, mentionEditorDraft } from "./bot-editor-document"
+import type { BotGroupMention, BotMessageMention } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import { replaceSubmissionText, resolveSubmissionParts } from "./ordered-submission"
@@ -14,12 +15,41 @@ interface BotEditorLayout {
 }
 
 const unsaved = new Map<string, BotEditorLayout>()
+const resetListeners = new Map<string, Set<() => void>>()
+
+export function observeBotLayoutReset(key: string, callback: () => void) {
+  const listeners = resetListeners.get(key) ?? new Set<() => void>()
+  listeners.add(callback)
+  resetListeners.set(key, listeners)
+  return () => {
+    listeners.delete(callback)
+    if (!listeners.size) resetListeners.delete(key)
+  }
+}
+
+export function clearBotEditorLayout(key: string) {
+  unsaved.delete(key)
+  try { globalThis.localStorage?.removeItem("bot-editor-v2:" + key) } catch { /* storage unavailable */ }
+  for (const callback of resetListeners.get(key) ?? []) callback()
+}
+
+export function pruneBotEditorLayouts(hostId: string, groupIds: readonly string[]) {
+  const prefix = JSON.stringify([hostId]).slice(0, -1) + ","
+  const keep = new Set(groupIds.map(id => JSON.stringify([hostId, id])))
+  const keys = new Set([...unsaved.keys(), ...resetListeners.keys()])
+  const storage = globalThis.localStorage
+  for (let i = 0; i < (storage?.length ?? 0); i++) {
+    const key = storage.key(i)
+    if (key?.startsWith("bot-editor-v2:" + prefix)) keys.add(key.slice("bot-editor-v2:".length))
+  }
+  for (const key of keys) if (key.startsWith(prefix) && !keep.has(key)) clearBotEditorLayout(key)
+}
 
 export function saveBotEditorLayout(key: string | undefined, layout: BotEditorLayout) {
   if (!key) return
   const storageKey = "bot-editor-v2:" + key
   try {
-    if (layout.parts.some(p => p.type === "attachment") || JSON.stringify(layout.doc).includes('"type":"pastedText"'))
+    if (layout.text || layout.parts.some(p => p.type === "attachment"))
       localStorage.setItem(storageKey, JSON.stringify(layout))
     else localStorage.removeItem(storageKey)
     unsaved.delete(key)
@@ -34,8 +64,9 @@ export function loadBotEditorLayout(key: string | undefined, text: string, menti
   if (!key) return
   try {
     const layout = unsaved.get(key) ?? JSON.parse(localStorage.getItem("bot-editor-v2:" + key) ?? "null") as BotEditorLayout | null
+    const mentionFields = ["start", "end", "label", "botId", "kind", "groupId", "groupSource"]
     if (layout?.text === text && Array.isArray(layout.parts) && layout.doc?.type === "doc" &&
-        (!mentions || JSON.stringify(layout.mentions) === JSON.stringify(mentions))) return layout
+        (!mentions || JSON.stringify(layout.mentions, mentionFields) === JSON.stringify(mentions, mentionFields))) return layout
   } catch { /* Read legacy plain drafts when local storage is unavailable. */ }
   return undefined
 }
@@ -46,11 +77,13 @@ export function botAttachmentLabels(files: readonly FileAttachment[]) {
 
 /** Move selection positions together with the exact files accepted by the destination. */
 export function transferBotEditorLayout(sourceKey: string, targetKey: string, sourceText: string, previousText: string,
-  finalText: string, files: readonly FileAttachment[], previousFiles: readonly FileAttachment[]) {
+  finalText: string, files: readonly FileAttachment[], previousFiles: readonly FileAttachment[],
+  previousMentions: (BotGroupMention | BotMessageMention)[] = []) {
   if (!files.length || files.some(file => !file.attachmentId)) return
-  const read = (key: string, text: string, selected: readonly FileAttachment[]) => {
-    const saved = loadBotEditorLayout(key, text)
-    const doc = structuredClone(saved?.doc ?? groupEditorContent(text, []))
+  const original = loadBotEditorLayout(targetKey, previousText, previousMentions)
+  const read = (saved: BotEditorLayout | undefined, text: string, selected: readonly FileAttachment[],
+    mentions: (BotGroupMention | BotMessageMention)[]) => {
+    const doc = structuredClone(saved?.doc ?? mentionEditorContent(text, mentions))
     const ids = new Set(selected.map(file => file.attachmentId))
     for (const paragraph of doc.content ?? []) paragraph.content = paragraph.content?.filter(node =>
       node.type !== "botAttachment" || ids.delete(node.attrs?.attachmentId))
@@ -58,25 +91,41 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
       const paragraph = doc.content!.at(-1)!
       ;(paragraph.content ??= []).push({ type: "botAttachment", attrs: { attachmentId: file.attachmentId, label: file.filename } })
     }
-    return { doc, mentions: saved?.mentions ?? [] }
+    return doc
   }
-  const source = read(sourceKey, sourceText, files)
-  const prior = read(targetKey, previousText, previousFiles)
-  const paragraphs = prior.doc.content!
-  const added = source.doc.content!
+  const source = read(loadBotEditorLayout(sourceKey, sourceText), sourceText, files, [])
+  const prior = read(original, previousText, previousFiles, previousMentions)
+  const paragraphs = prior.content!
+  const added = source.content!
+  // A file-only handoff can omit whitespace while keeping every selected atom.
+  const anchors = (nodes: JSONContent[]) => nodes.flatMap(node => node.content ?? []).filter(node => node.type === "botAttachment")
   if (previousText && sourceText && finalText === previousText + "\n\n" + sourceText)
     paragraphs.push({ type: "paragraph" }, ...added)
-  else if (finalText === sourceText && !previousFiles.length) paragraphs.splice(0, paragraphs.length, ...added)
+  else if (finalText === previousText && !sourceText.trim()) {
+    const last = paragraphs.at(-1)!
+    ;(last.content ??= []).push(...anchors(added))
+  } else if (finalText === sourceText && !previousText.trim()) {
+    const kept = anchors(paragraphs)
+    paragraphs.splice(0, paragraphs.length, ...added)
+    ;(paragraphs[0].content ??= []).unshift(...kept)
+  }
   else {
     const paragraph = paragraphs.at(-1)!
     ;(paragraph.content ??= []).push(...(added[0]?.content ?? []))
     paragraphs.push(...added.slice(1))
   }
-  const parts = botEditorParts(prior.doc)
+  const parts = botEditorParts(prior)
   if (parts.map(p => p.type === "text" ? p.text : "").join("") !== finalText)
     throw new Error("草稿位置已变化，请重新选择目标。")
-  const error = saveBotEditorLayout(targetKey, { doc: prior.doc, parts, text: finalText, mentions: prior.mentions, from: 1, to: 1 })
-  if (error) throw new Error(error)
+  const layout = { doc: prior, parts, text: finalText, mentions: mentionEditorDraft(prior).mentions, from: 1, to: 1 }
+  const error = saveBotEditorLayout(targetKey, layout)
+  const rollback = () => {
+    if (JSON.stringify(loadBotEditorLayout(targetKey, finalText)) !== JSON.stringify(layout)) return
+    if (original) saveBotEditorLayout(targetKey, original)
+    else clearBotEditorLayout(targetKey)
+  }
+  if (error) { rollback(); throw new Error(error) }
+  return rollback
 }
 
 export function botSubmissionParts(key: string, text: string, files: readonly FileAttachment[], raw = text,
