@@ -224,6 +224,53 @@ describe("shell command telemetry profiles", () => {
   })
 
   it.each([
+    "true 2>nul",
+    "true &>>nul",
+    "true >|nul",
+    "2>nul true",
+    "2>nul",
+    "<>nul",
+    "A=x >nul",
+    "true >&nul",
+    "true 1>&nul",
+    "cd . 2>nul"
+  ])("records literal POSIX file redirections, including leading ones: %s", async (command) => {
+    for (const cwd of ["/workspace", "C:\\workspace"]) {
+      const profile = await profileShellCommand(command, cwd, "posix")
+      expect(profile.canWrite).toBe(true)
+      expect(profile.namedPaths).toEqual([cwd + (cwd.startsWith("/") ? "/" : "\\") + "nul"])
+    }
+  })
+
+  it("interprets a null sink only in its shell's redirection context", async () => {
+    const cwd = "C:\\workspace"
+    for (const [syntax, command] of [
+      ["cmd", 'echo ok >"NuL"'],
+      ["posix", '>/dev/null echo ok 2>&1'],
+      ["posix", "2>&-"],
+      ["posix", "true 2>&nul"],
+      ["powershell", "echo ok > $null"]
+    ] as const) {
+      const profile = await profileShellCommand(command, cwd, syntax)
+      expect(profile.canWrite).toBe(false)
+      expect(profile.namedPaths).toEqual([])
+    }
+    expect((await profileShellCommand("echo x >/dev/NULL", "/w", "posix")).namedPaths)
+      .toEqual(["/dev/NULL"])
+    expect((await profileShellCommand("true 2>nul >/dev/null", cwd, "posix")).namedPaths)
+      .toEqual([cwd + "\\nul"])
+    for (const command of [
+      "node -e \"require('fs').writeFileSync('nul','ok')\"",
+      "python -c \"open('nul','w').close()\""
+    ]) {
+      expect((await profileShellCommand(command, cwd, "cmd")).namedPaths).toEqual([cwd + "\\nul"])
+    }
+    expect(extractShellCommandReadPaths("cat <nul", cwd, "posix")).toEqual([cwd + "\\nul"])
+    expect(extractShellCommandReadPaths("type <nul", cwd, "cmd")).toEqual([])
+    expect(extractShellCommandReadPaths("cat </dev/null", "/w", "posix")).toEqual([])
+  })
+
+  it.each([
     ["printf x | tee a.ts", "model"],
     ["cat template.ts | tee a.ts", "transfer"],
     ["cat template.ts | head -5 | tee a.ts", "transfer"],

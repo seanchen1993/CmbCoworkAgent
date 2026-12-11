@@ -8,7 +8,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  Info,
   Loader2,
   Search
 } from "lucide-react"
@@ -30,8 +29,11 @@ import {
 } from "../efficiency-filter-styles"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { MetricHint } from "./MetricHint"
 import { ProjectMetricOverview } from "./ProjectMetricOverview"
+import { ProjectDateMetric } from "./ProjectDateMetric"
 import {
+  formatProjectWorkingDays as formatDays,
   isFutureProjectRange,
   PROJECT_CALENDAR_NOTE
 } from "../../../../../shared/project-metric-calendar"
@@ -96,42 +98,6 @@ function formatCompact(value: number | null): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`
   return String(Math.round(value))
-}
-
-function formatDays(value: number | null): string {
-  const metric = formatMetric(value)
-  return metric === "—" ? metric : `${metric} 工作日`
-}
-
-function formatSourceDateTime(value: string | null): string {
-  return value ? value.replace("T", " ").replace(/\.\d+$/, "") : "—"
-}
-
-function MetricHint({
-  label,
-  children
-}: {
-  label: string
-  children: React.ReactNode
-}): React.JSX.Element {
-  return (
-    <TooltipProvider delayDuration={150}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            className="shrink-0 text-muted-foreground hover:text-foreground"
-            aria-label={`查看${label}口径`}
-          >
-            <Info className="size-3.5" />
-          </button>
-        </TooltipTrigger>
-        <TooltipContent className="max-w-[360px] text-xs leading-relaxed">
-          {children}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
 }
 
 function summaryGroup(
@@ -662,43 +628,6 @@ function SortableProjectMetricTh({
         <Icon className={cn("size-3 shrink-0", active ? "opacity-100" : "opacity-40")} />
       </button>
     </th>
-  )
-}
-
-function ProjectDateMetric({
-  value,
-  label,
-  dates
-}: {
-  value: number | null
-  label: string
-  dates: Array<{ label: string; value: string | null }>
-}): React.JSX.Element {
-  return (
-    <TooltipProvider delayDuration={150}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            aria-label={`查看${label}时间明细`}
-            className="cursor-help border-b border-dashed border-muted-foreground/40 tabular-nums hover:border-foreground/60 hover:text-foreground"
-          >
-            {formatDays(value)}
-          </button>
-        </TooltipTrigger>
-        <TooltipContent className="min-w-64 text-xs">
-          <div className="mb-1.5 font-medium text-foreground">{label}</div>
-          <dl className="space-y-1">
-            {dates.map((item) => (
-              <div key={item.label} className="flex items-center justify-between gap-5">
-                <dt className="text-muted-foreground">{item.label}</dt>
-                <dd className="font-mono tabular-nums">{formatSourceDateTime(item.value)}</dd>
-              </div>
-            ))}
-          </dl>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
   )
 }
 

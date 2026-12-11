@@ -1,8 +1,10 @@
 import type { BotTraceAttribution } from "../shared/bots/telemetry"
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -207,6 +209,8 @@ import type {
   HarnessRunArtifactGrantRefreshInput,
   HarnessRunArtifactGrantRefreshResult,
   HarnessRunArtifactRevealInput,
+  HarnessArchiveArtifactsInput,
+  HarnessArchiveArtifactsOptions,
   HarnessRunArtifactRevealResult,
   HarnessDeployUnitMapping,
   HarnessDeployUnitConfig,
@@ -247,6 +251,11 @@ import type {
   ProjectMetricTrendData,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
+import type {
+  FeatureDeliveryFilters,
+  FeatureDeliveryOrgOptions,
+  FeatureDeliveryPage
+} from "../shared/feature-delivery"
 import type {
   FeatureGateCheckOptions,
   FeatureGateCheckResult,
@@ -1424,11 +1433,11 @@ interface CustomAPI {
       defaultMaxOutputTokens: number
       minMaxOutputTokens: number
       maxMaxOutputTokens: number
-      defaultTemperature: number
+
       maxTemperature: number
-      defaultTopP: number
+
       maxTopP: number
-      defaultTopK: number
+
       minTopK: number
       maxTopK: number
     }>
@@ -1441,9 +1450,9 @@ interface CustomAPI {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1459,9 +1468,9 @@ interface CustomAPI {
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
-      temperature: number
-      topP: number
-      topK: number
+      temperature?: number
+      topP?: number
+      topK?: number
       interleavedThinking?: boolean
       enableThinking?: boolean
       enableThinkingEffort?: boolean
@@ -1480,9 +1489,9 @@ interface CustomAPI {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1652,15 +1661,7 @@ interface CustomAPI {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1675,6 +1676,7 @@ interface CustomAPI {
       error?: string
     }>
     listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope) => Promise<ManualCommitFiles>
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -1715,15 +1717,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1745,15 +1739,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }>
     addGitignoreEntry: (
@@ -1772,11 +1758,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -1790,7 +1772,7 @@ interface CustomAPI {
       changedFiles: number
     }>
     cancelGitPanelReads: (
-      family?: "panel" | "changed-summary" | "summary" | "workspace-probe"
+      family?: "panel" | "knowledge-panel" | "changed-summary" | "summary" | "workspace-probe"
     ) => Promise<void>
     isGit: (
       folderPath: string,
@@ -1828,12 +1810,8 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; approvalRequestId?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ) => Promise<{
-      success: boolean
-      error?: string
-      warning?: string
-    }>
+      options?: GitPanelCommitOptions
+    ) => Promise<GitPanelCommitResult>
     pushWorktree: (
       threadId: string,
       options?: GitPanelPushOptions
@@ -1857,7 +1835,7 @@ interface CustomAPI {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions
+      options?: GitPanelRejectOptions
     ) => Promise<{
       success: boolean
       revertedFileCount?: number
@@ -3093,6 +3071,17 @@ interface CustomAPI {
     projectMetricGroupOptions: (
       filters: ProjectMetricGroupOptions
     ) => Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }>
+    featureDeliveryOrgOptions: (
+      filters: FeatureDeliveryFilters
+    ) => Promise<{ success: boolean; data?: FeatureDeliveryOrgOptions; error?: string }>
+    featureDelivery: (
+      filters: FeatureDeliveryFilters,
+      page: number,
+      pageSize: number
+    ) => Promise<{ success: boolean; data?: FeatureDeliveryPage; error?: string }>
+    featureDeliveryExport: (
+      filters: FeatureDeliveryFilters
+    ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
       sapId?: string
@@ -3524,6 +3513,11 @@ interface CustomAPI {
     ) => Promise<Record<string, HarnessProjectDetailViewModel>>
     stopWatchRefs: (scopeKey?: string) => Promise<void>
     getRunDetail: (projectId: string, slug: string) => Promise<HarnessRunDetailViewModel>
+    getArchiveArtifactsOptions: (
+      projectId: string,
+      slug: string
+    ) => Promise<HarnessArchiveArtifactsOptions>
+    archiveArtifacts: (input: HarnessArchiveArtifactsInput) => Promise<{ writePath: string }>
     refreshRunArtifactGrant: (
       input: HarnessRunArtifactGrantRefreshInput
     ) => Promise<HarnessRunArtifactGrantRefreshResult>

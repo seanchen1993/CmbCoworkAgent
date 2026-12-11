@@ -18,7 +18,7 @@ import {
 } from "./storage"
 import { stripAnsiText } from "./sanitizer"
 import type { TaskMmdCompileModelInfo, TaskMmdToolEntry } from "./types"
-import { samplingFields } from "../../models/sampling-params"
+import { samplingFields, topKModelKwargs } from "../../models/sampling-params"
 
 const compileInFlight = new Set<string>()
 const MIN_FAILURE_BACKOFF_MS = 60_000
@@ -234,7 +234,8 @@ async function createCompileModel(threadId: string): Promise<ChatOpenAI | null> 
     apiKey: cfg.apiKey,
     ...getModelClientOptions(cfg, { sessionId: threadId }),
     maxTokens: Math.min(cfg.maxOutputTokens ?? 2000, 2000),
-    ...samplingFields(cfg.model, { temperature: 0 }),
+    ...samplingFields(cfg),
+    modelKwargs: topKModelKwargs(cfg.topK),
     maxRetries: 0
   })
 }

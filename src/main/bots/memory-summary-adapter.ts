@@ -127,8 +127,8 @@ export function createBotMemoryMaintainer(
       maxTokens: config.maxOutputTokens,
       maxRetries: 0,
       timeout: 30_000,
-      ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-      modelKwargs: { ...topKModelKwargs(config.model, config.topK) }
+      ...samplingFields(config),
+      modelKwargs: topKModelKwargs(config.topK)
     })
     let proposed: readonly MemoryOperation[] = []
     await summarizeAndSave({

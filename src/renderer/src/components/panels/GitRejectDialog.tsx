@@ -3,13 +3,14 @@ import { AlertTriangle, ChevronDown, ChevronRight, FileText, Folder, Loader2, Un
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
+import { getGitPanelChangePresentation } from "@/lib/git-panel-change-presentation"
+import { GitPanelChangeBadge } from "./GitPanelChangeBadge"
+import {
+  getGitPanelFileOperationPaths,
+  type GitPanelFileSummary
+} from "../../../../shared/git-panel-change-metadata"
 
-type GitPanelFileStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-
-export interface GitRejectFile {
-  path: string
-  previousPath?: string
-  status?: GitPanelFileStatus
+export interface GitRejectFile extends GitPanelFileSummary {
   additions: number
   deletions: number
 }
@@ -36,46 +37,6 @@ function getPathBaseName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/")
   const index = normalized.lastIndexOf("/")
   return index >= 0 ? normalized.slice(index + 1) : normalized
-}
-
-function getStatusLabel(
-  status?: GitPanelFileStatus,
-  filePath?: string,
-  previousPath?: string
-): string {
-  switch (status) {
-    case "added":
-    case "untracked":
-      return "新增"
-    case "deleted":
-      return "删除"
-    case "renamed":
-      return getPathParentDir(filePath || "") === getPathParentDir(previousPath || "")
-        ? "改名"
-        : "移动"
-    case "copied":
-      return "复制"
-    case "modified":
-    default:
-      return "修改"
-  }
-}
-
-function getStatusClassName(status?: GitPanelFileStatus): string {
-  switch (status) {
-    case "added":
-    case "untracked":
-      return "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-    case "deleted":
-      return "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-    case "renamed":
-      return "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300"
-    case "copied":
-      return "border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
-    case "modified":
-    default:
-      return "border-border bg-background text-muted-foreground"
-  }
 }
 
 export function GitRejectDialog({
@@ -158,9 +119,7 @@ export function GitRejectDialog({
     { additions: 0, deletions: 0 }
   )
   const allSelected = files.length > 0 && selectedPaths.size === files.length
-  const submissionPaths = selectedFiles.flatMap((file) =>
-    file.previousPath ? [file.previousPath, file.path] : [file.path]
-  )
+  const submissionPaths = selectedFiles.flatMap(getGitPanelFileOperationPaths)
   const noSelection = selectedFiles.length === 0
   const hasOmittedFiles = omittedFileCount > 0
 
@@ -338,14 +297,7 @@ export function GitRejectDialog({
                           <span className="relative z-10 flex size-5 shrink-0 items-center justify-center rounded border border-border bg-background">
                             <FileText className="size-3 text-muted-foreground" />
                           </span>
-                          <span
-                            className={cn(
-                              "shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none",
-                              getStatusClassName(file.status)
-                            )}
-                          >
-                            {getStatusLabel(file.status, file.path, file.previousPath)}
-                          </span>
+                          <GitPanelChangeBadge change={getGitPanelChangePresentation(file)} />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate font-mono text-foreground" title={file.path}>
                               {getPathBaseName(file.path)}

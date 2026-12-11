@@ -67,6 +67,7 @@ Accept: application/json
     "items": [
       {
         "idKey": "kb-payment-main",
+        "knowledgeType": 0,
         "name": "支付研发知识库",
         "description": "支付业务知识",
         "repoUrl": "https://git.example.com/payment-knowledge.git",
@@ -95,6 +96,7 @@ Accept: application/json
 | repoUrl | repo_url | string，非空，最多 2048 字符，合法远程 Git URL |
 | sshUrl | ssh_url | string 或 null，最多 2048 字符；未配置时返回 null |
 | gitRef | git_ref | string，合法 Git 分支，最多 255 字符；空配置统一返回 main |
+| knowledgeType | knowledge_type | int，`0` 为代码知识库，`1` 为产物归档知识库，默认 `0` |
 | ownerName | owner_name | string，最多 64 字符 |
 | ownerId | owner_id | string，最多 32 字符 |
 | customConfig | custom_config | string，最多 2048 字符，按文本透传，不改成对象 |
@@ -178,6 +180,7 @@ description VARCHAR(300)  NOT NULL COMMENT '知识库描述',
 repo_url VARCHAR(2048) NOT NULL COMMENT 'Git地址',
 ssh_url VARCHAR(2048) NULL COMMENT 'SSH地址',
 git_ref VARCHAR(255) NOT NULL DEFAULT 'main' COMMENT '指定分支',
+knowledge_type TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '0 代码知识库，1 产物归档知识库',
 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'GMT+8',
 updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'GMT+8',
 owner_name varchar(64) NOT NULL COMMENT '发布人姓名',

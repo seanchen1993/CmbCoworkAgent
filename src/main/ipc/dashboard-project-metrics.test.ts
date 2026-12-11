@@ -1741,6 +1741,66 @@ describe("五Sheet指标追溯", () => {
       )?.["结果"]
     ).toBe(25)
   })
+  it("同组多条实施记录跨页时，组织效能导出和项目明细读取完整的特性信息", async () => {
+    const { deps } = fixture()
+    const earlier = { featureCode: "F1", featureName: "原特性名称", syncedAt: "2026-10-10 09:00:00" }
+    const implementations = [
+      ...Array.from({ length: 499 }, (_, index) => ({
+        ...earlier,
+        featureDevGroupCode: `G${String(index).padStart(3, "0")}`,
+        prjCode: null
+      })),
+      { ...earlier, featureDevGroupCode: "G499", prjCode: "P1" },
+      {
+        ...earlier,
+        featureDevGroupCode: "G499",
+        prjCode: "P2",
+        featureName: "更新后的特性名称",
+        approvedDate: "2026-10-09 17:29:27",
+        syncedAt: "2026-10-11 09:00:00"
+      },
+      { ...earlier, featureDevGroupCode: "G499", prjCode: null }
+    ]
+    const queryFeatures = vi.fn(async (body: Doc) => {
+      const sortFields = (body.sort as Doc[]).map((entry) => Object.keys(entry)[0])
+      const hits = implementations.map((row) => ({
+        _source: row,
+        sort: sortFields.map((field) => row[field as keyof typeof row])
+      }))
+      const after = body.search_after as (string | null)[] | undefined
+      const start = after
+        ? hits.findLastIndex((hit) => hit.sort.every((value, index) => value === after[index])) + 1
+        : 0
+      return {
+        hits: {
+          total: { value: hits.length, relation: "eq" },
+          hits: hits.slice(start, start + Number(body.size))
+        }
+      }
+    })
+    const withPagedFeatures = {
+      ...deps,
+      query: (index: string, body: Doc) =>
+        index === "features" ? queryFeatures(body) : deps.query(index, body)
+    }
+
+    const data = await fetchProjectMetricIndicatorExport(october, withPagedFeatures)
+    expect(queryFeatures.mock.calls[1][0].search_after).toEqual(["F1", "G499", "P1"])
+    expect(data.evidence.features).toMatchObject([
+      { featureCode: "F1", featureName: "更新后的特性名称", approvedDate: "2026-10-09 17:29:27" }
+    ])
+    const workbook = XLSX.read(
+      await buildDashboardExcelBuffer(projectMetricIndicatorSheets(data, october)),
+      { type: "buffer" }
+    )
+    expect(workbookTable(workbook, "特性依据", "统计层级").rows).toEqual(
+      expect.arrayContaining([expect.objectContaining({ 特性名称: "更新后的特性名称" })])
+    )
+    const details = await fetchProjectMetricProjects(october, {}, withPagedFeatures)
+    expect(details.items[0].features).toEqual([
+      { featureCode: "F1", featureName: "更新后的特性名称" }
+    ])
+  })
   it("仅有周期代码的项目保留在代码依据，审批日期仍使用项目事实，未填报不补零", async () => {
     const { deps } = fixture({
       snapshots: [harness("P1"), harness("OLD")],

@@ -1,7 +1,9 @@
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -252,6 +254,8 @@ import type {
   HarnessRunArtifactGrantRefreshInput,
   HarnessRunArtifactGrantRefreshResult,
   HarnessRunArtifactRevealInput,
+  HarnessArchiveArtifactsInput,
+  HarnessArchiveArtifactsOptions,
   HarnessRunArtifactRevealResult,
   HarnessDeployUnitMapping,
   HarnessDeployUnitConfig,
@@ -289,6 +293,11 @@ import type {
   ProjectMetricListOptions,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
+import type {
+  FeatureDeliveryFilters,
+  FeatureDeliveryOrgOptions,
+  FeatureDeliveryPage
+} from "../shared/feature-delivery"
 import type {
   HarnessBoardCatalogPageInput,
   HarnessBoardCatalogPageResult
@@ -1430,11 +1439,11 @@ const api = {
       defaultMaxOutputTokens: number
       minMaxOutputTokens: number
       maxMaxOutputTokens: number
-      defaultTemperature: number
+
       maxTemperature: number
-      defaultTopP: number
+
       maxTopP: number
-      defaultTopK: number
+
       minTopK: number
       maxTopK: number
     }> => {
@@ -1445,11 +1454,11 @@ const api = {
         defaultMaxOutputTokens: number
         minMaxOutputTokens: number
         maxMaxOutputTokens: number
-        defaultTemperature: number
+
         maxTemperature: number
-        defaultTopP: number
+
         maxTopP: number
-        defaultTopK: number
+
         minTopK: number
         maxTopK: number
       }>
@@ -1463,9 +1472,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1482,9 +1491,9 @@ const api = {
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
-          temperature: number
-          topP: number
-          topK: number
+          temperature?: number
+          topP?: number
+          topK?: number
           interleavedThinking?: boolean
           enableThinking?: boolean
           enableThinkingEffort?: boolean
@@ -1503,9 +1512,9 @@ const api = {
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
-      temperature: number
-      topP: number
-      topK: number
+      temperature?: number
+      topP?: number
+      topK?: number
       interleavedThinking?: boolean
       enableThinking?: boolean
       enableThinkingEffort?: boolean
@@ -1520,9 +1529,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1542,9 +1551,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1886,15 +1895,7 @@ const api = {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1914,15 +1915,7 @@ const api = {
         isGitRepo?: boolean
         taskId: string
         repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -1939,6 +1932,8 @@ const api = {
     },
     listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
       ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope): Promise<ManualCommitFiles> =>
+      ipcRenderer.invoke("workspace:getManualCommitFiles", { threadId, options }),
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -1995,15 +1990,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -2021,15 +2008,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -2052,15 +2031,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }> => {
       return ipcRenderer.invoke("workspace:getGitPanelFileDiff", {
@@ -2072,15 +2043,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        file?: {
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }
+        file?: GitPanelFileDiffSummary
         error?: string
       }>
     },
@@ -2114,11 +2077,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -2129,11 +2088,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        }>
+        files: Array<GitPanelFileSummary>
         changedFilesTotal: number
         omittedFileCount: number
         hasPendingDiff: boolean
@@ -2158,7 +2113,7 @@ const api = {
       }>
     },
     cancelGitPanelReads: (
-      family?: "panel" | "changed-summary" | "summary" | "workspace-probe"
+      family?: "panel" | "knowledge-panel" | "changed-summary" | "summary" | "workspace-probe"
     ): Promise<void> => {
       return ipcRenderer.invoke("workspace:cancelGitPanelReads", family) as Promise<void>
     },
@@ -2229,18 +2184,14 @@ const api = {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; approvalRequestId?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ): Promise<{ success: boolean; error?: string; warning?: string }> => {
+      options?: GitPanelCommitOptions
+    ): Promise<GitPanelCommitResult> => {
       return ipcRenderer.invoke("workspace:commitWorktree", {
         threadId,
         message,
         filePaths,
         options
-      }) as Promise<{
-        success: boolean
-        error?: string
-        warning?: string
-      }>
+      }) as Promise<GitPanelCommitResult>
     },
     pushWorktree: (
       threadId: string,
@@ -2277,7 +2228,7 @@ const api = {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions
+      options?: GitPanelRejectOptions
     ): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> => {
       return ipcRenderer.invoke("workspace:rejectWorktreeChanges", {
         threadId,
@@ -4225,6 +4176,20 @@ const api = {
       filters: ProjectMetricGroupOptions
     ): Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectMetricGroupOptions", filters),
+    featureDeliveryOrgOptions: (
+      filters: FeatureDeliveryFilters
+    ): Promise<{ success: boolean; data?: FeatureDeliveryOrgOptions; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDeliveryOrgOptions", filters),
+    featureDelivery: (
+      filters: FeatureDeliveryFilters,
+      page: number,
+      pageSize: number
+    ): Promise<{ success: boolean; data?: FeatureDeliveryPage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDelivery", filters, page, pageSize),
+    featureDeliveryExport: (
+      filters: FeatureDeliveryFilters
+    ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDeliveryExport", filters),
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
       sapId?: string
@@ -4920,6 +4885,13 @@ const api = {
         projectId,
         slug
       }) as Promise<HarnessRunDetailViewModel>,
+    getArchiveArtifactsOptions: (
+      projectId: string,
+      slug: string
+    ): Promise<HarnessArchiveArtifactsOptions> =>
+      ipcRenderer.invoke("harnessBoard:getArchiveArtifactsOptions", projectId, slug),
+    archiveArtifacts: (input: HarnessArchiveArtifactsInput): Promise<{ writePath: string }> =>
+      ipcRenderer.invoke("harnessBoard:archiveArtifacts", input),
     refreshRunArtifactGrant: (
       input: HarnessRunArtifactGrantRefreshInput
     ): Promise<HarnessRunArtifactGrantRefreshResult> =>

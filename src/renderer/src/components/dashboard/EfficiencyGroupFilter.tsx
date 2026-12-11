@@ -21,6 +21,7 @@ interface EfficiencyGroupFilterProps extends ProjectMetricGroupOptions {
   value: ProjectMetricGroup[]
   onChange: (groups: ProjectMetricGroup[]) => void
   refreshKey: number
+  featureOptions?: { data?: ProjectMetricGroup[]; error?: string }
 }
 
 const UNCLASSIFIED_ORG = "__unclassified__"
@@ -33,7 +34,8 @@ export function EfficiencyGroupFilter({
   overviewTab,
   value,
   onChange,
-  refreshKey
+  refreshKey,
+  featureOptions
 }: EfficiencyGroupFilterProps): React.JSX.Element {
   const realRooms = useMemo(
     () => (upperOrgLv1 ?? []).filter((room) => room !== UNCLASSIFIED_ORG),
@@ -53,7 +55,7 @@ export function EfficiencyGroupFilter({
     error?: string
   }>()
   useEffect(() => {
-    if (!filters.upperOrgLv1?.length || (filters.overviewTab && !opened)) return
+    if (featureOptions || !filters.upperOrgLv1?.length || (filters.overviewTab && !opened)) return
     let cancelled = false
     const request = filters.overviewTab
       ? window.api.dashboard.overviewGroupOptions(filters.upperOrgLv1, filters.overviewTab)
@@ -77,16 +79,23 @@ export function EfficiencyGroupFilter({
     return () => {
       cancelled = true
     }
-  }, [filters, refreshKey, retry, opened])
+  }, [featureOptions, filters, refreshKey, retry, opened])
 
-  const enabled = realRooms.length > 0
-  const current =
-    result?.filters === filters && result.refreshKey === refreshKey && result.retry === retry
+  const allFeatureRooms = Boolean(featureOptions) && !upperOrgLv1?.length
+  const enabled = allFeatureRooms || realRooms.length > 0
+  const current = featureOptions
+    ? featureOptions.data || featureOptions.error
+      ? { options: featureOptions.data ?? [], error: featureOptions.error }
+      : undefined
+    : result?.filters === filters && result.refreshKey === refreshKey && result.retry === retry
       ? result
       : undefined
   const selected = new Set(value.map(projectMetricGroupKey))
   const options = new Map(value.map((group) => [projectMetricGroupKey(group), group]))
-  for (const group of current?.options ?? []) options.set(projectMetricGroupKey(group), group)
+  for (const group of current?.options ?? []) {
+    if (allFeatureRooms || realRooms.includes(group.roomName))
+      options.set(projectMetricGroupKey(group), group)
+  }
   const list = [...options.values()].sort(
     (a, b) =>
       a.roomName.localeCompare(b.roomName, "zh-CN") ||
@@ -95,7 +104,9 @@ export function EfficiencyGroupFilter({
   )
   const label = (group: ProjectMetricGroup): string => {
     const displayGroup = group.groupName.trim()
-    return realRooms.length > 1 ? `${group.roomName}／${displayGroup}` : displayGroup
+    return allFeatureRooms || realRooms.length > 1
+      ? `${group.roomName}／${displayGroup}`
+      : displayGroup
   }
   const title =
     value.length === 1 ? label(value[0]) : value.length ? `已选 ${value.length} 个组` : "全部"
@@ -168,7 +179,7 @@ export function EfficiencyGroupFilter({
                 aria-live="polite"
               >
                 <span>{current?.error || (current ? "暂无可选组" : "加载中…")}</span>
-                {current?.error ? (
+                {current?.error && !featureOptions ? (
                   <button
                     type="button"
                     className="ml-1.5 text-primary underline-offset-2 hover:underline"

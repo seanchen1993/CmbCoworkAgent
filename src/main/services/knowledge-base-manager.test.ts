@@ -29,6 +29,8 @@ import {
   prepareKnowledgeDeposition,
   refreshKnowledgeBases,
   refreshKnowledgeBasesInBackground,
+  resolveArtifactArchiveWorkspace,
+  resolveKnowledgeGitWorkspace,
   resolveProjectKnowledgeBases,
   startKnowledgeBaseManager,
   stopKnowledgeBaseManager,
@@ -57,7 +59,8 @@ const item = {
   ownerName: "",
   repoUrl: "https://git.example.test/main.git",
   sshUrl: null,
-  gitRef: "main"
+  gitRef: "main",
+  knowledgeType: 0 as const
 }
 
 beforeEach(async () => {
@@ -128,6 +131,7 @@ it("posts only the three identity fields and syncs both workspaces without local
   expect(result.knowledgeBases.map((entry) => entry.idKey)).toEqual([item.idKey, "another"])
   expect(result.knowledgeBases[0]).toMatchObject({
     type: "public",
+    localPath: knowledgeDirectory(item.idKey, "write"),
     localValid: true,
     workspaces: [
       { role: "read", status: "success" },
@@ -137,6 +141,20 @@ it("posts only the three identity fields and syncs both workspaces without local
   const state = JSON.parse(await readFile(knowledgeStatePath(), "utf8"))
   expect(state).not.toHaveProperty("pathName")
   expect(state.knowledgeBases[0]).not.toHaveProperty("syncedSourceKey")
+})
+
+it("reports the preview directory as unavailable when only read is present", async () => {
+  await seed(true)
+  const writePath = knowledgeDirectory(item.idKey, "write")
+  await rm(writePath, { recursive: true })
+
+  expect((await listKnowledgeBases()).knowledgeBases[0]).toMatchObject({
+    localPath: writePath,
+    localValid: false
+  })
+  await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toMatchObject([
+    { id: item.idKey, path: knowledgeDirectory(item.idKey, "read") }
+  ])
 })
 
 it("uses empty strings for missing identity values", async () => {
@@ -165,6 +183,7 @@ it("syncs three development libraries without a cloud request and resolves indep
     },
     {
       idKey: "hello-world-master",
+      knowledgeType: 1,
       repoUrl: "https://github.com/octocat/Hello-World.git",
       gitRef: "master",
       type: "public",
@@ -188,6 +207,13 @@ it("syncs three development libraries without a cloud request and resolves indep
   expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(6)
   const ids = ["test-agents-main", "test-agents-main-2"]
   await expect(assertSelectableKnowledgeBaseIds(ids)).resolves.toEqual(ids)
+  await expect(assertSelectableKnowledgeBaseIds(["hello-world-master"])).rejects.toThrow("请选择代码知识库")
+  await expect(resolveProjectKnowledgeBases(["hello-world-master"])).resolves.toEqual([])
+  await expect(prepareKnowledgeDeposition(["hello-world-master"])).rejects.toThrow("只能用于产物归档")
+  const archivePath = knowledgeDirectory("hello-world-master", "write")
+  await expect(resolveArtifactArchiveWorkspace("hello-world-master")).resolves.toBe(archivePath)
+  await expect(resolveKnowledgeGitWorkspace("hello-world-master", true)).resolves.toBe(archivePath)
+  await expect(resolveArtifactArchiveWorkspace(ids[0])).rejects.toThrow("请选择产物归档知识库")
   await expect(resolveProjectKnowledgeBases(ids)).resolves.toEqual([
     { id: ids[0], name: "测试知识库", path: knowledgeDirectory(ids[0], "read") },
     { id: ids[1], name: "测试知识库 2", path: knowledgeDirectory(ids[1], "read") }
@@ -480,6 +506,7 @@ it("reserves a single-library update before reading state and updates both roles
 
 it("pauses write for a running deposition but continues read updates", async () => {
   await seed(true)
+  const revision = (await listKnowledgeBases()).knowledgeBases[0].previewRevision
   mocks.getThreadCore.mockReturnValue({
     metadata: JSON.stringify({
       workspacePath: knowledgeDirectory(item.idKey, "write"),
@@ -493,7 +520,9 @@ it("pauses write for a running deposition but continues read updates", async () 
     expect(mocks.syncKnowledgeRepository).toHaveBeenCalledWith(
       expect.objectContaining({ role: "read" })
     )
-    expect((await listKnowledgeBases()).knowledgeBases[0].workspaces[1].inUse).toBe(true)
+    const knowledge = (await listKnowledgeBases()).knowledgeBases[0]
+    expect(knowledge.workspaces[1].inUse).toBe(true)
+    expect(knowledge.previewRevision).toBe(revision)
     // Starting another deposition is not excluded by a running deposition.
     await expect(prepareKnowledgeDeposition([item.idKey])).resolves.toHaveProperty("path")
   } finally {
@@ -762,7 +791,7 @@ it.each(["failure", "blocked"])(
   }
 )
 
-it("signals preview refresh after read updates even when write fails, without refreshing on list polls", async () => {
+it("signals preview refresh after write synchronization is processed, without refreshing on list polls", async () => {
   await seed(true)
   const before = (await listKnowledgeBases()).knowledgeBases[0].previewRevision
   mocks.syncKnowledgeRepository.mockRejectedValueOnce(new Error("network failure"))

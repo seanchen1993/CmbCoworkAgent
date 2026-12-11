@@ -112,7 +112,14 @@ import { KnowledgeBaseSyncPanel } from "@/components/harness-board/KnowledgeBase
 import { useKnowledgeBases } from "@/components/harness-board/useKnowledgeBases"
 import { useKnowledgePreviews } from "@/components/harness-board/useKnowledgePreviews"
 import { KnowledgeDialog } from "@/components/harness-board/KnowledgeDialog"
+import { ProjectLoadErrorNotice } from "./ProjectLoadErrorNotice"
+import {
+  getProjectLoadError,
+  type ProjectLoadError,
+  type ProjectLoadErrorContext
+} from "@/lib/harness-ipc-error"
 import { ArtifactAccumulationButton } from "./ArtifactAccumulationButton"
+import { ArtifactArchiveDialog } from "./ArtifactArchiveDialog"
 import { ManagedRunIcon } from "@/components/ui/managed-run-icon"
 import { ManagedRunHistory } from "@/components/harness-board/ManagedRunHistory"
 import { ManagedRunScheduleBadge } from "./ManagedRunScheduleBadge"
@@ -125,7 +132,7 @@ import {
   createBoundedLatestTaskQueue,
   type BoundedTaskContext
 } from "@/components/harness-board/bounded-latest-task-queue"
-import { buildFeatureDeployUnitRows } from "@/lib/harness-feature-deploy-units"
+import { buildFeatureDeployUnitRows } from "../../../../shared/harness-feature-deploy-units"
 import { createHarnessFeatureThread } from "@/lib/harness-feature-thread"
 import { setPendingHarnessNextAction } from "@/lib/harness-next-action"
 import { getHarnessRunNextAction } from "@/lib/harness-run-next-action"
@@ -219,6 +226,7 @@ import {
   type HarnessSessionWorkspace,
   type ManagedRunViewStatus
 } from "../../../../shared/harness-board-types"
+import { getHarnessFeatureNameError } from "../../../../shared/harness-feature-name"
 import type { KnowledgeBaseListResult } from "../../../../shared/knowledge-base-types"
 import {
   filterProjectDialogInstalledAdapters,
@@ -3419,9 +3427,8 @@ function FeatureCreateDialog({
     setIsFeatureNameComposing(false)
   }, [project?.projectId, mode])
   const editing = mode === "edit"
-  const featureNameError = isFeatureNameComposing
-    ? null
-    : getHarnessNameError("特性名称", featureName)
+  const featureNameError =
+    isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
   const selectedTemplate = selectedWorkflowTemplate(workflowConfig, workflowTemplate)
   const customWorkflowSelected = isCustomWorkflowTemplate(selectedTemplate)
   const customRequiredNodeIds = requiredWorkflowNodeIds(workflowConfig, workflowTemplate)
@@ -5728,7 +5735,7 @@ function ProjectDetailPage({
               onProjectList={onBackToList}
             />
           </div>
-          <div className={cn(harnessPageHeaderActionsClassName, "mt-0")}>
+          <div className={harnessPageHeaderActionsClassName}>
             {detail?.systemConstraintUpdate && (
               <TooltipProvider delayDuration={80}>
                 <Tooltip>
@@ -5774,17 +5781,18 @@ function ProjectDetailPage({
             )}
             <Button
               variant="ghost"
-              size="sm"
-              className={harnessDetailSecondaryButtonClassName}
+              size="icon-sm"
+              aria-label="编辑项目配置"
+              title="编辑项目配置"
               onClick={() => onEditProject(project)}
             >
               <Pencil className="size-4" />
-              编辑项目配置
             </Button>
             <Button
               variant="ghost"
-              size="sm"
-              className={harnessDetailRefreshButtonClassName}
+              size="icon-sm"
+              aria-label="刷新"
+              title="刷新"
               onClick={() => onRefresh(project.projectId)}
             >
               {loading ? (
@@ -5792,9 +5800,10 @@ function ProjectDetailPage({
               ) : (
                 <RefreshCw className="size-4" />
               )}
-              刷新
             </Button>
-            {!archived && (
+            {archived ? (
+              <span aria-hidden="true" className={harnessDetailPrimaryButtonClassName} />
+            ) : (
               <Button
                 size="sm"
                 className={cn(harnessDetailPrimaryButtonClassName, harnessActionButtonClassName)}
@@ -6213,6 +6222,8 @@ function FeatureDetailPage({
   onOpenBoardTask,
   onBindBoardBot,
   onEditDeployUnits,
+  knowledgeBases,
+  onArtifactsArchived,
   onRefresh,
   managedScheduleRefreshRevision,
   onFeatureImManagementSaved,
@@ -6236,6 +6247,8 @@ function FeatureDetailPage({
   onOpenBoardTask(projectId: string, workId: string): void
   onBindBoardBot(projectId: string): void
   onEditDeployUnits: () => void
+  knowledgeBases: KnowledgeBaseListResult | null
+  onArtifactsArchived: (knowledgeBaseId: string) => void
   onRefresh: () => void | Promise<void>
   managedScheduleRefreshRevision: number
   onFeatureImManagementSaved: (projectId: string, featureId: string, enabled: boolean) => void
@@ -7030,18 +7043,14 @@ function FeatureDetailPage({
             />
           </div>
           {effectiveActiveDetailTab === "feature" && (
-            <div className={cn(harnessPageHeaderActionsClassName, "pt-0")}>
+            <div className={harnessPageHeaderActionsClassName}>
               <TooltipProvider delayDuration={150}>
                 <div className="flex shrink-0 items-center gap-px">
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className={cn(
-                      harnessDetailSecondaryButtonClassName,
-                      "w-[160px]",
-                      managedRunIsRunning ? "text-status-critical" : "text-status-info"
-                    )}
+                    className={managedRunIsRunning ? "text-status-critical" : "text-status-info"}
                     onClick={() => {
                       if (managedRunIsRunning) {
                         void handleManagedRunChange(false)
@@ -7066,7 +7075,7 @@ function FeatureDetailPage({
                     ) : (
                       <ManagedRunIcon />
                     )}
-                    {managedRunIsRunning ? "停止托管运行" : "托管运行当前特性"}
+                    {managedRunIsRunning ? "停止托管运行" : "托管运行"}
                   </Button>
                   {!managedRunIsRunning && (
                     <Tooltip>
@@ -7086,6 +7095,17 @@ function FeatureDetailPage({
                   )}
                 </div>
               </TooltipProvider>
+              {detail && (
+                <ArtifactArchiveDialog
+                  key={detailKey}
+                  projectId={detail.project.projectId}
+                  slug={detail.run.slug}
+                  knowledgeBases={knowledgeBases?.knowledgeBases ?? []}
+                  formatError={cleanIpcError}
+                  onArchived={onArtifactsArchived}
+                  disabled={loading || projectInteractionDisabled}
+                />
+              )}
               {detail?.artifactAccumulation && (
                 <ArtifactAccumulationButton
                   disabled={loading || projectInteractionDisabled}
@@ -7098,19 +7118,20 @@ function FeatureDetailPage({
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
-                className={cn(harnessDetailSecondaryButtonClassName, "w-[176px]")}
+                size="icon-sm"
+                aria-label="编辑特性配置"
+                title="编辑特性配置"
                 onClick={onEditDeployUnits}
                 disabled={loading || !detail || projectInteractionDisabled}
               >
                 <Pencil className="size-4" />
-                编辑特性配置
               </Button>
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
-                className={harnessDetailRefreshButtonClassName}
+                size="icon-sm"
+                aria-label="刷新"
+                title="刷新"
                 onClick={onRefresh}
                 disabled={loading || !detail || projectInteractionDisabled}
               >
@@ -7119,7 +7140,6 @@ function FeatureDetailPage({
                 ) : (
                   <RefreshCw className="size-4" />
                 )}
-                刷新
               </Button>
               <Button
                 type="button"
@@ -8347,6 +8367,7 @@ export function HarnessBoardView({
     useState<string[]>([])
   const [selectedDeployUnitIds, setSelectedDeployUnitIds] = useState<Set<string>>(new Set())
   const [projectModeTab, setProjectModeTab] = useHarnessRouteState("projects")
+  const [archivedKnowledgeBaseId, setArchivedKnowledgeBaseId] = useState<string | null>(null)
   const {
     result: knowledgeBaseResult,
     loading: knowledgeBaseLoading,
@@ -8355,7 +8376,8 @@ export function HarnessBoardView({
     projectModeTab === "constraint-sync" ||
       dialogOpen ||
       editingProject !== null ||
-      selectedProjectId !== null,
+      selectedProjectId !== null ||
+      runDetail !== null,
     cleanIpcError
   )
   const [syncingKnowledgeBaseIds, setSyncingKnowledgeBaseIds] = useState<Set<string>>(new Set())
@@ -8371,7 +8393,15 @@ export function HarnessBoardView({
   const [creatingFeatureProjectId, setCreatingFeatureProjectId] = useState<string | null>(null)
   const [updatingFeatureDeployUnits, setUpdatingFeatureDeployUnits] = useState(false)
   const [updatingPluginNames, setUpdatingPluginNames] = useState<Set<string>>(new Set())
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<ProjectLoadError | null>(null)
+  const reportLoadError = useCallback(
+    (error: unknown, context: ProjectLoadErrorContext, preserveExisting = false): void => {
+      const failure = getProjectLoadError(error, context)
+      if (!failure) return
+      setLoadError((current) => (preserveExisting && current ? current : failure))
+    },
+    []
+  )
   const [deployUnitMappings, setDeployUnitMappings] = useState<HarnessDeployUnitConfig[]>([])
   const [deployUnitMappingsLoading, setDeployUnitMappingsLoading] = useState(true)
   const [deployUnitMappingsSaving, setDeployUnitMappingsSaving] = useState(false)
@@ -8943,7 +8973,11 @@ export function HarnessBoardView({
         }
       } catch (error) {
         if (reportError && generation === detailLoadGenerationRef.current) {
-          setLoadError(cleanIpcError(error))
+          reportLoadError(error, {
+            operation: "加载项目详情",
+            channel: "harnessBoard:getProjectDetail",
+            projectId
+          })
         }
       } finally {
         if (showLoading && generation === detailLoadGenerationRef.current) {
@@ -8954,7 +8988,7 @@ export function HarnessBoardView({
         }
       }
     },
-    []
+    [reportLoadError]
   )
 
   const closeProjectDialogAdapterSession = useCallback((): void => {
@@ -9059,7 +9093,11 @@ export function HarnessBoardView({
       startTransition(() => setDetailsByProjectId(nextDetails))
     } catch (error) {
       if (generation === detailLoadGenerationRef.current) {
-        setLoadError((current) => current ?? cleanIpcError(error))
+        reportLoadError(
+          error,
+          { operation: "批量加载项目详情", channel: "harnessBoard:getProjectDetails", projectIds },
+          true
+        )
       }
     } finally {
       detailBatchInFlightRef.current = false
@@ -9075,7 +9113,7 @@ export function HarnessBoardView({
         }
       }
     }
-  }, [isOfflineHistoryOpen, scheduleProjectDetailDrain])
+  }, [isOfflineHistoryOpen, reportLoadError, scheduleProjectDetailDrain])
   drainProjectDetailQueueRef.current = () => void drainProjectDetailQueue()
 
   const queueProjectDetails = useCallback(
@@ -9173,14 +9211,17 @@ export function HarnessBoardView({
         )
       } catch (error) {
         if (requestId !== loadProjectsRequestIdRef.current) return
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "加载项目列表",
+          channel: "harnessBoard:catalogPage"
+        })
       } finally {
         if (requestId === loadProjectsRequestIdRef.current) {
           setLoadingProjects(false)
         }
       }
     },
-    [catalogQuery, initialBoard?.projectId, pluginVersion, projectPageCursor]
+    [catalogQuery, initialBoard?.projectId, pluginVersion, projectPageCursor, reportLoadError]
   )
 
   useEffect(() => {
@@ -9463,7 +9504,14 @@ export function HarnessBoardView({
         if (!cancelled) setRunDetail(detail)
       })
       .catch((error) => {
-        if (!cancelled) setLoadError(cleanIpcError(error))
+        if (!cancelled) {
+          reportLoadError(error, {
+            operation: "加载特性详情",
+            channel: "harnessBoard:getRunDetail",
+            projectId: selectedFeature.projectId,
+            featureSlug: selectedFeature.slug
+          })
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingRun(false)
@@ -9475,7 +9523,7 @@ export function HarnessBoardView({
         .stopWatchRefs(`run:${selectedFeature.projectId}:${selectedFeature.slug}`)
         .catch(() => undefined)
     }
-  }, [selectedFeature, selectedFeatureProjectDetail])
+  }, [reportLoadError, selectedFeature, selectedFeatureProjectDetail])
 
   useEffect(() => {
     return window.api.harnessBoard.onWatchRefsChanged((event) => {
@@ -9592,13 +9640,18 @@ export function HarnessBoardView({
           reportError: false
         })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "刷新特性详情",
+          channel: "harnessBoard:getRunDetail",
+          projectId: selectedFeature.projectId,
+          featureSlug: selectedFeature.slug
+        })
         if (options.rethrow) throw error
       } finally {
         setLoadingRun(false)
       }
     },
-    [loadProjectDetail, selectedFeature]
+    [loadProjectDetail, reportLoadError, selectedFeature]
   )
 
   const { activeSystemGroups, archivedSystemGroups } = useMemo<{
@@ -9910,12 +9963,16 @@ export function HarnessBoardView({
         }
         await loadProjects({ force: true })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "归档项目",
+          channel: "harnessBoard:archiveProject",
+          projectId: project.projectId
+        })
       } finally {
         setArchivingProjectId(null)
       }
     },
-    [archivingProjectId, loadProjects, selectedProjectId]
+    [archivingProjectId, loadProjects, reportLoadError, selectedProjectId]
   )
 
   const handleDeleteProject = useCallback(
@@ -9939,12 +9996,16 @@ export function HarnessBoardView({
         }
         await loadProjects({ force: true })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "删除项目",
+          channel: "harnessBoard:deleteProject",
+          projectId: project.projectId
+        })
       } finally {
         setDeletingProjectId(null)
       }
     },
-    [deletingProjectId, loadProjects, selectedProjectId]
+    [deletingProjectId, loadProjects, reportLoadError, selectedProjectId]
   )
 
   const handleConfirmProjectAction = useCallback((): void => {
@@ -10173,7 +10234,7 @@ export function HarnessBoardView({
       setFeatureError("特性名称不能为空")
       return
     }
-    const featureNameError = getHarnessNameError("特性名称", feature)
+    const featureNameError = getHarnessFeatureNameError(feature)
     if (featureNameError) {
       setFeatureError(featureNameError)
       return
@@ -11818,6 +11879,11 @@ export function HarnessBoardView({
             if (project) handleEditProject(project)
           }}
           onEditDeployUnits={openFeatureDeployUnitEditDialog}
+          knowledgeBases={knowledgeBaseResult}
+          onArtifactsArchived={(knowledgeBaseId) => {
+            setArchivedKnowledgeBaseId(knowledgeBaseId)
+            handleOpenSystemConstraints()
+          }}
           onRefresh={refreshSelectedRunDetail}
           managedScheduleRefreshRevision={managedScheduleRefreshRevision}
           onFeatureImManagementSaved={handleFeatureImManagementSaved}
@@ -11899,6 +11965,7 @@ export function HarnessBoardView({
               ? knowledgeBaseResult.knowledgeBases.some(
                   (item) =>
                     selectedProject.knowledgeBaseIds.includes(item.idKey) &&
+                    item.knowledgeType === 0 &&
                     item.workspaces.some(
                       (workspace) =>
                         workspace.role === "write" && workspace.localValid && !workspace.syncing
@@ -12039,12 +12106,7 @@ export function HarnessBoardView({
 
       <ScrollArea className="min-h-0 flex-1">
         <main className="w-full space-y-7 p-2">
-          {loadError && (
-            <div className="flex items-start gap-2 rounded-xl border border-status-critical/30 bg-status-critical/10 px-4 py-3 text-sm text-status-critical shadow-sm">
-              <AlertCircle className="mt-0.5 size-4 shrink-0" />
-              <div>{loadError}</div>
-            </div>
-          )}
+          {loadError && <ProjectLoadErrorNotice error={loadError} />}
 
           <Tabs
             value={projectModeTab}
@@ -12251,6 +12313,8 @@ export function HarnessBoardView({
             <TabsContent value="constraint-sync" className="mt-0">
               <KnowledgeBaseSyncPanel
                 result={knowledgeBaseResult}
+                archivedKnowledgeBaseId={archivedKnowledgeBaseId}
+                onArchiveNavigationHandled={() => setArchivedKnowledgeBaseId(null)}
                 loading={knowledgeBaseLoading}
                 syncingIds={syncingKnowledgeBaseIds}
                 expandedIds={expandedKnowledgePreviewAdapterIds}

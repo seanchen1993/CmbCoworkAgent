@@ -10,7 +10,7 @@ const state = vi.hoisted(() => ({
   ]
 }))
 vi.mock("../storage", () => ({ getGlobalRoutingMode: () => "auto",
-  DEFAULT_MAX_TOKENS: 128000, DEFAULT_TOP_P: 0.95, DEFAULT_TOP_K: 40 }))
+  DEFAULT_MAX_TOKENS: 128000 }))
 vi.mock("../models/registry", () => ({
   getAvailableModelConfigOrDefault: () => state.models[0],
   getModelByTier: (tier: string) => state.models.find((model) => model.tier === tier),

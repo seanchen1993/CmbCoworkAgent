@@ -1,3 +1,4 @@
+import { backgroundGitExecutable, findBackgroundGitExecutable } from "../services/background-git"
 import { spawn } from "node:child_process"
 import { lstat, open, readdir, realpath } from "node:fs/promises"
 import { constants, type Stats } from "node:fs"
@@ -25,6 +26,7 @@ export interface ShellFileChange {
     | "excluded-output"
 }
 export interface ShellFileCapture {
+  discard(): void
   finish(): Promise<{ changes: ShellFileChange[] }>
 }
 interface Limits {
@@ -127,7 +129,7 @@ function checkBudget(deadline: number): void {
 }
 
 /** No shell expansion, repository redirection, prompts or optional Git locks. */
-function git(
+async function git(
   root: string,
   args: string[],
   deadline: number,
@@ -135,9 +137,10 @@ function git(
   input?: string,
   maxBytes = 8 * 1024 * 1024
 ): Promise<Buffer> {
+  const executable = await backgroundGitExecutable()
   checkBudget(deadline)
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["-C", root, ...args], {
+    const child = spawn(executable, ["-C", root, ...args], {
       env: {
         ...withoutGitRepositoryOverrides(process.env),
         GIT_OPTIONAL_LOCKS: "0",
@@ -691,6 +694,10 @@ export async function beginShellFileCapture(options: {
       release()
       return null
     }
+    if (!(await bounded(findBackgroundGitExecutable(), Math.max(1, deadline - Date.now())))) {
+      release()
+      return null
+    }
     const workspace = await bounded(
       realpath(options.workspaceRoot),
       Math.max(1, deadline - Date.now())
@@ -881,6 +888,7 @@ export async function beginShellFileCapture(options: {
       }
     }
     return {
+      discard: release,
       finish: () =>
         (finished ??= bounded(finish(), limits.afterMs).catch((error) => {
           release()

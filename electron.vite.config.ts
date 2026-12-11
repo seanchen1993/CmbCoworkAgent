@@ -106,7 +106,7 @@ export default defineConfig({
         exclude: [
           "decode-named-character-reference", "micromark-util-decode-numeric-character-reference",
           "micromark", "micromark-extension-gfm",
-          "remark-gfm", "remark-parse", "remark-rehype", "unified"
+          "remark-gfm", "remark-parse", "remark-rehype", "unified", "unbash"
         ]
       },
       lib: {

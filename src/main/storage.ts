@@ -1659,6 +1659,7 @@ export interface BuiltinModelOverride {
 }
 
 export interface StoredBuiltinModelOverride extends BuiltinModelOverride {
+  samplingConfigured?: true
   /** Pro's existing maxTokens field stores the UAT context override. */
   productionMaxTokens?: number
 }
@@ -1684,13 +1685,10 @@ export const MAX_MAX_TOKENS = 1_000_000
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 export const MIN_MAX_OUTPUT_TOKENS = 1
 export const MAX_MAX_OUTPUT_TOKENS = 100_000
-export const DEFAULT_TEMPERATURE = 0.1
 export const MIN_TEMPERATURE = 0
 export const MAX_TEMPERATURE = 2
-export const DEFAULT_TOP_P = 0.95
 export const MIN_TOP_P = 0
 export const MAX_TOP_P = 1
-export const DEFAULT_TOP_K = 40
 export const MIN_TOP_K = 0
 export const MAX_TOP_K = 1_000
 export type ThinkingEffort = "low" | "high" | "max"
@@ -1705,9 +1703,9 @@ export interface CustomModelPublicConfig {
   hasApiKey: boolean
   maxTokens: number
   maxOutputTokens: number
-  temperature: number
-  topP: number
-  topK: number
+  temperature?: number
+  topP?: number
+  topK?: number
   interleavedThinking?: boolean
   enableThinking?: boolean
   enableThinkingEffort?: boolean
@@ -1716,6 +1714,7 @@ export interface CustomModelPublicConfig {
 }
 
 interface StoredCustomModelRecord {
+  samplingConfigured?: true
   inputModalities?: ModelInputModality[]
   id: string
   name: string
@@ -1798,27 +1797,27 @@ function normalizeStoredModelTokenBudget(
   return { maxTokens, maxOutputTokens }
 }
 
-function normalizeTemperature(value: unknown): number {
+function normalizeTemperature(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_TEMPERATURE
+    return undefined
   }
 
-  if (value <= MIN_TEMPERATURE) return DEFAULT_TEMPERATURE
+  if (value <= MIN_TEMPERATURE) return undefined
   return Math.min(MAX_TEMPERATURE, value)
 }
 
-function normalizeTopP(value: unknown): number {
+function normalizeTopP(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_TOP_P
+    return undefined
   }
 
-  if (value <= MIN_TOP_P) return DEFAULT_TOP_P
+  if (value <= MIN_TOP_P) return undefined
   return Math.min(MAX_TOP_P, value)
 }
 
-function normalizeTopK(value: unknown): number {
+function normalizeTopK(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_TOP_K
+    return undefined
   }
 
   return Math.min(MAX_TOP_K, Math.max(MIN_TOP_K, Math.floor(value)))
@@ -1934,9 +1933,9 @@ function assertValidMaxOutputTokens(value: unknown): number {
   return parsed
 }
 
-function assertValidTemperature(value: unknown): number {
+function assertValidTemperature(value: unknown): number | undefined {
   if (value === undefined || value === null) {
-    return DEFAULT_TEMPERATURE
+    return undefined
   }
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -1950,9 +1949,9 @@ function assertValidTemperature(value: unknown): number {
   return value
 }
 
-function assertValidTopP(value: unknown): number {
+function assertValidTopP(value: unknown): number | undefined {
   if (value === undefined || value === null) {
-    return DEFAULT_TOP_P
+    return undefined
   }
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -1966,9 +1965,9 @@ function assertValidTopP(value: unknown): number {
   return value
 }
 
-function assertValidTopK(value: unknown): number {
+function assertValidTopK(value: unknown): number | undefined {
   if (value === undefined || value === null) {
-    return DEFAULT_TOP_K
+    return undefined
   }
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -2062,10 +2061,38 @@ export function getStoredIdleModelUseUat(): boolean {
 
 const BUILTIN_MODEL_OVERRIDES_KEY = "builtinModelOverrides"
 
+// Older versions prefilled all three sampling fields. Only values explicitly
+// saved by a version with optional sampling may reach a request.
+function resetLegacySampling<T extends StoredBuiltinModelOverride>(record: T): T {
+  if (
+    record.samplingConfigured === true ||
+    !("temperature" in record || "topP" in record || "topK" in record)
+  ) return record
+  const clean = { ...record }
+  delete clean.temperature
+  delete clean.topP
+  delete clean.topK
+  return clean
+}
+
 export function getBuiltinModelOverrides(): Record<string, StoredBuiltinModelOverride> {
   const raw = getSettingsStore().get(BUILTIN_MODEL_OVERRIDES_KEY, {}) as unknown
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
-  return raw as Record<string, StoredBuiltinModelOverride>
+  const overrides = { ...raw } as Record<string, StoredBuiltinModelOverride>
+  let changed = false
+  for (const [id, record] of Object.entries(overrides)) {
+    if (!record || typeof record !== "object") continue
+    overrides[id] = resetLegacySampling(record)
+    if (overrides[id] !== record) changed = true
+  }
+  if (changed) {
+    try {
+      getSettingsStore().set(BUILTIN_MODEL_OVERRIDES_KEY, overrides)
+    } catch (error) {
+      console.warn("[Models] Could not persist built-in sampling reset:", error)
+    }
+  }
+  return overrides
 }
 
 export function setBuiltinModelOverride(id: string, override: StoredBuiltinModelOverride): void {
@@ -2074,7 +2101,7 @@ export function setBuiltinModelOverride(id: string, override: StoredBuiltinModel
   const current = getBuiltinModelOverrides()
   getSettingsStore().set(BUILTIN_MODEL_OVERRIDES_KEY, {
     ...current,
-    [normalizedId]: override
+    [normalizedId]: { ...override, samplingConfigured: true }
   })
 }
 
@@ -2299,7 +2326,10 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
       customModelsRawCache = []
       return []
     }
-    customModelsRawCache = parsed.filter(
+    const clean = parsed.map(item =>
+      item && typeof item === "object" && !Array.isArray(item) ? resetLegacySampling(item) : item
+    )
+    customModelsRawCache = clean.filter(
       (item): item is StoredCustomModelRecord =>
         !!item &&
         typeof item === "object" &&
@@ -2308,6 +2338,13 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
         typeof (item as { baseUrl?: unknown }).baseUrl === "string" &&
         typeof (item as { model?: unknown }).model === "string"
     )
+    if (clean.some((record, i) => record !== parsed[i])) {
+      try {
+        persistCustomModelsFile(clean)
+      } catch (error) {
+        console.warn("[Models] Could not persist custom sampling reset:", error)
+      }
+    }
     return cloneStoredCustomModels(customModelsRawCache)
   } catch {
     customModelsRawCache = []
@@ -2315,8 +2352,18 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
   }
 }
 
+function persistCustomModelsFile(items: unknown[]): void {
+  const tempFile = `${CUSTOM_MODELS_FILE}.${uuid()}.tmp`
+  try {
+    writeFileSync(tempFile, JSON.stringify(items, null, 2))
+    renameSync(tempFile, CUSTOM_MODELS_FILE)
+  } finally {
+    if (existsSync(tempFile)) unlinkSync(tempFile)
+  }
+}
+
 function writeCustomModelsRaw(items: StoredCustomModelRecord[]): void {
-  writeFileSync(CUSTOM_MODELS_FILE, JSON.stringify(items, null, 2))
+  persistCustomModelsFile(items)
   customModelsRawCache = cloneStoredCustomModels(items)
 }
 
@@ -2357,9 +2404,7 @@ function migrateLegacyCustomModel(): void {
       model: legacy.model,
       maxTokens: normalizeMaxTokens(legacy.maxTokens),
       maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-      temperature: DEFAULT_TEMPERATURE,
-      topP: DEFAULT_TOP_P,
-      topK: DEFAULT_TOP_K
+      samplingConfigured: true
     }
     writeCustomModelsRaw([migrated])
   } catch {
@@ -2521,6 +2566,7 @@ export function upsertCustomModelConfig(
   )
   const nextRecord: StoredCustomModelRecord = {
     id: targetId,
+    samplingConfigured: true,
     name: normalizedName,
     baseUrl: validatedBaseUrl,
     model: normalizedModel,

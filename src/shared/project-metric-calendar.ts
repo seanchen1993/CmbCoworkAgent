@@ -59,6 +59,10 @@ export function formatProjectDate(value: number | Date): string {
   return new Date(Number(value) + GMT8_MS).toISOString().slice(0, 19).replace("T", " ")
 }
 
+export function formatProjectWorkingDays(value: number | null): string {
+  return value === null || !Number.isFinite(value) ? "—" : `${value.toFixed(2)} 工作日`
+}
+
 export function isFutureProjectRange(range: { from: string }): boolean {
   const from = projectDateMillis(range.from)
   return from !== null && from > Date.now()

@@ -1,6 +1,7 @@
 import { UserGenerationDistribution } from "./UserGenerationDistribution"
 import type { DashboardThreadTraceScope } from "../../../../shared/dashboard-thread-trace-scope"
 import type { ProjectMetricFilters, ProjectMetricGroup } from "../../../../shared/project-metrics"
+import type { FeatureDeliveryOrgOptions } from "../../../../shared/feature-delivery"
 import { EfficiencyGroupFilter } from "./EfficiencyGroupFilter"
 import {
   EFFICIENCY_FILTER_MENU,
@@ -84,7 +85,7 @@ import { OverviewPanel } from "./panels/OverviewPanel"
 import { BotOverviewPanel } from "./panels/BotOverviewPanel"
 import { ProjectModePanel } from "./panels/ProjectModePanel"
 import { DrilldownArrow } from "./DrilldownArrow"
-import { EfficiencyPanel } from "./panels/EfficiencyPanel"
+import { EfficiencyPanel, type EfficiencyView } from "./panels/EfficiencyPanel"
 import { AwardsPanel, type AwardSkillRow, type TeamBenchmarkRow } from "./panels/AwardsPanel"
 import { formatAwardAdoptionExportValues } from "@/lib/award-code-adoption"
 import { STAGE_BUCKET_LABELS, type StageBucket } from "../../../../shared/harness-stage-bucket"
@@ -2259,6 +2260,13 @@ function DashboardContent({
   const [efficiencyDateBasis, setEfficiencyDateBasis] =
     useState<NonNullable<ProjectMetricFilters["dateBasis"]>>("developmentCompleted")
   const [efficiencyGroups, setEfficiencyGroups] = useState<ProjectMetricGroup[]>([])
+  const [featureGroups, setFeatureGroups] = useState<ProjectMetricGroup[]>([])
+  const [efficiencyView, setEfficiencyView] = useState<EfficiencyView>("organization")
+  const [featureOrganizations, setFeatureOrganizations] = useState<{
+    key: string
+    data?: FeatureDeliveryOrgOptions
+    error?: string
+  }>()
   const [botRefreshKey, setBotRefreshKey] = useState(0)
   const [activeMainTab, setActiveMainTab] = useState<DashboardMainTab>("overview")
   const [projectModeAllowed, setProjectModeAllowed] = useState(false)
@@ -2609,13 +2617,42 @@ function DashboardContent({
     }
   }, [activeMainTab, fetchKnowledgeCommitRate, projectModeAllowed, range, selectedOrgLv1List])
 
-  // 研发效能 tab 懒加载：进入 tab 时拉取，时间范围 / 室筛选变化时重拉。
+  const featureViewActive = activeMainTab === "efficiency" && efficiencyView === "feature"
+  const featureOrgKey = JSON.stringify([range, projectMetricRefreshKey])
+  const currentFeatureOrganizations =
+    featureOrganizations?.key === featureOrgKey ? featureOrganizations : undefined
+  useEffect(() => {
+    if (!featureViewActive || !projectModeAllowed) return
+    let active = true
+    void window.api.dashboard
+      .featureDeliveryOrgOptions({ range, factRefreshKey: projectMetricRefreshKey })
+      .then(
+        (result) => {
+          if (active)
+            setFeatureOrganizations({
+              key: featureOrgKey,
+              data: result.data,
+              error: result.success ? undefined : result.error || "获取特性实施组织失败"
+            })
+        },
+        () => {
+          if (active)
+            setFeatureOrganizations({ key: featureOrgKey, error: "获取特性实施组织失败" })
+        }
+      )
+    return () => {
+      active = false
+    }
+  }, [featureOrgKey, featureViewActive, projectMetricRefreshKey, projectModeAllowed, range])
+
+  // 研发效能项目指标懒加载：进入 tab 时拉取，时间范围 / 室筛选变化时重拉。
   // 不挂「仅精益项目」开关——该范围在后端固定，不随开关变化。
   useEffect(() => {
-    if (activeMainTab !== "efficiency" || !projectModeAllowed) return
+    if (activeMainTab !== "efficiency" || !projectModeAllowed || featureViewActive) return
     void fetchEfficiency(range, selectedOrgLv1List, efficiencyGroups, projectMetricRefreshKey)
   }, [
     activeMainTab,
+    featureViewActive,
     fetchEfficiency,
     projectModeAllowed,
     range,
@@ -4653,10 +4690,17 @@ function DashboardContent({
             <>
               <OrgFilterBar
                 value={selectedOrgLv1List}
-                options={orgOptions}
-                loading={loading}
+                options={
+                  featureViewActive ? (currentFeatureOrganizations?.data?.rooms ?? []) : orgOptions
+                }
+                loading={featureViewActive ? !currentFeatureOrganizations : loading}
                 onChange={(rooms) => {
                   setEfficiencyGroups((groups) =>
+                    groups.some((group) => !rooms.includes(group.roomName))
+                      ? groups.filter((group) => rooms.includes(group.roomName))
+                      : groups
+                  )
+                  setFeatureGroups((groups) =>
                     groups.some((group) => !rooms.includes(group.roomName))
                       ? groups.filter((group) => rooms.includes(group.roomName))
                       : groups
@@ -4685,9 +4729,17 @@ function DashboardContent({
                   granularity={granularity}
                   upperOrgLv1={selectedOrgLv1List}
                   dateBasis={efficiencyDateBasis}
-                  value={efficiencyGroups}
-                  onChange={setEfficiencyGroups}
+                  value={featureViewActive ? featureGroups : efficiencyGroups}
+                  onChange={featureViewActive ? setFeatureGroups : setEfficiencyGroups}
                   refreshKey={projectMetricRefreshKey}
+                  featureOptions={
+                    featureViewActive
+                      ? {
+                          data: currentFeatureOrganizations?.data?.groups,
+                          error: currentFeatureOrganizations?.error
+                        }
+                      : undefined
+                  }
                 />
               )}
             </>
@@ -4941,6 +4993,8 @@ function DashboardContent({
             </div>
           ) : activeMainTab === "efficiency" && projectModeAllowed ? (
             <EfficiencyPanel
+              view={efficiencyView}
+              onViewChange={setEfficiencyView}
               data={efficiency}
               pluginFilter={efficiencyPluginFilter}
               onPluginFilterChange={setEfficiencyPluginFilter}
@@ -4949,6 +5003,7 @@ function DashboardContent({
               range={range}
               upperOrgLv1={selectedOrgLv1List}
               selectedGroups={efficiencyGroups}
+              featureGroups={featureGroups}
               dateBasis={efficiencyDateBasis}
               onDateBasisChange={setEfficiencyDateBasis}
               projectMetricRefreshKey={projectMetricRefreshKey}

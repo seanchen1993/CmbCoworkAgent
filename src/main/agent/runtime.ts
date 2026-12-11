@@ -3,6 +3,7 @@ import { getMcpConnectors } from "../storage"
 import { isBotSkill } from "../../shared/bots/skill-selection"
 import { isBotRuntime, templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
@@ -60,9 +61,6 @@ import {
   getSkillEvolutionTurnThreshold as getStoredSkillEvolutionTurnThreshold,
   DEFAULT_MAX_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  DEFAULT_TEMPERATURE,
-  DEFAULT_TOP_P,
-  DEFAULT_TOP_K,
   DEFAULT_THINKING_EFFORT,
   getEnabledPluginSkillSourceMetadata,
   getEnabledPluginSkillMiddlewareSources,
@@ -91,6 +89,8 @@ import {
 } from "./context-summarization-middleware"
 import {
   createTurnCompletionGateMiddleware,
+  openNestedCompletionRun,
+  NESTED_COMPLETION_RUN,
   type TurnFinalDeliveryCheck,
   type TurnCompletionRecoveryCallback
 } from "./turn-completion-integrity"
@@ -2301,6 +2301,17 @@ export function wrapTaskToolWithOwnerMetadata(
       const invocationOwner = taskInvocationOwnerId(config)
       const ownerId = invocationOwner.explicit
       const shellTaskOwnerId = randomUUID()
+      const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
+      if (ownerId) {
+        soloTaskTraceManager?.startTask({
+          ownerId,
+          description:
+            typeof taskInput.description === "string" ? taskInput.description : undefined,
+          subagentType:
+            typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
+        })
+      }
+      const completionRun = openNestedCompletionRun()
       const patchedConfig = {
         ...config,
         // Only a real tool-call id may be exposed as renderer attribution.
@@ -2317,21 +2328,12 @@ export function wrapTaskToolWithOwnerMetadata(
           : {}),
         configurable: {
           ...(config?.configurable ?? {}),
+          [NESTED_COMPLETION_RUN]: completionRun.token,
           [SHELL_TASK_OWNER_CONFIG_KEY]: { id: shellTaskOwnerId },
           [ACTION_STATIONARITY_OWNER_CONFIG_KEY]: invocationOwner.stationarity,
           [SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY]: invocationOwner.stationarity,
           ...(ownerId ? { [SUBAGENT_OWNER_METADATA_KEY]: ownerId } : {})
         }
-      }
-      const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
-      if (ownerId) {
-        soloTaskTraceManager?.startTask({
-          ownerId,
-          description:
-            typeof taskInput.description === "string" ? taskInput.description : undefined,
-          subagentType:
-            typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
-        })
       }
       try {
         // Pass the ToolCall as input so the original re-derives config.toolCall.id
@@ -2365,6 +2367,8 @@ export function wrapTaskToolWithOwnerMetadata(
           )
         }
         throw error
+      } finally {
+        completionRun.close()
       }
     }
   })
@@ -3182,6 +3186,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     createFsMiddleware(),
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
+    createTurnCompletionGateMiddleware({ todoGateEnabled: false }),
     createGradedToolConcurrencyMiddleware(
       toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
     ),
@@ -3697,7 +3702,7 @@ export function getSystemPrompt(
     : `${workspacePath}/src/index.ts`
 
   const shellGuidance = isBashLike
-    ? "- Use Unix/bash commands for shell operations (ls, cat, grep, etc.)"
+    ? BASH_NULL_GUIDANCE
     : isPowerShell
       ? `- **CRITICAL: Commands run in PowerShell (not bash).** You MUST use PowerShell syntax:
   - Chain commands: use \`; \` instead of \`&&\` (PowerShell 5.1 does NOT support \`&&\`)
@@ -5013,9 +5018,6 @@ export function getModelInstance(
     purpose === "context-compaction"
       ? Math.min(configuredMaxOutputTokens, CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS)
       : configuredMaxOutputTokens
-  const temperature = customConfig.temperature ?? DEFAULT_TEMPERATURE
-  const topP = customConfig.topP ?? DEFAULT_TOP_P
-  const topK = customConfig.topK ?? DEFAULT_TOP_K
   const thinkingEffort = customConfig.thinkingEffort ?? DEFAULT_THINKING_EFFORT
   const thinkingConfigured = customConfig.enableThinking === true
   const isDeepSeek = /deepseek/i.test(resolvedModel)
@@ -5042,13 +5044,13 @@ export function getModelInstance(
     ...(purpose === "context-compaction" ? { streaming: true } : {}),
     ...(purpose === "bot-skill-dispatch" ? { disableStreaming: true } : {}),
     maxTokens: maxOutputTokens,
-    ...samplingFields(resolvedModel, { temperature, topP }),
+    ...samplingFields(customConfig),
     // The SDK otherwise aborts the entire fetch after ten minutes, including backoff.
     timeout: MODEL_RETRY_SDK_TIMEOUT_MS,
     maxRetries: 0,
     modelKwargs: {
       parallel_tool_calls: purpose !== "bot-skill-dispatch",
-      ...topKModelKwargs(resolvedModel, topK),
+      ...topKModelKwargs(customConfig.topK),
       chat_template_kwargs: {
         enable_thinking: enableThinking,
         ...(enableThinkingEffort ? { reasoning_effort: thinkingEffort } : {})
@@ -6206,9 +6208,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     includeTimestampRule: runtimePolicy.includeTimestampRule
   })
   const subagentShellGuidance = isBashLike
-    ? "- Use Unix/bash commands for shell operations (ls, cat, grep, etc.)"
+    ? BASH_NULL_GUIDANCE
     : isPowerShell
-      ? `- **CRITICAL: Commands run in PowerShell (not bash).** Use \`; \` instead of \`&&\`, \`$env:VAR\` instead of \`$VAR\`, \`-and\`/\`-or\` instead of \`&&\`/\`||\`. NEVER use bash syntax.`
+      ? `- **CRITICAL: Commands run in PowerShell (not bash).** Use \`; \` instead of \`&&\`, \`$env:VAR\` instead of \`$VAR\`, \`-and\`/\`-or\` instead of \`&&\`/\`||\`. Use \`$null\` for unwanted output. NEVER use bash syntax.`
       : "- Use cmd.exe syntax for shell commands (e.g., dir instead of ls, type instead of cat)\n- Use && to chain commands, use ^ for line continuation, use %VAR% for environment variables"
 
   const filesystemSystemPrompt = `\n\nYou have access to a filesystem. All file paths use fully qualified absolute system paths.
@@ -6956,6 +6958,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
       hookTurnId
     }
 
+    const completionRun = openNestedCompletionRun()
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -7037,7 +7040,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           })
         : undefined
       const streamConfig = {
-        configurable: { thread_id: workerInput.workerThreadId },
+        configurable: { thread_id: workerInput.workerThreadId, [NESTED_COMPLETION_RUN]: completionRun.token },
         callbacks: subagentSessionCallbacks([]),
         signal: workerInput.abortSignal,
         streamMode: ["messages", "values"] as ("messages" | "values")[],
@@ -7414,6 +7417,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       workerTraceError = describeToolError(error)
       throw error
     } finally {
+      completionRun.close()
       workerValuesSnapshotAccumulator?.reset()
       clearActionStationarityTurn(workerInput.workerThreadId, workerActionStationarityTurnId)
       if (workerTracer) {
