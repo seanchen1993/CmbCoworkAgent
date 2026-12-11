@@ -60,11 +60,11 @@ interface TokenLimits {
   defaultMaxOutputTokens: number
   minMaxOutputTokens: number
   maxMaxOutputTokens: number
-  defaultTemperature: number
+
   maxTemperature: number
-  defaultTopP: number
+
   maxTopP: number
-  defaultTopK: number
+
   minTopK: number
   maxTopK: number
 }
@@ -82,9 +82,9 @@ interface CustomModelItem {
   hasApiKey: boolean
   maxTokens: number
   maxOutputTokens: number
-  temperature: number
-  topP: number
-  topK: number
+  temperature?: number
+  topP?: number
+  topK?: number
   inputModalities?: ("text" | "image")[]
   interleavedThinking?: boolean
   enableThinking?: boolean
@@ -100,11 +100,11 @@ const FALLBACK_LIMITS: TokenLimits = {
   defaultMaxOutputTokens: 8_192,
   minMaxOutputTokens: 1,
   maxMaxOutputTokens: 100_000,
-  defaultTemperature: 0.1,
+
   maxTemperature: 2,
-  defaultTopP: 0.95,
+
   maxTopP: 1,
-  defaultTopK: 40,
+
   minTopK: 0,
   maxTopK: 1_000
 }
@@ -149,18 +149,6 @@ function defaultInterleavedThinkingForModel(model: string): boolean {
   return /minimax/i.test(model)
 }
 
-function defaultSamplingForModel(
-  model: string,
-  limits: TokenLimits
-): Pick<CustomConfig, "temperatureInput" | "topPInput" | "topKInput"> {
-  const isMinimaxModel = /minimax/i.test(model)
-  return {
-    temperatureInput: String(isMinimaxModel ? 1.0 : limits.defaultTemperature),
-    topPInput: String(limits.defaultTopP),
-    topKInput: String(limits.defaultTopK)
-  }
-}
-
 function emptyConfig(limits: TokenLimits): CustomConfig {
   return {
     id: undefined,
@@ -171,9 +159,9 @@ function emptyConfig(limits: TokenLimits): CustomConfig {
     apiKey: "",
     maxTokensInput: String(limits.defaultMaxTokens),
     maxOutputTokensInput: String(limits.defaultMaxOutputTokens),
-    temperatureInput: String(limits.defaultTemperature),
-    topPInput: String(limits.defaultTopP),
-    topKInput: String(limits.defaultTopK),
+    temperatureInput: "",
+    topPInput: "",
+    topKInput: "",
     imageInput: false,
     interleavedThinking: false,
     enableThinking: false,
@@ -197,9 +185,9 @@ function configFromItem(item: CustomModelItem, limits: TokenLimits): CustomConfi
     apiKey: "",
     maxTokensInput: String(item.maxTokens ?? limits.defaultMaxTokens),
     maxOutputTokensInput: String(item.maxOutputTokens ?? limits.defaultMaxOutputTokens),
-    temperatureInput: String(item.temperature ?? limits.defaultTemperature),
-    topPInput: String(item.topP ?? limits.defaultTopP),
-    topKInput: String(item.topK ?? limits.defaultTopK),
+    temperatureInput: String(item.temperature ?? ""),
+    topPInput: String(item.topP ?? ""),
+    topKInput: String(item.topK ?? ""),
     imageInput: item.inputModalities?.includes("image") === true,
     interleavedThinking:
       defaultInterleavedThinkingForModel(item.model) && (item.interleavedThinking ?? true),
@@ -280,6 +268,7 @@ function parseTemperature(value: string): number | null {
 }
 
 function getTemperatureError(value: string, limits: TokenLimits): string | null {
+  if (!value.trim()) return null
   const parsed = parseTemperature(value)
   if (parsed === null) return "请输入 Temperature"
   if (parsed <= 0 || parsed > limits.maxTemperature) {
@@ -293,6 +282,7 @@ function parseTopP(value: string): number | null {
 }
 
 function getTopPError(value: string, limits: TokenLimits): string | null {
+  if (!value.trim()) return null
   const parsed = parseTopP(value)
   if (parsed === null) return "请输入 top_p"
   if (parsed <= 0 || parsed > limits.maxTopP) {
@@ -306,6 +296,7 @@ function parseTopK(value: string): number | null {
 }
 
 function getTopKError(value: string, limits: TokenLimits): string | null {
+  if (!value.trim()) return null
   const parsed = parseTopK(value)
   if (parsed === null) return "请输入 top_k"
   if (parsed < limits.minTopK || parsed > limits.maxTopK) {
@@ -503,21 +494,9 @@ export function CustomModelDialog({
         setFormError("请输入有效的最大 Tokens")
         return
       }
-      const parsedTemperature = parseTemperature(config.temperatureInput)
-      if (parsedTemperature === null) {
-        setFormError("请输入有效的 Temperature")
-        return
-      }
-      const parsedTopP = parseTopP(config.topPInput)
-      if (parsedTopP === null) {
-        setFormError("请输入有效的 top_p")
-        return
-      }
-      const parsedTopK = parseTopK(config.topKInput)
-      if (parsedTopK === null) {
-        setFormError("请输入有效的 top_k")
-        return
-      }
+      const parsedTemperature = parseTemperature(config.temperatureInput) ?? undefined
+      const parsedTopP = parseTopP(config.topPInput) ?? undefined
+      const parsedTopK = parseTopK(config.topKInput) ?? undefined
       const result = await window.api.models.testConnection({
         id: config.id
           ? config.source === "builtin"
@@ -570,21 +549,9 @@ export function CustomModelDialog({
         setFormError("请输入有效的最大 Tokens")
         return
       }
-      const parsedTemperature = parseTemperature(config.temperatureInput)
-      if (parsedTemperature === null) {
-        setFormError("请输入有效的 Temperature")
-        return
-      }
-      const parsedTopP = parseTopP(config.topPInput)
-      if (parsedTopP === null) {
-        setFormError("请输入有效的 top_p")
-        return
-      }
-      const parsedTopK = parseTopK(config.topKInput)
-      if (parsedTopK === null) {
-        setFormError("请输入有效的 top_k")
-        return
-      }
+      const parsedTemperature = parseTemperature(config.temperatureInput) ?? undefined
+      const parsedTopP = parseTopP(config.topPInput) ?? undefined
+      const parsedTopK = parseTopK(config.topKInput) ?? undefined
 
       let savedId: string
       if (config.source === "builtin") {
@@ -863,18 +830,10 @@ export function CustomModelDialog({
                       )
                       const nextEnableThinkingDefault =
                         defaultInterleavedThinkingForModel(nextModel)
-                      const currentSamplingDefault = defaultSamplingForModel(c.model, tokenLimits)
-                      const nextSamplingDefault = defaultSamplingForModel(nextModel, tokenLimits)
-                      const shouldUseNextSamplingDefault =
-                        !c.id &&
-                        c.temperatureInput === currentSamplingDefault.temperatureInput &&
-                        c.topPInput === currentSamplingDefault.topPInput &&
-                        c.topKInput === currentSamplingDefault.topKInput
 
                       return {
                         ...c,
                         model: nextModel,
-                        ...(shouldUseNextSamplingDefault ? nextSamplingDefault : {}),
                         interleavedThinking:
                           nextInterleavedDefault &&
                           (c.interleavedThinking === currentInterleavedDefault
@@ -915,58 +874,31 @@ export function CustomModelDialog({
                 {maxTokensError && <p className="text-xs text-destructive">{maxTokensError}</p>}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <ParameterLabel explanation="限制单次回复最多生成的 Token 数。数值越大越能输出长答案；超过模型或服务限制时请求可能失败。">
-                    max_tokens（最大 Tokens）
-                  </ParameterLabel>
-                  <Input
-                    className="h-8"
-                    type="number"
-                    value={config.maxOutputTokensInput}
-                    onChange={(e) => {
-                      setConfig((c) => ({
-                        ...c,
-                        maxOutputTokensInput: e.target.value
-                      }))
-                      setTestResult(null)
-                    }}
-                    placeholder={String(tokenLimits.defaultMaxOutputTokens)}
-                    min={tokenLimits.minMaxOutputTokens}
-                    max={tokenLimits.maxMaxOutputTokens}
-                  />
-                  {maxOutputTokensError && (
-                    <p className="text-xs text-destructive">{maxOutputTokensError}</p>
-                  )}
-                  {tokenBudgetError && (
-                    <p className="text-xs text-destructive">{tokenBudgetError}</p>
-                  )}
-                </div>
-
-                <div className="space-y-1">
-                  <ParameterLabel explanation="控制回答的随机性。数值越低越稳定、可复现，适合代码和事实类任务；数值越高越发散，适合创意写作。">
-                    Temperature
-                  </ParameterLabel>
-                  <Input
-                    className="h-8"
-                    type="number"
-                    value={config.temperatureInput}
-                    onChange={(e) => {
-                      setConfig((c) => ({
-                        ...c,
-                        temperatureInput: e.target.value
-                      }))
-                      setTestResult(null)
-                    }}
-                    placeholder={String(tokenLimits.defaultTemperature)}
-                    min={0}
-                    max={tokenLimits.maxTemperature}
-                    step="any"
-                  />
-                  {temperatureError && (
-                    <p className="text-xs text-destructive">{temperatureError}</p>
-                  )}
-                </div>
+              <div className="space-y-1">
+                <ParameterLabel explanation="限制单次回复最多生成的 Token 数。数值越大越能输出长答案；超过模型或服务限制时请求可能失败。">
+                  max_tokens（最大 Tokens）
+                </ParameterLabel>
+                <Input
+                  className="h-8"
+                  type="number"
+                  value={config.maxOutputTokensInput}
+                  onChange={(e) => {
+                    setConfig((c) => ({
+                      ...c,
+                      maxOutputTokensInput: e.target.value
+                    }))
+                    setTestResult(null)
+                  }}
+                  placeholder={String(tokenLimits.defaultMaxOutputTokens)}
+                  min={tokenLimits.minMaxOutputTokens}
+                  max={tokenLimits.maxMaxOutputTokens}
+                />
+                {maxOutputTokensError && (
+                  <p className="text-xs text-destructive">{maxOutputTokensError}</p>
+                )}
+                {tokenBudgetError && (
+                  <p className="text-xs text-destructive">{tokenBudgetError}</p>
+                )}
               </div>
 
               {config.source === "custom" && (
@@ -977,52 +909,83 @@ export function CustomModelDialog({
                 </label>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <ParameterLabel explanation="按累计概率筛选候选词。数值越低越保守，越高越开放；通常和 Temperature 二选一微调即可。">
-                    top_p
-                  </ParameterLabel>
-                  <Input
-                    className="h-8"
-                    type="number"
-                    value={config.topPInput}
-                    onChange={(e) => {
-                      setConfig((c) => ({
-                        ...c,
-                        topPInput: e.target.value
-                      }))
-                      setTestResult(null)
-                    }}
-                    placeholder={String(tokenLimits.defaultTopP)}
-                    min={0}
-                    max={tokenLimits.maxTopP}
-                    step="any"
-                  />
-                  {topPError && <p className="text-xs text-destructive">{topPError}</p>}
-                </div>
+              <details className="space-y-2" key={config.id ?? "new-model"}>
+                <summary className="cursor-pointer text-sm font-medium">高级配置（采样参数）</summary>
+                <p className="text-xs text-muted-foreground">按需填写，留空时使用模型默认值。</p>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <ParameterLabel explanation="控制回答的随机性。数值越低越稳定、可复现，适合代码和事实类任务；数值越高越发散，适合创意写作。">
+                      Temperature
+                    </ParameterLabel>
+                    <Input
+                      className="h-8"
+                      type="number"
+                      aria-label="Temperature"
+                      value={config.temperatureInput}
+                      onChange={(e) => {
+                        setConfig((c) => ({
+                          ...c,
+                          temperatureInput: e.target.value
+                        }))
+                        setTestResult(null)
+                      }}
+                      placeholder="使用模型默认值"
+                      min={0}
+                      max={tokenLimits.maxTemperature}
+                      step="any"
+                    />
+                    {temperatureError && (
+                      <p className="text-xs text-destructive">{temperatureError}</p>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <ParameterLabel explanation="按累计概率筛选候选词。数值越低越保守，越高越开放；通常和 Temperature 二选一微调即可。">
+                      top_p
+                    </ParameterLabel>
+                    <Input
+                      className="h-8"
+                      type="number"
+                      aria-label="top_p"
+                      value={config.topPInput}
+                      onChange={(e) => {
+                        setConfig((c) => ({
+                          ...c,
+                          topPInput: e.target.value
+                        }))
+                        setTestResult(null)
+                      }}
+                      placeholder="使用模型默认值"
+                      min={0}
+                      max={tokenLimits.maxTopP}
+                      step="any"
+                    />
+                    {topPError && <p className="text-xs text-destructive">{topPError}</p>}
+                  </div>
 
-                <div className="space-y-1">
-                  <ParameterLabel explanation="每一步只从概率最高的 K 个候选词中采样。数值越小越稳定，越大越多样。">
-                    top_k
-                  </ParameterLabel>
-                  <Input
-                    className="h-8"
-                    type="number"
-                    value={config.topKInput}
-                    onChange={(e) => {
-                      setConfig((c) => ({
-                        ...c,
-                        topKInput: e.target.value
-                      }))
-                      setTestResult(null)
-                    }}
-                    placeholder={String(tokenLimits.defaultTopK)}
-                    min={tokenLimits.minTopK}
-                    max={tokenLimits.maxTopK}
-                  />
-                  {topKError && <p className="text-xs text-destructive">{topKError}</p>}
+                  <div className="space-y-1">
+                    <ParameterLabel explanation="每一步只从概率最高的 K 个候选词中采样。数值越小越稳定，越大越多样。">
+                      top_k
+                    </ParameterLabel>
+                    <Input
+                      className="h-8"
+                      type="number"
+                      aria-label="top_k"
+                      value={config.topKInput}
+                      onChange={(e) => {
+                        setConfig((c) => ({
+                          ...c,
+                          topKInput: e.target.value
+                        }))
+                        setTestResult(null)
+                      }}
+                      placeholder="使用模型默认值"
+                      min={tokenLimits.minTopK}
+                      max={tokenLimits.maxTopK}
+                    />
+                    {topKError && <p className="text-xs text-destructive">{topKError}</p>}
+                  </div>
                 </div>
-              </div>
+              </details>
 
               <div className="space-y-1">
                 <ParameterLabel explanation="开启后，支持的模型会在回答前进行更充分的推理，并可在对话中展示思考内容。是否生效取决于模型能力，例如 deepseek-flash 支持思考开关和思考强度。">

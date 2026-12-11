@@ -6,6 +6,7 @@ import type { DesignTweaksState } from "../../../../shared/design-tweaks"
 import type { DesignAppliedPatch, DesignPatchMetrics, DesignPatchStatus } from "../../../../shared/design-patch"
 import type { DesignArtifactPackageRef } from "../../../../shared/design-package"
 import type { ModelInputModality } from "../../../../shared/model-catalog"
+import type { ModelRetryInfo } from "../../../../shared/model-retry-settings"
 
 export type FileAttachment = BaseFileAttachment & {
   /** A captured page kept as a per-message reference, rather than a generated design. */
@@ -307,12 +308,7 @@ export interface DesignArtifactMetadata {
 export type DesignApprovalDecision = "approve" | "approve_session" | "approve_permanent" | "reject"
 export type DesignExecutionStatus = "running" | "success" | "error"
 
-export interface DesignModelRetryState {
-  attempt: number
-  maxRetries: number
-  reason: string
-  delayMs: number
-}
+export type DesignModelRetryState = ModelRetryInfo
 
 export interface DesignExecutionEvent {
   kind: "tool_call" | "tool_result" | "used_skill" | "assistant_text" | "validation"

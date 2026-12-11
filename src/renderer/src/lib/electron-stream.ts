@@ -8,7 +8,7 @@ import {
 } from "@langchain/langgraph-sdk/ui"
 import { extractVisibleReasoning } from "../../../shared/model-reasoning"
 import { replaceLiveStreamMessageId, type LiveStreamMessage } from "./live-stream-messages"
-import { captureModelRetryBaseline, hasModelRetryProgress } from "./model-retry-indicator"
+import { captureModelRetryBaseline, hasModelRetryProgress, hasNewRetryToolCall, type RetryBaseline } from "./model-retry-indicator"
 
 type StreamValues = Record<string, unknown>
 type SubmitOptions = NonNullable<Parameters<UseStreamCustom<StreamValues>["submit"]>[1]> & {
@@ -313,7 +313,7 @@ export function createElectronStream(options: ElectronStreamOptions) {
           }
         })
         return (async function* () {
-          let retryBaseline: Map<string, string> | undefined
+          let retryBaseline: RetryBaseline | undefined
           for await (const transportEvent of events) {
             // ElectronIPCTransport owns the wire conversion. As with the SDK's
             // custom hook, bridge its open event name to StreamManager's union here.
@@ -361,12 +361,19 @@ export function createElectronStream(options: ElectronStreamOptions) {
               typeof custom.attempt === "number" &&
               typeof custom.maxRetries === "number"
             ) {
-              retryBaseline = captureModelRetryBaseline(readMessages(manager.values))
+              if (custom.phase !== "requesting") {
+                retryBaseline = captureModelRetryBaseline(
+                  readMessages(manager.values), custom.retryKind === "completion_gate"
+                )
+              } else if (retryBaseline?.completionGate) {
+                retryBaseline = undefined
+              }
               yield event
               continue
             }
             if (custom?.type === "model_retry_clear") retryBaseline = undefined
 
+            let snapshotProgress = false
             const previousMessages = retryBaseline ? readMessages(manager.values) : undefined
             if (event.event === "values" && event.data && typeof event.data === "object") {
               // IPC also emits todos/workspace-only values; absence of messages
@@ -421,7 +428,8 @@ export function createElectronStream(options: ElectronStreamOptions) {
                   typeof providerOccurrence === "number" ? providerOccurrence : undefined
                 )
                 // Rekeying an existing reply must not look like new assistant output.
-                if (retryBaseline) captureModelRetryBaseline(messages, retryBaseline)
+                const previous = retryBaseline?.messages.get(fromId)
+                if (previous) retryBaseline?.messages.set(toId, previous)
                 manager.setStreamValues({ ...manager.values, messages })
                 continue
               }
@@ -436,6 +444,10 @@ export function createElectronStream(options: ElectronStreamOptions) {
               }
               if (custom?.type === "coordinator_ai_snapshot_message") {
                 const snapshot = custom.assistantMessage as Partial<Message> | undefined
+                // Reasoning-only snapshots can omit content and skip the tuple update below.
+                if (retryBaseline?.completionGate && snapshot?.type === "ai") {
+                  snapshotProgress = hasModelRetryProgress(retryBaseline, [snapshot])
+                }
                 if (
                   snapshot?.type === "ai" &&
                   typeof snapshot.id === "string" &&
@@ -458,7 +470,9 @@ export function createElectronStream(options: ElectronStreamOptions) {
             if (retryBaseline) {
               // The SDK has applied the frame by the time the generator resumes.
               const messages = readMessages(manager.values)
-              if (messages !== previousMessages && hasModelRetryProgress(retryBaseline, messages)) {
+              const toolCallStarted = custom?.type === "tool_call" && typeof custom.messageId === "string" &&
+                Array.isArray(custom.tool_calls) && hasNewRetryToolCall(retryBaseline, custom.messageId, custom.tool_calls)
+              if (snapshotProgress || toolCallStarted || (messages !== previousMessages && hasModelRetryProgress(retryBaseline, messages))) {
                 retryBaseline = undefined
                 yield { event: "custom", data: { type: "model_retry_clear" } }
               }

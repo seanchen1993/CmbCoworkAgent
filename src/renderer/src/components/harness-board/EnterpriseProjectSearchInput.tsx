@@ -5,7 +5,10 @@ import { toast } from "sonner"
 import { Popover, PopoverAnchor } from "@/components/ui/popover"
 import { Input } from "@/components/ui/input"
 import type { HarnessEnterpriseProjectSearchItem } from "../../../../shared/harness-board-types"
+import { cleanIpcError } from "@/lib/harness-ipc-error"
 import { isImeComposing, resolveNormalizedInputValue } from "./harness-ime-input"
+
+export { cleanIpcError } from "@/lib/harness-ipc-error"
 
 export const harnessProjectCreateInputClassName =
   "bg-background text-foreground placeholder:text-muted-foreground/45"
@@ -13,13 +16,6 @@ export const harnessProjectPopoverContentClassName =
   "bg-popover text-popover-foreground data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-[70] origin-[var(--radix-popover-content-transform-origin)] w-[var(--radix-popover-trigger-width)] rounded-md border p-0 shadow-md outline-none"
 export const ENTERPRISE_PROJECT_SEARCH_DEBOUNCE_MS = 300
 const ENTERPRISE_PROJECT_SEARCH_MIN_CHARS = 2
-export function cleanIpcError(error: unknown): string {
-  if (!(error instanceof Error)) return String(error)
-  return error.message
-    .replace(/^Error invoking remote method '[^']+':\s*/i, "")
-    .replace(/^Error:\s*/, "")
-}
-
 export function EnterpriseProjectSearchInput({
   value,
   searchField,

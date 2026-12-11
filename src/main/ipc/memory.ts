@@ -1,3 +1,4 @@
+import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import { isModelAvailable } from "../../shared/model-catalog"
 import { getModelClientOptions } from "../models/connection"
 import { IpcMain } from "electron"
@@ -324,6 +325,8 @@ export function registerMemoryHandlers(ipcMain: IpcMain): void {
         model: new ChatOpenAI({
           model: config.model,
           apiKey: config.apiKey,
+          ...samplingFields(config),
+          modelKwargs: topKModelKwargs(config.topK),
           ...getModelClientOptions(config)
         }),
         memoryDir

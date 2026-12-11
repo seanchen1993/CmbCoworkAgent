@@ -1,3 +1,4 @@
+import type { DashboardOrgScope } from "./project-metrics"
 /** Runtime analysis uses existing telemetry only; dates select membership, metrics are lifetime. */
 export type RunAnalysisRange = { from: string; to: string }
 // Keep "active" for previously saved Agent contexts and internal callers.
@@ -8,8 +9,7 @@ export const RUN_ANALYSIS_MEMBERSHIP_LABELS: Record<RunAnalysisMembership, strin
   created: "所选日期内新建项目（含归档）",
   all: "全部项目"
 }
-export interface RunAnalysisOptions {
-  upperOrgLv1?: string | string[] | null
+export interface RunAnalysisOptions extends DashboardOrgScope {
   fromLeanOnly?: boolean | null
   adapterName?: string | null
   adapterVersion?: string | null

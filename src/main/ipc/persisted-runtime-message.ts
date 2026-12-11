@@ -12,6 +12,7 @@ import {
   MESSAGE_PROVIDER_SOURCE_ID_METADATA_KEY
 } from "../../shared/message-role-collision"
 import { isWorkflowPlumbingTranscriptContent } from "../../shared/checkpoint-transcript"
+import { isMaodouSwitchNotice } from "../../shared/model-switch-notice"
 
 export function stringifyPersistedMessageContent(content: Message["content"]): string {
   if (typeof content === "string") return content
@@ -26,11 +27,13 @@ export function stringifyPersistedMessageContent(content: Message["content"]): s
 }
 
 export function isRuntimeVisiblePersistedMessage(message: Message): boolean {
-  return !isWorkflowPlumbingTranscriptContent(stringifyPersistedMessageContent(message.content))
+  return !isMaodouSwitchNotice(message) &&
+    !isWorkflowPlumbingTranscriptContent(stringifyPersistedMessageContent(message.content))
 }
 
 /** Convert one durable transcript row back to the LangChain message used by the graph. */
 export function persistedMessageToRuntimeMessage(message: Message): BaseMessage | null {
+  if (isMaodouSwitchNotice(message)) return null
   const content = message.content as BaseMessage["content"]
   const providerSourceId = message.provider_source_id?.trim()
   const providerOccurrence = message.provider_occurrence ?? 1

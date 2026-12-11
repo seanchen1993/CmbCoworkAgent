@@ -1,4 +1,5 @@
 export type KnowledgeBaseVisibility = "visible" | "unavailable"
+export type KnowledgeBaseType = 0 | 1
 export type KnowledgeWorkspaceRole = "read" | "write"
 export type KnowledgeWorkspaceStatus = "not_downloaded" | "success" | "failed" | "blocked"
 
@@ -11,6 +12,7 @@ export interface KnowledgeWorkspaceState {
 export interface KnowledgeBaseStateItem {
   idKey: string
   type: "public"
+  knowledgeType: KnowledgeBaseType
   name: string
   description: string
   ownerId: string
@@ -37,9 +39,9 @@ export interface KnowledgeWorkspaceListItem extends KnowledgeWorkspaceState {
 
 export interface KnowledgeBaseListItem extends KnowledgeBaseStateItem {
   workspaces: KnowledgeWorkspaceListItem[]
-  /** Runtime revision after read synchronization; never persisted in the state file. */
+  /** In-memory preview revision after processing write workspace synchronization. */
   previewRevision: number
-  /** Default preview always uses the read workspace. */
+  /** Write workspace path for knowledge base previews and opening the folder. */
   localPath: string
   localValid: boolean
 }

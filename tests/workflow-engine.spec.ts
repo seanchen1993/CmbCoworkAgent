@@ -594,7 +594,7 @@ return "done"`
           })()
       }),
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false
+      isResumableStreamFailure: () => false
     }
   })
   try {
@@ -686,7 +686,7 @@ return "done"`
           })()
       }),
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false
+      isResumableStreamFailure: () => false
     }
   })
   try {
@@ -738,7 +738,7 @@ return "after"`
           })()
       }),
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false
+      isResumableStreamFailure: () => false
     }
   })
 
@@ -4839,7 +4839,7 @@ async function testWorkflowAgentIdentityStableAcrossRetry(): Promise<void> {
   const deps = {
     parentThreadId: "parent",
     cleanupThread: async () => {},
-    isRetryableApiError: (error: unknown) =>
+    isResumableStreamFailure: (error: unknown) =>
       error instanceof Error && error.message === "retryable runtime init",
     createRuntime: async (options: {
       threadId: string
@@ -4883,7 +4883,7 @@ async function testWorkflowRetryBoundarySurvivesSnapshotRollover(): Promise<void
   const deps: WorkflowSubagentDeps = {
     parentThreadId: "parent",
     cleanupThread: async () => {},
-    isRetryableApiError: () => false,
+    isResumableStreamFailure: () => false,
     createRuntime: async ({ additionalTools }) => ({
       stream: async (input) =>
         (async function* (): AsyncIterable<unknown> {
@@ -4938,7 +4938,7 @@ async function testWorktreeSubagentPromptAndBoundaryPropagation(): Promise<void>
   const deps = {
     parentThreadId: "parent",
     cleanupThread: async () => {},
-    isRetryableApiError: () => false,
+    isResumableStreamFailure: () => false,
     createRuntime: async (options: {
       extraSystemPrompt: string
       worktreeIsolation?: WorkflowWorktreeIsolationBoundary
@@ -5368,7 +5368,7 @@ async function testCancelledForegroundCannotLaunchWorkflow(workspace: string): P
         subagentDeps: {
           createRuntime: async () => { throw new Error("Must not execute") },
           cleanupThread: async () => {},
-          isRetryableApiError: () => false
+          isResumableStreamFailure: () => false
         }
       })
       let cancelled = false

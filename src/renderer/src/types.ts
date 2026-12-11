@@ -482,6 +482,7 @@ export interface ToolCall {
 }
 
 export type ToolCallStatus =
+  | "result_unloaded" // Renderer-only when the result may fall inside a released history page.
   | "queued"
   | "awaiting_approval"
   | "running"

@@ -131,6 +131,7 @@ import AdmZip from "adm-zip"
 import type { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage, AIMessage } from "@langchain/core/messages"
 import { deleteThreadCheckpoint, getOpenworkDir } from "../storage"
+import type { ModelRetryInfo } from "../../shared/model-retry-settings"
 import {
   closeCheckpointer,
   createAgentRuntime,
@@ -139,7 +140,7 @@ import {
   type ModelRetryHooks
 } from "../agent/runtime"
 import { READ_FILE_DEFAULT_LIMIT } from "../agent/read-file-output"
-import { isRetryableApiError } from "../agent/failover"
+import { isResumableStreamFailure } from "../agent/failover"
 import { SkillUsageDetector } from "../agent/skill-evolution/usage-detector"
 
 const DESIGN_MODEL_MAX_RETRY_ATTEMPTS = 11 // 1 initial request + 10 retries
@@ -395,7 +396,7 @@ function validateDesignRunModel(
   return config
 }
 
-function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | null {
+function getModel(modelId?: string, retryHooks?: ModelRetryHooks, sessionId?: string): ChatOpenAI | null {
   const config = getDesignModelConfig(modelId)
   if (!config) return null
   const beforeAttempt = config.transport === "idle-gateway"
@@ -405,7 +406,8 @@ function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | 
     config,
     retryHooks
       ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS, undefined, beforeAttempt)
-      : undefined
+      : undefined,
+    sessionId
   )
 }
 
@@ -2101,7 +2103,6 @@ function getReadFilePath(args: Record<string, unknown> | undefined): string {
   )
 }
 
-const DESIGN_CHECKPOINT_RESET_STATUS_CODES = new Set([432, 433, 485])
 const HTTP_STATUS_IN_MESSAGE_RE = /\b(4\d{2}|5\d{2})\b/
 
 function getModelHttpStatusCode(error: unknown): number | null {
@@ -2119,11 +2120,6 @@ function getModelHttpStatusCode(error: unknown): number | null {
   const message = error instanceof Error ? error.message : String(error ?? "")
   const match = HTTP_STATUS_IN_MESSAGE_RE.exec(message)
   return match ? Number.parseInt(match[1], 10) : null
-}
-
-function shouldResetDesignCheckpointForRetry(error: unknown): boolean {
-  const status = getModelHttpStatusCode(error)
-  return status !== null && DESIGN_CHECKPOINT_RESET_STATUS_CODES.has(status)
 }
 
 function isToolMessageError(kwargs: Record<string, unknown>): boolean {
@@ -2195,16 +2191,10 @@ function buildSelectedDesignSystemContext(designSystemId: string | undefined): s
 }
 
 function buildDesignModelRetryHooks(send: (data: object) => void): ModelRetryHooks {
+  const sendRetry = (info: ModelRetryInfo): void => send({ type: "model_retry", ...info })
   return {
-    onRetry: (info) => {
-      send({
-        type: "model_retry",
-        attempt: info.attempt,
-        maxRetries: info.maxRetries,
-        reason: info.reason,
-        delayMs: info.delayMs
-      })
-    },
+    onRetry: sendRetry,
+    onRetryStart: sendRetry,
     onRetrySuccess: () => {
       send({ type: "model_retry_clear" })
     }
@@ -2437,7 +2427,7 @@ export function registerDesignHandlers(): void {
         const controller = new AbortController()
         const selected = getDesignModelConfig(request.modelId)
         const model = selected ? getModelInstance({ ...selected, maxOutputTokens: Math.min(selected.maxOutputTokens ?? 8192, 8192) },
-          buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent)), 3) : null
+          buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent))) : null
         let localMetrics: DesignPatchMetrics | undefined
         if (!model || !request.patch) { activeSessions.delete(runId); throw new Error("未配置模型或局部修改目标无效") }
         const layout = resolveDesignLayout({
@@ -3276,7 +3266,7 @@ export function registerDesignHandlers(): void {
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), sessionId)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return
@@ -3368,7 +3358,7 @@ export function registerDesignHandlers(): void {
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), tabId || sessionId)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return
@@ -4217,20 +4207,15 @@ export function registerDesignHandlers(): void {
               return await currentAgent.stream({ messages: [humanMessage] }, runtimeStreamConfig)
             } catch (initialStreamErr) {
               if (controller.signal.aborted) throw initialStreamErr
-              if (!isRetryableApiError(initialStreamErr) || initialStreamRetriesLeft <= 0) {
+              if (!isResumableStreamFailure(initialStreamErr) || initialStreamRetriesLeft <= 0) {
                 throw initialStreamErr
               }
               initialStreamRetriesLeft--
               const errMsg = initialStreamErr instanceof Error ? initialStreamErr.message : String(initialStreamErr)
-              const resetCheckpoint = shouldResetDesignCheckpointForRetry(initialStreamErr)
               console.warn(
-                `[Design:Agent] Initial stream error "${errMsg}", ${resetCheckpoint ? "restarting with fresh checkpoint" : "retrying initial stream"} (${initialStreamRetriesLeft} retries left)`
+                `[Design:Agent] Initial stream error "${errMsg}", retrying initial stream (${initialStreamRetriesLeft} retries left)`
               )
               await sleepDesignRetryDelay(500, controller.signal)
-              if (resetCheckpoint) {
-                await closeCheckpointer(runtimeThreadId)
-                deleteThreadCheckpoint(runtimeThreadId)
-              }
               currentAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
             }
           }
@@ -4265,8 +4250,7 @@ export function registerDesignHandlers(): void {
           }
 
           // Mid-stream retry loop mirrors chat module (ipc/agent.ts). Retryable
-          // stream interruptions rebuild the runtime and resume from checkpoint;
-          // provider unavailable statuses restart from a clean checkpoint.
+          // stream interruptions rebuild the runtime and resume from checkpoint.
           // eslint-disable-next-line no-constant-condition
           while (true) {
             try {
@@ -4466,28 +4450,17 @@ export function registerDesignHandlers(): void {
               break
             } catch (midStreamErr) {
               if (controller.signal.aborted) throw midStreamErr
-              if (!isRetryableApiError(midStreamErr) || midStreamRetriesLeft <= 0) {
+              if (!isResumableStreamFailure(midStreamErr) || midStreamRetriesLeft <= 0) {
                 throw midStreamErr
               }
               midStreamRetriesLeft--
               const errMsg = midStreamErr instanceof Error ? midStreamErr.message : String(midStreamErr)
-              const resetCheckpoint = shouldResetDesignCheckpointForRetry(midStreamErr)
               console.warn(
-                `[Design:Agent] Mid-stream error "${errMsg}", ${resetCheckpoint ? "restarting with fresh checkpoint" : "resuming from checkpoint"} (${midStreamRetriesLeft} retries left)`
+                `[Design:Agent] Mid-stream error "${errMsg}", resuming from checkpoint (${midStreamRetriesLeft} retries left)`
               )
               await sleepDesignRetryDelay(500, controller.signal)
-              if (resetCheckpoint) {
-                await closeCheckpointer(runtimeThreadId)
-                deleteThreadCheckpoint(runtimeThreadId)
-                runtimeAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
-                streamedText = ""
-                finalMessageText = ""
-                stream = await runtimeAgent.stream({ messages: [humanMessage] }, runtimeStreamConfig)
-              } else {
-                // null input = resume from LangGraph checkpoint, do not re-send the human message
-                runtimeAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
-                stream = await runtimeAgent.stream(null, runtimeStreamConfig)
-              }
+              runtimeAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
+              stream = await runtimeAgent.stream(null, runtimeStreamConfig)
             }
           }
 

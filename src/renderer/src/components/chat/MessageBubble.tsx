@@ -19,6 +19,7 @@ import { useReasoningExpansion } from "./reasoning-expansion-context"
 import { getCollapsedToolCallSummary } from "../../../../shared/tool-call-summary"
 import { formatBtwMessageForCopy } from "@/lib/btw-references"
 import { getSystemNoticePresentation, parseGoalNoticeText, systemNoticeBlockText } from "../../../../shared/goal-notice-presentation"
+import { isMaodouSwitchNotice, summarizeMaodouSwitchNotice } from "../../../../shared/model-switch-notice"
 import { stripThinkBlocksForDisplay } from "../../../../shared/think-block-display"
 import { openToolFilePreview } from "@/lib/resource-preview-events"
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react"
@@ -219,6 +220,7 @@ function getToolPreviewPath(toolCall: {
 }
 
 const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
+  result_unloaded: "结果未载入",
   queued: "等待执行",
   awaiting_approval: "等待确认",
   running: "处理中",
@@ -230,6 +232,8 @@ const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
 
 function getToolStatusMeta(status: ToolCallStatus): { label: string; className: string } {
   switch (status) {
+    case "result_unloaded":
+      return { label: "结果未载入", className: "text-muted-foreground" }
     case "completed":
       return {
         label: "OK",
@@ -618,6 +622,18 @@ function MessageBubbleImpl({
       ? message.content.map(systemNoticeBlockText).filter(Boolean).join("\n")
       : message.content
     if (!text) return null
+    if (isMaodouSwitchNotice(message)) {
+      return (
+        <div className="my-2 flex justify-center px-2 text-xs leading-5 text-muted-foreground">
+          <span className="inline-flex min-w-0 items-center gap-1.5" title={text}>
+            <Info className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+            <span data-chat-search-text className="truncate">
+              {summarizeMaodouSwitchNotice(text)}
+            </span>
+          </span>
+        </div>
+      )
+    }
     const notice = getSystemNoticePresentation(text)
     if (!notice.text) return null
     const Icon = notice.tone === "success" ? Check : notice.goal ? Flag : Info
@@ -1189,6 +1205,15 @@ function MessageBubbleImpl({
       />
     ) : null
 
+  const isToolCallPendingApproval = (callId: string | undefined, slot: number): boolean => {
+    if (pendingApprovalToolCallKeys) {
+      return pendingApprovalToolCallKeys.has(getWorkerToolUiKey(message.id, callId, slot))
+    }
+    const pendingIds = pendingApproval?.pendingToolCallIds
+    if (pendingIds?.length) return Boolean(callId && pendingIds.includes(callId))
+    return Boolean(callId && pendingApproval?.tool_call?.id === callId)
+  }
+
   return withReplyMenu(
     <div data-message-bubble="assistant" className="group overflow-hidden space-y-1.5">
       {shouldShowMessageHead && !compact?.hideAssistantHead && (
@@ -1276,15 +1301,7 @@ function MessageBubbleImpl({
               const toolState = toolCallStates?.get(toolId)
               const resolvedToolCall = hydrateToolCall(toolCall, toolState)
               const result = toolResults?.get(toolId)
-              const pendingIds = pendingApproval?.pendingToolCallIds
-              const needsApproval = pendingApprovalToolCallKeys
-                ? pendingApprovalToolCallKeys.has(toolId)
-                : Boolean(
-                    pendingIds?.length
-                      ? pendingIds.includes(toolCall.id)
-                      : pendingApproval?.tool_call?.id &&
-                          pendingApproval.tool_call.id === toolCall.id
-                  )
+              const needsApproval = isToolCallPendingApproval(toolCall.id, index)
               const inferredStatus: ToolCallStatus =
                 (presentation === "bot"
                   ? (botToolResultStatus(resolvedToolCall, result) ?? toolState?.status)
@@ -1555,11 +1572,7 @@ function MessageBubbleImpl({
             {pendingApproval &&
               (pendingApproval.pendingCount ?? 1) > 1 &&
               onApprovalDecision &&
-              message.tool_calls!.some(
-                (tc) =>
-                  pendingApproval.pendingToolCallIds?.includes(tc.id) ||
-                  pendingApproval.tool_call?.id === tc.id
-              ) && (
+              message.tool_calls!.some((tc, slot) => isToolCallPendingApproval(tc.id, slot)) && (
                 <div className="rounded-sm border border-amber-500/50 bg-amber-500/5 px-3 py-2.5 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap">

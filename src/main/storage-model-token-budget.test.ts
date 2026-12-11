@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -75,4 +75,30 @@ describe("stored model token budgets", () => {
       maxOutputTokens: 27_799
     })
   })
+  it("resets all legacy sampling values, then preserves explicit settings across restart", async () => {
+    const storage = await import("./storage")
+    const root = storage.getOpenworkDir()
+    const model = { id: "legacy", name: "Legacy", baseUrl: "https://example.test/v1", model: "qwen" }
+    const legacy = { temperature: 0.7, topP: 0.8, topK: 100, enableThinking: true }
+    await writeFile(join(root, "custom-models.json"), JSON.stringify([{ ...model, ...legacy }]))
+    await writeFile(join(root, "settings.json"), JSON.stringify({ builtinModelOverrides: { pro: legacy } }))
+    expect(storage.getBuiltinModelOverrides().pro).toEqual({ enableThinking: true })
+    expect(storage.getCustomModelConfigById(model.id)).toMatchObject({
+      temperature: undefined, topP: undefined, topK: undefined, enableThinking: true
+    })
+    expect(JSON.parse(await readFile(join(root, "custom-models.json"), "utf8"))[0]).toEqual({
+      ...model, enableThinking: true
+    })
+    storage.setBuiltinModelOverride("pro", { temperature: 0.1 })
+    storage.upsertCustomModelConfig({ ...model, topP: 0.95, topK: 0 })
+    vi.resetModules()
+    const restarted = await import("./storage")
+    expect(restarted.getBuiltinModelOverrides().pro.temperature).toBe(0.1)
+    expect(restarted.getCustomModelPublicConfigById(model.id)).toMatchObject({
+      temperature: undefined, topP: 0.95, topK: 0
+    })
+    restarted.upsertCustomModelConfig(model)
+    expect(restarted.getCustomModelConfigById(model.id)?.topP).toBeUndefined()
+  })
+
 })

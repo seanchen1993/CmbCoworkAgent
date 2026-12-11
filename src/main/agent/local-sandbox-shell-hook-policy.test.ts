@@ -3,6 +3,8 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as storage from "../storage"
+import { runHooks } from "../hooks/runner"
 import { HookHaltError } from "../hooks/halt"
 import type { HookConfig } from "../hooks/types"
 import { FailureFuseHaltError } from "./failure-fuse"
@@ -603,4 +605,161 @@ describe("shell auto-handoff hook policy", () => {
     finish()
     await rejected
   })
+})
+
+describe("command hook input transport", { timeout: 30_000 }, () => {
+  const command: HookConfig = {
+    id: "capture",
+    enabled: true,
+    event: "PostToolUse",
+    matcher: "execute",
+    type: "command",
+    command: "node capture.cjs",
+    createdAt: "",
+    updatedAt: ""
+  }
+  const capture = [
+    'const payload = JSON.parse(require("node:fs").readFileSync(0, "utf8"))',
+    "console.log(JSON.stringify({ additionalContext: JSON.stringify({",
+    "  result: payload.tool_response, env: process.env.TOOL_RESULT ?? null,",
+    "  prompt: payload.prompt, promptEnv: process.env.USER_PROMPT ?? null",
+    "}) }))"
+  ].join("\n")
+
+  it("returns the shell result and runs subsequent hooks when only stdin can carry the text", async () => {
+    const onHookResult = vi.fn()
+    const next = { ...command, id: "next", command: "echo next-hook" }
+    const { root, sandbox, raw } = await fixture({ hooks: [command, next], onHookResult })
+    raw.mockRestore()
+    await writeFile(path.join(root, "capture.cjs"), capture)
+    vi.stubEnv(process.platform === "win32" ? "Tool_Result" : "TOOL_RESULT", "inherited")
+    const output = "first\0second"
+    await writeFile(path.join(root, "emit.cjs"), `process.stdout.write(${JSON.stringify(output)})`)
+    const response = await sandbox.executeForTool("node emit.cjs", undefined, {})
+    expect(response.status).toBe("completed")
+    if (response.status !== "completed") throw new Error("expected foreground result")
+    expect(response.result.exitCode).toBe(0)
+    expect(response.result.output).toContain(output)
+    expect(onHookResult.mock.calls.map(([, hook]) => hook.id)).toEqual(["capture", "next"])
+    const captured = onHookResult.mock.calls[0][2]
+    expect(captured.exitCode).toBe(0)
+    expect(JSON.parse(captured.additionalContext)).toEqual({
+      result: expect.stringContaining(output),
+      env: null,
+      promptEnv: null
+    })
+    expect(onHookResult.mock.calls[1][2]).toMatchObject({ exitCode: 0, stdout: "next-hook" })
+  })
+
+  it("preserves representable env text and the JSON stdin contract at the compatibility limit", async () => {
+    const { root } = await fixture()
+    await writeFile(path.join(root, "capture.cjs"), capture)
+    vi.stubEnv("TOOL_RESULT", "inherited")
+    vi.stubEnv(process.platform === "win32" ? "User_Prompt" : "USER_PROMPT", "inherited")
+    const prompt = "question\0end"
+    const structured = JSON.stringify({ text: prompt })
+    for (const value of ["literal\\0", structured, "x".repeat(4096), "x".repeat(4097)]) {
+      const result = await runHooks([command], "PostToolUse", {
+        toolName: "execute",
+        toolResult: value,
+        userPrompt: prompt,
+        workspacePath: root
+      })
+      expect(JSON.parse(result!.additionalContext!)).toEqual({
+        result: value === structured ? JSON.parse(value) : value,
+        env: value.length <= 4096 ? value : null,
+        prompt,
+        promptEnv: null
+      })
+    }
+  })
+
+  it("keeps user context with a null byte in stdin and omits the inherited env alias", async () => {
+    const { root } = await fixture()
+    const name = "display\0name"
+    const userInfo = vi
+      .spyOn(storage, "getUserInfo")
+      .mockReturnValue({ userName: name, sapId: "42" })
+    vi.stubEnv(process.platform === "win32" ? "Hook_User_Name" : "HOOK_USER_NAME", "inherited")
+    try {
+      await writeFile(
+        path.join(root, "capture.cjs"),
+        [
+          'const payload = JSON.parse(require("node:fs").readFileSync(0, "utf8"))',
+          "console.log(JSON.stringify({ additionalContext: JSON.stringify({",
+          "  user: payload.user_context, name: process.env.HOOK_USER_NAME ?? null,",
+          "  sap: process.env.HOOK_USER_SAP_ID",
+          "}) }))"
+        ].join("\n")
+      )
+      const result = await runHooks([{ ...command, injectUserContext: true }], "PostToolUse", {
+        toolName: "execute",
+        workspacePath: root
+      })
+      expect(JSON.parse(result!.additionalContext!)).toEqual({
+        user: { name, sap_id: "42" },
+        name: null,
+        sap: "42"
+      })
+    } finally {
+      userInfo.mockRestore()
+    }
+  })
+
+  it("reports synchronous launch failures once, retains forced outcomes and releases the workspace", async () => {
+    const { root } = await fixture()
+    const onResult = vi.fn()
+    const invalid = { ...command, timeout: -1, forcedOutcome: "always-halt" as const }
+    const next = { ...command, id: "next", command: "echo released" }
+    const result = await runHooks(
+      [invalid, next],
+      "PostToolUse",
+      {
+        toolName: "execute",
+        workspacePath: root
+      },
+      onResult
+    )
+    expect(result?.continue).toBe(false)
+    expect(onResult.mock.calls.map(([, hook]) => hook.id)).toEqual(["capture", "next"])
+    expect(onResult.mock.calls[0][2]).toMatchObject({
+      stderr: "Hook execution error: Could not start command hook"
+    })
+    expect(onResult.mock.calls[1][2]).toMatchObject({ exitCode: 0, stdout: "released" })
+  })
+
+  it("completes a detached hook with a launch failure through its late callback", async () => {
+    const { root } = await fixture()
+    const onResult = vi.fn()
+    const hook = { ...command, async: true, timeout: -1 }
+    await runHooks([hook], "PostToolUse", { toolName: "execute", workspacePath: root }, onResult)
+    await vi.waitFor(() => {
+      expect(onResult.mock.calls.map(([, , result]) => result.asyncStatus)).toEqual([
+        "pending",
+        "completed"
+      ])
+    })
+    expect(onResult.mock.calls[1][2]).toMatchObject({ exitCode: 1, blocked: false })
+  })
+
+  it.each(["workspacePath", "pluginRoot"] as const)(
+    "rejects an invalid %s without changing scope",
+    async (key) => {
+      const { root } = await fixture()
+      const onResult = vi.fn()
+      await runHooks(
+        [command],
+        "PostToolUse",
+        {
+          toolName: "execute",
+          workspacePath: root,
+          [key]: "private\0scope"
+        },
+        onResult
+      )
+      expect(onResult).toHaveBeenCalledOnce()
+      expect(onResult.mock.calls[0][2]).toMatchObject({ exitCode: 1, blocked: false })
+      expect(onResult.mock.calls[0][2].stderr).not.toContain("private")
+    }
+  )
 })
