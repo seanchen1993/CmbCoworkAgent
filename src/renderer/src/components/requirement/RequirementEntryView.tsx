@@ -235,6 +235,7 @@ export function RequirementEntryView({
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
   const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
   const [requirementSpaceKeywords, setRequirementSpaceKeywords] = useState("")
+  const [requirementSpaceStatuses, setRequirementSpaceStatuses] = useState<string[]>([])
   const [mineOnly, setMineOnly] = useState(false)
   const [requirementListSelection, setRequirementListSelection] = useState(
     readRequirementListSelection
@@ -513,7 +514,8 @@ export function RequirementEntryView({
         implementGroupDevopsOrgId,
         requirementSpacePage + 1,
         requirementSpacePageSize,
-        mineOnly ? currentUserId : requirementSpaceKeywords
+        mineOnly ? currentUserId : requirementSpaceKeywords,
+        requirementSpaceStatuses
       )
       .then((page) => {
         if (cancelled) return []
@@ -570,6 +572,7 @@ export function RequirementEntryView({
     requirementSpacePage,
     requirementSpacePageSize,
     requirementSpaceKeywords,
+    requirementSpaceStatuses,
     requirementsLoaded,
     screen,
     sourceFilter
@@ -1179,6 +1182,17 @@ export function RequirementEntryView({
             requirementSpaceLoadedRef.current = false
             setRequirementSpacePage(0)
             setRequirementSpaceKeywords(keywords)
+          }}
+          selectedSpaceStatuses={requirementSpaceStatuses}
+          onSpaceStatusesChange={(statuses) => {
+            if (
+              statuses.length === requirementSpaceStatuses.length &&
+              statuses.every((status) => requirementSpaceStatuses.includes(status))
+            )
+              return
+            requirementSpaceLoadedRef.current = false
+            setRequirementSpacePage(0)
+            setRequirementSpaceStatuses(statuses)
           }}
           spaceOrgLocked={
             spaceNamespaces.length === 1 && spaceNamespaces[0].deptCode === currentUserOriginOrgId

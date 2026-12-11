@@ -316,18 +316,22 @@ export const leanstarRequirementsApi = {
     implementGroupDevopsOrgId: string,
     page = 1,
     size = 15,
-    keywords = ""
+    keywords = "",
+    productRequirementStatus: string[] = []
   ): Promise<PageResponse<ProductRequirement>> {
     if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
       const groupIndex = Number(implementGroupDevopsOrgId.slice("mock-org-".length)) - 1
-      const items = REQUIREMENT_SPACE_MOCK_ITEMS.filter(
-        (_, index) => index % 8 === groupIndex
-      ).filter((item) => {
-        const ownerId = typeof item.owner === "string" ? item.owner : (item.owner?.id ?? "")
-        return `${item.code} ${item.title} ${item.ownerName ?? ""} ${item.ownerSapId ?? ""} ${ownerId}`
-          .toLocaleLowerCase()
-          .includes(keywords.trim().toLocaleLowerCase())
-      })
+      const items = REQUIREMENT_SPACE_MOCK_ITEMS.filter((_, index) => index % 8 === groupIndex)
+        .filter(
+          (item) =>
+            !productRequirementStatus.length || productRequirementStatus.includes(item.status ?? "")
+        )
+        .filter((item) => {
+          const ownerId = typeof item.owner === "string" ? item.owner : (item.owner?.id ?? "")
+          return `${item.code} ${item.title} ${item.ownerName ?? ""} ${item.ownerSapId ?? ""} ${ownerId}`
+            .toLocaleLowerCase()
+            .includes(keywords.trim().toLocaleLowerCase())
+        })
       return Promise.resolve({
         content: items.slice((page - 1) * size, page * size),
         total: items.length
@@ -339,6 +343,7 @@ export const leanstarRequirementsApi = {
         implementGroupDevopsOrgId,
         category: "BY_REQUIREMENT",
         keywords,
+        productRequirementStatus,
         page,
         size
       })

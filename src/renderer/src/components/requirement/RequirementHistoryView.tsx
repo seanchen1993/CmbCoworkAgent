@@ -23,6 +23,7 @@ import { useAppStore } from "@/lib/store"
 import { useRequirementStore } from "./requirement-store"
 import { filterRequirements, type RequirementSourceFilter } from "./requirement-history-filter"
 import { REQUIREMENT_SPACE_LIST_QUERY_KEY } from "./requirement-navigation"
+import { REQUIREMENT_SPACE_STATUS_LABELS } from "./requirement-space-status-labels"
 
 const sourceFilters: Array<{ value: RequirementSourceFilter; label: string }> = [
   { value: "local", label: "本地" },
@@ -36,6 +37,91 @@ const localStatuses = [
 ] as const
 type LocalStatus = (typeof localStatuses)[number]["value"]
 const allLocalStatuses: LocalStatus[] = localStatuses.map(({ value }) => value)
+const spaceStatuses = Object.entries(REQUIREMENT_SPACE_STATUS_LABELS)
+  .filter(([value]) => value !== "CHECKING_SUCCESS")
+  .map(([value, label]) => ({ value, label }))
+
+function StatusSelect({
+  options,
+  selected,
+  allSelected,
+  onChange,
+  onSelectAll,
+  onConfirm,
+  triggerLabel
+}: {
+  options: ReadonlyArray<{ value: string; label: string }>
+  selected: string[]
+  allSelected: boolean
+  onChange: (statuses: string[]) => void
+  onSelectAll?: () => void
+  onConfirm?: () => void
+  triggerLabel?: string
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          className="h-9 gap-2 rounded-lg bg-background-elevated text-xs hover:bg-background-elevated"
+        >
+          状态：{triggerLabel ?? (allSelected ? "全部" : `${selected.length}项`)}
+          <ChevronDown className="size-3.5" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-52 bg-background-elevated p-1">
+        <div className="max-h-64 overflow-y-auto">
+          {onSelectAll && (
+            <button
+              type="button"
+              aria-pressed={allSelected}
+              className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+              onClick={onSelectAll}
+            >
+              全部
+              {allSelected && <Check className="size-3.5 shrink-0 text-primary" />}
+            </button>
+          )}
+          {options.map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={selected.includes(value)}
+              className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+              onClick={() =>
+                onChange(
+                  selected.includes(value)
+                    ? selected.filter((status) => status !== value)
+                    : [...selected, value]
+                )
+              }
+            >
+              {label}
+              {selected.includes(value) && <Check className="size-3.5 shrink-0 text-primary" />}
+            </button>
+          ))}
+        </div>
+        {onConfirm && (
+          <div className="border-t border-border p-1 pt-2">
+            <Button
+              type="button"
+              size="sm"
+              className="w-full text-xs"
+              onClick={() => {
+                onConfirm()
+                setOpen(false)
+              }}
+            >
+              确定
+            </Button>
+          </div>
+        )}
+      </PopoverContent>
+    </Popover>
+  )
+}
 
 function takeSpaceListQuery(): string {
   const query = window.sessionStorage.getItem(REQUIREMENT_SPACE_LIST_QUERY_KEY) || ""
@@ -52,6 +138,8 @@ export function RequirementHistoryView({
   requirementSpaceLoading,
   requirementSpaceError,
   onSearchQueryChange,
+  selectedSpaceStatuses,
+  onSpaceStatusesChange,
   spaceOrgLocked,
   spaceNamespaces,
   spaceOrganizationTree,
@@ -81,6 +169,8 @@ export function RequirementHistoryView({
   requirementSpaceLoading: boolean
   requirementSpaceError: string | null
   onSearchQueryChange: (keywords: string) => void
+  selectedSpaceStatuses: string[]
+  onSpaceStatusesChange: (statuses: string[]) => void
   spaceOrgLocked: boolean
   spaceNamespaces: KanbanTroopNode[]
   spaceOrganizationTree: KanbanTroopNode[]
@@ -120,6 +210,7 @@ export function RequirementHistoryView({
   const [query, setQuery] = useState(initialQuery)
   const [localPage, setLocalPage] = useState(initialLocalPage)
   const [selectedStatuses, setSelectedStatuses] = useState<LocalStatus[]>(allLocalStatuses)
+  const [draftSpaceStatuses, setDraftSpaceStatuses] = useState<string[]>(selectedSpaceStatuses)
   const threads = useAppStore((state) => state.threads)
   const developingRequirementIds = useMemo(
     () =>
@@ -297,6 +388,23 @@ export function RequirementHistoryView({
                   </span>
                 )}
               </form>
+              {sourceFilter === "space" && (
+                <StatusSelect
+                  options={spaceStatuses}
+                  selected={draftSpaceStatuses}
+                  allSelected={draftSpaceStatuses.length === 0}
+                  onChange={setDraftSpaceStatuses}
+                  onSelectAll={() => setDraftSpaceStatuses([])}
+                  triggerLabel={
+                    selectedSpaceStatuses.length ? `${selectedSpaceStatuses.length}项` : "全部"
+                  }
+                  onConfirm={() => {
+                    setQuery(searchInput)
+                    onSearchQueryChange(searchInput.trim())
+                    onSpaceStatusesChange(draftSpaceStatuses)
+                  }}
+                />
+              )}
               {sourceFilter === "space" && !spaceOrgLocked && (
                 <RequirementSpaceTreeSelect
                   namespaces={spaceNamespaces}
@@ -307,43 +415,12 @@ export function RequirementHistoryView({
                 />
               )}
               {sourceFilter === "local" && (
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="h-9 gap-2 rounded-lg bg-background-elevated text-xs hover:bg-background-elevated"
-                    >
-                      状态
-                      {selectedStatuses.length === allLocalStatuses.length
-                        ? "：全部"
-                        : `：${selectedStatuses.length}项`}
-                      <ChevronDown className="size-3.5" />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" className="w-52 bg-background-elevated p-1">
-                    {localStatuses.map(({ value, label }) => (
-                      <button
-                        key={value}
-                        type="button"
-                        aria-pressed={selectedStatuses.includes(value)}
-                        className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
-                        onClick={() =>
-                          setSelectedStatuses((current) =>
-                            current.includes(value)
-                              ? current.filter((status) => status !== value)
-                              : [...current, value]
-                          )
-                        }
-                      >
-                        {label}
-                        {selectedStatuses.includes(value) && (
-                          <Check className="size-3.5 shrink-0 text-primary" />
-                        )}
-                      </button>
-                    ))}
-                  </PopoverContent>
-                </Popover>
+                <StatusSelect
+                  options={localStatuses}
+                  selected={selectedStatuses}
+                  allSelected={selectedStatuses.length === allLocalStatuses.length}
+                  onChange={(statuses) => setSelectedStatuses(statuses as LocalStatus[])}
+                />
               )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
