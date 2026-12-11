@@ -1432,19 +1432,18 @@ describe("chat image input", () => {
         await vi.waitFor(() => expect(data.byteLength).toBe(0), { timeout: 5000 })
       }
       await expect(decodeChatImage("excess.png", Uint8Array.from(pixels).buffer)).rejects.toThrow("其他图片正在处理")
-      const staging = Promise.withResolvers<AbortSignal | undefined>()
-      const result = prepareBotInputImages(task, "parent", body, files, controller.signal, (...args) => {
-        staging.resolve(args[3]?.signal)
-        return stageChatImage(...args)
-      })
-      const staged = expect(result).resolves.toMatchObject([{ slot: 0, filename: "photo.png" }])
+      // With all three workers held, this signal is first subscribed by the waiting decode.
+      const subscribed = vi.spyOn(controller.signal, "addEventListener")
+      const staged = prepareBotInputImages(task, "parent", body, files, controller.signal)
+        .then(images => ({ images }), error => ({ error }))
       try {
-        expect(await staging.promise).toBe(controller.signal)
+        await vi.waitFor(() => expect(subscribed).toHaveBeenCalledWith("abort", expect.any(Function), { once: true }),
+          { timeout: 5000 })
       } finally {
         Atomics.store(gate, 0, 1)
         Atomics.notify(gate, 0)
-        await staged
       }
+      expect(await staged).toMatchObject({ images: [{ slot: 0, filename: "photo.png" }] })
     } finally {
       state.decodeGate = undefined
       Atomics.store(gate, 0, 1)
