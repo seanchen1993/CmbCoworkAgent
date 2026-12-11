@@ -328,7 +328,7 @@ async function verifyProjectJobs({ page, workspacePath, requests, png }) {
 async function verifyBotJobs({ page, png, requests, baseUrl }) {
   const groupTitle = "B file job group"
   const privateTitle = "B file job visual"
-  await page.evaluate(async ({ baseUrl, groupTitle, privateTitle }) => {
+  const privateThread = await page.evaluate(async ({ baseUrl, groupTitle, privateTitle }) => {
     const api = window.api
     await api.models.setCustomConfig({ id: "b-job-text", name: "B text endpoint", baseUrl, model: "b-job-text",
       apiKey: "fixture", inputModalities: ["text"], maxTokens: 64000, maxOutputTokens: 2048 })
@@ -336,11 +336,12 @@ async function verifyBotJobs({ page, png, requests, baseUrl }) {
       color: "#336699", memoryMode: "disabled" })
     const a = await make(privateTitle, "custom:image-history"), b = await make("B file job text", "custom:b-job-text")
     await api.bots.saveGroup({ name: groupTitle, memberIds: [a.id, b.id] })
+    return a.threadId
   }, { baseUrl, groupTitle, privateTitle })
   await page.reload({ waitUntil: "domcontentloaded" })
   await page.getByText("Bots", { exact: true }).first().click()
   await page.getByRole("button", { name: privateTitle, exact: true }).click()
-  const privateChat = page.locator('[data-chat-surface="bot"]')
+  const privateChat = page.locator(`[data-chat-surface="bot"][data-chat-thread-id="${privateThread}"]`)
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
   const privateQuestion = "B private pasted content"
   await privateEditor.fill("")

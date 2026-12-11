@@ -16,7 +16,7 @@ export function createFileJobsBridge(): FileJobsApi {
   return {
     reserveJobs: (scope, items, existing) => ipcRenderer.invoke("file-jobs:reserve", scope, items, existing),
     activateJob: ticket => ipcRenderer.invoke("file-jobs:activate", ticket),
-    runJob: (ticket, bytes, maxLength) => ipcRenderer.invoke("file-jobs:run", ticket, bytes, maxLength),
+    runJob: (ticket, bytes, maxLength, existing) => ipcRenderer.invoke("file-jobs:run", ticket, bytes, maxLength, existing),
     cancelJob: ticket => {
       reading.get(ticket.token)?.abort(new Error("文件作业已取消"))
       return ipcRenderer.invoke("file-jobs:cancel", ticket)

@@ -31,7 +31,7 @@ import { verifyWorkConversationThread } from "../bots/conversation-link-authorit
 import { prepareBotThread } from "../bots/runtime-adapter"
 import { resolveBotWorkspaceFile } from "../bots/workspace-file"
 import {
-  botImportDestination, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
+  botImportDestination, botImportFilename, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
   MAX_BOT_IMPORT_FILE_BYTES, publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
   withBotDeliverySnapshotBatch, removeUncommittedSnapshotEntry
 } from "../bots/file-copy"
@@ -731,9 +731,10 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
         return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
       },
-      async run({ item, filename, bytes, maxLength, signal, assertCurrent }) {
+      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
         check()
+        const filename = item.source.kind === "bytes" ? botImportFilename(sourceName) : sourceName
         assertCanAttachWithoutText(maxLength, [filename], true)
         const lane = "bot-file-job:" + randomUUID()
         const retain = (inputs: Parameters<LocalBotHost["retainImageSelection"]>[3]) => {
@@ -771,7 +772,7 @@ export function registerBotFileHandlers(
           const batch = { staging, storage, managed: usesManagedWorkAttachmentStorage(work) }
           const { target, snapshot } = await locked(async () => {
             check()
-            const target = await botImportDestination(staging, filename)
+            const target = await botImportDestination(staging, sourceName)
             await copyBotFileBytes(target.path, bytes, signal)
             const snapshot = await snapshotBotDeliveryFile(staging, target.path, signal)
             return { target, snapshot }

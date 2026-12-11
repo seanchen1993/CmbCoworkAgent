@@ -5,6 +5,11 @@ import { createHash } from "node:crypto"
 import { mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, sep, relative } from "node:path"
+import { fileURLToPath } from "node:url"
+import { Worker, type WorkerOptions } from "node:worker_threads"
+import sharp from "sharp"
+import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import type { FileJobScope } from "../../shared/file-jobs"
 import type { IpcMain, IpcMainInvokeEvent } from "electron"
 import { LocalBotHost } from "../bots/host"
 import { BotStore } from "../bots/store"
@@ -41,11 +46,21 @@ vi.mock("../storage", () => ({
 }))
 vi.mock("../bots/runtime-adapter", () => ({ prepareBotThread: () => fixtures.workspace }))
 vi.mock("../bots/local-service", () => ({ getLocalBotHost: () => fixtures.mediaHost }))
-vi.mock("../file-parser", () => ({ isSupportedFile: (name: string) => /\.(txt|docx)$/.test(name) }))
+vi.mock("../file-parser", () => ({ isSupportedFile: (name: string) => /\.(txt|docx)$/i.test(name) }))
+vi.mock("../chat-image-worker?nodeWorker", () => ({
+  default(options: WorkerOptions) {
+    const file = fileURLToPath(new URL("../chat-image-worker.ts", import.meta.url))
+    return new Worker('require("tsx/cjs");require(' + JSON.stringify(file) + ")", { ...options, eval: true })
+  }
+}))
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
     cancelLatest: vi.fn(),
-    parse: async (input: { fileName: string; bytes: ArrayBuffer }) => {
+    parse: async (input: { fileName: string; bytes: ArrayBuffer }, maxLength: number, _lane: string, images: boolean) => {
+      if (input.fileName === "report.DOCX") {
+        const { parseFileBytes } = await vi.importActual<typeof import("../file-parser")>("../file-parser")
+        return parseFileBytes(input.fileName, input.bytes, maxLength, images)
+      }
       if (input.fileName === "bad.txt") throw new Error("无法解析附件")
       if (input.fileName === "slow-job.txt" && fixtures.slowJob) {
         fixtures.slowJob.started()
@@ -108,7 +123,7 @@ afterAll(async () => {
   await rm(fixtures.root, { recursive: true, force: true })
 })
 
-it("binds Bot file jobs to the workspace and removes only the cancelled selection's authorized original", async () => {
+async function createFileJobStorage() {
   const database = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const store = new BotStore(database)
   const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
@@ -122,6 +137,11 @@ it("binds Bot file jobs to the workspace and removes only the cancelled selectio
   const { registerFileJobs } = await import("../file-jobs")
   registerBotFileHandlers(ipc, () => host, () => window)
   const close = registerFileJobs(ipc, () => window)
+  return { database, store, host, invoke, close }
+}
+
+it("binds Bot file jobs to the workspace and removes only the cancelled selection's authorized original", async () => {
+  const { database, store, host, invoke, close } = await createFileJobStorage()
   try {
     const bot = store.create({ name: "File jobs", color: "#123456", instructions: "", modelRef: null })
     db.createThread(bot.threadId, { workspacePath: fixtures.workspace })
@@ -194,6 +214,58 @@ it("binds Bot file jobs to the workspace and removes only the cancelled selectio
     } finally { resume(); fixtures.slowJob = undefined }
     expect((await pending).filename).toBe("slow-job.txt")
     await invoke("accept", slow)
+  } finally { close(); await host.stop(); database.close() }
+})
+
+it("normalizes Bot byte job names before classifying, decoding and retaining private, group and work inputs", async () => {
+  const { database, store, host, invoke, close } = await createFileJobStorage()
+  try {
+    await mkdir(join(fixtures.root, "app"), { recursive: true })
+    const bot = store.create({ name: "Names", color: "#223344", instructions: "", modelRef: null })
+    const peer = store.create({ name: "Peer", color: "#334455", instructions: "", modelRef: null })
+    const group = store.saveGroup({ name: "Names", memberIds: [bot.id, peer.id] })
+    const { work } = store.createWork({ botId: bot.id, operationId: "names", title: "Names", goal: "Read" },
+      undefined, { kind: "default", path: fixtures.workspace })
+    for (const id of [bot.threadId, `group-${group.id}-${bot.id}`, work.threadId])
+      db.createThread(id, { workspacePath: fixtures.workspace })
+    const scopes: Extract<FileJobScope, { kind: "bot" }>[] = [
+      { kind: "bot", botId: bot.id, threadId: bot.threadId },
+      { kind: "bot", botId: bot.id, groupId: group.id },
+      { kind: "bot", botId: bot.id, workId: work.id, threadId: work.threadId }
+    ]
+    const png = await sharp({ create: { width: 3, height: 2, channels: 3, background: "red" } }).png().toBuffer()
+    const doc = visualDocx([png])
+    const budget = { count: 0, bytes: 0, chars: 0, images: 0 }
+    for (const scope of scopes) {
+      const start = async (filename: string, original: Buffer, maxLength: number) => {
+        const [ticket] = await invoke("reserve", scope, [{ attachmentId: crypto.randomUUID(), attempt: 1,
+          source: { kind: "bytes", filename, size: original.byteLength } }], budget)
+        await invoke("activate", ticket)
+        const attachment = await invoke("run", ticket, Uint8Array.from(original).buffer, maxLength) as FileAttachment
+        await invoke("accept", ticket)
+        const ids = [attachment.botInputId!]
+        const [input] = scope.groupId ? store.groupImageInputs(scope.groupId, ids)
+          : store.desktopInputFiles(scope.botId, ids, scope.workId)
+        expect(input.attachment).toEqual(attachment)
+        expect(input.file.filename).toBe(attachment.filename)
+        expect(await readFile(input.file.filePath)).toEqual(original)
+        expect(buildAttachmentMessageParts([attachment], true).attachmentModelBlocks)
+          .toContain('filename="' + input.file.filename + '"')
+        return { attachment, path: input.file.filePath }
+      }
+      const image = await start("photo.PNG. ", png, 0)
+      expect(image.attachment).toMatchObject({ filename: "photo.PNG", mimeType: "image/png", filePath: "",
+        previewImageBytes: [expect.any(Number)] })
+      expect(basename(image.path)).toBe("source.png")
+      const report = await start("report.DOCX.  ", doc, 1000)
+      expect(report.attachment).toMatchObject({ filename: "report.DOCX", embeddedImageCount: 1,
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" })
+      expect(report.attachment.content).toContain("Row 1")
+      if (scope.groupId) expect(report.attachment.filePath).toBe("")
+      else expect(report.attachment.filePath.endsWith("report.DOCX")).toBe(true)
+      await expect(start("photo.PNG.exe. ", png, 0)).rejects.toThrow("正文字数")
+      await expect(start("broken.PNG. ", Buffer.from("broken"), 0)).rejects.toThrow()
+    }
   } finally { close(); await host.stop(); database.close() }
 })
 

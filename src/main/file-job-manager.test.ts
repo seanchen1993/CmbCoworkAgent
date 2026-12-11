@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { MAX_ATTACHMENT_TOTAL_BYTES } from "../shared/file-attachment"
-import { FileJobManager, type PreparedFileJob } from "./file-job-manager"
+import { FileJobManager, validateFileJobBudget, type PreparedFileJob } from "./file-job-manager"
 
 const empty = { count: 0, bytes: 0, images: 0, chars: 0 }
 const file = { filename: "report.txt", filePath: "", content: "author", size: 6, truncated: false, mimeType: "text/plain" }
@@ -20,6 +20,70 @@ describe("main process draft file jobs", () => {
     expect(next.run).not.toHaveBeenCalled()
     await manager.cancel(1, ticket)
     expect(manager.reserve(1, "draft", [next], empty)).toHaveLength(1)
+  })
+
+  it("leaves earlier legacy reservations usable when a later legacy reserve is rejected", async () => {
+    const manager = new FileJobManager()
+    const [a] = manager.reserve(1, "draft", [task("a")], empty)
+    expect(() => manager.reserve(1, "draft", [task("b")], { ...empty, count: 256, chars: 24_000 })).toThrow()
+    await manager.activate(1, a)
+    await expect(manager.run(1, a)).resolves.toEqual(file)
+    await manager.accept(1, a)
+  })
+
+  it("releases a removed handoff for both new and previously reserved reads", async () => {
+    const manager = new FileJobManager()
+    const snapshot = { ...empty, jobIds: [] }
+    const textTask = (id: string, length: number): PreparedFileJob => ({
+      ...task(id), run: async (_bytes, maxLength) => ({
+        ...file, content: "x".repeat(Math.min(maxLength, length)), truncated: length > maxLength
+      })
+    })
+    const [a, b] = manager.reserve(1, "draft", [textTask("a", 23_999), textTask("b", 25)], snapshot)
+    await manager.activate(1, a)
+    await manager.run(1, a)
+    await manager.accept(1, a)
+    const [c] = manager.reserve(1, "draft", [textTask("c", 25)], snapshot)
+    await manager.activate(1, c)
+    await expect(manager.run(1, c)).resolves.toMatchObject({ content: "x".repeat(25), truncated: false })
+    await manager.accept(1, c)
+
+    // The UI first adds 23,999 chars outside the manager, then deletes them while B is pending.
+    const [d] = manager.reserve(1, "draft", [task("d")], { ...snapshot, count: 1, chars: 23_999 })
+    await manager.activate(1, b)
+    await expect(manager.run(1, b, undefined, undefined, snapshot)).resolves.toMatchObject({
+      content: "x".repeat(25), truncated: false
+    })
+    await manager.accept(1, b)
+    await manager.cancel(1, d)
+  })
+
+  it("charges other draft contents and deduplicates only a published live ready job", async () => {
+    const manager = new FileJobManager()
+    const a = task("a"), b = task("b")
+    a.run = async () => ({ ...file, previewImageBytes: [8], embeddedImageCount: 1 })
+    const [first, second] = manager.reserve(1, "draft", [a, b], empty)
+    await manager.activate(1, first)
+    await manager.run(1, first)
+    const full = { count: 255, bytes: MAX_ATTACHMENT_TOTAL_BYTES - 6, chars: 23_994,
+      images: 1, imageBytes: 24 * 1024 * 1024, jobIds: ["a"] }
+    await manager.activate(1, second)
+    // The UI already counts the first result plus 254 unrelated files. B fits exactly.
+    await expect(manager.run(1, second, undefined, undefined, full)).resolves.toEqual(file)
+    await manager.accept(1, second)
+    const unpublished = { ...full, jobIds: ["unrelated"] }
+    expect(() => manager.reserve(1, "draft", [task("third")], unpublished)).toThrow()
+    await manager.cancel(1, first)
+  })
+
+  it("retains unpublished host reservations even when their identifiers appear in a snapshot", () => {
+    const manager = new FileJobManager()
+    manager.reserve(1, "draft", [task("unready")], empty)
+    expect(() => manager.reserve(1, "draft", [task("extra")], { ...empty, count: 255, jobIds: ["unready"] })).toThrow()
+    for (const jobIds of [["x", "x"], [""], [null], ["missing-count"]]) {
+      expect(() => validateFileJobBudget({ ...empty, count: jobIds[0] === "missing-count" ? 0 : 2,
+        jobIds: jobIds as string[] })).toThrow("标识")
+    }
   })
 
   it("denies another window and attempt, and cancellation dequeues only that ticket", async () => {

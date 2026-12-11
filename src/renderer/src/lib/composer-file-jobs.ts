@@ -1,17 +1,22 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
-  attachmentSourceBudgetError, chatUploadExtensions } from "../../../shared/file-attachment"
-import type { FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
+  attachmentSourceBudgetError, chatUploadExtensions, isChatImagePath } from "../../../shared/file-attachment"
+import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { readFileJobBytes } from "../../../shared/read-file-job"
+import { botMentionTextBudgets } from "../features/mentions/atFileAttachments"
 
 type ClipboardImage = { filename: string; token: string; size: number }
 export type ComposerFileInput = { kind: "file"; file: File } |
   { kind: "clipboard-request"; metadata: Promise<ClipboardImage | null> } |
   { kind: "clipboard"; filename: string; token: string; size: number } |
-  { kind: "selected"; filePath: string; grant: string } | { kind: "workspace"; filePath: string }
-type Budget = { count: number; bytes: number; chars: number; images: number; imageBytes?: number }
+  { kind: "selected"; filePath: string; grant: string } | { kind: "workspace"; filePath: string; maxChars?: number }
+interface WorkspaceSubmission {
+  replacedCount: number
+  claim: () => void
+}
+type Budget = FileJobBudget
 type JobState = "waiting" | "reading" | "ready" | "failed" | "cancelled"
 export interface ComposerFileRow {
   id: string
@@ -58,6 +63,7 @@ function source(input: ComposerFileInput): FileJobItem["source"] {
   if (input.kind === "clipboard-request") throw new Error("尚未取得粘贴图片")
   if (input.kind === "file") return { kind: "bytes", filename: input.file.name, size: input.file.size }
   if (input.kind === "clipboard") return { kind: "bytes", filename: input.filename, size: input.size }
+  if (input.kind === "workspace") return { kind: "workspace", filePath: input.filePath }
   return input
 }
 
@@ -179,11 +185,13 @@ export class ComposerFileJobs {
     this.patch(id, next)
     await this.start([next])
   }
-  add = async (inputs: ComposerFileInput[]) => {
+  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission) => {
     if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
     const budget = this.options().budget()
     const pending = this.rows.filter(row => row.state !== "ready")
-    if (inputs.length + budget.count + pending.length > MAX_ATTACHMENT_PICKER_FILES) {
+    const published = new Set(budget.jobIds)
+    const unpublished = pending.filter(row => !published.has(row.id))
+    if (inputs.length + budget.count - (mentions?.replacedCount ?? 0) + unpublished.length > MAX_ATTACHMENT_PICKER_FILES) {
       forgetPaste(inputs)
       throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`)
     }
@@ -201,10 +209,13 @@ export class ComposerFileJobs {
       return { id, filename: inputName(input), attempt: 1, state: "waiting" as const }
     })
     this.update([...retained, ...rows])
-    await this.start(rows)
+    // Before admission the old chips remain intact. Once claimed, each source has a
+    // durable placeholder and a retryable workspace job, including host reservation failures.
+    mentions?.claim()
+    await this.start(rows, Boolean(mentions && this.options().scope?.kind === "bot"))
     return rows.map(row => row.id)
   }
-  private async start(rows: ComposerFileRow[]) {
+  private async start(rows: ComposerFileRow[], shareMentionText = false) {
     const { scope, budget } = this.options()
     if (!scope) return
     const reservable: ComposerFileRow[] = []
@@ -239,12 +250,37 @@ export class ComposerFileJobs {
       if (prior.length) await Promise.all(prior)
       const current = reservable.filter(row => this.current(row.id, row.attempt))
       if (!current.length) return
+      const paths = shareMentionText ? current.flatMap(row => {
+        const input = this.inputs.get(row.id)
+        return input?.kind === "workspace" ? [input.filePath] : []
+      }) : []
+      let remaining = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - budget().chars)
+      const nextBudget = paths.length ? botMentionTextBudgets(paths, remaining) : undefined
       const tickets = await window.api.file.reserveJobs(scope, current.map(row => ({
         attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
       })), budget())
+      let priorText = Promise.resolve()
       await Promise.all(tickets.map(async ticket => {
-        if (this.current(ticket.attachmentId, ticket.attempt)) running.push(this.run(ticket))
-        else await window.api.file.cancelJob(ticket).catch(() => undefined)
+        if (!this.current(ticket.attachmentId, ticket.attempt)) {
+          await window.api.file.cancelJob(ticket).catch(() => undefined)
+          return
+        }
+        this.tickets.set(ticket.attachmentId, ticket)
+        const input = this.inputs.get(ticket.attachmentId)
+        if (nextBudget && input?.kind === "workspace" && !isChatImagePath(input.filePath)) {
+          // These excerpts share one ordered character budget. Return a short excerpt's
+          // unused space to the next file, using the same policy as the A2 inspection.
+          priorText = priorText.then(async () => {
+            const cap = nextBudget(input.filePath, remaining)
+            input.maxChars = cap
+            const used = await this.run(ticket)
+            remaining -= used ?? (this.inputs.has(ticket.attachmentId) ? cap : 0)
+          })
+          running.push(priorText)
+        } else {
+          if (nextBudget && input?.kind === "workspace") input.maxChars = 0
+          running.push(this.run(ticket).then(() => undefined))
+        }
       }))
     } catch (e) {
       for (const row of reservable) if (this.current(row.id, row.attempt)) this.fail(row.id, e)
@@ -281,8 +317,10 @@ export class ComposerFileJobs {
         finally { if (this.reads.get(id) === read) this.reads.delete(id) }
       } else if (input.kind === "clipboard") bytes = await api.readClipboardImage(input.token, ticket)
       if (!this.current(id, attempt)) return
-      const maxLength = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - this.options().budget().chars)
-      const result = await api.runJob(ticket, bytes, maxLength)
+      const currentBudget = this.options().budget()
+      const available = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
+      const maxLength = input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
+      const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
@@ -302,12 +340,14 @@ export class ComposerFileJobs {
       this.tickets.delete(id)
       this.inputs.delete(id)
       this.patch(id, { state: "ready", error: undefined, canRetry: false })
+      return result.content.length
     } catch (e) {
       if (this.current(id, attempt)) {
         this.release(id)
         this.fail(id, e)
       }
     }
+    return undefined
   }
 }
 

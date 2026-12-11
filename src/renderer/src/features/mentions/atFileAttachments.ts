@@ -264,7 +264,7 @@ function stripHandledAtFileMentions(
 }
 
 /** Photos need no excerpt. Reserve space for text files before sharing the rest with documents. */
-function botMentionTextBudgets(paths: readonly string[], initialRemaining: number) {
+export function botMentionTextBudgets(paths: readonly string[], initialRemaining: number) {
   const withText = paths.filter(path => !isChatImagePath(path))
   let pending = withText.length
   let required = withText.filter(path => !isVisualDocumentPath(path)).length
@@ -329,7 +329,9 @@ export function workspaceMentionDraftView(
   for (const file of matches) add(file.path)
   const { textEdits } = stripHandledAtFileMentions(input,
     new Set(matches.map(file => normalizeAtFileMentionPath(file.path))), protectedRanges)
-  return { paths: [...paths.values()], textEdits }
+  const replacing = selected.filter(file => isMentionedWorkspaceFileForWorkspace(file, workspace) &&
+    paths.has(normalizeGitWorkspacePathKey(file.absolutePath)))
+  return { paths: [...paths.values()], textEdits, replacing }
 }
 
 // 这里把“用户输入的 @文件”统一折算成最终附件列表：

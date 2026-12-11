@@ -339,6 +339,16 @@ export async function hashBotFile(
   }
 }
 
+export function botImportFilename(sourceName: string): string {
+  const safeName = Array.from(basename(sourceName), character =>
+    character.charCodeAt(0) < 32 ? "_" : character).join("")
+  const name =
+    safeName.replace(/[<>:"/\\|?*]/g, "_")
+      .replace(/[. ]+$/, "")
+      .slice(-150) || "file"
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) ? `_${name}` : name
+}
+
 export async function botImportDestination(
   workspace: string,
   sourceName: string,
@@ -347,15 +357,9 @@ export async function botImportDestination(
   const directory = join(await realpath(workspace), "shared")
   await mkdir(directory, { recursive: true })
   if ((await lstat(directory)).isSymbolicLink()) throw new Error("资料目录不能是符号链接")
-  const safeName = Array.from(basename(sourceName), character =>
-    character.charCodeAt(0) < 32 ? "_" : character).join("")
-  let name =
-    safeName.replace(/[<>:"/\\|?*]/g, "_")
-      .replace(/[. ]+$/, "")
-      .slice(-150) || "file"
   // A per-import directory keeps duplicate uploads distinct while preserving the
   // actual basename used by native browser uploads on Mac and Windows.
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = `_${name}`
+  const name = botImportFilename(sourceName)
   // Verified peer versions keep their identity through tool rebuilds/resumes.
   // Ordinary user uploads remain separate, even when their names/bytes match.
   const importId = receiptKey

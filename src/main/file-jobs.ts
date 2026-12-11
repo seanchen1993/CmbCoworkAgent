@@ -182,9 +182,9 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     win(event)
     watch(event)
     const owner = event.sender.id, draft = scopeKey(owner, scope)
-    validateFileJobBudget(existing)
     if (!Array.isArray(items) || !items.length || items.length > MAX_ATTACHMENT_PICKER_FILES ||
         preparing + items.length > 512) throw new Error("文件作业队列已满")
+    const releaseBudget = jobs.prepareReservation(draft, existing)
     preparing += items.length
     try {
       const adapter = await captureAdapter(scope, event, () => { win(event) })
@@ -248,15 +248,18 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
       check()
       // Another concurrent reservation may have consumed the same single-use picker grant.
       if ([...usedPicks].some(key => !picks.has(key))) throw new Error("文件选择已失效，请重新选择")
-      const tickets = jobs.reserve(owner, draft, tasks, existing)
+      const tickets = jobs.reserve(owner, draft, tasks, existing.jobIds === undefined ? existing : undefined)
       for (const key of usedPicks) picks.delete(key)
       return tickets
-    } finally { preparing -= items.length }
+    } finally {
+      preparing -= items.length
+      releaseBudget()
+    }
   })
   ipc.handle("file-jobs:activate", (event, ticket: FileJobTicket) => { win(event); return jobs.activate(event.sender.id, ticket) })
-  ipc.handle("file-jobs:run", (event, ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number) => {
+  ipc.handle("file-jobs:run", (event, ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number, existing?: FileJobBudget) => {
     win(event)
-    return jobs.run(event.sender.id, ticket, bytes, maxLength)
+    return jobs.run(event.sender.id, ticket, bytes, maxLength, existing)
   })
   ipc.handle("file-jobs:cancel", (event, ticket: FileJobTicket) => { win(event); return jobs.cancel(event.sender.id, ticket) })
   ipc.handle("file-jobs:accept", (event, ticket: FileJobTicket) => { win(event); return jobs.accept(event.sender.id, ticket) })

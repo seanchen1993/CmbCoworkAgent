@@ -60,6 +60,55 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(rollback).not.toHaveBeenCalled()
   })
 
+  it("gives a new file all 25 characters after removing a handed-off 23,999-character file", async () => {
+    const snapshot = { ...initial, jobIds: [] }
+    const source = (attachmentId: string, size: number) => ({ attachmentId, attempt: 1,
+      source: { kind: "bytes", filename: attachmentId + ".txt", size } })
+    run.mockImplementation(async request => {
+      const original = new TextDecoder().decode(request.bytes)
+      return { filename: request.filename, content: original.slice(0, request.maxLength),
+        filePath: "", size: request.bytes.byteLength, truncated: original.length > request.maxLength,
+        mimeType: "text/plain" }
+    })
+    const [a, b] = await call("reserve", scope, [source("A", 23_999), source("B", 1)], snapshot) as unknown[]
+    await call("activate", a)
+    await call("activate", b)
+    await call("run", a, new TextEncoder().encode("A".repeat(23_999)).buffer, 24_000, snapshot)
+    await call("accept", a)
+
+    const [c] = await call("reserve", scope, [source("C", 25)], snapshot) as unknown[]
+    await call("activate", c)
+    const content = "0123456789012345678901234"
+    await expect(call("run", c, new TextEncoder().encode(content).buffer, 24_000, snapshot))
+      .resolves.toMatchObject({ content, truncated: false })
+    expect(run.mock.lastCall?.[0].maxLength).toBe(24_000)
+    await call("accept", c)
+    await call("cancel", b)
+  })
+
+  it("observes snapshots at IPC arrival and retains newer handoffs during asynchronous file lookup", async () => {
+    const filePath = path.join(root, "pending.txt")
+    await writeFile(filePath, "content")
+    let resume!: () => void, entered!: () => void
+    const paused = new Promise<void>(resolve => { resume = resolve })
+    const started = new Promise<void>(resolve => { entered = resolve })
+    adapter.workspaceSource = async () => { entered(); await paused; return { root, path: filePath } }
+    const workspaceItem = { attachmentId: "slow", attempt: 1, source: { kind: "workspace", filePath: "pending.txt" } }
+    const slow = call("reserve", scope, [workspaceItem], { ...initial, jobIds: [] })
+    await started
+    const fastItem = { attachmentId: "fast", attempt: 1, source: { kind: "bytes", filename: "a.txt", size: 3 } }
+    const newer = { ...initial, count: 255, jobIds: [] }
+    const [fast] = await call("reserve", scope, [fastItem], newer) as unknown[]
+    await call("activate", fast)
+    await call("run", fast, new ArrayBuffer(3), undefined, newer)
+    await call("accept", fast)
+    resume()
+    await expect(slow).rejects.toThrow("额度")
+    // A fresh request after the UI has removed its files can use the released capacity.
+    const [retry] = await call("reserve", scope, [workspaceItem], { ...initial, jobIds: [] }) as unknown[]
+    await call("cancel", retry)
+  })
+
   it("pins the selected file, binds its grant to one draft, and consumes it once", async () => {
     const filePath = path.join(root, "picked.txt")
     await writeFile(filePath, "old")

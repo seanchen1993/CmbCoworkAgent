@@ -1,0 +1,131 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { FileJobManager } from "../../src/main/file-job-manager"
+import type { FileJobScope, FileJobsApi } from "../../src/shared/file-jobs"
+import { MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../../src/shared/file-attachment"
+import { ComposerFileJobs, fileJobId, workspaceCandidateInput } from "../../src/renderer/src/lib/composer-file-jobs"
+import { toMentionedWorkspaceFile, workspaceMentionDraftView } from "../../src/renderer/src/features/mentions/atFileAttachments"
+import type { FileInfo } from "../../src/renderer/src/types"
+
+const workspace = "W:/fixture"
+const thread = { kind: "thread", threadId: "thread", workspacePath: workspace } as const
+
+function setup(scope: FileJobScope, sizes: number[], restored: boolean) {
+  const owner = 1
+  const manager = new FileJobManager()
+  const files = sizes.map((size, i) => ({ path: `/file${i}.txt`, size, is_dir: false } as FileInfo))
+  let mentions = restored ? files.map(file => ({
+    ...toMentionedWorkspaceFile({ id: file.path, workspaceFilePath: file.path, displayPath: file.path.slice(1),
+      filename: file.path.slice(1), size: file.size }, workspace),
+    contentChars: Math.min(file.size ?? 0, MAX_ATTACHMENT_TOTAL_CHARS)
+  })) : []
+  let ready: FileAttachment[] = []
+  const reads = vi.fn<(filename: string, cap: number) => void>()
+  const api: Pick<FileJobsApi, "reserveJobs" | "activateJob" | "cancelJob" | "runJob" | "acceptJob"> = {
+    reserveJobs: vi.fn(async (_scope, items, budget) => manager.reserve(owner, "draft", items.map(item => {
+      if (item.source.kind !== "workspace") throw new Error("unexpected source")
+      const filename = item.source.filePath.replace(/^\//, "")
+      const size = files.find(file => file.path === "/" + filename)!.size ?? 0
+      return {
+        item, handoffScope: "draft", size, assertCurrent: vi.fn(), rollback: vi.fn(async () => undefined),
+        async run(_bytes, cap) {
+          reads(filename, cap)
+          return { filename, filePath: "", mimeType: "text/plain", content: "x".repeat(Math.min(size, cap)),
+            size, truncated: size > cap }
+        }
+      }
+    }), budget)),
+    activateJob: ticket => manager.activate(owner, ticket),
+    cancelJob: ticket => manager.cancel(owner, ticket),
+    runJob: (ticket, bytes, cap, budget) => manager.run(owner, ticket, bytes, cap, budget),
+    acceptJob: ticket => manager.accept(owner, ticket)
+  }
+  vi.stubGlobal("window", { api: { file: api } })
+  const jobs = new ComposerFileJobs("draft")
+  jobs.configure({
+    scope, key: "draft", workspacePath: workspace,
+    budget: () => ({
+      count: ready.length + mentions.length,
+      bytes: ready.reduce((n, file) => n + file.size, 0),
+      chars: ready.reduce((n, file) => n + file.content.length, 0) + mentions.reduce((n, file) => n + file.contentChars, 0),
+      images: 0, jobIds: ready.flatMap(file => fileJobId(file) ?? [])
+    }),
+    retract: id => { ready = ready.filter(file => fileJobId(file) !== id) },
+    publish: (_file, insert) => { ready = insert(ready) }
+  })
+  const submit = () => {
+    const raw = restored ? "Read the saved references" : files.map(file => "@" + file.path.slice(1)).join(" ")
+    const { paths, replacing } = workspaceMentionDraftView(raw, [], mentions, workspace, files, ready)
+    return jobs.add(paths.map(path => workspaceCandidateInput(path, scope)), {
+      replacedCount: replacing.length,
+      claim: () => { mentions = mentions.filter(file => !replacing.includes(file)) }
+    })
+  }
+  return { jobs, reads, submit, api, ready: () => ready, mentions: () => mentions }
+}
+
+beforeEach(() => {
+  const store = new Map<string, string>()
+  vi.stubGlobal("localStorage", { getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => store.set(key, value), removeItem: (key: string) => store.delete(key) })
+})
+afterEach(() => vi.unstubAllGlobals())
+
+describe("workspace references through the composer and host quota manager", () => {
+  it.each([129, 256])("replaces %s restored selections without charging their slots twice", async n => {
+    const f = setup(thread, Array(n).fill(1), true)
+    await f.submit()
+    expect(f.jobs.hasUnresolved()).toBe(false)
+    expect(f.ready()).toHaveLength(n)
+    expect(f.mentions()).toHaveLength(0)
+    expect(await f.submit()).toEqual([])
+  })
+  it("keeps all old chips if the batch cannot fit, before starting any host work", async () => {
+    const f = setup(thread, Array(257).fill(1), true)
+    await expect(f.submit()).rejects.toThrow("上限")
+    expect(f.api.reserveJobs).not.toHaveBeenCalled()
+    expect(f.mentions()).toHaveLength(257)
+  })
+  it("retains a retryable original after reservation fails at the full 24k restored boundary", async () => {
+    const f = setup(thread, [24_000], true)
+    vi.mocked(f.api.reserveJobs).mockRejectedValueOnce(new Error("source was busy"))
+    await f.submit()
+    const [row] = f.jobs.snapshot()
+    expect(row).toMatchObject({ state: "failed", canRetry: true, filename: "file0.txt" })
+    await f.jobs.retry(row.id)
+    expect(f.jobs.hasUnresolved()).toBe(false)
+    expect(f.ready().map(file => [file.filename, file.content.length])).toEqual([["file0.txt", 24_000]])
+    expect(await f.submit()).toEqual([])
+  })
+  it("keeps one copy of the successful excerpt while retrying a failed neighbor", async () => {
+    const f = setup({ kind: "bot", botId: "private" }, [32_000, 31_000], false)
+    let failedOnce = false
+    f.reads.mockImplementation(name => {
+      if (name === "file1.txt" && !failedOnce) {
+        failedOnce = true
+        throw new Error("temporarily unavailable")
+      }
+    })
+    await f.submit()
+    expect(f.ready().map(file => file.filename)).toEqual(["file0.txt"])
+    const failed = f.jobs.snapshot().find(row => row.state === "failed")!
+    expect(failed).toMatchObject({ filename: "file1.txt", canRetry: true })
+    await f.jobs.retry(failed.id)
+    expect(f.ready().map(file => [file.filename, file.content.length])).toEqual([
+      ["file0.txt", 12_000], ["file1.txt", 12_000]
+    ])
+    expect(await f.submit()).toEqual([])
+    expect(f.reads).toHaveBeenCalledTimes(3)
+  })
+  it.each([{ kind: "bot", botId: "private" }, { kind: "bot", botId: "linked", workId: "work" }] as const)(
+    "shares text-only @files using the A2 inspected budget for $botId", async scope => {
+      for (const [sizes, caps] of [[[32_000, 30_000], [12_000, 12_000]], [[9, 30_000], [12_000, 23_991]]]) {
+        const f = setup(scope, sizes, false)
+        await f.submit()
+        expect(f.reads.mock.calls.map(([, cap]) => cap)).toEqual(caps)
+        expect(f.jobs.hasUnresolved()).toBe(false)
+        expect(f.ready().map(file => file.content.length)).toEqual(sizes.map((n, i) => Math.min(n, caps[i])))
+        expect(await f.submit()).toEqual([])
+      }
+    }
+  )
+})

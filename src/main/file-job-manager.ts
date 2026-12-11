@@ -19,7 +19,9 @@ function measuredBytes(file: FileAttachment) {
   return file.previewImageBytes?.reduce<number>((total, size) => total + (size ?? 0), 0) ?? 0
 }
 
-interface DraftBudget extends FileJobBudget { outstanding: number }
+const budgetFields = ["count", "bytes", "chars", "images", "imageBytes"] as const
+const emptyBudget = { count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 }
+interface DraftBudget extends Record<typeof budgetFields[number], number> { references: number }
 interface Entry {
   owner: number
   draft: string
@@ -41,6 +43,11 @@ const budgetLimits = {
   chars: MAX_ATTACHMENT_TOTAL_CHARS, images: MAX_CHAT_IMAGE_REFERENCES
 }
 export function validateFileJobBudget(budget: FileJobBudget) {
+  const ids = budget?.jobIds
+  if (ids !== undefined && (!Array.isArray(ids) || ids.length > budget.count || ids.length > MAX_ATTACHMENT_PICKER_FILES ||
+      new Set(ids).size !== ids.length || Array.from(ids).some(id =>
+        typeof id !== "string" || !id.length || id.length > 256 || id.includes("\0"))))
+    throw new Error("无效的已发布附件作业标识")
   const imageBytes = budget?.imageBytes ?? 0
   if (!Number.isSafeInteger(imageBytes) || imageBytes < 0 || imageBytes > MAX_MODEL_REQUEST_IMAGE_BYTES)
     throw new Error("草稿图片累计超过 24 MiB")
@@ -66,11 +73,53 @@ export class FileJobManager {
     await Promise.all(finishing.map(entry => entry.removed))
   }
 
-  reserve(owner: number, draft: string, tasks: PreparedFileJob[], existing: FileJobBudget) {
+  // Observe the UI before authorizing paths asynchronously. Holding the ledger keeps any
+  // intervening reservations or handoffs charged until preparation completes.
+  prepareReservation(draft: string, existing: FileJobBudget) {
+    const ledger = this.drafts.get(draft) ?? { ...emptyBudget, references: 0 }
     validateFileJobBudget(existing)
+    if (existing.jobIds !== undefined) Object.assign(ledger, this.currentBudget(draft, ledger, existing))
+    this.drafts.set(draft, ledger)
+    ledger.references++
+    return () => this.releaseBudget(draft, ledger)
+  }
+
+  private releaseBudget(draft: string, ledger: DraftBudget) {
+    if (--ledger.references === 0) this.drafts.delete(draft)
+  }
+
+  private currentBudget(draft: string, ledger: DraftBudget, existing: FileJobBudget) {
+    const next = { ...emptyBudget }
+    // Older clients cannot identify a ready job in their snapshot.
+    if (existing.jobIds === undefined) {
+      for (const key of budgetFields) next[key] = Math.max(ledger[key], existing[key] ?? 0)
+      return next
+    }
+
+    const published = new Set(existing.jobIds)
+    const live = { ...emptyBudget }, overlap = { ...emptyBudget }
+    for (const entry of this.entries.values()) {
+      if (entry.draft !== draft) continue
+      const result = entry.result
+      const charge = { count: 1, bytes: entry.task.size, chars: result?.content.length ?? 0,
+        images: result ? attachmentVisualCount(result) : 0, imageBytes: result ? measuredBytes(result) : 0 }
+      for (const key of budgetFields) live[key] += charge[key]
+      if (result && published.has(entry.ticket.attachmentId)) {
+        // A returned descriptor reports its own size. Keep the original reservation if larger.
+        charge.bytes = Math.min(result.size, entry.task.size)
+        for (const key of budgetFields) overlap[key] += charge[key]
+      }
+    }
+    for (const key of budgetFields)
+      next[key] = live[key] + Math.max(0, (existing[key] ?? 0) - overlap[key])
+    return next
+  }
+
+  reserve(owner: number, draft: string, tasks: PreparedFileJob[], existing?: FileJobBudget) {
     if (!tasks.length || tasks.length > MAX_ATTACHMENT_PICKER_FILES ||
         this.entries.size + tasks.length > MAX_ATTACHMENT_PICKER_FILES * 2) throw new Error("文件作业队列已满")
-    const ledger = this.drafts.get(draft) ?? { ...existing, outstanding: 0 }
+    const ledger = this.drafts.get(draft) ?? { ...emptyBudget, references: 0 }
+    if (existing !== undefined) validateFileJobBudget(existing)
     const keys = new Set([...this.entries.values()].filter(entry => entry.draft === draft)
       .map(entry => entry.ticket.attachmentId))
     let raw = 0
@@ -80,14 +129,12 @@ export class FileJobManager {
       keys.add(task.item.attachmentId)
       raw += task.size
     }
-    // Accepted items remain charged while sibling attempts settle. A subsequent draft
-    // snapshot may also include the same items, so use the larger observed total.
-    const next = { count: Math.max(ledger.count, existing.count) + tasks.length,
-      bytes: Math.max(ledger.bytes, existing.bytes) + raw, chars: Math.max(ledger.chars, existing.chars),
-      images: Math.max(ledger.images, existing.images), imageBytes: Math.max(ledger.imageBytes ?? 0, existing.imageBytes ?? 0) }
+    const next = existing === undefined ? { ...ledger } : this.currentBudget(draft, ledger, existing)
+    next.count += tasks.length
+    next.bytes += raw
     validateFileJobBudget(next)
     Object.assign(ledger, next)
-    ledger.outstanding += tasks.length
+    ledger.references += tasks.length
     this.drafts.set(draft, ledger)
     return tasks.map(task => {
       const ticket = { token: randomUUID(), attachmentId: task.item.attachmentId, attempt: task.item.attempt }
@@ -142,7 +189,7 @@ export class FileJobManager {
     }
   }
 
-  async run(owner: number, ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength = MAX_ATTACHMENT_TOTAL_CHARS) {
+  async run(owner: number, ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength = MAX_ATTACHMENT_TOTAL_CHARS, existing?: FileJobBudget) {
     const entry = this.lookup(owner, ticket)
     if (entry.phase !== "active") throw new Error("文件作业尚未取得读取许可")
     entry.phase = "running"
@@ -152,6 +199,11 @@ export class FileJobManager {
       entry.task.assertCurrent()
       if (!Number.isSafeInteger(maxLength) || maxLength < 0 || maxLength > MAX_ATTACHMENT_TOTAL_CHARS)
         throw new Error("无效的附件正文额度")
+      if (existing !== undefined) {
+        validateFileJobBudget(existing)
+        Object.assign(entry.budget, this.currentBudget(entry.draft, entry.budget, existing))
+        validateFileJobBudget(entry.budget)
+      }
       result = await entry.task.run(bytes, Math.min(maxLength, MAX_ATTACHMENT_TOTAL_CHARS - entry.budget.chars),
         entry.controller.signal)
       entry.controller.signal.throwIfAborted()
@@ -208,7 +260,7 @@ export class FileJobManager {
         entry.budget.imageBytes = (entry.budget.imageBytes ?? 0) - measuredBytes(entry.result)
       }
     }
-    if (--entry.budget.outstanding === 0) this.drafts.delete(entry.draft)
+    this.releaseBudget(entry.draft, entry.budget)
     entry.release()
     console.info("[FileJob]", { outcome: accepted ? "accepted" : entry.controller.signal.aborted ? "cancelled" : "failed",
       phase: entry.phase, elapsedMs: Date.now() - entry.created, remaining: this.entries.size,

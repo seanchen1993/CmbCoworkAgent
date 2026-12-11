@@ -3015,6 +3015,7 @@ export function ChatContainer({
     workspacePath,
     key: JSON.stringify([surface, threadId, workspacePath, fileJobScope, currentThread && threadDraftIncarnation(currentThread)]),
     budget: () => ({
+      jobIds: attachmentsRef.current.flatMap(file => fileJobId(file) ?? []),
       count: attachmentsRef.current.length + mentionedFilesRef.current.length,
       bytes: attachmentsRef.current.reduce((n, file) => n + file.size, 0),
       chars: attachmentsRef.current.reduce((n, file) => n + file.content.length, 0) +
@@ -7600,16 +7601,30 @@ export function ChatContainer({
       // fresh composer and is not cleared when this draft is enqueued.
       const browser = selectedBuiltinBrowser
       let claimedAttachments = attachments
+      let claimedMentionedFiles = mentionedFiles
       // Older selected chips and exact @paths typed without the picker use the same
       // item lifecycle as an explicit selection, before any part of the draft is cleared.
       if (fileJobScope && workspacePath && !sideComposer && (trimmedInput.includes("@") || mentionedFiles.length)) {
-        const paths = workspaceMentionDraftView(trimmedInput, selectedBotMentions, mentionedFiles,
-          workspacePath, workspaceFiles, attachments).paths
+        const { paths, replacing } = workspaceMentionDraftView(trimmedInput, selectedBotMentions, mentionedFiles,
+          workspacePath, workspaceFiles, attachments)
         if (paths.length) {
-          const added = new Set<string>(await fileJobs.add(paths.map(filePath => workspaceCandidateInput(filePath, fileJobScope))))
+          const current = threadContext.getThreadState(threadId)
+          if (!chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||
+              current.draftInput !== input || current.draftAttachments !== attachments ||
+              current.draftMentionedWorkspaceFiles !== mentionedFiles) return
+          const replaced = new Set(replacing)
+          const added = new Set<string>(await fileJobs.add(paths.map(path => workspaceCandidateInput(path, fileJobScope)), {
+            replacedCount: replaced.size,
+            claim: () => {
+              if (!replaced.size) return
+              claimedMentionedFiles = mentionedFiles.filter(file => !replaced.has(file))
+              mentionedFilesRef.current = claimedMentionedFiles
+              setMentionedFiles(claimedMentionedFiles)
+            }
+          }))
           const draft = threadContext.getThreadState(threadId)
           if (fileJobs.hasUnresolved() || !chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||
-              draft.draftInput !== input || draft.draftMentionedWorkspaceFiles !== mentionedFiles ||
+              draft.draftInput !== input || draft.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
               draft.draftSkill !== selectedSkill || draft.draftBotReplyTo !== draftBotReplyTo ||
               draft.draftBotMentions !== draftBotMentions || draft.draftBuiltinBrowser !== selectedBuiltinBrowser ||
               draft.draftAttachments.length !== attachments.length + added.size ||
@@ -7623,13 +7638,12 @@ export function ChatContainer({
       let imageSource: string | undefined
       if (keepImageDraft && !managedTurn) {
         const state = threadContext.getThreadState(threadId)
-        if (state.draftAttachments !== claimedAttachments || state.draftMentionedWorkspaceFiles !== mentionedFiles ||
+        if (state.draftAttachments !== claimedAttachments || state.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
             (!defaultText && state.draftInput.trim() !== trimmedInput)) return
         imageSource = imageComposerSource(state)
         releaseImageSource = claimImageComposer(threadId, workspacePath, imageSource)
         if (!releaseImageSource) return
       }
-      const claimedMentionedFiles = mentionedFiles
       let rawMessage = trimmedInput
       const isFirstMessage = threadMessages.length === 0
       const isPlainWorkbenchSend =

@@ -67,6 +67,36 @@ describe("new Bot chat attachment handoff", () => {
     } finally { vi.unstubAllGlobals() }
   })
 
+  it("waits for a cancelled reservation to return before retrying that file", async () => {
+    const firstReply = Promise.withResolvers<void>()
+    const active = new Set<string>()
+    const api = {
+      async reserveJobs(_scope: unknown, [item]: FileJobItem[]) {
+        if (active.has(item.attachmentId)) throw new Error("duplicate job")
+        active.add(item.attachmentId)
+        if (item.attempt === 1) await firstReply.promise
+        return [{ attachmentId: item.attachmentId, attempt: item.attempt, token: String(item.attempt) }]
+      },
+      activateJob: vi.fn().mockResolvedValue(undefined),
+      runJob: vi.fn().mockResolvedValue(retained("pending.txt")),
+      cancelJob: vi.fn(async (ticket: FileJobTicket) => { active.delete(ticket.attachmentId) })
+    }
+    vi.stubGlobal("window", { api: { file: api } })
+    try {
+      const transfer = new BotDraftFileTransfer(), file = new File(["x"], "pending.txt")
+      const first = expect(transfer.retain({ hostId: "local" } as BotClient, "bot", undefined,
+        [file], [], () => true)).rejects.toThrow("取消")
+      transfer.cancel(file)
+      const retry = transfer.retry(file)
+      expect(api.activateJob).not.toHaveBeenCalled()
+      firstReply.resolve()
+      await Promise.all([first, retry])
+      expect(transfer.state(file)).toMatchObject({ attempt: 2, phase: "ready" })
+      expect(api.runJob).toHaveBeenCalledTimes(1)
+      transfer.clear()
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it("reserves a new chat batch before reading, shows a later file first and cancels a single slow file", async () => {
     let release!: () => void
     const waiting = new Promise<void>(resolve => { release = resolve })

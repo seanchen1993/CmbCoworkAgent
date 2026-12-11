@@ -561,10 +561,24 @@ async function verifyRoutedBotAttachment(page, png, requests, question, releaseW
   console.log("A2 selected-skill dispatcher sent no pixels and the worker's HTTP response confirmed the original submission")
 }
 
-async function verifyTypedBotWorkspaceFile(editor, requests, model, relativePath, question, marker) {
+async function writeTypedBotFiles(root, folder, label) {
+  const directory = join(root, folder)
+  await mkdir(directory, { recursive: true })
+  const files = ["first", "second"].map(name => ({
+    path: `${folder}/${name}.txt`, head: `${label}_${name}_HEAD`,
+    kept: `${label}_${name}_KEPT`, omitted: `${label}_${name}_OMITTED`
+  }))
+  for (const file of files) {
+    const text = (file.head.padEnd(11_500, "x") + file.kept).padEnd(12_300, "y") + file.omitted
+    await writeFile(join(root, file.path), text.padEnd(29_000, "z"))
+  }
+  return files
+}
+
+async function verifyTypedBotWorkspaceFiles(editor, requests, model, files, question) {
   const start = requests.length
   // Keep the caret outside the @ token and submit without clicking a suggestion.
-  const draft = `@${relativePath} ${question}`
+  const draft = [...files.map(file => "@" + file.path), question].join(" ")
   // Finishing the preceding Bot turn refreshes its history and temporarily locks/remounts the editor.
   const contents = () => editor.evaluate(element => (element.value ?? element.innerText).trim())
   for (let i = 0; i < 20 && !(await contents()); i++) {
@@ -581,8 +595,16 @@ async function verifyTypedBotWorkspaceFile(editor, requests, model, relativePath
     .find(content => content?.includes(question))
   for (let i = 0; i < 900 && !findTurn(); i++) await new Promise(resolve => setTimeout(resolve, 100))
   const turn = findTurn()
-  assert.ok(turn?.includes(marker), `The exact typed @${relativePath} must carry its authorized file contents on ${model}`)
-  assert.equal(turn.indexOf(marker), turn.lastIndexOf(marker), "The same @file was attached twice")
+  assert.ok(turn, `The two exact typed paths must reach ${model}`)
+  let last = -1
+  for (const { path, head, kept, omitted } of files) {
+    const offset = turn.indexOf(head)
+    assert.ok(offset > last, `@${path} must occur once, in selection order`)
+    assert.equal(offset, turn.lastIndexOf(head))
+    assert.ok(turn.includes(kept), `@${path} must get its own 12k excerpt`)
+    assert.ok(!turn.includes(omitted), `@${path} must stay within its excerpt budget`)
+    last = offset
+  }
 }
 
 async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
@@ -590,8 +612,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const text = "A2 saved excerpt without an original file.".padEnd(24_000, "x")
   const docName = "budget-mention.docx"
   await writeFile(join(workspacePath, docName), visualDocx([png]))
-  await mkdir(join(workspacePath, "nested-work"), { recursive: true })
-  await writeFile(join(workspacePath, "nested-work", "typed.txt"), "WORK_TYPED_FILE_1481")
+  const typedWork = await writeTypedBotFiles(workspacePath, "nested-work", "WORK_TYPED_1481")
   const thread = await page.evaluate(async ({ title, botName, workspacePath }) => {
     await window.api.bots.create({ name: botName, modelRef: "custom:attachment-text", instructions: "Read the existing excerpt",
       color: "#168bea", memoryMode: "disabled" })
@@ -631,8 +652,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
   await chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "archived.txt" })
     .getByText(/端点已确认/).waitFor({ timeout: 90_000 })
-  await verifyTypedBotWorkspaceFile(editor, requests, "attachment-text", "nested-work/typed.txt",
-    "Read the typed work reference.", "WORK_TYPED_FILE_1481")
+  await verifyTypedBotWorkspaceFiles(editor, requests, "attachment-text", typedWork, "Read the typed work references.")
   console.log("Linked work: the full excerpt, selected workspace document and exact typed workspace file reached HTTP")
 }
 
@@ -747,8 +767,7 @@ async function verifyBotTextDelivery(page, png, requests) {
   const privateWorkspace = join(env.CMB_COWORK_AGENT_HOME, "bots", "workspaces", state.a)
   await mkdir(privateWorkspace, { recursive: true })
   await writeFile(join(privateWorkspace, "quota-photo.png"), png)
-  await mkdir(join(privateWorkspace, "nested-private"), { recursive: true })
-  await writeFile(join(privateWorkspace, "nested-private", "typed.txt"), "PRIVATE_TYPED_FILE_1493")
+  const typedPrivate = await writeTypedBotFiles(privateWorkspace, "nested-private", "PRIVATE_TYPED_1493")
   await page.getByRole("button", { name: "A2 visual", exact: true }).click()
   const privateChat = page.locator('[data-chat-surface="bot"]')
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
@@ -768,8 +787,7 @@ async function verifyBotTextDelivery(page, png, requests) {
   assert.equal(photoRequest.filter(part => part.type === "image_url").length, 1)
   await privateChat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "quota-photo.png" })
     .getByText(/端点已确认/).waitFor({ timeout: 90_000 })
-  await verifyTypedBotWorkspaceFile(privateEditor, requests, "image-history", "nested-private/typed.txt",
-    "Read the typed private reference.", "PRIVATE_TYPED_FILE_1493")
+  await verifyTypedBotWorkspaceFiles(privateEditor, requests, "image-history", typedPrivate, "Read the typed private references.")
   await verifyNewChatDeliveryReview(page, png, requests)
   console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
 }
@@ -1856,7 +1874,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     }, { name, content: Array.from(content) })
     try {
       await composer.dispatchEvent("drop", { dataTransfer })
-      await chat.getByText(name, { exact: true }).waitFor()
+      await chat.getByRole("button", { name: "移除附件 " + name, exact: true }).waitFor()
     } finally {
       await dataTransfer.dispose()
     }
@@ -1864,6 +1882,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   const sendImage = async (name, question) => {
     await dropFile(name, bytes)
     await composer.fill(question)
+    await chat.getByRole("status").filter({ hasText: name + " — 发送独立图片" }).first().waitFor()
     await composer.press("Enter")
   }
 

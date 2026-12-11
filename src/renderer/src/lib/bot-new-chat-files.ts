@@ -1,7 +1,7 @@
 import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobTicket } from "../../../shared/file-jobs"
-import type { ComposerFileInput } from "./composer-file-jobs"
+import { fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
   isVisualDocumentPath,
@@ -69,6 +69,7 @@ type TransferState = {
   controller: AbortController
   detail?: string
   ticket?: FileJobTicket
+  finished?: Promise<void>
 }
 
 /** The new-chat picker has browser Files, before the destination can measure their image content. */
@@ -168,6 +169,8 @@ export class BotDraftFileTransfer {
     const previous = this.states.get(file)
     if (!previous || !["failed", "cancelled"].includes(previous.phase)) return
     if ("kind" in file) throw new Error("剪贴板或原文件需重新选择。")
+    await previous.finished
+    if (this.states.get(file) !== previous || this.retryContext !== scope) return
     if (!scope || !scope.isCurrent()) {
       this.states.delete(file)
       this.notify()
@@ -283,14 +286,28 @@ export class BotDraftFileTransfer {
     const api = window.api.file
     const needed = files.filter(file => !this.retained.has(file))
     const states = needed.map(file => this.begin(file))
+    const completion = states.map(state => {
+      const settled = Promise.withResolvers<void>()
+      state.finished = settled.promise
+      return settled.resolve
+    })
     this.notify()
     const live = (file: NewChatFile, s: TransferState) => isCurrent() && this.states.get(file) === s && s.phase !== "cancelled"
     const used = () => [...existing, ...files.flatMap(file => this.retained.get(file) ?? [])]
-    const budget = () => used().reduce((n, f) => ({
-      count: n.count + 1, bytes: n.bytes + f.size, chars: n.chars + f.content.length,
-      images: n.images + (isChatImagePath(f.filename) ? 1 : f.embeddedImageCount ?? 0),
-      imageBytes: n.imageBytes + (f.previewImageBytes?.reduce<number>((a, b) => a + (b ?? 0), 0) ?? 0)
-    }), { count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 })
+    const budget = () => {
+      const attachments = used()
+      const included = new Set(attachments)
+      const jobIds = new Set(attachments.flatMap(file => fileJobId(file) ?? []))
+      for (const [input, attachment] of this.retained) {
+        const state = this.states.get(input)
+        if (state && included.has(attachment)) jobIds.add(state.id)
+      }
+      return attachments.reduce((n, f) => ({
+        ...n, count: n.count + 1, bytes: n.bytes + f.size, chars: n.chars + f.content.length,
+        images: n.images + (isChatImagePath(f.filename) ? 1 : f.embeddedImageCount ?? 0),
+        imageBytes: n.imageBytes + (f.previewImageBytes?.reduce<number>((a, b) => a + (b ?? 0), 0) ?? 0)
+      }), { jobIds: [...jobIds], count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 })
+    }
     if (needed.length) {
       let tickets
       try {
@@ -300,6 +317,7 @@ export class BotDraftFileTransfer {
         })), budget())
       } catch (error) {
         for (const state of states) if (state.phase !== "cancelled") state.phase = "failed"
+        for (const finish of completion) finish()
         this.notify()
         throw error
       }
@@ -316,7 +334,8 @@ export class BotDraftFileTransfer {
           if ("kind" in file && file.kind !== "clipboard") throw new Error("请重新选择附件原件。")
           const bytes = "kind" in file ? await api.readClipboardImage(file.token, ticket) : await readFileJobBytes(file, state.controller.signal)
           check()
-          const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - budget().chars))
+          const currentBudget = budget()
+          const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars), currentBudget)
           check()
           this.retained.set(file, result)
           state.phase = "ready"
@@ -327,7 +346,7 @@ export class BotDraftFileTransfer {
             state.detail = error instanceof Error ? error.message : "读取失败"
           }
           throw error
-        } finally { this.notify() }
+        } finally { completion[i](); this.notify() }
       }))
       const failed = outcomes.find(result => result.status === "rejected")
       if (failed?.status === "rejected") throw failed.reason

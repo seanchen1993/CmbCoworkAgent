@@ -27,12 +27,14 @@ export interface FileJobBudget {
   chars: number
   images: number
   imageBytes?: number
+  /** Published file jobs already included in this draft's totals. */
+  jobIds?: string[]
 }
 
 export interface FileJobsApi {
   reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>
   activateJob(ticket: FileJobTicket): Promise<void>
-  runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number): Promise<FileAttachment>
+  runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number, existing?: FileJobBudget): Promise<FileAttachment>
   cancelJob(ticket: FileJobTicket): Promise<void>
   acceptJob(ticket: FileJobTicket): Promise<void>
   acceptJobs(tickets: FileJobTicket[]): Promise<void>
