@@ -516,6 +516,7 @@ import { createManagedTransportAgentRunDelivery } from "./agent/managed-transpor
 import {
   configurePetWindow,
   createPetWindow,
+  consumePetDismissalWindowAllClosed,
   getPetWindowDebugInfo,
   markPetStartupReady,
   registerPetHandlers
@@ -1762,6 +1763,7 @@ if (browserNativeMessagingHostLaunch) {
       platform: process.platform,
       pet: getPetWindowDebugInfo()
     })
+    if (consumePetDismissalWindowAllClosed() && !isAppQuitting()) return
     if (process.platform !== "darwin" || isAppQuitting()) {
       app.quit()
     }
