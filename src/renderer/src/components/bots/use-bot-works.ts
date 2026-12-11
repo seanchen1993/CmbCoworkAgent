@@ -17,7 +17,8 @@ export function useBotWorks(
   selectedId: string | null,
   revision: number,
   audience = "desktop",
-  previewId?: string
+  previewId?: string,
+  workAudience = audience === "desktop" ? audience : `im:${audience}`
 ) {
   const [items, setItems] = useState<BotWorkSummary[]>([])
   const [priority, setPriority] = useState<BotWorkSummary[]>([])
@@ -28,7 +29,9 @@ export function useBotWorks(
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
   const [query, setQuery] = useState("")
-  const scope = JSON.stringify([client.hostId, botId, audience, query])
+  // The App main conversation can share a group's tasks. Keep the read endpoint
+  // (audience) distinct from the ownership key carried by task change events.
+  const scope = JSON.stringify([client.hostId, botId, audience, workAudience, query])
   const [loadedScope, setLoadedScope] = useState("")
   const pending = useRef<Promise<void> | null>(null),
     dirty = useRef(false),
@@ -190,7 +193,7 @@ export function useBotWorks(
     return () => {
       generation.current++
     }
-  }, [client, botId, audience, query])
+  }, [client, botId, audience, workAudience, query])
   useEffect(() => {
     setSelected(null)
   }, [botId, selectedId])
@@ -214,7 +217,7 @@ export function useBotWorks(
       const changes = event.workChanges.filter(
         (change) =>
           change.botId === botId &&
-          change.audience === (audience === "desktop" ? audience : `im:${audience}`)
+          change.audience === workAudience
       )
       if (!changes.length) return
       for (const change of changes) {
@@ -246,7 +249,7 @@ export function useBotWorks(
       clearTimeout(timer)
       window.removeEventListener("focus", focus)
     }
-  }, [client, botId, audience, drain, refresh])
+  }, [client, botId, audience, workAudience, drain, refresh])
   const more = async () => {
     if (!botId || !cursor || !client.works || loading || pending.current) return
     const token = generation.current

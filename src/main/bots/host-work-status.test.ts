@@ -58,6 +58,21 @@ async function fixture(history?: BotRunPort["workHistory"]) {
 }
 
 describe("Bot observes its task through real Host transitions and input registry", () => {
+  it("publishes the settled directory row after releasing the work thread", async () => {
+    const f = await fixture()
+    const phases: string[] = []
+    const unsubscribe = f.host.subscribe(event => {
+      if (!event.workChanges?.some(change => change.workIds.includes(f.created.work.id))) return
+      const row = f.host.listWorks(f.bot.id).items.find(work => work.id === f.created.work.id)
+      if (row?.executionState === "completed") phases.push(row.execution.phase)
+    })
+    try {
+      f.controls.get(f.created.task.id)!.resolve({ state: "completed", result: "已核对" })
+      await vi.waitFor(() => expect(phases).toContain("idle"))
+      expect(phases).not.toContain("running")
+    } finally { unsubscribe() }
+  })
+
   it("sees request_user_input, resumes after answering, and does not mistake a finished reply for running", async () => {
     const f = await fixture()
     const control = f.controls.get(f.created.task.id)!

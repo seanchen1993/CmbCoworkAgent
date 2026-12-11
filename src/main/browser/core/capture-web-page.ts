@@ -1,6 +1,54 @@
 import type { WebContents } from "electron"
 import { withPageDebugger } from "../cdp/electron-page-scope"
 
+/** Wake only this page's compositor. Multiple requests share a frame until capture finishes. */
+const captures = new WeakMap<WebContents, Promise<Electron.NativeImage>>()
+
+export function captureWebPage(contents: WebContents): Promise<Electron.NativeImage> {
+  const pending = captures.get(contents)
+  if (pending) return pending
+  const throttled = contents.getBackgroundThrottling()
+  contents.setBackgroundThrottling(false)
+  // Hidden / occluded pages can have no compositor surface until the next invalidation.
+  contents.invalidate()
+  const frame = (async () => {
+    // Wait for a composited frame after scrolling or changing a background page.
+    // A blocked renderer must not delay the native preview or wait for web fonts.
+    let paintTimeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        contents
+          .executeJavaScriptInIsolatedWorld(1001, [
+            {
+              code: "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))"
+            }
+          ])
+          .catch(() => {}),
+        new Promise((resolve) => {
+          paintTimeout = setTimeout(resolve, 100)
+        })
+      ])
+    } finally {
+      clearTimeout(paintTimeout)
+    }
+    return contents.capturePage(undefined, { stayHidden: true })
+  })().finally(() => {
+    captures.delete(contents)
+  })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const result = Promise.race([
+    frame,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("浏览器页面截图超时")), 4000)
+    })
+  ]).finally(() => {
+    clearTimeout(timer)
+    if (!contents.isDestroyed()) contents.setBackgroundThrottling(throttled)
+  })
+  captures.set(contents, result)
+  return result
+}
+
 /** Capture the document at its layout resolution without resizing or scrolling the view. */
 export function captureFullPagePng(contents: WebContents): Promise<Buffer> {
   return withPageDebugger(contents, async (debug) => {

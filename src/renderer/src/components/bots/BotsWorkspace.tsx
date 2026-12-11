@@ -828,18 +828,19 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   useEffect(() => {
     if (workPreview && !preview) dismissWorkPreview()
   }, [workPreview, preview, dismissWorkPreview])
+  const groupScopeId = selectedIm ? selectedIm.groupScopeId ?? selectedIm.id : selected?.threadContext?.groupScopeId
+  const conversationAudience = groupScopeId ? `im:${groupScopeId}` : "desktop"
   const works = useBotWorks(
     client,
     selected?.id,
     activeWorkId ?? preview?.workId ?? null,
     snapshot?.revision ?? 0,
     selectedIm?.id ?? "desktop",
-    activeWorkId && preview?.workId !== activeWorkId ? preview?.workId : undefined
+    activeWorkId && preview?.workId !== activeWorkId ? preview?.workId : undefined,
+    conversationAudience
   )
   const loadedWork = activeWorkId && works.selected?.id === activeWorkId ? works.selected : null
   const workDeletionPending = isWorkDeletionPending(loadedWork)
-  const groupScopeId = selectedIm ? selectedIm.groupScopeId ?? selectedIm.id : selected?.threadContext?.groupScopeId
-  const conversationAudience = groupScopeId ? `im:${groupScopeId}` : "desktop"
   const previewDetail = works.preview ?? works.selected
   const previewWork = preview && previewDetail?.id === preview.workId &&
     previewDetail.audienceKey === conversationAudience ? previewDetail : null

@@ -2,7 +2,7 @@ import { useState } from "react"
 import { createRoot } from "react-dom/client"
 import { useBotWorks } from "../../src/renderer/src/components/bots/use-bot-works"
 import { BotWorkPanel } from "../../src/renderer/src/components/bots/BotWorkPanel"
-import type { BotClient } from "../../src/shared/bots/contracts"
+import type { BotChangeEvent, BotClient } from "../../src/shared/bots/contracts"
 import type { BotWorkItem } from "../../src/shared/bots/work"
 
 const rows = Array.from({ length: 45 }, (_, i) => ({
@@ -12,7 +12,7 @@ const rows = Array.from({ length: 45 }, (_, i) => ({
   parentThreadId: "main",
   title: `Work ${i}`,
   goal: "Fixture",
-  audienceKey: "desktop",
+  audienceKey: "im:shared-group",
   threadInitialized: true,
   state: "active",
   version: 1,
@@ -23,9 +23,13 @@ const rows = Array.from({ length: 45 }, (_, i) => ({
   backgroundBusy: false
 })) as BotWorkItem[]
 const state: any = { rows, maxBatch: 0, calls: 0, inFlight: 0, maxInFlight: 0, hold: null }
+const listeners = new Set<(event: BotChangeEvent) => void>()
 const client = {
   hostId: "local",
-  subscribe: () => () => {},
+  subscribe(listener: (event: BotChangeEvent) => void) {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  },
   works: {
     async list(botId: string, cursor?: string, query = "") {
       state.calls++
@@ -69,7 +73,7 @@ function Fixture() {
   const [botId, setBot] = useState("a"),
     [selectedId, setSelected] = useState<string | null>(null),
     [revision, setRevision] = useState(1)
-  const controller = useBotWorks(client, botId, selectedId, revision)
+  const controller = useBotWorks(client, botId, selectedId, revision, "desktop", undefined, "im:shared-group")
   Object.assign(state, {
     botId,
     selectedId,
@@ -77,6 +81,10 @@ function Fixture() {
     loading: controller.loading,
     error: controller.error,
     refresh: () => setRevision((v) => v + 1),
+    workChanged: (audience: string, id: string) => {
+      for (const listener of listeners) listener({ hostId: "local", revision,
+        workChanges: [{ botId, audience, workIds: [id], removedIds: [] }] })
+    },
     select: setSelected,
     switchBot: setBot,
     query: controller.setQuery

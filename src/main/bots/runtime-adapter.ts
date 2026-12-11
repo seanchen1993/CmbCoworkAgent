@@ -562,6 +562,8 @@ export function createLocalBotRunPort(
     conversationTools: createBotConversationTools(getHost, work => browser.hasOpenPages(botWorkBrowserScope(work.id, work.botId))),
     renameWork: (work, commit, lease) => renameBotWorkThread(getHost(), work, commit, lease),
     removeWorkBrowser: (scope) => browser.removeBot(scope),
+    scheduleWorkBrowserRelease: (scope, publicationId, eligible, onDelivered) =>
+      browser.scheduleDeliveredPages(scope, publicationId, eligible, onDelivered),
     removeGroupMemberBrowser(groupId, botId) {
       return browser.removeGroupMember(groupId, botId)
     },

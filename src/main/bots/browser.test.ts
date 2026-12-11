@@ -65,6 +65,8 @@ class TestPage extends EventEmitter {
   title = async () => "Test page"
   screenshot = async () => Buffer.from("fixture")
   opener = async (): Promise<TestPage | null> => null
+  editingSurfaces = vi.fn(async () => 0)
+  frames() { return [{ locator: () => ({ evaluateAll: async () => (await this.editingSurfaces()) === 0 }) }] }
   isClosed() {
     return this.closed
   }
@@ -145,6 +147,288 @@ afterEach(async () => {
 })
 
 describe("Bot browser ownership and control", () => {
+  it("observes an empty work without allocating a tab and keeps a manually opened blank in its own work", async () => {
+    const first = botWorkBrowserScope("first", "bot")
+    const second = botWorkBrowserScope("second", "bot")
+    const observe = async (scope: string) => JSON.parse(await service.act(scope, { action: "observe" }, signal()))
+    const url = "https://example.test/report"
+    const navigate = async (scope: string) => JSON.parse(await service.act(scope, { action: "navigate", newTab: true, url }, signal()))
+
+    expect(await observe(first)).toMatchObject({ pageId: null, pages: [] })
+    expect(launch).not.toHaveBeenCalled()
+    const kept = await navigate(first)
+    const closed = await navigate(first)
+    await service.takeOver(first, closed.pageId)
+    const { generation } = await service.preview(first)
+    await service.operateAsHuman(first, { action: "close", pageId: closed.pageId }, generation)
+    const blank = await service.operateAsHuman(first, { action: "new" }, generation)
+    await service.giveBack(first)
+
+    expect(await observe(second)).toMatchObject({ pageId: null, pages: [] })
+    const opened: string[] = []
+    for (let i = 0; i < 3; i++) opened.push((await navigate(second)).pageId)
+    expect(new Set(opened).size).toBe(3)
+    const { pages } = await observe(second)
+    expect(pages).toMatchObject(opened.map(id => ({ id, url })))
+    expect((await service.preview(first)).pages).toMatchObject([{ id: kept.pageId, url }, { id: blank, url: "about:blank" }])
+  })
+
+  it("reclaims only read-only delivered work pages and releases a download page after its write settles", async () => {
+    service = new BotBrowserService(launch, () => directory, undefined, 30_000, 100)
+    const scope = botWorkBrowserScope("report", "bot")
+    const open = async (owner = scope) => JSON.parse(await service.act(owner,
+      { action: "navigate", url: "https://example.test/report", newTab: true }, signal())).pageId
+    await open()
+    await open()
+    const edited = await open()
+    await service.act(scope, { action: "fill", role: "textbox", name: "Name", text: "draft", pageId: edited }, signal())
+    await open()
+    await open("work-other--bot")
+    const [clean, form, draft, downloading, other] = context.entries
+    form.editingSurfaces.mockResolvedValue(1)
+    const started = deferred(), finish = deferred(), deleted = deferred()
+    downloading.emit("download", { suggestedFilename: () => "report.txt",
+      saveAs: async (file: string) => { started.resolve(); await finish.promise; writeFileSync(file, "done") },
+      delete: async () => deleted.resolve(), cancel: async () => finish.resolve() })
+    await started.promise
+    const eligible = vi.fn(() => true)
+    let arrived!: () => void
+    const unsubscribe = vi.fn()
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "final", eligible, start => { arrived = start; return unsubscribe })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(eligible).not.toHaveBeenCalled()
+      arrived()
+      await vi.advanceTimersByTimeAsync(50)
+      service.scheduleDeliveredPages(scope, "final", eligible)
+      expect(clean.closed).toBe(false)
+      await vi.advanceTimersByTimeAsync(50)
+      expect(clean.closed).toBe(true)
+      expect([form, draft, downloading, other].every(page => !page.closed)).toBe(true)
+      finish.resolve()
+      await deleted.promise
+      await vi.advanceTimersByTimeAsync(5)
+      expect(downloading.closed).toBe(true)
+      expect([form, draft, other].every(page => !page.closed)).toBe(true)
+      expect(unsubscribe).toHaveBeenCalledOnce()
+    } finally { finish.resolve(); vi.useRealTimers() }
+  })
+
+  it("invalidates a scheduled close on takeover, continued work, and a changed publication during inspection", async () => {
+    service = new BotBrowserService(launch, undefined, undefined, 30_000, 40)
+    const scope = botWorkBrowserScope("read", "bot")
+    const { pageId } = JSON.parse(await service.act(scope, { action: "navigate", url: "https://example.test/report" }, signal()))
+    const first = context.entries[0]
+    vi.useFakeTimers()
+    try {
+      const current = vi.fn().mockReturnValueOnce(true).mockReturnValue(false)
+      service.scheduleDeliveredPages(scope, "a", current)
+      await vi.advanceTimersByTimeAsync(40)
+      expect(first.closed).toBe(false)
+      service.scheduleDeliveredPages(scope, "b", () => true)
+      await service.act(scope, { action: "observe", pageId }, signal())
+      await vi.advanceTimersByTimeAsync(40)
+      expect(first.closed).toBe(false)
+      const started = deferred(), release = deferred()
+      first.editingSurfaces.mockImplementation(async () => { started.resolve(); await release.promise; return 0 })
+      service.scheduleDeliveredPages(scope, "c", () => true)
+      await vi.advanceTimersByTimeAsync(40)
+      await started.promise
+      const handover = service.takeOver(scope, pageId)
+      release.resolve()
+      await handover
+      await service.giveBack(scope)
+      service.scheduleDeliveredPages(scope, "d", () => true)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(first.closed).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
+  it("keeps a visibly previewed page while releasing its sibling, then closes it after the viewer leaves", async () => {
+    service = new BotBrowserService(launch, undefined, undefined, 30_000, 100)
+    const scope = botWorkBrowserScope("view", "bot")
+    const { pageId } = JSON.parse(await service.act(scope, { action: "navigate", url: "https://example.test/report" }, signal()))
+    await service.act(scope, { action: "navigate", newTab: true, url: "https://example.test/second" }, signal())
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "done", () => true)
+      await vi.advanceTimersByTimeAsync(80)
+      await service.preview(scope, pageId)
+      await vi.advanceTimersByTimeAsync(20)
+      expect(context.entries.map(page => page.closed)).toEqual([false, true])
+      await vi.advanceTimersByTimeAsync(80)
+      expect(service.hasOpenPages(scope)).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+  it("keeps delivered tabs across restart in their task, wakes only the selected tab, and retires its renderer again", async () => {
+    const path = join(directory, "control.sqlite")
+    let db = new NativeSqliteAdapter(new DatabaseSync(path))
+    let store = new BotStore(db)
+    const openService = () => new BotBrowserService(launch, undefined, undefined, undefined, undefined, {
+      get: scope => store.getWorkBrowserTabs(scope), set: (scope, tabs) => store.setWorkBrowserTabs(scope, tabs)
+    })
+    service = openService()
+    const bot = store.create({ name: "Reports", instructions: "", color: "#123456", modelRef: null })
+    const create = (title: string) => botWorkBrowserScope(
+      store.createWork({ botId: bot.id, operationId: title, title, goal: title }).work.id, bot.id)
+    const scope = create("reports"), other = create("other")
+    const urls = ["https://example.test/week", "https://example.test/month"]
+    const ids: string[] = []
+    for (const url of urls) ids.push(JSON.parse(await service.act(scope, { action: "navigate", url, newTab: true }, signal())).pageId)
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "done", () => true)
+      await vi.advanceTimersByTimeAsync(299_999)
+      expect(context.entries.every(page => !page.closed)).toBe(true)
+      expect(store.getWorkBrowserTabs(scope)?.map(tab => tab.id)).toEqual(ids)
+      await service.close() // The user quit within the reading period.
+      db.close()
+      db = new NativeSqliteAdapter(new DatabaseSync(path))
+      store = new BotStore(db)
+      context = new TestContext()
+      service = openService()
+      const tabs = await service.preview(scope)
+      expect(tabs).toMatchObject({ pageId: null, image: null, pages: urls.map((url, i) => ({ id: ids[i], url, title: "Test page" })) })
+      expect((await service.preview(scope, ids[1])).pageId).toBeNull()
+      expect((await service.preview(other)).pages).toEqual([])
+      await expect(service.preview(other, ids[1], true)).rejects.toThrow("不属于")
+      await expect(service.act(other, {action: "observe", pageId: ids[1]}, signal())).rejects.toThrow("不属于")
+      expect(launch).toHaveBeenCalledTimes(1)
+      const navigating = deferred(), finishNavigation = deferred()
+      context.once("page", (page: TestPage) => {
+        page.goto.mockImplementationOnce(async url => {
+          navigating.resolve()
+          await finishNavigation.promise
+          page.address = url
+        })
+      })
+      const first = service.preview(scope, ids[1], true)
+      const sameTick = service.preview(scope, ids[1], true)
+      await navigating.promise
+      const whileLoading = service.preview(scope, ids[1], true)
+      await vi.advanceTimersByTimeAsync(0)
+      finishNavigation.resolve()
+      const [a, b, c] = await Promise.all([first, sameTick, whileLoading])
+      expect([a.pageId, b.pageId, c.pageId]).toEqual([ids[1], ids[1], ids[1]])
+      expect(a.image).toBeTruthy()
+      expect(a.pages.map(tab => tab.id)).toEqual(ids)
+      expect(context.entries).toHaveLength(1)
+      expect(context.entries[0].goto).toHaveBeenCalledExactlyOnceWith(urls[1], {waitUntil: "domcontentloaded"})
+      await vi.advanceTimersByTimeAsync(299_999)
+      expect(service.hasOpenPages(scope)).toBe(true)
+      const engine = await launch.mock.results.at(-1)!.value
+      engine.capturePage.mockClear()
+      const listing = await service.preview(scope, undefined, "list")
+      expect(listing).toMatchObject({ pageId: null, image: null, pages: urls.map(url => ({ url })) })
+      expect(engine.capturePage).not.toHaveBeenCalled()
+      expect(context.entries).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(service.hasOpenPages(scope)).toBe(false) // Reading the list does not renew the page's lease.
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect((await service.preview(scope)).pages.map(tab => tab.id)).toEqual(ids)
+      // Closing a dormant tab never fetches it. Deleting a cold task also removes its saved links.
+      await service.act(scope, {action: "close", pageId: ids[0]}, signal())
+      expect((await service.preview(scope)).pages.map(tab => tab.id)).toEqual([ids[1]])
+      await service.removeBot(scope)
+      expect(store.getWorkBrowserTabs(scope)).toBeUndefined()
+      expect(launch).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+      await service.close()
+      db.close()
+    }
+  })
+
+  it.each([false, true])("opens new work alongside six saved reports (newTab=%s) and charges only live pages", async newTab => {
+    const scope = botWorkBrowserScope("reports", "bot")
+    const reports = Array.from({ length: 6 }, (_, i) => ({
+      id: `report-${i}`, url: `https://example.test/report/${i}`, title: `Report ${i}`, order: i + 1
+    }))
+    const storage = new Map([[scope, reports]])
+    service = new BotBrowserService(launch, undefined, undefined, undefined, undefined, storage)
+    const navigate = async (url: string, extraTab: boolean) =>
+      JSON.parse(await service.act(scope, { action: "navigate", url, newTab: extraTab }, signal())).pageId as string
+
+    const first = await navigate("https://example.test/next", newTab)
+    expect(reports.map(tab => tab.id)).not.toContain(first)
+    expect(context.entries).toHaveLength(1)
+    expect(context.entries[0].goto).toHaveBeenCalledTimes(1)
+    expect((await service.preview(scope)).pages.map(tab => tab.id)).toEqual([...reports.map(tab => tab.id), first])
+
+    for (let i = 1; i < 5; i++) await navigate(`https://example.test/new/${i}`, true)
+    const [left, right] = await Promise.allSettled(reports.slice(0, 2).map(tab => service.preview(scope, tab.id, true)))
+    expect(left).toMatchObject({ status: "fulfilled", value: { pageId: reports[0].id } })
+    expect(right).toMatchObject({ status: "rejected", reason: { code: "CONFLICT" } })
+    await expect(navigate("https://example.test/overflow", true)).rejects.toThrow("上限")
+    await expect(service.act(scope, { action: "observe", pageId: reports[1].id }, signal())).rejects.toThrow("上限")
+    expect(storage.get(scope)).toEqual(reports)
+    expect(context.entries).toHaveLength(6)
+    expect(context.entries[5].goto).toHaveBeenCalledExactlyOnceWith(reports[0].url, { waitUntil: "domcontentloaded" })
+    await expect(service.preview(scope, reports[0].id, true)).resolves.toMatchObject({ pageId: reports[0].id })
+
+    await service.act(scope, { action: "close", pageId: first }, signal())
+    await expect(service.preview(scope, reports[1].id, true)).resolves.toMatchObject({ pageId: reports[1].id })
+    expect(context.entries.filter(page => !page.closed)).toHaveLength(6)
+    expect(storage.get(scope)).toEqual(reports)
+  })
+
+  it("preserves a tab after loading fails and waits for another explicit selection to retry", async () => {
+    const scope = botWorkBrowserScope("retry", "bot"), url = "https://example.test/result"
+    const id = "original"
+    const tabs = new Map([[scope, [{id, title: "Report", url, order: 1}]]])
+    service = new BotBrowserService(launch, undefined, undefined, 30_000, 100, tabs)
+    const create = context.newPage.bind(context)
+    vi.spyOn(context, "newPage").mockImplementationOnce(async () => {
+      const page = await create()
+      page.goto.mockRejectedValueOnce(new Error("ERR_CONNECTION_REFUSED"))
+      return page
+    })
+    await expect(service.preview(scope, id, true)).rejects.toThrow("ERR_CONNECTION_REFUSED")
+    expect(await service.preview(scope, id)).toMatchObject({pageId: null, pages: [{id, url}]})
+    expect(context.entries).toHaveLength(1)
+    expect(context.entries[0].closed).toBe(true)
+    expect(await service.preview(scope, id, true)).toMatchObject({pageId: id, pages: [{id, url}]})
+    expect(context.entries).toHaveLength(2)
+  })
+
+  it("finishes saving a confirmed read-only link when quit starts immediately", async () => {
+    const scope = "work-quit--bot", url = "https://example.test/quarter"
+    const tabs = new Map()
+    service = new BotBrowserService(launch, undefined, undefined, undefined, undefined, tabs)
+    const { pageId } = JSON.parse(await service.act(scope, {action: "navigate", url}, signal()))
+    service.scheduleDeliveredPages(scope, "final", () => true)
+    await service.close()
+    expect(tabs.get(scope)).toMatchObject([{ id: pageId, url }])
+  })
+
+  it("keeps the native result open if the local tab record cannot be saved", async () => {
+    const scope = "work-storage--bot"
+    const storage = { get: () => undefined, set: vi.fn(() => { throw new Error("disk full") }) }
+    service = new BotBrowserService(launch, undefined, undefined, 30_000, 50, storage)
+    await service.act(scope, {action: "navigate", url: "https://example.test/report"}, signal())
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "final", () => true)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(storage.set).toHaveBeenCalled()
+      expect(service.hasOpenPages(scope)).toBe(true)
+    } finally { vi.useRealTimers() }
+  })
+
+  it("leaves login, expiring links and non-GET navigation in their original tabs", async () => {
+    const scope = botWorkBrowserScope("protected", "bot")
+    for (const url of ["https://example.test/login", "https://example.test/report?access_token=fixture", "https://example.test/receipt"])
+      await service.act(scope, {action: "navigate", newTab: true, url}, signal())
+    context.entries[2].emit("request", {method: () => "POST", isNavigationRequest: () => true})
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "done", () => true)
+      await vi.advanceTimersByTimeAsync(300_001)
+      expect(context.entries.every(page => !page.closed)).toBe(true)
+    } finally { vi.useRealTimers() }
+  })
+
   it("exports only the explicitly owned viewport PNG and leaves no attachment after a failed capture", async () => {
     service = new BotBrowserService(launch, () => directory)
     await expect(service.act("a", { action: "screenshot" }, signal())).rejects.toThrow("pageId")
@@ -279,8 +563,8 @@ describe("Bot browser ownership and control", () => {
       const scopeB = botWorkBrowserScope(b.id, bot.id)
       expect(scopeA).not.toBe(scopeB)
       const [aPage, bPage] = await Promise.all([
-        service.act(scopeA, { action: "observe" }, signal()),
-        service.act(scopeB, { action: "observe" }, signal())
+        service.act(scopeA, { action: "navigate", url: "https://example.test/" }, signal()),
+        service.act(scopeB, { action: "navigate", url: "https://example.test/" }, signal())
       ]).then(results => results.map(result => JSON.parse(result).pageId as string))
       expect(launch).toHaveBeenCalledOnce()
       expect(aPage).not.toBe(bPage)
@@ -311,9 +595,9 @@ describe("Bot browser ownership and control", () => {
     expect(service.hasOpenPages(scope)).toBe(false)
     expect(launch).not.toHaveBeenCalled()
     await service.act("bot", { action: "observe" }, signal())
-    await service.act("work-other--bot", { action: "observe" }, signal())
+    await service.act("work-other--bot", { action: "navigate", url: "https://example.test/" }, signal())
     expect(service.hasOpenPages(scope)).toBe(false)
-    await service.act(scope, { action: "observe" }, signal())
+    await service.act(scope, { action: "navigate", url: "https://example.test/" }, signal())
     expect(service.hasOpenPages(scope)).toBe(true)
     await context.entries.at(-1)!.close()
     expect(service.hasOpenPages(scope)).toBe(false)
@@ -338,8 +622,8 @@ describe("Bot browser ownership and control", () => {
       store.settle(task.id, "completed", null)
       const scope = botWorkBrowserScope(work.id, bot.id)
       const otherScope = botWorkBrowserScope(other.id, bot.id)
-      const { pageId } = JSON.parse(await service.act(host.browserScope(scope), { action: "observe" }, signal()))
-      await service.act(host.browserScope(otherScope), { action: "observe" }, signal())
+      const { pageId } = JSON.parse(await service.act(host.browserScope(scope), { action: "navigate", url: "https://example.test/" }, signal()))
+      await service.act(host.browserScope(otherScope), { action: "navigate", url: "https://example.test/" }, signal())
       await service.act(bot.id, { action: "observe" }, signal())
       await service.takeOver(scope, pageId)
 
@@ -789,7 +1073,7 @@ describe("Bot browser ownership and control", () => {
           botGroupBrowserScope(other.id, a.id),
           `work-synthetic--${a.id}`
         ])
-          await service.act(owner, { action: "observe" }, signal())
+          await service.act(owner, { action: "navigate", url: "https://example.test/" }, signal())
         if (mode === "manual") await service.takeOver(scope, pageId)
         host.sendGroup({
           groupId: group.id,
@@ -2302,6 +2586,55 @@ describe("Bot browser ownership and control", () => {
       expect(context.entries).toHaveLength(owners * 6)
     }
   )
+
+  it("reserves the last global slot while a restored report is still loading", async () => {
+    const a = botWorkBrowserScope("a", "bot"), b = botWorkBrowserScope("b", "bot")
+    const report = { id: "report-a", url: "https://example.test/a", title: "A", order: 1 }
+    const otherReport = { ...report, id: "report-b", url: "https://example.test/b" }
+    const storage = new Map([[a, [report]], [b, [otherReport]]])
+    service = new BotBrowserService(launch, undefined, undefined, undefined, undefined, storage)
+    for (let i = 0; i < 23; i++) {
+      await service.act(`active-${Math.floor(i / 6)}`, { action: "navigate", url: `https://example.test/${i}`, newTab: true }, signal())
+    }
+    const started = deferred(), finish = deferred()
+    context.once("page", (page: TestPage) => {
+      page.goto.mockImplementationOnce(async url => {
+        started.resolve()
+        await finish.promise
+        page.address = url
+      })
+    })
+    const waking = service.preview(a, report.id, true)
+    await started.promise
+    try {
+      await expect(service.preview(b, otherReport.id, true)).rejects.toThrow("24")
+      await expect(service.act(b, { action: "navigate", url: "https://example.test/new" }, signal())).rejects.toThrow("24")
+      expect(context.entries).toHaveLength(24)
+      expect(storage.get(b)).toEqual([otherReport])
+    } finally {
+      finish.resolve()
+      await waking
+    }
+    await service.act(a, { action: "close", pageId: report.id }, signal())
+    await expect(service.preview(b, otherReport.id, true)).resolves.toMatchObject({ pageId: otherReport.id })
+  })
+
+  it("keeps the sixth popup when its context event precedes its opener event and closes the seventh", async () => {
+    const scope = botWorkBrowserScope("popups", "bot")
+    for (let i = 0; i < 5; i++) {
+      await service.act(scope, { action: "navigate", newTab: true, url: `https://example.test/${i}` }, signal())
+    }
+    const parent = context.entries[0], sixth = new TestPage(), seventh = new TestPage()
+    sixth.opener = async () => parent
+    sixth.address = "https://example.test/popup"
+    context.emit("page", sixth)
+    await vi.waitFor(async () => expect((await service.preview(scope)).pages).toHaveLength(6))
+    parent.emit("popup", sixth)
+    expect(sixth.closed).toBe(false)
+    parent.emit("popup", seventh)
+    expect(seventh.closed).toBe(true)
+    expect((await service.preview(scope)).pages).toHaveLength(6)
+  })
 
   it("does not open or replay a requested new tab across human control", async () => {
     const form = JSON.parse(

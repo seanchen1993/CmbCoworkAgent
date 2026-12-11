@@ -228,6 +228,8 @@ describe("original beta client bound to a work", () => {
     expect(client.exportFile).toHaveBeenLastCalledWith(work.botId, ".bot-deliveries/hash/report.md", undefined, work.id, "Report.md")
     await scoped.browserPreview(work.botId)
     expect(client.browserPreview).toHaveBeenCalledWith("work-work-a--bot-a", undefined)
+    await scoped.browserPreview(work.botId, undefined, "list")
+    expect(client.browserPreview).toHaveBeenLastCalledWith("work-work-a--bot-a", undefined, "list")
     await scoped.giveBackBrowser(work.botId, 7, "skipped")
     expect(client.giveBackBrowser).toHaveBeenCalledWith("work-work-a--bot-a", 7, "skipped")
     const action = { action: "reload" as const, pageId: "page-a" }

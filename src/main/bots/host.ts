@@ -8,7 +8,7 @@ import { botIdentifier } from "../../shared/bots/validation"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput } from "./task-wakeup"
 import { botTaskAudience } from "../../shared/bots/contracts"
-import { botPublicationLease } from "./work-result-settlement"
+import { botPublicationLease, type BotWorkResultPublication } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
   BatchCreateFromFeaturesResult, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
@@ -239,6 +239,8 @@ export interface BotRunPort {
   cancelBackground?(threadId: string): void | Promise<void>
   /** Retire the exact browser scope of a permanently deleted work. */
   removeWorkBrowser?(scope: string): Promise<void>
+  scheduleWorkBrowserRelease?(scope: string, publicationId: string, eligible: () => boolean,
+    onDelivered?: (start: () => void) => () => void): void
   /** Release only a removed member's browser ownership in this group; rejoining remains allowed. */
   removeGroupMemberBrowser?(groupId: string, botId: string): void | Promise<void>
   cancelCommands?(threadId: string, ids: readonly string[]): Promise<void>
@@ -301,6 +303,7 @@ export class LocalBotHost {
     { threadId: string; done: Promise<void> }
   >()
   private readonly listeners = new Set<(event: BotChangeEvent) => void>()
+  private readonly reportDeliveryListeners = new Set<(receiptId: string) => void>()
   private readonly unsubscribe: () => void
   private readonly lifecycle = new AbortController()
   private recovery: Promise<void> = Promise.resolve()
@@ -933,10 +936,43 @@ export class LocalBotHost {
   }
   acknowledgeWorkResultPublication(taskId: string) {
     this.workToolSource(taskId)
-    const first = this.store.acknowledgeWorkResultPublication(taskId)
+    const first = this.store.acknowledgeWorkResultPublication(taskId, this.runtime.scheduleWorkBrowserRelease
+      ? (packet, receipts) => {
+          try { this.releaseDeliveredWorkBrowser(packet, receipts) } catch (error) { this.reportError(error) }
+        } : undefined)
     try { this.changed() } catch (error) { this.reportError(error) }
     this.wake()
     return first
+  }
+  private releaseDeliveredWorkBrowser(packet: BotWorkResultPublication, receipts?: readonly string[]): void {
+    if (!packet.id.endsWith("-final") || !["ready", "reported"].includes(packet.kind) ||
+        packet.unavailableDependency || packet.serviceIds?.length || receipts?.length === 0 ||
+        (packet.groupAudience?.reply && !receipts)) return
+    const { botId, workId, workThreadId, id, executionTaskId, requestTaskId, incarnation } = packet
+    const identity = { id, executionTaskId, requestTaskId, incarnation }
+    const messageId = packet.responseMessageId ?? packet.id
+    this.runtime.scheduleWorkBrowserRelease?.(botWorkBrowserScope(workId, botId), packet.id, () => {
+      if (this.stopping) return false
+      const work = this.store.getWork(botId, workId)
+      return work.threadId === workThreadId && work.resultPublicationId === messageId &&
+        !!work.resultConclusion && ["ready", "reported"].includes(work.resultConclusion.kind) &&
+        !work.resultReviewState && !work.resultNeedsUser && !work.userControl && !work.deletionPending &&
+        !work.deletionCommitted && !work.dispatchStopped && (!work.conversation || work.conversation.state === "bound") &&
+        !["blocked", "in_review", "cancelled"].includes(work.boardStatus ?? "") && !work.nextWakeupAt &&
+        this.workExecutionStatus(work).phase === "idle" && !this.store.getPendingWorkUserInput(workId) &&
+        this.store.workResultSettledForBrowser(work, identity)
+    }, receipts ? start => {
+      const ids = new Set(receipts)
+      const check = (id: string) => {
+        if (ids.has(id) && this.store.im.reportReceiptsDelivered(receipts)) {
+          this.reportDeliveryListeners.delete(check)
+          start()
+        }
+      }
+      this.reportDeliveryListeners.add(check)
+      check(receipts[0])
+      return () => { this.reportDeliveryListeners.delete(check) }
+    } : undefined)
   }
   canDispatchWorkResultRepair(taskId: string, incarnation: string): boolean {
     this.workToolSource(taskId)
@@ -2028,6 +2064,7 @@ export class LocalBotHost {
   }
   settleImFileReceipt(id: string, state: "sent" | "failed" | "unknown", reason?: string, version?: number): void {
     this.updateImState(() => this.store.im.receipt(id, state, reason, version))
+    if (state === "sent") for (const check of this.reportDeliveryListeners) check(id)
   }
   beginImDelivery(lane?: "text" | "file") {
     return this.updateImState(() => this.store.im.beginDelivery(lane))
@@ -2040,6 +2077,7 @@ export class LocalBotHost {
   }
   settleImDelivery(id: string, state: Parameters<BotStore["im"]["delivered"]>[1], reason?: string, rejectedText?: import("../../shared/bots/mock-channel").BotGroupTextRetry): void {
     this.updateImState(() => this.store.im.delivered(id, state, reason, rejectedText))
+    if (state === "accepted" || state === "sent") for (const check of this.reportDeliveryListeners) check(id)
   }
   mockBindings(botId: string, before?: string) {
     this.requireRunning()
@@ -4700,7 +4738,6 @@ export class LocalBotHost {
             }
           )
         }
-        this.changed()
         try {
           const acknowledgementOnly = state === "completed" && dispatchAcknowledged && !files?.length && !publicContribution
           if (!parked && !deferredCheckpoint && !quietBoardCheck && !acknowledgementOnly &&
@@ -4718,16 +4755,30 @@ export class LocalBotHost {
         this.faulted = true
         this.reportError(error)
       } finally {
-        this.active.delete(task.id)
-        try {
-          lease.release()
-        } catch (error) {
-          this.faulted = true
-          this.reportError(error)
-        }
-        this.wake()
+        this.releaseRun(task, lease)
       }
     }
+  }
+
+  private releaseRun(task: BotTask, lease: BotRunLease): void {
+    this.active.delete(task.id)
+    try {
+      lease.release()
+    } catch (error) {
+      this.faulted = true
+      this.reportError(error)
+    }
+    try {
+      // Directory readers combine the receipt with live ownership of the thread.
+      // A main-Bot review can also hold a lease on the originating work.
+      const workId = task.origin.kind === "work_result" ? task.origin.workId : botTaskWorkFamily(task)
+      if (workId) this.store.workInvalidations.mark(workId)
+      this.changed()
+    } catch (error) {
+      this.faulted = true
+      this.reportError(error)
+    }
+    this.wake()
   }
 
   /** Keep the trigger queued for pause/edit/stop while checking its original directory. */
@@ -4780,19 +4831,11 @@ export class LocalBotHost {
         try {
           if (signal.aborted && !this.stopping && this.store.getTask(task.id).state === "queued")
             this.store.transition(task.id, "cancelled")
-          this.changed()
         } catch (error) {
           this.faulted = true
           this.reportError(error)
         } finally {
-          this.active.delete(task.id)
-          try {
-            lease.release()
-          } catch (error) {
-            this.faulted = true
-            this.reportError(error)
-          }
-          this.wake()
+          this.releaseRun(task, lease)
         }
       }
     }
@@ -4821,6 +4864,7 @@ export class LocalBotHost {
   async stop(): Promise<void> {
     if (!this.stopping) {
       this.stopping = true
+      this.reportDeliveryListeners.clear()
       for (const check of this.waitingImageInputs) check()
       if (this.mockRecoveryTimer) clearTimeout(this.mockRecoveryTimer)
       this.mockRecoveryTimer = undefined

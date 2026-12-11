@@ -1,13 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type {
-  McpCapabilityService,
   McpCapabilityTool,
   McpInvocationResult
 } from "../../../src/main/mcp/capability-types"
 import { BROWSER_SESSION_ID, type BrowserState } from "../../../src/shared/browser-types"
 import { configureBrowserCdpEndpoint } from "../../../src/main/browser/cdp/browser-cdp"
 import {
-  autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport,
   preparePlaywrightInAppBrowser,
   requestPlaywrightInAppBrowserPanelAfterInvoke,
@@ -22,13 +20,6 @@ const playwrightTool: McpCapabilityTool = {
   providerDisplayName: "Playwright",
   toolName: "browser_navigate",
   visibility: "eager"
-}
-
-const playwrightTabsTool: McpCapabilityTool = {
-  ...playwrightTool,
-  capabilityId: "connector:playwright:browser_tabs",
-  toolId: "mcp__playwright__browser_tabs",
-  toolName: "browser_tabs"
 }
 
 const inAppBrowserTool: McpCapabilityTool = {
@@ -77,12 +68,6 @@ function mcpResult(text: string, isError = false): McpInvocationResult {
     text,
     isError
   }
-}
-
-function createCapabilityInvoker(
-  impl: McpCapabilityService["invoke"]
-): Pick<McpCapabilityService, "invoke"> {
-  return { invoke: impl }
 }
 
 describe("Playwright MCP in-app browser bridge", () => {
@@ -316,36 +301,6 @@ describe("Playwright MCP in-app browser bridge", () => {
     expect(beforeTargetReady).toBe("AbortError")
   })
 
-  it("does not select a browser tab when the side closes while listing tabs", async () => {
-    const side = new AbortController()
-    const listingStarted = Promise.withResolvers<void>()
-    const listing = Promise.withResolvers<McpInvocationResult>()
-    const invoke = vi.fn(async () => {
-      listingStarted.resolve()
-      return listing.promise
-    })
-    const result = autoSelectPlaywrightInAppBrowserTab({
-      tool: inAppBrowserTool,
-      tabsTool: inAppBrowserTabsTool,
-      workspacePath: "/workspace",
-      signal: side.signal,
-      capabilityService: { invoke },
-      browserService: {
-        getState: () => browserState(false),
-        prepareTarget: async () => browserState(false),
-        requestPanel: vi.fn()
-      }
-    })
-
-    await listingStarted.promise
-    side.abort()
-    listing.resolve(mcpResult("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)"))
-
-    const outcome = await result.then(() => "completed", (error: Error) => error.name)
-    expect(invoke).toHaveBeenCalledExactlyOnceWith(inAppBrowserTabsTool.capabilityId, { action: "list" }, side.signal)
-    expect(outcome).toBe("AbortError")
-  })
-
   it("prepares the target when the Browser panel is already visible", async () => {
     const getState = vi.fn().mockReturnValue(browserState(true))
     const prepareTarget = vi.fn().mockResolvedValue(browserState(true))
@@ -487,86 +442,12 @@ describe("Playwright MCP in-app browser bridge", () => {
     expect(requestPanel).toHaveBeenCalledWith("thread-1")
   })
 
-  it("selects the BrowserView tab before invoking an in-app browser tool", async () => {
-    const getState = vi.fn().mockReturnValue(browserState(true))
-    const prepareTarget = vi.fn().mockResolvedValue(browserState(true))
-    const requestPanel = vi.fn()
-    const invoke = vi
-      .fn<McpCapabilityService["invoke"]>()
-      .mockResolvedValueOnce(
-        mcpResult(`### Open tabs
-- 0: (current) [Build Electron App](https://github.com/example/repo/actions)
-- 1: [pet-ready](file:///tmp/pet.html)
-- 2: [](about:blank)`)
-      )
-      .mockResolvedValueOnce(mcpResult("selected"))
-
-    await autoSelectPlaywrightInAppBrowserTab({
-      tool: inAppBrowserTool,
-      tabsTool: inAppBrowserTabsTool,
-      capabilityService: createCapabilityInvoker(invoke),
-      workspacePath: "/workspace",
-      threadId: "thread-1",
-      browserService: { getState, prepareTarget, requestPanel }
+  it("invokes a managed browser action once and preserves its explicit tab selection", async () => {
+    const invoke = vi.fn().mockResolvedValue(mcpResult("ok"))
+    await invokeMcpToolWithPlaywrightInAppBrowserSupport({
+      tool: inAppBrowserTabsTool, args: { action: "select", index: 1 }, workspacePath: "/workspace", invoke,
+      browserService: { getState: () => browserState(true), prepareTarget: vi.fn(), requestPanel: vi.fn() }
     })
-
-    expect(prepareTarget).toHaveBeenCalledWith({
-      workspacePath: "/workspace",
-      visible: false
-    })
-    expect(invoke).toHaveBeenNthCalledWith(1, inAppBrowserTabsTool.capabilityId, {
-      action: "list"
-    })
-    expect(invoke).toHaveBeenNthCalledWith(2, inAppBrowserTabsTool.capabilityId, {
-      action: "select",
-      index: 2
-    })
-    expect(requestPanel).toHaveBeenCalledWith("thread-1")
-  })
-
-  it("does not re-select when already on the BrowserView tab", async () => {
-    const getState = vi.fn().mockReturnValue(browserState(true))
-    const prepareTarget = vi.fn().mockResolvedValue(browserState(true))
-    const requestPanel = vi.fn()
-    const invoke = vi.fn<McpCapabilityService["invoke"]>().mockResolvedValueOnce(
-      mcpResult(`### Open tabs
-- 0: [Build Electron App](https://github.com/example/repo/actions)
-- 1: [pet-ready](file:///tmp/pet.html)
-- 2: (current) [](about:blank)`)
-    )
-
-    await autoSelectPlaywrightInAppBrowserTab({
-      tool: inAppBrowserTool,
-      tabsTool: inAppBrowserTabsTool,
-      capabilityService: createCapabilityInvoker(invoke),
-      workspacePath: "/workspace",
-      threadId: "thread-1",
-      browserService: { getState, prepareTarget, requestPanel }
-    })
-
-    expect(invoke).toHaveBeenCalledTimes(1)
-    expect(invoke).toHaveBeenCalledWith(inAppBrowserTabsTool.capabilityId, { action: "list" })
-    expect(requestPanel).toHaveBeenCalledWith("thread-1")
-  })
-
-  it("skips tab selection for external Playwright connectors", async () => {
-    const getState = vi.fn()
-    const prepareTarget = vi.fn()
-    const requestPanel = vi.fn()
-    const invoke = vi.fn()
-
-    await autoSelectPlaywrightInAppBrowserTab({
-      tool: playwrightTool,
-      tabsTool: playwrightTabsTool,
-      capabilityService: createCapabilityInvoker(invoke),
-      workspacePath: "/workspace",
-      threadId: "thread-1",
-      browserService: { getState, prepareTarget, requestPanel }
-    })
-
-    expect(getState).not.toHaveBeenCalled()
-    expect(prepareTarget).not.toHaveBeenCalled()
-    expect(invoke).not.toHaveBeenCalled()
-    expect(requestPanel).not.toHaveBeenCalled()
+    expect(invoke).toHaveBeenCalledOnce()
   })
 })

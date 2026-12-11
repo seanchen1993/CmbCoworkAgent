@@ -66,7 +66,7 @@ export function BotTaskBrowser({
           </button>
         )}
       </div>
-      <BotBrowserPanel key={scope} botId={scope} client={client} />
+      <BotBrowserPanel key={scope} botId={scope} client={client} taskPages={Boolean(work)} />
     </BotDetailCard>
   )
 }

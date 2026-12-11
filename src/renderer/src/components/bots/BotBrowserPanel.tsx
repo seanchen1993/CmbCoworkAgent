@@ -1,10 +1,12 @@
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { Button } from "@/components/ui/button"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { BotBrowserPages, browserPageTitle } from "./BotBrowserPages"
 import {
   ArrowLeft,
   ArrowRight,
   ExternalLink,
+  Globe,
   Hand,
   Loader2,
   Monitor,
@@ -39,32 +41,45 @@ function navigationErrorMessage(message: string): string {
     return "无法找到此网站，请检查地址或网络连接。"
   if (/ERR_INTERNET_DISCONNECTED/.test(message)) return "网络连接已断开，请联网后重试。"
   if (/Timeout \d+ms exceeded|ERR_\w*TIMED_OUT/.test(message)) return "网页加载超时，请稍后重试。"
-  return "无法打开此网页，请检查地址或稍后重试。"
+  if (/page\.goto:|ERR_[A-Z_]+/.test(message)) return "无法打开此网页，请检查地址或稍后重试。"
+  return message
 }
 
 /** Mounted only for the visible computer tab. A slow capture never accumulates frames. */
-export function BotBrowserPanel({ botId, client }: { botId: string; client: BotClient }) {
+export function BotBrowserPanel({ botId, client, taskPages = false }: {
+  botId: string; client: BotClient; taskPages?: boolean
+}) {
   const [snapshot, setSnapshot] = useState<{
     botId: string
     client: BotClient
     state: BotBrowserState
   } | null>(null)
   const state = snapshot?.botId === botId && snapshot.client === client ? snapshot.state : null
+  const pages = state?.pages ?? []
   const human = state?.control === "human"
   const [pageId, setPageId] = useState<string>()
+  const [listView, setListView] = useState(false)
+  const listOnly = listView && !pageId
+  const showingList = Boolean(state?.pages.length && (listView || !state.pageId))
+  const pagePicker = useRef<HTMLButtonElement>(null)
+  const previewFrame = useRef<HTMLDivElement>(null)
+  const focusOpenedPage = useRef(false)
+  const [loadingPage, setLoadingPage] = useState<string>()
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [navigationFailure, setNavigationFailure] = useState<{
     pageId: string
     address: string
+    previousUrl?: string
     message: string
   } | null>(null)
   const [busy, setBusy] = useState(false)
   const [refresh, setRefresh] = useState(0)
-  const [address, setAddress] = useState("")
+  const [addressDraft, setAddressDraft] = useState<{ pageId?: string; base: string; value: string } | null>(null)
   const [viewer, setViewer] = useState<{ botId: string; client: BotClient } | null>(null)
   const viewerOpen = viewer?.botId === botId && viewer.client === client
   const pending = useRef<Promise<void> | null>(null)
+  const requestedPage = useRef<string | undefined>(undefined)
   const actionLock = useRef(false)
   const target = useRef({ botId, client })
   if (target.current.botId !== botId || target.current.client !== client)
@@ -74,14 +89,24 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
   const region = useRef<HTMLElement>(null)
   useEffect(() => {
     setPageId(undefined)
+    setListView(false)
+    focusOpenedPage.current = false
+    setLoadingPage(undefined)
+    requestedPage.current = undefined
     setPreviewError(null)
     setActionError(null)
     setNavigationFailure(null)
-    setAddress("")
+    setAddressDraft(null)
     setViewer(null)
     setBusy(false)
     actionLock.current = false
   }, [botId, client])
+  useLayoutEffect(() => {
+    if (!focusOpenedPage.current || viewerOpen || showingList || !previewFrame.current) return
+    const target = pagePicker.current ?? previewFrame.current.querySelector<HTMLButtonElement>("button:enabled") ?? previewFrame.current
+    target.focus({ preventScroll: true })
+    focusOpenedPage.current = false
+  }, [showingList, viewerOpen])
   useEffect(() => {
     let disposed = false,
       visible = true,
@@ -96,8 +121,11 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
         return
       }
       let deadline: ReturnType<typeof setTimeout> | undefined
+      const openSaved = Boolean(!human && pageId && requestedPage.current === pageId)
+      if (openSaved) requestedPage.current = undefined
+      const loading = openSaved && setTimeout(() => { if (!disposed) setLoadingPage(pageId) }, 300)
       const request = Promise.race([
-        client.browserPreview(botId, human ? undefined : pageId),
+        client.browserPreview(botId, human ? undefined : pageId, listOnly ? "list" : openSaved),
         new Promise<never>((_, reject) => {
           deadline = setTimeout(
             () => reject(new Error("获取浏览器画面超时，请刷新或接管后重试")),
@@ -105,9 +133,14 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
           )
         })
       ])
-        .finally(() => clearTimeout(deadline))
+        .finally(() => {
+          clearTimeout(deadline)
+          if (loading) clearTimeout(loading)
+          if (openSaved && !disposed) setLoadingPage(undefined)
+        })
         .then((next) => {
           if (disposed) return
+          if ((pageId && next.pageId === pageId) || (listOnly && !next.pages.length)) setListView(false)
           setSnapshot((previous) => {
             const before =
               previous?.botId === botId && previous.client === client ? previous.state : null
@@ -128,7 +161,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
           })
           setPreviewError(
             next.captureError ??
-              (next.pages.length && !next.image && !next.dialogPending
+              (next.pageId && !next.image && !next.dialogPending
                 ? "暂未生成画面，请刷新或接管后重试"
                 : null)
           )
@@ -141,7 +174,12 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             setPageId(undefined)
         })
         .catch((cause) => {
-          if (!disposed) setPreviewError(botErrorMessage(cause, "暂时无法获取浏览器画面"))
+          if (disposed) return
+          if (openSaved) {
+            focusOpenedPage.current = false
+            setPageId(undefined)
+            setActionError(navigationErrorMessage(botErrorMessage(cause, "无法打开网页")))
+          } else setPreviewError(botErrorMessage(cause, "暂时无法获取浏览器画面"))
         })
       pending.current = request
       await request
@@ -166,7 +204,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
       observer.disconnect()
       document.removeEventListener("visibilitychange", wake)
     }
-  }, [botId, client, pageId, refresh, viewerOpen, human])
+  }, [botId, client, pageId, refresh, viewerOpen, human, listOnly])
 
   const control = async (reopen = false, outcome?: "skipped") => {
     if (actionLock.current) return
@@ -187,28 +225,28 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
       }
     }
   }
-  const selected = state?.pages.find((page) => page.id === (pageId ?? state.pageId))
+  const selected = pages.find((page) => page.id === (pageId ?? state?.pageId))
   const selectedId = selected?.id,
     selectedUrl = selected?.url
   useEffect(() => {
     // A failed navigation can briefly report the former document again. Only a
     // changed document, or a successful navigation below, clears its failure.
     if (selectedId && selectedUrl && /^https?:\/\//i.test(selectedUrl))
-      setNavigationFailure((failure) => (failure?.pageId === selectedId ? null : failure))
+      setNavigationFailure((failure) =>
+        failure?.pageId === selectedId && failure.previousUrl !== selectedUrl ? null : failure
+      )
   }, [selectedId, selectedUrl])
   const pagePending = Boolean(pageId && pageId !== state?.pageId)
   const image = selected?.id === state?.pageId ? state?.image : null
   const staleImage = Boolean(image && previewError)
   const errorPage = Boolean(selected?.url.startsWith("chrome-error://"))
   const failure = navigationFailure?.pageId === selected?.id ? navigationFailure : null
-  const selectedAddress = errorPage
-    ? (failure?.address ?? "")
-    : selected?.url === "about:blank"
-      ? ""
-      : (selected?.url ?? "")
-  useEffect(() => {
-    setAddress(selectedAddress)
-  }, [selected?.id, selectedAddress])
+  const selectedAddress =
+    failure?.address ?? (errorPage || selectedUrl === "about:blank" ? "" : (selectedUrl ?? ""))
+  const address =
+    addressDraft && addressDraft.pageId === selectedId && addressDraft.base === selectedAddress
+      ? addressDraft.value
+      : selectedAddress
   const navigate = async () => {
     if (actionLock.current || !state?.pageId || !human || pagePending) return
     const targetPageId = state.pageId,
@@ -219,6 +257,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
     try {
       await client.navigateBrowser(botId, targetPageId, targetAddress)
       if (!isCurrent()) return
+      setAddressDraft(null)
       setNavigationFailure((failure) => (failure?.pageId === targetPageId ? null : failure))
     } catch (cause) {
       if (!isCurrent()) return
@@ -227,6 +266,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
         setNavigationFailure({
           pageId: targetPageId,
           address: targetAddress,
+          previousUrl: selectedUrl,
           message: navigationErrorMessage(message)
         })
       else setActionError(message)
@@ -271,8 +311,13 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
   }
   const selectPage = async (id: string) => {
     if (actionLock.current) return
+    setAddressDraft(null)
     setPreviewError(null)
+    setLoadingPage(undefined)
+    setActionError(null)
+    if (!human && taskPages) requestedPage.current = id
     setPageId(id)
+    if (pageId === id) setRefresh(value => value + 1)
     if (!human) return
     actionLock.current = true
     setBusy(true)
@@ -280,8 +325,13 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
     try {
       // Existing active lease: show the exact selected native page without reacquiring it.
       await client.takeOverBrowser(botId, id)
+      if (isCurrent()) setListView(false)
     } catch (cause) {
-      if (isCurrent()) setActionError(botErrorMessage(cause, "切换浏览器页面失败"))
+      if (isCurrent()) {
+        focusOpenedPage.current = false
+        setPageId(undefined)
+        setActionError(botErrorMessage(cause, "切换浏览器页面失败"))
+      }
     } finally {
       if (isCurrent()) {
         actionLock.current = false
@@ -290,10 +340,24 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
       }
     }
   }
+  const openFromList = (id: string) => {
+    if (actionLock.current) return
+    focusOpenedPage.current = true
+    setListView(true)
+    void selectPage(id)
+  }
+  const actionNotice = actionError && (
+    <p role="alert" className="shrink-0 text-xs text-destructive">
+      {actionError}
+      <button type="button" className="ml-2 underline" onClick={() => setActionError(null)}>
+        关闭提示
+      </button>
+    </p>
+  )
   return (
     <Dialog open={viewerOpen} onOpenChange={(open) => setViewer(open ? { botId, client } : null)}>
       <section ref={region} className="bot-browser-panel" aria-label="Bot 浏览器">
-        {state && state.pages.length > 1 && (
+        {!taskPages && state?.pageId && state.pages.length > 1 && (
           <Select
             value={pageId ?? state.pageId ?? undefined}
             disabled={busy}
@@ -311,7 +375,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             </SelectContent>
           </Select>
         )}
-        {human && (
+        {human && !showingList && (
           <div className="bot-browser-controls" role="toolbar" aria-label="网页操作">
             <button
               className="bot-icon-button"
@@ -360,68 +424,85 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             </button>
           </div>
         )}
-        <div className="bot-browser-preview">
-          {errorPage ? (
-            <div className="bot-browser-empty" role="alert">
-              <p>
-                <strong className="block">无法打开网页</strong>
-                {failure?.message ?? "请检查地址或网络连接后重试。"}
-              </p>
-              {human && address.trim() && (
-                <button className="underline" disabled={busy} onClick={() => void navigate()}>
-                  重试打开
-                </button>
-              )}
-            </div>
-          ) : image ? (
-            <DialogTrigger asChild>
-              <button
-                type="button"
-                className="bot-browser-preview-open"
-                aria-label={
-                  selected?.title ? `查看${selected.title}的浏览器预览` : "查看当前网页的浏览器预览"
-                }
-                title={
-                  staleImage ? "上次可用画面，点击放大查看（不接管）" : "点击放大查看（不接管）"
-                }
-                disabled={pagePending}
-              >
-                <img
-                  src={image}
-                  alt={
-                    staleImage
-                      ? `${selected?.title || "Bot 浏览器"}的上次可用画面`
-                      : selected?.title
-                        ? `${selected.title}的实时预览`
-                        : "Bot 浏览器实时预览"
+        {taskPages && showingList ? (
+          <BotBrowserPages overview pages={pages} disabled={busy} loading={Boolean(loadingPage)}
+            triggerRef={pagePicker} onSelect={openFromList} />
+        ) : (
+          <div className="bot-browser-preview" ref={previewFrame} tabIndex={-1}>
+            {showingList && state ? (
+              <div className="bot-browser-tab-list" role="group" aria-label="任务网页">
+                {pages.map(tab => (
+                  <button key={tab.id} type="button" value={tab.id} onClick={() => openFromList(tab.id)}
+                    title={browserPageTitle(tab)} aria-busy={tab.id === pageId}>
+                    <Globe size={15} aria-hidden="true" />
+                    <span>{browserPageTitle(tab)}</span>
+                    {loadingPage === tab.id ? <Loader2 size={14} className="animate-spin" aria-label="正在打开网页" />
+                      : <ArrowRight size={14} aria-hidden="true" />}
+                  </button>
+                ))}
+              </div>
+            ) : errorPage ? (
+              <div className="bot-browser-empty" role="alert">
+                <p>
+                  <strong className="block">无法打开网页</strong>
+                  {failure?.message ?? "请检查地址或网络连接后重试。"}
+                </p>
+                {human && address.trim() && (
+                  <button className="underline" disabled={busy} onClick={() => void navigate()}>
+                    重试打开
+                  </button>
+                )}
+              </div>
+            ) : image ? (
+              <DialogTrigger asChild>
+                <button
+                  type="button"
+                  className="bot-browser-preview-open"
+                  aria-label={
+                    selected?.title ? `查看${selected.title}的浏览器预览` : "查看当前网页的浏览器预览"
                   }
-                />
-              </button>
-            </DialogTrigger>
-          ) : (
-            <div className="bot-browser-empty">
-              <Monitor size={30} strokeWidth={1.4} />
-              <p>
-                {previewError
-                  ? "画面暂不可用"
-                  : !state
-                    ? "正在读取浏览器状态…"
-                    : state.dialogPending
-                      ? "网页有待处理的弹窗"
-                      : state.pages.length
-                        ? "正在获取画面…"
-                        : "当前没有打开的网页。打开浏览器后可以继续浏览。"}
-              </p>
-            </div>
-          )}
-        </div>
-        {selected && (
+                  title={
+                    staleImage ? "上次可用画面，点击放大查看（不接管）" : "点击放大查看（不接管）"
+                  }
+                  disabled={pagePending}
+                >
+                  <img
+                    src={image}
+                    alt={
+                      staleImage
+                        ? `${selected?.title || "Bot 浏览器"}的上次可用画面`
+                        : selected?.title
+                          ? `${selected.title}的实时预览`
+                          : "Bot 浏览器实时预览"
+                    }
+                  />
+                </button>
+              </DialogTrigger>
+            ) : (
+              <div className="bot-browser-empty">
+                <Monitor size={30} strokeWidth={1.4} />
+                <p>
+                  {previewError
+                    ? "画面暂不可用"
+                    : !state
+                      ? "正在读取浏览器状态…"
+                      : state.dialogPending
+                        ? "网页有待处理的弹窗"
+                        : state.pages.length
+                          ? "正在获取画面…"
+                          : "当前没有打开的网页。打开浏览器后可以继续浏览。"}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+        {selected && !showingList && (!taskPages || staleImage || errorPage) && (
           <p className="bot-browser-location" title={selectedAddress}>
             {errorPage ? selectedAddress || "网页无法打开" : selected.title || selectedAddress}
             {staleImage && " · 上次可用画面"}
           </p>
         )}
-        {human && (
+        {human && !showingList && (
           <form
             className="bot-browser-address"
             onSubmit={(event) => {
@@ -436,7 +517,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
               placeholder="https://…"
               value={address}
               disabled={busy || pagePending || !selected}
-              onChange={(event) => setAddress(event.target.value)}
+              onChange={(event) => setAddressDraft({ pageId: selectedId, base: selectedAddress, value: event.target.value })}
             />
             <button
               className="bot-icon-button"
@@ -447,8 +528,8 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             </button>
           </form>
         )}
-        <div className="bot-browser-controls flex-wrap">
-          {human && (
+        {(!showingList || human) && <div className="bot-browser-controls flex-wrap">
+          {human && !showingList && (
             <button
               className="bot-browser-control"
               disabled={busy || pagePending}
@@ -483,6 +564,10 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
                 ? "接管浏览器"
                 : "打开浏览器"}
           </button>
+          {taskPages && !showingList && pages.length > 1 && (
+            <BotBrowserPages pages={pages} selected={selectedId} disabled={busy} triggerRef={pagePicker}
+              onSelect={selectPage} />
+          )}
           {human && (
             <span>
               <Hand size={13} /> 由你操作
@@ -498,14 +583,14 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
               跳过此步
             </button>
           )}
-        </div>
+        </div>}
         {human && state?.helpInstruction && (
           <p className="bot-browser-help" role="status">
             <Hand size={15} aria-hidden="true" />
             <span>{state.helpInstruction}</span>
           </p>
         )}
-        <p className="bot-browser-hint">
+        {!showingList && <p className="bot-browser-hint">
           {human
             ? state.helpInstruction
               ? "请在独立窗口中操作，完成后点击“归还并继续”。关闭窗口会保留网页，协助任务仍等待归还。"
@@ -513,20 +598,13 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             : state?.control === "other-human"
               ? "你正在操作另一 Bot 的浏览器。请先归还，再接管此页面。"
               : "在独立窗口中登录或接手操作，登录状态会保留。"}
-        </p>
-        {failure && !errorPage && (
+        </p>}
+        {failure && !showingList && !errorPage && (
           <p role="alert" className="text-xs text-destructive">
             {failure.message}
           </p>
         )}
-        {actionError && (
-          <p role="alert" className="text-xs text-destructive">
-            {actionError}
-            <button className="ml-2 underline" onClick={() => setActionError(null)}>
-              关闭提示
-            </button>
-          </p>
-        )}
+        {!viewerOpen && actionNotice}
         {previewError && (
           <p role="alert" className="text-xs text-destructive">
             {previewError}
@@ -610,7 +688,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             </div>
           </div>
         )}
-        {state && state.pages.length > 1 && (
+        {!taskPages && state && state.pages.length > 1 && (
           <Select
             value={pageId ?? state.pageId ?? undefined}
             disabled={busy}
@@ -661,19 +739,26 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
             </p>
           )}
         </div>
-        <p
-          className="text-sm text-muted-foreground"
-          style={{
-            flexShrink: 0,
-            margin: 0,
-            maxHeight: "3em",
-            overflowY: "auto",
-            overflowWrap: "anywhere"
-          }}
-        >
-          {selected?.title || selectedAddress}
-          {staleImage && " · 上次可用画面"}
-        </p>
+        <div className="bot-browser-viewer-caption">
+          <p
+            className="text-sm text-muted-foreground"
+            style={{
+              minWidth: 0,
+              margin: 0,
+              maxHeight: "3em",
+              overflowY: "auto",
+              overflowWrap: "anywhere"
+            }}
+          >
+            {selected?.title || selectedAddress}
+            {staleImage && " · 上次可用画面"}
+          </p>
+          {taskPages && pages.length > 1 && (
+            <BotBrowserPages pages={pages} selected={selectedId} disabled={busy}
+              onSelect={selectPage} />
+          )}
+        </div>
+        {actionNotice}
         {previewError && (
           <p
             role="alert"

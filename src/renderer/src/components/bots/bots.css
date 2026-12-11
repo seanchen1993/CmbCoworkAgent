@@ -2425,6 +2425,52 @@ button.bot-json-caret:focus-visible {
 .bot-browser-panel {
   padding: 20px;
 }
+.bot-browser-pages-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  color: var(--bot-muted, var(--muted-foreground));
+  font-size: 12px;
+  white-space: nowrap;
+}
+.bot-browser-pages-trigger:hover,
+.bot-browser-pages-trigger[data-state="open"] {
+  background: var(--bot-hover, var(--accent));
+  color: var(--bot-text, var(--foreground));
+}
+.bot-browser-pages-trigger:focus-visible { outline: 2px solid currentColor; }
+.bot-browser-pages-trigger svg { flex-shrink: 0; }
+.bot-browser-pages-trigger span,
+.bot-browser-page-option > span:first-child {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bot-browser-controls .bot-browser-pages-trigger { margin-inline-start: auto; }
+.bot-browser-pages-menu {
+  width: min(260px, var(--radix-dropdown-menu-content-available-width));
+  max-height: min(288px, var(--radix-dropdown-menu-content-available-height));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.bot-browser-page-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: default;
+  outline: none;
+}
+.bot-browser-page-option[data-highlighted] { background: var(--accent); color: var(--accent-foreground); }
+.bot-browser-viewer-caption { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bot-browser-viewer-caption .bot-browser-pages-trigger { flex-shrink: 0; }
 .bot-browser-preview {
   overflow: hidden;
   border: 1px solid var(--bot-line);
@@ -2437,6 +2483,25 @@ button.bot-json-caret:focus-visible {
   height: 100%;
   object-fit: contain;
 }
+.bot-browser-tab-list {
+  height: 100%;
+  overflow-y: auto;
+  padding: 8px;
+}
+.bot-browser-tab-list button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.bot-browser-tab-list button:hover,
+.bot-browser-tab-list button:focus-visible { background: var(--bot-hover); }
+.bot-browser-tab-list svg { flex-shrink: 0; color: var(--bot-muted); }
+.bot-browser-tab-list span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .bot-browser-preview-open {
   display: block;
   width: 100%;

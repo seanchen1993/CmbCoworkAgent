@@ -110,9 +110,7 @@ export default defineConfig({
       },
       lib: {
         entry: {
-          index: "src/main/bootstrap.ts",
-          application: "src/main/index.ts",
-          "bot-browser-host": "src/main/bots/browser-host-entry.ts",
+          index: "src/main/index.ts",
           "bot-browser-toolbar-preload": "src/main/bots/browser-toolbar-preload.ts",
           "git-push-terminal-preload": "src/main/services/git-push-terminal-preload.ts",
           "git-push-terminal-host": "src/main/services/git-push-terminal-host.ts",

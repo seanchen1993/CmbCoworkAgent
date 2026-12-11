@@ -19,12 +19,28 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
-const { app, nativeImage } = require('electron');
+const { app, nativeImage, session } = require('electron');
+const { chromium } = require(${JSON.stringify(require.resolve('playwright'))});
+const background = process.env.BOT_TEST_BACKGROUND === '1';
+if (background && process.platform === 'darwin') {
+  // A prohibited AppKit application has no reliable compositor surface for an embedded view.
+  // The fixture windows stay transparent and refuse keyboard/mouse input.
+  app.setActivationPolicy('accessory');
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  app.commandLine.appendSwitch('disable-renderer-backgrounding');
+}
 app.setPath('userData', ${JSON.stringify(join(root, "parent-profile"))});
 app.on('window-all-closed', () => {});
 app.whenReady().then(async () => {
   const api = require(${JSON.stringify(resolve(process.env.BOT_TEST_APP_OUT ?? "out", "main/bots-browser-e2e.js"))});
   const { startElectronBotBrowser, BotBrowserService, BrowserService, syncBotBrowserProfile, BotBrowserWindow, showBotBrowserWindow } = api;
+  if (background) {
+    BotBrowserWindow.prototype.show = function() {
+      this.setIgnoreMouseEvents(true); this.setFocusable(false); this.setOpacity(0); this.showInactive();
+    };
+    BotBrowserWindow.prototype.focus = BotBrowserWindow.prototype.moveTop = () => {};
+  }
+  if (!background) {
   const foregroundWindow = new BotBrowserWindow();
   showBotBrowserWindow(foregroundWindow);
   await new Promise(resolve => setTimeout(resolve, 100));
@@ -37,6 +53,13 @@ app.whenReady().then(async () => {
   assert.equal(foregroundWindow.isVisible(), true);
   assert.equal(foregroundWindow.isAlwaysOnTop(), false);
   foregroundWindow.destroy();
+  }
+  const toolbarSession = session.fromPartition('bot-browser-toolbar');
+  const chromeScope = new api.ElectronPageScope(() => toolbarSession, async () => { throw Error('test controls only'); }, false);
+  app.on('web-contents-created', (_event, contents) => {
+    if (contents.session === toolbarSession) chromeScope.add(contents);
+  });
+  const toolbarBrowser = await chromium.connectOverCDP(chromeScope.connect(), { isLocal: true });
   let engine;
   const workspace = bot => path.join(${JSON.stringify(root)}, 'workspaces', bot);
   await fs.mkdir(workspace('a'), { recursive: true });
@@ -49,6 +72,12 @@ app.whenReady().then(async () => {
     } else if (req.url === '/slow-font') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<style>@font-face{font-family:pending;src:url(/slow-font.woff)}body{background:rgb(220,30,40);font-family:pending}</style><title>Pending font</title><p>Preview must remain available</p>');
+    } else if (req.url === '/saved-draft') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<iframe srcdoc="<textarea>unsent draft</textarea>"></iframe>');
+    } else if (req.url === '/readonly-report') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<title>Report</title><input type="search"><p>Report complete</p>');
     } else if (req.url === '/login') {
       res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'native-host-auth=synthetic; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax' });
       res.end('<title>Cookie accepted</title>');
@@ -65,7 +94,7 @@ app.whenReady().then(async () => {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const fixtureUrl = 'http://127.0.0.1:' + server.address().port;
-  const service = new BotBrowserService(async () => engine = await startElectronBotBrowser(${JSON.stringify(join(root, "bot-profile"))}), workspace);
+  const service = new BotBrowserService(async () => engine = await startElectronBotBrowser(${JSON.stringify(join(root, "bot-profile"))}), workspace, undefined, 30_000, 200);
   try {
     const a = JSON.parse(await service.act('a', { action: 'observe' }, new AbortController().signal));
     const b = JSON.parse(await service.act('b', { action: 'observe' }, new AbortController().signal));
@@ -143,7 +172,7 @@ app.whenReady().then(async () => {
     // Exercise the actual trusted toolbar, not the App-side preview controls.
     const toolbarFor = async (address) => {
       for (let i = 0; i < 100; i++) {
-        for (const candidate of engine.context.pages()) {
+        for (const candidate of toolbarBrowser.contexts()[0].pages()) {
           if (!candidate.url().startsWith('data:text/html')) continue;
           const input = candidate.getByRole('textbox', { name: '网页地址' });
           if (await input.count() && await input.inputValue() === address && await candidate.getByRole('button', { name: '归还 Bot', exact: true }).isEnabled()) return candidate;
@@ -211,7 +240,7 @@ app.whenReady().then(async () => {
     assert.equal((await service.preview('a')).generation, helpState.generation);
     assert.equal((await service.preview('a')).helpInstruction, 'Confirm the synthetic page');
     await service.navigateAsHuman('a', a.pageId, fixtureUrl + '/help-confirmed');
-    const helpToolbar = engine.context.pages().find(page => page.url().startsWith('data:text/html') && !page.isClosed());
+    const helpToolbar = toolbarBrowser.contexts()[0].pages().find(page => page.url().startsWith('data:text/html') && !page.isClosed());
     await helpToolbar.getByRole('button', { name: '归还并继续', exact: true }).click();
     assert.equal(JSON.parse(await help).url, fixtureUrl + '/help-confirmed');
     // A native/out-of-band close must retire both Playwright's dialog and our cache.
@@ -267,6 +296,7 @@ app.whenReady().then(async () => {
     await service.act('a', { action: 'drag', pageId: a.pageId, ref: nativeRef('Native drag'), toRef: nativeRef('Native drop') }, new AbortController().signal);
     assert.equal(await pages[0].getByRole('button', { name: 'closed-dialog', exact: true }).count(), 1);
     console.log('BOT_NATIVE_DIALOG_CLOSE_PASS: accept/dismiss/alert, preview, return, input and same-page HTML5 drag');
+    await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/shared-browser-workbench-journey.mjs")).href)})).default(api, service, engine, fixtureUrl, workspace);
     await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/bot-browser-automation-journey.mjs")).href)})).default(service, engine, fixtureUrl, workspace);
     await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/bot-browser-wps-journey.mjs")).href)})).default(service, engine, BrowserService, syncBotBrowserProfile);
     await (await import(${JSON.stringify(pathToFileURL(resolve("tests/support/bot-browser-capture-journey.mjs")).href)})).default(api, service, fixtureUrl, workspace);
@@ -274,22 +304,24 @@ app.whenReady().then(async () => {
     await service.act('a', { action: 'navigate', url: fixtureUrl + '/login' }, new AbortController().signal);
     await service.close();
     const restarted = await startElectronBotBrowser(${JSON.stringify(join(root, "bot-profile"))});
-    try {
-      const restored = await restarted.createPage();
-      await restored.goto(fixtureUrl + '/session');
-      assert.equal(await restored.locator('body').innerText(), 'signed-in', 'new persistent cookies must survive an immediate host restart');
-    } finally {
-      await restarted.close();
-    }
+    const restored = await restarted.createPage();
+    await restored.goto(fixtureUrl + '/session');
+    assert.equal(await restored.locator('body').innerText(), 'signed-in', 'new persistent cookies must survive an immediate host restart');
+    await toolbarBrowser.close();
+    server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     console.log('BOT_NATIVE_HOST_PASS');
-    app.exit(0);
+    // Main sets this flag before Electron closes windows. A still-open Bot page
+    // must not turn application shutdown into a hidden background window.
+    app.once('before-quit', () => api.setAppQuitting(true));
+    app.once('will-quit', () => console.log('SHARED_APP_QUIT_PASS'));
+    app.quit();
   } catch(error) { console.error(error); await service.close(); server.close(); app.exit(1); }
 }).catch(error => { console.error(error); app.exit(1); });
 `
   )
   try {
-    const child = spawn(require("electron"), [fixture], {
+    const child = spawn(require("electron"), ["--use-mock-keychain", fixture], {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "" }
     })
@@ -311,6 +343,13 @@ app.whenReady().then(async () => {
       assert.ok(output.includes("BOT_WPS_LOGIN_PASS"), output)
       assert.ok(output.includes("BOT_OWNED_AUTOMATION_PASS"), output)
       assert.ok(output.includes("BOT_NATIVE_DIALOG_CLOSE_PASS"), output)
+      assert.ok(output.includes("SHARED_WORKBENCH_PASS"), output)
+      assert.ok(output.includes("DELIVERED_BROWSER_PASS"), output)
+      assert.ok(output.includes("SAVED_TAB_CAPACITY_PASS"), output)
+      console.log("PASS: six released report tabs leave room for new work; selecting an old report only opens that page")
+      console.log("PASS: completed task releases and reopens its report tab, preserving the embedded draft, ordinary panel and other Bot")
+      assert.ok(output.includes("BOT_PAGE_PNG_DELIVERY_PASS"), output)
+      assert.ok(output.includes("SHARED_APP_QUIT_PASS"), output)
       console.log(
         "PASS: production Bot browser adapter resolves duplicate labels and iframe refs, isolates task/group pages and popups, runs forms/hover/drag/wait/evaluate, preserves scoped uploads/downloads, paginates long snapshots, and resumes human takeover without replaying input. Native dialog close restores preview, control return and same-page HTML5 drag without replaying decisions. Native previews render hidden pages with stalled fonts and refresh after hiding. Persistent cookies survive a host restart."
       )

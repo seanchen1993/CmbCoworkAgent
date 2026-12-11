@@ -226,8 +226,8 @@ export const localBotsApi: BotClient = {
       groupId,
       workId
     ),
-  browserPreview: (botId, pageId) =>
-    ipcRenderer.invoke("bots:browser:preview", LOCAL_BOT_HOST_ID, botId, pageId),
+  browserPreview: (botId, pageId, mode) =>
+    ipcRenderer.invoke("bots:browser:preview", LOCAL_BOT_HOST_ID, botId, pageId, mode),
   takeOverBrowser: (botId, pageId) =>
     ipcRenderer.invoke("bots:browser:takeover", LOCAL_BOT_HOST_ID, botId, pageId),
   giveBackBrowser: (botId, expectedGeneration, outcome) =>

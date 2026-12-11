@@ -755,7 +755,7 @@ export function createBotBrowserTools(
         pageId: z
           .string()
           .describe(
-            "Exact owned ID returned by this tool, including pages[].id. Required for screenshot. Otherwise omit to use the first owned page or recover a closed page; omit with newTab=true."
+            "Use an exact ID from pages[].id for this task. Required for screenshot; omit with newTab=true. Observe without an ID checks this task's pages. An empty list says nothing about pages in other tasks."
           )
           .optional(),
         fullPage: z.boolean().optional().describe("Screenshot only. Capture the whole document. Defaults to the current viewport."),

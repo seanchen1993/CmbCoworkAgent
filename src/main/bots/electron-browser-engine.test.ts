@@ -1,275 +1,231 @@
 import { EventEmitter } from "node:events"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { Page } from "playwright"
 import type { BotBrowserEngine } from "./browser-engine"
 import { startElectronBotBrowser } from "./electron-browser-engine"
 
-const fixture = vi.hoisted(() => ({ spawn: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), profile: vi.fn() }))
-vi.mock("./browser-profile", () => ({ connectBotBrowserProfile: fixture.profile }))
-vi.mock("node:child_process", () => ({ spawn: fixture.spawn }))
-vi.mock("node:fs/promises", () => ({ mkdir: vi.fn(async () => {}) }))
-vi.mock("electron", () => ({ app: { isPackaged: true } }))
-vi.mock("playwright", () => ({ chromium: { connectOverCDP: fixture.connect } }))
+const mocks = vi.hoisted(() => ({
+  native: vi.fn(),
+  connect: vi.fn(),
+  profile: vi.fn(),
+  isQuitting: vi.fn(() => false),
+  capture: vi.fn(),
+  read: vi.fn(),
+  fromPath: vi.fn(),
+  handle: vi.fn(),
+  removeHandler: vi.fn(),
+  create: vi.fn(),
+  windows: [] as NativeWindow[]
+}))
+vi.mock("./browser-profile-directory", () => ({
+  prepareBotBrowserDirectory: async (path: string) => path
+}))
+vi.mock("../app-tray", () => ({ isAppQuitting: mocks.isQuitting }))
+vi.mock("electron", () => ({
+  app: { getPath: () => "/synthetic/session" },
+  session: { fromPath: mocks.fromPath },
+  webContents: { fromDevToolsTargetId: mocks.native },
+  ipcMain: { handle: mocks.handle, removeHandler: mocks.removeHandler }
+}))
+vi.mock("playwright", () => ({ chromium: { connectOverCDP: mocks.connect } }))
+vi.mock("./browser-profile", () => ({ connectBotBrowserProfile: mocks.profile }))
+vi.mock("../browser/core/wps-document", () => ({ readWpsDocumentText: mocks.read }))
+vi.mock("../browser/core/capture-web-page", () => ({ captureWebPage: mocks.capture }))
+vi.mock("../browser/cdp/electron-page-scope", () => ({
+  ElectronPageScope: class {
+    constructor(_profile: unknown, create: (...args: unknown[]) => unknown) {
+      mocks.create.mockImplementation(create)
+    }
+    add() {}
+    connect() {
+      return { send() {}, close() {} }
+    }
+  }
+}))
+vi.mock("./browser-host-window", () => ({
+  get BotBrowserWindow() {
+    return NativeWindow
+  }
+}))
 
-type Request = { id: number; action: string; targetId?: string }
-let engine: BotBrowserEngine | undefined
-let child: EventEmitter & { connected: boolean; send: ReturnType<typeof vi.fn> }
-let pages: Array<EventEmitter & { targetId: string; isClosed(): boolean }>
-let captureValue: unknown
-let holdCapture: boolean
+class NativeWindow extends EventEmitter {
+  readonly targetId = String(mocks.windows.length + 1)
+  closed = false
+  visible = false
+  readonly webContents = Object.assign(new EventEmitter(), {
+    getTitle: () => "Same title",
+    getURL: () => "https://example.test",
+    targetId: this.targetId,
+    isDestroyed: () => this.closed,
+    focus: vi.fn(),
+    setWindowOpenHandler: vi.fn(),
+    navigationHistory: { canGoBack: () => false, canGoForward: () => true }
+  })
+  readonly toolbar = { webContents: { mainFrame: {} } }
+  constructor() {
+    super()
+    mocks.windows.push(this)
+  }
+  async loadURL() {}
+  isDestroyed() {
+    return this.closed
+  }
+  isVisible() {
+    return this.visible
+  }
+  isMinimized() {
+    return false
+  }
+  show() {
+    this.visible = true
+  }
+  hide() {
+    this.visible = false
+  }
+  destroy() {
+    this.closed = true
+    this.emit("closed")
+  }
+  setControl = vi.fn()
+  focus = vi.fn()
+  moveTop = vi.fn()
+}
 
-beforeEach(() => {
+const flushStore = vi.fn().mockResolvedValue(undefined)
+const flushStorageData = vi.fn()
+const detachProfile = vi.fn()
+const image = {
+  isEmpty: () => false,
+  getSize: () => ({ width: 640 }),
+  toPNG: () => Buffer.from("png"),
+  toJPEG: () => Buffer.from("jpeg")
+}
+let engine: BotBrowserEngine
+beforeEach(async () => {
   vi.clearAllMocks()
-  vi.spyOn(console, "warn").mockImplementation(() => {})
-  fixture.profile.mockImplementation(async () => fixture.disconnect)
-  engine = undefined
-  captureValue = Buffer.from("native-jpeg").toString("base64")
-  holdCapture = false
-  pages = [1, 2].map((id) =>
-    Object.assign(new EventEmitter(), {
-      targetId: `owned-${id}`,
-      isClosed: () => false
+  mocks.windows.length = 0
+  mocks.fromPath.mockReturnValue({
+    setPermissionRequestHandler: vi.fn(),
+    setPermissionCheckHandler: vi.fn(),
+    webRequest: { onBeforeRequest: vi.fn() },
+    flushStorageData,
+    cookies: { flushStore }
+  })
+  mocks.native.mockImplementation((id) => mocks.windows.find((w) => w.targetId === id)?.webContents)
+  mocks.profile.mockResolvedValue(detachProfile)
+  mocks.capture.mockResolvedValue(image)
+  const context = {
+    newPage: async () => {
+      const contents = await mocks.create("about:blank")
+      return { targetId: contents.targetId, isClosed: contents.isDestroyed }
+    },
+    newCDPSession: async (page: { targetId: string }) => ({
+      send: async () => ({ targetInfo: { targetId: page.targetId } }),
+      detach: vi.fn(async () => {})
     })
-  )
-  let created = 0
-  child = Object.assign(new EventEmitter(), {
-    connected: true,
-    stderr: Object.assign(new EventEmitter(), { resume: vi.fn() }),
-    send: vi.fn((request: Request, callback?: (error: Error | null) => void) => {
-      callback?.(null)
-      if (request.action === "quit") {
-        child.emit("close")
-        return
-      }
-      const capture = request.action === "capture" || request.action === "capture-png"
-      if (capture && holdCapture) return
-      const value =
-        request.action === "create"
-          ? { targetId: pages[created++].targetId }
-          : capture
-            ? captureValue
-            : "Native title"
-      queueMicrotask(() => child.emit("message", { id: request.id, value }))
-    }),
-    kill: vi.fn()
-  })
-  fixture.spawn.mockImplementation(() => {
-    queueMicrotask(() => {
-      child.emit("message", { ready: true })
-      ;(child as typeof child & { stderr: EventEmitter }).stderr.emit(
-        "data",
-        Buffer.from("DevTools listening on ws://127.0.0.1:9000/devtools/browser/fixture-browser")
-      )
-    })
-    return child
-  })
-  fixture.connect.mockResolvedValue({
-    contexts: () => [
-      {
-        pages: () => pages,
-        newCDPSession: async (page: (typeof pages)[number]) => ({
-          send: async () => ({ targetInfo: { targetId: page.targetId } }),
-          detach: vi.fn(async () => {})
-        })
-      }
-    ],
-    close: vi.fn(async () => {})
-  })
+  }
+  mocks.connect.mockResolvedValue({ contexts: () => [context], close: vi.fn(async () => {}) })
+  engine = await startElectronBotBrowser("/synthetic/bot-profile")
 })
-
 afterEach(async () => {
-  vi.useRealTimers()
-  await engine?.close()
-  vi.restoreAllMocks()
+  await engine.close()
 })
 
-describe("Electron Bot browser native capture RPC", () => {
-  it("routes WPS reads to the exact native target and releases profile sync on close", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const page = await engine.createPage()
-    await engine.readWpsDocument(page, { textOffset: 20, maxTextChars: 10 })
-    expect(child.send).toHaveBeenCalledWith(expect.objectContaining({ action: "read-wps-document", targetId: "owned-1", readOptions: { textOffset: 20, maxTextChars: 10 } }), expect.any(Function))
-    expect(fixture.profile).toHaveBeenCalledOnce()
-    await engine.close()
-    engine = undefined
-    expect(fixture.disconnect).toHaveBeenCalledOnce()
+describe("in-process Bot browser", () => {
+  it("opens pages on demand and reuses its original persistent profile", async () => {
+    expect(mocks.fromPath).toHaveBeenCalledExactlyOnceWith("/synthetic/bot-profile")
+    expect(mocks.windows).toHaveLength(0)
+    expect(mocks.connect.mock.calls[0][0]).toMatchObject({ send: expect.any(Function) })
+    await expect(startElectronBotBrowser("/synthetic/bot-profile")).rejects.toThrow("已有")
+    await engine.createPage()
+    await Promise.all([engine.close(), engine.close()])
+    expect(detachProfile).toHaveBeenCalledOnce()
+    expect(flushStore).toHaveBeenCalledOnce()
+    expect(flushStorageData).toHaveBeenCalledOnce()
+    expect(mocks.windows[0].closed).toBe(true)
+    expect(mocks.removeHandler).toHaveBeenCalledExactlyOnceWith("bot-browser-toolbar-action")
   })
-
-  it("uses the Page's exact native target without showing or changing the page", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const first = await engine.createPage()
-    const second = await engine.createPage()
-    child.send.mockClear()
-    expect(await engine.capturePage(second)).toEqual(Buffer.from("native-jpeg"))
-    expect(child.send).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ action: "capture", targetId: "owned-2" }),
-      expect.any(Function)
-    )
-    child.send.mockClear()
-    await engine.capturePage(first)
-    expect(child.send.mock.calls[0][0]).toMatchObject({ action: "capture", targetId: "owned-1" })
-  })
-
-  it("dispatches toolbar commands for the exact Page and reports unknown targets or rejected leases", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const first = await engine.createPage()
-    const second = await engine.createPage()
-    const listener = vi.fn(async () => {})
-    const stop = engine.onToolbarAction!(listener)
-    child.emit("message", {
-      event: "toolbar-action",
-      requestId: 11,
-      targetId: "owned-2",
-      generation: 8,
-      action: "reload"
+  it("uses native ownership for metadata, documents and captures on identical URLs", async () => {
+    const first = await engine.createPage(),
+      second = await engine.createPage()
+    expect(await engine.getPageState(second)).toEqual({
+      title: "Same title",
+      canGoBack: false,
+      canGoForward: true
     })
-    await vi.waitFor(() =>
-      expect(listener).toHaveBeenCalledWith(second, 8, { action: "reload", url: undefined })
-    )
-    expect(listener).not.toHaveBeenCalledWith(first, expect.anything(), expect.anything())
-    await vi.waitFor(() =>
-      expect(child.send).toHaveBeenCalledWith(
-        { action: "toolbar-result", requestId: 11 },
-        expect.any(Function)
-      )
-    )
-    listener.mockRejectedValueOnce(new Error("控制权已改变"))
-    child.emit("message", {
-      event: "toolbar-action",
-      requestId: 12,
-      targetId: "owned-1",
-      generation: 7,
-      action: "return"
-    })
-    await vi.waitFor(() =>
-      expect(child.send).toHaveBeenCalledWith(
-        { action: "toolbar-result", requestId: 12, error: "控制权已改变" },
-        expect.any(Function)
-      )
-    )
-    stop()
-    child.emit("message", {
-      event: "toolbar-action",
-      requestId: 13,
-      targetId: "unknown",
-      generation: 8,
-      action: "new"
-    })
-    await vi.waitFor(() =>
-      expect(child.send).toHaveBeenCalledWith(
-        expect.objectContaining({
-          action: "toolbar-result",
-          requestId: 13,
-          error: expect.any(String)
-        }),
-        expect.any(Function)
-      )
-    )
-    expect(listener).toHaveBeenCalledTimes(2)
-  })
-
-  it("coalesces concurrent capture readers without mixing different targets", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const first = await engine.createPage()
-    const second = await engine.createPage()
-    holdCapture = true
-    child.send.mockClear()
-    const captures = [
+    await engine.readWpsDocument(second, { maxTextChars: 100 })
+    expect(mocks.read).toHaveBeenCalledWith(mocks.windows[1].webContents, { maxTextChars: 100 })
+    const result = await Promise.all([
       engine.capturePage(first),
       engine.capturePage(first),
-      engine.capturePage(second)
-    ]
-    await vi.waitFor(() => expect(child.send).toHaveBeenCalledTimes(2))
-    for (const [request] of child.send.mock.calls) {
-      child.emit("message", {
-        id: request.id,
-        value: Buffer.from(request.targetId).toString("base64")
-      })
-    }
-    expect((await Promise.all(captures)).map((image) => image.toString())).toEqual([
-      "owned-1",
-      "owned-1",
-      "owned-2"
+      engine.capturePage(second, "png")
     ])
-  })
-
-  it("serializes previews and attachment captures on the same native page without mixing encodings", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const page = await engine.createPage()
-    holdCapture = true
-    child.send.mockClear()
-    const preview = engine.capturePage(page)
-    const attachment = engine.capturePage(page, "png")
-    const nextPreview = engine.capturePage(page)
-    const coalesced = engine.capturePage(page)
-    for (const [index, action] of ["capture", "capture-png", "capture"].entries()) {
-      await vi.waitFor(() => expect(child.send).toHaveBeenCalledTimes(index + 1))
-      const [request] = child.send.mock.calls[index]
-      expect(request).toMatchObject({ action, targetId: "owned-1" })
-      child.emit("message", { id: request.id, value: Buffer.from(String(index)).toString("base64") })
-    }
-    expect((await Promise.all([preview, attachment, nextPreview, coalesced])).map(b => b.toString())).toEqual(["0", "1", "2", "2"])
-  })
-
-  it("rejects invalid or empty capture replies and logs only a fixed failure classification", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const page = await engine.createPage()
-    for (const invalid of [null, "", "not base64!", "a", "A".repeat(24 * 1024 * 1024 + 1)]) {
-      captureValue = invalid
-      await expect(engine.capturePage(page)).rejects.toThrow("截图数据无效")
-    }
-    expect(console.warn).toHaveBeenCalledWith(
-      "[BotBrowser] Native preview capture failed:",
-      "unavailable"
-    )
-    captureValue = Buffer.from("recovered").toString("base64")
-    expect(await engine.capturePage(page)).toEqual(Buffer.from("recovered"))
-  })
-
-  it("times capture out at five seconds, ignores late replies and frees pending RPC capacity", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const page = await engine.createPage()
-    vi.useFakeTimers()
-    holdCapture = true
-    let settled = false
-    const pending = engine.capturePage(page).catch((error: Error) => {
-      settled = true
-      return error
-    })
-    await vi.advanceTimersByTimeAsync(4999)
-    expect(settled).toBe(false)
-    const request = child.send.mock.calls.at(-1)![0] as Request
-    await vi.advanceTimersByTimeAsync(1)
-    expect(await pending).toMatchObject({ message: "Bot 浏览器响应超时" })
-    expect(vi.getTimerCount()).toBe(0)
-    child.emit("message", { id: request.id, value: Buffer.from("late").toString("base64") })
-    // Repeated readers share one new RPC after the timed-out capture releases its slot.
-    const before = child.send.mock.calls.length
-    const next = Array.from({ length: 16 }, () =>
-      engine!.capturePage(page).catch((error: Error) => error)
-    )
-    await vi.advanceTimersByTimeAsync(0)
-    expect(child.send.mock.calls.length - before).toBe(1)
-    await vi.advanceTimersByTimeAsync(5000)
+    expect(result.map((x) => x.toString())).toEqual(["jpeg", "jpeg", "png"])
+    expect(mocks.capture).toHaveBeenCalledTimes(2)
+    for (const window of mocks.windows)
+      expect(mocks.capture).toHaveBeenCalledWith(window.webContents)
+    expect(mocks.windows.every((w) => !w.visible)).toBe(true)
     expect(
-      (await Promise.all(next)).every(
-        (error) => error instanceof Error && error.message === "Bot 浏览器响应超时"
-      )
-    ).toBe(true)
-    expect(vi.getTimerCount()).toBe(0)
-    holdCapture = false
-    expect(await engine.capturePage(page)).toEqual(Buffer.from("native-jpeg"))
-    expect(vi.getTimerCount()).toBe(0)
+      await engine.isContentPage!({
+        targetId: "not registered",
+        isClosed: () => false
+      } as unknown as Page)
+    ).toBe(false)
   })
-
-  it("cleans a capture timer when the child exits", async () => {
-    engine = await startElectronBotBrowser("/synthetic-profile")
-    const page = await engine.createPage()
-    vi.useFakeTimers()
-    holdCapture = true
-    const pending = engine.capturePage(page).catch((error: Error) => error)
-    await vi.advanceTimersByTimeAsync(0)
-    child.emit("exit")
-    expect(await pending).toMatchObject({ message: expect.stringContaining("已退出") })
-    expect(vi.getTimerCount()).toBe(0)
+  it("serializes formats per page and rejects empty and oversized attachments", async () => {
+    const page = await engine.createPage(),
+      capture = Promise.withResolvers<typeof image>()
+    mocks.capture.mockReturnValueOnce(capture.promise)
+    const preview = engine.capturePage(page),
+      png = engine.capturePage(page, "png")
+    await vi.waitFor(() => expect(mocks.capture).toHaveBeenCalledTimes(1))
+    capture.resolve(image)
+    expect((await preview).toString()).toBe("jpeg")
+    expect((await png).toString()).toBe("png")
+    mocks.capture.mockResolvedValueOnce({ ...image, isEmpty: () => true })
+    await expect(engine.capturePage(page)).rejects.toThrow("为空")
+    mocks.capture.mockResolvedValueOnce({ ...image, toPNG: () => ({ length: 19 * 1024 * 1024 }) })
+    await expect(engine.capturePage(page, "png")).rejects.toThrow("大小")
+  })
+  it("validates the live toolbar frame, page and claim generation", async () => {
+    const page = await engine.createPage(),
+      w = mocks.windows[0],
+      listener = vi.fn()
+    const action = mocks.handle.mock.calls[0][1]
+    engine.onToolbarAction!(listener)
+    await expect(engine.show(page, -1)).rejects.toThrow("版本")
+    await engine.show(page, 3)
+    const sender = w.toolbar.webContents
+    const event = { sender, senderFrame: sender.mainFrame }
+    await action(event, { generation: 3, action: "return" })
+    expect(listener).toHaveBeenCalledExactlyOnceWith(page, 3, { action: "return", url: undefined })
+    await expect(
+      action({ ...event, senderFrame: {} }, { generation: 3, action: "new" })
+    ).rejects.toThrow()
+    await expect(action(event, { generation: 2, action: "new" })).rejects.toThrow()
+    await engine.hide()
+    await expect(action(event, { generation: 3, action: "new" })).rejects.toThrow()
+    expect(listener).toHaveBeenCalledOnce()
+  })
+  it("preserves a manually closed page and destroys just the crashed renderer's window", async () => {
+    const page = await engine.createPage(),
+      other = await engine.createPage()
+    const listener = vi.fn(),
+      preventDefault = vi.fn()
+    engine.onWindowHidden(listener)
+    await engine.show(page, 4)
+    mocks.windows[0].emit("close", { preventDefault })
+    expect(listener).toHaveBeenCalledExactlyOnceWith(page, 4)
+    expect(preventDefault).toHaveBeenCalled()
+    expect(await engine.isContentPage!(page)).toBe(true)
+    mocks.isQuitting.mockReturnValueOnce(true)
+    const quitEvent = { preventDefault: vi.fn() }
+    mocks.windows[0].emit("close", quitEvent)
+    expect(quitEvent.preventDefault).not.toHaveBeenCalled()
+    expect(listener).toHaveBeenCalledOnce()
+    mocks.windows[1].webContents.emit("render-process-gone")
+    expect(await engine.isContentPage!(other)).toBe(false)
+    await engine.hide()
+    expect(listener).toHaveBeenCalledOnce()
   })
 })

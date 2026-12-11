@@ -1,7 +1,10 @@
+import { ElectronPageScope, electronPageTargetId } from "../cdp/electron-page-scope"
 import {
   app,
+  BaseWindow,
   BrowserWindow,
   shell,
+  session as electronSession,
   WebContentsView,
   type CookiesSetDetails,
   type Rectangle,
@@ -476,6 +479,8 @@ export class BrowserService {
     return getBuiltinBrowserSession().cookies.get({})
   }
 
+  private automationScope?: ElectronPageScope
+  private readonly automationWindows = new Set<BaseWindow>()
   private activeSession: BrowserSession | null = null
   private pendingDeviceViewport: BrowserDeviceSize | undefined
   private readonly downloadRecords: BrowserDownloadRecord[] = []
@@ -898,9 +903,7 @@ export class BrowserService {
     const session = this.getActiveSession()
     if (session?.view.webContents.canGoBack()) {
       const history = session.view.webContents.navigationHistory
-      markNextScriptNavigationExplicit(
-        history.getEntryAtIndex(history.getActiveIndex() - 1)?.url
-      )
+      markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() - 1)?.url)
       session.view.webContents.goBack()
     }
     return this.getState()
@@ -910,9 +913,7 @@ export class BrowserService {
     const session = this.getActiveSession()
     if (session?.view.webContents.canGoForward()) {
       const history = session.view.webContents.navigationHistory
-      markNextScriptNavigationExplicit(
-        history.getEntryAtIndex(history.getActiveIndex() + 1)?.url
-      )
+      markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() + 1)?.url)
       session.view.webContents.goForward()
     }
     return this.getState()
@@ -1081,6 +1082,75 @@ export class BrowserService {
     }
   }
 
+  getAutomationTargetId(): Promise<string> {
+    return electronPageTargetId(this.requireSession().view.webContents)
+  }
+
+  getAutomationScope(): ElectronPageScope {
+    if (this.automationScope) return this.automationScope
+    const scope: ElectronPageScope = new ElectronPageScope(
+      getBuiltinBrowserSession,
+      async (url, group, profile) => {
+        if (!this.activeSession && !group) {
+          await this.prepareTarget()
+          if (url !== "about:blank") await this.navigate(url)
+          return this.requireSession().view.webContents
+        }
+        const block = (address: string) =>
+          getUrlPermissionError(address, this.activeSession?.workspacePath ?? null)
+        const rejected = block(url)
+        if (rejected) throw new Error(rejected)
+        const window = new BaseWindow({ show: false, width: 1280, height: 800 })
+        const view = new WebContentsView({
+          webPreferences: {
+            session: profile ?? getBuiltinBrowserSession(),
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false
+          }
+        })
+        window.contentView.addChildView(view)
+        const [width, height] = window.getContentSize()
+        view.setBounds({ x: 0, y: 0, width, height })
+        const contents = view.webContents
+        this.automationWindows.add(window)
+        window.once("closed", () => {
+          this.automationWindows.delete(window)
+          if (!contents.isDestroyed()) contents.close()
+        })
+        contents.once("destroyed", () => {
+          if (!window.isDestroyed()) window.destroy()
+        })
+        scope.add(contents, undefined, group)
+        contents.on("will-navigate", (event, address) => {
+          if (block(address)) event.preventDefault()
+        })
+        contents.setWindowOpenHandler(({ url: address }) => {
+          if (!block(address)) void contents.loadURL(address).catch(() => {})
+          return { action: "deny" }
+        })
+        try {
+          await contents.loadURL(url)
+          return contents
+        } catch (error) {
+          window.destroy()
+          throw error
+        }
+      },
+      false,
+      (id) => {
+        const profile = electronSession.fromPartition("workbench-script-" + id)
+        this.configureSessionGuards(profile)
+        return profile
+      },
+      () => this.getWebContents()
+    )
+    this.automationScope = scope
+    const current = this.getWebContents()
+    if (current) scope.add(current)
+    return scope
+  }
+
   getWebContents(): WebContents | null {
     const session = this.getActiveSession()
     if (!session) return null
@@ -1136,7 +1206,8 @@ export class BrowserService {
     }
 
     this.activeSession = session
-    this.configureSessionGuards(session)
+    this.automationScope?.add(view.webContents)
+    this.configureSessionGuards(view.webContents.session)
     this.bindWebContentsEvents(session)
     session.targetReady = initializeBrowserTarget(view.webContents)
     void session.targetReady.catch((error) => {
@@ -1158,6 +1229,12 @@ export class BrowserService {
 
   private bindWebContentsEvents(session: BrowserSession): void {
     const webContents = session.view.webContents
+    webContents.once("destroyed", () => {
+      if (this.activeSession === session) {
+        this.activeSession = null
+        this.emitState(session.id)
+      }
+    })
     const emit = (): void => this.emitState(session.id)
     const ensureScriptRecorder = (): void => {
       if (getScriptRecording().status !== "recording") return
@@ -1269,13 +1346,15 @@ export class BrowserService {
     })
   }
 
-  private configureSessionGuards(session: BrowserSession): void {
-    const electronSession = session.view.webContents.session
+  private configureSessionGuards(electronSession: Session): void {
     electronSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
       callback(false)
     })
     electronSession.webRequest.onBeforeRequest({ urls: ["file://*/*"] }, (details, callback) => {
-      const permissionError = getUrlPermissionError(details.url, session.workspacePath)
+      const permissionError = getUrlPermissionError(
+        details.url,
+        this.activeSession?.workspacePath ?? null
+      )
       callback({ cancel: Boolean(permissionError) })
     })
   }
@@ -1321,6 +1400,8 @@ export class BrowserService {
   }
 
   private disposeActiveSession(): string | null {
+    for (const client of this.automationScope?.clients ?? []) client.close()
+    for (const window of this.automationWindows) if (!window.isDestroyed()) window.destroy()
     const session = this.activeSession
     if (!session) return null
 

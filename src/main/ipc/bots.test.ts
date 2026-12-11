@@ -1622,6 +1622,8 @@ it.each([false, true])("accepts real IM browser scopes through every IPC (tool-c
     for (const scope of scopes) {
       invoke("bots:browser:preview", "local", scope, "page")
       expect(fixture.preview).toHaveBeenLastCalledWith(scope, "page")
+      invoke("bots:browser:preview", "local", scope, undefined, "list")
+      expect(fixture.preview).toHaveBeenLastCalledWith(scope, undefined, "list")
       invoke("bots:browser:takeover", "local", scope, "page")
       expect(fixture.takeOver).toHaveBeenLastCalledWith(scope, "page")
       invoke("bots:browser:give-back", "local", scope, 2)
@@ -1640,6 +1642,7 @@ it.each([false, true])("accepts real IM browser scopes through every IPC (tool-c
       `${scopes[0]}--${owner.id}--im-peer-root-${owner.id}--extra`
     ]) expect(() => invoke("bots:browser:preview", "local", invalid)).toThrow()
     expect(() => invoke("bots:browser:preview", "local", scopes[0], "p".repeat(129))).toThrow()
+    expect(() => invoke("bots:browser:preview", "local", scopes[0], "page", "list")).toThrow()
     expect(fixture.preview).toHaveBeenCalledTimes(calls)
   } finally { await host.stop(); db.close() }
 })

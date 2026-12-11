@@ -80,7 +80,12 @@ export function getBotGroupFileWorkspace(groupId: string): string {
 }
 
 export function getBotBrowserService(): BotBrowserService {
-  return (browser ??= new BotBrowserService(
+  if (!browser) getLocalBotHost()
+  return browser!
+}
+
+function createBotBrowserService(store: BotStore): BotBrowserService {
+  return new BotBrowserService(
     () => startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile")),
     (scope) => {
       if (scope.startsWith("work-")) {
@@ -122,8 +127,10 @@ export function getBotBrowserService(): BotBrowserService {
             : scope
       )
     },
-    (viewer, scope) => getLocalBotHost().hasPersonalBrowserScope(viewer, scope)
-  ))
+    (viewer, scope) => getLocalBotHost().hasPersonalBrowserScope(viewer, scope),
+    undefined, undefined,
+    { get: scope => store.getWorkBrowserTabs(scope), set: (scope, tabs) => store.setWorkBrowserTabs(scope, tabs) }
+  )
 }
 
 export function getBotMemoryService(): BotMemoryService {
@@ -326,13 +333,14 @@ export function getLocalBotHost(): LocalBotHost {
     const reclaimImageInputs = () => sweepBotImageInputs(root => store.managedImageSnapshotPaths(root))
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()
+    browser = createBotBrowserService(store)
     host = new LocalBotHost(
       store,
       {
         ...createLocalBotRunPort(
           getBotMemoryService(),
           getLocalBotHost,
-          getBotBrowserService(),
+          browser,
           summaries
         ),
         ...botWorkApprovals,
@@ -448,6 +456,7 @@ export function getLocalBotHost(): LocalBotHost {
     })
     return host
   } catch (error) {
+    browser = undefined
     database.close()
     database = undefined
     throw error

@@ -66,7 +66,8 @@ export class BotBrowserWindow extends BaseWindow {
     this.setMenuBarVisibility(false)
     this.webContents.on("before-input-event", (event, input) => {
       if (
-        this.toolbar && input.type === "keyDown" &&
+        this.toolbar &&
+        input.type === "keyDown" &&
         (input.control || input.meta) &&
         input.key.toLowerCase() === "l"
       ) {
@@ -94,7 +95,12 @@ export class BotBrowserWindow extends BaseWindow {
     const [width, height] = this.getContentSize()
     this.toolbar?.setBounds({ x: 0, y: 0, width, height: toolbarHeight })
     // Keep the site's viewport stable when the user takes over.
-    this.page.setBounds({ x: 0, y: toolbarHeight, width, height: Math.max(0, height - toolbarHeight) })
+    this.page.setBounds({
+      x: 0,
+      y: toolbarHeight,
+      width,
+      height: Math.max(0, height - toolbarHeight)
+    })
   }
 
   private createToolbar(): void {
@@ -114,8 +120,11 @@ export class BotBrowserWindow extends BaseWindow {
     toolbar.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
     toolbar.webContents.on("will-navigate", (event) => event.preventDefault())
     toolbar.webContents.on("did-finish-load", () => this.updateToolbar())
-    void toolbar.webContents.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(toolbarHtml))
-      .catch(() => { if (!this.isDestroyed()) this.destroy() })
+    void toolbar.webContents
+      .loadURL("data:text/html;charset=utf-8," + encodeURIComponent(toolbarHtml))
+      .catch(() => {
+        if (!this.isDestroyed() && this.toolbar === toolbar) this.destroy()
+      })
   }
 
   loadURL(url: string) {
@@ -125,7 +134,14 @@ export class BotBrowserWindow extends BaseWindow {
   setControl(generation?: number, instruction?: string) {
     this.generation = generation
     this.instruction = instruction
-    if (generation !== undefined && !this.toolbar) this.createToolbar()
+    if (generation === undefined && this.toolbar) {
+      const toolbar = this.toolbar
+      this.toolbar = undefined
+      this.contentView.removeChildView(toolbar)
+      if (!toolbar.webContents.isDestroyed()) toolbar.webContents.close()
+    } else if (generation !== undefined && !this.toolbar) {
+      this.createToolbar()
+    }
     this.updateToolbar()
   }
 
@@ -133,7 +149,8 @@ export class BotBrowserWindow extends BaseWindow {
     if (
       this.isDestroyed() ||
       this.webContents.isDestroyed() ||
-      !this.toolbar || this.toolbar.webContents.isDestroyed()
+      !this.toolbar ||
+      this.toolbar.webContents.isDestroyed()
     )
       return
     this.setTitle(this.webContents.getTitle() || "CMBDevClaw · Bot 浏览器")

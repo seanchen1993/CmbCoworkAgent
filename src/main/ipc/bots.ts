@@ -518,11 +518,15 @@ export function registerBotHandlers(
   })
   ipcMain.handle(
     "bots:browser:preview",
-    (_event, hostId: unknown, id: unknown, pageId: unknown) => {
+    (_event, hostId: unknown, id: unknown, pageId: unknown, mode?: unknown) => {
       const scope = hostFor(hostId).browserScope(botBrowserScopeIdentifier(id))
+      if (mode === "list" && pageId == null) return getBotBrowserService().preview(scope, undefined, "list")
+      if (mode !== undefined && (typeof mode !== "boolean" || (mode && !pageId)))
+        throw new BotError("INVALID_INPUT", "请选择要打开的网页")
       return getBotBrowserService().preview(
         scope,
-        pageId == null ? undefined : botIdentifier(pageId)
+        pageId == null ? undefined : botIdentifier(pageId),
+        ...(mode === true ? [true] as const : [])
       )
     }
   )

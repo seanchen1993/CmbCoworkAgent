@@ -891,7 +891,8 @@ export class BotMockChannelStore {
     )
     if (this.db.getRowsModified()) this.changed()
   }
-  settle(task: BotTask, state: BotTaskState, text: string, files?: BotDeliveredFile[], dispatchAcknowledged = false): void {
+  settle(task: BotTask, state: BotTaskState, text: string, files?: BotDeliveredFile[], dispatchAcknowledged = false,
+    receiptIds?: string[]): void {
     const proof = task.mockSource ?? task.origin.groupReplySource
     if (!proof || this.withdrawn(proof)) return
     this.run("UPDATE bot_mock_outbox SET state='blocked' WHERE source_task_id=? AND delivery_kind LIKE 'browser_help:%' AND state IN ('pending','sending')", [task.id])
@@ -958,6 +959,7 @@ export class BotMockChannelStore {
       ]
     )
     this.freezeFiles(`mock-reply-${task.id}`, files)
+    receiptIds?.push(`mock-reply-${task.id}`)
     this.changed()
   }
   /** Mirror new personal replies and their work attachments; never copy group/external transcripts. */
@@ -1090,7 +1092,7 @@ export class BotMockChannelStore {
   /** Queue the immutable, already approved packet. Each selected attachment has its own receipt. */
   publishGroupPacket(packet: BotWorkResultPublication, target: {
     bindingId: string; conversationId: string; grantVersion: number
-  }, text: string, replyTo?: string, publicWorkId: string | null = packet.workId): BotGroupDeliveryState {
+  }, text: string, replyTo?: string, publicWorkId: string | null = packet.workId, receiptIds: string[] = []): BotGroupDeliveryState {
     const { bindingId, conversationId, grantVersion } = target
     const binding = this.get(packet.botId, bindingId)
     if (this.transport !== "im" || binding.kind !== "group" ||
@@ -1103,7 +1105,6 @@ export class BotMockChannelStore {
     // Old clients used the task's final receipt and the original tool-file identity.
     const oldReceipt = (id: string) => this.rows(`SELECT id FROM bot_mock_outbox
       WHERE id=? AND binding_id=? AND grant_version=? AND conversation_id=?`, [id, bindingId, grantVersion, conversationId])[0]
-    const receiptIds: string[] = []
     const queuedAt = this.now()
     const base = [packet.botId, bindingId, grantVersion, conversationId, replyTo ?? `app-${key}`]
     const bodyId = task && oldReceipt(`mock-reply-${task.id}`) ? `mock-reply-${task.id}` : `im-report-${key}`
@@ -1133,6 +1134,16 @@ export class BotMockChannelStore {
     this.changed()
     return states.includes("unknown") ? "unknown" : states.includes("blocked") ? "blocked" : states.includes("failed") ? "failed" :
       states.some(item => item === "pending" || item === "sending") ? "queued" : "accepted"
+  }
+
+  /** Text has a final gateway acknowledgement; accepted files can still fail during upload. */
+  reportReceiptsDelivered(ids: readonly string[]): boolean {
+    if (!ids.length) return false
+    const row = this.rows(`SELECT COUNT(*) AS delivered FROM bot_mock_outbox
+      WHERE id IN (SELECT value FROM json_each(?)) AND
+      (state='sent' OR (state='accepted' AND files_json IS NULL AND file_delivery_id IS NULL))`,
+      [JSON.stringify(ids)])[0]
+    return Number(row.delivered) === new Set(ids).size
   }
 
   publishStage(botId: string, target: { bindingId: string; grantVersion: number; conversationId: string },
@@ -1261,7 +1272,7 @@ ${help.instruction.slice(0, 500)}
     )
     if (this.db.getRowsModified()) this.changed()
   }
-  publishFiles(task: BotTask, callId: string, files: BotDeliveredFile[], startIndex = 0): void {
+  publishFiles(task: BotTask, callId: string, files: BotDeliveredFile[], startIndex = 0, receiptIds?: string[]): void {
     if (this.transport !== "im" || !files.length) return
     if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
       throw new BotError("INVALID_INPUT", "交付附件记录无效")
@@ -1273,6 +1284,7 @@ ${help.instruction.slice(0, 500)}
       files.forEach((file, offset) => {
         const index = startIndex + offset
         const id = `im-file-${createHash("sha256").update(`${task.id}:${callId}:${index}`).digest("hex")}`
+        receiptIds?.push(id)
         const json = JSON.stringify({ kind: "bot-file-delivery", files: [file] })
         const old = this.rows("SELECT files_json FROM bot_mock_outbox WHERE id=?", [id])[0]
         if (old && old.files_json !== json)

@@ -14,7 +14,7 @@ export default async function captureJourney(api, service, url, workspace) {
   const { BrowserService, createBotBrowserTools, createBotDeliveryTools, deliverBotImFile,
     startDevZhaohu, ImGatewayWsClient } = api
   // An embedded workbench view needs a compositor surface on macOS. Paint it without taking focus or input.
-  const shell = new BrowserWindow({ show: false, focusable: false, skipTaskbar: true, opacity: 0, width: 900, height: 700 })
+  const shell = new BrowserWindow({ show: false, focusable: false, skipTaskbar: true, opacity: 0, width: 900, height: 700, webPreferences: { backgroundThrottling: false } })
   shell.setIgnoreMouseEvents(true)
   const workbench = new BrowserService(() => shell)
   const rooms = ["payments", "operations"]
@@ -70,11 +70,12 @@ export default async function captureJourney(api, service, url, workspace) {
     for (let n = 0; n < 100 && !client.supportsBotChannel(); ++n) await wait(50)
     assert.ok(client.supportsBotChannel())
     await shell.loadURL("data:text/html,<title>Workbench fixture</title>")
+    shell.showInactive()
     await workbench.prepareTarget({ visible: true })
     workbench.setBounds({ x: 0, y: 0, width: 800, height: 600 })
     await workbench.navigate(url)
     const regular = workbench.getWebContents()
-    shell.showInactive()
+    regular.setBackgroundThrottling(false)
     assert.equal(await regular.executeJavaScript("(" + selectSection(2) + ")()"), "workbench")
     for (const [index, room] of rooms.entries()) {
       await mkdir(workspace("capture-" + room), { recursive: true })

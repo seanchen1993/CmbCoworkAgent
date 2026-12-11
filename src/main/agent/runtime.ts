@@ -1,3 +1,4 @@
+import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { getMcpConnectors } from "../storage"
 import { isBotSkill } from "../../shared/bots/skill-selection"
 import { isBotRuntime, templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
@@ -435,7 +436,6 @@ import {
 import { createEagerMcpTool } from "../mcp/langchain-tool"
 import { waitForAbort } from "../utils/wait-for-abort"
 import {
-  autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport,
   shouldPreparePlaywrightInAppBrowser
 } from "../browser/cdp/playwright-mcp-bridge"
@@ -1403,19 +1403,12 @@ export function createEagerMcpTools(
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
         invoke: async (_idOrAlias, args) => {
-          if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
+          if (shouldPreparePlaywrightInAppBrowser(tool)) {
             return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
               requireBrowserTarget: true
             })
           }
-          return invokeMcpToolWithPlaywrightInAppBrowserSupport({
-            tool,
-            workspacePath: context.workspacePath,
-            threadId: context.threadId,
-            signal: context.inAppBrowserSignal,
-            args,
-            invoke: () => capabilityService.invoke(tool.capabilityId, args)
-          })
+          return capabilityService.invoke(tool.capabilityId, args)
         },
         invalidate: capabilityService.invalidate.bind(capabilityService),
         close: capabilityService.close.bind(capabilityService)
@@ -1775,23 +1768,6 @@ export function createScopedMcpCapabilityService(
 
       const effectiveArgs = mergeUpdatedInput(args, preResult?.updatedInput)
 
-      const tabsTool =
-        tool.toolName === "browser_tabs"
-          ? tool
-          : (snapshot.tools.find(
-              (candidate) =>
-                candidate.providerKey === tool.providerKey && candidate.toolName === "browser_tabs"
-            ) ?? null)
-
-      const targetPrepared = await autoSelectPlaywrightInAppBrowserTab({
-        tool,
-        tabsTool,
-        capabilityService: service,
-        workspacePath: baseContext.workspacePath,
-        threadId: baseContext.threadId,
-        signal
-      })
-
       signal?.throwIfAborted()
       if (pluginId) hookScope.activatePlugin(pluginId)
       const result = await invokeMcpToolWithPlaywrightInAppBrowserSupport({
@@ -1800,7 +1776,8 @@ export function createScopedMcpCapabilityService(
         threadId: baseContext.threadId,
         signal,
         args: effectiveArgs,
-        prepareBeforeInvoke: options?.requireBrowserTarget === true && !targetPrepared,
+        prepareBeforeInvoke: options?.requireBrowserTarget === true ||
+          (tool.toolName !== "browser_close" && !!getGlobalBrowserService()),
         invoke: async () => {
           try {
             return await invokeTool(tool.capabilityId, effectiveArgs)

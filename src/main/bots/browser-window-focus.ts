@@ -1,6 +1,6 @@
 import type { BaseWindow, WebContents } from "electron"
 
-/** The browser lives in a helper process, so show/focus alone may leave it behind the App on Windows. */
+/** Raise the user-requested takeover window above the workbench on Windows. */
 export function showBotBrowserWindow(
   window: BaseWindow & { webContents: WebContents },
   platform = process.platform

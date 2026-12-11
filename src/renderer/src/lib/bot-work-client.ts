@@ -109,7 +109,9 @@ export function botWorkClient(client: BotClient, work: Pick<BotWorkItem, "id" | 
       owner(botId, groupId)
       return client.shareFile(botId, fileId, targetId, undefined, work.id)
     },
-    browserPreview: (botId, pageId) => client.browserPreview(browser(botId), pageId),
+    browserPreview: (botId, pageId, mode) => mode
+      ? client.browserPreview(browser(botId), pageId, mode)
+      : client.browserPreview(browser(botId), pageId),
     takeOverBrowser: (botId, pageId) => client.takeOverBrowser(browser(botId), pageId),
     giveBackBrowser: (botId, generation, outcome) =>
       outcome === undefined

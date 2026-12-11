@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path"
 import { getMcpConnectors, upsertMcpConnector } from "../../storage"
 import { type BrowserCdpConfig } from "../../../shared/browser-types"
-import { getCurrentBrowserCdpPort } from "./browser-cdp"
+import { getCurrentBrowserCdpPort, workbenchCdpUrl } from "./browser-cdp"
 import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
 
 const PLAYWRIGHT_MCP_NAME = "In-app-browser"
@@ -34,7 +34,7 @@ function findManagedPlaywrightMcpConnector() {
 }
 
 function buildPlaywrightMcpArgs(cdpPort: number): string[] {
-  return [resolveBundledPlaywrightMcpCliPath(), `--cdp-endpoint=http://127.0.0.1:${cdpPort}`]
+  return [resolveBundledPlaywrightMcpCliPath(), `--cdp-endpoint=${workbenchCdpUrl(cdpPort)}`]
 }
 
 function buildDisabledPlaywrightMcpArgs(existingArgs?: string[]): string[] {
@@ -72,7 +72,7 @@ export async function autoRegisterPlaywrightMcpConnector(cdpPort: number | null)
   console.info(`${PLAYWRIGHT_MCP_CONNECTOR_LOG_PREFIX} startup sync`, {
     runtimePort: cdpPort,
     existingEnabled: existing?.enabled ?? null,
-    existingEndpoint: getCdpEndpoint(existing?.args)
+    existingEndpoint: Boolean(getCdpEndpoint(existing?.args))
   })
 
   if (cdpPort === null) {
@@ -114,7 +114,7 @@ export async function autoRegisterPlaywrightMcpConnector(cdpPort: number | null)
     lazyLoad: MANAGED_PLAYWRIGHT_MCP_LAZY_LOAD
   })
   console.info(`${PLAYWRIGHT_MCP_CONNECTOR_LOG_PREFIX} connector updated`, {
-    endpoint: getCdpEndpoint(nextArgs)
+    hasEndpoint: Boolean(getCdpEndpoint(nextArgs))
   })
 }
 
@@ -126,7 +126,7 @@ export async function syncPlaywrightMcpConnectorForBrowserCdpConfig(
   console.info(`${PLAYWRIGHT_MCP_CONNECTOR_LOG_PREFIX} settings sync`, {
     configEnabled: config.enabled,
     runtimePort,
-    existingEndpoint: getCdpEndpoint(existing?.args)
+    existingEndpoint: Boolean(getCdpEndpoint(existing?.args))
   })
 
   if (config.enabled === false) {
@@ -178,7 +178,7 @@ export async function syncPlaywrightMcpConnectorForBrowserCdpConfig(
       lazyLoad: MANAGED_PLAYWRIGHT_MCP_LAZY_LOAD
     })
     console.info(`${PLAYWRIGHT_MCP_CONNECTOR_LOG_PREFIX} connector updated from settings`, {
-      endpoint: getCdpEndpoint(nextArgs)
+      hasEndpoint: Boolean(getCdpEndpoint(nextArgs))
     })
   }
 

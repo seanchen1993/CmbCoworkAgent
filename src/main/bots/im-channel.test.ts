@@ -1398,8 +1398,15 @@ describe("authenticated IM on the existing Bot host", () => {
     const delivery = publications().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "publish")!
     expect(delivery.threadId).toBe(parent.threadId)
     f.store.transition(delivery.id, "running")
-    expect(f.store.acknowledgeWorkResultPublication(delivery.id)).toBe(true)
-    expect(f.store.acknowledgeWorkResultPublication(delivery.id)).toBe(false)
+    const published = vi.fn<NonNullable<Parameters<BotStore["acknowledgeWorkResultPublication"]>[1]>>()
+    expect(f.store.acknowledgeWorkResultPublication(delivery.id, published)).toBe(true)
+    expect(f.store.acknowledgeWorkResultPublication(delivery.id, published)).toBe(false)
+    expect(published).toHaveBeenCalledTimes(1)
+    const receiptIds = published.mock.calls[0][1]!
+    expect(receiptIds).toHaveLength(needsReport ? 2 : 1)
+    expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(false)
+    const packet = published.mock.calls[0][0]
+    expect(f.store.workResultSettledForBrowser(f.store.getWork(f.bot.id, work.id), packet)).toBe(true)
     expect(f.store.im.fileStatuses(f.bot.id, work.threadId, "formal").map(s => s.file.name)).toEqual(needsReport ? ["report.md"] : [])
     expect(f.store.publishedWorkDelivery(f.store.getWork(f.bot.id, work.id))).toMatchObject({
       files: needsReport ? [{ name: "report.md", imState: "pending" }] : [], fileCount: needsReport ? 1 : 0
@@ -1438,6 +1445,15 @@ describe("authenticated IM on the existing Bot host", () => {
       f.db.run("UPDATE bot_im_outbox SET state='unknown' WHERE binding_id=? AND file_delivery_id IS NOT NULL",[target])
       expect(share()).toBe("unknown")
       expect(share([])).toBe("accepted")
+    }
+    f.db.run("UPDATE bot_im_outbox SET state='accepted' WHERE id IN (SELECT value FROM json_each(?))",
+      [JSON.stringify(receiptIds)])
+    expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(!needsReport)
+    if (needsReport) {
+      f.db.run("UPDATE bot_im_outbox SET state='unknown' WHERE id=?", [receiptIds[1]])
+      expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(false)
+      f.db.run("UPDATE bot_im_outbox SET state='sent' WHERE id=?", [receiptIds[1]])
+      expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(true)
     }
   })
 

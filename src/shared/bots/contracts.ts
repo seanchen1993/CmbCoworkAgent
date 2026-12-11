@@ -604,6 +604,9 @@ export interface BotBrowserHumanAction {
   pageId?: string
 }
 
+/** true opens the selected saved tab; "list" reads page metadata without viewing a page. */
+export type BotBrowserPreviewMode = boolean | "list"
+
 export interface BotBrowserState {
   pages: Array<{
     id: string
@@ -714,7 +717,7 @@ export interface BotClient {
     workId?: string
   ): Promise<string>
   /** Browser methods accept a Bot ID or a host-validated botGroupBrowserScope. */
-  browserPreview(botId: string, pageId?: string): Promise<BotBrowserState>
+  browserPreview(botId: string, pageId?: string, mode?: BotBrowserPreviewMode): Promise<BotBrowserState>
   takeOverBrowser(botId: string, pageId?: string): Promise<void>
   giveBackBrowser(botId: string, expectedGeneration?: number, outcome?: "skipped"): Promise<void>
   navigateBrowser(botId: string, pageId: string, url: string): Promise<void>

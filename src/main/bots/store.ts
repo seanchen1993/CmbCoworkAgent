@@ -143,6 +143,7 @@ import {
 import { createBotAppearance } from "../../shared/bots/appearance"
 import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, type BotStoppedTaskContext } from "./continuation"
 import { namesWorkForDeletion, type BotDesktopOperationBinding, type BotDesktopOperationQuery, type BotDesktopOperationTarget } from "./desktop-operation"
+import type { WorkBrowserTab } from "./browser-page-release"
 import { botContinuationTaskId } from "../../shared/bots/task-continuation"
 import { botWorkResultLabel, type BotWorkResultOrigin } from "../../shared/bots/work-result"
 import type { BotWorkResultDecision, BotWorkResultReviewAlternative, BotWorkResultServiceAssessment } from "./work-result-review"
@@ -742,6 +743,11 @@ export class BotStore {
         last_run_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS bot_work_owner ON bot_work_items(bot_id,audience_key,ordinal);
+      CREATE TABLE IF NOT EXISTS bot_work_browser_tabs (
+        work_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, tabs_json TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS bot_work_browser_tabs_delete AFTER DELETE ON bot_work_items
+        BEGIN DELETE FROM bot_work_browser_tabs WHERE work_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS bot_work_commands (
         command_id TEXT PRIMARY KEY, source_task_id TEXT, tool_call_id TEXT, request_key TEXT,
         fingerprint TEXT NOT NULL, receipt TEXT NOT NULL
@@ -1704,6 +1710,25 @@ export class BotStore {
     if (this.rows("SELECT 1 FROM bot_spaces WHERE default_bot_id=? LIMIT 1", [botId]).length ||
         this.rows("SELECT 1 FROM bot_work_items WHERE bot_id=? AND space_id IS NOT NULL LIMIT 1", [botId]).length)
       throw new BotError("CONFLICT", "该 Bot 仍绑定项目或拥有项目任务历史，请先解绑或处理相关项目后再删除")
+  }
+
+  getWorkBrowserTabs(scope: string): WorkBrowserTab[] | undefined {
+    const [workId, botId] = scope.slice(5).split("--")
+    const row = this.rows("SELECT tabs_json FROM bot_work_browser_tabs WHERE work_id=? AND bot_id=?", [workId, botId])[0]
+    return row ? JSON.parse(String(row.tabs_json)) : undefined
+  }
+
+  setWorkBrowserTabs(scope: string, tabs: WorkBrowserTab[]): void {
+    const [workId, botId] = scope.slice(5).split("--")
+    if (!tabs.length) {
+      this.db.run("DELETE FROM bot_work_browser_tabs WHERE work_id=? AND bot_id=?", [workId, botId])
+      return
+    }
+    this.db.run(`INSERT INTO bot_work_browser_tabs(work_id,bot_id,tabs_json)
+      SELECT id,bot_id,? FROM bot_work_items WHERE id=? AND bot_id=? AND detached=0 AND deleting=0
+      ON CONFLICT(work_id) DO UPDATE SET tabs_json=excluded.tabs_json WHERE bot_work_browser_tabs.bot_id=excluded.bot_id`,
+      [JSON.stringify(tabs), workId, botId])
+    if (!this.db.getRowsModified()) throw new BotError("CONFLICT", "任务已变化，无法保存网页标签")
   }
 
   getBoardWork(workId: string): BotBoardWorkItem {
@@ -3334,6 +3359,20 @@ export class BotStore {
     if (!packet || packet.botId !== work.botId || packet.workThreadId !== work.threadId ||
         (packet.responseMessageId ?? packet.id) !== work.resultPublicationId) return undefined
     return packet
+  }
+  workResultSettledForBrowser(work: BotWorkSummary,
+    packet: Pick<BotWorkResultPublication, "id" | "requestTaskId" | "executionTaskId" | "incarnation">): boolean {
+    const review = this.workResultReview(work.id)
+    if (work.lastExecution?.state !== "completed" || review?.phase !== "settled" ||
+        review.requestTaskId !== packet.requestTaskId || review.executionTaskId !== packet.executionTaskId ||
+        review.incarnation !== packet.incarnation || (review.boardOutcome?.executionId === packet.executionTaskId &&
+          review.boardOutcome.status === "waiting_external")) return false
+    if (work.lastExecution.taskId === packet.executionTaskId) return true
+    // Approval runs on this same work after execution. Only the confirmed, exact packet counts.
+    const last = this.getTask(work.lastExecution.taskId)
+    return last.requestId === `confirm:${packet.id}` && last.botId === work.botId && last.threadId === work.threadId &&
+      last.workId === work.id && last.origin.kind === "work_result" && last.origin.review?.phase === "confirm" &&
+      last.origin.executionTaskId === packet.executionTaskId && this.workCommandReceipt<boolean>(`confirmed:${packet.id}`, packet.id) === true
   }
   private shareableResult(botId: string, workId: string, messageId: string) {
     const work = this.getWork(botId, workId)
@@ -10730,8 +10769,10 @@ export class BotStore {
     return execution
   }
 
-  acknowledgeWorkResultPublication(taskId: string): boolean {
-    return this.transaction(() => {
+  acknowledgeWorkResultPublication(taskId: string,
+    onPublished?: (packet: BotWorkResultPublication, externalReceipts?: readonly string[]) => void): boolean {
+    let notice: { packet: BotWorkResultPublication; receipts?: string[] } | undefined
+    const first = this.transaction(() => {
       const publication = this.getWorkResultPublication(taskId)
       if (!publication) return false
       const key = `published:${publication.id}`
@@ -10762,6 +10803,9 @@ export class BotStore {
           ? `${summary}\n\n${workResultMoreAttachmentsLabel(publication.moreAttachments.count)}。请在 CmbCowork 中打开原任务。`
           : summary
         const destination = task.mockSource ?? task.origin.groupReplySource
+        // A withdrawn external route leaves no receipts. Never treat it as an App-only success.
+        if (onPublished && (!destination || (destination.transport === "im" && !task.spaceId)))
+          notice = { packet: publication, receipts: destination ? [] : undefined }
         let activityText = summary
         this.workCommand(`group-report:${publication.workId}:${publication.responseMessageId ?? publication.id}`, publication.workId, () => publication.id)
         if (destination?.transport === "im" && !destination.personal && !task.spaceId) {
@@ -10771,16 +10815,17 @@ export class BotStore {
               const work = this.getWork(task.botId, publication.workId)
               for (const item of publication.attachments) this.workResultFileExecution(work, item)
             }
-            const state = this.im.publishGroupPacket(publication, proof, this.groupReportText(publication), proof.messageId)
+            const state = this.im.publishGroupPacket(publication, proof, this.groupReportText(publication), proof.messageId,
+              publication.workId, notice?.receipts)
             if (state === "blocked") activityText = "原群已解除接入或更换了 Bot，结果保存在 App。"
             else this.noteActivity("im", proof.bindingId, summary, true)
           }
         } else if (task.mockSource) {
           this.im.validateSource(task.mockSource, task.botId)
-          this.im.settle(task, "completed", mirroredText)
+          this.im.settle(task, "completed", mirroredText, undefined, false, notice?.receipts)
           for (const item of publication.attachments) {
             const execution = this.workResultFileExecution(this.getWork(task.botId, publication.workId), item)
-            this.im.publishFiles(execution, item.callId, [item.file], item.fileIndex)
+            this.im.publishFiles(execution, item.callId, [item.file], item.fileIndex, notice?.receipts)
           }
           if (!task.mockSource.personal) this.noteActivity("im", task.mockSource.bindingId, summary, true)
         } else if (!task.spaceId) this.im.mirrorPersonal({ ...task, createdAt: publication.sourceCreatedAt }, mirroredText,
@@ -10810,6 +10855,9 @@ export class BotStore {
         return true
       })
     })
+    if (first && notice && (!notice.receipts || notice.receipts.length === 1 + notice.packet.attachments.length))
+      onPublished?.(notice.packet, notice.receipts)
+    return first
   }
 
   private settleWorkReviewExecution(

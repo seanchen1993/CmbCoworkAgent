@@ -12,6 +12,7 @@ vi.mock("../../storage", () => ({
 }))
 
 vi.mock("./browser-cdp", () => ({
+  workbenchCdpUrl: (port: number) => `ws://127.0.0.1:${port}/workbench`,
   getCurrentBrowserCdpPort: () => mocks.cdpPort
 }))
 
@@ -36,7 +37,7 @@ describe("managed Playwright MCP connector", () => {
       name: "In-app-browser",
       kind: "stdio",
       command: process.execPath,
-      args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19222"],
+      args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19222/workbench"],
       env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: true,
       lazyLoad: false
@@ -63,7 +64,7 @@ describe("managed Playwright MCP connector", () => {
       expect.objectContaining({
         id: "builtin-browser",
         command: process.execPath,
-        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19223"],
+        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19223/workbench"],
         env: {
           HTTPS_PROXY: "http://proxy.example",
           ELECTRON_RUN_AS_NODE: "1"
@@ -79,7 +80,7 @@ describe("managed Playwright MCP connector", () => {
         name: "In-app-browser",
         kind: "stdio",
         command: process.execPath,
-        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19224"],
+        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19224/workbench"],
         env: { ELECTRON_RUN_AS_NODE: "1" },
         enabled: true,
         lazyLoad: false
@@ -118,7 +119,7 @@ describe("managed Playwright MCP connector", () => {
         name: "In-app-browser",
         kind: "stdio",
         command: process.execPath,
-        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19226"],
+        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19226/workbench"],
         env: { ELECTRON_RUN_AS_NODE: "1" },
         enabled: true,
         lazyLoad: false

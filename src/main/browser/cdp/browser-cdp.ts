@@ -1,9 +1,13 @@
-import { randomInt } from "node:crypto"
+import { randomInt, randomUUID } from "node:crypto"
 import { getBrowserCdpConfig } from "../../storage"
 import type { BrowserCdpConfig } from "../../../shared/browser-types"
 import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
 
-const REMOTE_DEBUGGING_PORT_SWITCH = "remote-debugging-port"
+const workbenchPath = randomUUID()
+
+export function workbenchCdpUrl(port: number): string {
+  return `ws://127.0.0.1:${port}/${workbenchPath}`
+}
 const BROWSER_CDP_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[CDP]`
 export const BROWSER_CDP_PORT_MIN = 49_152
 export const BROWSER_CDP_PORT_MAX = 65_535
@@ -18,7 +22,7 @@ function generateBrowserCdpPort(): number {
 }
 
 export function configureBrowserCdpEndpoint(
-  commandLine: BrowserCdpCommandLine,
+  _commandLine: BrowserCdpCommandLine,
   config: Partial<BrowserCdpConfig> | null | undefined = getBrowserCdpConfig()
 ): number | null {
   if (config?.enabled === false) {
@@ -28,9 +32,13 @@ export function configureBrowserCdpEndpoint(
   }
   const port = activeBrowserCdpPort ?? generateBrowserCdpPort()
   activeBrowserCdpPort = port
-  commandLine.appendSwitch(REMOTE_DEBUGGING_PORT_SWITCH, String(port))
+  // Only the scoped workbench listener is started after app.ready.
   console.info(`${BROWSER_CDP_LOG_PREFIX} enabled on port ${port}`)
   return port
+}
+
+export function disableWorkbenchCdp(): void {
+  activeBrowserCdpPort = null
 }
 
 export function getCurrentBrowserCdpPort(): number | null {
