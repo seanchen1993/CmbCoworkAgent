@@ -11630,7 +11630,7 @@ export class BotStore {
           const raw = submission.parts.map(p => p.type === "text" ? p.text : "").join("")
           let sourceOffset = raw.trimStart().length - raw.length
           let displayOffset = 0
-          const adjusted = []
+          const adjusted: NonNullable<typeof input.mentions> = []
           const labels = new Map(files.map(file => [file.id, "📎 " + file.file.filename]))
           visibleText = ""
           for (const part of submission.parts) {
