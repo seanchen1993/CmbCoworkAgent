@@ -56,10 +56,10 @@ export function BrowserDeviceToolbar({
       )}
 
       {open && (
-        <div className="flex h-10 shrink-0 items-center justify-center gap-2 border-b border-border bg-background-secondary px-2">
+        <div className="flex h-10 shrink-0 items-center justify-center gap-2 border-b border-border bg-background-elevated px-2">
           <select
             aria-label="设备尺寸"
-            className="h-7 w-44 shrink-0 rounded-md border border-foreground/90 bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+            className="h-7 w-44 shrink-0 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
             value={preset}
             onChange={(event) => {
               const nextViewport = DEVICE_VIEWPORTS.find(
@@ -77,7 +77,7 @@ export function BrowserDeviceToolbar({
           </select>
           <input
             aria-label="设备宽度"
-            className="h-7 w-14 rounded-md border border-foreground/90 bg-background px-1 text-center text-xs tabular-nums text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:bg-background-interactive"
+            className="h-7 w-14 rounded-md border border-border bg-background px-1 text-center text-xs tabular-nums text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:bg-background-interactive"
             type="number"
             min={1}
             disabled={preset !== "0x0"}
@@ -91,7 +91,7 @@ export function BrowserDeviceToolbar({
           <span className="text-xs text-muted-foreground">×</span>
           <input
             aria-label="设备高度"
-            className="h-7 w-14 rounded-md border border-foreground/90 bg-background px-1 text-center text-xs tabular-nums text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:bg-background-interactive"
+            className="h-7 w-14 rounded-md border border-border bg-background px-1 text-center text-xs tabular-nums text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:bg-background-interactive"
             type="number"
             min={1}
             disabled={preset !== "0x0"}
@@ -104,7 +104,7 @@ export function BrowserDeviceToolbar({
           />
           <input
             aria-label="缩放比例"
-            className="h-7 w-16 rounded-md border border-foreground/90 bg-background px-1 text-center text-xs tabular-nums text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+            className="h-7 w-16 rounded-md border border-border bg-background px-1 text-center text-xs tabular-nums text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
             readOnly
             value={`${scale.toFixed(2)}×`}
           />

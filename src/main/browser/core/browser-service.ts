@@ -586,7 +586,7 @@ export class BrowserService {
     const sessionId = BROWSER_SESSION_ID
     const window = this.getUsableWindow()
 
-    const existingSession = this.activeSession
+    const existingSession = this.getActiveSession()
     const session = this.ensureActiveSession(sessionId, options.workspacePath)
     if (options.viewportId && options.viewportId !== session.viewportId) {
       console.info(
@@ -836,7 +836,7 @@ export class BrowserService {
     while (Date.now() < deadline) {
       if (isCancelled()) return
       const current = this.getActiveSession()?.deviceViewport
-      if (deviceViewportMatchesRequested(current, viewport)) {
+      if (deviceViewportMatchesRequested(current, viewport) && !this.pendingDeviceViewport) {
         return
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 25))
@@ -1017,11 +1017,12 @@ export class BrowserService {
     }
 
     const skippedLocalStorage = data.localStorage.length
-    if (this.activeSession && !this.activeSession.view.webContents.isDestroyed()) {
-      const currentUrl = this.activeSession.view.webContents.getURL()
+    const activeSession = this.getActiveSession()
+    if (activeSession) {
+      const currentUrl = activeSession.view.webContents.getURL()
       if (shouldReloadAfterProfileImport(currentUrl)) {
-        this.activeSession.view.webContents.reload()
-        this.emitState(this.activeSession.id)
+        activeSession.view.webContents.reload()
+        this.emitState(activeSession.id)
       }
     }
 
@@ -1040,7 +1041,10 @@ export class BrowserService {
     restoreDefaultPanelWidth = false,
     deviceViewport?: BrowserDeviceSize
   ): void {
-    this.pendingDeviceViewport = deviceViewport ? { ...deviceViewport } : undefined
+    this.pendingDeviceViewport =
+      deviceViewport && !deviceViewportMatchesRequested(this.getActiveSession()?.deviceViewport, deviceViewport)
+        ? { ...deviceViewport }
+        : undefined
     if (deviceViewport) {
       const session = this.getActiveSession()
       console.info(
@@ -1054,7 +1058,7 @@ export class BrowserService {
       deviceViewport,
       restoreDefaultPanelWidth
     })
-    if (this.activeSession) this.emitState()
+    if (this.getActiveSession()) this.emitState()
   }
 
   requestPanelClose(): void {
@@ -1122,7 +1126,7 @@ export class BrowserService {
     sessionId: string,
     workspacePath: string | null | undefined
   ): BrowserSession {
-    const existing = this.activeSession
+    const existing = this.getActiveSession()
     if (existing) {
       if (workspacePath !== undefined) existing.workspacePath = workspacePath
       return existing
@@ -1165,7 +1169,7 @@ export class BrowserService {
     this.bindWebContentsEvents(session)
     session.targetReady = initializeBrowserTarget(view.webContents)
     void session.targetReady.catch((error) => {
-      if (this.getActiveSession() !== session || view.webContents.isDestroyed()) return
+      if (this.getActiveSession() !== session || view.webContents?.isDestroyed()) return
       session.error = `内置浏览器初始化失败: ${formatError(error)}`
       this.emitState(sessionId)
       console.error(`${BROWSER_SERVICE_LOG_PREFIX} ${session.error}.`)
@@ -1329,7 +1333,12 @@ export class BrowserService {
   }
 
   private getActiveSession(): BrowserSession | null {
-    return this.activeSession
+    const session = this.activeSession
+    if (session && (!session.view.webContents || session.view.webContents.isDestroyed())) {
+      this.disposeActiveSession()
+      return null
+    }
+    return session
   }
 
   private applyEffectiveZoom(session: BrowserSession): void {
@@ -1357,7 +1366,11 @@ export class BrowserService {
     if (!session) return null
 
     this.activeSession = null
-    session.view.setVisible(false)
+    try {
+      session.view.setVisible(false)
+    } catch (error) {
+      console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Browser view hide failed: ${formatError(error)}.`)
+    }
 
     const window = this.getMainWindow()
     if (window && !window.isDestroyed()) {
@@ -1372,8 +1385,9 @@ export class BrowserService {
     }
 
     try {
-      if (!session.view.webContents.isDestroyed()) {
-        session.view.webContents.close({ waitForBeforeUnload: false })
+      const webContents = session.view.webContents
+      if (webContents && !webContents.isDestroyed()) {
+        webContents.close({ waitForBeforeUnload: false })
       }
     } catch (error) {
       console.warn(

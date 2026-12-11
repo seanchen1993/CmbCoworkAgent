@@ -3,6 +3,8 @@ import { setImmediate as waitForImmediate } from "node:timers/promises"
 import { BROWSER_SESSION_ID, type BrowserState } from "../../shared/browser-types"
 import { createScopedMcpCapabilityService } from "../agent/runtime"
 import { configureBrowserCdpEndpoint } from "../browser/cdp/browser-cdp"
+import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
+import type { BrowserService } from "../browser/core/browser-service"
 import {
   autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport
@@ -66,7 +68,11 @@ const state: BrowserState = {
 }
 
 function browserService() {
-  return { getState: () => state, prepareTarget: async () => state, requestPanel: vi.fn() }
+  return {
+    getState: () => state,
+    prepareTarget: async () => state,
+    requestPanel: vi.fn()
+  }
 }
 
 function response(text: string) {
@@ -110,6 +116,7 @@ async function loadFallbackTools(
   providers.plugin = browserProvider === "primary" ? "In-app-browser" : "BrowserProxy"
   providers.connector = browserProvider === "fallback" ? "In-app-browser" : "BrowserProxy"
   configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
+  setGlobalBrowserService(browserService() as unknown as BrowserService)
   // browser_tabs is dispatched directly without tab auto-selection.
   const listTools = async () => ({ tools: [{ name: "browser_tabs" }] })
   getClient.mockImplementation(async (providerKey: string) => ({
@@ -125,12 +132,49 @@ async function loadFallbackTools(
 
 describe("side conversation MCP dispatch", () => {
   afterEach(async () => {
+    setGlobalBrowserService(null)
     await closeGlobalMcpCapabilityService()
     getClient.mockReset()
     executeHttpHook.mockReset()
     resolveStage.mockReset()
     providers.plugin = ""
     providers.connector = "In-app-browser"
+  })
+
+  it("prepares the shared browser before invoking browser_tabs", async () => {
+    const callTool = vi.fn().mockResolvedValue(response("tab list"))
+    const { tabs } = await loadTools(callTool)
+    const browser = {
+      ...browserService(),
+      prepareTarget: vi.fn(async () => state)
+    }
+    setGlobalBrowserService(browser as unknown as BrowserService)
+
+    await scopeService().invoke(tabs.capabilityId, { action: "list" })
+
+    expect(browser.requestPanel).toHaveBeenCalledWith("thread")
+    expect(browser.prepareTarget).toHaveBeenCalledBefore(callTool)
+  })
+
+  it("prepares browser tools even when browser_tabs is unavailable", async () => {
+    const callTool = vi.fn()
+    const { navigate } = await loadTools(callTool)
+    const browser = {
+      ...browserService(),
+      prepareTarget: vi.fn(async () => state)
+    }
+
+    await autoSelectPlaywrightInAppBrowserTab({
+      tool: navigate,
+      tabsTool: null,
+      capabilityService: { invoke: vi.fn() },
+      workspacePath: "/workspace",
+      threadId: "thread",
+      browserService: browser
+    })
+
+    expect(browser.requestPanel).toHaveBeenCalledWith("thread")
+    expect(browser.prepareTarget).toHaveBeenCalledOnce()
   })
 
   it("skips an asynchronous hook that has yet to dispatch when its stage lookup is pending", async () => {

@@ -28,6 +28,52 @@ describe("deviceViewportMatchesRequested", () => {
 })
 
 describe("BrowserService device viewport lifecycle", () => {
+  it("finishes a repeated resize when the active viewport already matches", async () => {
+    const viewport = { width: 1920, height: 1080 }
+    const window = {
+      isDestroyed: () => false,
+      webContents: { send: () => undefined }
+    } as unknown as BrowserWindow
+    const service = new BrowserService(() => window)
+    Object.assign(service, {
+      emitState: () => undefined,
+      activeSession: {
+        id: "browser",
+        view: {
+          webContents: {
+            isDestroyed: () => false,
+            getURL: () => "",
+            getTitle: () => "",
+            isLoading: () => false,
+            canGoBack: () => false,
+            canGoForward: () => false
+          },
+          getVisible: () => true
+        },
+        consoleEntries: [],
+        deviceViewport: { ...viewport, scale: 0.5 }
+      }
+    })
+
+    service.requestPanel(undefined, undefined, false, viewport)
+    expect(service.getState().pendingDeviceViewport).toBeUndefined()
+    await expect(service.waitForDeviceViewport(viewport)).resolves.toBeUndefined()
+  })
+
+  it("discards a session whose webContents was released externally", () => {
+    const service = new BrowserService(() => null)
+    const view = {
+      webContents: undefined,
+      setVisible: () => undefined
+    }
+    Object.assign(service, {
+      activeSession: { id: "browser", view, isAttached: false }
+    })
+
+    expect(service.getState().created).toBe(false)
+    expect(service.getWebContents()).toBeNull()
+  })
+
   it("clears an unacknowledged replay viewport when returning home", () => {
     const window = {
       isDestroyed: () => false,
@@ -53,5 +99,25 @@ describe("BrowserService device viewport lifecycle", () => {
     await expect(
       service.waitForDeviceViewport({ width: 390, height: 844 }, () => true)
     ).resolves.toBeUndefined()
+  })
+
+  it("does not accept an old matching viewport while a new panel request is pending", async () => {
+    const service = new BrowserService(() => null)
+    const viewport = { width: 1920, height: 1080 }
+    const contents = { isDestroyed: () => false }
+    Object.assign(service, {
+      activeSession: { view: { webContents: contents }, deviceViewport: { ...viewport, scale: 0.5 } },
+      pendingDeviceViewport: viewport
+    })
+    let cancelled = false
+    let completed = false
+    const waiting = service.waitForDeviceViewport(viewport, () => cancelled).then(() => {
+      completed = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(completed).toBe(false)
+    cancelled = true
+    await waiting
+    expect(cancelled).toBe(true)
   })
 })
