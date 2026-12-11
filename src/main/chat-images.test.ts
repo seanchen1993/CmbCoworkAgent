@@ -406,6 +406,110 @@ describe("chat image input", () => {
     expect(beginChatImageSubmission(input)).toHaveProperty("replay")
   })
 
+  it("keeps literal XML visible and a long plain document available to native-tail and fork recovery", async () => {
+    const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
+    const { compileAttachmentMessageV2, attachmentDisplayBlock } = await import("../shared/attachment-message-v2")
+    const { createChatSearchPlan } = await import("../shared/chat-search-plan")
+    const { projectChatSearchPlan } = await import("../shared/chat-search-index")
+    const { copyForkInputProjections, persistPlainAttachmentInput, readForkInputProjections } = await import("./bots/fork-input-projection")
+    const literal = '<attachment filename="sample" type="text/plain" size="1">\nL\n</attachment>'
+    const file = { filename: "note.txt", mimeType: "text/plain", filePath: "", truncated: false,
+      attachmentId: "note", content: "文".repeat(23950), size: 71850 }
+    const parts = [{ type: "text" as const, text: literal }, { type: "attachment" as const, attachmentId: "note" }]
+    const compiled = compileAttachmentMessageV2(parts, [file])
+    const inputs = { files: [file], userText: literal, allowTextOnly: false, partsV2: parts }
+    const visible = plainAttachmentPresentation(compiled.message.trim(), inputs)
+    expect(visible).toBe(literal + "📎 note.txt")
+    expect(plainAttachmentPresentation(literal, { ...inputs, files: [], partsV2: [parts[0]] })).toBe(literal)
+    const row = { role: "user" as const, id: crypto.randomUUID(), content: [attachmentDisplayBlock(visible)], created_at: new Date() }
+    const source = crypto.randomUUID(), target = crypto.randomUUID()
+    db.createThread(source)
+    db.createThread(target)
+    try {
+      db.upsertThreadMessages(source, [row])
+      const stored = db.getThreadMessagesByIds(source, [row.id])[0]
+      const segments = projectChatSearchPlan(createChatSearchPlan("user", stored.content))
+      expect(segments.map(s => s.text).join("")).toContain(literal)
+      persistPlainAttachmentInput(source, row.id, visible, compiled.message)
+      expect(readForkInputProjections(source, [row.id]).get(row.id)).toBe(compiled.message)
+      expect(() => persistPlainAttachmentInput(source, row.id, "wrong", "new")).toThrow()
+      expect(() => persistPlainAttachmentInput(source, row.id, visible, "replaced")).toThrow()
+      db.upsertThreadMessages(target, [stored])
+      copyForkInputProjections({ sourceThreadId: source, targetThreadId: target,
+        messages: [stored], persistedMessages: [stored], prepared: [] })
+      expect(readForkInputProjections(target, [row.id]).get(row.id)).toBe(compiled.message)
+    } finally {
+      db.deleteThread(source)
+      db.deleteThread(target)
+    }
+  })
+
+  it("delivers V2 caret order on HTTP and verifies the same frozen source on replay", async () => {
+    const { verifyOrdinaryAttachmentDispatch, preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")
+    const candidates = await import("./models/image-candidates")
+    const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint").mockReturnValue({ modelId: "vision", capability: "vision" })
+    const bodies: string[] = []
+    const server = createServer(async (req, res) => {
+      let body = ""
+      for await (const chunk of req) body += chunk.toString()
+      bodies.push(body)
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ model: "sample", choices: [
+        { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }
+      ] }))
+    })
+    try {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+      const png = await sharp({ create: { width: 7, height: 4, channels: 3, background: "blue" } }).png().toBuffer()
+      const file = { ...await stageChatImage("parent", "figure.png", Uint8Array.from(png).buffer,
+        { draftWorkspace: "" }), attachmentId: "figure" }
+      const before = '<attachment filename="figure.png" media="image" slot="0" />'
+      const after = "后文"
+      const parts = [{ type: "text" as const, text: before }, { type: "attachment" as const, attachmentId: "figure" },
+        { type: "text" as const, text: after }]
+      const inputs = { files: [file], userText: before + after, partsV2: parts, allowTextOnly: false }
+      const { compiledV2, fileSummaries, ...scope } = await preflightOrdinaryAttachmentDelivery({
+        ...inputs, threadId: "parent", workspacePath: null, modelId: "vision"
+      }, () => {})
+      expect(fileSummaries).toHaveLength(1)
+      const id = crypto.randomUUID()
+      const request = { message: compiledV2!.message, threadId: "parent", userMessageId: id,
+        modelId: "vision", chatImages: compiledV2!.chatImages, attachmentInputs: inputs, attachmentDelivery: scope }
+      await verifyOrdinaryAttachmentDispatch(request, undefined, () => {})
+      const claim = beginChatImageSubmission(request)
+      if (!claim || !("owner" in claim)) throw new Error("missing claim")
+      const marker = chatImageMarker(request.chatImages[0])
+      await expect(approveChatImages("parent", request.message, before + after, request.chatImages, id, true)).rejects.toThrow()
+      await expect(approveChatImages("parent", request.message, request.message + marker, request.chatImages, id, true)).rejects.toThrow()
+      const refs = await approveChatImages("parent", request.message, request.message, request.chatImages, id, true)
+      claim.owner.accept(request.message, refs)
+      claim.owner.start()
+      try {
+        const address = server.address()
+        if (!address || typeof address === "string") throw new Error("missing loopback")
+        const { getModelInstance } = await import("./agent/runtime")
+        const model = getModelInstance({ id: "vision", model: "sample", apiKey: "fixture",
+          baseUrl: "http://127.0.0.1:" + address.port + "/v1", inputModalities: ["image", "text"] })
+        await model.invoke(await materializeChatImages("parent",
+          [new HumanMessage({ id, content: request.message })], { source: "desktop", messageId: id }))
+        expect(bodies).toHaveLength(1)
+        const content = JSON.parse(bodies[0]).messages.at(-1).content
+        expect(content).toEqual([{ type: "text", text: before },
+          { type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/webp;base64,/) } },
+          { type: "text", text: after }])
+        const decoded = await sharp(Buffer.from(content[1].image_url.url.split(",")[1], "base64")).metadata()
+        expect([decoded.width, decoded.height]).toEqual([7, 4])
+        claim.owner.finish("success")
+      } finally { claim.owner.release() }
+      expect(beginChatImageSubmission(request)).toHaveProperty("replay")
+      expect(() => beginChatImageSubmission({ ...request, attachmentInputs: {
+        ...inputs, partsV2: [parts[1], parts[0], parts[2]] } })).toThrow()
+    } finally {
+      endpoint.mockRestore()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  }, 30_000)
+
   it("accepts parser-authored literal XML alongside a visual attachment while keeping legacy envelope identity", async () => {
     const { parseFileBytes } = await import("./file-parser")
     const { verifyOrdinaryAttachmentDispatch, preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")

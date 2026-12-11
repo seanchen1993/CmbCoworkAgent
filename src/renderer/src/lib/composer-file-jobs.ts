@@ -220,6 +220,10 @@ export class ComposerFileJobs {
     if (this.hasUnresolved()) this.update(this.rows.map(row => row.state === "ready" || row.state === "saving" ? row :
       { ...row, state: "failed", error: pendingMessage, canRetry: false }), restoreRows(this.key).length > 0)
   }
+  restoreUnready(id: string, filename: string) {
+    if (!this.live || this.rows.some(row => row.id === id)) return
+    this.update([...this.rows, { id, filename, attempt: 1, state: "failed", error: pendingMessage }])
+  }
   cancel = (id: string) => {
     if (!this.rows.some(row => row.id === id && ["waiting", "reading"].includes(row.state))) return
     this.release(id)
@@ -259,7 +263,7 @@ export class ComposerFileJobs {
     this.patch(id, next)
     await this.start([next])
   }
-  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission) => {
+  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => void) => {
     if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
     const budget = this.options().budget()
     const pending = this.rows.filter(row => row.state !== "ready")
@@ -286,6 +290,7 @@ export class ComposerFileJobs {
     // Before admission the old chips remain intact. Once claimed, each source has a
     // durable placeholder and a retryable workspace job, including host reservation failures.
     mentions?.claim()
+    admitted?.(rows.map(row => row.id))
     await this.start(rows, Boolean(mentions && this.options().scope?.kind === "bot"))
     return rows.map(row => row.id)
   }
@@ -398,7 +403,7 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
-      const tagged: TaggedFile = { ...result, draftJobId: id, draftJobAttempt: attempt }
+      const tagged: TaggedFile = { ...result, attachmentId: id, draftJobId: id, draftJobAttempt: attempt }
       if (workspacePath && input.kind === "workspace") {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath

@@ -57,7 +57,8 @@ export function canonicalBotMessageInput(
   const files = parseBotInputFileIds(inputFileIds)
   if (submission) return "\0bot-delivery-v1:" + JSON.stringify([
     canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill),
-    submission.userText, !!submission.allowTextOnly,
+      submission.userText, !!submission.allowTextOnly,
+      ...(submission.parts ? [["parts-v2", submission.parts]] : []),
     [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
       [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages]),
     ...(submission.excerpts?.length ? [submission.excerpts.map(e =>

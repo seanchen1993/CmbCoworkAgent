@@ -1,11 +1,12 @@
 import type { QueuedMessage, SkillMetadata } from "@/types"
+import { compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
 import { formatBotMessageReply } from "../../../shared/bots/message-reply"
 import { userAttachmentSpans } from "../../../shared/user-attachment-display"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../../shared/user-input-transport"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import type { BotMessageMention } from "../../../shared/bots/contracts"
 import { parseBotInputFileIds } from "../../../shared/bots/input-files"
-import { readBtwReferences } from "../../../shared/btw-references"
+import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 // Relative (not "@/") so this module stays importable from tsx unit tests, which
 // don't resolve the "@/" path alias for runtime values. skill-marker has no
 // imports of its own, so the chain stays alias-free.
@@ -25,13 +26,18 @@ import {
 
 export function getQueuedModelContent(
   message: QueuedMessage,
-  browserTarget: "workbench" | "bot" = "workbench"
+  browserTarget: "workbench" | "bot" = "workbench",
+  verifiedBody?: string
 ): string {
   const workbenchReply = browserTarget === "workbench" ? message.botReplyTo : undefined
+  const inputs = message.attachmentInputs
+  const compiled = verifiedBody ?? (inputs?.partsV2 ? compileAttachmentMessageV2(inputs.partsV2, inputs.files,
+    message.attachmentConsent?.mode === "text").message : message.text)
+  const authored = appendBtwReferences(compiled, message.attachmentSideReferences ?? [])
   const text =
     message.builtinBrowser && browserTarget === "bot"
-      ? `${BOT_BROWSER_PROMPT_PREFIX}${message.text}`
-      : formatBuiltinBrowserTransportMessage(message.text, !workbenchReply && message.builtinBrowser === true)
+      ? `${BOT_BROWSER_PROMPT_PREFIX}${authored}`
+      : formatBuiltinBrowserTransportMessage(authored, !workbenchReply && message.builtinBrowser === true)
   const primary = `${text}${message.attachmentModelBlocks ?? ""}`.trim()
   const content = [primary, message.skillBlock].filter((part) => part && part.trim()).join("\n\n")
   if (!message.botReplyTo) return content
@@ -42,12 +48,16 @@ export function getQueuedModelContent(
 }
 
 export function getQueuedDisplayContent(message: QueuedMessage, includeWorkbenchReply = false): string {
-  const primary = message.attachmentDisplayPrefix
+  const inputs = message.attachmentInputs
+  const botParts = message.botAttachmentSubmission?.parts
+  const primary = botParts ? botParts.map(p => p.type === "text" ? p.text : `📎 ${message.botAttachmentLabels?.[p.attachmentId] ?? "附件"}`).join("") :
+    inputs?.partsV2 ? compileAttachmentMessageV2(inputs.partsV2, inputs.files).displayMessage : message.attachmentDisplayPrefix
     ? [message.attachmentDisplayPrefix, message.text.trim()].filter(Boolean).join("\n\n")
     : message.text.trim()
+  const withReferences = appendBtwReferences(primary, message.attachmentSideReferences ?? [])
   const body = includeWorkbenchReply && message.botReplyTo
-    ? formatBotMessageReply(primary, message.botReplyTo, "workbench")
-    : primary
+    ? formatBotMessageReply(withReferences, message.botReplyTo, "workbench")
+    : withReferences
   const visible = formatBuiltinBrowserTranscriptMessage(body, message.builtinBrowser === true)
   const visibleSkillBlock = message.contextLabel === "requirement-workbench" ? undefined : message.skillBlock
   return [visible, visibleSkillBlock].filter((part) => part && part.trim()).join("\n\n")
@@ -65,7 +75,8 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
   const transport = explicitSkill
     ? { ...draft, skillBlock: undefined, text: draft.text.trim() ? draft.text : `使用技能 ${explicitSkill.name}` }
     : draft
-  const message = getQueuedModelContent(transport, "bot").trim()
+  const admitted = draft.botAttachmentSubmission?.parts ? { ...transport, attachmentModelBlocks: undefined } : transport
+  const message = getQueuedModelContent(admitted, "bot").trim()
   const selected = parseBotMessageMentions(draft.text, draft.botMentions)
   const inputFileIds = parseBotInputFileIds(draft.botInputFileIds)
   const fields = {
@@ -75,10 +86,10 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
   }
   if (!selected.length) return { message, ...fields }
   const prefix = draft.builtinBrowser ? BOT_BROWSER_PROMPT_PREFIX : ""
-  const primary = prefix + draft.text + (draft.attachmentModelBlocks ?? "")
+  const primary = prefix + admitted.text + (admitted.attachmentModelBlocks ?? "")
   const leading = primary.length - primary.trimStart().length
-  const unquoted = getQueuedModelContent({ ...transport, botReplyTo: undefined }, "bot")
-  const quoted = getQueuedModelContent(transport, "bot")
+  const unquoted = getQueuedModelContent({ ...admitted, botReplyTo: undefined }, "bot")
+  const quoted = getQueuedModelContent(admitted, "bot")
   const offset = prefix.length - leading + quoted.length - unquoted.length
   const mentions = selected.map((mention) => ({
     ...mention,
@@ -92,6 +103,7 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
 export function getQueuedBotWorkCreationInput(draft: QueuedMessage): ReturnType<typeof getQueuedBotMessageInput> {
   const input = getQueuedBotMessageInput({ ...draft, attachmentModelBlocks: undefined })
   const ids = input.inputFileIds ?? []
+  if (draft.botAttachmentSubmission?.parts) return input
   const source = draft.attachmentModelBlocks ?? ""
   const spans = Array.from(userAttachmentSpans(source))
   let end = 0

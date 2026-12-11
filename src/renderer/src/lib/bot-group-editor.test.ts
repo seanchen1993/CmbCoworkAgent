@@ -4,6 +4,7 @@ import { EditorState, TextSelection } from "@tiptap/pm/state"
 import type { EditorView } from "@tiptap/pm/view"
 import { history, undo, redo, closeHistory } from "@tiptap/pm/history"
 import {
+  botEditorParts,
   groupEditorContent,
   privateEditorContent,
   privateEditorDraft,
@@ -210,6 +211,18 @@ describe("group editor clipboard", () => {
     )
     return state.apply(state.tr.replaceSelection(slice!).setMeta("uiEvent", "paste"))
   }
+
+  it("retains interleaved atom identity, literal labels and the full folded paste", () => {
+    const text = "中文🙂".repeat(500)
+    const state = paste(EditorState.create({ schema }), text)
+    expect(state.doc.firstChild?.firstChild?.type.name).toBe("pastedText")
+    expect(groupEditorDraft(state.doc.toJSON()).text).toBe(text)
+    const doc = schema.node("doc", null, [schema.node("paragraph", null, [
+      schema.text("[附件 1]前"), schema.node("botAttachment", { attachmentId: "chosen" }), schema.text("后")
+    ])])
+    expect(botEditorParts(doc.toJSON())).toEqual([{ type: "text", text: "[附件 1]前" },
+      { type: "attachment", attachmentId: "chosen" }, { type: "text", text: "后" }])
+  })
 
   it.each([
     "首段\n\n第二段\n\n- 第一项\n- 第二项\n\n```js\nconsole.log(82)\n```",

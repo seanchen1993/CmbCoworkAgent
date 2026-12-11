@@ -21,6 +21,7 @@ import {
   bindDetachedBotThreadDraft,
   hasBotThreadDraft,
   loadBotConversationDraft,
+  preserveLinkComposerDraft,
   preserveUnlinkComposerDraft,
   restoreBotConversationDraft,
   saveBotConversationDraft,
@@ -54,6 +55,7 @@ const fixture = () => {
   let state = {
     workspacePath: null as string | null,
     draftInput: "",
+    draftInline: undefined as import("./inline-composer").InlineDraft | undefined,
     draftBotMentions: undefined as BotMessageMention[] | undefined,
     draftAttachments: [] as FileAttachment[],
     draftMentionedWorkspaceFiles: [] as MentionedWorkspaceFile[],
@@ -71,7 +73,8 @@ const fixture = () => {
   const actions = {
     setDraftBotInput: (draftInput: string, draftBotMentions: BotMessageMention[]) => publish({ draftInput, draftBotMentions }),
     setDraftBotReplyTo: (draftBotReplyTo: BotMessageReply | null) => publish({ draftBotReplyTo }),
-    setDraftInput: (draftInput: string) => publish({ draftInput }),
+    setDraftInput: (draftInput: string, _cursor?: unknown, attachments?: FileAttachment[], draftInline?: import("./inline-composer").InlineDraft) =>
+      publish({ draftInput, draftInline, ...(attachments ? { draftAttachments: attachments } : {}) }),
     setDraftAttachments: (draftAttachments: FileAttachment[]) => publish({ draftAttachments }),
     setDraftSkill: (draftSkill: ThreadDraftSkill | null) => publish({ draftSkill }),
     setDraftBuiltinBrowser: (draftBuiltinBrowser: boolean) => publish({ draftBuiltinBrowser }),
@@ -111,6 +114,34 @@ beforeEach(() => {
   })
 })
 afterEach(() => vi.unstubAllGlobals())
+
+it("recovers folded text and its UTF-16 selection from one workspace-bound record", async () => {
+  const { InlineComposerSession } = await import("./inline-composer-session")
+  const { inlineDisplay } = await import("./inline-composer")
+  const row: Thread = { thread_id: "inline-paste", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const open = (root: string) => {
+    const session = fixture()
+    session.publish({ workspacePath: root })
+    const inline = new InlineComposerSession()
+    const close = bindOrdinaryImageDraft(session.context, row, root, error => expect(error).toBeNull(), undefined, inline)
+    return { session, inline, close }
+  }
+  const first = open("/work"), pasted = "界".repeat(1600)
+  const next = first.inline.edit("😀", 2, 2, [{ type: "paste", text: pasted }])
+  const value = inlineDisplay(next.parts)
+  first.session.publish({ draftInput: value })
+  first.inline.rememberSelection(value, 1, 2)
+  expect(values.size).toBe(1)
+  first.close()
+  const foreign = open("/other")
+  expect(foreign.session.state().draftInput).toBe("")
+  foreign.close()
+  const cold = open("/work")
+  expect(cold.session.state().draftInput).toBe(value)
+  expect(cold.inline.current(value)).toMatchObject({ start: 1, end: 2 })
+  expect(cold.inline.parts(value)).toEqual([{ type: "text", text: "😀" + pasted }])
+  cold.close()
+})
 
 it("restores cold ordinary image drafts only to their incarnation and workspace and clears a consumed draft", () => {
   const row: Thread = { thread_id: "img-thread", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
@@ -251,6 +282,55 @@ describe("drafts that remain with an unlinked native thread", () => {
 
   const linkRequest = { id: "natural-link", action: "link" as const, threadId: ref.threadId,
     incarnation: ref.incarnation }
+  it("transfers only genuine anchors through link and cold detach and keeps typed labels literal", async () => {
+    const { inlineDisplay } = await import("./inline-composer")
+    const { loadBotEditorLayout } = await import("./bot-editor-layout")
+    const id = "10000000-2000-4000-8000-000000000126"
+    const part = { type: "attachment" as const, attachmentId: id }
+    const inline = { version: 2 as const, parts: [{ type: "text" as const, text: "😀[附件 1]" }, part,
+      { type: "paste" as const, text: "尾部".repeat(600) }], start: 0, end: 0 }
+    const source = fixture()
+    source.publish({ draftInput: inlineDisplay(inline.parts), draftInline: inline,
+      draftAttachments: [{ ...file, attachmentId: id }] })
+    preserveLinkComposerDraft(source.context, ref)
+    const linked = fixture()
+    const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId, error => expect(error).toBeNull(), "old-work", ref)
+    const plain = "😀[附件 1]" + "尾部".repeat(600)
+    expect(linked.state().draftInput).toBe(plain)
+    expect(loadBotEditorLayout("private:" + ref.threadId, plain)?.parts).toContainEqual(part)
+    expect(linked.state().draftAttachments[0].originalUnavailable).toBe(true)
+    stop()
+    const detached = fixture()
+    const close = bindDetachedBotThreadDraft(detached.context, ref.threadId, row, error => expect(error).toBeNull(), () => {})!
+    expect(detached.state().draftInline?.parts).toEqual(inline.parts)
+    expect(detached.state().draftInput).toBe(inlineDisplay(inline.parts))
+    close()
+  })
+
+  it("parks a cold ordinary draft for the matching workspace before a Bot association", async () => {
+    const { InlineComposerSession } = await import("./inline-composer-session")
+    const { inlineDisplay } = await import("./inline-composer")
+    const source = fixture()
+    source.publish({ workspacePath: "/project" })
+    const session = new InlineComposerSession()
+    const close = bindOrdinaryImageDraft(source.context, row, "/project", error => expect(error).toBeNull(), undefined, session)
+    const id = "10000000-2000-4000-8000-000000000127"
+    const draft = session.edit("AB", 1, 1, [{ type: "attachment", attachmentId: id }])
+    source.publish({ draftInput: inlineDisplay(draft.parts), draftInline: draft, draftAttachments: [{ ...file, attachmentId: id }] })
+    close()
+    expect(preserveLinkComposerDraft(fixture().context, ref, "/other")).toBeUndefined()
+    const rollback = preserveLinkComposerDraft(fixture().context, ref, "/project")
+    expect(rollback).toBeTypeOf("function")
+    rollback?.()
+    expect(hasBotThreadDraft(ref.threadId)).toBe(false)
+    preserveLinkComposerDraft(fixture().context, ref, "/project")
+    const bot = fixture()
+    const release = bindBotConversationDraft(bot.context, "local", "owner", ref.threadId, error => expect(error).toBeNull(), "old-work", ref)
+    expect(bot.state().draftInput).toBe("AB")
+    expect(bot.state().draftAttachments.map(item => item.attachmentId)).toEqual([id])
+    release()
+  })
+
   function associationFixture() {
     const original = fixture()
     const queuedMessages: QueuedMessage[] = []

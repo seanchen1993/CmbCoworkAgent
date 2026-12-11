@@ -185,6 +185,7 @@ export interface BotAttachmentRecipient {
 }
 
 export interface BotAttachmentSubmission {
+  parts?: import("../attachment-message-v2").AttachmentPartV2[]
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   userText: string
   allowTextOnly?: boolean
@@ -235,6 +236,7 @@ export type BotTaskOrigin =
   | { kind: "introduction" }
   | {
       kind: "work"
+      attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       sourceTaskId: string
       /** The worker owns the actual model request for the desktop skill router's frozen submission. */
       attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
@@ -324,6 +326,7 @@ export type BotTaskOrigin =
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
   | { kind: "group"; groupId: string; messageId: string
       groupInputFiles?: true; allowedInputFileIds?: string[]; attachmentAccessRevoked?: true
+      attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope; attachmentDeliveryConfirmed?: true }
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {

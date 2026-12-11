@@ -14,6 +14,7 @@ import { botErrorMessage } from "./bot-error-message"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
 import { botInputFileIds } from "../../../shared/bots/input-files"
+import { botAttachmentLabels } from "./bot-editor-layout"
 import type { BotSkillSelection } from "../../../shared/bots/skill-selection"
 import { parseSkillUseBlock } from "../features/slash-commands/skill-marker"
 
@@ -71,7 +72,7 @@ export function queueBotChatDraft(
     id,
     text: attachmentSubmission ? text.trim() : text.trim() || attachmentFallbackText(attachments),
     ...(attachmentSubmission ? { botAttachmentSubmission: attachmentSubmission } : {}),
-    ...buildAttachmentMessageParts(attachments, true),
+    ...(attachmentSubmission?.parts ? { botAttachmentLabels: botAttachmentLabels(attachments) } : buildAttachmentMessageParts(attachments, true)),
     ...(inputFileIds.length ? { botInputFileIds: inputFileIds } : {}),
     created_at: now,
     updated_at: now

@@ -107,17 +107,18 @@ type ImageComposer = Pick<ThreadState, "draftInput" | "draftAttachments" | "draf
   "draftSkill" | "draftBuiltinBrowser" | "draftBotReplyTo">
 
 /** Compare the original composer across a restart between parking and clearing it. */
-export function imageComposerSource(draft: ImageComposer): string {
+export function imageComposerSource(draft: ImageComposer, inlineParts?: readonly import("../../../shared/attachment-message-v2").AttachmentPartV2[]): string {
   return JSON.stringify([draft.draftInput, draft.draftAttachments.map(file =>
     file.image ? [file.image.id] : [file.filename, file.filePath, file.size, file.content,
       ...(file.embeddedImages ?? []).map(image => image.id)]),
     draft.draftMentionedWorkspaceFiles.map(file => [file.workspaceKey, file.workspaceFilePath]),
-    draft.draftSkill?.path ?? null, draft.draftBuiltinBrowser, draft.draftBotReplyTo?.id ?? null])
+    draft.draftSkill?.path ?? null, draft.draftBuiltinBrowser, draft.draftBotReplyTo?.id ?? null,
+    ...(inlineParts ? [inlineParts] : [])])
 }
 
 export function ownsParkedImageComposer(draft: ImageComposer, queue: QueuedMessage[],
-  workspacePath: string | null, incarnation: string): boolean {
-  const source = imageComposerSource(draft)
+  workspacePath: string | null, incarnation: string, inlineParts?: Parameters<typeof imageComposerSource>[1]): boolean {
+  const source = imageComposerSource(draft, inlineParts)
   return queue.some(item => item.imageDelivery?.workspacePath === workspacePath &&
     item.imageDelivery.incarnation === incarnation && item.imageDelivery.source === source)
 }

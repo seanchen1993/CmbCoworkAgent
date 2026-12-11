@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
-import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import {
   ContextMenu,
   ContextMenuTrigger,
@@ -463,7 +463,8 @@ function MessageBubbleImpl({
       if (parsed?.reply.id === quotedReply.id) return parsed.message
     }
     if (sideInlineReasoning && sideInlineReasoning.body !== message.content) return sideInlineReasoning.body
-    if (isUser || !reasoningText) return message.content
+    if (isUser) return attachmentDisplayText(message.content) ?? message.content
+    if (!reasoningText) return message.content
     if (typeof message.content === "string") {
       return stripThinkBlocksForDisplay(message.content)
     }

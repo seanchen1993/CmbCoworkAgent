@@ -1,5 +1,5 @@
 import * as path from "path"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import * as chardet from "jschardet"
 import * as iconv from "iconv-lite"
 import AdmZip from "adm-zip"
@@ -112,8 +112,9 @@ async function parseAttachmentBuffer(
   const page = typeof includeImageBytes === "object" ? includeImageBytes : undefined
   const legacyKey = page && !page.sources ? ext + createHash("sha256").update(buffer).digest("hex") : undefined
   const sources = page?.sources ?? (legacyKey ? legacyPreviewIndices.get(legacyKey) : undefined)
+  const figurePrefix = `cmb-figure-${randomUUID()}-`
   const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined,
-    checkCancelled)
+    checkCancelled, index => `${figurePrefix}${index};`)
 
   let content: string
   const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
@@ -178,9 +179,23 @@ async function parseAttachmentBuffer(
     maxLength !== undefined
       ? Math.min(maxLength, MAX_ATTACHMENT_TEXT_LENGTH)
       : MAX_ATTACHMENT_TEXT_LENGTH
+  // Only parser events carry the nonce. Identical-looking authored text stays literal.
+  const anchors: NonNullable<FileAttachment["figureAnchors"]> = []
+  let removed = 0
+  const author = textSource.firstAuthorOffset
+  content = content.replace(new RegExp(`${figurePrefix}(\\d+);`, "g"), (token, digits: string, offset: number) => {
+    const index = Number(digits)
+    const label = `【图 ${index + 1}】`
+    const start = offset - removed
+    removed += token.length - label.length
+    if (author !== null && offset < author) textSource.firstAuthorOffset = author - removed
+    anchors.push({ index, start, end: start + label.length })
+    return label
+  })
   const { content: finalContent, truncated } = truncateContent(content, isLineBased, limit)
+  const retainedAnchors = anchors.filter(anchor => anchor.end <= finalContent.length)
   const hasUnmappedImages = truncated &&
-    images.images.some(image => !finalContent.includes("【图 " + (image.index + 1) + "】"))
+    retainedAnchors.length < images.count
   const visualNotice = [
     images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
   ].filter(Boolean).join(" ")
@@ -200,6 +215,7 @@ async function parseAttachmentBuffer(
     truncated,
     ...(images.count ? {
       embeddedImageCount: images.count,
+      figureAnchors: retainedAnchors,
       ...(includeImageBytes ? { documentImages: images.images } : {})
     } : {}),
     ...(visualNotice ? { visualNotice } : {})
@@ -316,12 +332,45 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
     const labels = imageLabels?.get(sheetName) ?? []
     if (csv.trim() || labels.length) {
       const heading = "## Sheet: " + sheetName
-      if (textSource.firstAuthorOffset === null) {
-        const first = firstCellValue(csv)
-        if (first >= 0) textSource.firstAuthorOffset =
-          parts.reduce((length, part) => length + part.length + 2, 0) + heading.length + 1 + first
+      const startRow = sheet["!ref"] ? XLSX.utils.decode_range(sheet["!ref"]).s.r : 0
+      const byRow = new Map<number, string[]>()
+      const appendix: string[] = []
+      for (const label of labels) {
+        const cell = /^([A-Z]+[1-9]\d*) 附近 /.exec(label)
+        if (!cell) { appendix.push(`附图 ${label}`); continue }
+        const row = XLSX.utils.decode_cell(cell[1]).r
+        const group = byRow.get(row) ?? []
+        group.push(label)
+        byRow.set(row, group)
       }
-      parts.push([heading, csv, ...labels].filter(Boolean).join("\n"))
+      let body = csv
+      let first = firstCellValue(csv)
+      if (byRow.size) {
+        const rows: string[] = []
+        let start = 0, row = startRow, quoted = false, added = 0
+        for (let i = 0; i <= csv.length; i++) {
+          if (csv[i] === '"') {
+            if (quoted && csv[i + 1] === '"') i++
+            else quoted = !quoted
+          } else if (i === csv.length || (!quoted && csv[i] === "\n")) {
+            rows.push(csv.slice(start, i))
+            const drawings = byRow.get(row)
+            if (drawings) {
+              for (const drawing of drawings) rows.push(drawing)
+              if (first > i) added += drawings.join("\n").length + 1
+              byRow.delete(row)
+            }
+            row++
+            start = i + 1
+          }
+        }
+        body = rows.join("\n")
+        first = first < 0 ? first : first + added
+        for (const drawings of byRow.values()) for (const drawing of drawings) appendix.push(drawing)
+      }
+      if (textSource.firstAuthorOffset === null && first >= 0) textSource.firstAuthorOffset =
+        parts.reduce((length, part) => length + part.length + 2, 0) + heading.length + 1 + first
+      parts.push([heading, body, ...appendix].filter(Boolean).join("\n"))
     }
   }
 

@@ -10,7 +10,10 @@ import {
   type FileAttachment
 } from "./file-attachment"
 
+import { orderedAttachmentFiles, type AttachmentPartV2, type CompiledAttachmentMessageV2 } from "./attachment-message-v2"
+
 export interface OrdinaryAttachmentInputs {
+  partsV2?: AttachmentPartV2[]
   files: FileAttachment[]
   userText: string
   allowTextOnly: boolean
@@ -24,6 +27,7 @@ export interface AttachmentPreflightRequest extends OrdinaryAttachmentInputs {
 }
 
 export type AttachmentPreflightResult = AttachmentDeliveryScope & {
+  compiledV2?: CompiledAttachmentMessageV2
   textAttachmentBlocks?: string
   fileSummaries?: import("./attachment-delivery").AttachmentFileSummary[]
 }
@@ -38,6 +42,11 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
     typeof request.allowTextOnly !== "boolean"
   )
     throw new Error("附件来源或投递范围已变更，请重新选择附件")
+  if (request.partsV2 !== undefined) {
+    orderedAttachmentFiles(request.partsV2, request.files)
+    const literal = request.partsV2.flatMap(part => part.type === "text" ? [part.text] : []).join("")
+    if (literal.trim() !== request.userText.trim()) throw new Error("草稿正文与引用顺序已变更")
+  }
   let chars = 0,
     figures = 0
   for (const file of request.files) {
@@ -54,6 +63,8 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
       file.size > MAX_ATTACHMENT_FILE_BYTES ||
       (file.sourceSeal !== undefined &&
         (typeof file.sourceSeal !== "string" || !/^[a-f0-9]{64}$/.test(file.sourceSeal))) ||
+      (file.figureAnchors !== undefined && (!Array.isArray(file.figureAnchors) ||
+        file.figureAnchors.length > MAX_CHAT_IMAGE_REFERENCES)) ||
       file.botInputId ||
       (file.image &&
         (file.embeddedImages?.length || file.content || !isChatImagePath(file.filename))) ||

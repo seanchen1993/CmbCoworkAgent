@@ -22,7 +22,7 @@ function verified(file: BotInputFile): FileAttachment {
 
 export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], userText: string,
   endpoint: AttachmentEndpoint, allowTextOnly?: boolean, excerpts?: readonly BotAttachmentExcerpt[]): BotAttachmentRecipient {
-  if (!files.some(hasBotInputImages)) throw new BotError("CONFLICT", "此提交没有可预览的图片")
+  if (!files.length && !excerpts?.length) throw new BotError("CONFLICT", "此提交没有可用的原件")
   const attachments = files.map(verified).map(file => {
     // Legacy Bot picker receipts prepended a host-generated original-file reference.
     if (!file.textSource && !isVisualDocumentPath(file.filename) && !/\.xls$/i.test(file.filename)) {
@@ -58,19 +58,36 @@ export async function recoverBotTextSource(file: BotInputFile) {
   } finally { await opened.handle.close() }
 }
 
-function withoutOriginalReference(file: FileAttachment): FileAttachment {
+export function withoutOriginalReference(file: FileAttachment): FileAttachment {
   const ref = [`Original file retained in your workspace: ${JSON.stringify(file.filePath)}.`,
     `Original file retained at ${JSON.stringify(file.filePath)}.`]
     .find(text => file.content.startsWith(text) || (file.truncated && text.startsWith(file.content)))
   if (!ref) return file
   const skip = Math.min(file.content.length, ref.length + 2)
   const offset = file.textSource?.firstAuthorOffset
-  return { ...file, content: file.content.slice(skip), ...(file.textSource
+  return { ...file, content: file.content.slice(skip),
+    ...(file.figureAnchors ? { figureAnchors: file.figureAnchors.filter(a => a.start >= skip)
+      .map(a => ({ ...a, start: a.start - skip, end: a.end - skip })) } : {}),
+    ...(file.textSource
     ? { textSource: { firstAuthorOffset: offset != null && offset >= skip ? offset - skip : null } } : {}) }
+}
+
+export function assertBotParts(submission: BotAttachmentSubmission, files: readonly BotInputFile[], body: string) {
+  const ids = submission.parts?.flatMap(p => p.type === "attachment" ? [p.attachmentId] : []) ?? []
+  const question = parseBotMessageReply(body)?.message ?? body
+  const plain = (question.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? question.slice(BOT_BROWSER_PROMPT_PREFIX.length) : question).trim()
+  const excerptIds = (submission.excerpts ?? []).map(e => "excerpt-" + e.position)
+  if (plain !== (submission.userText || "📎 附件") || ids.length !== files.length + excerptIds.length ||
+      excerptIds.some(id => !ids.includes(id)) ||
+      new Set(ids).size !== ids.length || files.some(file => !ids.includes(file.id) || !verified(file)))
+    throw new BotError("CONFLICT", "附件问题或原件已变化，请重新核对")
 }
 
 export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   actual: BotAttachmentRecipient[], files: readonly BotInputFile[], body: string) {
+  if (submission.parts) {
+    assertBotParts(submission, files, body)
+  } else {
   const ordered = withBotExcerpts(files.map(verified), submission.excerpts)
   const starts = ordered.map(file => body.indexOf(buildAttachmentMessageParts([file], true).attachmentModelBlocks.trim()))
   const prefix = body.slice(0, Math.min(...starts))
@@ -85,6 +102,7 @@ export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   if (starts.some(start => start < 0) || (submission.userText && question !== submission.userText &&
       !question.startsWith(submission.userText + "\n\n")))
     throw new BotError("CONFLICT", "附件问题或原件已变化，请重新核对后发送")
+  }
   if (actual.length !== submission.recipients.length || actual.some(({ botId, scope }) => {
     const prior = submission.recipients.find(r => r.botId === botId)?.scope
     return !prior || prior.version !== scope.version || prior.mode !== scope.mode ||

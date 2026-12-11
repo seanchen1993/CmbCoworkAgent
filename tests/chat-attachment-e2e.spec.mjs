@@ -12,9 +12,13 @@ const { submittedAttachmentImages } = requireTypeScript("../src/shared/file-atta
 const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachment-message-parts.ts", import.meta.url)
 
 import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.mjs"
-import { verifyFileJobs } from "./support/file-jobs-e2e.mjs"
+import { verifyBotJobs, verifyFileJobs, verifyInlineAttachment } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
+const botInlineOnly = process.argv.includes("--bot-inline")
+const inlineOnly = process.argv.includes("--inline")
 const onlyFileJobs = process.argv.includes("--file-jobs")
+const matrixOnly = process.argv.includes("--attachment-matrix")
+const botMatrixOnly = process.argv.includes("--bot-matrix")
 const profile = await mkdtemp(join(tmpdir(), "chat-attachment-e2e-"))
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(path|systemroot|windir|comspec|pathext|os|processor_architecture|number_of_processors|programfiles.*)$/i.test(key)))
@@ -31,6 +35,7 @@ env.HTTPS_PROXY = env.HTTP_PROXY = "http://127.0.0.1:9"
 env.NO_PROXY = "localhost,127.0.0.1"
 const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
 let app
+let launchFixture
 try {
   const skillDir = join(env.CMB_COWORK_AGENT_HOME, "skills", "attachment-report")
   await mkdir(skillDir, { recursive: true })
@@ -50,19 +55,20 @@ try {
   for (const project of projects) await mkdir(join(profile, project.projectDir))
   await writeFile(join(env.CMB_COWORK_AGENT_HOME, "harness-board-projects.json"), JSON.stringify({ version: 1, projects }))
   await seedFeatureWorkspace(profile)
-  app = await _electron.launch({
+  launchFixture = () => _electron.launch({
     executablePath: packaged || (process.platform === "win32"
       ? join(root, "tests/support/electron-launcher.cmd") : env.CMB_E2E_ELECTRON_BIN),
     args: [...(packaged ? [] : [join(root, "out/main/index.js")]),
       "--disable-gpu", "--proxy-server=http://127.0.0.1:9", "--user-data-dir=" + join(profile, "electron")],
     cwd: root, env, timeout: 60_000
   })
+  app = await launchFixture()
   const page = await app.firstWindow()
   // Keep historical galleries outside the initial transcript viewport on large monitors too.
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
-  if (onlyFileJobs) await verifySentImageHistory(page, profile, bytes)
+  if (onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
   else await verifyAllAttachments(page, bytes)
 } finally {
   try {
@@ -298,7 +304,25 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await api.workspace.set(thread.thread_id, workspacePath)
       return thread.thread_id
     }, { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, workspacePath, title })
-    await verifyFileJobs({ app, page, workspacePath, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
+    if (botMatrixOnly) {
+      await configureTextEndpoint(page, server.address().port)
+      await verifyBotTextDelivery(page, bytes, modelRequests)
+      await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
+      return
+    }
+    if (botInlineOnly) return await verifyBotJobs({ page, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
+    if (!matrixOnly) await verifyInlineAttachment({ page, threadId, title, png: bytes, requests: modelRequests,
+      reopen: inlineOnly ? async () => {
+        const initial = await app.evaluate(() => process.pid)
+        await app.close()
+        app = await launchFixture()
+        const next = await app.firstWindow()
+        assert.notEqual(await app.evaluate(() => process.pid), initial)
+        await next.waitForFunction(() => !!window.api?.file?.parseBytes)
+        return next
+      } : undefined })
+    if (inlineOnly) return
+    if (!matrixOnly) await verifyFileJobs({ app, page, workspacePath, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
     if (onlyFileJobs) return
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(title, { exact: true }).first().click()
@@ -604,14 +628,16 @@ async function verifyTypedBotWorkspaceFiles(editor, requests, model, files, ques
     const offset = text.indexOf(head)
     assert.ok(offset > last, `@${path} must occur once, in selection order`)
     assert.equal(offset, text.lastIndexOf(head))
-    const opener = text.lastIndexOf("<attachment ", offset)
-    const end = text.indexOf("\n</attachment>", offset)
-    assert.ok(opener >= 0 && end > offset)
-    assert.match(text.slice(opener, offset), /truncated="true">\nOriginal file retained (?:in your workspace:|at )/)
-    assert.ok(text.slice(offset, end).includes(kept), `@${path} must retain at least 11,000 original characters`)
+    const filename = path.split("/").at(-1)
+    const heading = text.lastIndexOf(filename + "\n", offset)
+    assert.ok(heading > last, `@${path} must own its own excerpt`)
+    assert.match(text.slice(heading + filename.length, offset), /^\nOriginal file retained (?:in your workspace:|at )[^\n]+\.\n\n$/)
+    assert.doesNotMatch(text, /<\/?attachment\b/)
+    const prefix = head.padEnd(11_000, "x") + kept
+    assert.ok(text.startsWith(prefix, offset), `@${path} must retain at least 11,000 original characters`)
     assert.ok(!text.includes(omitted), `@${path} must stay within its excerpt budget`)
-    // Each 12k allocation also pays for the authorized reference to its retained original.
-    const chars = end - offset
+    // Count the original fixture bytes independently of the transport delimiters.
+    const chars = prefix.length + (text.slice(offset + prefix.length).match(/^y*/)?.[0].length ?? 0)
     assert.ok(chars >= 11_000 && chars <= 12_000, `@${path} delivered ${chars} original characters`)
     lengths.push(chars)
     last = offset
@@ -648,7 +674,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   await page.getByRole("button", { name: "获取控制权", exact: true }).click()
   const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
   await dropDeliveryFiles(page, editor, [{ filename: "new.png", bytes: Array.from(png) }])
-  await editor.fill("@budget-mention")
+  await typeWithFiles(page, editor, " @budget-mention", true)
   await chat.getByRole("option", { name: /budget-mention\.docx/ }).click()
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 完全跳过独立图片，省略 1 张图",
     "附件 3 · budget-mention.docx — 完全跳过纯图文档，省略 1 张图"]
@@ -666,6 +692,14 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
     .getByText(/端点已确认/).waitFor({ timeout: 90_000 })
   await verifyTypedBotWorkspaceFiles(editor, requests, "attachment-text", typedWork, "Read the typed work references.")
   console.log("Linked work: the full excerpt, selected workspace document and exact typed workspace file reached HTTP")
+}
+
+async function configureTextEndpoint(page, port) {
+  await page.evaluate(async ({ port }) => {
+    await window.api.models.setCustomConfig({ id: "attachment-text", name: "Attachment text",
+      baseUrl: "http://127.0.0.1:" + port + "/v1", model: "attachment-text", apiKey: "fixture",
+      maxTokens: 64000, maxOutputTokens: 2048, inputModalities: ["text"] })
+  }, { port })
 }
 
 async function verifyBotTextDelivery(page, png, requests) {
@@ -752,7 +786,7 @@ async function verifyBotTextDelivery(page, png, requests) {
   await dropDeliveryFiles(page, composer, [{ filename: "private-notes.txt", bytes: Array.from(Buffer.from(privateText)) }])
   await composer.getByRole("listitem").filter({ hasNot: page.getByRole("status") })
     .getByRole("button", { name: "移除附件 private-notes.txt", exact: true }).waitFor()
-  await input.fill(noteQuestion)
+  await typeWithFiles(page, input, noteQuestion)
   await input.press("Enter")
   const publicRow = page.locator('.bot-group-message[data-user="true"]').filter({ hasText: noteQuestion })
   await publicRow.waitFor({ timeout: 30_000 })
@@ -767,7 +801,7 @@ async function verifyBotTextDelivery(page, png, requests) {
     { filename: "direct.png", bytes: Array.from(png) },
     { filename: "report.docx", bytes: Array.from(visualDocx([png], { imageOnly: true })) }
   ])
-  await input.fill("Inspect the selected files.")
+  await typeWithFiles(page, input, "Inspect the selected files.")
   const textLines = ["A2 text：", "附件 1 · report.docx — 仅发送正文和表格，省略 2 张图",
     "附件 2 · direct.png — 完全跳过独立图片，省略 1 张图", "附件 3 · report.docx — 完全跳过纯图文档，省略 1 张图"]
   const visualLines = ["A2 visual：", "附件 1 · report.docx — 发送文档内容和 2 张图",
@@ -788,7 +822,7 @@ async function verifyBotTextDelivery(page, png, requests) {
     { filename: "quota-text.txt", bytes: Array.from(Buffer.from(quotaText.padEnd(25_000, "z"))) }
   ])
   await privateChat.getByRole("button", { name: "移除附件 quota-text.txt" }).waitFor()
-  await privateEditor.fill("@quota-photo")
+  await typeWithFiles(page, privateEditor, " @quota-photo", true)
   await privateChat.getByRole("option", { name: /quota-photo\.png/ }).click()
   await privateChat.getByRole("status").filter({ hasText: "附件 2 · quota-photo.png — 发送独立图片" }).first().waitFor()
   await privateEditor.press("Enter")
@@ -821,7 +855,7 @@ async function verifyNewChatDeliveryReview(page, png, requests) {
       await page.getByRole("option", { name: `将“${privateBot}”添加为新 Bot` }).click()
       await newChat.getByRole("button", { name: "移除 A2 visual", exact: true }).click()
     } else await selectMember("A2 text")
-    await newChat.getByRole("textbox", { name: "新聊天草稿" }).fill(question)
+    await typeWithFiles(page, newChat.getByRole("textbox", { name: "新聊天草稿" }), question)
     await newChat.locator('input[type="file"]').setInputFiles(report)
     await newChat.getByRole("button", { name: "查看附件发送范围" }).click()
   }
@@ -872,11 +906,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   const sheet = Array.from(visualXlsx(png))
   const inline = Array.from(Buffer.from('<img src="data:image/png;base64,' + png.toString("base64") +
     '"><figcaption>A2 caption</figcaption>'))
-  await page.evaluate(async ({ port }) => {
-    await window.api.models.setCustomConfig({ id: "attachment-text", name: "Attachment text",
-      baseUrl: "http://127.0.0.1:" + port + "/v1", model: "attachment-text", apiKey: "fixture",
-      maxTokens: 64000, maxOutputTokens: 2048, inputModalities: ["text"] })
-  }, { port })
+  await configureTextEndpoint(page, port)
   const surfaces = [null, { harnessProjectSession: { projectId: "image-regression", kind: "chat" } },
     { harnessFeature: { projectId: "feature-image-regression", slug: "image-feature", source: "harness" } }]
   for (const [index, surface] of surfaces.entries()) {
@@ -1070,7 +1100,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   for (let attempt = 0; attempt < 600 && !requests.some(r => JSON.stringify(r.messages).includes("verbatim.txt")); attempt++)
     await new Promise(resolve => setTimeout(resolve, 100))
   assert.ok(requests.some(r => r.messages?.filter(m => m.role === "user").at(-1)?.content?.includes(verbatim)))
-  await composer.fill("@mention-plan")
+  await typeWithFiles(page, composer, " @mention-plan", true)
   await chat.getByRole("option", { name: /mention-plan\.docx/ }).click()
   const notice = chat.getByRole("status")
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
@@ -1190,7 +1220,7 @@ async function verifyRejectedComposerRecovery(page, chat, composer, threadId, wo
     r.messages.filter(m => m.role === "user").at(-1).content.includes(question))
   await dropDeliveryFiles(page, composer, [{ filename: "recovery.docx", bytes: Array.from(visualDocx([png])) }])
   await chat.getByRole("status").filter({ hasText: "附件 1 · recovery.docx — 仅发送正文和表格，省略 1 张图" }).first().waitFor()
-  await composer.fill(first)
+  await typeWithFiles(page, composer, first)
   await composer.press("Enter")
   const queue = chat.locator("[data-chat-queued-list]")
   await queue.getByRole("button", { name: "按当前模型重新发送" }).waitFor({ timeout: 90_000 })
@@ -1223,8 +1253,10 @@ async function verifyRejectedComposerRecovery(page, chat, composer, threadId, wo
     const { messages } = await api.threads.getMessagesPage(threadId)
     const thread = await api.threads.get(threadId)
     return Promise.all([first, edited].map(async text => {
-      const entry = messages.find(m => m.role === "user" && typeof m.content === "string" && m.content.includes(text))
-      if (!entry) throw Error("Missing submitted turn " + text)
+      const entry = messages.find(m => m.role === "user" && (typeof m.content === "string" ? m.content.includes(text)
+        : Array.isArray(m.content) && m.content.some(part => part.type === "text" && part.text?.includes(text))))
+      if (!entry) throw Error("Missing submitted turn " + text + "; user rows: " + JSON.stringify(messages.filter(m => m.role === "user")
+        .map(m => ({ id: m.id, status: m.attachmentDeliveryStatus, content: JSON.stringify(m.content)?.slice(0, 160) }))))
       const figures = await api.file.previewMessageFigures({ threadId, workspacePath, messageId: entry.id,
         incarnation: "uuid:" + thread.metadata.cmb_thread_incarnation }, { kind: "manifest" })
       return { id: entry.id, status: entry.attachmentDeliveryStatus, images: figures.map(ref => ref.id) }
@@ -1707,6 +1739,11 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   console.log("Ordinary and work images survived link, unlink, reload and reassociation with cross-thread isolation")
 }
 
+async function typeWithFiles(page, editor, text, atEnd = false) {
+  await editor.press(atEnd ? "Control+End" : "Control+Home")
+  await page.keyboard.insertText(text)
+}
+
 async function submitImage(page, drop, composer, filename, bytes, question, previewName = filename, copies = 1) {
   const dataTransfer = await page.evaluateHandle(({ filename, bytes, copies }) => {
     const data = new DataTransfer()
@@ -1718,7 +1755,7 @@ async function submitImage(page, drop, composer, filename, bytes, question, prev
     await drop.dispatchEvent("drop", { dataTransfer })
     await page.getByRole("button", { name: `预览图片 ${previewName}`, exact: true }).waitFor()
     if (copies > 1) await page.getByRole("button", { name: `预览图片 extra-${copies - 1}-${filename}`, exact: true }).waitFor()
-    await composer.fill(question)
+    await typeWithFiles(page, composer, question)
     await composer.press("Enter")
   } finally {
     await dataTransfer.dispose()
@@ -1735,7 +1772,7 @@ async function submitDocuments(page, drop, composer, files, question) {
     await drop.dispatchEvent("drop", { dataTransfer })
     for (const count of [1, 20])
       await page.getByRole("button", { name: `含 ${count} 张图`, exact: true }).waitFor()
-    await composer.fill(question)
+    await typeWithFiles(page, composer, question)
     // Each job becomes ready independently. Submit after the last file's scope is visible.
     await page.getByRole("status").filter({ hasText: /附件 4 · illustrated-report\.docx .*20 张图/ }).first().waitFor()
     await composer.press("Enter")
@@ -1893,7 +1930,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }
   const sendImage = async (name, question) => {
     await dropFile(name, bytes)
-    await composer.fill(question)
+    await typeWithFiles(page, composer, question)
     await chat.getByRole("status").filter({ hasText: name + " — 发送独立图片" }).first().waitFor()
     await composer.press("Enter")
   }

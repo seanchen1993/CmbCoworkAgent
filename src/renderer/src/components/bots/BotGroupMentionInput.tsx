@@ -23,6 +23,7 @@ import type { BotDefinition, BotMessageMention } from "../../../../shared/bots/c
 import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { groupMentionQuery, type BotGroupMention } from "@/lib/bot-group-mentions"
 import {
+  botEditorParts,
   GroupMentionNode,
   groupEditorContent,
   groupEditorDraft,
@@ -38,8 +39,12 @@ import { BotAvatar } from "./BotAvatar"
 import { BotMentionLabel } from "./BotMentionLabel"
 import { readComposerPaste, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { toast } from "sonner"
+import { loadBotEditorLayout, saveBotEditorLayout } from "@/lib/bot-editor-layout"
+import type { FileAttachment } from "../../../../shared/file-attachment"
 
 export interface BotGroupInputControl {
+  insertAttachments?(ids: string[]): void
+  removeAttachment?(id: string): boolean
   focus(): void
   readonly selectionStart: number
   setSelectionRange(start: number, end: number): void
@@ -71,6 +76,12 @@ const extensions = groupEditorExtensions(
 
 type Mention = BotGroupMention | BotMessageMention
 interface InputProps<M extends Mention> {
+  layoutKey?: string
+  ariaLabel?: string
+  attachments?: FileAttachment[]
+  updateAttachments?(files: FileAttachment[]): void
+  pendingRemoved?(id: string): string | undefined
+  pendingRestored?(id: string, filename: string): void
   text: string
   mentions: M[]
   members: BotDefinition[]
@@ -95,7 +106,7 @@ interface PrivateInputOptions {
 
 /** Same editor and native history in both conversations; no second send or draft store. */
 function BotMentionInput<M extends Mention>({
-  text, mentions, members, placeholder = "发消息，或 @ 提及 Bot…", inputRef,
+  text, mentions, members, layoutKey, ariaLabel, attachments, updateAttachments, pendingRemoved, pendingRestored, placeholder = "发消息，或 @ 提及 Bot…", inputRef,
   onEdit, onLayout, onCancelReply, onPasteFiles, onPasteInputs, onPasteError, privateChat
 }: InputProps<M> & { privateChat?: PrivateInputOptions }) {
   const content = (value: string, selected: M[]) => privateChat
@@ -104,6 +115,10 @@ function BotMentionInput<M extends Mention>({
   const draft = (doc: Parameters<typeof groupEditorDraft>[0]) =>
     (privateChat ? privateEditorDraft(doc) : groupEditorDraft(doc)) as { text: string; mentions: M[] }
   const id = useId()
+  const retained = useRef(new Map<string, FileAttachment | string>())
+  const cut = useRef<{ token: string; until: number; slice: import("@tiptap/pm/model").Slice; ids: string[] } | null>(null)
+  const files = useRef({ attachments, updateAttachments, pendingRemoved, pendingRestored })
+  files.current = { attachments, updateAttachments, pendingRemoved, pendingRestored }
   const [caret, setCaret] = useState(0)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
@@ -116,7 +131,7 @@ function BotMentionInput<M extends Mention>({
   const actions = useRef<{ key(view: EditorView, event: KeyboardEvent): boolean }>({
     key: () => false
   })
-  const [initial] = useState(() => content(text, mentions))
+  const [initial] = useState(() => loadBotEditorLayout(layoutKey, text, mentions)?.doc ?? content(text, mentions))
   const editor = useEditor({
     extensions,
     content: initial,
@@ -126,11 +141,21 @@ function BotMentionInput<M extends Mention>({
       attributes: {
         class: "bot-group-editor",
         role: "textbox",
-        "aria-label": privateChat ? "私聊消息" : "群聊消息",
+        "aria-label": ariaLabel ?? (privateChat ? "私聊消息" : "群聊消息"),
         "aria-multiline": "true"
       },
       handleKeyDown: (view, event) => actions.current.key(view, event),
       handlePaste: (view, event) => {
+        const saved = cut.current
+        if (saved && saved.until >= Date.now() && event.clipboardData?.getData("application/x-cmb-editor-cut") === saved.token) {
+          cut.current = null
+          const live = botEditorParts(view.state.doc.toJSON())
+          if (!live.some(p => p.type === "attachment" && saved.ids.includes(p.attachmentId))) {
+            event.preventDefault()
+            view.dispatch(view.state.tr.replaceSelection(saved.slice).scrollIntoView())
+            return true
+          }
+        }
         const { onPasteInputs, onPasteError } = current.current
         if (!onPasteInputs || !event.clipboardData) return pasteBotEditorFiles(view, event, current.current.onPasteFiles)
         const paste = readComposerPaste(event.clipboardData, event.isTrusted, true)
@@ -146,6 +171,22 @@ function BotMentionInput<M extends Mention>({
         return Boolean(event.dataTransfer?.files.length)
       },
       handleDOMEvents: {
+        cut(view, event) {
+          if (!event.clipboardData || !view.editable || view.state.selection.empty) return false
+          const slice = view.state.selection.content()
+          const ids: string[] = []
+          slice.content.descendants(node => {
+            if (node.type.name === "botAttachment") ids.push(String(node.attrs.attachmentId))
+          })
+          if (!ids.length) return false
+          const token = crypto.randomUUID()
+          event.clipboardData.setData("text/plain", view.serializeForClipboard(slice).text)
+          event.clipboardData.setData("application/x-cmb-editor-cut", token)
+          cut.current = { token, until: Date.now() + 120000, slice, ids }
+          event.preventDefault()
+          view.dispatch(view.state.tr.deleteSelection().scrollIntoView())
+          return true
+        },
         compositionstart: () => {
           setComposing(true)
           return false
@@ -168,10 +209,34 @@ function BotMentionInput<M extends Mention>({
       // selection-only changes need another parent update for file suggestions.
       if (!transaction.docChanged) current.current.privateChat?.onCaret(offset)
     },
-    onUpdate: ({ editor: value }) => {
+    onUpdate: ({ editor: value, transaction }) => {
       setDismissed(null)
       setCaret(groupEditorOffset(value.state.doc, value.state.selection.from))
-      current.current.onEdit(current.current.draft(value.getJSON()))
+      const doc = value.getJSON()
+      const before = botEditorParts(transaction.before.toJSON()).flatMap(p => p.type === "attachment" ? [p.attachmentId] : [])
+      const parts = botEditorParts(doc)
+      const now = parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : [])
+      const binding = files.current
+      const attached = binding.attachments ?? []
+      let next = attached
+      for (const id of before.filter(id => !now.includes(id))) {
+        const file = attached.find(f => f.attachmentId === id)
+        if (file) { retained.current.set(id, file); next = next.filter(f => f !== file) }
+        else {
+          const name = binding.pendingRemoved?.(id)
+          if (name) retained.current.set(id, name)
+        }
+      }
+      for (const id of now.filter(id => !before.includes(id))) {
+        const old = retained.current.get(id)
+        if (typeof old === "string") binding.pendingRestored?.(id, old)
+        else if (old && !next.some(f => f.attachmentId === id)) next = [...next, old]
+      }
+      if (next !== attached) binding.updateAttachments?.(next)
+      const edited = current.current.draft(doc)
+      const error = saveBotEditorLayout(layoutKey, { ...edited, parts, doc, from: value.state.selection.from, to: value.state.selection.to })
+      if (error) (current.current.onPasteError ?? toast.error)(error)
+      current.current.onEdit(edited)
     }
   })
   const query = focused && !composing ? groupMentionQuery(text, caret, mentions) : null
@@ -255,7 +320,27 @@ function BotMentionInput<M extends Mention>({
   }, [selectedIndex, open])
   useEffect(() => {
     if (!editor) return
+    const saved = loadBotEditorLayout(layoutKey, text, mentions)
+    if (saved && Number.isSafeInteger(saved.from) && Number.isSafeInteger(saved.to))
+      editor.commands.setTextSelection({ from: saved.from, to: saved.to })
     const control = {
+      removeAttachment: (id: string) => {
+        let pos: number | undefined
+        editor.state.doc.descendants((node, at) => {
+          if (node.type.name === "botAttachment" && node.attrs.attachmentId === id) pos = at
+        })
+        return pos !== undefined && editor.commands.deleteRange({ from: pos, to: pos + 1 })
+      },
+      insertAttachments: (ids: string[]) => {
+        if (editor.isDestroyed) return
+        const missing = new Set(ids)
+        editor.state.doc.descendants(node => {
+          if (node.type.name === "botAttachment") missing.delete(String(node.attrs.attachmentId))
+        })
+        if (missing.size) editor.commands.insertContent([...missing].map(attachmentId => ({
+          type: "botAttachment", attrs: { attachmentId, label: "附件" }
+        })))
+      },
       focus: () => {
         if (!editor.isDestroyed) editor.commands.focus()
       },
@@ -311,7 +396,9 @@ function BotMentionInput<M extends Mention>({
     )
       return
     // Restored drafts/accepted sends are authoritative; do not echo them as user edits.
-    editor.commands.setContent(content(text, mentions), { emitUpdate: false })
+    const saved = loadBotEditorLayout(layoutKey, text, mentions)
+    editor.commands.setContent(saved?.doc ?? content(text, mentions), { emitUpdate: false })
+    if (saved) editor.commands.setTextSelection({ from: saved.from, to: saved.to })
     setCaret(groupEditorOffset(editor.state.doc, editor.state.selection.from))
     measureLayout.current()
   }, [editor, draftIdentity])

@@ -6,7 +6,8 @@ import { declaredAttachmentClosingStart } from "./user-attachment-display"
 const escXml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 
-export function chatImageMarker(image: Pick<SubmittedChatImage, "filename" | "slot">) {
+export function chatImageMarker(image: Pick<SubmittedChatImage, "filename" | "slot" | "layoutVersion"> & { id?: string }) {
+  if (image.layoutVersion === 2) return `\uFFF9image:${image.id}:${image.slot}\uFFFB`
   return `<attachment filename="${escXml(image.filename)}" media="image" slot="${image.slot}" />`
 }
 

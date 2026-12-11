@@ -15,7 +15,8 @@ import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
-import { assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
+import { assertBotParts, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
+import { botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
   inputAttachmentHash,
@@ -457,7 +458,8 @@ export class BotStore {
     private readonly now = Date.now,
     private readonly readTranscript?: (
       threadId: string,
-      messageIds: string[]
+      messageIds: string[],
+      layoutOnly?: true
     ) => Map<string, string>,
     private readonly readReply?: (threadId: string, messageId: string, desktopWork?: true | "legacy") => BotMessageReply | null,
     private readonly readQuestionResult?: (
@@ -509,7 +511,7 @@ export class BotStore {
       );
       CREATE TABLE IF NOT EXISTS bot_group_attachment_attempts (
         group_id TEXT NOT NULL, message_id TEXT NOT NULL, bot_id TEXT NOT NULL, attempt INTEGER NOT NULL,
-        task_id TEXT NOT NULL UNIQUE, scope_json TEXT NOT NULL, message TEXT NOT NULL,
+        task_id TEXT NOT NULL UNIQUE, scope_json TEXT NOT NULL, parts_json TEXT, message TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending', started INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(group_id,message_id,bot_id,attempt)
       );
@@ -617,6 +619,8 @@ export class BotStore {
         )
       )
         db.run("ALTER TABLE bot_group_messages ADD COLUMN question_json TEXT")
+      if (!this.rows("PRAGMA table_info(bot_group_attachment_attempts)").some(column => column.name === "parts_json"))
+        db.run("ALTER TABLE bot_group_attachment_attempts ADD COLUMN parts_json TEXT")
       // Older maps were created only for messages containing at least one visual attachment.
       if (!this.rows("PRAGMA table_info(bot_group_message_images)").some(column => column.name === "has_images"))
         db.run("ALTER TABLE bot_group_message_images ADD COLUMN has_images INTEGER NOT NULL DEFAULT 1")
@@ -2138,8 +2142,8 @@ export class BotStore {
           this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace)
           const attachments = source
             ? this.forwardedInput(source.taskId, input.inputFileIds, id)
-            : { text: buildAttachmentMessageParts(desktopFiles.map(file => file.attachment!)).attachmentModelBlocks,
-                ids: desktopFiles.map(file => file.id), attachmentDelivery: undefined }
+            : { text: input.attachmentSubmission?.parts ? "" : buildAttachmentMessageParts(desktopFiles.map(file => file.attachment!)).attachmentModelBlocks,
+                ids: desktopFiles.map(file => file.id), attachmentDelivery: undefined, attachmentParts: undefined }
           const assignment = source ? this.workAssignment(this.getTask(source.taskId), goal) : goal + contextText
           const message = assignment + attachments.text
           parseSendBotMessage({ botId: bot.id, requestId: input.operationId, message })
@@ -2157,6 +2161,7 @@ export class BotStore {
                   ...(source.delivery ? { delivery: source.delivery } : {}),
                   dispatch: "create",
                   ...(attachments.attachmentDelivery ? { attachmentDelivery: attachments.attachmentDelivery } : {}),
+                  ...(attachments.attachmentParts ? { attachmentParts: attachments.attachmentParts } : {}),
                   ...(attachments.ids.length ? { inputFileIds: attachments.ids } : {}),
                   sourceMessageIds: this.workSourceMessageIds(this.getTask(source.taskId), ids),
                   sourceContext: { version: 1, references: context, ...(source.namedSkill ? { namedSkill: source.namedSkill } : {}),
@@ -2273,6 +2278,7 @@ export class BotStore {
               ...(source.delivery ? { delivery: source.delivery } : {}),
               dispatch: "follow_up",
               ...(attachments.attachmentDelivery ? { attachmentDelivery: attachments.attachmentDelivery } : {}),
+              ...(attachments.attachmentParts ? { attachmentParts: attachments.attachmentParts } : {}),
               ...(attachments.ids.length ? { inputFileIds: attachments.ids } : {}),
               sourceMessageIds: this.workSourceMessageIds(task),
               sourceContext: { version: 1, references: [], ...(source.namedSkill ? { namedSkill: source.namedSkill } : {}),
@@ -3967,7 +3973,9 @@ export class BotStore {
 
   recordGroupInputAccess(task: BotTask, body: string) {
     const files = this.groupImagesForTask(task)
-    const ids = retainedInputFileIds(files.filter(file => canReadGroupOriginal(task, file)), body, task)
+    const readable = files.filter(file => canReadGroupOriginal(task, file))
+    const ordered = botV2InputIds(task, files, body)
+    const ids = ordered ? readable.filter(f => ordered.includes(f.id)).map(f => f.id) : retainedInputFileIds(readable, body, task)
     this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.allowedInputFileIds',json(?)) WHERE id=?",
       [JSON.stringify(ids), task.id])
   }
@@ -4061,7 +4069,8 @@ export class BotStore {
     const transfers = files.filter(file => file.botId !== botId || file.workId !== workId)
     if (!transfers.length) return transfers
     const exact = input.explicitSkill ? files : transfers
-    if (retainedInputFileIds(exact, input.message).length !== exact.length) throw unavailable()
+    if (input.attachmentSubmission?.parts) assertBotParts(input.attachmentSubmission, files, input.message)
+    else if (retainedInputFileIds(exact, input.message).length !== exact.length) throw unavailable()
     const byWork = new Map<string, { botId: string; ids: string[] }>()
     for (const file of transfers) {
       if (!file.workId) throw unavailable()
@@ -4209,15 +4218,19 @@ export class BotStore {
     // null is the Runtime's internal Goal receipt: clear attachment grants only,
     // without treating its empty sentinel as a rewrite of the user's request.
     const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
-    if (origin.kind === "user" && origin.attachmentSubmission?.excerpts?.length)
-      assertPreparedBotExcerpts(origin.attachmentSubmission, body)
+    if (origin.kind === "user" && origin.attachmentSubmission?.excerpts?.length) {
+      const submission = origin.attachmentSubmission
+      if (!submission.parts) assertPreparedBotExcerpts(submission, body)
+      else if (!body?.includes(compileBotParts(task, submission.parts, files).message.trim()))
+        throw new BotError("CONFLICT", "输入处理改变了冻结的附件摘要，请核对后重新发送")
+    }
     const routing = origin.kind === "user" && origin.attachmentDelivery && selectedMainBotSkill(task)
     const allowedInputFileIds = routing ? files.filter(file => {
       const label = botSkillAttachmentLabel(file), at = body?.indexOf(label) ?? -1
       if (at < 0 || body!.indexOf(label, at + label.length) >= 0)
         throw new BotError("CONFLICT", "技能分派输入处理改变了冻结附件，请核对后重新发送")
       return origin.attachmentDelivery!.mode === "images" || !hasBotInputImages(file)
-    }).map(file => file.id) : retainedInputFileIds(files, body ?? "", task)
+    }).map(file => file.id) : botV2InputIds(task, files, body ?? "") ?? retainedInputFileIds(files, body ?? "", task)
     this.transaction(() => {
       this.db.run("UPDATE bot_tasks SET origin_json=?,work_review_prepared=? WHERE id=?",
         [JSON.stringify({ ...origin, allowedInputFileIds }), body === null ? 0 : 1, taskId])
@@ -4304,11 +4317,17 @@ export class BotStore {
         `SELECT request_id,input_projection${purpose === "reply" ? ",origin_json" : ""} FROM bot_exchange_archive
          WHERE bot_id=? AND thread_id=? AND request_id IN (${placeholders}) AND (input_projection IS NOT NULL${purpose === "reply" ?
            " OR (json_extract(origin_json,'$.kind')='user' AND json_type(origin_json,'$.replyTo')='object')" : ""})${workFilter}`, args)
+      const layoutReplies: string[] = []
+      const noteLayout = (id: string, origin?: BotTaskOrigin) => {
+        if (origin?.kind === "user" ? origin.attachmentSubmission?.parts :
+          (origin?.kind === "group" || origin?.kind === "work") && origin.attachmentParts) layoutReplies.push(id)
+      }
       const unchangedIds = archived.filter(row => row.input_projection === null).map(row => String(row.request_id))
       const unchanged = unchangedIds.length ? this.readTranscript?.(threadId, unchangedIds) : undefined
       for (const row of archived) {
         const content: unknown = row.input_projection === null ? unchanged?.get(String(row.request_id)) : JSON.parse(String(row.input_projection))
         if (content === undefined) continue
+        if (purpose === "reply" && row.origin_json) noteLayout(String(row.request_id), JSON.parse(String(row.origin_json)))
         if (content !== null && typeof content !== "string") throw new BotError("CONFLICT", "历史输入回执无效")
         result.set(String(row.request_id), purpose === "reply" && typeof content === "string" ?
           this.replyInputBody(content, row.origin_json ? JSON.parse(String(row.origin_json)) : undefined) : content)
@@ -4318,10 +4337,18 @@ export class BotStore {
          WHERE bot_id=? AND thread_id=? AND request_id IN (${placeholders})${workFilter}`, args)) {
         let content = this.inputProjection(row, true)
         const origin: BotTaskOrigin | undefined = purpose === "reply" && row.origin_json ? JSON.parse(String(row.origin_json)) : undefined
+        if (purpose === "reply") noteLayout(String(row.request_id), origin)
         if (purpose === "reply" && content === undefined && origin?.kind === "user" && origin.replyTo && typeof row.message === "string")
           content = row.message
         if (content !== undefined) result.set(String(row.request_id), purpose === "reply" && typeof content === "string" ?
           this.replyInputBody(content, origin) : content)
+      }
+      if (purpose === "reply") {
+        // A denied provider receipt still fences quotes. Confirmed V2 turns use the
+        // authored display order instead of quoting internal image slots or file bodies.
+        const admitted = layoutReplies.filter(id => typeof result.get(id) === "string")
+        if (admitted.length) for (const [id, text] of this.readTranscript?.(threadId, admitted, true) ?? [])
+          result.set(id, text)
       }
     }
     return result
@@ -4493,7 +4520,7 @@ export class BotStore {
 
   private forwardedInput(
     taskId: string, ids: readonly string[] = [], workId?: string, pinnedInputs?: ReadonlyMap<string, string>
-  ): { text: string; ids: string[]; attachmentDelivery?: AttachmentDeliveryScope } {
+  ): { text: string; ids: string[]; attachmentDelivery?: AttachmentDeliveryScope; attachmentParts?: import("../../shared/attachment-message-v2").AttachmentPartV2[] } {
     const files = this.workInputFiles(taskId, ids)
     const parent = this.getTask(taskId)
     const router = parent.origin.kind === "user" && selectedMainBotSkill(parent) ? parent.origin : undefined
@@ -4514,6 +4541,20 @@ export class BotStore {
       transferred.set(file.id, attachment)
       return attachment
     })
+    if (router?.attachmentSubmission?.parts) {
+      const attachmentParts: import("../../shared/attachment-message-v2").AttachmentPartV2[] = []
+      for (const part of router.attachmentSubmission.parts) {
+        const transferredId = part.type === "attachment" ? transferred.get(part.attachmentId)?.botInputId : undefined
+        if (transferredId) { attachmentParts.push({ type: "attachment", attachmentId: transferredId }); continue }
+        const text = part.type === "text" ? part.text : compileBotParts(parent, [part],
+          originalFiles.filter(file => file.id === part.attachmentId)).message
+        const last = attachmentParts.at(-1)
+        if (last?.type === "text") last.text += text
+        else attachmentParts.push({ type: "text", text })
+      }
+      const wire = attachmentParts.map(p => p.type === "text" ? p.text : "").join("").trim() || "📎 附件"
+      return { text: "\n\n" + wire, ids: attachments.map(file => file.botInputId!), attachmentDelivery: scope, attachmentParts }
+    }
     const text = originalFiles.map(file => {
       const attachment = transferred.get(file.id)
       return attachment ? buildAttachmentMessageParts([attachment]).attachmentModelBlocks : "\n\n" + textBotFileBlock(file)
@@ -4643,7 +4684,7 @@ export class BotStore {
         origin = { ...origin, attachmentDelivery: scope }
       }
       if (input.attachmentSubmission) {
-        if (origin.kind !== "user" || mockSource || retainedInputFileIds(files, input.message).length !== files.length)
+        if (origin.kind !== "user" || mockSource || (!input.attachmentSubmission.parts && retainedInputFileIds(files, input.message).length !== files.length))
           throw new BotError("INVALID_INPUT", "附件授权与当前请求不一致")
         const planned = this.planBotAttachments(bot, work, files, input.attachmentSubmission.userText,
           input.attachmentSubmission.allowTextOnly, input.attachmentSubmission.excerpts)
@@ -11459,8 +11500,9 @@ export class BotStore {
   private recordGroupAttachmentAttempt(task: BotTask, attempt: number) {
     if (task.origin.kind !== "group" || !task.origin.attachmentDelivery) return
     this.db.run(`INSERT INTO bot_group_attachment_attempts
-      (group_id,message_id,bot_id,attempt,task_id,scope_json,message) VALUES(?,?,?,?,?,?,?)`,
-      [task.origin.groupId, task.origin.messageId, task.botId, attempt, task.id, JSON.stringify(task.origin.attachmentDelivery), task.message])
+      (group_id,message_id,bot_id,attempt,task_id,scope_json,parts_json,message) VALUES(?,?,?,?,?,?,?,?)`,
+      [task.origin.groupId, task.origin.messageId, task.botId, attempt, task.id, JSON.stringify(task.origin.attachmentDelivery),
+        task.origin.attachmentParts ? JSON.stringify(task.origin.attachmentParts) : null, task.message])
   }
 
   retryGroupAttachment(groupId: string, messageId: string, botId: string, attempt: number) {
@@ -11477,7 +11519,8 @@ export class BotStore {
       const scope = JSON.parse(String(last.scope_json))
       const requestId = "group-" + createHash("sha256").update(messageId + botId).digest("hex") + "-" + (attempt + 1)
       const task = this.enqueue({ botId, requestId, message: String(last.message) },
-        { kind: "group", groupId, messageId, groupInputFiles: true, attachmentDelivery: scope })
+        { kind: "group", groupId, messageId, groupInputFiles: true, attachmentDelivery: scope,
+          ...(last.parts_json ? { attachmentParts: JSON.parse(String(last.parts_json)) } : {}) })
       this.recordGroupAttachmentAttempt(task, attempt + 1)
       this.changed()
     })
@@ -11549,7 +11592,7 @@ export class BotStore {
           const blocks = buildAttachmentMessageParts(attachments).attachmentModelBlocks
           const authored = (submission.userText + blocks).trim()
           const fallback = ((submission.userText || attachmentFallbackText(attachments)) + blocks).trim()
-          if (input.text !== authored && input.text !== fallback)
+          if (!submission.parts && input.text !== authored && input.text !== fallback)
             throw new BotError("CONFLICT", "群附件与预检的保留版本不一致，请重新选择")
           const question = groupAttachmentQuestion(submission.userText, input.mentions)
           const actual = recipients.map(id => this.planBotAttachments(this.getBot(id), null, files, question, submission.allowTextOnly))
@@ -11562,9 +11605,13 @@ export class BotStore {
           throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
         if (files.reduce((total, file) => total + file.file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
           throw new BotError("INVALID_INPUT", "附件原始大小合计超过 32 MiB")
-        if (retainedInputFileIds(files, input.text).length !== files.length)
+        if (submission?.parts) {
+          assertBotParts(submission, files, input.text)
+          visibleText = submission.parts.map(p => p.type === "text" ? p.text : `📎 ${files.find(f => f.id === p.attachmentId)!.file.filename}`).join("")
+        }
+        else if (retainedInputFileIds(files, input.text).length !== files.length)
           throw new BotError("INVALID_INPUT", "群图片与提交的附件不一致，请重新选择")
-        for (const file of files) {
+        if (!submission?.parts) for (const file of files) {
           const block = buildAttachmentMessageParts([file.attachment!]).attachmentModelBlocks.trim()
           visibleText = visibleText.replace(block, () => `📎 ${file.file.filename}`)
         }
@@ -11672,7 +11719,8 @@ export class BotStore {
           replyNotification
             ? { kind: "discussion", groupId: group.id, messageId: input.requestId, round: 1 }
             : { kind: "group", groupId: group.id, messageId: input.requestId,
-                ...(images ? { groupInputFiles: true } : {}), attachmentDelivery: scopes.get(botId) }
+                ...(images ? { groupInputFiles: true } : {}), attachmentDelivery: scopes.get(botId),
+                ...(input.attachmentSubmission?.parts ? { attachmentParts: input.attachmentSubmission.parts } : {}) }
         )
         this.recordGroupAttachmentAttempt(task, 1)
         initialTaskIds.push(task.id)

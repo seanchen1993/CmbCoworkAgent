@@ -28,6 +28,19 @@ describe("shared image selection for estimates and requests", () => {
       .mockResolvedValue({ type: "image_url", image_url: { url: "data:image/webp;base64,AA==" } })
   })
 
+  it("sends ordered V2 text/pixels and replays only its recorded slots as text", async () => {
+    const visual = { ...ref, layoutVersion: 2 as const }
+    mocks.receipt.mockReturnValue({ images: [visual] })
+    const literal = chatImageMarker(ref)
+    const human = new HumanMessage({ id: "current", content: literal + chatImageMarker(visual) + "后" })
+    const sent = await materializeChatImages("thread", [human], { source: "desktop", messageId: "current" })
+    expect(sent[0].content).toEqual([{ type: "text", text: literal },
+      { type: "image_url", image_url: { url: "data:image/webp;base64,AA==" } }, { type: "text", text: "后" }])
+    expect(textOnlyHistory("thread", [human])[0].content).toBe(literal + "chart.png（历史图片未随本次请求发送）后")
+    await expect(materializeChatImages("thread", [new HumanMessage({ id: "current",
+      content: human.text + chatImageMarker(visual) })], { source: "desktop", messageId: "current" })).rejects.toThrow("已改变")
+  })
+
   it("estimates the same model-selected pictures that are sent, without reading pixels", async () => {
     const messages = Array.from({ length: 40 }, (_, index) => turn(String(index)))
     const before = JSON.stringify(messages)

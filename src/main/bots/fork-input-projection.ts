@@ -1,4 +1,6 @@
 import { getDb, getThreadCore, getThreadMessageIdentityContext } from "../db"
+import { normalizeMessageContent } from "../../shared/thread-message-content"
+import { attachmentDisplayBlock, attachmentDisplayText } from "../../shared/user-attachment-display"
 import type { Message } from "../types"
 import { getMessageProviderOccurrenceIdentity, getMessageProviderSourceId } from "../../shared/message-role-collision"
 import { botHistoricalMessageReader } from "./history-input-projection"
@@ -6,6 +8,19 @@ import { isBotThreadMessageId, projectBotReplyInput, verifiedBotMessageReply, ty
 
 type Identity = Pick<Message, "id" | "role" | "provider_source_id" | "provider_occurrence">
 type ReplyOrigin = NonNullable<BotHistoryInputOrigin["replyTo"]>
+
+/** The transcript row stores display text. Reuse the model-only column for an admitted, pixel-free desktop turn. */
+export function persistPlainAttachmentInput(threadId: string, messageId: string, visible: string, prepared: string) {
+  const db = getDb()
+  const stored = attachmentDisplayText(normalizeMessageContent([attachmentDisplayBlock(visible)]))
+  if (stored === undefined) throw new Error("附件历史展示无效")
+  db.run(`UPDATE thread_messages SET bot_input_projection=?
+    WHERE thread_id=? AND message_id=? AND role='user'
+    AND json_extract(content_json,'$[0].attachmentLayoutVersion')=2
+    AND json_extract(content_json,'$[0].text')=?
+    AND (bot_input_projection IS NULL OR bot_input_projection=?)`, [prepared, threadId, messageId, stored, prepared])
+  if (db.getRowsModified() !== 1) throw new Error("附件历史展示已改变，请检查原消息")
+}
 
 /** Model-only metadata; the ordinary transcript and renderer write protocol do not expose it. */
 export function readForkInputProjections(threadId: string, ids: readonly string[]): Map<string, string | null> {
@@ -100,7 +115,9 @@ export function copyForkInputProjections(input: {
     const text = typeof admitted === "string" ? projectBotReplyInput(admitted, reply) : null
     // Bound this sparse private column even when a Hook returns an unusually large
     // string. Omit such model excerpts instead of falling back to unapproved raw text.
-    const value = typeof text === "string" && Buffer.byteLength(text, "utf8") <= 64 * 1024 ? text : ""
+    // A validated desktop input is already durable and can contain 24,000 multi-byte document characters.
+    const alreadyStored = inherited.has(message.id) && inherited.get(message.id) === text
+    const value = typeof text === "string" && (alreadyStored || Buffer.byteLength(text, "utf8") <= 64 * 1024) ? text : ""
     const display = typeof message.content === "string" && verifiedBotMessageReply(message.content, reply) && reply
       ? JSON.stringify({ id: reply.id, ordinal: reply.ordinal, role: reply.role }) : null
     if (value === message.content && admitted !== null && !display) continue

@@ -408,10 +408,13 @@ export interface QueuedMessage {
   attachmentModelBlocks?: string
   /** Main-issued Bot attachment receipts; kept separately from user-editable text. */
   botInputFileIds?: string[]
+  botAttachmentLabels?: Record<string, string>
   attachmentConsent?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   attachmentInputs?: import("../../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
   botAttachmentSubmission?: import("../../shared/bots/contracts").SendBotMessageInput["attachmentSubmission"]
   attachmentDisplayPrefix?: string
+  /** Side-conversation references surround the compiled body and do not count as authored input. */
+  attachmentSideReferences?: { text: string }[]
   skillBlock?: string
   skillName?: string
   skillDescription?: string

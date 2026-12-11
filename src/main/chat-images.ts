@@ -316,6 +316,7 @@ export async function approveChatImages(threadId: string, initial: string, prepa
       validId.test(image.parentAttachmentId) && Number.isInteger(image.figureIndex) &&
       image.figureIndex! >= 0 && image.figureIndex! < MAX_CHAT_IMAGE_REFERENCES
     approved.push({ id: image.id, slot: image.slot, filename: image.filename, group,
+      ...(image.layoutVersion === 2 ? { layoutVersion: 2 } : {}),
       ...(hasParent ? { parentAttachmentId: image.parentAttachmentId, figureIndex: image.figureIndex } : {}) })
   }
   return approved
@@ -682,7 +683,9 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
     delivery.modelId, delivery.capability, delivery.omittedImages, request.attachmentInputs?.userText,
     request.attachmentInputs?.allowTextOnly, request.attachmentInputs?.files.map(file => [file.filename, file.filePath,
       file.mimeType, file.size, file.truncated, file.content, file.sourceSeal, file.textSource?.firstAuthorOffset]),
-    chatImages.map(ref => [ref.group, ref.parentAttachmentId, ref.figureIndex])])
+    chatImages.map(ref => [ref.group, ref.parentAttachmentId, ref.figureIndex]),
+    ...(request.attachmentInputs?.partsV2 ? [request.attachmentInputs.partsV2,
+      request.attachmentInputs.files.map(file => file.attachmentId)] : [])])
     : "v3:" + submissionDigest(scoped)
   if (stored) {
     if (stored.scope && !matchesSubmissionScope(stored.scope, sourceScope))
@@ -758,8 +761,8 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
         throw new Error("已确认的图片范围不完整，请编辑后重新发送")
       for (const image of delivery ? chatImages : images) assertImageInputOwner(threadId, image.id, userMessageId)
       const receipt: ChatImageReceipt = { submissionId: userMessageId, preparedText, images,
-        ...(delivery ? { previewImages: chatImages.map(({ id, filename, slot, group, parentAttachmentId, figureIndex }) =>
-          ({ id, filename, slot, group, parentAttachmentId, figureIndex })), attachmentDelivery: delivery } : {}) }
+        ...(delivery ? { previewImages: chatImages.map(({ id, filename, slot, group, parentAttachmentId, figureIndex, layoutVersion }) =>
+          ({ id, filename, slot, group, parentAttachmentId, figureIndex, ...(layoutVersion === 2 ? { layoutVersion } : {}) })), attachmentDelivery: delivery } : {}) }
       db.run("SAVEPOINT accept_chat_image_submission")
       try {
         transition("accepted", receipt)

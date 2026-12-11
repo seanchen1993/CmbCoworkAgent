@@ -129,6 +129,31 @@ describe("document visuals", () => {
   const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJXcAAAAASUVORK5CYII=", "base64")
   const buffer = (value: Buffer) => Uint8Array.from(value).buffer
 
+  it("binds only emitted image events, including after HTML normalization and truncation", async () => {
+    const tag = `<img src="data:image/png;base64,${image.toString("base64")}">`
+    const source = `<p>【图 1】</p><p>${tag}右侧</p>`
+    const parsed = await parseFileBytes("literal.html", bytes(source), undefined, true)
+    const start = parsed.content.lastIndexOf("【图 1】")
+    expect(start).toBeGreaterThan(0)
+    expect(parsed.figureAnchors).toEqual([{ index: 0, start, end: start + "【图 1】".length }])
+    const short = await parseFileBytes("literal.html", bytes(source), 5, true)
+    expect(short.figureAnchors).toEqual([])
+    expect(short.visualNotice).toContain("截断")
+  })
+
+  it("locates spreadsheet pictures between their source row and the next row", async () => {
+    const archive = new AdmZip(visualXlsx(image))
+    const worksheet = "xl/worksheets/sheet1.xml"
+    const drawing = "xl/drawings/drawing1.xml"
+    archive.updateFile(worksheet, Buffer.from(archive.readAsText(worksheet)
+      .replace(/<dimension ref="[^"]+"/, '<dimension ref="A1:B2"')
+      .replace("</sheetData>", '<row r="2"><c r="A2"><v>39277</v></c></row></sheetData>')))
+    archive.updateFile(drawing, Buffer.from(archive.readAsText(drawing).replace("<xdr:row>4", "<xdr:row>0")))
+    const parsed = await parseFileBytes("rows.xlsx", buffer(archive.toBuffer()), undefined, true)
+    expect(parsed.content).toMatch(/147[\s\S]*C1 附近 【图 1】[\s\S]*39277/)
+    expect(parsed.figureAnchors?.map(a => parsed.content.slice(a.start, a.end))).toEqual(["【图 1】"])
+  })
+
   it("counts only retained author content when an endpoint cannot see document images", async () => {
     const { hasAuthoredAttachmentText, planAttachmentDelivery, compileTextAttachmentParts } =
       await import("../shared/attachment-delivery")

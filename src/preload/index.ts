@@ -714,7 +714,8 @@ const api = {
           coordinatorInternalNotification,
           userMessageId,
           chatImages,
-          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : {}),
+          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : attachmentInputs?.partsV2
+            ? { attachmentPresentationV2: attachmentInputs } : {}),
           ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {})
         })
       }

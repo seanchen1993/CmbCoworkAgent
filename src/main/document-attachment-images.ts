@@ -35,7 +35,8 @@ export class DocumentImages {
   candidates = 0
 
   constructor(private readonly selected?: ReadonlyMap<number, number>,
-    private readonly checkCancelled?: () => void) {}
+    private readonly checkCancelled?: () => void,
+    private readonly figureLabel = (index: number) => `【图 ${index + 1}】`) {}
 
   omit(reason: string) {
     this.omissions.add(reason)
@@ -64,7 +65,7 @@ export class DocumentImages {
     this.count++
     this.totalBytes += bytes.length
     this.images.push({ index, sourceIndex, extension, bytes: Uint8Array.from(bytes).buffer })
-    return "【图 " + (index + 1) + "】"
+    return this.figureLabel(index)
   }
 
   add(mime: string, load: () => Buffer): string {
@@ -151,7 +152,10 @@ export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
         if (anchor.nodeType !== 1) continue
         const element = anchor as Element
         const from = elements(element, "from")[0]
-        const coordinate = (name: string) => Number(from && elements(from, name)[0]?.textContent)
+        const coordinate = (name: string) => {
+          const value = from && elements(from, name)[0]?.textContent?.trim()
+          return value && /^\d+$/.test(value) ? Number(value) : NaN
+        }
         const row = coordinate("row"), col = coordinate("col")
         const position = Number.isInteger(row) && row >= 0 && row < 1048576 &&
           Number.isInteger(col) && col >= 0 && col < 16384

@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { openNativeSqliteDatabase, NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import { attachmentDisplayText } from "../../shared/attachment-message-v2"
 import { BotTelemetryReporter } from "./telemetry-reporter"
 import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
@@ -164,11 +165,13 @@ export function getLocalBotHost(): LocalBotHost {
     const store = new BotStore(
         database,
         Date.now,
-        (threadId, ids) => {
+        (threadId, ids, layoutOnly) => {
           const messages = new Map<string, string>()
-          for (const message of getThreadMessagesByIds(threadId, ids))
-            if (message.role === "user" && typeof message.content === "string")
-              messages.set(message.id, message.content)
+          for (const message of getThreadMessagesByIds(threadId, ids)) {
+            if (message.role !== "user") continue
+            const text = layoutOnly ? attachmentDisplayText(message.content) : message.content
+            if (typeof text === "string") messages.set(message.id, text)
+          }
           return messages
         },
         (threadId, messageId, desktopWork) => {

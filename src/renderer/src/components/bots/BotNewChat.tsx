@@ -1,7 +1,8 @@
 import { ArrowUp, Loader2, Plus, X } from "lucide-react"
 import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
-import { addNewChatPaste, isNewChatVisualFile, type EditNewChatFiles, type NewChatFile, type BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
+import { addNewChatPaste, isNewChatVisualFile, labelId, replaceNewChatFile, type EditNewChatFiles, type NewChatFile, type BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
+import { BotPrivateMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import { readComposerPaste } from "@/lib/composer-file-jobs"
 import { BotChatRecipientPicker } from "./BotChatRecipientPicker"
 import { BotAvatar } from "./BotAvatar"
@@ -11,6 +12,7 @@ import { botChatRecipientKey, type BotChatRecipient } from "@/lib/bot-chat-recip
 export function BotNewChat({
   bots,
   groups,
+  hostId = "local",
   recipients,
   draft,
   files,
@@ -26,6 +28,7 @@ export function BotNewChat({
   onSend,
   onClose
 }: {
+  hostId?: string
   bots: BotDefinition[]
   groups: BotGroup[]
   recipients: BotChatRecipient[]
@@ -45,6 +48,19 @@ export function BotNewChat({
 }) {
   useSyncExternalStore(transfer.subscribe, transfer.snapshot)
   const picker = useRef<HTMLInputElement>(null)
+  const rich = hostId === "local" && typeof window.api?.file?.reserveJobs === "function"
+  const editor = useRef<BotGroupInputControl>(null)
+  const previous = useRef(files)
+  const shelved = useRef(new Map<string, NewChatFile>())
+  useLayoutEffect(() => {
+    if (!rich || !editor.current) return
+    const old = new Set(previous.current.map(labelId))
+    const now = new Set(files.map(labelId))
+    for (const id of old) if (!now.has(id)) editor.current.removeAttachment?.(id)
+    const added = [...now].filter(id => !old.has(id))
+    if (added.length) editor.current.insertAttachments?.(added)
+    previous.current = files
+  }, [files, rich])
   const replaceFile = useRef<NewChatFile | null>(null)
   const edit = useRef(onFiles)
   useLayoutEffect(() => { edit.current = onFiles }, [onFiles])
@@ -52,7 +68,7 @@ export function BotNewChat({
     transfer.close()
     const expired = (file: NewChatFile) => "kind" in file && file.kind !== "reselect" && !transfer.isAccepting(file)
     edit.current(current => current.some(expired) ? current.map(file => expired(file) ?
-      { kind: "reselect", name: file.name, size: file.size } : file) : current)
+      replaceNewChatFile(file, { kind: "reselect", name: file.name, size: file.size }) : file) : current)
   }, [transfer])
   const processing = files.some(file => ["waiting", "reading"].includes(transfer.state(file)?.phase ?? ""))
   const blocked = transfer.blocked(files)
@@ -195,7 +211,7 @@ export function BotNewChat({
             const replace = replaceFile.current
             replaceFile.current = null
             if (!busy && selected.length) onFiles(current => replace === null ? [...current, ...selected] :
-              current.map(item => item === replace ? selected[0] : item))
+              current.map(item => item === replace ? replaceNewChatFile(item, selected[0]) : item))
           }}
         />
         <button
@@ -206,7 +222,31 @@ export function BotNewChat({
         >
           <Plus size={20} />
         </button>
-        <textarea
+        {rich ? <BotPrivateMentionInput
+          key={hostId} layoutKey={"new:" + hostId} ariaLabel="新聊天草稿"
+          text={draft} mentions={[]} members={[]} inputRef={editor}
+          placeholder={recipients.length ? `发消息给 ${recipients.map(nameOf).join("和")}…` : "发消息给 Bot…"}
+          onEdit={({ text }) => { if (text !== draft) onDraft(text) }}
+          pendingRemoved={id => {
+            const file = files.find(f => labelId(f) === id)
+            if (!file) return
+            shelved.current.set(id, file)
+            onFiles(current => current.filter(f => f !== file))
+            return file.name
+          }}
+          pendingRestored={id => {
+            const file = shelved.current.get(id)
+            if (file) onFiles(current => current.includes(file) ? current : [...current, file])
+          }}
+          onCancelReply={() => false} onPasteFiles={added => onFiles(current => [...current, ...added])}
+          onPasteError={onFileError} onPasteInputs={inputs => { void addNewChatPaste(Promise.resolve(inputs), onFiles) }}
+          privateChat={{ groups: [], files: [], disabled: busy && !processing, onSelectFile: () => {}, onCaret: () => {},
+            onKeyDown: event => {
+              if (event.key !== "Enter" || event.shiftKey) return
+              event.preventDefault()
+              if (!busy && !blocked && recipients.length && (draft.trim() || files.length)) primaryAction()
+            } }}
+        /> : <textarea
           aria-label="新聊天草稿"
           placeholder={
             recipients.length ? `发消息给 ${recipients.map(nameOf).join("和")}…` : "发消息给 Bot…"
@@ -240,7 +280,7 @@ export function BotNewChat({
             if (!busy && !blocked && recipients.length && (draft.trim() || files.length)) primaryAction()
           }}
           rows={1}
-        />
+        />}
         <button
           type="button"
           className={reviewAttachments

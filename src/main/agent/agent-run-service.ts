@@ -240,6 +240,8 @@ export interface AgentRunExecutionContext {
     extraSystemPrompt?: string
   } | undefined
   botAttachmentInput?: boolean
+  /** Visible order resolved from the Bot host’s authorized originals for this turn. */
+  botAttachmentPresentation?: string
   botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onBotAttachmentDeliveryConfirmed?: () => void
   onBotAttachmentDeliveryAttempt?: () => void

@@ -75,7 +75,9 @@ function mentionEditorDraft(doc: JSONContent): { text: string; mentions: (BotGro
   const mentions: (BotGroupMention | BotMessageMention)[] = []
   const visit = (node: JSONContent) => {
     if (node.type === "text") text += node.text ?? ""
+    else if (node.type === "botAttachment") return
     else if (node.type === "hardBreak") text += "\n"
+    else if (node.type === "pastedText") text += String(node.attrs?.text ?? "")
     else if (node.type === "groupMention" && typeof node.attrs?.label === "string") {
       const { label, botId } = node.attrs
       const start = text.length
@@ -95,8 +97,29 @@ function mentionEditorDraft(doc: JSONContent): { text: string; mentions: (BotGro
 
 export function groupEditorOffset(doc: EditorNode, position: number): number {
   return doc.textBetween(0, position, "\n", (node) =>
-    node.type.name === "groupMention" ? `@${node.attrs.label}` : "\n"
+    node.type.name === "groupMention" ? `@${node.attrs.label}` : node.type.name === "botAttachment" ? "" :
+      node.type.name === "pastedText" ? String(node.attrs.text) : "\n"
   ).length
+}
+
+/** Renderer state contains local selection IDs only. IPC receives immutable Bot receipt IDs. */
+export function botEditorParts(doc: JSONContent): import("../../../shared/attachment-message-v2").AttachmentPartV2[] {
+  const parts: import("../../../shared/attachment-message-v2").AttachmentPartV2[] = []
+  const append = (text: string) => {
+    const last = parts.at(-1)
+    if (last?.type === "text") last.text += text
+    else if (text) parts.push({ type: "text", text })
+  }
+  const visit = (node: JSONContent) => {
+    if (node.type === "botAttachment") parts.push({ type: "attachment", attachmentId: String(node.attrs?.attachmentId) })
+    else if (node.type === "groupMention") append("@" + node.attrs?.label)
+    else if (node.type === "pastedText") append(String(node.attrs?.text ?? ""))
+    else if (node.type === "hardBreak") append("\n")
+    else if (node.type === "text") append(node.text ?? "")
+    else node.content?.forEach(visit)
+  }
+  doc.content?.forEach((node, index) => { if (index) append("\n"); visit(node) })
+  return parts
 }
 
 /** Convert the plain draft cursor into a PM position without placing it inside an atom. */
@@ -113,7 +136,8 @@ export function groupEditorPosition(doc: EditorNode, offset: number): number {
     }
     if (!node.isInline) return true
     const length = node.isText ? node.text!.length
-      : node.type.name === "groupMention" ? `@${node.attrs.label}`.length : 1
+      : node.type.name === "groupMention" ? `@${node.attrs.label}`.length
+        : node.type.name === "pastedText" ? String(node.attrs.text).length : node.type.name === "botAttachment" ? 0 : 1
     end = pos + node.nodeSize
     if (target <= plain + length)
       result = node.isText ? pos + Math.max(0, target - plain) : target <= plain ? pos : end
@@ -246,12 +270,48 @@ const GroupEditorMotion = Extension.create({
   addProseMirrorPlugins: () => [groupEditorMotionPlugin()]
 })
 
+const BotAttachmentNode = Node.create({
+  name: "botAttachment", group: "inline", inline: true, atom: true, selectable: true,
+  addAttributes: () => ({ attachmentId: { default: "" }, label: { default: "附件" }, ordinal: { default: 1 } }),
+  parseHTML: () => [],
+  renderText: ({ node }) => `[附件 ${node.attrs.ordinal}]`,
+  renderHTML: ({ node }) => ["span", { class: "bot-composer-mention", "data-bot-attachment": "", contenteditable: "false" }, `[附件 ${node.attrs.ordinal}]`],
+  addProseMirrorPlugins: () => [new Plugin({
+    appendTransaction(transactions, _previous, state) {
+      if (!transactions.some(transaction => transaction.docChanged)) return null
+      const update = state.tr
+      let ordinal = 0
+      state.doc.descendants((node, position) => {
+        if (node.type.name === "botAttachment" && ++ordinal !== node.attrs.ordinal)
+          update.setNodeMarkup(position, undefined, { ...node.attrs, ordinal })
+      })
+      return update.docChanged ? update.setMeta("addToHistory", false) : null
+    }
+  })]
+})
+
+const PastedTextNode = Node.create({
+  name: "pastedText", group: "inline", inline: true, atom: true,
+  addAttributes: () => ({ text: { default: "" } }),
+  parseHTML: () => [],
+  renderText: ({ node }) => String(node.attrs.text),
+  renderHTML: ({ node }) => ["details", { class: "bot-pasted-text", contenteditable: "false" },
+    ["summary", {}, `粘贴的文本（${String(node.attrs.text).length} 字）`], ["pre", {}, String(node.attrs.text)]]
+})
+
 export function groupEditorClipboardPlugin() {
   return new Plugin({
     props: {
       clipboardTextParser(text, context) {
         // PM's default parser collapses consecutive newlines. Keep the prompt's
         // exact paragraphs, then use native paste selection/history semantics.
+        const normalized = text.replace(/\r\n?/g, "\n")
+        if (normalized.length >= 1000 && context.doc.type.schema.nodes.pastedText) {
+          const atom = context.doc.type.schema.nodeFromJSON({ type: "doc", content: [
+            { type: "paragraph", content: [{ type: "pastedText", attrs: { text: normalized } }] }
+          ] })
+          return Slice.maxOpen(atom.content)
+        }
         const doc = context.doc.type.schema.nodeFromJSON(
           groupEditorContent(text.replace(/\r\n?/g, "\n"), [])
         )
@@ -273,6 +333,8 @@ export function groupEditorExtensions(mention = GroupMentionNode) {
     Paragraph,
     Text,
     HardBreak,
+    BotAttachmentNode,
+    PastedTextNode,
     UndoRedo.configure({ newGroupDelay: 100 }),
     GroupEditorMotion,
     GroupEditorClipboard,

@@ -42,6 +42,10 @@ export const botDraftContentSchema = z.object({
     .array(
       z.object({
         filename: z.string().max(512),
+        attachmentId: z.string().uuid().optional(),
+        figureAnchors: z.array(z.object({ index: z.number().int().nonnegative(), start: z.number().int().nonnegative(),
+          end: z.number().int().nonnegative() })).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
+        embeddedImageSources: z.array(z.number().int().nonnegative()).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
         draftJobId: z.string().uuid().optional(),
         draftJobAttempt: z.number().int().positive().optional(),
         draftWorkspaceJob: z.string().max(32_768).optional(),

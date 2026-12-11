@@ -40,6 +40,50 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("quotes the visible V2 order only after the underlying private delivery is confirmed", async () => {
+    const f = fixture()
+    try {
+      const file = f.store.retainInputFile(f.a.id, report,
+        join(tmpdir(), ".bot-deliveries", "a".repeat(64), "report.docx"))
+      const ids = [file.botInputId!]
+      const recipients = f.store.preflightAttachments({ botId: f.a.id, inputIds: ids, userText: "前后" })
+      const parts = [{ type: "text" as const, text: "前" }, { type: "attachment" as const, attachmentId: ids[0] },
+        { type: "text" as const, text: "后" }]
+      const task = f.store.enqueue({ botId: f.a.id, requestId: "ordered-quote", inputFileIds: ids,
+        message: "前后", attachmentSubmission: { userText: "前后", recipients, parts } })
+      const readDisplay = vi.fn(() => new Map([[task.requestId, "前📎 report.docx后"]]))
+      const reader = new BotStore(f.db, Date.now, readDisplay)
+      const read = (purpose?: "reply") =>
+        reader.inputProjections(f.a.id, task.threadId, [task.requestId], undefined, purpose).get(task.requestId)
+      expect(read("reply")).toBeNull()
+      expect(readDisplay).not.toHaveBeenCalled()
+      f.store.transition(task.id, "running")
+      const { compileBotParts } = await import("./input-images")
+      const prepared = compileBotParts(task, parts, f.store.inputFiles(f.a.id, ids)).message.trim()
+      f.store.recordPreparedInput(task.id, prepared)
+      f.store.attachmentTransportEvent(task.id, "attempt")
+      f.store.attachmentTransportEvent(task.id, "confirmed")
+      expect(read()).toBe(prepared)
+      expect(read("reply")).toBe("前📎 report.docx后")
+    } finally { f.db.close() }
+  })
+
+  it("binds V2 group positions to original receipts while preserving independent recipient scopes", () => {
+    const f = fixture()
+    try {
+      const parts = [{ type: "text" as const, text: "前" },
+        { type: "attachment" as const, attachmentId: f.file.botInputId! },
+        { type: "text" as const, text: "后" }]
+      const request = { ...f.request, text: "前后", attachmentSubmission: {
+        ...f.request.attachmentSubmission, userText: "前后", parts
+      } }
+      expect(f.store.sendGroup(request)).toBe(true)
+      expect(f.store.sendGroup(request)).toBe(false)
+      expect(() => f.store.sendGroup({ ...request, attachmentSubmission: {
+        ...request.attachmentSubmission, parts: [parts[1], parts[0], parts[2]]
+      } })).toThrow()
+    } finally { f.db.close() }
+  })
   it.each(["private", "group"])("measures a pre-existing %s draft before its first text-only receipt", async surface => {
     const f = fixture()
     const endpoint = f.store.attachmentEndpoint

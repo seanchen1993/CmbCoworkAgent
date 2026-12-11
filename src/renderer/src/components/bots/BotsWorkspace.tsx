@@ -82,6 +82,7 @@ import {
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
+import { botSubmissionParts, transferBotEditorLayout } from "@/lib/bot-editor-layout"
 import { BotStorefrontIcon } from "./BotStorefrontIcon"
 import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../shared/bots/contracts"
 import type {
@@ -1187,6 +1188,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       sourceText: text, previousText: current?.text ?? "", stagedText: staged.text,
       ...(replacePrepared && current?.attachments.length ? { replaced: current.attachments } : {})
     })
+    transferBotEditorLayout("new:" + client.hostId, key, text, replacePrepared ? "" : current?.text ?? "", staged.text, attachments,
+      replacePrepared ? [] : current?.attachments ?? [])
     useBotGroupDrafts.getState().edit(key, staged)
     const storageError = useBotGroupDrafts.getState().drafts[key]?.storageError
     try {
@@ -1389,7 +1392,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             BOT_REQUEST_RECEIPT_LIMIT
           )
             throw new Error("待发送消息过多，请先处理已有消息。")
-          const delivery = attachments.some(attachmentVisualCount)
+          const parts = client.preflightAttachments ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
+          const delivery = parts || attachments.some(attachmentVisualCount)
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
                 botId: bot.id, inputIds: attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
                 userText: text.trim(), allowTextOnly
@@ -1399,7 +1403,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const handoff = newChatTransfer.current.beginHandoff(selectedFiles, { sourceText: text }, bot.threadId, id)
           let draft: ReturnType<typeof queueBotChatDraft>
           try {
-            draft = queueBotChatDraft(actions, text, attachments, delivery ? { userText: text.trim(), ...delivery } : undefined, id)
+            draft = queueBotChatDraft(actions, parts && !text.trim() ? "📎 附件" : text, attachments,
+              delivery ? { userText: text.trim(), ...(parts ? { parts } : {}), ...delivery } : undefined, id)
             await newChatTransfer.current.accept(handoff)
           } catch (cause) {
             if (handoff && cause instanceof NewChatHandoffPendingError) { setColdHandoff(handoff); throw cause }
@@ -1429,6 +1434,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const handoff = newChatTransfer.current.beginHandoff(selectedFiles, {
             sourceText: text, previousText: draftInput, stagedText: staged.text
           }, bot.threadId)
+          transferBotEditorLayout("new:" + client.hostId, "private:" + bot.threadId, text, draftInput, staged.text,
+            attachments, draftAttachments)
           if (text.trim()) actions.setDraftInput(staged.text)
           if (attachments.length) actions.setDraftAttachments(staged.attachments)
           const saveError = saveBotConversationDraft(
@@ -2517,6 +2524,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             </div>
           ) : newChat ? (
             <BotNewChat
+              hostId={client.hostId}
               bots={snapshot?.bots ?? []}
               groups={snapshot?.groups ?? []}
               recipients={newChatRecipients}

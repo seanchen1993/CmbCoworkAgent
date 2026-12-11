@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto"
+import { compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
+import { taskInputAttachment } from "./input-files"
+import { excerptFile } from "../../shared/bots/attachment-excerpts"
+import { withoutOriginalReference } from "./attachment-delivery"
 import type { BotTask } from "../../shared/bots/contracts"
 import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
 export { botImageMime, hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
@@ -21,6 +25,41 @@ function imageKey(task: BotTask, file: BotInputFile, index: number) {
   return isBotImageInput(file) ? key : JSON.stringify([key, index])
 }
 
+export function botTaskParts(task: Pick<BotTask, "origin">) {
+  const origin = task.origin
+  return origin.kind === "user" ? origin.attachmentSubmission?.parts :
+    origin.kind === "group" || origin.kind === "work" ? origin.attachmentParts : undefined
+}
+
+export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files: readonly BotInputFile[]) {
+  const origin = task.origin
+  const textOnly = (origin.kind === "user" || origin.kind === "work" || origin.kind === "group") &&
+    origin.attachmentDelivery?.mode === "text"
+  const inputs = files.map(file => {
+    const projected = taskInputAttachment(task, file)
+    const attachment = textOnly && hasBotInputImages(file) ? withoutOriginalReference(projected) : projected
+    const refs = Array.from({ length: botInputImageCount(file) }, (_, index) => ({
+      id: chatImageIdForKey(imageKey(task, file, index)), filename: file.file.filename, width: 0, height: 0
+    }))
+    return { ...attachment, attachmentId: file.id, ...(isBotImageInput(file) ? { image: refs[0] } : { embeddedImages: refs }) }
+  })
+  const excerpts = origin.kind === "user" ? origin.attachmentSubmission?.excerpts ?? [] : []
+  const selected = new Set(parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : []))
+  const retained = excerpts.filter(e => selected.has("excerpt-" + e.position))
+  return compileAttachmentMessageV2(parts, [...inputs, ...retained.map(e => ({ ...excerptFile(e), attachmentId: "excerpt-" + e.position }))], textOnly)
+}
+
+export function botV2InputIds(task: BotTask, files: readonly BotInputFile[], body: string) {
+  const parts = botTaskParts(task)
+  if (!parts) return
+  const expected = compileBotParts(task, parts, files).message.trim()
+  const at = expected ? body.indexOf(expected) : -1
+  if (at < 0 || body.indexOf(expected, at + expected.length) >= 0) return []
+  const origin = task.origin
+  const textOnly = (origin.kind === "user" || origin.kind === "work" || origin.kind === "group") && origin.attachmentDelivery?.mode === "text"
+  return files.filter(f => !textOnly || !hasBotInputImages(f)).map(file => file.id)
+}
+
 export function botBoundImageIds(task: BotTask, files: readonly BotInputFile[]) {
   return new Set(files.flatMap(file => Array.from({ length: botInputImageCount(file) },
     (_, index) => chatImageIdForKey(imageKey(task, file, index)))))
@@ -37,8 +76,11 @@ export async function prepareBotInputImages(
   releases?: Set<() => Promise<void>>
 ): Promise<SubmittedChatImage[]> {
   const candidates = authorizedFiles.filter(hasBotInputImages)
-  const accepted = new Set(retainedInputFileIds(candidates, body, task))
-  const files = candidates.filter(file => accepted.has(file.id))
+  const parts = botTaskParts(task)
+  const accepted = new Set(botV2InputIds(task, authorizedFiles, body) ?? retainedInputFileIds(candidates, body, task))
+  const byId = new Map(candidates.map(file => [file.id, file]))
+  const ordered = parts ? parts.flatMap(p => p.type === "attachment" && byId.has(p.attachmentId) ? [byId.get(p.attachmentId)!] : []) : candidates
+  const files = ordered.filter(file => accepted.has(file.id))
   if (files.reduce((sum, file) => sum + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
     throw new Error(`图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
   const budgetError = attachmentSourceBudgetError(files.map(file => file.file))
@@ -79,7 +121,8 @@ export async function prepareBotInputImages(
           { deduplicationKey: key, signal })
         signal.throwIfAborted()
         if (!staged.image) throw new Error("图片解码失败")
-        refs.push({ id: staged.image.id, filename: direct ? staged.filename : image.filename, slot: refs.length })
+        refs.push({ id: staged.image.id, filename: direct ? staged.filename : image.filename, slot: refs.length,
+          ...(parts ? { layoutVersion: 2 as const } : {}) })
       }
     } finally {
       await opened.handle.close()

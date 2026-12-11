@@ -1,7 +1,7 @@
 import { forkProviderInputProjection } from "../bots/provider-input-projection"
 import { attachmentArchiveHistory } from "../agent/chat-image-middleware"
 import { captureImageScopeCleanup } from "../chat-images"
-import { attachmentClosingStart } from "../../shared/user-attachment-display"
+import { attachmentClosingStart, checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { readChatProject, type ChatProjectChange, type ChatProject } from "../../shared/chat-project"
 import { saveWorkspaceProject } from "../db/chat-project"
 import { notifyChatProjectEdit } from "../services/chat-project-reporter"
@@ -2579,9 +2579,10 @@ function getCheckpointMessageTranscriptContent(
   msg: CheckpointMessage,
   role: ExportMessageRole
 ): CheckpointMessage["content"] {
-  const visibleUserMessage = getCheckpointMessageAdditionalKwargs(msg)?.cmb_visible_user_message
+  const metadata = getCheckpointMessageAdditionalKwargs(msg)
+  const visibleUserMessage = metadata?.cmb_visible_user_message
   if (role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0) {
-    return visibleUserMessage
+    return checkpointDisplayContent(visibleUserMessage, metadata?.cmb_attachment_layout_version)
   }
   return getCheckpointMessageContent(msg)
 }

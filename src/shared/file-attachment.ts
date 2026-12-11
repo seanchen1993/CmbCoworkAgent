@@ -72,6 +72,7 @@ export const chatUploadExtensions = [...attachmentExtensions, ...chatImageExtens
 export const chatUploadLabel = chatUploadExtensions.map(ext => ext.slice(1)).join("、")
 
 export interface SubmittedChatImage {
+  layoutVersion?: 2
   id: string
   filename: string
   slot: number
@@ -164,11 +165,15 @@ export interface ParsedInlineImage {
 
 /** Text extraction plus the retained original file's identity. */
 export interface FileAttachment {
+  /** Local selection identity, independent of display name and retained bytes. */
+  attachmentId?: string
   image?: ChatImageRef
   embeddedImages?: ChatImageRef[]
   embeddedImageCount?: number
   /** Source ordinals in the immutable Bot original, recorded by the main-process parser. */
   embeddedImageSources?: number[]
+  /** UTF-16 ranges of parser-generated figure labels in content. */
+  figureAnchors?: Array<{ index: number; start: number; end: number }>
   /** Normalized byte lengths measured by the decoder for this retained Bot original. */
   previewImageBytes?: (number | null)[]
   /** First non-whitespace author character in the parser output. Null means only generated content survived. */

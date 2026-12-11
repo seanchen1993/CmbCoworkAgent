@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { compileAttachmentMessageV2, orderedAttachmentFiles } from "../shared/attachment-message-v2"
 import { basename, isAbsolute, relative } from "node:path"
 import {
   compileTextAttachmentParts,
@@ -17,6 +18,7 @@ import {
 import {
   validateOrdinaryAttachmentInputs,
   type AttachmentPreflightRequest,
+  type OrdinaryAttachmentInputs,
   type AttachmentPreflightResult
 } from "../shared/ordinary-attachment-delivery"
 import {
@@ -43,7 +45,8 @@ function manifestKey(refs: readonly SubmittedChatImage[]) {
       ref.slot,
       ref.group,
       ref.parentAttachmentId,
-      ref.figureIndex
+      ref.figureIndex,
+      ref.layoutVersion
     ])
   )
 }
@@ -86,6 +89,7 @@ async function readLegacySource(file: FileAttachment, scope: DraftScope) {
       const offset = parsed.textSource.firstAuthorOffset
       return {
         ...file,
+        figureAnchors: parsed.figureAnchors?.filter(anchor => anchor.end <= file.content.length),
         textSource: {
           firstAuthorOffset: offset !== null && offset < file.content.length ? offset : null
         }
@@ -132,7 +136,9 @@ async function prepare(
   const scope = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
   const currentEndpoint = await ordinaryAttachmentEndpoint(request.threadId, scope, request.modelId, frozen, managedExecution)
   const endpoint = currentEndpoint()
-  const refs = submittedAttachmentImages(request.files)
+  const refs = request.partsV2
+    ? submittedAttachmentImages(orderedAttachmentFiles(request.partsV2, request.files)).map(ref => ({ ...ref, layoutVersion: 2 as const }))
+    : submittedAttachmentImages(request.files)
   if (new Set(refs.map((ref) => ref.id)).size !== refs.length) throw new Error(invalid)
   const assertOwnership = () => {
     scope.assertCurrent()
@@ -164,12 +170,12 @@ async function prepare(
           refs.length &&
           (file.embeddedImages?.length || file.content.trim())
           ? await readLegacySource(file, scope)
-          : { ...file, textSource: undefined }
+          : { ...file, figureAnchors: undefined, textSource: undefined }
       )
     } else {
       // Recompute the offset from literal text. A legacy draft keeps its original envelope.
       const first = file.content.search(/\S/u)
-      files.push({ ...file, textSource: file.textSource === undefined ? undefined :
+      files.push({ ...file, figureAnchors: undefined, textSource: file.textSource === undefined ? undefined :
         { firstAuthorOffset: first < 0 ? null : first } })
     }
   }
@@ -208,16 +214,39 @@ export async function preflightOrdinaryAttachmentDelivery(
   )
   return {
     ...delivery,
-    fileSummaries: summarizeAttachmentFiles(files, delivery),
+    ...(request.partsV2 ? { compiledV2: compileAttachmentMessageV2(request.partsV2, files, delivery.mode === "text") } : {}),
+    fileSummaries: summarizeAttachmentFiles(request.partsV2 ? orderedAttachmentFiles(request.partsV2, files) : files, delivery),
     ...(delivery.mode === "text" ? { textAttachmentBlocks: compileTextAttachmentParts(files) } : {})
   }
+}
+
+/** Replace only the compiled body, retaining user quotes and skill preambles. */
+function visibleAttachmentMessage(message: string, compiled: ReturnType<typeof compileAttachmentMessageV2>) {
+  const body = compiled.message.trim()
+  const start = message.indexOf(body)
+  if (!body || start < 0 || message.indexOf(body, start + body.length) >= 0) throw new Error(invalid)
+  return message.slice(0, start) + compiled.displayMessage + message.slice(start + body.length)
+}
+
+export function plainAttachmentPresentation(message: string, inputs: OrdinaryAttachmentInputs) {
+  if (Array.isArray(inputs?.files) && inputs.files.length === 0) {
+    const parts = inputs.partsV2
+    if (parts?.length !== 1 || parts[0]?.type !== "text" || typeof parts[0].text !== "string" ||
+        parts[0].text !== inputs.userText) throw new Error(invalid)
+    return visibleAttachmentMessage(message, compileAttachmentMessageV2(parts, []))
+  }
+  validateOrdinaryAttachmentInputs(inputs)
+  if (!inputs.partsV2 || inputs.files.some(file => file.image || file.embeddedImages?.length || file.embeddedImageCount))
+    throw new Error(invalid)
+  return visibleAttachmentMessage(message, compileAttachmentMessageV2(inputs.partsV2, inputs.files))
 }
 
 export async function verifyOrdinaryAttachmentDispatch(
   request: AgentInvokeParams,
   workspacePath: string | undefined,
   assertSender: () => void,
-  recovered?: ChatImageReceipt
+  recovered?: ChatImageReceipt,
+  onDisplay?: (visible: string) => void
 ) {
   const frozen = request.attachmentDelivery,
     inputs = request.attachmentInputs
@@ -246,6 +275,12 @@ export async function verifyOrdinaryAttachmentDispatch(
     request.managedExecution
   )
   if (manifestKey(refs) !== manifestKey(request.chatImages ?? [])) throw new Error(invalid)
+  if (inputs.partsV2) {
+    const compiled = compileAttachmentMessageV2(inputs.partsV2, files, delivery.mode === "text")
+    const visible = visibleAttachmentMessage(request.message, compiled)
+    onDisplay?.(visible)
+    return assertReady
+  }
   const blocks = (
     delivery.mode === "text"
       ? compileTextAttachmentParts(files)

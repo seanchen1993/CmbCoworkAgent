@@ -7,6 +7,7 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
 import { createElectronStream } from "./electron-stream"
+import { InlineComposerSession } from "./inline-composer-session"
 import {
   forgetCompactStopBeforeGuideReply,
   readCompactStopsBeforeGuideReply,
@@ -499,6 +500,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     input: "",
     inputPlaceholder: "输入消息",
     inputRef: { current: null },
+    inline: new InlineComposerSession(), compositionDraft: { current: null }, compositionText: null,
     promptHistory: { cancelPending: () => undefined },
     handleKeyDown: () => undefined,
     handleAttachClick: () => undefined,
@@ -512,10 +514,18 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
   }
   const initializers = new Map<string, ts.Expression>()
   const controls: ts.JsxSelfClosingElement[] = []
-  function visit(node: ts.Node): void {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      initializers.set(node.name.text, node.initializer)
+  const component = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "ChatContainer")
+  if (!component?.body) throw new Error("ChatContainer function was not found")
+  // Eager JSX bindings resolve in component scope, not inside asynchronous event handlers.
+  for (const statement of [...source.statements, ...component.body.statements]) {
+    if (!ts.isVariableStatement(statement)) continue
+    for (const declaration of statement.declarationList.declarations) {
+      if (ts.isIdentifier(declaration.name) && declaration.initializer)
+        initializers.set(declaration.name.text, declaration.initializer)
     }
+  }
+  function visit(node: ts.Node): void {
     if (ts.isJsxSelfClosingElement(node)) {
       const text = node.getText(source)
       if (
@@ -622,6 +632,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
       select({ mainView: "thread", currentThreadId: "thread", ...route }),
     promptHistory: { browsing: false },
     enabledSkillsForSlash: [],
+    inline: new InlineComposerSession(),
     useSlashCommands: (params: Parameters<typeof buildSlashPopoverMode>[0]) => ({ mode: buildSlashPopoverMode(params) }),
     useAtFileMentions: (params: { disabled: boolean }) => params,
     BUILTIN_BROWSER_COMMAND,
@@ -641,7 +652,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     "btwAvailable",
     "isBtwInput",
     "slash",
-    "desktopImageSurface",
+    "desktopImageSurface", "managedUpload", "inlineEnabled",
     "allowWorkspaceImages",
     "inspectBotMention",
     "atFileMentions"
@@ -709,6 +720,7 @@ function bindSideReceipt() {
   const bindings = {
     input,
     sideComposer: true,
+    inlineEnabled: false,
     compactEnabled: false,
     sideUserMessageId: "message-id",
     defaultText: "",

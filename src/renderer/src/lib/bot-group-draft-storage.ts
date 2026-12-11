@@ -41,6 +41,10 @@ const savedDraft = botDraftContentSchema.extend({
       targets: z.string().max(4096),
       attachmentSubmission: z.object({
         userText: z.string().max(30_000),
+        parts: z.array(z.discriminatedUnion("type", [
+          z.object({ type: z.literal("text"), text: z.string().max(30_000) }),
+          z.object({ type: z.literal("attachment"), attachmentId: identifier })
+        ])).max(257).optional(),
         allowTextOnly: z.boolean().optional(),
         recipients: z.array(z.object({ botId: identifier, scope: z.object({
           version: z.literal(1), mode: z.enum(["images", "text"]), modelId: z.string().min(1),

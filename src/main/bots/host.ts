@@ -1,7 +1,7 @@
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { getThreadCore } from "../db"
-import { botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
+import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
@@ -2895,7 +2895,8 @@ export class LocalBotHost {
     if (!input.explicitSkill) throw new BotError("INVALID_INPUT", "请选择技能")
     if (input.inputFileIds?.length) {
       const files = this.store.desktopInputFiles(input.botId, input.inputFileIds, input.skillDraftFromMain ? undefined : input.workId)
-      if (retainedInputFileIds(files, input.message).length !== files.length)
+      if (input.attachmentSubmission?.parts) assertBotParts(input.attachmentSubmission, files, input.message)
+      else if (retainedInputFileIds(files, input.message).length !== files.length)
         throw new BotError("INVALID_INPUT", "技能草稿附件与保留版本不一致，请重新选择")
       await verifyInputFiles(files, AbortSignal.timeout(30_000))
     }

@@ -76,6 +76,21 @@ export function projectUserAttachmentContent(content: string): { text: string; i
   }
 }
 
+/** Structured transcript text stops legacy XML projection from consuming user-authored examples. */
+export function attachmentDisplayBlock(text: string) {
+  return { type: "text" as const, text, attachmentLayoutVersion: 2 as const }
+}
+
+export function checkpointDisplayContent(visible: string, layoutVersion: unknown) {
+  return layoutVersion === 2 ? [attachmentDisplayBlock(visible)] : visible
+}
+
+export function attachmentDisplayText(content: unknown): string | undefined {
+  if (!Array.isArray(content) || content.length !== 1) return
+  const block = content[0]
+  return block?.type === "text" && block.attachmentLayoutVersion === 2 && typeof block.text === "string" ? block.text : undefined
+}
+
 export function cleanUserAttachmentContentForDisplay(content: string): string {
   return projectUserAttachmentContent(content).text
 }

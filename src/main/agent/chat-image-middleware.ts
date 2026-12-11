@@ -123,9 +123,9 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
     const anchorKeys = ["cmb_visible_user_message", BOT_PREPARED_USER_REQUEST_KEY]
     const hasAnchorMarker = anchorKeys.some(key => {
       const anchor = message.additional_kwargs[key]
-      return typeof anchor === "string" && anchor.includes('media="image"')
+      return typeof anchor === "string" && (anchor.includes('media="image"') || anchor.includes("\uFFF9image:"))
     })
-    if (!hasPixels && !Array.isArray(declared) && !text.includes('media="image"') && !hasAnchorMarker) return message
+    if (!hasPixels && !Array.isArray(declared) && !text.includes('media="image"') && !text.includes("\uFFF9image:") && !hasAnchorMarker) return message
     const receipt = message.id ? boundChatImageReceipt(threadId, message.id) : undefined
     // Old checkpoints may retain only a declaration after the original was removed.
     const refs = receipt?.images ?? (Array.isArray(declared) ? declared : [])
@@ -238,14 +238,15 @@ export async function materializeChatImages(
         parts.push("\n" + ref.filename + "（历史图片标记不可用）\n")
         continue
       }
-      const title = text.slice(0, position) + ref.filename
+      const title = text.slice(0, position) + (ref.layoutVersion === 2 ? "" : ref.filename)
       try {
         const image = await readChatImage(threadId, ref.id)
-        parts.push(title, image)
+        if (title) parts.push(title)
+        parts.push(image)
         imageCount++
       } catch (error) {
         if (required) throw new Error("本会话无法读取该图片，请重新添加", { cause: error })
-        parts.push(title + "（历史图片不可用）")
+        parts.push(title + (ref.layoutVersion === 2 ? ref.filename : "") + "（历史图片不可用）")
       }
       text = text.slice(position + marker.length)
     }

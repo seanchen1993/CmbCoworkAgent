@@ -533,6 +533,7 @@ import {
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
 import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
+import { attachmentDisplayBlock } from "../../shared/attachment-message-v2"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -5080,7 +5081,8 @@ function persistVisibleUserTranscriptMessage(
   threadId: string,
   content: string,
   messageId?: string,
-  goal?: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null
+  goal?: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null,
+  attachmentLayoutV2 = false
 ): boolean {
   if (!content.trim()) return true
   if (isWorkflowPlumbingTranscriptContent(content)) return true
@@ -5091,7 +5093,7 @@ function persistVisibleUserTranscriptMessage(
         {
           id: messageId?.trim() || uuid(),
           role: "user",
-          content,
+          content: attachmentLayoutV2 ? [attachmentDisplayBlock(content)] : content,
           ...(goal?.goalId ? { goal_id: goal.goalId } : {}),
           ...(goal?.activeWindowId ? { active_window_id: goal.activeWindowId } : {}),
           created_at: new Date()
@@ -6688,6 +6690,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
     let terminalReported = false
     let imageAdmission: ChatImageAdmission | undefined
     let validateAttachmentInputs: (() => void) | undefined
+    let attachmentPresentation: string | undefined
     let imageRunSignal: AbortSignal | undefined
     let imageAwaitingContinuation: boolean | undefined = false
     const imageWasStopped = () => (imageRunSignal && userStoppedDesktopSignals.has(imageRunSignal)) ||
@@ -6855,10 +6858,24 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         safeSendToWindow(window, channel, { type: "error", error: "旧图片提交缺少可核对的模型或图片，请核对原记录。" })
         return
       }
+      if (request.attachmentPresentationV2 !== undefined) {
+        try {
+          if (runExecutionContext.source !== "desktop" || !initialInvokeThread || initialInvokeMetadata.botHostId === "local" ||
+              isManagedTransportWindow(window) || request.attachmentDelivery || request.attachmentInputs || request.chatImages?.length)
+            throw new Error("当前入口无法提交桌面附件")
+          const { plainAttachmentPresentation } = await import("../ordinary-attachment-delivery")
+          attachmentPresentation = plainAttachmentPresentation(message, request.attachmentPresentationV2)
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "附件展示文本无效"
+          safeSendToWindow(window, channel, { type: "error", error: reason })
+          runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_scope", message: reason })
+          return
+        }
+      }
       // Frozen submissions validate their structured files in verifyOrdinaryAttachmentDispatch.
       // Only legacy requests need to recover the attachment budget from message envelopes.
       const attachmentBudgetError = runExecutionContext.source === "desktop" &&
-        !request.attachmentDelivery && !request.attachmentInputs && chatAttachmentBudgetError(message, request.chatImages ?? [])
+        !request.attachmentDelivery && !request.attachmentInputs && !request.attachmentPresentationV2 && chatAttachmentBudgetError(message, request.chatImages ?? [])
       if (attachmentBudgetError) {
         safeSendToWindow(window, channel, { type: "error", error: attachmentBudgetError })
         runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_budget", message: attachmentBudgetError })
@@ -6892,7 +6909,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           if (request.attachmentInputs || request.attachmentDelivery) {
             const { verifyOrdinaryAttachmentDispatch } = await import("../ordinary-attachment-delivery")
             validateAttachmentInputs = await verifyOrdinaryAttachmentDispatch(request, initialInvokeWorkspacePath,
-              () => runExecutionContext.validateChatDocument?.(), imageAdmission?.recovered)
+              () => runExecutionContext.validateChatDocument?.(), imageAdmission?.recovered,
+              visible => { attachmentPresentation = visible })
           }
           if (imageAdmission && imageWasStopped()) {
             imageAdmission.finish("cancelled")
@@ -7441,7 +7459,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         if (durableRuntimeTailSetup.status === "abandoned") return
         const durableRuntimeTail = durableRuntimeTailSetup.value
         let userTranscriptMessagePersisted = false
-        let visibleTranscriptUserMessage = message
+        if (runExecutionContext.source === "bot" && runExecutionContext.botAttachmentPresentation !== undefined)
+          attachmentPresentation = runExecutionContext.botAttachmentPresentation
+        let visibleTranscriptUserMessage = attachmentPresentation ?? message
         // A managed transport resolves its skill out of band (trustedExplicitSkill)
         // and hands us prose whose own markers were already neutralized, so the
         // transcript would carry no record that a skill was chosen at all — the
@@ -7551,9 +7571,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         ) {
           userTranscriptMessagePersisted = persistVisibleUserTranscriptMessage(
             threadId,
-            isBotCommandNotificationInvoke ? "后台命令结果" : message,
+            isBotCommandNotificationInvoke ? "后台命令结果" : visibleTranscriptUserMessage,
             userMessageId,
-            goalTranscriptBoundary
+            goalTranscriptBoundary,
+            attachmentPresentation !== undefined
           )
         }
         if (runExecutionContext.remotePolicy?.disableHooks)
@@ -8503,7 +8524,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               threadId,
               visibleTranscriptUserMessage,
               userMessageId,
-              goalTranscriptBoundary
+              goalTranscriptBoundary,
+              attachmentPresentation !== undefined
             )
           }
 
@@ -8713,7 +8735,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     threadId,
                     visibleTranscriptUserMessage,
                     userMessageId,
-                    goalTranscriptBoundary
+                    goalTranscriptBoundary,
+                    attachmentPresentation !== undefined
                   )
                 }
               })
@@ -8819,6 +8842,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             approvedImages = await runExecutionContext.prepareBotChatImages(submittedImagePrompt, abortController.signal)
             for (const ref of approvedImages) {
               const marker = chatImageMarker(ref)
+              if (ref.layoutVersion === 2) {
+                if (submittedImagePrompt.split(marker).length !== 2 || effectiveMessage.split(marker).length !== 2)
+                  throw new Error("已确认的附件位置发生变化，请编辑后重新发送")
+                continue
+              }
               if (effectiveMessage.includes(marker)) throw new Error("图片标记不唯一，请重新添加")
               effectiveMessage += "\n\n" + marker
             }
@@ -8857,6 +8885,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           if (imageAdmission || (allowDesktopImages && hasHistoryImages)) runExecutionContext.validateChatDocument?.()
           validateAttachmentInputs?.()
           imageAdmission?.accept(effectiveMessage, approvedImages)
+          if (request.attachmentPresentationV2 && request.attachmentPresentationV2.files.length && userMessageId) {
+            const { persistPlainAttachmentInput } = await import("../bots/fork-input-projection")
+            persistPlainAttachmentInput(threadId, userMessageId, visibleTranscriptUserMessage, effectiveMessage)
+          }
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
             const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages)
@@ -9182,7 +9214,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   "notification",
                   { turn: turnState, initial: true }
                 )
-            : effectiveMessage === message
+            : effectiveMessage === message && attachmentPresentation === undefined
               ? new HumanMessage({
                   id: userMessageId,
                   content: effectiveMessage,
@@ -9202,6 +9234,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   }
                 })
 
+          if (userHumanMessage && attachmentPresentation !== undefined) userHumanMessage.additional_kwargs.cmb_attachment_layout_version = 2
           if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
             userHumanMessage.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = runExecutionContext.botAttachmentInput
           if (frozenAttachment && userHumanMessage) {

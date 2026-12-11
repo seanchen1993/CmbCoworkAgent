@@ -92,7 +92,10 @@ function finalSnapshotReference(attachment: FileAttachment, filePath: string, ma
   const content = attachment.content.startsWith(reference)
     ? actual + attachment.content.slice(reference.length) : actual.slice(0, attachment.content.length)
   const offset = attachment.textSource?.firstAuthorOffset
-  return { ...attachment, filePath, content, ...(offset != null
+  return { ...attachment, filePath, content,
+    ...(attachment.figureAnchors ? { figureAnchors: attachment.figureAnchors.map(a => ({ ...a,
+      start: a.start + actual.length - reference.length, end: a.end + actual.length - reference.length })) } : {}),
+    ...(offset != null
     ? { textSource: { firstAuthorOffset: offset + actual.length - reference.length } } : {}) }
 }
 
@@ -102,7 +105,7 @@ function hasLegacyParserCopyLimit(filename: string): boolean {
 }
 
 type AttachmentText = Pick<FileAttachment, "content" | "mimeType" | "truncated" |
-  "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice" | "textSource">
+  "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice" | "textSource" | "figureAnchors">
 
 function visualOnlyBudgetError() {
   return new BotError("INVALID_INPUT", "附件正文字数已达上限，可添加图片或含图文档。")
@@ -180,6 +183,8 @@ async function retainedAttachment(input: {
       filePath: input.target.id,
       size: input.size,
       content: budget ? prefix + parsed.content : reference,
+      ...(parsed.figureAnchors ? { figureAnchors: parsed.figureAnchors.filter(a => a.end <= budget)
+        .map(a => ({ ...a, start: a.start + prefix.length, end: a.end + prefix.length })) } : {}),
       textSource: { firstAuthorOffset: parsed.textSource?.firstAuthorOffset != null &&
           parsed.textSource.firstAuthorOffset < budget
         ? prefix.length + parsed.textSource.firstAuthorOffset : null }

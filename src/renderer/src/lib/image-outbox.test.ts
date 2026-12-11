@@ -17,6 +17,13 @@ const entry: QueuedMessage = {
 }
 
 describe("ordinary image outbox", () => {
+  it("distinguishes identical display text with different attachment anchors in an outbox claim", () => {
+    const left = imageComposerSource(composer, [{ type: "attachment", attachmentId: "a" }, { type: "text", text: "正文" }])
+    const right = imageComposerSource(composer, [{ type: "text", text: "正文" }, { type: "attachment", attachmentId: "a" }])
+    expect(left).not.toBe(right)
+    expect(left).not.toBe(imageComposerSource(composer))
+  })
+
   it("writes the full recovery record before pin; Enter while the pin is delayed cannot park the same composer again", async () => {
     const release = claimImageComposer("thread", "/work", source)!
     const queue: QueuedMessage[] = []

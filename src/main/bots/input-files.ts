@@ -13,6 +13,7 @@ export const workInputPinKey = (workId: string): string => `work-${workId}`
 export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
     .update(buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim())
+    .update(attachment.figureAnchors ? "\0figures:" + JSON.stringify(attachment.figureAnchors) : "")
     .digest("hex")
 }
 
@@ -34,7 +35,11 @@ export function projectWorkInputAttachment(file: BotInputFile, snapshotPath = fi
       : retainedReference + original.content.slice(sourceReference.length)
     : original.content
   const offset = original.textSource?.firstAuthorOffset
-  return { ...original, filePath: snapshotPath, content, ...(offset != null && sourceReference
+  return { ...original, filePath: snapshotPath, content,
+    ...(sourceReference && original.figureAnchors ? { figureAnchors: original.figureAnchors.map(a => ({ ...a,
+      start: a.start + retainedReference.length - sourceReference.length,
+      end: a.end + retainedReference.length - sourceReference.length })) } : {}),
+    ...(offset != null && sourceReference
     ? { textSource: { firstAuthorOffset: offset + retainedReference.length - sourceReference.length } } : {}) }
 }
 

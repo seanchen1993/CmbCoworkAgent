@@ -272,7 +272,7 @@ export function BotGroupConversation({
     try {
       if (!useBotGroupDrafts.getState().drafts[draftKey]) editDraft({ attachments: [] })
       setError(null)
-      await jobs.add(inputs)
+      await jobs.add(inputs, undefined, ids => inputRef.current?.insertAttachments?.(ids))
     } catch (cause) { setError(botErrorMessage(cause, "添加群附件失败")) }
   }
   const pickJobs = async (replacement?: string) => {
@@ -1289,11 +1289,10 @@ function GroupComposer({
                 className="bot-icon-button"
                 aria-label={`移除附件 ${file.filename}`}
                 disabled={attaching || draft.sending}
-                onClick={() =>
-                  editDraft({
-                    attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file))
-                  })
-                }
+                onClick={() => {
+                  if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
+                  editDraft({ attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file)) })
+                }}
               >
                 <X size={13} />
               </button>
@@ -1316,7 +1315,12 @@ function GroupComposer({
         >
           {attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
         </button>
-        <BotGroupMentionInput
+        <BotGroupMentionInput key={draftKey} layoutKey={draftKey} attachments={draft.attachments}
+          updateAttachments={attachments => editDraft({ attachments })}
+          pendingRemoved={id => { const row = jobs.controller.snapshot().find(item => item.id === id)
+            if (row) jobs.remove(id)
+            return row?.filename }}
+          pendingRestored={(id, name) => jobs.controller.restoreUnready(id, name)}
           text={input}
           mentions={draft.mentions}
           members={members}

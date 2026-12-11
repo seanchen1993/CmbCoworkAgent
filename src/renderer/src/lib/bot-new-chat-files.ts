@@ -33,6 +33,7 @@ export async function addNewChatPaste(inputs: Promise<ComposerFileInput[]>, edit
       }
     }
     if (!added.length) throw new Error("剪贴板中没有可用的附件")
+    if (added.length) labelIds.set(added[0], labelId(slot))
     let found = false
     const saved = edit(files => {
       found = files.includes(slot)
@@ -42,13 +43,18 @@ export async function addNewChatPaste(inputs: Promise<ComposerFileInput[]>, edit
     throw new Error("无法添加剪贴板附件，请检查文件大小和数量")
   } catch (error) {
     const detail = error instanceof Error ? error.message : "剪贴板附件读取失败"
-    edit(files => files.includes(slot) ? files.map(file => file === slot ? { ...slot, kind: "reselect", detail } : file) : files)
+    edit(files => files.includes(slot) ? files.map(file => file === slot ? replaceNewChatFile(slot, { ...slot, kind: "reselect", detail }) : file) : files)
   }
   for (const file of added) if ("kind" in file && file.kind === "clipboard") window.api.file.forgetClipboardImage(file.token)
 }
 
 const labelIds = new WeakMap<NewChatFile, string>()
-function labelId(file: NewChatFile) {
+export function replaceNewChatFile(previous: NewChatFile, replacement: NewChatFile): NewChatFile {
+  labelIds.set(replacement, labelId(previous))
+  return replacement
+}
+
+export function labelId(file: NewChatFile) {
   const id = labelIds.get(file) ?? crypto.randomUUID()
   labelIds.set(file, id)
   return id
@@ -486,7 +492,7 @@ export class BotDraftFileTransfer {
           const currentBudget = budget()
           const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars), currentBudget)
           check()
-          this.retained.set(file, result)
+          this.retained.set(file, { ...result, attachmentId: labelId(file) })
           state.phase = "ready"
         } catch (error) {
           await api.cancelJob(ticket).catch(() => undefined)

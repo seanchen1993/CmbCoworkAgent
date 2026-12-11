@@ -47,7 +47,7 @@ export async function prepareBotConversationLink(
   let rollbackDraft: ReturnType<typeof preserveLinkComposerDraft>
   try {
     assertLive()
-    rollbackDraft = preserveLinkComposerDraft(context, ref)
+    rollbackDraft = preserveLinkComposerDraft(context, ref, typeof row?.metadata?.workspacePath === "string" ? row.metadata.workspacePath : null)
   } catch (error) {
     rollbackQueue()
     throw error

@@ -1,5 +1,6 @@
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
 import type { PromptHistoryCursor } from "./prompt-history"
+import { checkpointDisplayContent } from "../../../shared/user-attachment-display"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
 import {
   cancelThreadSearchOnTabChange, isReadOnlyProjectSearchThread, useThreadSearch
@@ -800,6 +801,7 @@ export interface ThreadState {
   contextReminder: ContextReminderState
   harnessAgentmdLoadStatus: HarnessAgentmdLoadStatusState | null
   draftInput: string
+  draftInline?: import("./inline-composer").InlineDraft
   draftPromptHistoryCursor?: PromptHistoryCursor
   draftBotReplyTo?: BotMessageReply | null
   draftBotMentions?: BotMessageMention[]
@@ -1063,7 +1065,7 @@ export interface ThreadActions {
   setContextReminder: (
     update: ContextReminderState | ((prev: ContextReminderState) => ContextReminderState)
   ) => void
-  setDraftInput: (input: string, cursor?: PromptHistoryCursor) => void
+  setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
   setDraftBotReplyTo: (reply: BotMessageReply | null) => void
   setDraftAttachments: (update: DraftFilesUpdate<FileAttachment>) => void
@@ -1157,6 +1159,7 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
     // malformed; the Bot sender rejects it instead of silently dropping files.
     ...(item.botInputFileIds !== undefined ? { botInputFileIds: item.botInputFileIds } : {}),
     ...(item.botAttachmentSubmission ? { botAttachmentSubmission: item.botAttachmentSubmission } : {}),
+    ...(item.botAttachmentLabels ? { botAttachmentLabels: item.botAttachmentLabels } : {}),
     ...(item.attachmentInputs ? { attachmentInputs: item.attachmentInputs,
       attachmentConsent: item.attachmentConsent } : {}),
     ...(Array.isArray(item.chatImages) ? { chatImages: item.chatImages } : {}),
@@ -6271,9 +6274,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 : update
           }))
         },
-        setDraftInput: (input: string, cursor?: PromptHistoryCursor) => {
+        setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => {
           updateThreadState(threadId, (state) => ({
             draftInput: input,
+            ...(attachments ? { draftAttachments: attachments } : {}),
+            draftInline: inline,
             draftPromptHistoryCursor: cursor,
             ...(state.draftBotMentions?.length ? {
               draftBotMentions: rebaseGroupMentions(state.draftInput, input, state.draftBotMentions)
@@ -7032,7 +7037,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                   !shouldKeepRawInternalGoalPrompt &&
                   typeof visibleUserMessage === "string" &&
                   visibleUserMessage.length > 0
-                    ? visibleUserMessage
+                    ? checkpointDisplayContent(visibleUserMessage, additionalKwargs?.cmb_attachment_layout_version)
                     : checkpointContent
                 let content: Message["content"] = ""
                 if (typeof rawContent === "string") content = rawContent

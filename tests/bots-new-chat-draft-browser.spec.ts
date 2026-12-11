@@ -162,7 +162,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
                 /(?:^@\/lib\/(?:store|thread-context)$|^\.\/use-bots$|^\.\/use-bot-read-state$|^\.\/use-bot-works$|^\.\/client$|^\.\/Bot[A-Z]|^@\/components\/chat\/CustomModelDialog$)/
             },
             (a) => {
-              if (["./BotNewChat", "./BotChatRecipientPicker", "./BotEditor", "./BotSkillSelect"].includes(a.path))
+              if (["./BotNewChat", "./BotChatRecipientPicker", "./BotEditor", "./BotSkillSelect", "./BotGroupMentionInput", "./BotMentionLabel"].includes(a.path))
                 return undefined
               return { path: a.path, namespace: "fixture" }
             }
@@ -320,6 +320,12 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
 
     await page.keyboard.press("Control+Shift+N")
     const draft = page.getByRole("textbox", { name: "新聊天草稿", exact: true })
+    const authoredDraft = () => draft.evaluate(element => {
+      if (element instanceof HTMLTextAreaElement) return element.value
+      const copy = element.cloneNode(true) as HTMLElement
+      for (const chip of copy.querySelectorAll("[data-bot-attachment]")) chip.remove()
+      return copy.textContent ?? ""
+    })
     await draft.fill("Synthetic unsent draft retained during navigation")
     await page.getByRole("combobox", { name: "选择聊天收件人", exact: true }).fill("Synthetic")
     await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
@@ -328,14 +334,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       mimeType: "text/plain",
       buffer: Buffer.from("synthetic bytes only")
     })
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     assert.deepEqual(
@@ -348,14 +354,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     // Closing the composer retains the original draft, matching its existing text/file contract.
     await page.getByRole("button", { name: "关闭新聊天", exact: true }).click()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     // Different hosts must never see each other's unsubmitted source File or recipients.
     await page.evaluate(() => (window as any).fixture.host("other"))
     await page.locator('[data-fixture-host="other"]').waitFor()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 0)
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 0)
     await draft.fill("Other host draft")
@@ -363,7 +369,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.locator('[data-fixture-host="synthetic"]').waitFor()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     // New chat state does not write or serialize File references through view persistence.
     assert.deepEqual(
       await page.evaluate(() =>
@@ -382,7 +388,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       }
     })
     await draft.fill("storage failure must not block editing")
-    assert.equal(await draft.inputValue(), "storage failure must not block editing")
+    assert.equal(await authoredDraft(), "storage failure must not block editing")
     await draft.fill("Synthetic unsent draft retained during navigation")
     assert.equal(await page.evaluate(() => (window as any).fixture.storageWrites), 0)
     await page.evaluate(() => (Storage.prototype.setItem = (window as any).fixture.oldSetItem))
@@ -395,7 +401,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     assert.equal(await recipients.isDisabled(), true)
     await draft.press("Enter")
     assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").imports.length), 1)
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     assert.equal(await page.evaluate(() => (window as any).fixture.groups.length), 1)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
@@ -448,7 +454,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       }
     )
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 0)
     // A late group-create response cannot move data or send after workspace unmount/host switch.
     await draft.fill("Late creation draft")
@@ -463,19 +469,19 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Other host draft")
+    assert.equal(await authoredDraft(), "Other host draft")
     await draft.fill("Other host edited while old create pending")
     await page.evaluate(() => (window as any).fixture.release())
     await page.waitForFunction(
       () => !(window as any).fixture.store.getState().newChatDrafts.synthetic.busy
     )
-    assert.equal(await draft.inputValue(), "Other host edited while old create pending")
+    assert.equal(await authoredDraft(), "Other host edited while old create pending")
     assert.equal(await page.evaluate(() => (window as any).fixture.sent.length), 0)
     await page.evaluate(() => (window as any).fixture.host("synthetic"))
     await page.locator('[data-fixture-host="synthetic"]').waitFor()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Late creation draft")
+    assert.equal(await authoredDraft(), "Late creation draft")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     const beforeRetry = await page.evaluate(() => (window as any).fixture.groups.length)
     await page.getByRole("button", { name: "发送新聊天消息", exact: true }).click()
@@ -509,7 +515,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       "Late creation draft"
     )
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 0)
     // A new private Bot's first send keeps the established durable queue ownership contract.
     await draft.fill("Private synthetic first send")
@@ -532,14 +538,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       .getByRole("alert")
       .getByText("synthetic queue write failed", { exact: true })
       .waitFor()
-    assert.equal(await draft.inputValue(), "Private synthetic first send")
+    assert.equal(await authoredDraft(), "Private synthetic first send")
     assert.equal(await page.getByLabel("移除附件 private.txt", { exact: true }).count(), 1)
     const retainedFileImports = await page.evaluate(() => (window as any).fixture.imports.length)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Private synthetic first send")
+    assert.equal(await authoredDraft(), "Private synthetic first send")
     assert.equal(await page.getByLabel("移除 Private synthetic", { exact: true }).count(), 1)
     await page.evaluate(() => ((window as any).fixture.failQueue = false))
     await page.getByRole("button", { name: "发送新聊天消息", exact: true }).click()
@@ -580,7 +586,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       { creates: 1, sends: 1, queued: 0, imports: retainedFileImports, opens: 0 }
     )
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除附件 private.txt", { exact: true }).count(), 0)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
     assert.equal(
@@ -703,7 +709,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         .newChatDrafts.synthetic.createdRecipients.current.has("new:private pending remount")
     )
     assert.equal(await page.evaluate(() => (window as any).fixture.cacheBeforeRelease), true)
-    assert.equal(await draft.inputValue(), "New source edited after remount")
+    assert.equal(await authoredDraft(), "New source edited after remount")
     assert.equal(await page.getByLabel("移除 Private pending remount", { exact: true }).count(), 1)
     assert.equal(await page.getByLabel("移除附件 new.txt", { exact: true }).count(), 1)
     assert.deepEqual(
@@ -763,7 +769,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         .getState()
         .newChatDrafts.synthetic.createdRecipients.current.has("new:private pending host")
     )
-    assert.equal(await draft.inputValue(), "Other host independent draft")
+    assert.equal(await authoredDraft(), "Other host independent draft")
     assert.equal(await page.getByLabel("移除附件 host-new.txt", { exact: true }).count(), 1)
     assert.deepEqual(
       await page.evaluate(() => {
@@ -820,7 +826,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("dialog").getByRole("button", { name: "取消", exact: true }).click()
     await page.getByRole("button", { name: "关闭新聊天", exact: true }).click()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Keep a draft only")
+    assert.equal(await authoredDraft(), "Keep a draft only")
     assert.equal(await page.getByLabel("移除附件 cancel.txt", { exact: true }).count(), 1)
     await recipients.press("Enter")
     await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()

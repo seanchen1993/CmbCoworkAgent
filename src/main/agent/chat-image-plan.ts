@@ -61,7 +61,7 @@ export function planChatImages(
     const declared = message.additional_kwargs.cmb_chat_images
     const hasDeclaration = Array.isArray(declared) && declared.length > 0
     const text = typeof message.content === "string" ? message.content : message.text
-    const hasMarker = text.includes('media="image"')
+    const hasMarker = text.includes('media="image"') || text.includes("\uFFF9image:")
     if (!exact && !hasDeclaration && !hasMarker) continue
     const receipt = message.id ? receiptForMessage(message.id) : undefined
     const refs = receipt?.source === expectedSource ? [...(receipt?.images ?? [])] : []
@@ -88,7 +88,11 @@ export function planChatImages(
     if (entry.action !== "send") continue
     const message = messages[entry.index]
     const text = typeof message.content === "string" ? message.content : message.text
-    if (entry.required && entry.refs.some((ref) => !text.includes(chatImageMarker(ref))))
+    if (entry.required && entry.refs.some(ref => {
+      const marker = chatImageMarker(ref)
+      const first = text.indexOf(marker)
+      return first < 0 || (ref.layoutVersion === 2 && text.indexOf(marker, first + marker.length) >= 0)
+    }))
       throw new Error("图片消息已改变，请重新添加图片")
     // A historical marker removed by a hook cannot consume a pixel budget.
     const selectedRefs = entry.refs.filter((ref) => text.includes(chatImageMarker(ref)))

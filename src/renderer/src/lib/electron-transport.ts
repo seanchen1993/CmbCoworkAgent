@@ -1601,7 +1601,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
 
     const attachmentArgs: [images?: typeof chatImages, delivery?: typeof attachmentDelivery, inputs?: typeof attachmentInputs, legacyReplay?: true] =
       legacyFrozenImageReplay ? [chatImages, attachmentDelivery, attachmentInputs, true] :
-        attachmentDelivery ? [chatImages, attachmentDelivery, attachmentInputs] : chatImages?.length ? [chatImages] : []
+        attachmentDelivery || attachmentInputs?.partsV2 ? [chatImages, attachmentDelivery, attachmentInputs] : chatImages?.length ? [chatImages] : []
     const subscribeToIPCEvents = (onEvent: (ipcEvent: AgentIPCEvent) => void): (() => void) =>
       managedAutoSendRunId
         ? window.api.agent.observeManagedAutoSendStream(managedAutoSendRunId, onEvent)

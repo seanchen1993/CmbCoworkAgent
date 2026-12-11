@@ -19,6 +19,7 @@ import {
 import { isBotThreadMessageId } from "./message-reply"
 import { parseBotMessageMentions } from "./message-mentions"
 import { parseBotInputFileIds } from "./input-files"
+import { MAX_ATTACHMENT_PICKER_FILES } from "../file-attachment"
 import { parseBotExcerpts } from "./attachment-excerpts"
 import { BOT_WORK_MONITOR_MODES, type BotFixedReminderInput, type BotWorkScheduleMonitorInput } from "./schedule-observation"
 
@@ -62,14 +63,35 @@ function parseBotAttachmentSubmission(value: unknown): import("./contracts").Bot
       omittedImages: Number(scope.omittedImages) } }
   }).sort((a, b) => a.botId.localeCompare(b.botId))
   identifiers(recipients.map(r => r.botId))
-  return { userText: attachmentUserText(input.userText), ...parseBotExcerpts(input.excerpts),
+  const userText = attachmentUserText(input.userText)
+  let parts: import("../attachment-message-v2").AttachmentPartV2[] | undefined
+  if (input.parts !== undefined) {
+    if (!Array.isArray(input.parts) || input.parts.length > 2 * MAX_ATTACHMENT_PICKER_FILES + 1)
+      throw new BotError("INVALID_INPUT", "附件位置无效")
+    parts = input.parts.map(value => {
+      const part = record(value)
+      if (part.type === "text" && typeof part.text === "string" && part.text.length <= 64000)
+        return { type: "text", text: part.text }
+      if (part.type !== "attachment") throw new BotError("INVALID_INPUT", "附件引用无效")
+      if (typeof part.attachmentId === "string" && /^excerpt-[1-9]\d{0,2}$/.test(part.attachmentId))
+        return { type: "attachment", attachmentId: part.attachmentId }
+      const [attachmentId] = parseBotInputFileIds([part.attachmentId])
+      return { type: "attachment", attachmentId }
+    })
+    const ids = parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : [])
+    if (new Set(ids).size !== ids.length) throw new BotError("INVALID_INPUT", "附件位置重复")
+    parseBotInputFileIds(ids.filter(id => !id.startsWith("excerpt-")))
+    if (parts.map(p => p.type === "text" ? p.text : "").join("").trim() !== userText)
+      throw new BotError("INVALID_INPUT", "附件问题与草稿不一致")
+  }
+  return { userText, ...(parts ? { parts } : {}), ...parseBotExcerpts(input.excerpts),
     ...(input.allowTextOnly ? { allowTextOnly: true } : {}), recipients }
 }
 
 export function parseBotAttachmentPreflight(value: unknown): import("./contracts").BotAttachmentPreflight {
   const input = record(value)
   const inputIds = parseBotInputFileIds(input.inputIds)
-  if (!inputIds.length || Boolean(input.botId) === Boolean(input.groupId) ||
+  if ((!inputIds.length && !(Array.isArray(input.excerpts) && input.excerpts.length)) || Boolean(input.botId) === Boolean(input.groupId) ||
       (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
     throw new BotError("INVALID_INPUT", "附件预检目标无效")
   const userText = attachmentUserText(input.userText)

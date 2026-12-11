@@ -1,4 +1,5 @@
 import { NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY } from "./graph-transcript-boundary"
+import { checkpointDisplayContent } from "./user-attachment-display"
 import {
   buildMessageRoleCollisionId,
   buildMessageSameRoleDuplicateId,
@@ -704,7 +705,9 @@ export function readCheckpointToolReplayMessages(checkpoint: unknown): Checkpoin
       ...((role === "assistant" || role === "tool") && getMessageProviderTupleFromMetadata(metadata)),
       role,
       content: role === "user"
-        ? readString(metadata?.cmb_visible_user_message) || getMessageContent(message)
+        ? metadata?.cmb_visible_user_message && typeof metadata.cmb_visible_user_message === "string"
+          ? checkpointDisplayContent(metadata.cmb_visible_user_message, metadata.cmb_attachment_layout_version)
+          : getMessageContent(message)
         : getMessageContent(message),
       reasoning: role === "assistant" ? extractVisibleReasoning(message) || undefined : undefined,
       tool_calls: role === "assistant" ? getMessageToolCalls(message) : undefined,
@@ -983,7 +986,7 @@ export function deriveCheckpointTranscriptIndex(checkpoint: unknown): Checkpoint
     const visibleUserMessage = additionalKwargs?.cmb_visible_user_message
     const effectiveContent =
       role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0
-        ? visibleUserMessage
+        ? checkpointDisplayContent(visibleUserMessage, additionalKwargs?.cmb_attachment_layout_version)
         : checkpointContent
 
     if (isVisibleTranscriptMessage(role, effectiveContent)) {

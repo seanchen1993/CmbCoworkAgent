@@ -20,7 +20,7 @@ import { lstatSync, realpathSync } from "node:fs"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { createThread, getThreadCore, updateThread } from "../db"
 import { boundChatImageReceipt } from "../chat-images"
-import { hasBotInputImages, prepareBotInputImages, botBoundImageIds } from "./input-images"
+import { hasBotInputImages, prepareBotInputImages, botBoundImageIds, botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import { botInputImageCount } from "../../shared/bots/input-files"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
 import {
@@ -91,7 +91,7 @@ import { BOT_TEAM_UNSUPPORTED } from "../../shared/bots/team-policy"
 import { getGlobalMcpCapabilityService } from "../mcp/capability-service"
 import { createBotWorkTools, createBotWorkResultTools } from "./work-tools"
 import { projectSkillWorkInput, retainedInputFileIds, verifyInputFiles } from "./input-files"
-import { botFrozenScope, canReadGroupOriginal, projectTextBotAttachments } from "./attachment-delivery"
+import { botFrozenScope, botSkillAttachmentLabel, canReadGroupOriginal, projectTextBotAttachments } from "./attachment-delivery"
 import type { BotMockExecution } from "../../shared/bots/mock-channel"
 import {
   botMockMetadataSafe,
@@ -1533,7 +1533,13 @@ export function createLocalBotRunPort(
           if (hasInputFiles || frozenScope || groupOriginals)
             await verifyInputFiles(frozenScope && task.origin.kind === "work" ? getHost().validateFrozenAttachmentAccess(task.id)
               : task.origin.kind === "work" || frozenScope ? files : files.filter(file => file.blockHash), signal)
-          const projectedInput = routingAttachments || frozenScope?.mode === "text"
+          const parts = botTaskParts(task)
+          const wireText = parts?.map(p => p.type === "text" ? p.text : "").join("").trim() || "📎 附件"
+          const compiled = parts ? compileBotParts(task, parts, files) : undefined
+          const v2 = parts && routingAttachments ? parts.map(p => p.type === "text" ? p.text :
+            botSkillAttachmentLabel(files.find(f => f.id === p.attachmentId)!)).join("") : compiled?.message
+          if (v2 !== undefined && !task.message.endsWith(wireText)) throw new BotError("CONFLICT", "附件问题已变化，请重新核对")
+          const projectedInput = v2 !== undefined ? task.message.slice(0, -wireText.length) + v2 : routingAttachments || frozenScope?.mode === "text"
             ? projectTextBotAttachments(task, files, routingAttachments)
             : projectSkillWorkInput(task, files)
           const admittedTaskMessage = task.origin.kind === "work" && task.origin.sourceContext
@@ -1779,6 +1785,7 @@ export function createLocalBotRunPort(
               {
                 source: "bot",
                 botAttachmentInput: hasInputFiles || files.length > 0 || !!botFrozenScope(task),
+                ...(compiled ? { botAttachmentPresentation: compiled.displayMessage } : {}),
                 ...(frozenScope ? {
                   botAttachmentDelivery: frozenScope, validateBotChatImageAccess,
                   onBotAttachmentDeliveryAttempt: () => getHost().attachmentTransportEvent(task.id, "attempt"),
@@ -1793,9 +1800,10 @@ export function createLocalBotRunPort(
                   } : {}),
                   prepareBotChatImages: async (body: string, activeSignal: AbortSignal) => {
                     const current = getHost().imagesForRunningTask(task.id)
-                    admittedImageFileIds = retainedInputFileIds(current.filter(hasBotInputImages), body, task)
+                    const authorized = parts ? [...current.filter(hasBotInputImages), ...files.filter(f => !hasBotInputImages(f))] : current
+                    admittedImageFileIds = parts ? (botV2InputIds(task, authorized, body) ?? []).filter(id => current.some(f => f.id === id)) : retainedInputFileIds(current.filter(hasBotInputImages), body, task)
                     const result = await prepareBotInputImages(task, previewThreadId ?? task.threadId,
-                      body, current, activeSignal, undefined, imageStages)
+                      body, authorized, activeSignal, undefined, imageStages)
                     if (frozenScope && result.length !== files.reduce((n, file) => n + botInputImageCount(file), 0))
                       throw new BotError("CONFLICT", "输入处理改变了冻结的图片范围，请核对后重新发送")
                     if (!result.length && task.origin.kind === "user" &&

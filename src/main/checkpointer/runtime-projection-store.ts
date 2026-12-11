@@ -1,4 +1,5 @@
 import { matchesThreadIncarnationSnapshot, THREAD_INCARNATION_METADATA_KEY } from "../../shared/thread-incarnation"
+import { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from "node:sqlite"
 import { existsSync, statSync } from "node:fs"
 import { isDeepStrictEqual } from "node:util"
@@ -1937,7 +1938,7 @@ function buildDurableLegacyCheckpointMessages(
     if (isInternalNotificationMessage(message)) continue
     const effectiveContent =
       role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0
-        ? visibleUserMessage
+        ? checkpointDisplayContent(visibleUserMessage, additionalKwargs.cmb_attachment_layout_version)
         : rawContent
     const content =
       typeof effectiveContent === "string" || Array.isArray(effectiveContent)
