@@ -103,7 +103,7 @@ describe("frozen Bot attachment delivery", () => {
     } finally { f.db.close() }
   })
 
-  it("quotes only the Hook-approved replacement after a plain document was rewritten", () => {
+  it.each([false, true])("quotes only the Hook-approved replacement when it equals the wire text (%s)", sameWire => {
     const f = fixture()
     try {
       const file = f.store.retainInputFile(f.a.id, { filename: "notes.txt", size: 12, truncated: false,
@@ -111,7 +111,7 @@ describe("frozen Bot attachment delivery", () => {
         join(tmpdir(), ".bot-deliveries", "b".repeat(64), "notes.txt"))
       const ids = [file.botInputId!]
       const original = "original denied question"
-      const replacement = "approved replacement"
+      const replacement = sameWire ? original : "approved replacement"
       const recipients = f.store.preflightAttachments({ botId: f.a.id, inputIds: ids, userText: original })
       const parts = [{ type: "text" as const, text: original }, { type: "attachment" as const, attachmentId: ids[0] }]
       const task = f.store.enqueue({ botId: f.a.id, requestId: "rewritten-layout", inputFileIds: ids,

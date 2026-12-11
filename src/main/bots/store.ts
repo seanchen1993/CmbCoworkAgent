@@ -4238,6 +4238,7 @@ export class BotStore {
     const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
     const parts = botTaskParts(task)
     const compiledBody = parts ? compileBotParts(task, parts, files).message.trim() : undefined
+    const displayAdmitted = Boolean(compiledBody && compiledBody === body?.trim())
     if (origin.kind === "user" && origin.attachmentSubmission?.excerpts?.length) {
       const submission = origin.attachmentSubmission
       if (!submission.parts) assertPreparedBotExcerpts(submission, body)
@@ -4254,10 +4255,13 @@ export class BotStore {
     this.transaction(() => {
       this.db.run("UPDATE bot_tasks SET origin_json=?,work_review_prepared=? WHERE id=?",
         [JSON.stringify({ ...origin, allowedInputFileIds,
-          attachmentDisplayAdmitted: compiledBody && compiledBody === body?.trim() ? true : undefined
+          attachmentDisplayAdmitted: displayAdmitted || undefined
         }), body === null ? 0 : 1, taskId])
       if (body === null) return
-      this.db.run("UPDATE bot_tasks SET prepared_input=? WHERE id=?", [body === task.message ? null : body, taskId])
+      // The V2 task message can be just the authored text. A Hook that drops the
+      // file may return exactly that wire text, which still differs from the compiled input.
+      const unchanged = body === task.message && (!parts || displayAdmitted)
+      this.db.run("UPDATE bot_tasks SET prepared_input=? WHERE id=?", [unchanged ? null : body, taskId])
       if (task.state !== "queued") this.supersedeUnpublishedWorkResults(task, body)
       // A rewritten creation request invalidates the original goal and its derived title.
       // Resolving its own picker receipt does not change the submitted goal.
