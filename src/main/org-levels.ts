@@ -21,7 +21,10 @@ export function deriveUpperOrgLevelsFromPath(pathName?: string): OrgLevels {
           .filter(Boolean)
       : []
   const itDeptIndex = parts.findIndex((part) => part.includes("信息技术部"))
-  if (itDeptIndex < 0) return EMPTY_ORG_LEVELS
+  if (itDeptIndex < 0) {
+    if (parts.length === 0) return EMPTY_ORG_LEVELS
+    return { ...EMPTY_ORG_LEVELS, upperOrgLv1: parts[parts.length - 1] }
+  }
 
   const lowerParts = parts.slice(itDeptIndex + 1)
   const startsWithTeam = lowerParts[0]?.includes("团队") ?? false

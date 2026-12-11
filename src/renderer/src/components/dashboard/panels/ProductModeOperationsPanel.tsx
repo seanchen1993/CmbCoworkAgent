@@ -177,8 +177,14 @@ export function ProductModeOperationsPanel({
               {data.users.map((user, index) => (
                 <div key={user.id} className="flex items-center gap-2 text-[11px]">
                   <span className="w-5 text-amber-600">{index + 1}</span>
-                  <span className="w-28 truncate" title={user.name}>
+                  <span className="max-w-24 shrink-0 truncate" title={user.name}>
                     {user.name}
+                  </span>
+                  <span
+                    className="max-w-32 shrink-0 truncate text-muted-foreground"
+                    title={user.id}
+                  >
+                    ({user.id})
                   </span>
                   <div className="h-1 flex-1 rounded bg-muted">
                     <div
@@ -229,9 +235,15 @@ export function ProductModeOperationsPanel({
                   ["绑定原型", "绑定到需求的原型数，按原型 ID 去重。"],
                   ["发布到需求空间 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
                   ["本地进入设计", "从本地需求入口建立设计关联的需求数，按需求 ID 去重。"],
-                  ["需求空间 3.0 进入设计", "从需求空间 3.0 入口建立设计关联的需求数，按需求 ID 去重。"],
+                  [
+                    "需求空间 3.0 进入设计",
+                    "从需求空间 3.0 入口建立设计关联的需求数，按需求 ID 去重。"
+                  ],
                   ["本地进入开发", "从本地需求入口建立开发关联的需求数，按需求 ID 去重。"],
-                  ["需求空间 3.0 进入开发", "从需求空间 3.0 入口建立开发关联的需求数，按需求 ID 去重。"]
+                  [
+                    "需求空间 3.0 进入开发",
+                    "从需求空间 3.0 入口建立开发关联的需求数，按需求 ID 去重。"
+                  ]
                 ].map(([label, explanation]) => (
                   <th key={label} className="px-3 py-2 text-left font-medium whitespace-nowrap">
                     {label}

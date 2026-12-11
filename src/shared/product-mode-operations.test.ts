@@ -57,4 +57,19 @@ describe("aggregateProductOperations", () => {
     )
     expect(result.totals.created).toBe(1)
   })
+
+  it("uses the organization path for product events without a room field", () => {
+    const result = aggregateProductOperations(
+      [
+        {
+          ...at("product.requirement.created", "r1", "2026-12-02"),
+          upperOrgLv1: "",
+          pathName: "总行/零售客群部/系统平台产品团队"
+        }
+      ],
+      range
+    )
+    expect(result.orgs).toEqual([{ name: "系统平台产品团队", count: 1 }])
+    expect(result.users[0]).toMatchObject({ id: "u1", name: "甲" })
+  })
 })

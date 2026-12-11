@@ -17,6 +17,8 @@ export interface ProductEventFact {
   eventTime: string
   userName?: string
   sapId?: string
+  orgName?: string
+  pathName?: string
   upperOrgLv1?: string
   upperOrgLv2?: string
   properties: {
@@ -111,7 +113,15 @@ export function aggregateProductOperations(
     if (event.eventName === PRODUCT_EVENTS.created) created.add(id)
     if (event.eventName === PRODUCT_EVENTS.prd) prd.add(id)
     if (event.eventName === PRODUCT_EVENTS.published) published.add(id)
-    const org = event.upperOrgLv1?.trim() || "未归类"
+    const org =
+      event.upperOrgLv1?.trim() ||
+      event.pathName
+        ?.split("/")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .at(-1) ||
+      event.orgName?.trim() ||
+      "未归类"
     const detail = orgDetails.get(org) ?? {
       name: org,
       created: 0,

@@ -16497,7 +16497,7 @@ async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOpti
       query: { bool: { filter } },
       sort: [{ eventTime: "asc" }, { eventId: "asc" }],
       _source: [
-        "eventName", "eventTime", "userName", "sapId", "upperOrgLv1", "upperOrgLv2",
+        "eventName", "eventTime", "userName", "sapId", "orgName", "pathName", "upperOrgLv1", "upperOrgLv2",
         "properties.requirementId", "properties.requirementName", "properties.prototypeId",
         "properties.entrySurface", "properties.systemId"
       ],
