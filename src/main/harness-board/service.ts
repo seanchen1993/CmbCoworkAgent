@@ -5,6 +5,11 @@ import {
   markHarnessStageAttributionDirty
 } from "../services/harness-stage-attribution"
 import { normalizeHarnessAdapterWatchRefs } from "./adapter-detail-normalizer"
+import {
+  startDetailTiming,
+  startInvocationTiming,
+  startParseTiming
+} from "./invocation-performance"
 import { harnessRunInspections } from "./run-inspect-cache"
 import { beginHarnessFeatureCatalogRead, harnessProjectDeleted, harnessProjectInactive, publishFeatureRepositoryMappings } from "./feature-catalog-lifecycle"
 import {
@@ -1365,18 +1370,23 @@ async function runHarnessInvocationAsync(
   configured: ConfiguredHarnessInvocation,
   logOptions: HarnessInvocationLogOptions | undefined,
   timeoutMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  requestSignal = signal
 ): Promise<Buffer> {
+  const timing = startInvocationTiming(configured.configKey, requestSignal)
   const release = await harnessInvocationSemaphore.acquire()
+  timing.acquired()
 
   try {
     if (signal?.aborted) throw harnessDetailCancelledError()
     const { cwd, invocation } = configured
     if (logOptions) logHarnessInvocationStart(configured, logOptions)
     const stdoutBuffer = await new Promise<Buffer>((resolvePromise, rejectPromise) => {
+      timing.preparing()
       const roots = [cwd]
       const executable = prepareMarketCommand(invocation.executable, cwd, roots)
       const args = invocation.args.map((arg) => prepareMarketCommand(arg, cwd, roots).command)
+      timing.spawning()
       const child = spawn(executable.command, args, {
         cwd: executable.cwd,
         env: {
@@ -1388,6 +1398,7 @@ async function runHarnessInvocationAsync(
         windowsHide: true
       })
 
+      child.once("spawn", timing.spawned)
       const stdoutChunks: Buffer[] = []
       const stderrChunks: Buffer[] = []
       let stdoutLength = 0
@@ -1405,6 +1416,7 @@ async function runHarnessInvocationAsync(
       const settle = (callback: () => void): void => {
         if (settled) return
         settled = true
+        timing.ended()
         clearTimeout(timer)
         signal?.removeEventListener("abort", handleAbort)
         callback()
@@ -1419,6 +1431,7 @@ async function runHarnessInvocationAsync(
       if (signal?.aborted) handleAbort()
 
       const appendChunk = (chunks: Buffer[], chunk: Buffer, currentLength: number): number => {
+        timing.output()
         const nextLength = currentLength + chunk.length
         chunks.push(chunk)
         if (nextLength > HARNESS_ADAPTER_MAX_BUFFER && !exceededMaxBuffer) {
@@ -1483,9 +1496,11 @@ async function runHarnessInvocationAsync(
         })
       })
     })
+    timing.success(stdoutBuffer)
     if (logOptions) logHarnessInvocationSuccess(stdoutBuffer, logOptions)
     return stdoutBuffer
   } catch (error) {
+    timing.failure(error, Boolean(signal?.aborted))
     if (signal?.aborted) throw harnessDetailCancelledError()
     if (logOptions) logHarnessInvocationFailure(configured, logOptions, error)
     const message =
@@ -1503,6 +1518,7 @@ async function runHarnessInvocationAsync(
     )
   } finally {
     release()
+    timing.finish()
   }
 }
 
@@ -2654,7 +2670,8 @@ function runSharedRunInspection(
         configured,
         harnessCommandLogOptions("run"),
         HARNESS_ADAPTER_TIMEOUT_MS,
-        sharedSignal
+        sharedSignal,
+        signal
       ),
     signal
   )
@@ -3939,6 +3956,7 @@ async function runInspectAdapterBatch(
     signal
   )
 
+  const finishParse = startParseTiming(stdoutBuffer, configKey, signal)
   try {
     return await parseHarnessAdapterDetailBatchInWorker(
       stdoutBuffer,
@@ -3965,6 +3983,8 @@ async function runInspectAdapterBatch(
       }
     }
     throw error
+  } finally {
+    finishParse()
   }
 }
 
@@ -4015,6 +4035,7 @@ export async function getHarnessProjectDetails(
 ): Promise<Record<string, HarnessProjectDetailViewModel>> {
   const scope = options.scope ?? makeHarnessDetailScope("harness-project-details")
   const request = beginHarnessDetailRequest(scope)
+  const finishTiming = startDetailTiming(request.signal, "project_status", projectIds.length)
   const catalog = beginHarnessFeatureCatalogRead(projectIds)
   const complete = new Set<string>()
   try {
@@ -4036,6 +4057,7 @@ export async function getHarnessProjectDetails(
   } finally {
     catalog.finish()
     request.finish()
+    finishTiming()
   }
 }
 
@@ -4210,10 +4232,12 @@ export async function getHarnessRunDetail(
 ): Promise<HarnessRunDetailViewModel> {
   const scope = options.scope ?? makeHarnessDetailScope("harness-run-detail")
   const request = beginHarnessDetailRequest(scope)
+  const finishTiming = startDetailTiming(request.signal, "feature_status", 1)
   try {
     return await loadHarnessRunDetail(projectId, slug, scope, request.signal)
   } finally {
     request.finish()
+    finishTiming()
   }
 }
 
@@ -4390,6 +4414,7 @@ async function loadHarnessRunDetail(
     signal
   )
   throwIfHarnessDetailCancelled(signal)
+  const finishParse = startParseTiming(buffer, configured.configKey, signal)
   let projection: HarnessAdapterRunProjection
   try {
     // The worker transfers/detaches its input. Keep the shared inspection buffer
@@ -4415,6 +4440,8 @@ async function loadHarnessRunDetail(
       }
     }
     throw error
+  } finally {
+    finishParse()
   }
   const skipNodeAvailable = hasConfiguredHarnessInvocationInContext(context, "skipNode")
   const selectedDeployUnits = workerContext.selectedDeployUnits ?? []
