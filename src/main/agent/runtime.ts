@@ -4360,6 +4360,7 @@ export async function retireThreadCheckpointers(threadId: string): Promise<void>
 
 const DEFAULT_RETRY_MAX_ATTEMPTS = MODEL_RETRY_DEFAULT_COUNT + 1
 const RETRY_BASE_DELAY_MS = 1000
+const MANAGED_MODEL_RETRY_MINUTES = 60
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -4385,8 +4386,10 @@ function computeBackoffDelay(attempt: number): number {
 
 export type { FetchErrorInfo } from "../models/model-fetch-error"
 
-/** Hooks invoked by the retrying fetch wrapper so the UI can display/clear status. */
+/** Request retry context and progress callbacks shared by the turn's models. */
 export interface ModelRetryHooks {
+  /** A managed turn can outlive the run when the user stops automatic progression. */
+  isManagedSession?: () => boolean
   onRetry?: (info: ModelRetryInfo) => void
   /** Called just before the retry request is sent. */
   onRetryStart?: (info: ModelRetryInfo) => void
@@ -4512,6 +4515,25 @@ export function createRetryingFetch(
     const retryCount = (count: number | null | undefined): number | undefined =>
       count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
+    const retryPolicy = (status?: number) => {
+      if (hooks?.isManagedSession?.()) {
+        return {
+          managed: true,
+          maxRetries: MODEL_RETRY_UNLIMITED,
+          timeoutMinutes: MANAGED_MODEL_RETRY_MINUTES,
+          override: false
+        }
+      }
+      const rule = status === undefined ? undefined : settings.statusOverrides[status]
+      const limit = typeof rule === "object" ? MODEL_RETRY_UNLIMITED : retryCount(rule)
+      return {
+        managed: false,
+        maxRetries: limit ?? defaultMaxRetries,
+        timeoutMinutes:
+          typeof rule === "object" ? rule.timeoutMinutes : settings.unlimitedTimeoutMinutes,
+        override: limit !== undefined
+      }
+    }
     let pendingRetry: ModelRetryInfo | undefined
     let firstRetryAt: number | undefined
     let deadlineAt: number | undefined
@@ -4564,29 +4586,44 @@ export function createRetryingFetch(
       }), { status, requestId, rawBody })
     }
 
-    const waitBeforeRetry = async (
-      attempt: number,
-      maxRetries: number,
-      reason: string,
-      timeoutMinutes: number | null,
-      httpFailure?: typeof lastHttpFailure
-    ): Promise<void> => {
-      const now = Date.now()
-      firstRetryAt ??= now
-      if (maxRetries === MODEL_RETRY_UNLIMITED && timeoutMinutes !== null) {
+    const setRetryDeadline = (policy: ReturnType<typeof retryPolicy>): void => {
+      const { maxRetries, timeoutMinutes } = policy
+      if (
+        firstRetryAt !== undefined &&
+        maxRetries === MODEL_RETRY_UNLIMITED &&
+        timeoutMinutes !== null
+      ) {
         activeTimeoutMinutes = timeoutMinutes
         deadlineAt = firstRetryAt + timeoutMinutes * 60_000
       } else {
         activeTimeoutMinutes = undefined
         deadlineAt = undefined
       }
+    }
+    const waitBeforeRetry = async (
+      attempt: number,
+      policy: ReturnType<typeof retryPolicy>,
+      reason: string,
+      httpFailure?: typeof lastHttpFailure
+    ): Promise<boolean> => {
+      const now = Date.now()
+      firstRetryAt ??= now
+      const { maxRetries } = policy
+      setRetryDeadline(policy)
       lastHttpFailure = httpFailure
       const retryAt = now + computeBackoffDelay(attempt)
       const delayMs = Math.max(0, Math.min(retryAt, deadlineAt ?? retryAt) - now)
       console.warn(`[Runtime] fetch ${reason}, retry ${attempt}/${maxRetries} after ${delayMs}ms`)
-      if (delayMs === 0) return
+      if (delayMs === 0) return true
       showRetry({ attempt, maxRetries, reason, delayMs, phase: "waiting", retryAt, deadlineAt })
       await sleep(delayMs, parentSignal)
+      // Stopping managed mode keeps the chat alive. Check its own limit before sending again.
+      if (!policy.managed) return true
+      const current = retryPolicy(httpFailure?.status)
+      if (current.managed) return true
+      setRetryDeadline(current)
+      if (pendingRetry) Object.assign(pendingRetry, { maxRetries: current.maxRetries, deadlineAt })
+      return current.maxRetries === MODEL_RETRY_UNLIMITED || attempt <= current.maxRetries
     }
 
     // Capture the raw error body before the SDK consumes it. The OpenAI SDK only
@@ -4734,12 +4771,9 @@ export function createRetryingFetch(
           clearRetry()
           return response
         }
-        const rule = settings.statusOverrides[res.status]
-        const retryLimit = typeof rule === "object" ? MODEL_RETRY_UNLIMITED : retryCount(rule)
-        const timeoutMinutes = typeof rule === "object" ? rule.timeoutMinutes : settings.unlimitedTimeoutMinutes
-        const maxRetries = retryLimit ?? defaultMaxRetries
-        const retryableByDefault = isRetryableStatus(res.status)
-        let retryable = retryableByDefault || retryLimit !== undefined
+        const policy = retryPolicy(res.status)
+        const { maxRetries } = policy
+        let retryable = isRetryableStatus(res.status) || policy.override
         let capturedBody: Promise<string | undefined> | undefined
         if (retryable || res.status === 485) {
           // Leave context overflow and Maodou quota errors to their existing handlers.
@@ -4761,19 +4795,26 @@ export function createRetryingFetch(
           return response
         }
 
-        // Drain body to free the connection before retrying.
-        try {
-          await res.arrayBuffer()
-        } catch {
-          /* ignore */
+        // readModelErrorBody drained a clone. Keep the original available if managed mode stops.
+        if (!policy.managed) {
+          try {
+            await res.arrayBuffer()
+          } catch {
+            /* ignore */
+          }
         }
         cleanup()
         parentSignal?.throwIfAborted()
 
-        await waitBeforeRetry(attempt, maxRetries, `HTTP ${res.status}`, timeoutMinutes, {
+        const retry = await waitBeforeRetry(attempt, policy, `HTTP ${res.status}`, {
           status: res.status,
           requestId: res.headers.get("x-request-id") ?? undefined
         })
+        if (!retry) {
+          clearRetry()
+          return await prepareErrorResponse(res, capturedBody)
+        }
+        if (policy.managed) void res.body?.cancel().catch(() => {})
       } catch (err) {
         cleanup()
 
@@ -4790,11 +4831,14 @@ export function createRetryingFetch(
         const rawMsg = err instanceof Error ? err.message : String(err)
         const reason = isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
 
-        if (defaultMaxRetries !== MODEL_RETRY_UNLIMITED && attempt > defaultMaxRetries) {
+        const policy = retryPolicy()
+        if (
+          (policy.maxRetries !== MODEL_RETRY_UNLIMITED && attempt > policy.maxRetries) ||
+          !(await waitBeforeRetry(attempt, policy, reason || "network error"))
+        ) {
           clearRetry()
           throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
         }
-        await waitBeforeRetry(attempt, defaultMaxRetries, reason || "network error", settings.unlimitedTimeoutMinutes)
       } finally {
         cleanup()
         if (parentSignal?.aborted) clearRetry()

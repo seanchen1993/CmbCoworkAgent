@@ -23,7 +23,6 @@ import {
   prepareManagedBizRetryRun,
   prepareManagedHarnessSession,
   prepareManagedHarnessSessionGrant,
-  prepareManagedProviderRetryRun,
   startManagedHarnessSession,
   startPreparedManagedAgentRun,
   type CreateManagedHarnessSessionInput
@@ -36,15 +35,13 @@ import {
 } from "./managed-run-existing-session"
 import { reportManagedRunEnded, reportManagedRunStarted } from "./managed-run-telemetry"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
-import { MAX_MANAGED_PROVIDER_RETRIES } from "../../shared/managed-run-retry"
 import {
   DEFAULT_MANAGED_RUN_POLICY,
   resolveContextUsageRatio,
   resolveManagedRunDecision,
   resolveManagedRunRetryLimit,
   MANAGED_RUN_RETRY_LIMIT_MESSAGE,
-  type ManagedRunPolicyEvaluation,
-  type ManagedProviderRetryPlan
+  type ManagedRunPolicyEvaluation
 } from "./managed-run-policy"
 import type {
   AgentTurnEndEvent,
@@ -88,7 +85,6 @@ interface HarnessFeatureContext {
 }
 
 const featureLocks = new AsyncKeyedLock()
-const providerRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const stopRequestedRunIds = new Set<string>()
 const MANAGED_RUN_REASON_MAX_LENGTH = 1024
 
@@ -245,13 +241,6 @@ function lastRunSummary(run: ManagedRunSnapshot): ManagedRunSummary {
   return managedRunStore.getLatestRun(run.projectId, run.featureId) ?? run
 }
 
-function cancelProviderRetry(projectId: string, featureId: string): void {
-  const key = featureKey(projectId, featureId)
-  const timer = providerRetryTimers.get(key)
-  if (timer) clearTimeout(timer)
-  providerRetryTimers.delete(key)
-}
-
 function isManagedRunStopRequested(run: Pick<ManagedRunSnapshot, "runId">): boolean {
   return stopRequestedRunIds.has(run.runId)
 }
@@ -357,222 +346,6 @@ function buildManagedRunDecisionFacts(
   }
 }
 
-async function scheduleProviderRetry(
-  run: ManagedRunSnapshot,
-  delivery: AgentRunDelivery,
-  decisionEventId: string,
-  retryPlan: ManagedProviderRetryPlan
-): Promise<void> {
-  if (isManagedRunStopRequested(run)) return
-  const retryNumber = retryPlan.retryNumber
-  if (!run.currentSession?.threadId || !run.decisionBaseline?.nodeId) {
-    await markTerminal(
-      run,
-      "failed",
-      "模型服务重试缺少当前会话或阶段基线，已结束托管",
-      "run_failed",
-      decisionEventId,
-      "provider_retry_missing_session"
-    )
-    return
-  }
-  cancelProviderRetry(run.projectId, run.featureId)
-  const delayMs = retryPlan.delayMs
-  const nextRetryAt = formatGmt8Timestamp(new Date(Date.now() + delayMs))
-  const persisted = managedRunStore.updateSnapshot(
-    {
-      ...run,
-      status: "running",
-      nextRetryAt
-    },
-    {
-      type: "provider_retry_scheduled",
-      scope: "stage",
-      nodeId: run.decisionBaseline.nodeId,
-      threadId: run.currentSession.threadId,
-      decisionEventId,
-      retryNumber,
-      retryAt: nextRetryAt,
-      delayMs,
-      reasonCode: `provider_error_${retryNumber}_of_${MAX_MANAGED_PROVIDER_RETRIES}`,
-      summary: `${delayMs / 1000} 秒后在原会话自动发送“继续当前任务”`
-    }
-  )
-  publishManagedRunChanged(lastRunSummary(persisted))
-  const key = featureKey(run.projectId, run.featureId)
-  providerRetryTimers.set(
-    key,
-    setTimeout(() => {
-      providerRetryTimers.delete(key)
-      void processProviderRetry(persisted, delivery).catch((error) => {
-        console.warn("[ManagedRun] Provider retry failed:", error)
-      })
-    }, delayMs)
-  )
-}
-
-function reschedulePendingProviderRetry(
-  scheduledRun: ManagedRunSnapshot,
-  delivery: AgentRunDelivery
-): void {
-  const key = featureKey(scheduledRun.projectId, scheduledRun.featureId)
-  cancelProviderRetry(scheduledRun.projectId, scheduledRun.featureId)
-  providerRetryTimers.set(
-    key,
-    setTimeout(() => {
-      providerRetryTimers.delete(key)
-      void processProviderRetry(scheduledRun, delivery).catch((error) => {
-        console.warn("[ManagedRun] Provider retry reschedule failed:", error)
-      })
-    }, 1_000)
-  )
-}
-
-async function processProviderRetry(
-  scheduledRun: ManagedRunSnapshot,
-  delivery: AgentRunDelivery
-): Promise<void> {
-  await featureLocks.withKey(
-    featureKey(scheduledRun.projectId, scheduledRun.featureId),
-    async () => {
-      const record = managedRunStore.getRun(scheduledRun)
-      if (
-        !record.snapshot ||
-        record.corrupt ||
-        record.snapshot.status !== "running" ||
-        record.snapshot.nextRetryAt !== scheduledRun.nextRetryAt ||
-        isManagedRunStopRequested(record.snapshot)
-      )
-        return
-      if (hasActiveFeatureThread(scheduledRun.projectId, scheduledRun.featureId)) {
-        reschedulePendingProviderRetry(scheduledRun, delivery)
-        return
-      }
-
-      let feature: Awaited<ReturnType<typeof inspectHarnessManagedFeatureStatus>>
-      const sourceEvent = managedRunStore.appendEvent(record.snapshot, {
-        type: "provider_retry_timer_elapsed",
-        scope: "stage",
-        nodeId: record.snapshot.decisionBaseline?.nodeId,
-        threadId: record.snapshot.currentSession?.threadId,
-        retryNumber: record.snapshot.providerRetryCount + 1,
-        summary: "模型服务重试等待时间已到"
-      })
-      try {
-        feature = await inspectHarnessManagedFeatureStatus(
-          scheduledRun.projectId,
-          scheduledRun.featureId
-        )
-      } catch (error) {
-        const failure = recordManagedRunDecision({
-          run: record.snapshot,
-          sourceEvent,
-          policyResult: {
-            type: "provider_retry",
-            proposedAction: "fail_managed_run",
-            reasonCode: "feature_inspection_failed"
-          },
-          decisionAction: "fail_managed_run",
-          summary: "模型服务重试前无法检查 Feature 状态"
-        })
-        await markTerminal(
-          failure.run,
-          "failed",
-          error instanceof Error ? error.message : String(error),
-          "run_failed",
-          failure.event.eventId,
-          "feature_inspection_failed"
-        )
-        return
-      }
-      if (isManagedRunStopRequested(record.snapshot)) return
-      const inspectedDecision = resolveManagedRunDecision({
-        run: record.snapshot,
-        feature,
-        terminal: {
-          outcome: "error",
-          endReason: { code: "provider_error", retryable: true }
-        }
-      })
-      if (inspectedDecision.policyResult.type !== "provider_retry") {
-        await finishManagedRunFromDecision(record.snapshot, sourceEvent, {
-          ...inspectedDecision,
-          policyResult: {
-            ...inspectedDecision.policyResult,
-            facts: buildManagedRunDecisionFacts(record.snapshot, feature)
-          }
-        })
-        return
-      }
-      const currentThreadId = record.snapshot.currentSession?.threadId
-      if (!currentThreadId) {
-        const missing = recordManagedRunDecision({
-          run: record.snapshot,
-          sourceEvent,
-          policyResult: {
-            type: "provider_retry",
-            proposedAction: "fail_managed_run",
-            reasonCode: "missing_current_thread"
-          },
-          decisionAction: "fail_managed_run",
-          summary: "模型服务重试缺少来源会话"
-        })
-        await markTerminal(
-          missing.run,
-          "failed",
-          "模型服务重试缺少来源会话",
-          "run_failed",
-          missing.event.eventId,
-          "missing_current_thread"
-        )
-        return
-      }
-
-      let running = record.snapshot
-      try {
-        const prepared = prepareManagedProviderRetryRun(currentThreadId, delivery)
-        const counted = await prepareManagedRetryAttempt(running, sourceEvent, "provider")
-        if (!counted) return
-        running = counted
-        const retryDecision = recordManagedRunDecision({
-          run: counted,
-          sourceEvent,
-          policyResult: {
-            type: "provider_retry",
-            proposedAction: "continue_current_thread",
-            reasonCode: `provider_error_${counted.providerRetryCount}_of_${MAX_MANAGED_PROVIDER_RETRIES}`,
-            facts: buildManagedRunDecisionFacts(counted, feature)
-          },
-          decisionAction: "continue_current_thread",
-          summary: "在原会话继续模型服务重试",
-          sourceThreadId: currentThreadId
-        })
-        running = retryDecision.run
-        await startPreparedManagedAgentRun(prepared, undefined, running.botOperationId)
-        const published = managedRunStore.updateSnapshot(running, {
-          type: "session_continued",
-          scope: "stage",
-          nodeId: feature.currentNodeId,
-          targetThreadId: currentThreadId,
-          decisionEventId: retryDecision.event.eventId,
-          summary: "已在原会话发送模型服务重试消息"
-        })
-        publishManagedRunChanged(lastRunSummary(published))
-      } catch (error) {
-        await finishManagedRunFromDecision(running, sourceEvent, {
-          policyResult: {
-            type: "provider_retry",
-            proposedAction: "fail_managed_run",
-            reasonCode: "provider_retry_action_failed",
-            facts: buildManagedRunDecisionFacts(running, feature)
-          },
-          summary: error instanceof Error ? error.message : String(error)
-        })
-      }
-    }
-  )
-}
-
 async function markTerminal(
   run: ManagedRunSnapshot,
   status: "cancelled" | "failed" | "completed",
@@ -582,7 +355,6 @@ async function markTerminal(
   reasonCode?: string,
   decisionNotificationId?: string
 ): Promise<void> {
-  cancelProviderRetry(run.projectId, run.featureId)
   const now = formatGmt8Timestamp()
   const persistedReason = boundedManagedRunReason(reason)
   const next: ManagedRunSnapshot = {
@@ -620,50 +392,32 @@ async function markTerminal(
   publishManagedRunChanged(lastRunSummary(persisted))
 }
 
-async function finishManagedRunFromDecision(
+async function finishManagedRunAtRetryLimit(
   run: ManagedRunSnapshot,
   sourceEvent: ManagedRunSourceRef,
   evaluation: ManagedRunPolicyEvaluation
 ): Promise<void> {
-  let terminalEvaluation = evaluation
-  const action = evaluation.policyResult.proposedAction
-  if (action !== "fail_managed_run" && action !== "complete_managed_run") {
-    console.warn("[ManagedRun] Unexpected terminal decision:", evaluation.policyResult)
-    terminalEvaluation = {
-      policyResult: {
-        type: "run_termination",
-        proposedAction: "fail_managed_run",
-        reasonCode: "controller_processing_failed"
-      },
-      summary: "托管重试收到无法执行的决策，已结束托管，请检查后重新开始"
-    }
-  }
-  const terminalAction =
-    terminalEvaluation.policyResult.proposedAction === "complete_managed_run"
-      ? "complete_managed_run"
-      : "fail_managed_run"
   const decision = recordManagedRunDecision({
     run,
     sourceEvent,
-    policyResult: terminalEvaluation.policyResult,
-    decisionAction: terminalAction,
-    summary: terminalEvaluation.summary
+    policyResult: evaluation.policyResult,
+    decisionAction: "fail_managed_run",
+    summary: evaluation.summary
   })
   await markTerminal(
     decision.run,
-    terminalAction === "complete_managed_run" ? "completed" : "failed",
-    terminalEvaluation.summary,
-    terminalAction === "complete_managed_run" ? "run_completed" : "run_failed",
+    "failed",
+    evaluation.summary,
+    "run_failed",
     decision.event.eventId,
-    terminalEvaluation.policyResult.reasonCode
+    evaluation.policyResult.reasonCode
   )
 }
 
 /** Called under the existing Feature lock, immediately before an actual retry attempt. */
-async function prepareManagedRetryAttempt(
+async function prepareManagedBizRetryAttempt(
   run: ManagedRunSnapshot,
-  sourceEvent: ManagedRunSourceRef,
-  kind: "provider" | "business"
+  sourceEvent: ManagedRunSourceRef
 ): Promise<ManagedRunSnapshot | null> {
   const record = managedRunStore.getRun(run)
   const current = record.snapshot
@@ -677,13 +431,12 @@ async function prepareManagedRetryAttempt(
   }
   const limit = resolveManagedRunRetryLimit(current)
   if (limit) {
-    await finishManagedRunFromDecision(current, sourceEvent, limit)
+    await finishManagedRunAtRetryLimit(current, sourceEvent, limit)
     return null
   }
   const counted = managedRunStore.updateSnapshot({
     ...current,
     totalRetryCount: (current.totalRetryCount ?? 0) + 1,
-    providerRetryCount: current.providerRetryCount + (kind === "provider" ? 1 : 0),
     nextRetryAt: undefined
   })
   publishManagedRunChanged(lastRunSummary(counted))
@@ -810,26 +563,6 @@ async function inspectAndLaunch(
     )
     return
   }
-  if (policyResult.proposedAction === "schedule_provider_retry") {
-    if (!evaluation.providerRetryPlan) {
-      await finishManagedRunFromDecision(decidedRun, sourceEvent, {
-        policyResult: {
-          type: "run_termination",
-          proposedAction: "fail_managed_run",
-          reasonCode: "controller_processing_failed"
-        },
-        summary: "模型服务重试决策缺少执行计划，已结束托管"
-      })
-      return
-    }
-    await scheduleProviderRetry(
-      decidedRun,
-      delivery,
-      decision.event.eventId,
-      evaluation.providerRetryPlan
-    )
-    return
-  }
 
   if (!feature.nextAction) {
     await markTerminal(
@@ -938,7 +671,6 @@ async function inspectAndLaunch(
       return
     }
     const created = await createAndStartManagedHarnessSession(sessionInput)
-    const advancesStage = policyResult.type === "biz_progress"
     const persisted = managedRunStore.updateSnapshot(
       {
         ...decidedRun,
@@ -953,8 +685,7 @@ async function inspectAndLaunch(
           nodeStatus: feature.currentNodeStatus,
           nextActionHash: feature.nextActionHash
         },
-        providerRetryCount:
-          terminal?.outcome === "success" || advancesStage ? 0 : decidedRun.providerRetryCount,
+        providerRetryCount: 0,
         nextRetryAt: undefined
       },
       {
@@ -1097,7 +828,6 @@ export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolea
     return false
   }
   stopRequestedRunIds.add(input.runId)
-  cancelProviderRetry(input.projectId, input.featureId)
 
   return featureLocks.withKey(featureKey(input.projectId, input.featureId), async () => {
     const current = managedRunStore.findRunningRun(input.projectId, input.featureId)
@@ -1334,7 +1064,7 @@ export async function resolveManagedBizRetryDecision(
 
     const retryLimit = resolveManagedRunRetryLimit(run)
     if (retryLimit) {
-      await finishManagedRunFromDecision(run, input.sourceEvent, retryLimit)
+      await finishManagedRunAtRetryLimit(run, input.sourceEvent, retryLimit)
       return { applied: false, message: MANAGED_RUN_RETRY_LIMIT_MESSAGE }
     }
 
@@ -1353,7 +1083,7 @@ export async function resolveManagedBizRetryDecision(
         input.delivery,
         input.message?.trim() || "继续当前任务"
       )
-      const retryRun = await prepareManagedRetryAttempt(run, input.sourceEvent, "business")
+      const retryRun = await prepareManagedBizRetryAttempt(run, input.sourceEvent)
       if (!retryRun) return { applied: false, message: "托管运行已停止，未执行重试。" }
       if (input.isCurrent?.() === false) return { applied: false, message: "原招乎绑定已变化，未继续执行。" }
       try {
@@ -1426,7 +1156,7 @@ export async function resolveManagedBizRetryDecision(
     }
     const prepared = await prepareManagedHarnessSession(sessionInput)
     if (input.isCurrent?.() === false) return { applied: false, message: "原招乎绑定已变化，未创建新会话。" }
-    const retryRun = await prepareManagedRetryAttempt(run, input.sourceEvent, "business")
+    const retryRun = await prepareManagedBizRetryAttempt(run, input.sourceEvent)
     if (!retryRun) return { applied: false, message: "托管运行已停止，未执行重试。" }
     if (input.isCurrent?.() === false) return { applied: false, message: "原招乎绑定已变化，未创建新会话。" }
     let created: Awaited<ReturnType<typeof createManagedHarnessSession>>
@@ -1660,27 +1390,15 @@ export async function handleAutoModeAgentTurnEnd(input: AutoModeAgentTurnEndInpu
       summary: `会话结束：${input.outcome}/${input.endReason.code}`
     })
     if (isManagedRunStopRequested(record.snapshot)) return
-    let activeSnapshot = record.snapshot
-    if (
-      input.outcome === "success" &&
-      (activeSnapshot.providerRetryCount > 0 || activeSnapshot.nextRetryAt)
-    ) {
-      cancelProviderRetry(activeSnapshot.projectId, activeSnapshot.featureId)
-      activeSnapshot = managedRunStore.updateSnapshot({
-        ...activeSnapshot,
-        providerRetryCount: 0,
-        nextRetryAt: undefined
-      })
-    }
     try {
-      await inspectAndLaunch(activeSnapshot, input.delivery, sourceEvent, {
+      await inspectAndLaunch(record.snapshot, input.delivery, sourceEvent, {
         outcome: input.outcome,
         endReason: input.endReason,
         ...(input.contextUsage ? { contextUsage: input.contextUsage } : {})
       })
     } catch (error) {
       const failed = recordManagedRunDecision({
-        run: activeSnapshot,
+        run: record.snapshot,
         sourceEvent,
         policyResult: {
           type: "run_termination",

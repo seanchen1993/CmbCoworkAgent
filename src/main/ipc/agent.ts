@@ -5475,7 +5475,8 @@ function clearStreamFailureDiagnostics(channel: string): void {
 export function buildModelRetryHooks(
   window: BrowserWindow,
   channel: string,
-  isActive: () => boolean = () => true
+  isActive: () => boolean = () => true,
+  managedThreadId?: string
 ): ModelRetryHooks {
   // Ignore late retry events from a previous candidate.
   const candidate = Symbol()
@@ -5494,6 +5495,9 @@ export function buildModelRetryHooks(
     safeSend({ type: "custom", data: { type: "model_retry", ...info } })
   }
   return {
+    isManagedSession: managedThreadId
+      ? () => isActiveManagedRunSession(managedThreadId)
+      : undefined,
     onRetry: sendRetry,
     onRetryStart: sendRetry,
     onRetrySuccess: () => {
@@ -9370,9 +9374,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               disableSubagents: shouldDisableNormalModeSubagents(effectiveAgentMode, metadata),
               traceContext: runtimeTraceContext,
               soloTaskTraceManager,
-              retryHooks: buildModelRetryHooks(window, channel, () =>
-                isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
-              ),
+                retryHooks: buildModelRetryHooks(
+                  window,
+                  channel,
+                  () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                  harnessAgentContext.managedExecution ? threadId : undefined
+                ),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -12293,8 +12300,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               abortSignal: abortController.signal,
               ...foregroundToolPolicy(resumeAgentMode, metadata),
               agentMode: resumeAgentMode,
-              retryHooks: buildModelRetryHooks(window, channel, () =>
-                isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
+              retryHooks: buildModelRetryHooks(
+                window,
+                channel,
+                () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                harnessAgentContext.managedExecution ? threadId : undefined
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -13452,8 +13462,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               abortSignal: abortController.signal,
               ...foregroundToolPolicy(interruptAgentMode, metadata),
               agentMode: interruptAgentMode,
-              retryHooks: buildModelRetryHooks(window, channel, () =>
-                isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
+              retryHooks: buildModelRetryHooks(
+                window,
+                channel,
+                () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                harnessAgentContext.managedExecution ? threadId : undefined
               ),
               onHookResult,
               onFailureFuseNotice,
