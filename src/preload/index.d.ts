@@ -230,6 +230,7 @@ import type {
   ManagedRunSummary,
   ManagedRunThreadCreatedEvent,
   HarnessBoardCatalogPageInput,
+  HarnessCatalogRequestScope,
   HarnessBoardCatalogPageResult
 } from "../shared/harness-board-types"
 import type {
@@ -3420,10 +3421,9 @@ interface CustomAPI {
     onChanged: (callback: () => void) => () => void
   }
   harnessBoard: {
+    sidebarFeatureTimes: () => Promise<Record<string, number>>
     catalogPage: (input: HarnessBoardCatalogPageInput) => Promise<HarnessBoardCatalogPageResult>
-    cancelCatalogRequests: (
-      scope?: "board" | "board-registry" | "board-sidebar" | "board-settings" | "chat-binding"
-    ) => Promise<void>
+    cancelCatalogRequests: (scope?: HarnessCatalogRequestScope) => Promise<void>
     catalog: () => Promise<{
       projects: HarnessProjectListItem[]
       registry: HarnessAdapterRegistryItem[]

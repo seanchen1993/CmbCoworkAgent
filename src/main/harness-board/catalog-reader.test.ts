@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
+import { once } from "node:events"
 import { mkdtemp, rm } from "node:fs/promises"
 import { build } from "esbuild"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
@@ -111,6 +112,41 @@ async function makeCatalog(size: number): Promise<{ projects: string; plugins: s
 }
 
 describe("Harness catalog reader", () => {
+  it("returns only stored feature creation times keyed by project and slug", async () => {
+    const root = await mkdtemp(join(tmpdir(), "sidebar-times-"))
+    tempDirs.push(root)
+    const featureBindingStorePath = join(root, "harness-board-features.v2.json")
+    const bindings = [
+      { projectId: "a", featureId: "same", createdAt: "2026-12-12 08:00:00" },
+      { projectId: "b", featureId: "same", createdAt: "2026-12-11 09:00:00" },
+      { projectId: "a", featureId: "missing", updatedAt: "2026-12-12 10:00:00" },
+      { projectId: "a", featureId: "invalid", createdAt: "invalid" }
+    ]
+    writeFileSync(featureBindingStorePath, JSON.stringify({ version: 2, bindings }))
+    const worker = new Worker(workerBundlePath)
+    try {
+      const response = once(worker, "message")
+      worker.postMessage({
+        type: "read-sidebar-feature-times",
+        requestId: 1,
+        featureBindingStorePath,
+        cancelBuffer: new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+      })
+      const [message] = await response
+      expect(message).toEqual({
+        type: "read-sidebar-feature-times-result",
+        requestId: 1,
+        ok: true,
+        result: {
+          "feature:a:same": Date.UTC(2026, 11, 12),
+          "feature:b:same": Date.UTC(2026, 11, 11, 1)
+        }
+      })
+    } finally {
+      await worker.terminate()
+    }
+  })
+
   it.each(["owner", "whitelist"] as const)("preserves %s source access in project contexts", async (access) => {
     const paths = await makeCatalog(1)
     const plugins = JSON.parse(readFileSync(paths.plugins, "utf8"))

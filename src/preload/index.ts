@@ -300,6 +300,7 @@ import type {
 } from "../shared/feature-delivery"
 import type {
   HarnessBoardCatalogPageInput,
+  HarnessCatalogRequestScope,
   HarnessBoardCatalogPageResult
 } from "../shared/harness-board-types"
 import type {
@@ -4662,14 +4663,14 @@ const api = {
     }
   },
   harnessBoard: {
+    sidebarFeatureTimes: (): Promise<Record<string, number>> =>
+      ipcRenderer.invoke("harnessBoard:sidebarFeatureTimes"),
     catalogPage: (input: HarnessBoardCatalogPageInput): Promise<HarnessBoardCatalogPageResult> =>
       ipcRenderer.invoke(
         "harnessBoard:catalogPage",
         input
       ) as Promise<HarnessBoardCatalogPageResult>,
-    cancelCatalogRequests: (
-      scope?: "board" | "board-registry" | "board-sidebar" | "board-settings" | "chat-binding"
-    ): Promise<void> =>
+    cancelCatalogRequests: (scope?: HarnessCatalogRequestScope): Promise<void> =>
       ipcRenderer.invoke("harnessBoard:cancelCatalogRequests", scope) as Promise<void>,
     catalog: (): Promise<{
       projects: HarnessProjectListItem[]

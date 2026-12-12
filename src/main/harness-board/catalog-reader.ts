@@ -1,6 +1,7 @@
 import { getMarketContentStoredLimit, readContentFileSync } from "../services/market-content"
 import { existsSync, statSync } from "node:fs"
 import { join } from "node:path"
+import { sidebarFeatureKey } from "../../shared/harness-board-types"
 import { parseHookTimestamp } from "../../shared/hook-time"
 import { serialize } from "node:v8"
 import type { PluginMetadata } from "../types"
@@ -706,6 +707,20 @@ function readFeatureBindingRows(path: string): unknown[] {
   const rows = parsed.bindings
   featureBindingCache = { signature, value: rows }
   return rows
+}
+
+export function readSidebarFeatureCreationTimes(path: string): Record<string, number> {
+  const times: Record<string, number> = {}
+  // The normal binding parser fills absent timestamps with the current time.
+  for (const row of readFeatureBindingRows(path)) {
+    if (!isRecord(row)) continue
+    const projectId = text(row.projectId, 512).trim()
+    const slug = text(row.featureId, 2_048).trim()
+    const createdAt = parseHookTimestamp(text(row.createdAt, 128))
+    if (!projectId || !slug || !createdAt) continue
+    times[sidebarFeatureKey(projectId, slug)] ??= createdAt.getTime()
+  }
+  return times
 }
 
 function normalizeDeployUnitMapping(value: unknown): HarnessDeployUnitMapping | null {

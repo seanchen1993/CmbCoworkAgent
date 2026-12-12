@@ -530,6 +530,15 @@ export interface HarnessBoardCatalogPageInput {
   includeRegistry?: boolean
 }
 
+export type HarnessCatalogRequestScope =
+  | NonNullable<HarnessBoardCatalogPageInput["requestScope"]>
+  | "board-feature-times"
+  | "board-settings"
+
+export function sidebarFeatureKey(projectId: string, slug: string): string {
+  return `feature:${projectId}:${slug}`
+}
+
 export interface HarnessBoardCatalogSummary {
   totalProjects: number
   matchedProjects: number

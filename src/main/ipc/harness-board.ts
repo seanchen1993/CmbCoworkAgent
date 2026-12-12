@@ -40,7 +40,8 @@ import {
 } from "../harness-board/service"
 import {
   cancelHarnessCatalogScope,
-  readHarnessCatalogPageInWorker
+  readHarnessCatalogPageInWorker,
+  readSidebarFeatureTimesInWorker
 } from "../harness-board/catalog-client"
 import {
   cancelHarnessKnowledgePreviewOwner,
@@ -141,6 +142,7 @@ import {
 import { projectHarnessPluginRunArtifacts } from "../../shared/harness-plugin-run-artifacts"
 import type {
   HarnessBoardCatalogPageInput,
+  HarnessCatalogRequestScope,
   HarnessBoardCatalogPageResult
 } from "../../shared/harness-board-types"
 
@@ -300,12 +302,13 @@ export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
       )
   )
 
+  ipcMain.handle("harnessBoard:sidebarFeatureTimes", (event) =>
+    readSidebarFeatureTimesInWorker(`${event.sender.id}:board-feature-times`)
+  )
+
   ipcMain.handle(
     "harnessBoard:cancelCatalogRequests",
-    (
-      event,
-      requestedScope?: "board" | "board-registry" | "board-settings" | "chat-binding"
-    ): void => {
+    (event, requestedScope?: HarnessCatalogRequestScope): void => {
       const prefix = `${event.sender.id}:`
       const suffixes = requestedScope
         ? [requestedScope]
@@ -317,6 +320,7 @@ export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
             "board",
             "board-registry",
             "board-sidebar",
+            "board-feature-times",
             "board-settings",
             "chat-binding"
           ]

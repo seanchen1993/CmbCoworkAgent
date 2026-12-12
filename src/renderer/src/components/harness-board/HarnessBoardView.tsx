@@ -154,7 +154,8 @@ import {
 } from "@/lib/harness-sidebar-project-lookup"
 import { canCurrentUserViewMarketItem, getMarketViewerIdCandidates } from "@/lib/market-visibility"
 import { buildUploaderIdCandidates } from "@/lib/skill-data-service"
-import { readStoredStringSet, sortPinnedFirst, toggleStoredStringSet } from "@/lib/sidebar-pinning"
+import { sidebarFeatureTime, sortSidebarGroups } from "@/lib/harness-sidebar-order"
+import { readStoredStringSet, toggleStoredStringSet } from "@/lib/sidebar-pinning"
 import { cn } from "@/lib/utils"
 import { useAppStore } from "@/lib/store"
 import {
@@ -216,6 +217,7 @@ import type {
 import {
   HARNESS_SOURCE,
   MANAGED_RUN_STATUS_LABELS,
+  sidebarFeatureKey,
   type HarnessDeployUnitConfig,
   type HarnessProjectOrder,
   type HarnessSessionWorkspace,
@@ -254,6 +256,7 @@ import {
   useProjectPreferences
 } from "./project-arrangement"
 import { windowHarnessProjectGroups } from "./harness-board-render-window"
+import { parseHookTimestamp } from "../../../../shared/hook-time"
 
 const harnessActionButtonClassName =
   "cursor-pointer group relative overflow-hidden rounded-md shadow-sm transition-all duration-200 hover:-translate-y-px hover:shadow-md"
@@ -509,6 +512,7 @@ type ProjectFeatureSessionGroupSection = "current" | "project" | "other"
 type ProjectFeatureSidebarProject = Omit<HarnessProjectListItem, "lifecycle"> & {
   lifecycle: {
     status: HarnessProjectListItem["lifecycle"]["status"] | "deleted"
+    createAt?: string
   }
 }
 
@@ -847,13 +851,6 @@ function buildHarnessSessionIndex(threads: Thread[]): HarnessSessionIndex {
   }
 
   return { byProject, byProjectSlug, projectSessionsByProject }
-}
-
-function getProjectSessions(
-  index: HarnessSessionIndex,
-  projectId: string
-): HarnessSessionBinding[] {
-  return index.byProject.get(projectId) ?? []
 }
 
 function getFeatureSessions(
@@ -9124,6 +9121,16 @@ export function HarnessBoardView({
   )
 
   const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
+  const [featureTimes, setFeatureTimes] = useState<Record<string, number>>({})
+  const refreshFeatureTimes = useCallback(() => {
+    void window.api.harnessBoard
+      .sidebarFeatureTimes()
+      .then(setFeatureTimes)
+      .catch(() => {
+        // Keep known times and use the earliest session for missing bindings.
+      })
+  }, [])
+  useEffect(refreshFeatureTimes, [refreshFeatureTimes])
   const { prefs, save: savePreferences, ready: preferencesReady } = useProjectPreferences()
   const [orderedIds, setOrderedIds] = useState<string[]>([])
   const projectOrder = useMemo<HarnessProjectOrder>(() => {
@@ -9157,6 +9164,7 @@ export function HarnessBoardView({
       }
       const requestId = ++loadProjectsRequestIdRef.current
       if (options.force) {
+        refreshFeatureTimes()
         sidebarProjectLookupGenerationRef.current += 1
         sidebarProjectLookupQueueRef.current.clear()
         sidebarProjectLookupPendingIdsRef.current.clear()
@@ -9231,7 +9239,7 @@ export function HarnessBoardView({
         }
       }
     },
-    [catalogQuery, pluginVersion, projectPageCursor, reportLoadError]
+    [catalogQuery, pluginVersion, projectPageCursor, refreshFeatureTimes, reportLoadError]
   )
 
   useEffect(() => {
@@ -9283,6 +9291,9 @@ export function HarnessBoardView({
       void window.api.harnessBoard.cancelCatalogRequests("board").catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-registry").catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-sidebar").catch(() => undefined)
+      void window.api.harnessBoard
+        .cancelCatalogRequests("board-feature-times")
+        .catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-settings").catch(() => undefined)
       void window.api.harnessBoard.cancelKnowledgePreviewRequests().catch(() => undefined)
       detailLoadGenerationRef.current += 1
@@ -10285,6 +10296,7 @@ export function HarnessBoardView({
         ...(hasSelectedDeployUnits ? { selectedDeployUnits } : {}),
         ...workflowInput
       })
+      refreshFeatureTimes()
 
       let requirementThreadId: string | null = null
       if (requirementProjectChoice) {
@@ -10340,6 +10352,7 @@ export function HarnessBoardView({
     featureWorkspace,
     deployUnitMappingsDirty,
     loadProjectDetail,
+    refreshFeatureTimes,
     createThread,
     requirementProjectChoice,
     selectThread
@@ -10999,7 +11012,7 @@ export function HarnessBoardView({
           const next = new Set(current)
           const projectExpanded = next.delete(`project:${route.projectId}`)
           const featureExpanded = route.kind === "featureSession" &&
-            next.delete(`feature:${route.projectId}:${route.slug}`)
+            next.delete(sidebarFeatureKey(route.projectId, route.slug))
           return projectExpanded || featureExpanded ? next : current
         })
         if (project.lifecycle.status === "archived") setSearchArchivedProjectId(project.projectId)
@@ -11151,15 +11164,7 @@ export function HarnessBoardView({
 
   const projectSidebarGroups = useMemo<ProjectSessionProjectGroup[]>(() => {
     const groups: ProjectSessionProjectGroup[] = []
-    // Detail and session selection must not change the sidebar group order.
     const knownProjectIds = new Set(sidebarProjects.map((project) => project.projectId))
-    const featureOrderByProject = new Map<string, Map<string, number>>()
-    for (const [projectId, detail] of Object.entries(detailsByProjectId)) {
-      featureOrderByProject.set(
-        projectId,
-        new Map(detail.runs.map((run, index) => [run.slug, index]))
-      )
-    }
 
     const makeFeatureGroups = (
       project: ProjectFeatureSidebarProject,
@@ -11167,43 +11172,28 @@ export function HarnessBoardView({
       section: ProjectFeatureSessionGroupSection,
       deleted = false
     ): ProjectFeatureSessionGroup[] => {
-      const featureGroups = Array.from(sessionsBySlug.entries())
-        .map(([slug, sessions]) => ({
-          key: `feature:${project.projectId}:${slug}`,
-          project,
-          slug,
-          title: slug,
-          sessions,
-          managedRunThreadId: deleted
-            ? undefined
-            : detailsByProjectId[project.projectId]?.runs.find((run) => run.slug === slug)
-                ?.managedRunThreadId,
-          section,
-          ...(deleted ? { deleted: true } : {})
-        }))
-        .sort((a, b) => {
-          // Keep feature group order independent from session updated_at. Message sends
-          // should move the active session inside its group, not promote the whole feature.
-          const order = featureOrderByProject.get(project.projectId)
-          const aOrder = order?.get(a.slug) ?? Number.MAX_SAFE_INTEGER
-          const bOrder = order?.get(b.slug) ?? Number.MAX_SAFE_INTEGER
-          if (aOrder !== bOrder) return aOrder - bOrder
-          return a.slug.localeCompare(b.slug, "zh-CN")
-        })
-      return sortPinnedFirst(
+      const featureGroups = Array.from(sessionsBySlug, ([slug, sessions]) => ({
+        key: sidebarFeatureKey(project.projectId, slug),
+        project,
+        slug,
+        title: slug,
+        sessions,
+        managedRunThreadId: deleted
+          ? undefined
+          : detailsByProjectId[project.projectId]?.runs.find((run) => run.slug === slug)
+              ?.managedRunThreadId,
+        section,
+        ...(deleted ? { deleted: true } : {})
+      }))
+      return sortSidebarGroups(
         featureGroups,
+        (group) => sidebarFeatureTime(featureTimes[group.key], group.sessions),
         (featureGroup) => !featureGroup.deleted && pinnedFeatureKeys.has(featureGroup.key)
       )
     }
 
     for (const project of sidebarProjects) {
-      const sessionsBySlug = new Map<string, HarnessSessionBinding[]>()
-      for (const session of getProjectSessions(harnessSessionIndex, project.projectId)) {
-        const sessions = sessionsBySlug.get(session.slug) ?? []
-        sessions.push(session)
-        sessionsBySlug.set(session.slug, sessions)
-      }
-
+      const sessionsBySlug = harnessSessionIndex.byProjectSlug.get(project.projectId) ?? new Map()
       const projectSessions = getProjectLevelSessions(harnessSessionIndex, project.projectId)
       if (sessionsBySlug.size === 0 && projectSessions.length === 0) continue
 
@@ -11253,12 +11243,14 @@ export function HarnessBoardView({
       })
     }
 
-    return sortPinnedFirst(
+    return sortSidebarGroups(
       groups,
+      (group) => parseHookTimestamp(group.project.lifecycle.createAt ?? "")?.getTime() ?? 0,
       (group) => !group.deleted && pinnedProjectIds.has(group.project.projectId)
     )
   }, [
     detailsByProjectId,
+    featureTimes,
     harnessSessionIndex,
     pinnedFeatureKeys,
     pinnedProjectIds,
@@ -11542,7 +11534,7 @@ export function HarnessBoardView({
   const handleCreateSidebarSession = useCallback(
     async (project: ProjectFeatureSidebarProject, slug: string): Promise<void> => {
       if (project.lifecycle.status === "deleted") return
-      const key = `feature:${project.projectId}:${slug}`
+      const key = sidebarFeatureKey(project.projectId, slug)
       if (creatingSidebarSessionKey) return
       setCreatingSidebarSessionKey(key)
       try {
