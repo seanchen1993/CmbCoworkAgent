@@ -196,6 +196,72 @@ describe("Harness catalog reader", () => {
     expect(context.projects["project-0"]?.project.knowledgeBaseIds).toEqual(["second", "first"])
   })
 
+  it("orders systems before paging and applies manual positions only inside each system", async () => {
+    const paths = await makeCatalog(5)
+    const store = JSON.parse(readFileSync(paths.projects, "utf8"))
+    for (const [i, row] of store.projects.entries()) {
+      row.systemId = i <= 2 ? "A" : "B"
+      row.lifecycle.createAt = `2026-01-0${i + 1} 09:00:00`
+    }
+    writeFileSync(paths.projects, JSON.stringify(store))
+    const original = readFileSync(paths.projects, "utf8")
+    const activity: [string, number][] = [["project-1", Date.parse("2026-02-01")]]
+    const created = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      projectOrder: { mode: "created" }
+    })
+    expect(created.orderedActiveIds).toEqual(["project-4", "project-3", "project-2", "project-1"])
+    const active = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      projectOrder: { mode: "active", activity },
+      projectLimit: 1
+    })
+    expect(active.projects.map((item) => item.projectId)).toEqual(["project-1"])
+    expect(active.orderedActiveIds).toEqual(["project-1", "project-2", "project-4", "project-3"])
+    const manual = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      projectOrder: { mode: "manual", activity, ids: ["project-3", "project-2", "project-1"] },
+      projectCursor: 1,
+      projectLimit: 2
+    })
+    expect(manual.orderedActiveIds).toEqual(["project-2", "project-1", "project-4", "project-3"])
+    expect(manual.projects.map((item) => item.projectId)).toEqual(["project-1", "project-4"])
+    expect(readFileSync(paths.projects, "utf8")).toBe(original)
+  })
+
+  it("omits the full ordering for search and targeted reads", async () => {
+    const paths = await makeCatalog(4)
+    for (const filter of [
+      { query: "Project" },
+      { projectId: "project-1" },
+      { projectIds: ["project-2"] }
+    ]) {
+      const result = readHarnessCatalogPage(paths.projects, paths.plugins, {
+        ...filter,
+        projectOrder: { mode: "created" }
+      })
+      expect(result.projects.length).toBeGreaterThan(0)
+      expect(result.orderedActiveIds).toBeUndefined()
+    }
+  })
+
+  it("keeps the count and first archive offset available beyond a full active page", async () => {
+    const paths = await makeCatalog(35)
+    const input = { projectLimit: 24, projectOrder: { mode: "created" } } as const
+    const first = readHarnessCatalogPage(paths.projects, paths.plugins, input)
+    expect(first.projects).toHaveLength(24)
+    expect(first.projects.every((item) => item.lifecycle.status === "active")).toBe(true)
+    expect(first.summary.matchedArchivedProjects).toBe(7)
+    const archives = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      ...input,
+      projectCursor: first.summary.matchedProjects - first.summary.matchedArchivedProjects
+    })
+    expect(archives.projects).toHaveLength(7)
+    expect(archives.projects.every((item) => item.lifecycle.status === "archived")).toBe(true)
+    const search = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      ...input,
+      query: "Project 1"
+    })
+    expect(search.summary.matchedArchivedProjects).toBe(2)
+  })
+
   it("keeps a near-limit project/plugin response paged and below the IPC byte cap", async () => {
     const paths = await makeCatalog(1_000)
     const first = readHarnessCatalogPage(paths.projects, paths.plugins, {

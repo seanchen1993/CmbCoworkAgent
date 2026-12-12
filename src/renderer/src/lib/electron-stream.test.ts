@@ -671,7 +671,8 @@ describe("Electron stream snapshot regression", () => {
         return (async function* () {
           yield values([previous])
           yield { event: "custom", data: { type: "model_retry", retryKind: "completion_gate", attempt: 1, maxRetries: 2 } }
-          yield values([{ ...previous, reasoning: "Think" }])
+          const partial = { ...previous, reasoning: "Think" }
+          yield values([partial])
           yield values([previous])
           expect(events).toEqual(["model_retry"])
           if (kind === "reasoning snapshot") {

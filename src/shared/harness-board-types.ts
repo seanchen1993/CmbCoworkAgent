@@ -511,7 +511,13 @@ export interface HarnessProjectListItem {
   }
 }
 
+export type HarnessProjectOrder =
+  | { mode: "active"; activity: [string, number][] }
+  | { mode: "created" }
+  | { mode: "manual"; ids: string[]; activity: [string, number][] }
+
 export interface HarnessBoardCatalogPageInput {
+  projectOrder?: HarnessProjectOrder
   requestScope?: "board" | "board-registry" | "board-sidebar" | "chat-binding"
   projectCursor?: number
   registryCursor?: number
@@ -527,12 +533,14 @@ export interface HarnessBoardCatalogPageInput {
 export interface HarnessBoardCatalogSummary {
   totalProjects: number
   matchedProjects: number
+  matchedArchivedProjects: number
   activeProjects: number
   archivedProjects: number
   totalRegistry: number
 }
 
 export interface HarnessBoardCatalogPageResult {
+  orderedActiveIds?: string[]
   projects: HarnessProjectListItem[]
   registry: HarnessAdapterRegistryItem[]
   projectNextCursor: number | null

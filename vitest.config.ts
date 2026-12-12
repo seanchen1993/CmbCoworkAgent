@@ -59,6 +59,7 @@ export default defineConfig({
       "src/renderer/src/components/panels/right-panel-render-window.test.ts",
       "src/renderer/src/components/harness-board/harness-board-cache.test.ts",
       "src/renderer/src/components/harness-board/bounded-latest-task-queue.test.ts",
+      "src/renderer/src/components/harness-board/project-arrangement.test.ts",
       "src/renderer/src/components/harness-board/harness-board-render-window.test.ts",
       "src/renderer/src/components/harness-board/harness-settings-lazy.test.ts",
       "src/renderer/src/components/harness-board/knowledge-preview-lazy.test.ts",

@@ -52,6 +52,7 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  GripVertical,
   Hammer,
   Info,
   Loader2,
@@ -216,6 +217,7 @@ import {
   HARNESS_SOURCE,
   MANAGED_RUN_STATUS_LABELS,
   type HarnessDeployUnitConfig,
+  type HarnessProjectOrder,
   type HarnessSessionWorkspace,
   type ManagedRunViewStatus
 } from "../../../../shared/harness-board-types"
@@ -244,7 +246,14 @@ import {
   readHarnessProjectDetailCache,
   takeHarnessProjectDetailBatch
 } from "./harness-board-cache"
-import { getHarnessViewportWindow, windowHarnessProjectGroups } from "./harness-board-render-window"
+import { ProjectItems, ProjectViewControls } from "./ProjectViewControls"
+import {
+  applyProjectOrder,
+  projectActivity,
+  projectOrderKey,
+  useProjectPreferences
+} from "./project-arrangement"
+import { windowHarnessProjectGroups } from "./harness-board-render-window"
 
 const harnessActionButtonClassName =
   "cursor-pointer group relative overflow-hidden rounded-md shadow-sm transition-all duration-200 hover:-translate-y-px hover:shadow-md"
@@ -413,7 +422,6 @@ function buildDeployUnitMappingSavePayload(mappings: HarnessDeployUnitConfig[]):
 
 interface SystemGroup {
   systemCode: string
-  systemName: string
   projects: HarnessProjectListItem[]
 }
 
@@ -3397,11 +3405,6 @@ function FeatureCreateDialog({
   const [botTarget, setBotTarget] = useState<BotFeatureTarget | null>(null)
   const isFeatureNameComposingRef = useRef(false)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
-  useEffect(() => {
-    setBotTarget(null)
-    isFeatureNameComposingRef.current = false
-    setIsFeatureNameComposing(false)
-  }, [project?.projectId, mode])
   const editing = mode === "edit"
   const featureNameError =
     isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
@@ -4433,15 +4436,22 @@ function FeatureCard({
 
 function ProjectBadgeRow({
   project,
+  list,
   children
 }: {
   project: HarnessProjectListItem
+  list: boolean
   children?: ReactNode
 }): React.JSX.Element {
   return (
     <div className="flex min-w-0 items-center">
       {children}
-      <span className="mx-1 max-w-[100px] truncate text-xs text-muted-foreground">
+      <span
+        className={cn(
+          "mx-1 min-w-0 truncate text-xs text-muted-foreground",
+          list ? "max-w-[45%]" : "max-w-[100px]"
+        )}
+      >
         / {project.projectCode}
       </span>
       {project.projectFromLean && (
@@ -4454,6 +4464,9 @@ function ProjectBadgeRow({
 }
 
 function ProjectCard({
+  list,
+  draggable,
+  preview,
   project,
   detail,
   loading,
@@ -4468,6 +4481,9 @@ function ProjectCard({
   onProjectVisible,
   onOpenProject
 }: {
+  list: boolean
+  draggable: boolean
+  preview: boolean
   project: HarnessProjectListItem
   detail?: HarnessProjectDetailViewModel
   loading: boolean
@@ -4494,7 +4510,7 @@ function ProjectCard({
   const archivedStatus: HarnessStatus = { label: "已归档", uiKind: "archived" }
 
   useEffect(() => {
-    if (archived || !projectCode) return
+    if (preview || archived || !projectCode) return
     const element = cardRef.current
     if (!element) return
 
@@ -4516,7 +4532,7 @@ function ProjectCard({
     observer.observe(element)
 
     return () => observer.disconnect()
-  }, [archived, onProjectVisible, project, projectCode])
+  }, [archived, onProjectVisible, preview, project, projectCode])
 
   const doneCount = runs.filter(
     (run) => run.overallStatus.uiKind === "done" || run.overallStatus.uiKind === "ok"
@@ -4544,10 +4560,11 @@ function ProjectCard({
   return (
     <article
       ref={cardRef}
+      data-project-card=""
       role="button"
       tabIndex={0}
       className={cn(
-        "mt-2 group relative w-[360px] flex-none cursor-pointer overflow-hidden rounded-xl border border-border/80 bg-background-elevated/90 shadow-sm transition-all duration-200 hover:-translate-y-1 hover:border-primary/40 hover:shadow-[0_18px_45px_rgb(41_37_36/0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group relative block h-full min-w-0 @container cursor-pointer overflow-hidden rounded-xl border border-border/80 bg-background-elevated/90 shadow-sm transition-all duration-200 hover:border-primary/40 hover:shadow-[0_18px_45px_rgb(41_37_36/0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         archived && "bg-muted/45 opacity-85"
       )}
       onClick={() => onOpenProject(project.projectId)}
@@ -4561,7 +4578,7 @@ function ProjectCard({
       <div
         aria-hidden="true"
         className={cn(
-          "absolute inset-x-0 top-0 h-1",
+          list ? "absolute inset-y-0 left-0 w-1" : "absolute inset-x-0 top-0 h-1",
           archived
             ? "bg-muted-foreground/45"
             : riskCount > 0 || pluginCompatibilityMessage
@@ -4575,31 +4592,48 @@ function ProjectCard({
         aria-hidden="true"
         className="pointer-events-none absolute -right-14 -top-16 size-36 rounded-full bg-primary/10 opacity-0 blur-3xl transition-opacity duration-300 group-hover:opacity-100"
       />
-      <div className="relative p-3">
-        <div className="flex min-w-0 items-start justify-between gap-2">
-          <div className="flex">
-            <div className="min-w-0">
-              <ProjectBadgeRow project={project}>
-                <h2 className="truncate text-[15px] font-semibold max-w-[150px]">{project.name}</h2>
-              </ProjectBadgeRow>
-              <div className="mt-1.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
-                {project.description}
-              </div>
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <ProjectActionMenu
-              project={project}
-              archiving={archiving}
-              deleting={deleting}
-              onEdit={() => onEditProject(project)}
-              onArchive={() => onArchiveProject(project)}
-              onDelete={() => onDeleteProject(project)}
+      <div
+        className={cn(
+          "relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 p-3",
+          list &&
+            "@2xl:grid-cols-[minmax(0,1fr)_minmax(240px,35%)_120px_auto] @2xl:items-center @2xl:gap-x-3"
+        )}
+      >
+        <div className="flex min-w-0 items-start gap-1.5">
+          {draggable && (
+            <GripVertical
+              aria-hidden="true"
+              className={cn(
+                "mt-1 size-4 shrink-0 cursor-grab touch-none text-muted-foreground",
+                !list &&
+                  "opacity-35 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+              )}
             />
+          )}
+          <div className="min-w-0 flex-1">
+            <ProjectBadgeRow project={project} list={list}>
+              <h2
+                className={cn(
+                  "min-w-0 truncate text-[15px] font-semibold",
+                  !list && "max-w-[150px]"
+                )}
+                title={project.name}
+              >
+                {project.name}
+              </h2>
+            </ProjectBadgeRow>
+            <div className="mt-1.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
+              {project.description}
+            </div>
           </div>
         </div>
 
-        <div className="mt-3 rounded-lg border border-border/70 bg-muted/25 p-2.5">
+        <div
+          className={cn(
+            "col-span-full mt-3 rounded-lg border border-border/70 bg-muted/25 p-2.5",
+            list && "@2xl:col-auto @2xl:mt-0 @2xl:border-0 @2xl:bg-transparent @2xl:p-0"
+          )}
+        >
           {archived ? (
             <div className="flex min-h-[48px] flex-wrap items-center gap-1.5">
               {pluginCompatibilityMessage && (
@@ -4654,7 +4688,12 @@ function ProjectCard({
           )}
         </div>
 
-        <div className="mt-2.5 flex min-w-0 items-center justify-end border-t border-border/70 pt-2.5 text-[11px] text-muted-foreground empty:hidden">
+        <div
+          className={cn(
+            "col-span-full mt-2.5 flex min-w-0 items-center justify-end border-t border-border/70 pt-2.5 text-[11px] text-muted-foreground empty:hidden",
+            list && "@2xl:col-auto @2xl:mt-0 @2xl:border-0 @2xl:pt-0"
+          )}
+        >
           {pluginUpdateInfo ? (
             <ProjectPluginUpdateButton
               pluginUpdateInfo={pluginUpdateInfo}
@@ -4672,6 +4711,16 @@ function ProjectCard({
             )
           ) : null}
         </div>
+        <div className={cn("col-start-2 row-start-1", list && "@2xl:col-start-4")}>
+          <ProjectActionMenu
+            project={project}
+            archiving={archiving}
+            deleting={deleting}
+            onEdit={() => onEditProject(project)}
+            onArchive={() => onArchiveProject(project)}
+            onDelete={() => onDeleteProject(project)}
+          />
+        </div>
       </div>
     </article>
   )
@@ -4679,6 +4728,10 @@ function ProjectCard({
 
 function SystemSection({
   group,
+  list,
+  order,
+  onMove,
+  onDraggingChange,
   visibleProjects,
   detailsByProjectId,
   loadingDetailIds,
@@ -4694,6 +4747,10 @@ function SystemSection({
   onOpenProject
 }: {
   group: SystemGroup
+  list: boolean
+  order: string[]
+  onMove: (ids: string[]) => void
+  onDraggingChange: (active: boolean) => void
   visibleProjects: readonly HarnessProjectListItem[]
   detailsByProjectId: Record<string, HarnessProjectDetailViewModel>
   loadingDetailIds: Set<string>
@@ -4711,9 +4768,7 @@ function SystemSection({
   onProjectVisible: (project: HarnessProjectListItem) => void
   onOpenProject: (projectId: string) => void
 }): React.JSX.Element {
-  const [expanded, setExpanded] = useState(false)
-  const stripRef = useRef<HTMLDivElement | null>(null)
-  const [stripViewport, setStripViewport] = useState({ scrollLeft: 0, width: 1_200 })
+  const [expanded, setExpanded] = useState(true)
   const featureCount = group.projects.reduce(
     (count, project) => count + (detailsByProjectId[project.projectId]?.runs.length ?? 0),
     0
@@ -4737,40 +4792,12 @@ function SystemSection({
       ).length ?? 0),
     0
   )
-  const projectWindow = expanded
-    ? { start: 0, end: visibleProjects.length, beforePx: 0, afterPx: 0 }
-    : getHarnessViewportWindow(
-        visibleProjects.length,
-        stripViewport.scrollLeft,
-        stripViewport.width,
-        376,
-        2
-      )
-  const mountedProjects = visibleProjects.slice(projectWindow.start, projectWindow.end)
-
-  useLayoutEffect(() => {
-    const element = stripRef.current
-    if (!element || typeof ResizeObserver === "undefined") return
-    const update = (): void => {
-      setStripViewport({ scrollLeft: element.scrollLeft, width: element.clientWidth })
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-
   return (
     <section className={cn(harnessSurfaceClassName, "space-y-4 overflow-hidden p-4")}>
       <div className="flex min-w-0 flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0">
-          <div className={"flex space-x-2 items-center"}>
-            <h2 className="mt-1 truncate text-xl font-semibold tracking-tight">
-              {group.systemCode}
-            </h2>
-            <div className="mt-1 truncate text-sm text-muted-foreground">{group.systemName}</div>
-          </div>
-        </div>
+        <h2 className="min-w-0 truncate text-xl font-semibold tracking-tight">
+          {group.systemCode}
+        </h2>
         <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span className="rounded-full border border-border/80 bg-background/70 px-3 py-1">
             {group.projects.length} 个项目
@@ -4803,28 +4830,19 @@ function SystemSection({
           </Button>
         </div>
       </div>
-      <div
-        ref={stripRef}
-        className={cn("-mx-2 pb-1", expanded ? "overflow-visible" : "overflow-x-auto")}
-        onScroll={(event) => {
-          if (expanded) return
-          setStripViewport({
-            scrollLeft: event.currentTarget.scrollLeft,
-            width: event.currentTarget.clientWidth
-          })
-        }}
-      >
-        <div className={cn("flex gap-4 px-2 pb-1", expanded ? "w-full flex-wrap" : "w-max")}>
-          {!expanded && projectWindow.beforePx > 0 && (
-            <div
-              aria-hidden="true"
-              style={{ width: projectWindow.beforePx }}
-              className="shrink-0"
-            />
-          )}
-          {mountedProjects.map((project) => (
+      {expanded && (
+        <ProjectItems
+          list={list}
+          projects={visibleProjects}
+          order={order}
+          onMove={onMove}
+          onDraggingChange={onDraggingChange}
+        >
+          {(project, draggable, preview) => (
             <ProjectCard
-              key={project.projectId}
+              list={list}
+              draggable={draggable}
+              preview={preview}
               project={project}
               detail={detailsByProjectId[project.projectId]}
               loading={loadingDetailIds.has(project.projectId)}
@@ -4839,12 +4857,9 @@ function SystemSection({
               onProjectVisible={onProjectVisible}
               onOpenProject={onOpenProject}
             />
-          ))}
-          {!expanded && projectWindow.afterPx > 0 && (
-            <div aria-hidden="true" style={{ width: projectWindow.afterPx }} className="shrink-0" />
           )}
-        </div>
-      </div>
+        </ProjectItems>
+      )}
     </section>
   )
 }
@@ -8236,6 +8251,9 @@ export function HarnessBoardView({
   const [catalogSummary, setCatalogSummary] = useState<HarnessBoardCatalogPageResult["summary"]>({
     totalProjects: initialCatalogSnapshot?.projects.length ?? 0,
     matchedProjects: initialCatalogSnapshot?.projects.length ?? 0,
+    matchedArchivedProjects:
+      initialCatalogSnapshot?.projects.filter((item) => item.lifecycle.status === "archived")
+        .length ?? 0,
     activeProjects:
       initialCatalogSnapshot?.projects.filter((item) => item.lifecycle.status !== "archived")
         .length ?? 0,
@@ -9105,8 +9123,38 @@ export function HarnessBoardView({
     [queueProjectDetails, scheduleEnterpriseProjectDetailQuery]
   )
 
+  const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
+  const { prefs, save: savePreferences, ready: preferencesReady } = useProjectPreferences()
+  const [orderedIds, setOrderedIds] = useState<string[]>([])
+  const projectOrder = useMemo<HarnessProjectOrder>(() => {
+    if (prefs.mode === "created") return { mode: "created" }
+    const activity = projectActivity(
+      harnessSessionIndex.byProject,
+      harnessSessionIndex.projectSessionsByProject
+    )
+    return prefs.mode === "manual"
+      ? { mode: "manual", ids: prefs.ids, activity }
+      : { mode: "active", activity }
+  }, [harnessSessionIndex, prefs.ids, prefs.mode])
+  const orderKey = useMemo(() => projectOrderKey(projectOrder, projects), [projectOrder, projects])
+  const draggingRef = useRef(false)
+  const [dragging, setDragging] = useState(false)
+  const handleDraggingChange = useCallback((active: boolean) => {
+    draggingRef.current = active
+    setDragging(active)
+  }, [])
+  const orderRef = useRef(projectOrder)
+  orderRef.current = projectOrder
+  const requestedOrder = useRef("")
+  const projectListSelected =
+    selectedProjectId === null && selectedFeature === null && selectedProjectSession === null
+
   const loadProjects = useCallback(
     async (options: { force?: boolean } = {}) => {
+      if (draggingRef.current) {
+        requestedOrder.current = ""
+        return
+      }
       const requestId = ++loadProjectsRequestIdRef.current
       if (options.force) {
         sidebarProjectLookupGenerationRef.current += 1
@@ -9123,17 +9171,26 @@ export function HarnessBoardView({
       setLoadingProjects(projectsRef.current.length === 0)
       setLoadError(null)
       try {
+        const requested = orderRef.current
+        requestedOrder.current = projectOrderKey(requested, projectsRef.current)
         const page = await window.api.harnessBoard.catalogPage({
           requestScope: "board",
+          projectOrder: requested,
           projectCursor: projectPageCursor,
           projectLimit: PROJECT_CATALOG_PAGE_SIZE,
           registryLimit: 64,
           query: catalogQuery
         })
         if (requestId !== loadProjectsRequestIdRef.current) return
+        if (draggingRef.current) {
+          requestedOrder.current = ""
+          return
+        }
         const items = page.projects
+        requestedOrder.current = projectOrderKey(requested, items)
         const registry = page.registry
         setProjects(items)
+        setOrderedIds(page.orderedActiveIds ?? [])
         setProjectNextCursor(page.projectNextCursor)
         setRegistryNextCursor(page.registryNextCursor)
         setCatalogSummary(page.summary)
@@ -9187,8 +9244,19 @@ export function HarnessBoardView({
   }, [query])
 
   useEffect(() => {
-    void loadProjects()
-  }, [loadProjects])
+    if (preferencesReady) void loadProjects()
+  }, [loadProjects, preferencesReady])
+
+  useEffect(() => {
+    if (
+      preferencesReady &&
+      !dragging &&
+      projectListSelected &&
+      requestedOrder.current !== orderKey
+    ) {
+      void loadProjects()
+    }
+  }, [dragging, loadProjects, orderKey, preferencesReady, projectListSelected])
 
   useEffect(() => {
     let active = true
@@ -9622,7 +9690,6 @@ export function HarnessBoardView({
       } else {
         targetMap.set(project.systemId, {
           systemCode: project.systemId,
-          systemName: project.systemName,
           projects: [project]
         })
       }
@@ -9653,13 +9720,14 @@ export function HarnessBoardView({
         ),
     [archivedSystemGroups]
   )
-  const archivedProjectCount = useMemo(() => archivedProjects.length, [archivedProjects])
+  const archivedProjectCount = catalogSummary.matchedArchivedProjects
   const activeProjectWindows = useMemo(
     () => windowHarnessProjectGroups(activeSystemGroups, PROJECT_CATALOG_PAGE_SIZE),
     [activeSystemGroups]
   )
   const renderedArchivedProjects = useMemo(() => archivedProjects, [archivedProjects])
   const visibleProjectCount = catalogSummary.matchedProjects
+  const draggableOrder = query.trim() || catalogQuery ? [] : orderedIds
 
   const resetCreateForm = useCallback(() => {
     setForm(createEmptyProjectForm())
@@ -10281,7 +10349,6 @@ export function HarnessBoardView({
     () => new Map(threads.map((thread) => [thread.thread_id, thread])),
     [threads]
   )
-  const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
   const sidebarProjects = useMemo(() => {
     const byId = new Map(projects.map((project) => [project.projectId, project]))
     for (const project of Object.values(sidebarProjectsById)) byId.set(project.projectId, project)
@@ -11588,8 +11655,6 @@ export function HarnessBoardView({
   }, [])
 
   const sidebarPortalNode = useHarnessSidebarPortalNode()
-  const projectListSelected =
-    selectedProjectId === null && selectedFeature === null && selectedProjectSession === null
   const sidebarPortal = sidebarPortalNode
     ? createPortal(
         <div className="flex min-h-0 flex-1 flex-col">
@@ -11798,6 +11863,7 @@ export function HarnessBoardView({
           onActiveSessionThreadChange={searchAccessPending ? undefined : onActiveSessionThreadChange}
         />
         <FeatureCreateDialog
+          key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
           mode={featureDialogMode}
           project={featureDialogProject}
           featureName={featureName}
@@ -11906,6 +11972,7 @@ export function HarnessBoardView({
           onOpenFeature={openFeatureDetail}
         />
         <FeatureCreateDialog
+          key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
           mode={featureDialogMode}
           project={featureDialogProject}
           featureName={featureName}
@@ -12092,7 +12159,26 @@ export function HarnessBoardView({
                         "border-dashed px-4 py-12 text-center text-sm text-muted-foreground"
                       )}
                     >
-                      {query.trim() ? "没有匹配的活跃项目或 feature。" : "暂无活跃项目。"}
+                      {query.trim() ? (
+                        "没有匹配的活跃项目或 feature。"
+                      ) : catalogSummary.activeProjects > 0 && projectPageCursor > 0 ? (
+                        <div className="flex flex-col items-center gap-3">
+                          <span>当前页仅包含归档项目。</span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setProjectPageCursor(0)
+                              setProjectPageHistory([0])
+                            }}
+                          >
+                            返回活跃项目
+                          </Button>
+                        </div>
+                      ) : (
+                        "暂无活跃项目。"
+                      )}
                     </div>
                   ) : (
                     <div>
@@ -12103,11 +12189,38 @@ export function HarnessBoardView({
                           visibleProjectCount={visibleProjectCount}
                         />
                       )}
+                      {preferencesReady && (
+                        <ProjectViewControls
+                          prefs={prefs}
+                          allowManual={prefs.ids.length > 0 || draggableOrder.length > 0}
+                          onChange={(next) => {
+                            if (next.mode !== prefs.mode) {
+                              setProjectPageCursor(0)
+                              setProjectPageHistory([0])
+                            }
+                            savePreferences(
+                              next.mode === "manual" && !next.ids.length
+                                ? { ...next, ids: draggableOrder }
+                                : next
+                            )
+                          }}
+                        />
+                      )}
                       <div className="mt-2 space-y-2">
                         {activeProjectWindows.map(({ group, projects: visibleProjects }) => (
                           <SystemSection
                             key={group.systemCode}
                             group={group}
+                            list={prefs.view === "list"}
+                            order={draggableOrder}
+                            onDraggingChange={handleDraggingChange}
+                            onMove={(ids) => {
+                              loadProjectsRequestIdRef.current++
+                              setProjects((current) => applyProjectOrder(current, ids))
+                              setOrderedIds(ids)
+                              savePreferences({ ...prefs, mode: "manual", ids })
+                              if (prefs.mode !== "manual") toast.success("已切换为手动排序")
+                            }}
                             visibleProjects={visibleProjects}
                             detailsByProjectId={detailsByProjectId}
                             loadingDetailIds={loadingDetailIds}
@@ -12141,7 +12254,23 @@ export function HarnessBoardView({
                     <div className="mt-3">
                       {archivedProjects.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-border/70 bg-background/70 px-4 py-8 text-center text-sm text-muted-foreground">
-                          {query.trim() ? "没有匹配的归档项目或 feature。" : "暂无归档项目。"}
+                          {archivedProjectCount > 0 ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                const cursor = catalogSummary.matchedProjects - archivedProjectCount
+                                setProjectPageCursor(cursor)
+                                setProjectPageHistory((history) => [...history, cursor])
+                              }}
+                            >
+                              查看归档项目
+                            </Button>
+                          ) : query.trim() ? (
+                            "没有匹配的归档项目。"
+                          ) : (
+                            "暂无归档项目。"
+                          )}
                         </div>
                       ) : (
                         <ArchivedProjectsTable
@@ -12244,6 +12373,7 @@ export function HarnessBoardView({
       </ScrollArea>
 
       <FeatureCreateDialog
+        key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
         mode={featureDialogMode}
         project={featureDialogProject}
         featureName={featureName}
