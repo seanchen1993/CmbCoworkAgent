@@ -283,13 +283,6 @@ async function readFeatureSessions(
   }
   return sessions
 }
-type FeatureStage = Pick<BotWorkFeatureSnapshot, "stageName" | "stageStatus" | "featureStatus" | "updatedAt">
-const stageCache = new WeakMap<LocalBotHost, Map<string, FeatureStage>>()
-function stages(host: LocalBotHost) {
-  let cached = stageCache.get(host)
-  if (!cached) stageCache.set(host, cached = new Map())
-  return cached
-}
 const featureRuns = new WeakMap<LocalBotHost, Map<string, ManagedRunSummary | null>>()
 function setFeatureRun(host: LocalBotHost, projectId: string, slug: string, run: ManagedRunSummary | null) {
   let runs = featureRuns.get(host)
@@ -302,8 +295,9 @@ export function buildFeatureSnapshotSync(
   host: LocalBotHost, projectId: string, slug: string
 ): BotWorkFeatureSnapshot {
   const run = featureRuns.get(host)?.get(featureKey(projectId, slug))
-  const stage = stages(host).get(featureKey(projectId, slug))
+  const stage = host.featureStages.get(featureKey(projectId, slug))
   const attentions: BotWorkFeatureAttention[] = []
+  let sessionRunning = false
   for (const note of harnessNotifications.pending()) {
     if (note.projectId !== projectId || note.featureId !== slug || note.status !== "pending") continue
     if (note.type !== "human_gate" && note.type !== "biz_retry") continue
@@ -312,6 +306,8 @@ export function buildFeatureSnapshotSync(
   }
   for (const { thread_id: threadId } of getFeatureThreadSummaries(projectId, slug)) {
     const phase = host.featureTurns.phase(threadId)
+    if (phase === "running" || hasActiveTopLevelAgentRun(threadId) || getLocalThreadRunLease(threadId))
+      sessionRunning = true
     if (hasPendingHumanGateForThread(threadId) && !attentions.some(item => item.kind === "human_gate" && item.threadId === threadId))
       attentions.push({ kind: "human_gate", label: "待项目确认", threadId })
     if (phase === "approval" || hasPendingApprovalForRuntimeThread(threadId) || approvalDecisionBroker.list(threadId).length > 0)
@@ -322,7 +318,7 @@ export function buildFeatureSnapshotSync(
   if (run?.status === "failed" || run?.status === "corrupt")
     attentions.push({ kind: "failed", label: "托管失败", detail: run.failureReason, threadId: run.currentSession?.threadId })
   return {
-    projectId, slug, ...stage, updatedAt: stage?.updatedAt ?? 0, attentions,
+    projectId, slug, ...stage, updatedAt: stage?.updatedAt ?? 0, attentions, sessionRunning,
     managedRun: run ? { runId: run.runId, status: run.status, nodeId: run.decisionBaseline?.nodeId,
       currentThreadId: run.currentSession?.threadId, summary: run.failureReason ?? run.lastDecision?.summary } : null
   }
@@ -346,24 +342,20 @@ export function refreshFeatureStage(host: LocalBotHost, projectId: string, slug:
       inspectHarnessManagedFeatureStatus(projectId, slug).catch(() => null)
     ])
     if (!stage && !status) return
-    const previous = stages(host).get(key)
-    const nativeStatus = status?.featureStatus
-    const featureStatus = nativeStatus === "not_started" ? "todo" :
-      nativeStatus === "in_progress" || nativeStatus === "done" || nativeStatus === "error" || nativeStatus === "archived"
-        ? nativeStatus : nativeStatus ? null : previous?.featureStatus
-    const current: FeatureStage = {
+    const previous = host.featureStages.get(key)
+    // A run inspection may still report the final node after its directory was archived.
+    const nativeStatus = previous?.featureStatus === "archived" ? "archived" : status?.featureStatus
+    const featureStatus: BotWorkFeatureSnapshot["featureStatus"] = nativeStatus === "not_started" ? "todo" :
+      nativeStatus === "done" || nativeStatus === "archived" || nativeStatus === "error"
+        ? nativeStatus : nativeStatus && nativeStatus !== "unknown" ? "in_progress" : previous?.featureStatus
+    const current = {
       stageName: stage?.name ?? null, stageStatus: stage?.status ?? null,
       featureStatus, updatedAt: Date.now()
     }
+    host.syncFeatureProgress(projectId, slug, nativeStatus, !observeCompletion && !previous)
     if (previous?.stageName === current.stageName && previous?.stageStatus === current.stageStatus &&
         previous?.featureStatus === current.featureStatus) return
-    if (previous?.featureStatus && previous.featureStatus !== "done" && current.featureStatus === "done") {
-      const managedCompletion = run?.status === "running" ||
-        (run?.status === "completed" && (knownRun?.runId !== run.runId || knownRun.status !== "completed"))
-      const eventId = managedCompletion ? `run:${run.runId}` : `stage:${current.updatedAt}`
-      handleFeatureAllDone(host, projectId, slug, eventId)
-    }
-    stages(host).set(key, current)
+    host.featureStages.set(key, current)
     host.featureBoardChanged()
   })().finally(() => pending.delete(key))
   pending.set(key, read)
@@ -376,13 +368,6 @@ export async function readFeatureSnapshotFull(host: LocalBotHost, projectId: str
   return { ...buildFeatureSnapshotSync(host, projectId, slug), title: owner?.title, sessions }
 }
 
-export function handleFeatureAllDone(host: LocalBotHost, projectId: string, slug: string, completionEventId: string) {
-  const key = featureKey(projectId, slug)
-  const cache = stages(host)
-  cache.set(key, { ...cache.get(key), featureStatus: "done", updatedAt: Date.now() })
-  host.dispatchFeatureCompletion(projectId, slug, completionEventId)
-  host.featureBoardChanged()
-}
 function nativeRun(owner: FeatureOwner, runId: string) {
   try {
     return managedRunStore.getRun({ projectId: owner.projectId, featureId: owner.slug, runId })
@@ -443,7 +428,7 @@ function requireCommandSource(host: LocalBotHost, task?: BotTask) {
 /** Once the work releases dispatch, an existing managed run keeps using its native path. */
 function featureWorkDispatchStopped(host: LocalBotHost, workId: string): boolean {
   const work = host.workFeatureOwner(workId)
-  return !work || work.dispatchStopped || work.boardStatus === "done" || work.boardStatus === "cancelled"
+  return !work || work.dispatchStopped || work.boardStatus === "cancelled"
 }
 
 export function useNativeManagedFeatureExecution(operationId: string): boolean {
@@ -528,10 +513,9 @@ export function publishFeatureRun(run: ManagedRunSummary) {
   const host = currentLocalBotHost()
   if (!host) return
   setFeatureRun(host, run.projectId, run.featureId, run)
-  if (run.status === "completed") handleFeatureAllDone(host, run.projectId, run.featureId, `run:${run.runId}`)
-  else host.featureBoardChanged()
+  host.featureBoardChanged()
   if (host.hasLinkedFeatureWork(run.projectId, run.featureId))
-    void refreshFeatureStage(host, run.projectId, run.featureId).catch(console.warn)
+    void refreshFeatureStage(host, run.projectId, run.featureId, run.status === "completed").catch(console.warn)
   if (!run.botOperationId) return
   const op = host.featureStore.findReceipt(run.botOperationId)
   if (!op || op.runId !== run.runId || op.state !== "active") return

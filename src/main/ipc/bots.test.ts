@@ -78,11 +78,8 @@ const fixture = vi.hoisted(() => ({
   commentBoardWork: vi.fn(),
   controlFeatureWork: vi.fn(),
   listBoardWorkWakeups: vi.fn(),
-  listImportableFeatures: vi.fn(),
-  batchCreateFromFeatures: vi.fn(),
+  featureWorkId: vi.fn(),
   getBoardWorkFeatureDetail: vi.fn(),
-  featureCutoverNotice: vi.fn(),
-  dismissFeatureCutoverNotice: vi.fn(),
   saveBoardWorkWakeup: vi.fn(),
   deleteBoardWorkWakeup: vi.fn(),
   checkBoardWorkNow: vi.fn(),
@@ -232,16 +229,12 @@ it("routes task wakeup reads and writes only from the local desktop frame", () =
     expect(handler).toHaveBeenCalledExactlyOnceWith(input)
   }
 })
-it("exposes Feature board reads and mutations only to a local desktop frame", () => {
+it("exposes Feature board reads only to a local desktop frame", () => {
   const frame = {}
   const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
-  const payload = { projectId: "p", slugs: ["f"], requestKey: "import" }
   const requests = [
-    ["list", fixture.listImportableFeatures, ["p"]],
-    ["batchImport", fixture.batchCreateFromFeatures, [payload]],
+    ["workId", fixture.featureWorkId, ["p", "f"]],
     ["detail", fixture.getBoardWorkFeatureDetail, ["work"]],
-    ["cutoverNotice", fixture.featureCutoverNotice, []],
-    ["dismissCutoverNotice", fixture.dismissFeatureCutoverNotice, []]
   ] as const
   for (const [name, handler, args] of requests) {
     const channel = `bots:board:features:${name}`

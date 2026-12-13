@@ -57,7 +57,7 @@ export function isBoardWorkRunning(work: BotWorkSummary): boolean {
         attention.kind === "biz_retry"
     )
     if (hasBlockingAttention) return false
-    if (work.featureSnapshot.managedRun?.status === "running") return true
+    if (work.featureSnapshot.sessionRunning || work.featureSnapshot.managedRun?.status === "running") return true
     if (work.featureSnapshot.sessions?.some(session => session.phase === "running")) return true
   }
   return work.execution ? work.execution.phase === "running" : work.executionState === "running"
@@ -74,7 +74,9 @@ export function projectBoardCard(work: BotBoardWorkSummary) {
   const approval = work.pendingApprovalRequestId != null ? "待你批准操作" : null
   const running = isBoardWorkRunning(work)
   let subtitle: string | null = null
-  if (work.boardStatus === "in_review") {
+  if (work.featureSlug && running) {
+    subtitle = "正在处理中…"
+  } else if (work.boardStatus === "in_review") {
     subtitle = work.reviewInfo?.summary ? `待你验收 · ${work.reviewInfo.summary}` : "待你验收"
   } else if (work.boardStatus === "blocked") {
     const kind = work.blockedInfo?.kind

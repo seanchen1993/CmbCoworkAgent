@@ -196,12 +196,17 @@ beforeEach(() => {
   rows.get(work.threadId)!.metadata = JSON.stringify({ botId: bot.id, botWorkId: work.id })
   host = {
     featureStore: store.features,
+    featureStages: new Map(),
     activeFeatureWork: store.activeFeatureWork.bind(store),
-    hasLinkedFeatureWork: store.hasLinkedFeatureWork.bind(store),
+    featureWork: (projectId: string, slug: string) => {
+      const id = store.featureWorkId(projectId, slug)
+      return id ? store.getBoardWork(id) : undefined
+    },
+    hasLinkedFeatureWork: (projectId: string, slug: string) => Boolean(store.featureWorkId(projectId, slug)),
     activeFeatureWorkMap: store.activeFeatureWorkMap.bind(store),
     workFeatureOwner: store.workFeatureOwner.bind(store),
     featureBoardChanged: vi.fn(),
-    dispatchFeatureCompletion: vi.fn(),
+    syncFeatureProgress: vi.fn(),
     assertProjectReadable: LocalBotHost.prototype.assertProjectReadable,
     assertProjectWritable: LocalBotHost.prototype.assertProjectWritable,
     projectChoices: (scope: { audience: string }) => scope.audience === "desktop" ? undefined : [feature.projectId],

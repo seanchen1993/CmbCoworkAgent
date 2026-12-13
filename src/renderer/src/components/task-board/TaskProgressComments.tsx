@@ -92,6 +92,14 @@ export function TaskCommentTimeline({
   )
 }
 
+function canCommentOnWork(work: BotBoardWorkItem) {
+  const { boardStatus } = work
+  if (boardStatus === "cancelled") return false
+  if (isFeatureBoardWork(work)) return work.featureSnapshot?.featureStatus !== "archived"
+  return boardStatus !== "todo" && boardStatus !== "done" &&
+    !(boardStatus === "blocked" && work.blockedInfo?.kind === "browser")
+}
+
 export interface FeatureComposerTarget {
   sessions: BotFeatureSession[]
   targetThreadId: string
@@ -130,9 +138,7 @@ export function TaskStickyComposer({
   const [sendStatus, setSendStatus] = useState("")
   const [attempt, setAttempt] = useState<{ message: string; operation: BotBoardWorkOperation }>()
   const { boardStatus } = work
-  const canComment = Boolean(client.board) && boardStatus !== "todo" && boardStatus !== "done" &&
-    boardStatus !== "cancelled" && !(boardStatus === "blocked" && work.blockedInfo?.kind === "browser")
-  if (!canComment) return null
+  if (!client.board || !canCommentOnWork(work)) return null
 
   const questionCount = question?.request.questions.length ?? 0
   const isRevision = revisionMode && boardStatus === "in_review"
@@ -295,8 +301,7 @@ export function TaskProgressComments({
   disabled: boolean
 }) {
   const { value: messages, error: historyError, refresh } = useBoardCommentHistory(client, work)
-  const canComment = Boolean(client.board) && work.boardStatus !== "todo" && work.boardStatus !== "done" &&
-    work.boardStatus !== "cancelled" && !(work.boardStatus === "blocked" && work.blockedInfo?.kind === "browser")
+  const canComment = Boolean(client.board) && canCommentOnWork(work)
   if (!work.threadInitialized && !canComment) return null
   return (
     <div className="space-y-3 border-t border-border pt-4">

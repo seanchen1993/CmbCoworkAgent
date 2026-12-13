@@ -230,16 +230,17 @@ describe("board.delete & cross-audience history errors", () => {
     expect((await f.host.board.query({ scope: "all" })).cancelled.items).toEqual([])
   })
 
-  it("guards pending bot_work_user_inputs and never touches Harness feature records", async () => {
+  it("guards pending bot_work_user_inputs and cleans only the deleted task records", async () => {
     const f = fixture()
     await f.host.setProjectConfig("alpha", f.bot.id)
-    const work = await f.host.createDraftWork({
+    await expect(f.host.createDraftWork({
       requestKey: "feature-work-1",
       projectId: "alpha",
       featureSlug: "feat-1",
       title: "关联特性任务",
       goal: "推进特性"
-    })
+    })).rejects.toThrow("特性卡由项目模式自动同步")
+    const work = await f.draft("普通任务", "alpha")
     // A blocked work with a live pending question cannot be deleted until stopped/cancelled
     f.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "blocked", {
       blocked: { kind: "user_input", requestId: "ui-live", reason: "待确认", sinceAt: now }

@@ -345,6 +345,9 @@ export function getLocalBotHost(): LocalBotHost {
         ),
         ...botWorkApprovals,
         reclaimImageInputs,
+        refreshProjectFeatures: async id => {
+          await (await import("../harness-board/service")).refreshFollowedHarnessProjects([id])
+        },
         boardProjects: async ids => {
           const { readBotBoardProjectsInWorker } = await import("../harness-board/catalog-client")
           return readBotBoardProjectsInWorker(ids)

@@ -75,25 +75,12 @@ export interface BotWorkFeatureSnapshot {
     summary?: string
   } | null
   attentions: BotWorkFeatureAttention[]
+  sessionRunning?: boolean
   sessions?: import("./feature").BotFeatureSession[]
   updatedAt: number
 }
-export interface BotBoardImportableFeature {
-  slug: string
-  title: string
-  featureStatus?: string
-  activeWorkId: string | null
-}
-export interface BatchCreateFromFeaturesInput {
-  projectId: string
-  slugs: string[]
-  requestKey: string
-}
-export interface BatchCreateFromFeaturesResult {
-  created: BotBoardWorkItem[]
-  skippedExisting: Array<{ slug: string; workId: string }>
-  failed: Array<{ slug: string; error: string }>
-}
+export const DEFAULT_FEATURE_GOAL = "追踪该特性的进展。"
+
 export interface BotBoardFeatureCutoverNotice {
   cleanedCount: number
   dismissed: boolean
@@ -392,11 +379,8 @@ export interface BotBoardPendingApproval {
 }
 
 export interface BotBoardClient {
-  listImportableFeatures(projectId: string): Promise<BotBoardImportableFeature[]>
-  batchCreateFromFeatures(input: BatchCreateFromFeaturesInput): Promise<BatchCreateFromFeaturesResult>
+  featureWorkId(projectId: string, slug: string): Promise<string | null>
   getFeatureDetail(workId: string): Promise<BotWorkFeatureSnapshot | null>
-  featureCutoverNotice(): Promise<BotBoardFeatureCutoverNotice>
-  dismissFeatureCutoverNotice(): Promise<void>
   listWakeups(workId: string): Promise<BotSchedule[]>
   saveWakeup(input: SaveBotWorkWakeupInput): Promise<BotSchedule>
   deleteWakeup(input: DeleteBotWorkWakeupInput): Promise<void>

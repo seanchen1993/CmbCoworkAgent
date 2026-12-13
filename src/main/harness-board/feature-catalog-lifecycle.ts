@@ -1,4 +1,4 @@
-import type { HarnessDeployUnitMapping } from "../../shared/harness-board-types"
+import type { HarnessDeployUnitMapping, HarnessFeatureSummary } from "../../shared/harness-board-types"
 
 type MappingListener = (projectId: string, slug: string, mappings: HarnessDeployUnitMapping[]) => void
 const mappingListeners = new Set<MappingListener>()
@@ -14,8 +14,10 @@ export function publishFeatureRepositoryMappings(
 }
 
 type CatalogListener = (projectId: string, featureSlugs: ReadonlySet<string>, change: "inspected" | "deleted") => void
+export type CatalogFeature = Pick<HarnessFeatureSummary, "slug"> &
+  Partial<Pick<HarnessFeatureSummary, "title" | "location" | "featureStatus" | "managedRunStatus">>
 type CatalogReadObserver = () => (
-  projectId: string, featureSlugs: ReadonlySet<string>, isCurrent: () => boolean
+  projectId: string, featureSlugs: ReadonlySet<string>, isCurrent: () => boolean, runs: readonly CatalogFeature[]
 ) => void | Promise<void>
 const listeners = new Set<CatalogListener>()
 const readObservers = new Set<CatalogReadObserver>()
@@ -67,12 +69,12 @@ export function beginHarnessFeatureCatalogRead(projectIds: readonly string[]) {
   const observations = [...readObservers].map((observe) => observe())
   for (const id of projectIds) currentReads.set(id, token)
   return {
-    async observed(projectId: string, runs: { slug: string }[]): Promise<void> {
+    async observed(projectId: string, runs: readonly CatalogFeature[]): Promise<void> {
       const isCurrent = () => currentReads.get(projectId) === token
       if (!isCurrent() || (!listeners.size && !observations.length)) return
       const slugs = new Set(runs.map((run) => run.slug))
       publish(projectId, slugs, "inspected")
-      await Promise.all(observations.map((observe) => observe(projectId, slugs, isCurrent)))
+      await Promise.all(observations.map((observe) => observe(projectId, slugs, isCurrent, runs)))
     },
     finish() {
       for (const id of projectIds) if (currentReads.get(id) === token) currentReads.delete(id)

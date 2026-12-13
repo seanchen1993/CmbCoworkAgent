@@ -129,7 +129,6 @@ export interface TaskDetailContentProps {
   onChanged(): void
   onResolved?(): void
   onDeleted?(): void
-  onOpenBoardWork?(workId: string): void
 }
 
 export function TaskDetailContent({
@@ -142,8 +141,7 @@ export function TaskDetailContent({
   onOpenWorkThread,
   onChanged,
   onResolved,
-  onDeleted,
-  onOpenBoardWork
+  onDeleted
 }: TaskDetailContentProps) {
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
   const [goalExpanded, setGoalExpanded] = useState(false)
@@ -151,14 +149,12 @@ export function TaskDetailContent({
   const [goalDraft, setGoalDraft] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [featureStartMenuOpen, setFeatureStartMenuOpen] = useState(false)
-  const [featureControlMenuOpen, setFeatureControlMenuOpen] = useState(false)
   const [selectedFeatureThreadId, setSelectedFeatureThreadId] = useState<string | null>(null)
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [revisionMode, setRevisionMode] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
-  const [activeFeatureWorkId, setActiveFeatureWorkId] = useState<string>()
   const [answering, setAnswering] = useState(false)
   const [answeredRequestId, setAnsweredRequestId] = useState<string>()
   const [questionSendError, setQuestionSendError] = useState<{ requestId: string; message: string }>()
@@ -170,6 +166,8 @@ export function TaskDetailContent({
   const board = client.board
   const status = work.boardStatus
   const isFeatureCard = isFeatureBoardWork(work)
+  const canEditGoal = status === "todo" || (isFeatureCard && status === "in_progress")
+  const goalLabel = isFeatureCard ? "跟进要求" : "任务要求"
   const { value: projectConfig } = useProjectBotConfig(client, work.projectId ?? undefined)
   const spaceImConfigured = Boolean(
     work.projectId && projectConfig?.imChannels?.some(channel => channel.syncEnabled && channel.state === "active")
@@ -197,6 +195,10 @@ export function TaskDetailContent({
   const managedRun = mergedFeatureSnapshot?.managedRun ?? null
   const isManagedRunning = managedRun?.status === "running"
   const runningFeatureSession = featureSessions.find(session => session.phase === "running")
+  const sessionRunning = Boolean(runningFeatureSession || mergedFeatureSnapshot?.sessionRunning)
+  const canLaunchFeature = isFeatureCard && !isManagedRunning && !sessionRunning &&
+    mergedFeatureSnapshot?.featureStatus !== "archived" && status !== "cancelled"
+  const launchDisabled = busy || (status === "todo" ? !board : !board?.controlFeature)
   const featureOpenThreadId = resolveFeatureOpenThreadId(mergedFeatureSnapshot)
   const effectiveFeatureTarget = resolveEffectiveFeatureTarget(mergedFeatureSnapshot, selectedFeatureThreadId)
 
@@ -276,12 +278,11 @@ export function TaskDetailContent({
   const showFailedFeatureCard = Boolean(isFeatureCard && failedFeatureAttention && status !== "done" && status !== "cancelled")
   const hasFocusedDecisionCard = showQuestionCard || showApprovalCard || showHumanGateCard || showBizRetryCard
 
-  const featureRunningOrBusy = isManagedRunning || Boolean(runningFeatureSession) || Boolean(featureApprovalAttention)
-  const runningOrBusy = isFeatureCard ? (featureRunningOrBusy || hasApproval) : (pending || hasApproval)
-  const canDelete = Boolean(board?.delete) &&
+  const runningOrBusy = pending || hasApproval
+  const canDelete = !isFeatureCard && Boolean(board?.delete) &&
     (status === "todo" || (status === "in_progress" && !runningOrBusy) || status === "done" || status === "cancelled")
   const showDisabledDeleteHint = status === "in_progress" && runningOrBusy
-  const canCancel = status !== "done" && status !== "cancelled"
+  const canCancel = !isFeatureCard && status !== "done" && status !== "cancelled"
   const showCheckNow = !isFeatureCard && status === "in_progress" && !runningOrBusy && !work.dispatchStopped &&
     (work.nextWakeupAt != null || work.lastCheck?.status === "waiting_external")
   const resolvedProjectName = projectName ?? (work.workspace?.kind === "project" ? work.workspace.projectName : undefined)
@@ -298,7 +299,6 @@ export function TaskDetailContent({
     if (busy) return
     setBusy(true)
     setError("")
-    setActiveFeatureWorkId(undefined)
     try {
       await action()
       done?.()
@@ -312,18 +312,7 @@ export function TaskDetailContent({
 
   const act = (action: "start" | "complete" | "acceptReview" | "cancel" | "reopen" | "checkNow") => {
     if (!board) return
-    void run(async () => {
-      try {
-        return await board[action](boardOperation(work))
-      } catch (cause) {
-        if (action === "reopen" && work.projectId && work.featureSlug) {
-          const features = await board.listImportableFeatures(work.projectId).catch(() => [])
-          const active = features.find(feature => feature.slug === work.featureSlug)?.activeWorkId
-          if (active && active !== work.id) setActiveFeatureWorkId(active)
-        }
-        throw cause
-      }
-    }, () => {
+    void run(() => board[action](boardOperation(work)), () => {
       setConfirmCancel(false)
       setRevisionMode(false)
       if (isFeatureCard) refreshFeatureDetail()
@@ -332,7 +321,11 @@ export function TaskDetailContent({
   }
 
   const startFeature = (featureStart: BotBoardFeatureStartOption) => {
-    if (!board) return
+    if (!board || !canLaunchFeature) return
+    if (status !== "todo") {
+      controlFeature({ action: featureStart.mode, modelSelection: featureStart.modelSelection })
+      return
+    }
     setFeatureStartMenuOpen(false)
     void run(
       () => board.start({ ...boardOperation(work), featureStart }),
@@ -346,7 +339,7 @@ export function TaskDetailContent({
     input: Omit<BotBoardControlFeatureInput, "workId" | "operationId" | "expectedVersion">
   ) => {
     if (!board?.controlFeature) return
-    setFeatureControlMenuOpen(false)
+    setFeatureStartMenuOpen(false)
     void run(
       () => board.controlFeature!({ ...boardOperation(work), ...input }),
       () => {
@@ -497,7 +490,7 @@ export function TaskDetailContent({
               </Button>
             </span>
           )}
-          <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+          {!isFeatureCard && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
             <PopoverTrigger asChild>
               <Button
                 type="button"
@@ -571,7 +564,7 @@ export function TaskDetailContent({
                 </button>
               )}
             </PopoverContent>
-          </Popover>
+          </Popover>}
           {closeButton}
         </div>
       </header>
@@ -605,7 +598,7 @@ export function TaskDetailContent({
         ) : (
           <div className="flex items-start gap-2">
             {renderTitleHeading("min-w-0 flex-1 break-words text-lg leading-snug")}
-            {status !== "cancelled" && (
+            {!isFeatureCard && status !== "cancelled" && (
               <Button
                 type="button"
                 size="icon"
@@ -626,9 +619,7 @@ export function TaskDetailContent({
         {confirmCancel && canCancel && (
           <div className="space-y-2 rounded-xl border border-destructive/30 bg-destructive/5 p-3">
             <p className="text-xs text-foreground">
-              {isFeatureCard
-                ? "取消后仅清理任务卡状态与跟踪关系，不会修改或删除项目模式特性及原生会话。"
-                : "取消后将停止当前执行与定时计划，任务移入已取消列并保留只读历史。"}
+              取消后将停止当前执行与定时计划，任务移入已取消列并保留只读历史。
             </p>
             <div className="flex gap-2">
               <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={busy} onClick={() => act("cancel")}>确认取消任务</Button>
@@ -640,7 +631,7 @@ export function TaskDetailContent({
         {/* Inline delete confirmation */}
         {confirmDelete && canDelete && (
           <div className="space-y-2 rounded-xl border border-destructive/35 bg-destructive/5 p-3">
-            <p className="text-xs text-foreground">彻底删除后将无法恢复该任务及其对话记录，关联项目模式特性不受影响。</p>
+            <p className="text-xs text-foreground">彻底删除后将无法恢复该任务及其对话记录。</p>
             <div className="flex gap-2">
               <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={busy} onClick={performDelete}>确认删除</Button>
               <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy} onClick={() => setConfirmDelete(false)}>返回</Button>
@@ -968,7 +959,7 @@ export function TaskDetailContent({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {board?.controlFeature && (
+              {canLaunchFeature && board?.controlFeature && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -995,19 +986,43 @@ export function TaskDetailContent({
         )}
 
         {/* Status action bars */}
-        {status === "todo" && (
+        {isFeatureCard && (isManagedRunning || sessionRunning || canLaunchFeature) && (
           <div className="flex flex-wrap items-center gap-2">
-            {isFeatureCard ? (
+            {isManagedRunning && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="rounded-lg"
+                disabled={busy || !board?.controlFeature}
+                onClick={() => controlFeature({ action: "stop" })}
+              >
+                <Square className="size-3.5" aria-hidden="true" />
+                停止托管
+              </Button>
+            )}
+            {!isManagedRunning && sessionRunning && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="rounded-lg"
+                disabled={busy || !board?.controlFeature}
+                onClick={() => controlFeature({ action: "interrupt", threadId: runningFeatureSession?.threadId })}
+              >
+                <Square className="size-3.5" aria-hidden="true" />
+                停止本轮
+              </Button>
+            )}
+            {canLaunchFeature && (
               <div className="inline-flex items-center">
                 <Button
                   size="sm"
                   className="rounded-l-lg rounded-r-none"
-                  data-board-primary-action={!hasFocusedDecisionCard ? "start" : undefined}
-                  disabled={busy || !board}
+                  data-board-primary-action={hasFocusedDecisionCard ? undefined : status === "todo" ? "start" : "manage"}
+                  disabled={launchDisabled}
                   onClick={() => startFeature({ mode: "manage", modelSelection: "default" })}
                 >
                   <Play className="size-3.5" aria-hidden="true" />
-                  开始托管
+                  {status === "todo" ? "开始托管" : "继续托管"}
                 </Button>
                 <Popover open={featureStartMenuOpen} onOpenChange={setFeatureStartMenuOpen}>
                   <PopoverTrigger asChild>
@@ -1017,7 +1032,7 @@ export function TaskDetailContent({
                       className="rounded-l-none rounded-r-lg border-l border-primary-foreground/20 px-2"
                       aria-label="更多启动方式"
                       title="选择托管模型或单开当前阶段会话"
-                      disabled={busy || !board}
+                      disabled={launchDisabled}
                     >
                       <ChevronDown className="size-3.5" aria-hidden="true" />
                     </Button>
@@ -1028,7 +1043,7 @@ export function TaskDetailContent({
                       <button
                         key={option.value}
                         type="button"
-                        disabled={busy || !board}
+                        disabled={launchDisabled}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted disabled:opacity-50"
                         onClick={() => startFeature({ mode: "manage", modelSelection: option.value })}
                       >
@@ -1038,7 +1053,7 @@ export function TaskDetailContent({
                     <div className="my-1 border-t border-border" />
                     <button
                       type="button"
-                      disabled={busy || !board}
+                      disabled={launchDisabled}
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted disabled:opacity-50"
                       onClick={() => startFeature({ mode: "session" })}
                     >
@@ -1047,111 +1062,28 @@ export function TaskDetailContent({
                   </PopoverContent>
                 </Popover>
               </div>
-            ) : (
-              <Button
-                size="sm"
-                className="rounded-lg"
-                data-board-primary-action="start"
-                disabled={busy || !board}
-                onClick={() => act("start")}
-              >
-                <Play className="size-3.5" aria-hidden="true" />
-                开始执行
-              </Button>
             )}
           </div>
         )}
 
-        {status === "in_progress" && !showApprovalCard && (
+        {!isFeatureCard && status === "todo" && (
           <div className="flex flex-wrap items-center gap-2">
-            {isFeatureCard ? (
-              isManagedRunning ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="rounded-lg"
-                  disabled={busy || !board?.controlFeature}
-                  onClick={() => controlFeature({ action: "stop" })}
-                >
-                  <Square className="size-3.5" aria-hidden="true" />
-                  停止托管
-                </Button>
-              ) : runningFeatureSession ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="rounded-lg"
-                  disabled={busy || !board?.controlFeature}
-                  onClick={() => controlFeature({ action: "interrupt", threadId: runningFeatureSession.threadId })}
-                >
-                  <Square className="size-3.5" aria-hidden="true" />
-                  停止本轮
-                </Button>
-              ) : (
-                <>
-                  <Button
-                    size="sm"
-                    className="rounded-lg"
-                    data-board-primary-action={!hasFocusedDecisionCard ? "complete" : undefined}
-                    disabled={busy || !board}
-                    onClick={() => act("complete")}
-                  >
-                    <CheckCircle2 className="size-3.5" aria-hidden="true" />
-                    标记完成
-                  </Button>
-                  <div className="inline-flex items-center">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="rounded-l-lg rounded-r-none"
-                      disabled={busy || !board?.controlFeature}
-                      onClick={() => controlFeature({ action: "manage", modelSelection: "default" })}
-                    >
-                      <Play className="size-3.5" aria-hidden="true" />
-                      继续托管
-                    </Button>
-                    <Popover open={featureControlMenuOpen} onOpenChange={setFeatureControlMenuOpen}>
-                      <PopoverTrigger asChild>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="-ml-px rounded-l-none rounded-r-lg px-2"
-                          aria-label="更多特性执行方式"
-                          title="切换托管模型或单开当前阶段会话"
-                          disabled={busy || !board?.controlFeature}
-                        >
-                          <ChevronDown className="size-3.5" aria-hidden="true" />
-                        </Button>
-                      </PopoverTrigger>
-                      <PopoverContent align="start" className="w-48 rounded-xl p-1.5" aria-label="特性执行方式">
-                        <p className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">切换托管模型</p>
-                        {FEATURE_MODEL_OPTIONS.map(option => (
-                          <button
-                            key={option.value}
-                            type="button"
-                            disabled={busy || !board?.controlFeature}
-                            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted disabled:opacity-50"
-                            onClick={() => controlFeature({ action: "manage", modelSelection: option.value })}
-                          >
-                            <span>{option.label}</span>
-                          </button>
-                        ))}
-                        <div className="my-1 border-t border-border" />
-                        <button
-                          type="button"
-                          disabled={busy || !board?.controlFeature}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted disabled:opacity-50"
-                          onClick={() => controlFeature({ action: "session" })}
-                        >
-                          单开当前阶段会话
-                        </button>
-                      </PopoverContent>
-                    </Popover>
-                  </div>
-                </>
-              )
-            ) : pending ? (
+            <Button
+              size="sm"
+              className="rounded-lg"
+              data-board-primary-action="start"
+              disabled={busy || !board}
+              onClick={() => act("start")}
+            >
+              <Play className="size-3.5" aria-hidden="true" />
+              开始执行
+            </Button>
+          </div>
+        )}
+
+        {!isFeatureCard && status === "in_progress" && !showApprovalCard && (
+          <div className="flex flex-wrap items-center gap-2">
+            {pending ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -1185,7 +1117,7 @@ export function TaskDetailContent({
           </div>
         )}
 
-        {status === "in_review" && (
+        {!isFeatureCard && status === "in_review" && (
           <section className="space-y-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3.5" aria-label="待确认成果">
             <div className="space-y-1">
               <p className="text-xs font-semibold text-primary">需要你处理 · 审核成果</p>
@@ -1211,7 +1143,7 @@ export function TaskDetailContent({
           </section>
         )}
 
-        {status === "done" && (
+        {!isFeatureCard && status === "done" && (
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" className="rounded-lg" disabled={busy || !board} onClick={() => act("reopen")}>
               <RotateCcw className="size-3.5" aria-hidden="true" />
@@ -1220,17 +1152,12 @@ export function TaskDetailContent({
           </div>
         )}
 
-        {status === "cancelled" && (
+        {!isFeatureCard && status === "cancelled" && (
           <div className="rounded-xl border border-border bg-muted/30 px-3.5 py-2 text-xs text-muted-foreground">
             任务已取消，保留只读历史记录。可在右上角菜单中彻底删除。
           </div>
         )}
 
-        {activeFeatureWorkId && onOpenBoardWork && (
-          <Button size="sm" variant="outline" onClick={() => onOpenBoardWork(activeFeatureWorkId)}>
-            查看活跃任务
-          </Button>
-        )}
         {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       </div>
 
@@ -1269,7 +1196,7 @@ export function TaskDetailContent({
           <>
             {/* Collapsible rounded card: 任务要求 */}
             <section
-              aria-label="任务要求"
+              aria-label={goalLabel}
               className="rounded-xl border border-border/80 bg-muted/25 px-3.5 py-2.5"
             >
               <div className="flex items-center justify-between gap-2">
@@ -1284,9 +1211,9 @@ export function TaskDetailContent({
                   ) : (
                     <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
                   )}
-                  <span>任务要求</span>
+                  <span>{goalLabel}</span>
                 </button>
-                {status === "todo" && goalDraft === null && (
+                {canEditGoal && goalDraft === null && (
                   <Button
                     type="button"
                     size="sm"
@@ -1302,7 +1229,7 @@ export function TaskDetailContent({
                   </Button>
                 )}
               </div>
-              {status === "todo" && goalDraft !== null ? (
+              {canEditGoal && goalDraft !== null ? (
                 <form
                   className="mt-2.5 grid gap-2"
                   onSubmit={event => {
@@ -1313,7 +1240,7 @@ export function TaskDetailContent({
                     }
                   }}
                 >
-                  <label className="sr-only" htmlFor="task-edit-goal">目标说明</label>
+                  <label className="sr-only" htmlFor="task-edit-goal">{goalLabel}</label>
                   <textarea
                     id="task-edit-goal"
                     className="min-h-20 w-full resize-y rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
@@ -1510,7 +1437,7 @@ export function TaskDetailContent({
       {/* Sticky bottom composer */}
       <TaskStickyComposer
         client={client}
-        work={work}
+        work={isFeatureCard ? { ...work, featureSnapshot: mergedFeatureSnapshot } : work}
         onChanged={onChanged}
         onSent={() => {
           if (isFeatureCard) refreshFeatureDetail()

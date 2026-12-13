@@ -2,11 +2,10 @@ import { createHash } from "node:crypto"
 import { z } from "zod"
 import { BotError, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
-  BatchCreateFromFeaturesInput, BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardCommentInput,
+  BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardCommentInput,
   BotBoardControlFeatureInput, BotBoardStartWorkInput, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation,
   BotWorkBlockedInfo, BotWorkCompletionRule, BotWorkItem, BotWorkLastCheck, BotWorkOutcomeReport, CreateBotDraftWorkInput
 } from "../../shared/bots/work"
-import { isActiveFeatureConstraint } from "./feature-store"
 import type { BotStore } from "./store"
 
 export interface BotWorkCompletionVerificationResult {
@@ -49,13 +48,6 @@ export function parseBoardDraft(input: unknown): CreateBotDraftWorkInput {
   const draft = parse(draftSchema, input)
   if (!draft.projectId && !draft.botId) throw new BotError("INVALID_INPUT", "请选择负责 Bot")
   return draft
-}
-
-export function parseBatchCreateFromFeatures(input: unknown): BatchCreateFromFeaturesInput {
-  const parsed = parse(z.object({
-    projectId: identifier, requestKey: identifier, slugs: z.array(identifier).min(1).max(100)
-  }).strict(), input)
-  return { ...parsed, slugs: [...new Set(parsed.slugs)] }
 }
 
 const modelSelectionSchema = z.enum(["default", "ultra", "idle-ultra"])
@@ -123,6 +115,8 @@ export class BotWorkBoardLifecycle {
       if (work.version !== input.expectedVersion) throw new BotError("CONFLICT", "工作状态已变化，请刷新")
       if (work.deletionPending || work.deletionCommitted)
         throw new BotError("CONFLICT", "任务正在删除或已删除")
+      if (work.featureSlug && ["cancel", "acceptReview", "rejectReview", "reopen"].includes(action))
+        throw new BotError("CONFLICT", "特性卡状态由项目模式管理")
       change(work)
       return this.store.getBoardWork(work.id)
     })
@@ -131,36 +125,34 @@ export class BotWorkBoardLifecycle {
   startWork(input: BotBoardStartWorkInput): BotBoardWorkItem {
     return this.apply("start", input, work => {
       this.requireStatus(work, "todo")
+      if (work.featureSlug) return
       this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
-      if (!work.featureSlug) {
-        this.enqueue(work, work.goal, "start", input.operationId)
-      }
+      this.enqueue(work, work.goal, "start", input.operationId)
     })
   }
 
   commentWork(input: BotBoardCommentInput): BotBoardWorkItem {
     return this.apply("comment", input, work => {
       const status = work.boardStatus
+      if (status === "cancelled")
+        throw new BotError("CONFLICT", "任务已取消，无法发送评论")
+      if (work.featureSlug) return
       if (status === "todo")
         throw new BotError("CONFLICT", "请先启动任务，或直接编辑目标说明")
       if (status === "done")
         throw new BotError("CONFLICT", "请先重新打开任务")
-      if (status === "cancelled")
-        throw new BotError("CONFLICT", "任务已取消，无法发送评论")
       if (status === "blocked" && work.blockedInfo?.kind === "browser")
         throw new BotError("CONFLICT", "请先在上方完成或跳过浏览器接管")
 
       // The queued user turn stays behind the original question until it is answered.
-      if (status === "in_review" || (status === "blocked" && (Boolean(work.featureSlug) || work.blockedInfo?.kind !== "user_input"))) {
+      if (status === "in_review" || (status === "blocked" && work.blockedInfo?.kind !== "user_input")) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, "in_progress",
           { bumpEpoch: true, clearDispatchStop: true })
       } else if (status === "in_progress" && work.dispatchStopped) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, status,
           { clearDispatchStop: true })
       }
-      if (!work.featureSlug) {
-        this.enqueue(work, input.message, "comment", input.operationId)
-      }
+      this.enqueue(work, input.message, "comment", input.operationId)
     })
   }
 
@@ -168,27 +160,16 @@ export class BotWorkBoardLifecycle {
     return this.apply("controlFeature", input, work => {
       if (!work.projectId || !work.featureSlug)
         throw new BotError("CONFLICT", "仅特性卡支持此操作")
-      if (input.action === "manage" || input.action === "session") {
-        const status = work.boardStatus
-        if (status === "done" || status === "cancelled")
-          throw new BotError("CONFLICT", "任务已结单，请先重新打开任务")
-        if (status === "todo") {
-          this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
-        } else if (status === "in_review" || status === "blocked") {
-          this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, "in_progress",
-            { bumpEpoch: true, clearDispatchStop: true })
-        } else if (status === "in_progress" && work.dispatchStopped) {
-          this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, status,
-            { clearDispatchStop: true })
-        }
-      }
+      if (work.boardStatus === "cancelled") throw new BotError("CONFLICT", "任务已取消，无法操控特性")
     })
   }
 
   updateBoardWorkMeta(input: BotBoardWorkOperation & { meta: BotBoardWorkMeta }): BotBoardWorkItem {
     return this.apply("meta", input, work => {
       const meta = input.meta
-      if (work.boardStatus !== "todo" && meta.goal !== undefined)
+      if (work.featureSlug && meta.title !== undefined)
+        throw new BotError("CONFLICT", "特性名称由项目模式管理")
+      if (work.boardStatus !== "todo" && !(work.featureSlug && work.boardStatus === "in_progress") && meta.goal !== undefined)
         throw new BotError("CONFLICT", "任务已启动，请通过新消息补充目标说明")
       this.store.updateBoardMetadata(work, meta)
     })
@@ -226,6 +207,7 @@ export class BotWorkBoardLifecycle {
   }
 
   private complete(work: BotBoardWorkItem, pending: boolean): void {
+    if (work.featureSlug) throw new BotError("CONFLICT", "特性卡状态由项目模式管理")
     this.requireStatus(work, "in_progress")
     if (pending || this.store.boardWorkPending(work))
       throw new BotError("CONFLICT", "请先处理待办或停止当前执行后再完成工作")
@@ -244,26 +226,15 @@ export class BotWorkBoardLifecycle {
       this.requireDeliveryReview(work)
       this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "in_progress",
         { bumpEpoch: true, clearDispatchStop: true })
-      if (!work.featureSlug) {
-        this.enqueue(work, input.feedback, "reject", input.operationId)
-      }
+      this.enqueue(work, input.feedback, "reject", input.operationId)
     })
   }
 
   reopenWork(input: BotBoardWorkOperation): BotBoardWorkItem {
     return this.apply("reopen", input, work => {
       this.requireStatus(work, "done")
-      const active = work.projectId && work.featureSlug && this.store.activeFeatureWork(work.projectId, work.featureSlug)
-      if (active && active.id !== work.id)
-        throw new BotError("CONFLICT", "该特性已有活跃看板任务，无法重复打开旧任务")
-      try {
-        this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "done", "in_progress",
-          { bumpEpoch: true, clearDispatchStop: true })
-      } catch (error) {
-        if (work.featureSlug && isActiveFeatureConstraint(error))
-          throw new BotError("CONFLICT", "该特性已有活跃看板任务，无法重复打开旧任务")
-        throw error
-      }
+      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "done", "in_progress",
+        { bumpEpoch: true, clearDispatchStop: true })
     })
   }
 

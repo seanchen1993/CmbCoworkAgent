@@ -15,8 +15,7 @@ export function TaskDetailDrawer({
   error,
   onClose,
   onChanged,
-  onOpenWorkThread,
-  onOpenBoardWork
+  onOpenWorkThread
 }: {
   client: BotClient
   work?: BotBoardWorkItem
@@ -25,7 +24,6 @@ export function TaskDetailDrawer({
   error?: string
   onClose(): void
   onChanged(): void
-  onOpenBoardWork?(workId: string): void
   onOpenWorkThread: OpenWorkThread
 }) {
   const closeButton = (
@@ -62,7 +60,6 @@ export function TaskDetailDrawer({
               closeButton={closeButton}
               onChanged={onChanged}
               onDeleted={onClose}
-              onOpenBoardWork={onOpenBoardWork}
               onOpenWorkThread={onOpenWorkThread}
             />
           ) : !error ? (
