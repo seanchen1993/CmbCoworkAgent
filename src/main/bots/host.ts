@@ -2127,7 +2127,6 @@ export class LocalBotHost {
     this.requireRunning()
     this.store.revokeImChannel(botId, id, version)
     botInteractionRoutes.invalidateBinding(id)
-    this.featureTurns.cancel(botId, id)
     const execution = this.store.suppressRevokedImExecution(botId, id)
     this.cancelWorkflows(execution.workflows)
     for (const task of execution.tasks) this.cancel(task.id, false)

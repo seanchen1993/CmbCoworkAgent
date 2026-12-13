@@ -7,20 +7,18 @@ export class BotFeatureTurns {
     {
       followId: string
       botId: string
-      bindingId?: string
       operationId: string
       phase: "running" | "question" | "approval"
       controller: AbortController
     }
   >()
 
-  begin(owner: FeatureOwner, threadId: string, operationId: string, bindingId?: string) {
+  begin(owner: FeatureOwner, threadId: string, operationId: string) {
     if (this.turns.has(threadId)) throw new Error("此项目会话仍在执行上一轮交办")
     const controller = new AbortController()
     const entry = {
       followId: owner.id,
       botId: owner.botId,
-      bindingId,
       operationId,
       controller,
       phase: "running" as const
@@ -63,10 +61,9 @@ export class BotFeatureTurns {
     turn.controller.abort()
     return true
   }
-  cancel(botId?: string, bindingId?: string) {
+  cancel(botId?: string) {
     for (const turn of this.turns.values())
-      if ((!botId || turn.botId === botId) && (!bindingId || turn.bindingId === bindingId))
-        turn.controller.abort()
+      if (!botId || turn.botId === botId) turn.controller.abort()
   }
   cancelFollow(followId: string) {
     for (const turn of this.turns.values())

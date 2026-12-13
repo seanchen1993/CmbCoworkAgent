@@ -422,12 +422,7 @@ function executionOwner(host: LocalBotHost, op: FeatureReceipt): ExecutionOwnerC
   const isLegacyWorkTask = task.workId === owner.workId && work.threadId === task.threadId
   if (!isProjectMainTask && !isLegacyWorkTask)
     throw new Error("原任务会话已失效")
-  if (task.mockSource) {
-    if (task.mockSource.transport !== "im") throw new Error("无效的渠道来源")
-    host.imChannel.validateSource(task.mockSource, owner.botId)
-    if (host.imGateway.binding(task.mockSource.bindingId)?.binding.state !== "active")
-      throw new Error("原招乎绑定已解除")
-  }
+  if (task.mockSource && task.mockSource.transport !== "im") throw new Error("无效的渠道来源")
   const replyThreadId = isProjectMainTask
     ? task.threadId
     : getThreadCore(task.threadId)
@@ -435,6 +430,16 @@ function executionOwner(host: LocalBotHost, op: FeatureReceipt): ExecutionOwnerC
       : work.parentThreadId
   return { owner, task, work, replyThreadId }
 }
+
+// Validate incoming instructions before accepting them. Managed runs already
+// passed this check at creation and belong to the project across stage changes.
+function requireCommandSource(host: LocalBotHost, task?: BotTask) {
+  if (!task?.mockSource) return
+  host.imChannel.validateSource(task.mockSource, task.botId)
+  if (host.imGateway.binding(task.mockSource.bindingId)?.binding.state !== "active")
+    throw new Error("原招乎绑定已解除")
+}
+
 /** Once the work releases dispatch, an existing managed run keeps using its native path. */
 function featureWorkDispatchStopped(host: LocalBotHost, workId: string): boolean {
   const work = host.workFeatureOwner(workId)
@@ -483,7 +488,7 @@ function notice(
     .digest("hex")
   const body = `【${owner.title}】${text}`.slice(0, 30000)
   const publicText = botImReplyText(body, [], workspace ? [workspace] : [])
-  if (task) {
+  if (task && (!task.mockSource || featureImBinding(host, source))) {
     host.imChannel.featureNotice(task, id, publicText)
   }
   if (
@@ -552,12 +557,17 @@ export function publishFeatureRun(run: ManagedRunSummary) {
     run.status === "cancelled" ? "stopped" : undefined
   )
 }
-function featureImBinding(host: LocalBotHost, source: ExecutionOwnerContext) {
+function featureImBinding(host: LocalBotHost, source: ExecutionOwnerContext, purpose: "reply" | "question" = "reply") {
   const { owner, task, work } = source
-  if (task?.mockSource) return host.imGateway.binding(task.mockSource.bindingId)
-  if (work.spaceId && work.syncToGroup && typeof host.spaceImTargets === "function") {
-    return host.spaceImTargets(work.spaceId, owner.botId)[0]
+  if (work.spaceId) {
+    if (!work.syncToGroup) return
+    const targets = host.spaceImTargets(work.spaceId, owner.botId)
+    const origin = task?.mockSource
+    if (!origin) return targets[0]
+    const original = targets.find(route => route.id === origin.bindingId && route.binding.version === origin.grantVersion)
+    return original ?? (purpose === "question" ? targets[0] : undefined)
   }
+  if (task?.mockSource) return host.imGateway.binding(task.mockSource.bindingId)
   return task && !task.spaceId ? host.imGateway.personalBinding(task.botId, task.createdAt) : undefined
 }
 
@@ -583,10 +593,9 @@ function featureDecisionRoute(
       !isNotificationPendingForTarget(notificationService.get(decisionId), "im")
     )
       return false
-    executionOwner(host, currentOp)
-    const binding = host.imGateway.binding(registered.id)
+    const binding = featureImBinding(host, executionOwner(host, currentOp))
     if (
-      binding?.binding.state !== "active" ||
+      binding?.id !== registered.id || binding.binding.state !== "active" ||
       binding.binding.version !== registered.binding.version
     )
       return false
@@ -693,6 +702,7 @@ export function recoverFeatureOperations(host: LocalBotHost, operations: Feature
         }
       }
       const source = executionOwner(host, op)
+      if (!op.runId) requireCommandSource(host, source.task)
       const reason = "应用已重启，本轮项目交办已中断。请核对项目会话后继续。"
       notice(host, source, op.id + "/interrupted", reason)
       host.featureStore.finish(op.id, reason)
@@ -721,89 +731,80 @@ export async function startFeatureTurn(
   if (op.runId ? thread.feature.runId !== op.runId : op.threadId !== threadId)
     throw new Error("Feature 会话执行归属已变化")
   const valid = await (
-    task?.mockSource ? imFeatureBindingService : desktopFeatureCatalog
+    task?.mockSource && !op.runId ? imFeatureBindingService : desktopFeatureCatalog
   ).validateFeature(owner.projectId, owner.slug, thread.workspace)
   if (!valid.valid) throw new Error(valid.message)
   if (op.action === "continue")
     await requireIdleManagedSession({ projectId: owner.projectId, featureId: owner.slug, threadId })
   const verify = () => {
-    executionOwner(host, op)
+    const currentOwner = executionOwner(host, op)
     const current = checkFeatureThread(host, owner, threadId)
     if (current.incarnation !== thread.incarnation || current.workspace !== thread.workspace)
       throw new Error("项目会话或工作区已变化，请重新选择")
     if (op.runId && current.feature.runId !== op.runId) throw new Error("托管会话归属已变化")
+    return currentOwner
   }
   if (op.runId && useNativeManagedFeatureExecution(operationId)) {
     startStream?.()
     return startAgentRun(request, delivery, base)
   }
-  verify()
+  const currentOwner = verify()
+  if (!op.runId) requireCommandSource(host, task)
   if (store.receipt(op.id).state !== "active") throw new Error("原 Feature 操作已结束")
-  const registered = featureImBinding(host, ownerCtx)
+  const registered = featureImBinding(host, currentOwner)
   const source = task?.mockSource
-  const event = source?.eventId ? host.imGateway.event(source.eventId) : undefined
   const root = botDirectory(
     join(getCmbCoworkAgentDataRoot(), "bots"),
     "workspaces",
     source && !source.personal ? `mock-${source.bindingId}` : owner.botId
   )
-  const turn = host.featureTurns.begin(owner, threadId, op.id, source?.bindingId)
+  const turn = host.featureTurns.begin(owner, threadId, op.id)
   const signal = base?.signal ? AbortSignal.any([turn.signal, base.signal]) : turn.signal
-  const routeIsCurrent = () => {
-    if (signal.aborted || !registered || featureWorkDispatchStopped(host, owner.workId)) return false
-    const current = host.imGateway.binding(registered.id)
-    if (
-      current?.binding.state !== "active" ||
-      current.binding.version !== registered.binding.version
-    )
-      return false
-    verify()
-    return true
+  const interactionRoute = (
+    target: ReturnType<typeof featureImBinding>, purpose: "reply" | "question"
+  ): BotInteractionRoute | undefined => {
+    if (!target?.binding.conversationKey) return
+    const event = source?.eventId && source.bindingId === target.id ? host.imGateway.event(source.eventId) : undefined
+    const isCurrent = () => {
+      if (signal.aborted || featureWorkDispatchStopped(host, owner.workId)) return false
+      const current = featureImBinding(host, verify(), purpose)
+      return current?.id === target.id && current.binding.state === "active" &&
+        current.binding.version === target.binding.version
+    }
+    return {
+      threadId,
+      featureBindingId: target.id,
+      spaceId: work.spaceId ?? undefined,
+      realm: target.realm,
+      principalId: target.principal,
+      kind: target.binding.kind,
+      conversationKey: target.binding.conversationKey,
+      prefix: `【${owner.title}】`,
+      ...botImCardRoute(target.binding, event?.payload.event.eventId),
+      senderId: event?.payload.route.senderId,
+      isCurrent,
+      onQuestionUndeliverable: (requestId) => {
+        if (target.binding.kind !== "group" || !isCurrent()) return
+        notice(host, verify(), "question/" + requestId, "项目会话正在等你回答。请在 App 中打开这项任务继续。")
+      },
+      featureGate: source || work.spaceId ? {
+        projectId: owner.projectId,
+        slug: owner.slug,
+        projectName: owner.projectName,
+        featureName: owner.title,
+        threadTitle: thread.row.title || "项目会话",
+        publicText: (value) => botImReplyText(value, [], [thread.workspace]),
+        onUndeliverable: (gateId) => {
+          if (isCurrent()) notice(host, verify(), gateId, "项目阶段等待确认。请在 App 的项目模式中处理。")
+        }
+      } : undefined
+    }
   }
-  const questionDesktopNotice = (requestId: string) => {
-    if (registered?.binding.kind !== "group" || !routeIsCurrent()) return
-    notice(
-      host,
-      ownerCtx,
-      "question/" + requestId,
-      "项目会话正在等你回答。请在 App 中打开这项任务继续。"
-    )
-  }
-  const release = registered?.binding.conversationKey
-    ? botInteractionRoutes.register({
-        threadId,
-        realm: registered.realm,
-        principalId: registered.principal,
-        kind: registered.binding.kind,
-        conversationKey: registered.binding.conversationKey,
-        prefix: `【${owner.title}】`,
-        ...botImCardRoute(registered.binding, event?.payload.event.eventId),
-        senderId: event?.payload.route.senderId,
-        onQuestionUndeliverable: questionDesktopNotice,
-        ...(source || work.spaceId
-          ? {
-              featureGate: {
-                projectId: owner.projectId,
-                slug: owner.slug,
-                projectName: owner.projectName,
-                featureName: owner.title,
-                threadTitle: thread.row.title || "项目会话",
-                publicText: (value: string) => botImReplyText(value, [], [thread.workspace]),
-                onUndeliverable: (gateId: string) => {
-                  if (routeIsCurrent())
-                    notice(
-                      host,
-                      ownerCtx,
-                      gateId,
-                      "项目阶段等待确认。请在 App 的项目模式中处理。"
-                    )
-                }
-              }
-            }
-          : {}),
-        isCurrent: routeIsCurrent
-      })
-    : undefined
+  const forQuestion = () => interactionRoute(featureImBinding(host, verify(), "question"), "question")
+  const release = botInteractionRoutes.registerThread(threadId, {
+    route: interactionRoute(registered, "reply"),
+    forQuestion
+  })
   const questions = new Set<string>()
   const approvals = new Set<string>()
   const owns = (id: string) =>
@@ -821,7 +822,8 @@ export async function startFeatureTurn(
       if (!owns(input.threadId)) return
       questions.add(input.requestId)
       updatePhase()
-      if (!botInteractionRoutes.get(input.threadId)) questionDesktopNotice(input.requestId)
+      const route = forQuestion()
+      if (route && !botInteractionRoutes.available(route)) route.onQuestionUndeliverable?.(input.requestId)
     }),
     subscribeRemovedUserInput((id) => {
       if (questions.delete(id)) updatePhase()
@@ -850,7 +852,7 @@ export async function startFeatureTurn(
   const cleanup = () => {
     for (const unsubscribe of subscriptions) unsubscribe()
     turn.release()
-    release?.()
+    release()
   }
   let terminal: AgentRunTerminal | undefined,
     finalText = "",
@@ -866,7 +868,7 @@ export async function startFeatureTurn(
       source: "desktop",
       ...(task ? { botTrace: botTraceForTask(task) } : {}),
       signal,
-      ...(registered ? { allowDeferredUserInputRenderer: true } : {}),
+      allowDeferredUserInputRenderer: true,
       ...(source && !source.personal
         ? {
             remotePolicy: {
@@ -891,13 +893,13 @@ export async function startFeatureTurn(
           thread.workspace,
           signal,
           (files, callId) => {
-            verify()
+            const current = verify()
             if (featureWorkDispatchStopped(host, owner.workId)) throw new Error("看板任务已停止派发")
             const copies = files.map((file) => ({ ...file, filePath: file.attachmentPath! }))
             const key = createHash("sha256")
               .update(JSON.stringify([op.id, threadId, callId]))
               .digest("hex")
-            if (task) host.imChannel.publishFiles(task, key, copies)
+            if (task && (!source || featureImBinding(host, current))) host.imChannel.publishFiles(task, key, copies)
             const created_at = new Date()
             if (replyThreadId && getThreadCore(replyThreadId)) {
               upsertThreadMessages(replyThreadId, [

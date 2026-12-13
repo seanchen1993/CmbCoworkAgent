@@ -22,7 +22,7 @@ import type { BotTask } from "../../shared/bots/contracts"
 import { runBotFeatureCommand } from "./feature-command"
 import { harnessProjectDeleted } from "../harness-board/feature-catalog-lifecycle"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
-import { requestUserInput, getPendingUserInputForThread } from "../services/user-input"
+import { requestUserInput, getPendingUserInputForThread, submitUserInputResponse } from "../services/user-input"
 import { notificationService } from "../services/notification-service"
 import type { AppNotification } from "../../shared/app-notifications"
 import type { ApprovalRequest } from "../types"
@@ -151,7 +151,7 @@ const feature = { projectId: "project", slug: "report", title: "授权报表", p
 let incoming: BotTask
 let owner: FeatureOwner
 const groupSource = {
-  transport: "im" as const, audienceKey: "im:group-a", bindingId: "group-a", eventId: "event-a"
+  transport: "im" as const, audienceKey: "im:group-a", bindingId: "group-a", grantVersion: 1, eventId: "event-a"
 }
 const featureDetail = (host: LocalBotHost, work?: FeatureOwner) =>
   readFeatureSnapshotFull(host, feature.projectId, feature.slug, work?.workId)
@@ -212,6 +212,10 @@ beforeEach(() => {
     getWork: store.getWork.bind(store),
     featureTask: () => incoming,
     featureToolTask: () => incoming,
+    spaceImTargets: () => {
+      const route = host.imGateway.binding("group-a")
+      return route ? [route] : []
+    },
     imChannel: { validateSource: vi.fn(), featureNotice: notice, publishFiles: files },
     imGateway: {
       personalBinding: vi.fn(),
@@ -295,6 +299,7 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
           transport: "im",
           audienceKey: groupSource.audienceKey,
           bindingId: "group-a",
+          grantVersion: 1,
           desktopMessageId: "handoff-a"
         }
       }
@@ -827,6 +832,83 @@ it.each([true, false])(
     }
   }
 )
+
+it.each(["group", "dm"] as const)("撤销 %s 渠道只关闭旧卡，App 仍能回答并继续托管", async kind => {
+  const { ImRemoteUserInputService, imRemoteUserInputService } = await import("../services/im/remote-user-input-service")
+  imRemoteUserInputService.dispose()
+  const original = host.imGateway.binding("group-a")!
+  original.binding.kind = kind
+  const targets = vi.spyOn(host, "spaceImTargets").mockReturnValue([original])
+  if (kind === "dm") incoming = { ...incoming, mockSource: undefined }
+  const publish = vi.fn(async () => ({ interactionId: "card-a" }))
+  const resolveDetached = vi.fn()
+  const service = new ImRemoteUserInputService({
+    conversations: { getReplyMode: () => "card" } as never,
+    getSettings: () => ({ enabled: true }) as never,
+    cards: {
+      publish, resolveDetached,
+      interactions: { findByRequestRef: () => ({ interactionId: "card-a", targetLabel: feature.title }) }
+    } as never
+  })
+  try {
+    const op = host.featureStore.begin(owner, "job", "manage", "manage", []).receipt
+    host.featureStore.active(op.id, undefined, "run")
+    const bindStage = (nodeId: string) => {
+      child(nodeId, "run")
+      bindManagedFeatureSession({ projectId: feature.projectId, featureId: feature.slug, runId: "run", nodeId }, nodeId, op.id)
+    }
+    bindStage("design")
+    await startFeatureTurn(op.id, { threadId: "design", message: "开始", userMessageId: "start" }, {} as AgentRunDelivery)
+    const answer = requestUserInput({
+      threadId: "design", abortSignal: context.signal, allowDeferredRenderer: context.allowDeferredUserInputRenderer,
+      questions: [{ id: "scope", header: "范围", question: "导出哪些记录？", options: [] }]
+    })
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1))
+    const requestId = getPendingUserInputForThread("design")!.requestId
+    targets.mockReturnValue(kind === "group" ? [{
+      ...original, id: "group-b", binding: { ...original.binding, id: "binding-b", conversationKey: "conversation-b" }
+    }] : [])
+    vi.mocked(host.imChannel.validateSource).mockImplementation(() => { throw new Error("已解绑") })
+    botInteractionRoutes.invalidateBinding(original.id, kind === "dm" ? incoming.spaceId! : undefined)
+    expect(context.signal?.aborted).toBe(false)
+    expect(host.featureStore.receipt(op.id)).toMatchObject({ state: "active", runId: "run" })
+    expect(resolveDetached).toHaveBeenCalledWith("card-a", expect.anything())
+    expect(botInteractionRoutes.get("design")).toBeNull()
+    expect(await service.resolveCardAnswers({
+      requestId, principalId: "owner", conversationKey: "conversation-a", feedback: [{ key: "q0_other", value: "全部" }]
+    })).not.toContain("任务将继续")
+    expect(getPendingUserInputForThread("design")?.requestId).toBe(requestId)
+    expect((await featureDetail(host, owner)).attentions).toContainEqual(expect.objectContaining({ kind: "question" }))
+    expect(submitUserInputResponse({ requestId, answers: { scope: { type: "other", questionId: "scope", text: "全部" } } })).toBe(true)
+    expect((await answer).answers.scope).toMatchObject({ text: "全部" })
+    expect(host.featureTurns.phase("design")).toBe("running")
+    expect(publish).toHaveBeenCalledTimes(1)
+    if (kind === "group") {
+      const next = requestUserInput({
+        threadId: "design", abortSignal: context.signal, allowDeferredRenderer: context.allowDeferredUserInputRenderer,
+        questions: [{ id: "format", header: "格式", question: "使用哪种格式？", options: [] }]
+      })
+      const nextId = getPendingUserInputForThread("design")!.requestId
+      expect(nextId).not.toBe(requestId)
+      await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(2))
+      expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({
+        requestRef: nextId, conversationKey: "conversation-b", botBindingRef: "binding:binding-b:1", botEventId: undefined
+      }))
+      expect(submitUserInputResponse({ requestId: nextId, answers: { format: { type: "other", questionId: "format", text: "CSV" } } })).toBe(true)
+      await next
+    }
+    context.onRunTerminated?.({ outcome: "success", code: "normal" })
+    resolveTurn()
+    await vi.waitFor(() => expect(host.featureTurns.phase("design")).toBeUndefined())
+    expect(host.featureStore.receipt(op.id).state).toBe("active")
+    bindStage("build")
+    await startFeatureTurn(op.id, { threadId: "build", message: "继续", userMessageId: "next" }, {} as AgentRunDelivery)
+    expect(context.allowDeferredUserInputRenderer).toBe(true)
+    expect(context.signal?.aborted).toBe(false)
+  } finally {
+    service.dispose()
+  }
+})
 
 it.each(["disconnect", "outbox", "revoke"])(
   "handles %s while publishing a project question without losing its audience",

@@ -2239,7 +2239,7 @@ export class BotStore {
     return this.rows(`SELECT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id,count(*) AS active,sum(w.board_status IN ('in_review','blocked') OR
       (w.board_status IN ('todo','in_progress') AND w.id IN (SELECT value FROM json_each(?)))) AS attention
       FROM bot_work_items w WHERE ${VISIBLE_BOARD_WORK} AND w.board_status IN ('todo','in_progress','in_review','blocked')
-      GROUP BY project_id`, [JSON.stringify(approvalIds)]).map(row => ({
+      GROUP BY CASE WHEN w.entity_type='harness_project' THEN w.entity_id END`, [JSON.stringify(approvalIds)]).map(row => ({
       projectId: row.project_id == null ? null : String(row.project_id),
       active: Number(row.active), attention: Number(row.attention)
     }))
