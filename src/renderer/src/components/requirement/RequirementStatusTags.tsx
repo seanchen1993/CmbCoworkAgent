@@ -94,16 +94,19 @@ export function RequirementStatusTags({
   hasPrototype,
   hasPrototypeDesignSession = false,
   published,
-  developmentStatus = "not-started"
+  developmentStatus = "not-started",
+  hideStandardizedAndPublished = false
 }: {
   standardized: boolean
   hasPrototype: boolean
   hasPrototypeDesignSession?: boolean
   published: boolean
   developmentStatus?: "not-started" | "in-progress"
+  hideStandardizedAndPublished?: boolean
 }): React.JSX.Element {
-  const tags: RequirementStatusTagProps[] = [
+  const tags: Array<RequirementStatusTagProps & { hideForSpace?: boolean }> = [
     {
+      hideForSpace: true,
       active: standardized,
       inactiveLabel: "未规范",
       activeLabel: "已规范",
@@ -125,6 +128,7 @@ export function RequirementStatusTags({
         "这个需求特性还没有页面原型。完成原型设计后，就可以在这里查看并确认效果。"
     },
     {
+      hideForSpace: true,
       active: published,
       inactiveLabel: "未发布",
       activeLabel: "已发布",
@@ -145,9 +149,11 @@ export function RequirementStatusTags({
 
   return (
     <div className="flex shrink-0 items-center gap-1.5" aria-label="需求状态">
-      {tags.map((tag) => (
-        <RequirementStatusTag key={tag.inactiveLabel} {...tag} />
-      ))}
+      {tags
+        .filter((tag) => !hideStandardizedAndPublished || !tag.hideForSpace)
+        .map((tag) => (
+          <RequirementStatusTag key={tag.inactiveLabel} {...tag} />
+        ))}
     </div>
   )
 }

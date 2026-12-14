@@ -235,7 +235,7 @@ export function RequirementEntryView({
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
   const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
   const [requirementSpaceKeywords, setRequirementSpaceKeywords] = useState("")
-  const [requirementSpaceStatuses, setRequirementSpaceStatuses] = useState<string[]>([])
+  const [requirementSpaceStatus, setRequirementSpaceStatus] = useState("")
   const [mineOnly, setMineOnly] = useState(false)
   const [requirementListSelection, setRequirementListSelection] = useState(
     readRequirementListSelection
@@ -515,7 +515,7 @@ export function RequirementEntryView({
         requirementSpacePage + 1,
         requirementSpacePageSize,
         mineOnly ? currentUserId : requirementSpaceKeywords,
-        requirementSpaceStatuses
+        requirementSpaceStatus ? [requirementSpaceStatus] : []
       )
       .then((page) => {
         if (cancelled) return []
@@ -572,7 +572,7 @@ export function RequirementEntryView({
     requirementSpacePage,
     requirementSpacePageSize,
     requirementSpaceKeywords,
-    requirementSpaceStatuses,
+    requirementSpaceStatus,
     requirementsLoaded,
     screen,
     sourceFilter
@@ -1183,16 +1183,12 @@ export function RequirementEntryView({
             setRequirementSpacePage(0)
             setRequirementSpaceKeywords(keywords)
           }}
-          selectedSpaceStatuses={requirementSpaceStatuses}
-          onSpaceStatusesChange={(statuses) => {
-            if (
-              statuses.length === requirementSpaceStatuses.length &&
-              statuses.every((status) => requirementSpaceStatuses.includes(status))
-            )
-              return
+          selectedSpaceStatus={requirementSpaceStatus}
+          onSpaceStatusChange={(status) => {
+            if (status === requirementSpaceStatus) return
             requirementSpaceLoadedRef.current = false
             setRequirementSpacePage(0)
-            setRequirementSpaceStatuses(statuses)
+            setRequirementSpaceStatus(status)
           }}
           spaceOrgLocked={
             spaceNamespaces.length === 1 && spaceNamespaces[0].deptCode === currentUserOriginOrgId

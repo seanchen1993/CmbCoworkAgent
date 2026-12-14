@@ -255,6 +255,7 @@ export function RequirementHistoryList({
   const spaceListIsEmpty =
     sourceFilter === "space" &&
     !query.trim() &&
+    !statusFilterKey &&
     !mineOnly &&
     (serverTotal ?? visibleItems.length) === 0
   const confirmDelete = async (): Promise<void> => {
@@ -469,6 +470,7 @@ export function RequirementHistoryList({
                     </div>
                     <div className="mt-auto flex items-end justify-between gap-2 pt-3">
                       <RequirementStatusTags
+                        hideStandardizedAndPublished={item.origin === "space"}
                         standardized={standardized}
                         hasPrototype={hasPrototype}
                         hasPrototypeDesignSession={hasPrototypeDesignSession}
@@ -518,21 +520,10 @@ export function RequirementHistoryList({
                 创建第一个需求特性
               </Button>
             </div>
-          ) : spaceListIsEmpty ? (
-            <div className="flex h-full min-h-[360px] flex-col items-center justify-center px-6 text-center">
-              <div className="flex size-16 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-700 dark:text-amber-300">
-                <AlertTriangle className="size-7" strokeWidth={1.7} />
-              </div>
-              <h2 className="mt-5 text-lg font-semibold tracking-tight text-foreground">
-                需求空间数据异常
-              </h2>
-              <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">
-                此空间通常应包含需求数据，但当前没有返回任何记录。请联系开发人员协助排查。
-              </p>
-            </div>
           ) : (
             <div className="flex min-h-[300px] flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-background-elevated text-sm text-muted-foreground">
-              <span className="mb-2 text-2xl">⌕</span>没有匹配的需求，试试调整筛选条件
+              <span className="mb-2 text-2xl">⌕</span>
+              {spaceListIsEmpty ? "暂无需求数据" : "没有匹配的需求，试试调整筛选条件"}
             </div>
           )}
         </div>

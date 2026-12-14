@@ -1,9 +1,8 @@
-import { useDeferredValue, useEffect, useMemo, useState } from "react"
-import { Check, ChevronDown, Plus, Search } from "lucide-react"
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react"
+import { ChevronLeft, ChevronRight, Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import type { KanbanTroopNode } from "@/api/leanstar-requirements"
 import { RequirementHistoryList } from "./RequirementHistoryList"
@@ -36,90 +35,64 @@ const localStatuses = [
   { value: "development", label: "已进入开发" }
 ] as const
 type LocalStatus = (typeof localStatuses)[number]["value"]
-const allLocalStatuses: LocalStatus[] = localStatuses.map(({ value }) => value)
 const spaceStatuses = Object.entries(REQUIREMENT_SPACE_STATUS_LABELS)
   .filter(([value]) => value !== "CHECKING_SUCCESS")
   .map(([value, label]) => ({ value, label }))
 
-function StatusSelect({
+function StatusFilterRow({
   options,
   selected,
-  allSelected,
   onChange,
-  onSelectAll,
-  onConfirm,
-  triggerLabel
+  label
 }: {
   options: ReadonlyArray<{ value: string; label: string }>
-  selected: string[]
-  allSelected: boolean
-  onChange: (statuses: string[]) => void
-  onSelectAll?: () => void
-  onConfirm?: () => void
-  triggerLabel?: string
+  selected: string
+  onChange: (status: string) => void
+  label: string
 }): React.JSX.Element {
-  const [open, setOpen] = useState(false)
+  const rowRef = useRef<HTMLDivElement>(null)
+
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="outline"
-          className="h-9 gap-2 rounded-lg bg-background-elevated text-xs hover:bg-background-elevated"
-        >
-          状态：{triggerLabel ?? (allSelected ? "全部" : `${selected.length}项`)}
-          <ChevronDown className="size-3.5" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="start" className="w-52 bg-background-elevated p-1">
-        <div className="max-h-64 overflow-y-auto">
-          {onSelectAll && (
-            <button
-              type="button"
-              aria-pressed={allSelected}
-              className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
-              onClick={onSelectAll}
-            >
-              全部
-              {allSelected && <Check className="size-3.5 shrink-0 text-primary" />}
-            </button>
-          )}
-          {options.map(({ value, label }) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={selected.includes(value)}
-              className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
-              onClick={() =>
-                onChange(
-                  selected.includes(value)
-                    ? selected.filter((status) => status !== value)
-                    : [...selected, value]
-                )
-              }
-            >
-              {label}
-              {selected.includes(value) && <Check className="size-3.5 shrink-0 text-primary" />}
-            </button>
-          ))}
-        </div>
-        {onConfirm && (
-          <div className="border-t border-border p-1 pt-2">
-            <Button
-              type="button"
-              size="sm"
-              className="w-full text-xs"
-              onClick={() => {
-                onConfirm()
-                setOpen(false)
-              }}
-            >
-              确定
-            </Button>
-          </div>
-        )}
-      </PopoverContent>
-    </Popover>
+    <div className="mb-3 flex shrink-0 items-center gap-2" aria-label={label}>
+      <button
+        type="button"
+        aria-label="向左查看更多状态"
+        onClick={() =>
+          rowRef.current?.scrollBy({ left: -rowRef.current.clientWidth * 0.8, behavior: "smooth" })
+        }
+        className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background-elevated"
+      >
+        <ChevronLeft className="size-4" />
+      </button>
+      <div ref={rowRef} className="flex min-w-0 flex-1 gap-2 overflow-x-hidden whitespace-nowrap">
+        {[{ value: "", label: "全部状态" }, ...options].map(({ value, label: optionLabel }) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={selected === value}
+            onClick={() => onChange(value)}
+            className={cn(
+              "shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              selected === value
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border bg-background-elevated text-muted-foreground hover:border-primary/50 hover:text-foreground"
+            )}
+          >
+            {optionLabel}
+          </button>
+        ))}
+      </div>
+      <button
+        type="button"
+        aria-label="向右查看更多状态"
+        onClick={() =>
+          rowRef.current?.scrollBy({ left: rowRef.current.clientWidth * 0.8, behavior: "smooth" })
+        }
+        className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background-elevated"
+      >
+        <ChevronRight className="size-4" />
+      </button>
+    </div>
   )
 }
 
@@ -138,8 +111,8 @@ export function RequirementHistoryView({
   requirementSpaceLoading,
   requirementSpaceError,
   onSearchQueryChange,
-  selectedSpaceStatuses,
-  onSpaceStatusesChange,
+  selectedSpaceStatus,
+  onSpaceStatusChange,
   spaceOrgLocked,
   spaceNamespaces,
   spaceOrganizationTree,
@@ -169,8 +142,8 @@ export function RequirementHistoryView({
   requirementSpaceLoading: boolean
   requirementSpaceError: string | null
   onSearchQueryChange: (keywords: string) => void
-  selectedSpaceStatuses: string[]
-  onSpaceStatusesChange: (statuses: string[]) => void
+  selectedSpaceStatus: string
+  onSpaceStatusChange: (status: string) => void
   spaceOrgLocked: boolean
   spaceNamespaces: KanbanTroopNode[]
   spaceOrganizationTree: KanbanTroopNode[]
@@ -209,8 +182,7 @@ export function RequirementHistoryView({
   const [searchInput, setSearchInput] = useState(initialQuery)
   const [query, setQuery] = useState(initialQuery)
   const [localPage, setLocalPage] = useState(initialLocalPage)
-  const [selectedStatuses, setSelectedStatuses] = useState<LocalStatus[]>(allLocalStatuses)
-  const [draftSpaceStatuses, setDraftSpaceStatuses] = useState<string[]>(selectedSpaceStatuses)
+  const [selectedLocalStatus, setSelectedLocalStatus] = useState<LocalStatus | "">("")
   const threads = useAppStore((state) => state.threads)
   const developingRequirementIds = useMemo(
     () =>
@@ -264,8 +236,7 @@ export function RequirementHistoryView({
       sourceFilter,
       systemId: listSystemFilterId
     })
-    if (sourceFilter !== "local" || selectedStatuses.length === allLocalStatuses.length)
-      return filtered
+    if (sourceFilter !== "local" || !selectedLocalStatus) return filtered
     return filtered.filter((item) => {
       const matches: Record<LocalStatus, boolean> = {
         standardized: isRequirementGenerated(item),
@@ -280,7 +251,7 @@ export function RequirementHistoryView({
           developingRequirementIds.has(item.id) ||
           Boolean(findRequirementDevelopmentAssociation(item.id))
       }
-      return selectedStatuses.some((status) => matches[status])
+      return matches[selectedLocalStatus]
     })
   }, [
     requirements,
@@ -289,7 +260,7 @@ export function RequirementHistoryView({
     deferredQuery,
     sourceFilter,
     listSystemFilterId,
-    selectedStatuses,
+    selectedLocalStatus,
     developingRequirementIds
   ])
 
@@ -388,23 +359,6 @@ export function RequirementHistoryView({
                   </span>
                 )}
               </form>
-              {sourceFilter === "space" && (
-                <StatusSelect
-                  options={spaceStatuses}
-                  selected={draftSpaceStatuses}
-                  allSelected={draftSpaceStatuses.length === 0}
-                  onChange={setDraftSpaceStatuses}
-                  onSelectAll={() => setDraftSpaceStatuses([])}
-                  triggerLabel={
-                    selectedSpaceStatuses.length ? `${selectedSpaceStatuses.length}项` : "全部"
-                  }
-                  onConfirm={() => {
-                    setQuery(searchInput)
-                    onSearchQueryChange(searchInput.trim())
-                    onSpaceStatusesChange(draftSpaceStatuses)
-                  }}
-                />
-              )}
               {sourceFilter === "space" && !spaceOrgLocked && (
                 <RequirementSpaceTreeSelect
                   namespaces={spaceNamespaces}
@@ -412,14 +366,6 @@ export function RequirementHistoryView({
                   selectedOrgId={selectedSpaceOrgId}
                   loading={requirementSpaceLoading}
                   onSelect={onSelectSpaceOrgId}
-                />
-              )}
-              {sourceFilter === "local" && (
-                <StatusSelect
-                  options={localStatuses}
-                  selected={selectedStatuses}
-                  allSelected={selectedStatuses.length === allLocalStatuses.length}
-                  onChange={(statuses) => setSelectedStatuses(statuses as LocalStatus[])}
                 />
               )}
               {sourceFilter === "local" && (
@@ -445,11 +391,29 @@ export function RequirementHistoryView({
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {sourceFilter === "space" ? (
+                <StatusFilterRow
+                  key="space"
+                  options={spaceStatuses}
+                  selected={selectedSpaceStatus}
+                  onChange={onSpaceStatusChange}
+                  label="需求空间状态筛选"
+                />
+              ) : (
+                <StatusFilterRow
+                  key="local"
+                  options={localStatuses}
+                  selected={selectedLocalStatus}
+                  onChange={(status) => setSelectedLocalStatus(status as LocalStatus | "")}
+                  label="本地需求状态筛选"
+                />
+              )}
+              {sourceFilter === "space" ? (
                 <RequirementSpaceList
                   requirements={requirements}
                   visibleItems={visibleRequirements}
                   currentUser={currentUser}
                   query={deferredQuery}
+                  statusFilterKey={selectedSpaceStatus}
                   loading={requirementSpaceLoading}
                   errorMessage={requirementSpaceError}
                   total={requirementSpaceTotal}
@@ -481,7 +445,7 @@ export function RequirementHistoryView({
                   onPageSizeChange={onPageSizeChange}
                   mineOnly={mineOnly}
                   systemId={listSystemFilterId}
-                  statusFilterKey={selectedStatuses.join(",")}
+                  statusFilterKey={selectedLocalStatus}
                   onCreate={onNew}
                   onOpen={onOpenRequirement}
                   onDelete={onDeleteRequirement}
