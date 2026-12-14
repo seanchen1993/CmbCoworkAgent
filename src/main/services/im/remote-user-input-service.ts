@@ -1,4 +1,5 @@
 import { botInteractionRoutes, type WorkInputImReference } from "./bot-interaction-route"
+import { botImCardRoute, type BotImBinding } from "../../../shared/bots/im-channel"
 import { randomBytes } from "node:crypto"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { parseStandardThreadMetadata } from "../../agent/standard-thread-turn"
@@ -71,6 +72,8 @@ interface RemoteUserInputSession {
   code: string
   questionIndex: number
   recovered?: true
+  /** Keep the original short code and delivery ID when a manual send needs a retry. */
+  retryText?: boolean
   answers: Record<string, UserInputAnswer>
   /**
    * The outcome this session is about to publish on its card.
@@ -213,6 +216,7 @@ function answerFor(
 export class ImRemoteUserInputService {
   private readonly dependencies: RemoteUserInputDependencies
   private readonly codes = new Map<string, RemoteUserInputSession>()
+  private readonly deliveries = new Map<string, Promise<void>>()
   private readonly sessions = new Map<string, RemoteUserInputSession>()
   private readonly answerListeners = new Set<AnswerListener>()
   private replyDrainer: ReplyDrainer | null = null
@@ -327,6 +331,7 @@ export class ImRemoteUserInputService {
     // Each displayed code answers exactly one question. Consume it before
     // advancing so a gateway redelivery cannot record the same answer twice.
     this.codes.delete(code)
+    session.retryText = false
     session.answers[question.id] = resolved.answer
     session.questionIndex += 1
 
@@ -585,31 +590,78 @@ export class ImRemoteUserInputService {
       )
       return
     }
-    if (this.sessions.has(request.requestId)) return
-    const session: RemoteUserInputSession = {
+    await this.startDelivery(request, route, offline)
+  }
+
+  /** Explicit desktop share grants one pending question access to its original group. */
+  async shareGroupQuestion(request: Readonly<UserInputRequest>, target: {
+    id: string; binding: BotImBinding; conversationKey: string; realm: string; principal: string; title: string
+  }, isCurrent: () => boolean, send: boolean): Promise<"sent" | "ready" | null> {
+    const allowed = () => !request.kind && !request.originalGroupSenderOnly && target.binding.kind === "group" &&
+      this.dependencies.getSettings().enabled && isCurrent() &&
+      this.dependencies.getPendingForThread(request.threadId)?.requestId === request.requestId
+    const inFlight = this.deliveries.get(request.requestId)
+    if (inFlight) await inFlight
+    if (!allowed()) return null
+    const existing = this.sessions.get(request.requestId)
+    if (existing) {
+      if (existing.route.kind !== "group" || existing.route.principalId !== target.principal ||
+          existing.route.conversationKey !== target.conversationKey || existing.route.isCurrent?.() === false) return null
+      if (!existing.retryText) return "sent"
+    }
+    if (!send) return "ready"
+    const route = {
+      ...botImCardRoute(target.binding), kind: "group" as const,
+      conversationKey: target.conversationKey, principalId: target.principal, threadId: request.threadId,
+      durableBindingId: target.id, prefix: `【${target.title}】`, isCurrent,
+      sendQuestionText: (id: string, text: string) =>
+        botInteractionRoutes.workInputs?.sendText(target.id, id, text, allowed) ?? Promise.resolve(false)
+    }
+    const offline = !botInteractionRoutes.available({ realm: target.realm, principalId: target.principal })
+    await this.startDelivery(request, route, offline, true)
+    if (!allowed()) return null
+    if (!this.sessions.has(request.requestId) || this.sessions.get(request.requestId)?.retryText) throw new Error("未能送达招乎群，请稍后重试。")
+    return "sent"
+  }
+
+  private startDelivery(request: Readonly<UserInputRequest>, route: RemoteUserInputRoute, offline: boolean, manual = false) {
+    const existing = this.deliveries.get(request.requestId)
+    if (existing) return existing
+    const previous = this.sessions.get(request.requestId)
+    if (previous && !(manual && previous.retryText)) return Promise.resolve()
+    const delivery = this.deliver(request, route, offline, manual, previous).finally(() => this.deliveries.delete(request.requestId))
+    this.deliveries.set(request.requestId, delivery)
+    return delivery
+  }
+
+  private async deliver(request: Readonly<UserInputRequest>, route: RemoteUserInputRoute, offline: boolean,
+    manual: boolean, previous?: RemoteUserInputSession) {
+    const session: RemoteUserInputSession = previous ?? {
       request,
       route,
       code: this.uniqueCode(),
       questionIndex: 0,
       answers: {}
     }
-    this.sessions.set(request.requestId, session)
-    this.codes.set(session.code, session)
-    this.reserveCode(session)
+    if (!previous) {
+      this.reserveCode(session)
+      this.sessions.set(request.requestId, session)
+      this.codes.set(session.code, session)
+    }
 
     // Send one actionable question. Retain its text for an explicit switch or a failed card.
     let carded = false
     try {
       // Group card callbacks carry the Bot principal, not the clicking member. The
       // authenticated /回答 route carries the sender needed for a personal sign-off.
-      if (!offline && (request.kind !== "bot_result_confirmation" || route.kind !== "group"))
+      if (!previous && !offline && (request.kind !== "bot_result_confirmation" || route.kind !== "group"))
         carded = await this.publishCard(session)
     } catch (error) {
       this.dependencies.warn("Remote user-input card could not be published.", error)
     }
 
     if (route.isCurrent && !route.isCurrent()) {
-      if (carded) this.resolveCardFor(session, "原连接已变化")
+      if (carded) this.resolveCardFor(session, this.isStillPending(session) ? "原连接已变化" : session.pendingCardOutcome ?? "已在桌面处理")
       this.removeSession(request.requestId)
       if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
       return
@@ -650,8 +702,12 @@ export class ImRemoteUserInputService {
       if (route.sendQuestionText) {
         const delivered = this.isStillPending(session) && await route.sendQuestionText(
           `user-input-request:${request.requestId}:0`, renderQuestion(session))
-        if (delivered) route.onQuestionDelivered?.(request.requestId)
-        else {
+        if (delivered) {
+          session.retryText = false
+          route.onQuestionDelivered?.(request.requestId)
+        } else if (manual && this.isStillPending(session)) {
+          session.retryText = true
+        } else {
           this.removeSession(request.requestId)
           if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
         }
@@ -674,7 +730,8 @@ export class ImRemoteUserInputService {
       route.onQuestionDelivered?.(request.requestId)
       this.drainReplies()
     } catch (error) {
-      this.removeSession(request.requestId)
+      if (manual && this.isStillPending(session)) session.retryText = true
+      else this.removeSession(request.requestId)
       if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
       throw error
     }

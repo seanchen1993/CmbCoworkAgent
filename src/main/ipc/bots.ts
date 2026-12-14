@@ -406,6 +406,22 @@ export function registerBotHandlers(
     return { threadId: source.threadId, messageId: source.messageId,
       ...(source.workId === undefined ? {} : { workId: botIdentifier(source.workId) }) }
   }
+  ipcMain.handle("bots:im:question-group-share", async (event, hostId, rawTaskId, rawRequestId, send) => {
+    const host = desktopHost(event, hostId)
+    if (typeof send !== "boolean") throw new BotError("INVALID_INPUT", "请选择有效的问题操作。")
+    const taskId = botIdentifier(rawTaskId), requestId = botIdentifier(rawRequestId)
+    const source = host.pendingQuestionGroupTarget(taskId, requestId)
+    if (!source) return null
+    const { imRemoteUserInputService } = await import("../services/im/remote-user-input-service")
+    const state = await imRemoteUserInputService.shareGroupQuestion(source.request, source.target,
+      () => {
+        const current = host.pendingQuestionGroupTarget(taskId, requestId)?.target
+        return current?.id === source.target.id && current.binding.version === source.target.binding.version &&
+          current.conversationKey === source.target.conversationKey && current.principal === source.target.principal &&
+          current.realm === source.target.realm
+      }, send)
+    return state && { state, groupName: source.target.binding.peerLabel || source.target.binding.label }
+  })
   ipcMain.handle("bots:im:stage-details", (event, hostId, botId, source) =>
     desktopHost(event, hostId).stageDetails(botIdentifier(botId), stageSource(source)))
   ipcMain.handle("bots:im:share-stage", (event, hostId, botId, source, bindingId, version, fingerprint) => {

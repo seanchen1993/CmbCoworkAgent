@@ -1906,6 +1906,34 @@ button.bot-json-caret:focus-visible {
   background: var(--bot-hover);
   color: var(--bot-text);
 }
+.bot-question-share-menu {
+  width: min(220px, calc(100vw - 24px));
+}
+.bot-question-share-destination {
+  display: grid;
+  min-width: 0;
+}
+.bot-question-share-destination small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.bot-question-input .bot-question-share-note {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 6px 0 0;
+  color: var(--bot-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.bot-question-share-note svg {
+  flex: none;
+  align-self: flex-start;
+  margin-top: 2px;
+}
 .bot-question-options {
   display: grid;
   gap: 4px;

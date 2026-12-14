@@ -117,6 +117,8 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
+    questionGroupShare: (taskId, requestId, send) =>
+      ipcRenderer.invoke("bots:im:question-group-share", LOCAL_BOT_HOST_ID, taskId, requestId, send),
     stageDetails: (botId, source) => ipcRenderer.invoke("bots:im:stage-details", LOCAL_BOT_HOST_ID, botId, source),
     shareStage: (botId, source, bindingId, version, fingerprint) =>
       ipcRenderer.invoke("bots:im:share-stage", LOCAL_BOT_HOST_ID, botId, source, bindingId, version, fingerprint),
