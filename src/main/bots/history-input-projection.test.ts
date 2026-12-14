@@ -775,7 +775,15 @@ it("erases frozen attachment submissions and scopes from archived create and liv
       return { fingerprint, stored: JSON.parse(String(raw)) }
     }
     const createId = "create:" + input.operationId, sendId = "tool:" + source.id + ":send"
+    // V2 routes may inline an unavailable original's excerpt in the worker parts.
+    // Exercise both persisted receipt shapes, including rows written by older builds.
+    const parts = JSON.stringify([{ type: "text", text: "SECRET_DOC_EXCERPT" }])
+    db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentParts',json(?)) WHERE id=?", [parts, warm.id])
+    db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.task.origin.attachmentParts',json(?)) WHERE command_id=?", [parts, createId])
+    db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.origin.attachmentParts',json(?)) WHERE command_id=?", [parts, sendId])
     const createBefore = receipt(createId), sendBefore = receipt(sendId)
+    for (const task of [createBefore.stored.task, sendBefore.stored, store.getTask(warm.id)])
+      expect(task.origin.attachmentParts).toEqual(JSON.parse(parts))
     expect(createBefore.stored.task.origin).toMatchObject({ attachmentSubmission: { userText: submission.userText },
       attachmentDelivery: submission.recipients[0].scope })
     expect(sendBefore.stored.origin).toMatchObject({ kind: "work", attachmentDelivery: followUp.recipients[0].scope })
@@ -791,6 +799,7 @@ it("erases frozen attachment submissions and scopes from archived create and liv
       expect(task.message).toBe("")
       expect(task.origin).not.toHaveProperty("attachmentSubmission")
       expect(task.origin).not.toHaveProperty("attachmentDelivery")
+      expect(task.origin).not.toHaveProperty("attachmentParts")
     }
     expect(db.exec("SELECT id FROM bot_exchange_archive WHERE id=?", [cold.id])[0]?.values ?? []).toEqual([])
     expect(reopened.createWork(input).task).toEqual(createAfter.stored.task)

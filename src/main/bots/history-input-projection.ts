@@ -299,7 +299,8 @@ export function clearBotWorkInputHistory(
           row.mock_source_json])
       db.run(`UPDATE bot_tasks SET message='',prepared_input=NULL,input_preparation_required=0,error=NULL,
         origin_json=json_remove(origin_json,'$.replyTo','$.explicitSkill','$.mentions','$.inputFileIds',
-          '$.visualInputFileIds','$.allowedInputFileIds','$.attachmentSubmission','$.attachmentDelivery')
+          '$.visualInputFileIds','$.allowedInputFileIds','$.attachmentSubmission','$.attachmentDelivery',
+          '$.attachmentParts','$.attachmentDisplayAdmitted')
         WHERE id=?`, [row.id])
     }
   } finally { warm.free() }
@@ -313,7 +314,8 @@ export function clearBotWorkInputHistory(
       json_set(receipt,'${path}.message','','${path}.error',NULL),
       '${path}.origin.replyTo','${path}.origin.explicitSkill','${path}.origin.mentions',
       '${path}.origin.inputFileIds','${path}.origin.visualInputFileIds','${path}.origin.allowedInputFileIds',
-      '${path}.origin.attachmentSubmission','${path}.origin.attachmentDelivery')
+      '${path}.origin.attachmentSubmission','${path}.origin.attachmentDelivery',
+      '${path}.origin.attachmentParts','${path}.origin.attachmentDisplayAdmitted')
       WHERE json_extract(receipt,'${path}.botId')=? AND json_extract(receipt,'${path}.workId')=?
         AND json_extract(receipt,'${path}.threadId')=?
         AND json_extract(receipt,'${path}.origin.kind') IN ('user','work')`, identity)

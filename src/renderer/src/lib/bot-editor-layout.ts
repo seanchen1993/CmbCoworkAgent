@@ -50,7 +50,8 @@ export function saveBotEditorLayout(key: string | undefined, layout: BotEditorLa
   if (!key) return
   const storageKey = "bot-editor-v2:" + key
   try {
-    if (layout.text || layout.parts.some(p => p.type === "attachment"))
+    // The new-chat composer keeps plain text in the session, including after the last removal.
+    if ((key !== "new:local" && layout.text) || layout.parts.some(p => p.type === "attachment"))
       localStorage.setItem(storageKey, JSON.stringify(layout))
     else localStorage.removeItem(storageKey)
     unsaved.delete(key)

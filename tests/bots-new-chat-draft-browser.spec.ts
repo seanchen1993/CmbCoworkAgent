@@ -1226,13 +1226,49 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       }
     )
     await resetFixture()
-    await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
-    await page.locator('[data-fixture-host="local"]').waitFor()
+    const openLocalComposer = async () => {
+      await page.evaluate(() => {
+        const f = Reflect.get(window, "fixture")
+        f.rejectFileHandoff()
+        f.host("local")
+      })
+      await page.locator('[data-fixture-host="local"]').waitFor()
+      await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+      await page.keyboard.press("Control+Shift+N")
+    }
+    await openLocalComposer()
+    const sourceStorage = () => page.evaluate(() => [
+      localStorage.getItem("bot-new-chat-files:v1:local"),
+      localStorage.getItem("bot-new-chat-file-text:v1:local"),
+      localStorage.getItem("bot-editor-v2:new:local")
+    ])
+    await draft.fill("左右")
+    assert.deepEqual(await sourceStorage(), [null, null, null])
+    const inside = { name: "inside.txt", mimeType: "text/plain", buffer: Buffer.from("x") }
+    await page.locator('input[type="file"]').setInputFiles(inside)
+    assert.equal((await sourceStorage())[1], "左右")
+    await page.getByLabel("移除附件 inside.txt", { exact: true }).click()
+    assert.equal(await authoredDraft(), "左右")
+    assert.deepEqual(await sourceStorage(), [null, null, null])
+    await draft.click()
+    await draft.press("End")
+    await draft.press("ArrowLeft")
+    await page.locator('input[type="file"]').setInputFiles(inside)
+    await draft.press("End")
+    await draft.press("!")
+    assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
+      (part: { text?: string }) => part.text ?? "[file]"
+    ), ["左", "[file]", "右!"])
+    // Reload before choosing a recipient or starting a handoff. No live File survives.
+    await page.reload()
+    await page.addScriptTag({ content: result.outputFiles[0].text })
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
-    await page.keyboard.press("Control+Shift+N")
+    await openLocalComposer()
+    await page.getByText("原件需重新选择", { exact: true }).waitFor()
+    assert.equal(await authoredDraft(), "左右!")
+    assert.equal(await recipients.isDisabled(), true)
     await page.evaluate(() => {
       const f = Reflect.get(window, "fixture")
-      f.rejectFileHandoff()
       const group = { id: "local-mentioned", hostId: "local", name: "Local mentioned", memberIds: ["synthetic-bot-local"],
         version: 1, createdAt: 1, updatedAt: 1 }
       f.groups.push(group)
@@ -1241,10 +1277,9 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         mentions: [{ start: 0, end: 2, botId: group.memberIds[0], label: "甲" }] })
       Reflect.get(window, "api").file.acceptJobs = async () => {}
     })
-    await draft.fill("左右")
-    await draft.press("End")
-    await draft.press("ArrowLeft")
-    await page.locator('input[type="file"]').setInputFiles({ name: "inside.txt", mimeType: "text/plain", buffer: Buffer.from("x") })
+    const chooser = page.waitForEvent("filechooser")
+    await page.getByRole("button", { name: "重新选择", exact: true }).click()
+    await (await chooser).setFiles(inside)
     await recipients.fill("Local mentioned")
     await page.getByRole("option", { name: "Local mentioned", exact: true }).click()
     await page.locator(".bot-new-chat").waitFor({ state: "detached" })
@@ -1252,7 +1287,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       const layout = JSON.parse(localStorage.getItem('bot-editor-v2:["local","local-mentioned"]')!)
       return [layout.mentions[0].botId, ...layout.parts.map((part: { type: string; text?: string }) =>
         part.type === "text" ? part.text : "[file]")]
-    }), ["synthetic-bot-local", "@甲 请看\n\n左", "[file]", "右"])
+    }), ["synthetic-bot-local", "@甲 请看\n\n左", "[file]", "右!"])
+    assert.deepEqual(await sourceStorage(), [null, null, null])
     await resetFixture()
     await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
     await page.locator('[data-fixture-host="local"]').waitFor()

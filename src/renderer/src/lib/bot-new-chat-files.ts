@@ -86,18 +86,17 @@ export function newChatFileLabels(hostId: string, files?: readonly NewChatFile[]
     })
   } catch { return [] }
 }
-/** Only a recovered handoff needs a durable source question. Ordinary edits stay in the session. */
+/** A local attachment draft needs its exact text to reopen the matching editor layout. */
 export function newChatFileText(hostId: string, text?: string, recovered = false): string {
+  if (hostId !== "local") return ""
   const key = "bot-new-chat-file-text:v1:" + hostId
   try {
-    const existing = localStorage.getItem(key)
-    if (text === undefined) return existing ?? ""
-    if (!recovered && existing === null) return ""
+    if (text === undefined) return localStorage.getItem(key) ?? ""
     if (text) localStorage.setItem(key, text)
     else localStorage.removeItem(key)
   } catch (error) {
     if (recovered) throw error
-    // A live, session-only edit still works when browser storage is unavailable.
+    // Keep the live draft editable when browser storage is unavailable.
   }
   return text ?? ""
 }

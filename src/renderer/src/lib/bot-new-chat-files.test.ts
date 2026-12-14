@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, labelId, validateNewChatFiles, newChatFileLabels,
-  rollbackRecordedNewChatHandoff, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
+  newChatFileText, rollbackRecordedNewChatHandoff, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
 const retained = (name: string): FileAttachment => ({
@@ -65,6 +65,25 @@ describe("new Bot chat attachment handoff", () => {
         .rejects.toThrow("重新选择")
       newChatFileLabels("local", [])
       expect(newChatFileLabels("local")).toEqual([])
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it("persists the first local attachment question, later edits and removal without a handoff", () => {
+    const values = new Map<string, string>()
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key)
+    })
+    try {
+      newChatFileText("synthetic", "session only")
+      expect(values.size).toBe(0)
+      newChatFileText("local", " left\nright ")
+      expect(newChatFileText("local")).toBe(" left\nright ")
+      newChatFileText("local", "revised")
+      expect(newChatFileText("local")).toBe("revised")
+      newChatFileText("local", "")
+      expect(values.size).toBe(0)
     } finally { vi.unstubAllGlobals() }
   })
 

@@ -71,6 +71,8 @@ export function groupEditorDeleteMention(
   return true
 }
 
+export const BOT_EDITOR_TEXT_LIMIT = 30_000
+
 export const GroupMentionNode = Node.create({
   name: "groupMention",
   group: "inline",
@@ -94,7 +96,7 @@ export const GroupMentionNode = Node.create({
         filterTransaction: (transaction) => {
           if (!transaction.docChanged) return true
           const draft = mentionEditorDraft(transaction.doc.toJSON())
-          return draft.text.length <= 30_000 && draft.mentions.length <= 128
+          return draft.text.length <= BOT_EDITOR_TEXT_LIMIT && draft.mentions.length <= 128
         }
       })
     ]

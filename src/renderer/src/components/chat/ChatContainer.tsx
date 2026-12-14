@@ -12641,7 +12641,7 @@ export function ChatContainer({
                           }
                           const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted, Boolean(managedTurn))
                           const el = event.currentTarget
-                          const pasted = paste.text || event.clipboardData.getData("text/plain")
+                          const pasted = paste.text
                           const fold = inlineEnabled && pasted.length > 1000 && pasteCharacterCount(pasted) > 1000
                           const editingInline = inlineEnabled && Boolean(pasted && inline.semanticParts(el.value))
                           if (!paste.handled && !fold && !editingInline) return

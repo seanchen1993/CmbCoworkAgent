@@ -38,6 +38,7 @@ import {
 } from "./thread-directory-pagination"
 import { queueStorageKey } from "./queued-message-content"
 import { botConversationDraftKey, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
+import { clearBotEditorLayout } from "./bot-editor-layout"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
 import {
@@ -99,6 +100,10 @@ export function retireRendererThread(threadId: string, deferDirectoryUpdate = fa
     {
       label: "Failed to remove deleted thread queue",
       run: () => window.localStorage.removeItem(queueStorageKey(threadId))
+    },
+    {
+      label: "Failed to remove deleted Bot editor layout",
+      run: () => clearBotEditorLayout("private:" + threadId)
     },
     {
       label: "Failed to remove deleted thread draft",

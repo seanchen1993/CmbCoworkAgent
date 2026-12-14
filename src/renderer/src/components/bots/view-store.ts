@@ -4,12 +4,13 @@ import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
 import type { BotChatRecipient } from "@/lib/bot-chat-recipients"
 import { BotDraftFileTransfer, newChatFileLabels, newChatFileText } from "@/lib/bot-new-chat-files"
 
-/** The renderer keeps live Files; a fresh process restores only labels requiring reselection. */
+/** A fresh process restores the local question and labels, never live File references. */
 export function createBotNewChatDraft(hostId?: string) {
+  const files = hostId ? newChatFileLabels(hostId) : []
   return {
     recipients: [] as BotChatRecipient[],
-    text: hostId ? newChatFileText(hostId) : "",
-    files: hostId ? newChatFileLabels(hostId) : [],
+    text: hostId && files.length ? newChatFileText(hostId) : "",
+    files,
     busy: false,
     transfer: { current: new BotDraftFileTransfer() },
     attempt: { current: 0 },

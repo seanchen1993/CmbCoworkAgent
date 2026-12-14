@@ -611,11 +611,12 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   }), folded)
   await editor.fill("C_LEFT_BC_RIGHT")
   await editor.evaluate(input => input.setSelectionRange(7, 9))
-  await dispatchFiles(page, editor, [["ordered.png", Array.from(png), "image/png"]], "PASTED")
+  await dispatchFiles(page, editor, [["ordered.png", Array.from(png), "image/png"]], "PASTED\r\nA\rB")
   await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor()
   assert.equal(await editor.evaluate(input => input.value.slice(input.selectionStart)), "_RIGHT",
     "mixed-paste transaction preserves the insertion point")
   const beforeCut = await editor.inputValue()
+  assert.equal(beforeCut, "C_LEFT_PASTED\nA\nB[附件 1]_RIGHT")
   await editor.press("Control+z")
   assert.equal(await editor.inputValue(), "C_LEFT_BC_RIGHT", "one undo restores the pre-paste selection")
   await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor({ state: "detached" })

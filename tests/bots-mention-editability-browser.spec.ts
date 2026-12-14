@@ -29,6 +29,8 @@ function Fixture(){
  state.prune=()=>pruneBotEditorLayouts('local',[]);
  state.key=key;
  const props={...value,...(bounded?{layoutKey:key,attachments:files,updateAttachments:next=>{setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next))}}:{}),members:[],inputRef:ref,onEdit:next=>{state.edits.push(next);state.editCaret=ref.current?.selectionStart;setValue(next);if(bounded)localStorage.setItem('fixture-text',JSON.stringify(next))},onCancelReply:()=>false,onPasteFiles:()=>{}};
+ props.onPasteError=message=>state.pasteError=message;
+ props.onPasteInputs=()=>state.add("pasted.png");
  return state.mode==='group'?<BotGroupMentionInput {...props}/>:<BotPrivateMentionInput {...props} privateChat={{groups:[],files:bounded?[{id:'pick',displayPath:'picked.txt'}]:[],disabled:state.disabled,onSelectFile:(file,range)=>state.add(file.id,range),onKeyDown:()=>{},onCaret:offset=>state.carets.push(offset)}}/>;
 }
 state.render=()=>root.render(<Fixture key={state.mode+state.generation}/>);
@@ -110,6 +112,30 @@ state.render();`
       state.render()
     })
     await page.getByRole("textbox", { name: "私聊消息" }).click()
+    await page.keyboard.insertText("ABCD")
+    await rich.press("Home")
+    await rich.press("ArrowRight")
+    await rich.press("Shift+ArrowRight")
+    await rich.press("Shift+ArrowRight")
+    const pasteMixed = (length: number) => rich.evaluate((element, count) => {
+      const data = new DataTransfer()
+      data.setData("text/plain", "X".repeat(count))
+      data.items.add(new File(["image"], "test.png", { type: "image/png" }))
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+    }, length)
+    await pasteMixed(29_999)
+    assert.match(await page.evaluate(() => Reflect.get(window, "fixture").pasteError), /30000/)
+    assert.equal(await rich.textContent(), "ABCD")
+    assert.equal(await atoms.count(), 0)
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString()), "BC")
+    await pasteMixed(29_998)
+    await atoms.waitFor()
+    assert.equal(await rich.locator("pre").textContent(), "X".repeat(29_998))
+    await rich.press("Control+z")
+    await atoms.waitFor({ state: "detached" })
+    assert.equal(await rich.textContent(), "ABCD")
+    await page.evaluate(() => Reflect.get(window, "fixture").accept())
+    await rich.click()
     await page.keyboard.insertText("LEFT  RIGHT")
     await rich.press("Home")
     for (let step = 0; step < 5; step++) await rich.press("ArrowRight")

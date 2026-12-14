@@ -478,7 +478,8 @@ export function useComposerFileJobs(options: JobOptions) {
 }
 
 export function readComposerPaste(data: DataTransfer, trusted: boolean, allowAllFiles = false) {
-  const text = data.getData("text/plain")
+  // Match the textarea's LF value before computing any offsets or folding text.
+  const text = data.getData("text/plain").replace(/\r\n?/g, "\n")
   const list = Array.from(data.files ?? [])
   const supported = (file: File) => allowAllFiles || chatUploadExtensions.some(ext => file.name.toLowerCase().endsWith(ext))
   const listed = list.filter(supported)

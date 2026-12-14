@@ -27,6 +27,7 @@ import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { groupMentionQuery, type BotGroupMention } from "@/lib/bot-group-mentions"
 import {
   botEditorParts,
+  BOT_EDITOR_TEXT_LIMIT,
   GroupMentionNode,
   groupEditorContent,
   groupEditorDraft,
@@ -163,6 +164,17 @@ function BotMentionInput<M extends Mention>({
           }
         }
         const { onPasteInputs, onPasteError } = current.current
+        // A filtered text transaction must not leave a second, file-only edit
+        // that replaces the still-selected words. Check before requesting pixels.
+        const pasted = event.clipboardData?.getData("text/plain").replace(/\r\n?/g, "\n")
+        if (pasted) {
+          const remaining = current.current.draft(view.state.tr.deleteSelection().doc.toJSON()).text
+          if (remaining.length + pasted.length > BOT_EDITOR_TEXT_LIMIT) {
+            event.preventDefault()
+            ;(onPasteError ?? toast.error)("粘贴后消息超过 30000 字符，已保留原草稿。")
+            return true
+          }
+        }
         if (!onPasteInputs || !event.clipboardData) return pasteBotEditorFiles(view, event, current.current.onPasteFiles)
         const paste = readComposerPaste(event.clipboardData, event.isTrusted, true)
         if (!paste.handled) return false
@@ -280,7 +292,7 @@ function BotMentionInput<M extends Mention>({
   const selectedIndex = Math.min(selected, Math.max(0, candidates.length - 1))
   const canChoose = (name: string) =>
     mentions.length < 128 &&
-    Boolean(query && text.length - (query.end - query.start) + name.length + 2 <= 30_000)
+    Boolean(query && text.length - (query.end - query.start) + name.length + 2 <= BOT_EDITOR_TEXT_LIMIT)
   const choose = (candidate: (typeof candidates)[number]) => {
     if (!editor || !query || privateChat?.disabled || candidate.available === false) return
     if (candidate.file) {
