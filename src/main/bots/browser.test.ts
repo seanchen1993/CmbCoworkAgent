@@ -147,6 +147,61 @@ afterEach(async () => {
 })
 
 describe("Bot browser ownership and control", () => {
+  it("only clears click protection after a successful main-frame GET, never after typing or POST", async () => {
+    service = new BotBrowserService(launch, () => directory, undefined, 30_000, 100)
+    const scope = botWorkBrowserScope("reports", "bot")
+    for (const kind of ["GET", "POST", "same", "draft", "iframe", "error"]) {
+      const { pageId } = JSON.parse(await service.act(scope,
+        { action: "navigate", url: "https://example.test/start", newTab: true }, signal()))
+      const frame = {}
+      const page = Object.assign(context.entries.at(-1)!, { mainFrame: () => frame })
+      if (kind === "draft") await service.act(scope,
+        { action: "fill", pageId, role: "textbox", name: "Name", text: "draft" }, signal())
+      await service.act(scope, { action: "click", pageId, role: "link", name: "Report" }, signal())
+      if (kind === "same") continue
+      if (kind === "POST") page.emit("request", { method: () => "POST", isNavigationRequest: () => true })
+      page.address = "https://example.test/report"
+      page.emit("response", {
+        request: () => ({ isNavigationRequest: () => true, method: () => "GET" }),
+        frame: () => kind === "iframe" ? {} : frame, status: () => kind === "error" ? 404 : 200,
+        url: page.url.bind(page)
+      })
+      page.emit("framenavigated", frame)
+    }
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "done", () => true)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(context.entries.map(page => page.closed)).toEqual([true, false, false, false, false, false])
+    } finally { vi.useRealTimers() }
+  })
+
+  it("does not pin or recreate a delivered page for a thumbnail or metadata check", async () => {
+    service = new BotBrowserService(launch, () => directory, undefined, 30_000, 100)
+    const scope = botWorkBrowserScope("sidebar", "bot")
+    const { pageId } = JSON.parse(await service.act(scope,
+      { action: "navigate", url: "https://example.test/report" }, signal()))
+    const engine = await launch.mock.results.at(-1)!.value
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "done", () => true)
+      await vi.advanceTimersByTimeAsync(75)
+      const frame = await service.preview(scope, pageId, "thumbnail")
+      expect(frame.delivered).toBe(true)
+      expect(engine.capturePage).toHaveBeenCalledExactlyOnceWith(context.entries[0], "thumbnail")
+      expect(await service.preview(scope, pageId, "status"))
+        .toMatchObject({ delivered: true, frameRevision: frame.frameRevision, image: null })
+      await vi.advanceTimersByTimeAsync(25)
+      expect(context.entries[0].closed).toBe(true)
+      for (const mode of ["thumbnail", "status"] as const) {
+        expect(await service.preview(scope, pageId, mode))
+          .toMatchObject({ pageId: null, image: null, pages: [{ id: pageId }] })
+      }
+      expect(context.entries).toHaveLength(1)
+      expect(engine.capturePage).toHaveBeenCalledOnce()
+    } finally { vi.useRealTimers() }
+  })
+
   it("observes an empty work without allocating a tab and keeps a manually opened blank in its own work", async () => {
     const first = botWorkBrowserScope("first", "bot")
     const second = botWorkBrowserScope("second", "bot")
@@ -155,6 +210,8 @@ describe("Bot browser ownership and control", () => {
     const navigate = async (scope: string) => JSON.parse(await service.act(scope, { action: "navigate", newTab: true, url }, signal()))
 
     expect(await observe(first)).toMatchObject({ pageId: null, pages: [] })
+    expect(JSON.parse(await service.act(first, { action: "read_page" }, signal())))
+      .toMatchObject({ pageId: null, pages: [] })
     expect(launch).not.toHaveBeenCalled()
     const kept = await navigate(first)
     const closed = await navigate(first)

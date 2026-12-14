@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest"
+import type { BrowserService } from "../browser/core/browser-service"
+import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { resolveBundledPlaywrightMcpCliPath } from "../browser/cdp/browser-playwright-mcp-connector"
 import type { McpConnectorConfig } from "../types"
 import {
@@ -51,10 +53,60 @@ const server = () => ({
 })
 
 afterEach(async () => {
+  setGlobalBrowserService(null)
+  vi.useRealTimers()
   await closeGlobalMcpCapabilityService()
   mocks.connectors = []
   vi.clearAllMocks()
   mocks.getClient.mockReset()
+})
+
+it("retires only the idle bundled transport and reconnects once without losing its catalog", async () => {
+  vi.useFakeTimers()
+  const finish = vi.fn()
+  const canReleaseAutomation = vi.fn().mockReturnValueOnce(false).mockReturnValue(true)
+  setGlobalBrowserService({ beginAutomation: () => finish, canReleaseAutomation } as unknown as BrowserService)
+  mocks.connectors = [managed]
+  mocks.getClient.mockImplementation(server)
+  const service = getGlobalMcpCapabilityService()
+  await service.invoke(tabs, {})
+  expect(finish).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(canReleaseAutomation).toHaveBeenCalledOnce()
+  expect(mocks.close).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(mocks.close).toHaveBeenCalledOnce()
+  expect(await service.getTool(tabs)).toBeDefined()
+  expect(mocks.getClient).toHaveBeenCalledOnce()
+  await Promise.all([service.invoke(tabs, {}), service.invoke(tabs, {})])
+  expect(mocks.getClient).toHaveBeenCalledTimes(2)
+  expect(finish).toHaveBeenCalledTimes(3)
+})
+
+it("does not disconnect an in-flight call, even across multiple idle windows", async () => {
+  vi.useFakeTimers()
+  mocks.connectors = [managed]
+  const backend = server()
+  mocks.getClient.mockResolvedValue(backend)
+  const service = getGlobalMcpCapabilityService()
+  await service.invoke(tabs, {})
+  const gate = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  backend.callTool.mockImplementationOnce(async () => {
+    started.resolve()
+    await gate.promise
+    return { content: [{ type: "text", text: "done" }] }
+  })
+  const pending = service.invoke(tabs, {})
+  await started.promise
+  await vi.advanceTimersByTimeAsync(120_000)
+  expect(mocks.close).not.toHaveBeenCalled()
+  gate.resolve()
+  await pending
+  await vi.advanceTimersByTimeAsync(59_999)
+  expect(mocks.close).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(mocks.close).toHaveBeenCalledOnce()
 })
 
 it.each([false, true])(

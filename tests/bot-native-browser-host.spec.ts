@@ -72,6 +72,12 @@ app.whenReady().then(async () => {
     } else if (req.url === '/slow-font') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<style>@font-face{font-family:pending;src:url(/slow-font.woff)}body{background:rgb(220,30,40);font-family:pending}</style><title>Pending font</title><p>Preview must remain available</p>');
+    } else if (req.url === '/idle-submit' && req.method === 'POST') {
+      res.writeHead(303, { Location: '/idle-report/receipt' });
+      res.end();
+    } else if (req.url.startsWith('/idle-report/')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<title>Idle report</title><p>Read-only report</p>');
     } else if (req.url === '/saved-draft') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<iframe srcdoc="<textarea>unsent draft</textarea>"></iframe>');
@@ -345,6 +351,8 @@ app.whenReady().then(async () => {
       assert.ok(output.includes("BOT_NATIVE_DIALOG_CLOSE_PASS"), output)
       assert.ok(output.includes("SHARED_WORKBENCH_PASS"), output)
       assert.ok(output.includes("LAZY_PLAYWRIGHT_PASS"), output)
+      assert.ok(output.includes("WORKBENCH_IDLE_PASS"), output)
+      console.log("PASS: deferred welcome, incremental console, hidden page release, history restore, replay and draft protection")
       console.log("PASS: catalog discovery spawned 0 browser MCP processes, concurrent first calls shared 1, and disabling closed it")
       assert.ok(output.includes("DELIVERED_BROWSER_PASS"), output)
       assert.ok(output.includes("SAVED_TAB_CAPACITY_PASS"), output)

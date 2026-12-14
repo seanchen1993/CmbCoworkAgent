@@ -605,7 +605,7 @@ export interface BotBrowserHumanAction {
 }
 
 /** true opens the selected saved tab; "list" reads page metadata without viewing a page. */
-export type BotBrowserPreviewMode = boolean | "list"
+export type BotBrowserPreviewMode = boolean | "list" | "thumbnail" | "status"
 
 export interface BotBrowserState {
   pages: Array<{
@@ -619,6 +619,9 @@ export interface BotBrowserState {
   generation: number
   control: "bot" | "requesting" | "human" | "other-human"
   image: string | null
+  /** Only a confirmed result may switch to metadata polling after a stable frame. */
+  delivered?: boolean
+  frameRevision?: number
   /** Capture failed for this live target; control and page metadata remain current. */
   captureError?: string
   /** A JavaScript dialog on the selected page currently prevents page capture. */

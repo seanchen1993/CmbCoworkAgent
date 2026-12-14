@@ -134,6 +134,9 @@ function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContex
   ipcMain.handle("browser:goForward", () => browserService.goForward())
   ipcMain.handle("browser:reload", () => browserService.reload())
   ipcMain.handle("browser:stop", () => browserService.stop())
+  ipcMain.handle("browser:consoleExpanded", (_event, viewportId, expanded) =>
+    browserService.setConsoleExpanded(viewportId, expanded === true)
+  )
   ipcMain.handle("browser:clearConsole", () => browserService.clearConsole())
   ipcMain.handle("browser:getState", () => browserService.getState())
   ipcMain.handle("browser:getDownloads", () => browserService.getDownloads())
@@ -302,7 +305,7 @@ export function registerBrowserHandlers(
   getMainWindow: GetMainWindow,
   disableAutomation?: () => void
 ): BrowserService {
-  const browserService = new BrowserService(getMainWindow)
+  const browserService = new BrowserService(getMainWindow, () => getBrowserScriptExecutionState().status === "running")
   setGlobalBrowserService(browserService)
   registerBrowserIpcHandlers({ browserService, getMainWindow, ipcMain, disableAutomation })
   return browserService

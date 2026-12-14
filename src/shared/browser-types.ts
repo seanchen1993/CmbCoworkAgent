@@ -40,6 +40,13 @@ export interface BrowserConsoleEntry {
   line?: number
 }
 
+export interface BrowserConsoleBatch {
+  epoch: number
+  count: number
+  entries: BrowserConsoleEntry[]
+  expanded: boolean
+}
+
 export interface BrowserState {
   sessionId: string
   url: string
@@ -51,6 +58,8 @@ export interface BrowserState {
   visible: boolean
   created: boolean
   consoleEntries: BrowserConsoleEntry[]
+  consoleEpoch?: number
+  consoleCount?: number
   pendingDeviceViewport?: BrowserDeviceSize
   error?: string
 }
@@ -128,6 +137,8 @@ export interface BrowserNavigateOptions {
 
 export interface BrowserAttachOptions extends BrowserNavigateOptions {
   initialUrl?: string | null
+  /** The renderer supplies its own welcome screen until a target is needed. */
+  deferBlank?: boolean
   visible?: boolean
   /** Replaces the previous mounted panel as the owner of viewport updates. */
   viewportId?: string

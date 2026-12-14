@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { channel } from "node:diagnostics_channel"
 import { createRequire } from "node:module"
+import { workbenchIdleJourney } from "./workbench-idle-journey.mjs"
 
 const require = createRequire(import.meta.url)
 const { BrowserWindow } = require("electron")
@@ -117,6 +118,12 @@ export default async function workbenchJourney(api, service, engine, url, worksp
     const cleanPage = engine.context.pages().find(page => page.url() === clean)
     const draftPage = engine.context.pages().find(page => page.url() === draft)
     assert.ok(cleanPage && draftPage)
+    const text = JSON.parse(await act(done, { action: "read_page", pageId: cleanId, maxTextChars: 6 }))
+    assert.equal(text.title, "Report")
+    assert.equal(text.nextTextOffset, 6)
+    const tail = JSON.parse(await act(done, { action: "read_page", pageId: cleanId, textOffset: 6 }))
+    assert.match(text.text + tail.text, /Report complete/)
+    assert.equal(tail.nextTextOffset, undefined)
     const editor = draftPage.frameLocator("iframe").locator("textarea")
     assert.equal(await editor.inputValue(), "unsent draft")
     assert.match(await act(done, { action: "observe", pageId: draftId }), /unsent draft|textbox/)
@@ -188,4 +195,5 @@ export default async function workbenchJourney(api, service, engine, url, worksp
     panel.disposeAll()
     win.destroy()
   }
+  await workbenchIdleJourney(api, url)
 }

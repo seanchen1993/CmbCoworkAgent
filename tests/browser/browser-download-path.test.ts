@@ -23,6 +23,8 @@ describe("Browser automatic download paths", () => {
   })
 
   it("sanitizes characters that are invalid in Windows file names", () => {
+    expect(resolveAvailableBrowserDownloadPath("/Downloads", "报表\u0000Q1\u001f.xlsx", () => false))
+      .toBe("/Downloads/报表_Q1_.xlsx")
     expect(
       resolveAvailableBrowserDownloadPath(
         "C:\\Users\\demo\\Downloads",

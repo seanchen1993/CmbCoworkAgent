@@ -1,3 +1,4 @@
+import { BotPreviewSchedule } from "@/lib/bot-preview-schedule"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { Button } from "@/components/ui/button"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
@@ -112,6 +113,7 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
       visible = true,
       capturing = false,
       timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = new BotPreviewSchedule()
     const capture = async () => {
       if (capturing) return
       capturing = true
@@ -124,8 +126,11 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
       const openSaved = Boolean(!human && pageId && requestedPage.current === pageId)
       if (openSaved) requestedPage.current = undefined
       const loading = openSaved && setTimeout(() => { if (!disposed) setLoadingPage(pageId) }, 300)
+      const thumbnail = !viewerOpen && !openSaved && !human && !listOnly
+      const statusOnly = thumbnail && schedule.passive
+      const mode = listOnly ? "list" : thumbnail ? statusOnly ? "status" : "thumbnail" : openSaved
       const request = Promise.race([
-        client.browserPreview(botId, human ? undefined : pageId, listOnly ? "list" : openSaved),
+        client.browserPreview(botId, human ? undefined : pageId, mode),
         new Promise<never>((_, reject) => {
           deadline = setTimeout(
             () => reject(new Error("获取浏览器画面超时，请刷新或接管后重试")),
@@ -138,8 +143,10 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
           if (loading) clearTimeout(loading)
           if (openSaved && !disposed) setLoadingPage(undefined)
         })
-        .then((next) => {
+        .then((response) => {
           if (disposed) return
+          const next = thumbnail ? schedule.next(response, statusOnly) : response
+          if (statusOnly && schedule.delay === 0) return
           if ((pageId && next.pageId === pageId) || (listOnly && !next.pages.length)) setListView(false)
           setSnapshot((previous) => {
             const before =
@@ -175,6 +182,7 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
         })
         .catch((cause) => {
           if (disposed) return
+          schedule.wake()
           if (openSaved) {
             focusOpenedPage.current = false
             setPageId(undefined)
@@ -186,9 +194,12 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
       if (pending.current === request) pending.current = null
       capturing = false
       if (!disposed && (visible || viewerOpen) && !document.hidden)
-        timer = setTimeout(() => void capture(), 2500)
+        timer = setTimeout(() => void capture(), schedule.delay)
     }
     const wake = () => {
+      // Validate a delivered still against live metadata when the sidebar
+      // becomes visible again. A dormant tab has no new image to capture.
+      if (!schedule.passive) schedule.wake()
       clearTimeout(timer)
       if (!document.hidden && (visible || viewerOpen)) void capture()
     }
@@ -355,7 +366,13 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
     </p>
   )
   return (
-    <Dialog open={viewerOpen} onOpenChange={(open) => setViewer(open ? { botId, client } : null)}>
+    <Dialog open={viewerOpen} onOpenChange={(open) => {
+      if (open && taskPages && state?.delivered && state.pageId) {
+        requestedPage.current = state.pageId
+        setPageId(state.pageId)
+      }
+      setViewer(open ? { botId, client } : null)
+    }}>
       <section ref={region} className="bot-browser-panel" aria-label="Bot 浏览器">
         {!taskPages && state?.pageId && state.pages.length > 1 && (
           <Select

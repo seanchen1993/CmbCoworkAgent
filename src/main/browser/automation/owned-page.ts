@@ -43,10 +43,17 @@ export class OwnedPageAutomation {
   private refs = new Map<string, string>()
   private snapshot: { id: string; text: string } | undefined
 
-  constructor(private readonly page: Page) {
+  private cached?: { revision: string; expires: number }
+
+  constructor(
+    private readonly page: Page,
+    private readonly revision?: () => Promise<string | null>
+  ) {
     // Includes child-frame navigation: an iframe's old refs must not address its
     // replacement document. The host also invalidates on human control changes.
     page.on("framenavigated", () => this.invalidate())
+    page.on("frameattached", () => this.invalidate())
+    page.on("framedetached", () => this.invalidate())
     page.on("close", () => this.invalidate())
   }
 
@@ -54,6 +61,13 @@ export class OwnedPageAutomation {
     this.prefix = randomUUID()
     this.refs.clear()
     this.snapshot = undefined
+    this.cached = undefined
+  }
+
+  /** Input can change accessibility state without a DOM mutation. Keep refs for
+   * the action itself, but never reuse its pre-action observation. */
+  markChanged(): void {
+    this.cached = undefined
   }
 
   async observe(cursor?: string): Promise<{
@@ -76,7 +90,13 @@ export class OwnedPageAutomation {
       return this.chunk(offset)
     }
     const prefix = this.prefix
+    const revision = await this.revision?.().catch(() => null)
+    if (prefix !== this.prefix) throw new Error("观察期间页面已改变，请重新观察")
+    if (revision && this.snapshot && this.cached?.revision === revision && performance.now() < this.cached.expires)
+      return this.chunk(0)
+    this.cached = undefined
     const result = await this.page.ariaSnapshot({ mode: "ai" })
+    const unchanged = revision && revision === await this.revision?.().catch(() => null)
     if (prefix !== this.prefix) throw new Error("观察期间页面已改变，请重新观察")
     const refs = new Map<string, string>()
     const text = result.replace(/\[ref=([^\]\s]+)\]/g, (_match, raw: string) => {
@@ -86,6 +106,7 @@ export class OwnedPageAutomation {
     })
     this.refs = refs
     this.snapshot = { id: randomUUID(), text }
+    if (revision && unchanged) this.cached = { revision, expires: performance.now() + 1500 }
     return this.chunk(0)
   }
 
@@ -113,6 +134,7 @@ export class OwnedPageAutomation {
   async run(name: string, input: Record<string, unknown>, check: () => void): Promise<string[]> {
     if (!supportedTools.has(name)) throw new Error(`不支持的浏览器动作：${name}`)
     check()
+    if (name !== "browser_wait_for") this.markChanged()
     const tool = loadTools().get(name)
     if (!tool) throw new Error(`不支持的浏览器动作：${name}`)
     const results: string[] = []

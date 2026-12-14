@@ -1,4 +1,6 @@
 import type { Page } from "playwright"
+import { editingSurface } from "../browser/core/page-retention"
+export { restorableBrowserUrl } from "../browser/core/page-retention"
 
 /** A task keeps only a locator for a read-only result, never renderer or account state. */
 export interface WorkBrowserTab {
@@ -11,15 +13,6 @@ export interface WorkBrowserTab {
 export interface WorkBrowserTabStorage {
   get(scope: string): WorkBrowserTab[] | undefined
   set(scope: string, tabs: WorkBrowserTab[]): void
-}
-
-export function restorableBrowserUrl(address: string): boolean {
-  if (address.length > 4096 || !URL.canParse(address)) return false
-  const url = new URL(address)
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return false
-  // A login challenge or one-time link must remain in its original tab.
-  if (/(?:^|\/)(?:login|log-in|signin|sign-in|oauth2?|sso|2fa|captcha)(?:\/|$)/i.test(url.pathname)) return false
-  return !/(?:[?#&])(?:access_token|id_token|refresh_token|token|code|ticket|signature|x-amz-signature)=/i.test(url.search + url.hash)
 }
 
 // Playwright returns from runBeforeUnload before Chromium finishes closing the tab.
@@ -44,11 +37,6 @@ export async function closeReadOnlyBrowserPage(page: Page): Promise<void> {
 /** Checked only at delivery, never during navigation or preview. Playwright's CSS locator also
  * covers open shadow roots. Keep forms, editors, upload fields and canvases even if untouched:
  * the site may already have restored a draft which the Bot did not type. */
-const editingSurface = [
-  'input:not([type="hidden"],[type="button"],[type="reset"],[type="submit"],[type="image"])',
-  "textarea", "select", '[contenteditable]:not([contenteditable="false"])', '[role="textbox"]', "canvas"
-].join(",")
-
 export async function isReadOnlyBrowserPage(page: Page): Promise<boolean> {
   const frames = page.frames()
   if (!frames.length || frames.length > 16) return false

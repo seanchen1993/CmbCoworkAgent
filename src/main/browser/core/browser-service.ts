@@ -55,6 +55,8 @@ import type {
 import { getBuiltinBrowserSession } from "./browser-profile-session"
 import { captureFullPagePng } from "./capture-web-page"
 import { readWpsDocumentText } from "./wps-document"
+import { browserResources } from "./browser-resources"
+import { canParkWorkbenchPage, restorableBrowserUrl } from "./page-retention"
 
 const MAX_BROWSER_CONSOLE_ENTRIES = 200
 const MAX_BROWSER_CONSOLE_MESSAGE_CHARS = 4_000
@@ -83,7 +85,9 @@ export function deviceViewportMatchesRequested(
 
 function safeDownloadFileName(fileName: string): string {
   const leafName = basename(win32.basename(fileName.trim()))
-  const sanitized = leafName.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").replace(/[ .]+$/gu, "")
+  const sanitized = Array.from(leafName, char =>
+    char.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(char) ? "_" : char
+  ).join("").replace(/[ .]+$/gu, "")
   if (!sanitized || sanitized === "." || sanitized === "..") return "download"
 
   const extension = extname(sanitized)
@@ -193,6 +197,16 @@ interface BrowserSession {
   workspacePath: string | null
   consoleEntries: BrowserConsoleEntry[]
   nextConsoleEntryId: number
+  consoleEpoch: number
+  lastSentConsoleId: number
+  consoleTimer?: ReturnType<typeof setTimeout>
+  idleTimer?: ReturnType<typeof setTimeout>
+  unwatch?: () => void
+  idleSince?: number
+  checking?: boolean
+  lastGet?: string
+  unsafeHistory?: boolean
+  restoring?: boolean
   viewportRevision: number
   viewportId: string | null
   userZoomFactor: number
@@ -449,10 +463,10 @@ function appendBrowserConsoleEntry(
   entries: BrowserConsoleEntry[],
   entry: BrowserConsoleEntry
 ): BrowserConsoleEntry[] {
-  const next = [...entries, entry]
-  return next.length > MAX_BROWSER_CONSOLE_ENTRIES
-    ? next.slice(next.length - MAX_BROWSER_CONSOLE_ENTRIES)
-    : next
+  // The service owns this buffer. Only copies leave it via getState or a batch.
+  if (entries.length === MAX_BROWSER_CONSOLE_ENTRIES) entries.shift()
+  entries.push(entry)
+  return entries
 }
 
 async function initializeBrowserTarget(
@@ -464,6 +478,14 @@ async function initializeBrowserTarget(
 
 function getChannel(sessionId: string): string {
   return `browser:state:${sessionId}`
+}
+
+interface ParkedView {
+  options: Pick<BrowserAttachOptions, "workspacePath" | "viewportId">
+  state: BrowserState
+  history?: Electron.RestoreOptions
+  viewport?: BrowserViewportUpdate
+  bounds?: BrowserBounds
 }
 
 export class BrowserService {
@@ -484,9 +506,125 @@ export class BrowserService {
   private activeSession: BrowserSession | null = null
   private pendingDeviceViewport: BrowserDeviceSize | undefined
   private readonly downloadRecords: BrowserDownloadRecord[] = []
+  // The visible history is bounded. A long download can outlive its history row.
+  private readonly activeDownloads = new Set<string>()
   private hasUnreadCompletedDownload = false
 
-  constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
+  private parked?: ParkedView
+  private activity = 0
+  private consoleEpoch = 0
+  private consoleExpanded = false
+
+  constructor(
+    private readonly getMainWindow: () => BrowserWindow | null,
+    private readonly replaying: () => boolean = () => false,
+    private readonly idleMs = 15 * 60_000
+  ) {}
+
+  beginAutomation(): () => void {
+    this.activity++
+    if (this.activeSession) this.cancelIdle(this.activeSession)
+    let finished = false
+    return () => {
+      if (finished) return
+      finished = true
+      this.activity--
+      if (!this.activity && this.activeSession) this.scheduleIdle(this.activeSession)
+    }
+  }
+
+  private busy(): boolean {
+    const status = getScriptRecording().status
+    return !!(this.activity || this.automationWindows.size || this.pendingDeviceViewport ||
+      this.replaying() || status === "recording" || status === "paused" ||
+      this.activeDownloads.size)
+  }
+
+  canReleaseAutomation(): boolean {
+    const current = this.getWebContents()
+    return !this.busy() && (!current || (!current.isLoading() && current.getURL() === "about:blank" &&
+      !current.navigationHistory.canGoBack() && !current.navigationHistory.canGoForward()))
+  }
+
+  private cancelIdle(session: BrowserSession): void {
+    clearTimeout(session.idleTimer)
+    session.idleTimer = undefined
+    session.idleSince = undefined
+    session.unwatch?.()
+    session.unwatch = undefined
+  }
+
+  private scheduleIdle(session: BrowserSession): void {
+    if (session !== this.activeSession || this.activity || session.view.getVisible() || session.idleTimer) return
+    session.idleSince = Date.now()
+    session.unwatch = browserResources.watch("hidden", async pressure => {
+      if (session.idleSince === undefined || Date.now() - session.idleSince < (pressure === "critical" ? 60_000 : 180_000)) return
+      await this.parkPage(session)
+    })
+    session.idleTimer = setTimeout(() => {
+      void this.parkPage(session).catch(() => {}).finally(() => {
+        if (this.activeSession === session && session.idleTimer === timer) {
+          this.cancelIdle(session)
+          this.scheduleIdle(session)
+        }
+      })
+    }, this.idleMs)
+    const timer = session.idleTimer
+    timer.unref?.()
+  }
+
+  private async parkPage(session: BrowserSession): Promise<void> {
+    const contents = session.view.webContents
+    const timer = session.idleTimer
+    const safe = () => this.activeSession === session && timer && session.idleTimer === timer &&
+      !session.view.getVisible() && !this.busy() && !session.error && !session.unsafeHistory &&
+      !contents.isDestroyed() && !contents.isLoading() && !contents.isCurrentlyAudible() &&
+      !contents.isDevToolsOpened() && !contents.isBeingCaptured() && !session.restoring
+    if (session.checking || !safe()) return
+    const url = contents.getURL()
+    if (url !== "about:blank" && (session.lastGet !== url || !restorableBrowserUrl(url))) return
+    session.checking = true
+    try {
+      if (!await canParkWorkbenchPage(contents) || !safe() || contents.getURL() !== url) return
+      const history = contents.navigationHistory
+      const entries = history.getAllEntries().map(({ url, title }) => ({ url, title }))
+      if (entries.some(entry => entry.url !== "about:blank" && !restorableBrowserUrl(entry.url))) return
+      const index = history.getActiveIndex()
+      if (entries[index]?.url !== url) return
+      const bounds = session.view.getBounds()
+      const parked: ParkedView = {
+        options: { workspacePath: session.workspacePath, viewportId: session.viewportId ?? undefined },
+        state: this.getState(),
+        history: entries.length > 1 || url !== "about:blank" ? { entries, index } : undefined,
+        bounds,
+        viewport: session.viewportId ? {
+          viewportId: session.viewportId, revision: session.viewportRevision,
+          visible: false, bounds, metrics: session.deviceViewport
+        } : undefined
+      }
+      // Chromium can veto the close. Publish the locator only once destruction is real.
+      const cancelled = () => {
+        contents.off("destroyed", closed)
+        session.unsafeHistory = true
+        this.cancelIdle(session)
+      }
+      const closed = () => {
+        contents.off("will-prevent-unload", cancelled)
+        if (this.activeSession === session) this.parked = parked
+      }
+      contents.once("will-prevent-unload", cancelled)
+      contents.prependOnceListener("destroyed", closed)
+      try {
+        contents.close({ waitForBeforeUnload: true })
+      } catch (error) {
+        contents.off("will-prevent-unload", cancelled)
+        contents.off("destroyed", closed)
+        throw error
+      }
+    } finally {
+      session.checking = false
+    }
+  }
 
   getDownloads(): BrowserDownloadsChangedPayload {
     return {
@@ -552,6 +690,8 @@ export class BrowserService {
   }
 
   private updateDownload(record: BrowserDownloadRecord, completed: boolean): void {
+    if (record.status === "progressing") this.activeDownloads.add(record.id)
+    else this.activeDownloads.delete(record.id)
     const index = this.downloadRecords.findIndex((candidate) => candidate.id === record.id)
     if (index >= 0) this.downloadRecords[index] = { ...record }
     else this.downloadRecords.unshift({ ...record })
@@ -565,13 +705,63 @@ export class BrowserService {
     })
   }
 
+  setConsoleExpanded(viewportId: string, expanded: boolean): BrowserState {
+    if ((this.activeSession?.viewportId ?? this.parked?.options.viewportId) === viewportId) {
+      this.consoleExpanded = expanded
+    }
+    return this.getState()
+  }
+
+  private scheduleConsole(session: BrowserSession): void {
+    if (session.consoleTimer || !session.view.getVisible()) return
+    session.consoleTimer = setTimeout(() => {
+      session.consoleTimer = undefined
+      if (session !== this.activeSession || !session.view.getVisible()) return
+      const count = session.consoleEntries.length
+      const pending = Math.min(count, session.nextConsoleEntryId - 1 - session.lastSentConsoleId)
+      if (!pending) return
+      session.lastSentConsoleId = session.nextConsoleEntryId - 1
+      const window = this.getMainWindow()
+      if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+      window.webContents.send("browser:consoleBatch", {
+        epoch: session.consoleEpoch,
+        count,
+        expanded: this.consoleExpanded,
+        entries: session.consoleEntries.slice(this.consoleExpanded ? -pending : -1)
+      })
+    }, 120)
+    session.consoleTimer.unref?.()
+  }
+
+  private resetConsole(session: BrowserSession): void {
+    clearTimeout(session.consoleTimer)
+    session.consoleTimer = undefined
+    session.consoleEntries = []
+    session.consoleEpoch = ++this.consoleEpoch
+    session.lastSentConsoleId = session.nextConsoleEntryId - 1
+  }
+
   appendConsoleEntry(input: {
     level: BrowserConsoleLevel
     message: string
     sourceId?: string
   }): BrowserState {
     const session = this.getActiveSession()
-    if (!session) return this.getState()
+    if (!session) {
+      // Profile imports can finish while the renderer is still on its welcome screen.
+      if (this.parked && !this.parked.history) {
+        const state = this.parked.state
+        const entry = {
+          ...input, message: truncateBrowserConsoleMessage(input.message),
+          id: "welcome:" + ++this.consoleEpoch, timestamp: new Date().toISOString()
+        }
+        state.consoleEntries = appendBrowserConsoleEntry(state.consoleEntries.slice(), entry)
+        state.consoleCount = state.consoleEntries.length
+        state.consoleEpoch = this.consoleEpoch
+        this.emitState()
+      }
+      return this.getState()
+    }
     session.consoleEntries = appendBrowserConsoleEntry(session.consoleEntries, {
       id: `${session.id}:${session.nextConsoleEntryId++}`,
       timestamp: new Date().toISOString(),
@@ -579,7 +769,7 @@ export class BrowserService {
       message: truncateBrowserConsoleMessage(input.message),
       sourceId: input.sourceId
     })
-    this.emitState(session.id)
+    this.scheduleConsole(session)
     return this.getState()
   }
 
@@ -588,7 +778,38 @@ export class BrowserService {
     const window = this.getUsableWindow()
 
     const existingSession = this.activeSession
-    const session = this.ensureActiveSession(sessionId, options.workspacePath)
+    const parked = this.parked
+    if (options.viewportId && options.viewportId !== (existingSession?.viewportId ?? parked?.options.viewportId)) {
+      this.consoleExpanded = false
+    }
+    if (!existingSession && options.deferBlank && !options.initialUrl &&
+        !this.pendingDeviceViewport && options.visible === false) {
+      const state = { ...this.getState(), created: true }
+      const sameOwner = parked?.options.viewportId === options.viewportId
+      this.parked = {
+        history: parked?.history,
+        viewport: sameOwner ? parked?.viewport : undefined,
+        bounds: sameOwner ? parked?.bounds : undefined,
+        // Deferral applies only to this attachment. A later visible viewport
+        // needs a real target, even if the panel was remounted while hidden.
+        options: { workspacePath: options.workspacePath, viewportId: options.viewportId },
+        state
+      }
+      return state
+    }
+    const session = this.ensureActiveSession(sessionId, options.workspacePath === undefined
+      ? parked?.options.workspacePath : options.workspacePath)
+    this.cancelIdle(session)
+    if (parked) {
+      session.viewportId = parked.options.viewportId ?? null
+      session.userZoomFactor = parked.state.zoomFactor
+      if (parked.bounds) session.view.setBounds(normalizeBounds(parked.bounds))
+      if (parked.viewport && (!options.viewportId || options.viewportId === session.viewportId)) {
+        session.viewportRevision = parked.viewport.revision
+        session.deviceViewport = parked.viewport.metrics
+        this.setDeviceMetrics(session.deviceViewport)
+      }
+    }
     if (options.viewportId && options.viewportId !== session.viewportId) {
       console.info(
         `${BROWSER_SERVICE_LOG_PREFIX} Viewport owner changed from ${session.viewportId ?? "none"} to ${options.viewportId}; revision reset from ${session.viewportRevision}.`
@@ -610,6 +831,7 @@ export class BrowserService {
       this.invalidateSession(session)
     }
 
+    if (!session.view.getVisible()) this.scheduleIdle(session)
     if (options.initialUrl && !session.view.webContents.getURL()) {
       void this.navigate(options.initialUrl, options)
     } else {
@@ -620,7 +842,7 @@ export class BrowserService {
   }
 
   async prepareTarget(options: BrowserAttachOptions = {}): Promise<BrowserState> {
-    this.attach(options)
+    this.attach({ ...options, deferBlank: false })
     const session = this.requireSession()
     await session.targetReady
     return this.getState()
@@ -705,6 +927,8 @@ export class BrowserService {
       )
     }
     this.pendingDeviceViewport = undefined
+    this.parked = undefined
+    this.consoleExpanded = false
     if (!this.activeSession) return this.getState()
     this.disposeActiveSession()
     this.emitState(sessionId)
@@ -713,6 +937,11 @@ export class BrowserService {
 
   setBounds(bounds: BrowserBounds, visible = true, emitState = true): BrowserState {
     const sessionId = BROWSER_SESSION_ID
+    if (this.parked) {
+      this.parked.bounds = bounds
+      if (!visible || !this.parked.history) return this.getState()
+      this.attach({ ...this.parked.options, visible: false })
+    }
     const session = this.getActiveSession()
     if (!session) {
       console.warn(
@@ -723,6 +952,7 @@ export class BrowserService {
 
     const nextBounds = normalizeBounds(bounds)
     const nextVisible = visible && nextBounds.width > 0 && nextBounds.height > 0
+    if (nextVisible) this.cancelIdle(session)
     const currentBounds = session.view.getBounds()
     const currentVisible = session.view.getVisible()
     const boundsChanged = !rectanglesEqual(currentBounds, nextBounds)
@@ -743,6 +973,7 @@ export class BrowserService {
       }
     }
     if (visibilityChanged) session.view.setVisible(nextVisible)
+    if (!nextVisible) this.scheduleIdle(session)
     if (nextVisible && (boundsChanged || visibilityChanged)) {
       this.invalidateSession(session)
     }
@@ -751,6 +982,10 @@ export class BrowserService {
   }
 
   setZoomFactor(zoomFactor: number): BrowserState {
+    if (this.parked) {
+      this.parked.state.zoomFactor = normalizeZoomFactor(zoomFactor)
+      return this.getState()
+    }
     const sessionId = BROWSER_SESSION_ID
     const session = this.getActiveSession()
     if (!session) {
@@ -775,6 +1010,17 @@ export class BrowserService {
   }
 
   async setViewport(update: BrowserViewportUpdate): Promise<BrowserState> {
+    const parked = this.parked
+    if (parked) {
+      if (update.viewportId !== parked.options.viewportId || !Number.isSafeInteger(update.revision) ||
+          update.revision <= (parked.viewport?.revision ?? 0)) return this.getState()
+      if (!update.visible || !parked.history) {
+        parked.viewport = update
+        parked.bounds = update.bounds
+        return this.getState()
+      }
+      this.attach({ ...parked.options, visible: false })
+    }
     const session = this.getActiveSession()
     if (!session || !Number.isSafeInteger(update.revision)) {
       if (this.pendingDeviceViewport) {
@@ -855,6 +1101,8 @@ export class BrowserService {
     recordNavigation = true
   ): Promise<BrowserState> {
     const sessionId = BROWSER_SESSION_ID
+    const waking = !!this.parked
+    if (this.parked) this.attach({ ...this.parked.options, visible: false })
     const session = this.getActiveSession()
     if (!session) {
       console.warn(
@@ -879,6 +1127,10 @@ export class BrowserService {
     }
 
     try {
+      // A deferred welcome page may still be initializing about:blank. Do not
+      // let the first real navigation race that initialization or a restore.
+      if (waking) await session.targetReady
+      if (session !== this.getActiveSession()) return this.getState()
       session.error = undefined
       // Record the user-issued navigation before awaiting Chromium. loadURL may
       // reject with ERR_ABORTED for redirects or a superseding navigation even
@@ -900,21 +1152,19 @@ export class BrowserService {
   }
 
   goBack(): BrowserState {
-    const session = this.getActiveSession()
-    if (session?.view.webContents.canGoBack()) {
-      const history = session.view.webContents.navigationHistory
+    const history = this.getActiveSession()?.view.webContents.navigationHistory
+    if (history?.canGoBack()) {
       markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() - 1)?.url)
-      session.view.webContents.goBack()
+      history.goBack()
     }
     return this.getState()
   }
 
   goForward(): BrowserState {
-    const session = this.getActiveSession()
-    if (session?.view.webContents.canGoForward()) {
-      const history = session.view.webContents.navigationHistory
+    const history = this.getActiveSession()?.view.webContents.navigationHistory
+    if (history?.canGoForward()) {
       markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() + 1)?.url)
-      session.view.webContents.goForward()
+      history.goForward()
     }
     return this.getState()
   }
@@ -939,10 +1189,13 @@ export class BrowserService {
 
   clearConsole(): BrowserState {
     const session = this.getActiveSession()
-    if (session) {
-      session.consoleEntries = []
-      this.emitState(BROWSER_SESSION_ID)
+    if (session) this.resetConsole(session)
+    else if (this.parked) {
+      this.parked.state.consoleEntries = []
+      this.parked.state.consoleCount = 0
+      this.parked.state.consoleEpoch = ++this.consoleEpoch
     }
+    if (session || this.parked) this.emitState()
     return this.getState()
   }
 
@@ -1046,6 +1299,7 @@ export class BrowserService {
   }
 
   getState(): BrowserState {
+    if (this.parked) return { ...this.parked.state, pendingDeviceViewport: this.pendingDeviceViewport }
     const sessionId = BROWSER_SESSION_ID
     const session = this.getActiveSession()
     if (!session) {
@@ -1071,12 +1325,14 @@ export class BrowserService {
       url: isDestroyed ? "" : webContents.getURL(),
       title: isDestroyed ? "" : webContents.getTitle(),
       isLoading: isDestroyed ? false : webContents.isLoading(),
-      canGoBack: isDestroyed ? false : webContents.canGoBack(),
-      canGoForward: isDestroyed ? false : webContents.canGoForward(),
+      canGoBack: !isDestroyed && webContents.navigationHistory.canGoBack(),
+      canGoForward: !isDestroyed && webContents.navigationHistory.canGoForward(),
       zoomFactor: session.userZoomFactor,
       visible: session.view.getVisible(),
       created: true,
-      consoleEntries: session.consoleEntries.slice(),
+      consoleEpoch: session.consoleEpoch,
+      consoleCount: session.consoleEntries.length,
+      consoleEntries: session.consoleEntries.slice(this.consoleExpanded ? 0 : -1),
       pendingDeviceViewport: this.pendingDeviceViewport,
       error: session.error
     }
@@ -1100,6 +1356,7 @@ export class BrowserService {
           getUrlPermissionError(address, this.activeSession?.workspacePath ?? null)
         const rejected = block(url)
         if (rejected) throw new Error(rejected)
+        browserResources.checkCapacity()
         const window = new BaseWindow({ show: false, width: 1280, height: 800 })
         const view = new WebContentsView({
           webPreferences: {
@@ -1113,6 +1370,7 @@ export class BrowserService {
         const [width, height] = window.getContentSize()
         view.setBounds({ x: 0, y: 0, width, height })
         const contents = view.webContents
+        contents.once("destroyed", browserResources.trackPage())
         this.automationWindows.add(window)
         window.once("closed", () => {
           this.automationWindows.delete(window)
@@ -1159,6 +1417,7 @@ export class BrowserService {
   }
 
   disposeAll(): string | null {
+    this.parked = undefined
     const disposedSessionId = this.disposeActiveSession()
     if (disposedSessionId) this.emitState(disposedSessionId)
     return disposedSessionId
@@ -1174,6 +1433,7 @@ export class BrowserService {
       return existing
     }
 
+    const parked = this.parked
     const view = new WebContentsView({
       webPreferences: {
         session: getBuiltinBrowserSession(),
@@ -1184,6 +1444,7 @@ export class BrowserService {
         allowRunningInsecureContent: false
       }
     })
+    view.webContents.once("destroyed", browserResources.trackPage())
     view.setBackgroundColor("#ffffff")
     view.setVisible(false)
     configureAutomaticBrowserDownloads(view.webContents.session, (record, completed) =>
@@ -1198,6 +1459,8 @@ export class BrowserService {
       workspacePath: workspacePath ?? null,
       consoleEntries: [],
       nextConsoleEntryId: 1,
+      consoleEpoch: ++this.consoleEpoch,
+      lastSentConsoleId: 0,
       viewportRevision: 0,
       viewportId: null,
       userZoomFactor: 1,
@@ -1205,13 +1468,21 @@ export class BrowserService {
       deviceViewport: null
     }
 
+    this.parked = undefined
     this.activeSession = session
     this.automationScope?.add(view.webContents)
     this.configureSessionGuards(view.webContents.session)
     this.bindWebContentsEvents(session)
-    session.targetReady = initializeBrowserTarget(view.webContents)
+    if (parked?.history) {
+      session.restoring = true
+      session.targetReady = view.webContents.navigationHistory.restore(parked.history).finally(() => {
+        session.restoring = false
+      })
+    } else {
+      session.targetReady = initializeBrowserTarget(view.webContents)
+    }
     void session.targetReady.catch((error) => {
-      if (this.getActiveSession() !== session || view.webContents.isDestroyed()) return
+      if (this.getActiveSession() !== session || view.webContents.isDestroyed() || isAbortedNavigationError(error)) return
       session.error = `内置浏览器初始化失败: ${formatError(error)}`
       this.emitState(sessionId)
       console.error(`${BROWSER_SERVICE_LOG_PREFIX} ${session.error}.`)
@@ -1230,7 +1501,19 @@ export class BrowserService {
   private bindWebContentsEvents(session: BrowserSession): void {
     const webContents = session.view.webContents
     webContents.once("destroyed", () => {
+      this.cancelIdle(session)
+      clearTimeout(session.consoleTimer)
       if (this.activeSession === session) {
+        // Parking destroys the renderer without disposing its parent window.
+        const parent = this.getMainWindow()
+        if (session.isAttached && parent && !parent.isDestroyed()) {
+          try {
+            parent.contentView.removeChildView(session.view)
+          } catch {
+            // The owning window can be closing at the same time.
+          }
+          session.isAttached = false
+        }
         this.activeSession = null
         this.emitState(session.id)
       }
@@ -1242,11 +1525,14 @@ export class BrowserService {
     }
 
     webContents.on("did-start-loading", () => {
+      this.cancelIdle(session)
+      session.lastGet = undefined
       session.error = undefined
-      session.consoleEntries = []
+      this.resetConsole(session)
       emit()
     })
     webContents.on("did-stop-loading", () => {
+      this.scheduleIdle(session)
       this.invalidateSession(session)
       ensureScriptRecorder()
       emit()
@@ -1286,7 +1572,7 @@ export class BrowserService {
         sourceId: sourceId || undefined,
         line: Number.isFinite(line) && line > 0 ? line : undefined
       })
-      emit()
+      this.scheduleConsole(session)
     })
     webContents.on("did-navigate", (_event, url) => {
       session.error = undefined
@@ -1350,6 +1636,20 @@ export class BrowserService {
     electronSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
       callback(false)
     })
+    const documents: Electron.WebRequestFilter = { urls: ["http://*/*", "https://*/*"], types: ["mainFrame"] }
+    // A POST followed by a GET redirect is still a submitted form.
+    electronSession.webRequest.onBeforeRedirect(documents, details => {
+      const session = this.activeSession
+      if (session && session.view.webContents.id === details.webContentsId && details.method !== "GET")
+        session.unsafeHistory = true
+    })
+    electronSession.webRequest.onCompleted(documents, details => {
+      const session = this.activeSession
+      if (!session || session.view.webContents.id !== details.webContentsId) return
+      if (details.method !== "GET") session.unsafeHistory = true
+      if (details.method === "GET" && details.statusCode >= 200 && details.statusCode < 300)
+        session.lastGet = details.url
+    })
     electronSession.webRequest.onBeforeRequest({ urls: ["file://*/*"] }, (details, callback) => {
       const permissionError = getUrlPermissionError(
         details.url,
@@ -1405,6 +1705,8 @@ export class BrowserService {
     const session = this.activeSession
     if (!session) return null
 
+    this.cancelIdle(session)
+    clearTimeout(session.consoleTimer)
     this.activeSession = null
     session.view.setVisible(false)
 

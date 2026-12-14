@@ -2,6 +2,8 @@ import { prepareBotBrowserDirectory } from "./browser-profile-directory"
 import { app, ipcMain, session, webContents, type WebContents } from "electron"
 import type { Browser, Page } from "playwright"
 import { isAppQuitting } from "../app-tray"
+import { documentRevision } from "../browser/core/document-revision"
+import { browserResources } from "../browser/core/browser-resources"
 import { ElectronPageScope } from "../browser/cdp/electron-page-scope"
 import { captureFullPagePng, captureWebPage } from "../browser/core/capture-web-page"
 import { readWpsDocumentText } from "../browser/core/wps-document"
@@ -61,11 +63,14 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       options: Electron.WebContentsViewConstructorOptions = {},
       opener?: WebContents
     ) => {
+      // The synchronous popup handler below has already checked its own admission.
+      if (!opener) browserResources.checkCapacity()
       const window = new BotBrowserWindow({
         ...options,
         webPreferences: { ...options.webPreferences, session: storage }
       })
       const contents = window.webContents
+      contents.once("destroyed", browserResources.trackPage())
       const owned: { window: BotBrowserWindow; generation?: number } = { window }
       windows.set(contents, owned)
       scope.add(contents, opener)
@@ -85,7 +90,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
         if (!allowed(url)) event.preventDefault()
       })
       contents.setWindowOpenHandler(({ url }) =>
-        allowed(url)
+        allowed(url) && browserResources.canAllocate()
           ? {
               action: "allow",
               createWindow: (options) => create(options, contents).webContents
@@ -190,6 +195,9 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       async readWpsDocument(page, options) {
         return readWpsDocumentText(await native(page), options)
       },
+      async documentRevision(page) {
+        return documentRevision(await native(page))
+      },
       async getTitle(page) {
         return (await native(page)).getTitle()
       },
@@ -214,9 +222,10 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
           } else {
             const image = await captureWebPage(contents)
             if (image.isEmpty()) throw new Error("Bot 浏览器截图为空")
+            const width = format === "thumbnail" ? 640 : 1280
             buffer = format === "png"
               ? image.toPNG()
-              : (image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image).toJPEG(60)
+              : (image.getSize().width > width ? image.resize({ width }) : image).toJPEG(60)
           }
           if (!buffer.length || buffer.length > 18 * 1024 * 1024)
             throw new Error("Bot 浏览器截图大小无效")

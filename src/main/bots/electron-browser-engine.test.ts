@@ -36,9 +36,9 @@ vi.mock("../browser/cdp/electron-page-scope", () => ({
     constructor(_profile: unknown, create: (...args: unknown[]) => unknown) {
       mocks.create.mockImplementation(create)
     }
-    add() {}
+    add = vi.fn()
     connect() {
-      return { send() {}, close() {} }
+      return { send: vi.fn(), close: vi.fn() }
     }
   }
 }))
@@ -66,7 +66,7 @@ class NativeWindow extends EventEmitter {
     super()
     mocks.windows.push(this)
   }
-  async loadURL() {}
+  loadURL = vi.fn(async () => undefined)
   isDestroyed() {
     return this.closed
   }
@@ -84,6 +84,7 @@ class NativeWindow extends EventEmitter {
   }
   destroy() {
     this.closed = true
+    this.webContents.emit("destroyed")
     this.emit("closed")
   }
   setControl = vi.fn()
@@ -171,6 +172,18 @@ describe("in-process Bot browser", () => {
         isClosed: () => false
       } as unknown as Page)
     ).toBe(false)
+  })
+  it("uses a smaller sidebar thumbnail without downscaling the full viewer or delivery PNG", async () => {
+    const page = await engine.createPage()
+    const resize = vi.fn(({ width }: { width: number }) => ({ toJPEG: () => Buffer.from(String(width)) }))
+    mocks.capture.mockResolvedValue({ ...image, getSize: () => ({ width: 1920 }), resize })
+    const results = await Promise.all([
+      engine.capturePage(page, "thumbnail"),
+      engine.capturePage(page),
+      engine.capturePage(page, "png")
+    ])
+    expect(results.map(buffer => buffer.toString())).toEqual(["640", "1280", "png"])
+    expect(resize).toHaveBeenCalledTimes(2)
   })
   it("serializes formats per page and rejects empty and oversized attachments", async () => {
     const page = await engine.createPage(),

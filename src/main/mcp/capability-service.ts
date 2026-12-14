@@ -269,6 +269,17 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       throw new Error(`MCP tool not found: ${idOrAlias}`)
     }
 
+    const browser = cache.browserClients.get(tool.providerKey)
+    if (browser) return browser.use(() => this.dispatch(cache, tool, args, signal))
+    return this.dispatch(cache, tool, args, signal)
+  }
+
+  private async dispatch(
+    cache: CapabilityCache,
+    tool: McpCapabilityTool,
+    args: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<McpInvocationResult> {
     const client = cache.browserClients.get(tool.providerKey) ?? cache.client
     if (!client) {
       throw new Error("MCP runtime is not initialized")

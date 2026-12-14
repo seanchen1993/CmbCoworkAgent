@@ -20,7 +20,6 @@ import { computeNextRunAt } from "../storage"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { notifyAlways } from "../services/notify"
 import { BotBrowserService } from "./browser"
-import { startElectronBotBrowser } from "./electron-browser-engine"
 import { botDirectory } from "./paths"
 import { createBotMemoryMaintainer } from "./memory-summary-adapter"
 import { isBotMemoryEnabled } from "./memory-policy"
@@ -86,7 +85,10 @@ export function getBotBrowserService(): BotBrowserService {
 
 function createBotBrowserService(store: BotStore): BotBrowserService {
   return new BotBrowserService(
-    () => startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile")),
+    async () => {
+      const { startElectronBotBrowser } = await import("./electron-browser-engine")
+      return startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile"))
+    },
     (scope) => {
       if (scope.startsWith("work-")) {
         const [workId, botId] = scope.slice(5).split("--")
