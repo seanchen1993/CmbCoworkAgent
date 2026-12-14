@@ -5110,6 +5110,8 @@ const api = {
     },
     storeHtml: (tabId: string, html: string): Promise<{ ok: boolean }> =>
       ipcRenderer.invoke("design:store-html", tabId, html),
+    projectedCanvasFile: (sessionId: string): Promise<string> =>
+      ipcRenderer.invoke("design:canvas-projected-file", sessionId),
     saveArtifact: (
       tabId: string,
       html: string,

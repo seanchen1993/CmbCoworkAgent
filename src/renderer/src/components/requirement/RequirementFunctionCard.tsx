@@ -3,7 +3,6 @@ import {
   Check,
   CheckCircle2,
   EllipsisVertical,
-  Eye,
   FolderOpen,
   Palette,
   Trash2
@@ -191,14 +190,12 @@ export function RequirementFunctionCard({
   actions,
   details,
   onRevealFile,
-  onPreviewFile,
   onOpenDetails
 }: {
   functionInfo: RequirementFunctionInfo
   actions?: ReactNode
   details?: ReactNode
   onRevealFile: (filePath: string) => void
-  onPreviewFile?: (filePath: string) => void
   onOpenDetails?: () => void
 }): React.JSX.Element {
   const seenKeywords = new Set<string>()
@@ -241,8 +238,7 @@ export function RequirementFunctionCard({
               {functionInfo.fr || functionInfo.id}
             </span>
             {functionInfo.file ? (
-              <>
-                <button
+              <button
                   type="button"
                   aria-label={`在文件夹中显示 ${functionInfo.file}`}
                   className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-primary"
@@ -252,21 +248,7 @@ export function RequirementFunctionCard({
                   }}
                 >
                   <FolderOpen className="size-3.5" />
-                </button>
-                {onPreviewFile ? (
-                  <button
-                    type="button"
-                    aria-label={`预览 ${functionInfo.file}`}
-                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-primary"
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      onPreviewFile(functionInfo.file)
-                    }}
-                  >
-                    <Eye className="size-3.5" />
-                  </button>
-                ) : null}
-              </>
+              </button>
             ) : null}
           </div>
           <div className="min-w-0 flex-1">

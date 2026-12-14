@@ -60,6 +60,7 @@ import {
   createPromptDesignSession,
   getDesignSessionClient
 } from "@/components/design/session-client"
+import { canUseCanvasAttachments } from "@/components/design/can-use-canvas-attachments"
 import {
   leanstarRequirementsApi,
   type ProductRequirement,
@@ -662,22 +663,23 @@ export function RequirementEntryView({
             "完整读取并逐字输出全部需求内容，不得总结、改写、压缩或遗漏。"
           ].join("\n")
         : buildRequirementDesignPrompt(prepared.title, prepared.sourceName)
+      const attachment = prepared.url ? undefined : {
+        filename: prepared.sourceName,
+        filePath: prepared.sourceName,
+        content: prepared.content,
+        mimeType: "text/markdown",
+        size: new TextEncoder().encode(prepared.content).byteLength,
+        truncated: false
+      }
+      const prefersCanvas = readStoredRequirementPersona() === "design"
+      const useCanvas = prefersCanvas && canUseCanvasAttachments(attachment ? [attachment] : [])
+      if (prefersCanvas && !useCanvas)
+        toast.info("需求附件超出画布限制，已切换到 HTML 模式")
       const designSessionId = await createPromptDesignSession({
         title: prepared.title,
         prompt,
-        htmlOutputOnly: Boolean(onDesignCreated),
-        ...(prepared.url
-          ? {}
-          : {
-              attachment: {
-                filename: prepared.sourceName,
-                filePath: prepared.sourceName,
-                content: prepared.content,
-                mimeType: "text/markdown",
-                size: new TextEncoder().encode(prepared.content).byteLength,
-                truncated: false
-              }
-            })
+        outputMode: useCanvas ? "vector" : "html",
+        ...(attachment ? { attachment } : {})
       })
       onDesignCreated?.(designSessionId, prompt)
       setQuickStartPreparation(null)

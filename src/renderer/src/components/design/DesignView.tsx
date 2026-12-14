@@ -2301,7 +2301,7 @@ export function DesignView({
         /** 从需求入口创建设计时预填需求描述。 */
         initialInputValue?: string
         initialAttachedFiles?: FileAttachment[]
-        htmlOutputOnly?: boolean
+        outputMode?: DesignOutputMode
         /** 从需求入口创建设计时绑定需求工作区。 */
         workspacePath?: string
       }
@@ -2318,8 +2318,7 @@ export function DesignView({
         ...session.tabStates[SINGLE_DESIGN_TAB_ID],
         selectedDesignSystemId: selectedForSession?.id ?? null,
         creationSelection: options?.creationSelection ?? null,
-        outputMode: options?.creationSelection?.outputMode ?? "html",
-        htmlOutputOnly: options?.htmlOutputOnly,
+        outputMode: options?.creationSelection?.outputMode ?? options?.outputMode ?? "html",
         attachedFiles:
           options?.initialAttachedFiles ??
           (options?.creationSelection?.requirement.attachment
@@ -4882,7 +4881,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const unsuccessfulBrief =
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
-  const vectorConstraint = requirementEntry ? "此需求原型需要回写 HTML" : designVectorConstraint(ts)
+  const vectorConstraint = designVectorConstraint(ts)
   const canSend = Boolean(isVectorCanvas ? canvasComposerPrompt({ ...ts, inputValue }) :
     inputValue.trim() || ts.attachedImage || ts.attachedPageAssets?.length || ts.attachedFiles?.some((file) => file.sourceUrl))
   const showPageTemplate =
@@ -5692,6 +5691,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           entry={requirementEntry}
           html={requirementHtml}
           htmlId={currentSessionId}
+          canvas={isVectorCanvas}
           artifactPath={ts.artifactPath}
           artifactMetadata={ts.artifactMetadata as Record<string, unknown> | null}
           disabledReason={
@@ -5699,7 +5699,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               ? "需求关联正在初始化，请稍候"
               : isGenerating
                 ? "设计正在生成中，完成后才能同步到需求"
-                : !requirementHtml.trim()
+                : !isVectorCanvas && !requirementHtml.trim()
                   ? requirementEntry.source === "remote"
                     ? "当前设计会话尚未生成可保存的原型 HTML"
                     : "当前设计会话尚未生成可同步的原型 HTML，暂时无法同步到关联需求"

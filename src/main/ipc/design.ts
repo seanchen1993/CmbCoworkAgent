@@ -2867,7 +2867,6 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       if (
         "brief" in patch ||
         "outputMode" in patch ||
-        "htmlOutputOnly" in patch ||
         (current.brief && "answers" in patch)
       )
         throw new Error("请通过设计澄清接口更新状态")
@@ -3230,6 +3229,10 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       return manager.setOutputMode(id, mode)
     }
   )
+  ipcMain.handle("design:canvas-projected-file", async (event, id: string) => {
+    requireCanvasSubscriber(event, id)
+    return canvasDocuments.projectedFile(id)
+  })
   ipcMain.handle("design:session-brief-answer", (event, answer: DesignBriefAnswer) => {
     requireCanvasSubscriber(event, answer.sessionId)
     return manager.saveBriefAnswer(answer)

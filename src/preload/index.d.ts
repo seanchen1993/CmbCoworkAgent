@@ -2411,6 +2411,7 @@ interface CustomAPI {
       tabId?: string
     ) => () => void
     storeHtml: (tabId: string, html: string) => Promise<{ ok: boolean }>
+    projectedCanvasFile: (sessionId: string) => Promise<string>
     saveArtifact: (
       tabId: string,
       html: string,

@@ -44,7 +44,7 @@ import type {
   RequirementPrdManifest,
   RequirementRecord
 } from "./requirement-data"
-import { getRequirementPrototypeFunctionKey } from "./requirement-data"
+import { getRequirementPrototypeFunctionKey, isCanvasPrototypeFile } from "./requirement-data"
 import {
   RequirementFunctionCard,
   RequirementPrototypeAction,
@@ -220,12 +220,14 @@ function PrototypeHtmlPreview({
   filePath,
   reloadToken,
   workspacePath,
+  onOpenDesign,
   fit = "thumbnail"
 }: {
   threadId: string
   filePath: string
   reloadToken: number
   workspacePath: string
+  onOpenDesign?: () => void
   fit?: "thumbnail" | "fill"
 }): React.JSX.Element {
   const previewKey = `${threadId}:${filePath}:${reloadToken}`
@@ -235,6 +237,7 @@ function PrototypeHtmlPreview({
     error: false
   })
   useEffect(() => {
+    if (isCanvasPrototypeFile(filePath)) return
     let cancelled = false
     void readRequirementWorkspaceTextFile(threadId, filePath, {
       lanePrefix: "requirement-prototype-html",
@@ -251,6 +254,12 @@ function PrototypeHtmlPreview({
       cancelled = true
     }
   }, [filePath, previewKey, threadId])
+  if (isCanvasPrototypeFile(filePath)) {
+    return <div className="flex h-full flex-col items-center justify-center gap-2 px-3 text-center text-xs text-muted-foreground">
+      <p>画布原型请前往设计模式预览</p>
+      {onOpenDesign && <Button size="sm" onClick={onOpenDesign}>前往设计模式</Button>}
+    </div>
+  }
   if (preview.key === previewKey && preview.error) {
     return (
       <div className="flex h-full items-center justify-center px-3 text-center text-[11px] text-destructive">
@@ -329,13 +338,15 @@ function FullPrdPrototypeCard({
   threadId,
   reloadToken,
   workspacePath,
-  description
+  description,
+  onOpenDesign
 }: {
   filePath: string
   threadId: string
   reloadToken: number
   workspacePath: string
   description: string
+  onOpenDesign: () => void
 }): React.JSX.Element {
   return (
     <section className="overflow-hidden rounded-xl border border-violet-500/30 bg-background-elevated shadow-sm">
@@ -352,6 +363,7 @@ function FullPrdPrototypeCard({
           threadId={threadId}
           reloadToken={reloadToken}
           workspacePath={workspacePath}
+          onOpenDesign={onOpenDesign}
           fit="fill"
         />
       </div>
@@ -979,11 +991,6 @@ export function RequirementDetailsPanel({
               <RequirementPrdSummaryCard
                 prd={requirementSpaceManifest.prd}
                 fallbackName={requirement.title}
-                onOpenFile={() =>
-                  openWorkspaceFilePreview(
-                    normalizeRequirementPrdFilePath(requirementSpaceManifest.prd.file)
-                  )
-                }
                 onRevealFile={() => revealRequirementFile(requirementSpaceManifest.prd.file)}
                 onOpenDetails={() => setFullPrdWorkspaceOpen(true)}
               >
@@ -1020,7 +1027,7 @@ export function RequirementDetailsPanel({
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
                           hint={REQUIREMENT_ACTION_HINTS.resetDesign}
                           disabled={batchStarting || clearStarting}
                           onClick={() => {
@@ -1028,8 +1035,8 @@ export function RequirementDetailsPanel({
                             setClearDialogOpen(true)
                           }}
                         >
-                          <Trash2 className="size-3" />
-                          重置原型
+                          <RotateCcw className="size-3" />
+                          重置
                         </RequirementActionButton>
                       ) : null}
                       <RequirementActionButton
@@ -1179,7 +1186,7 @@ export function RequirementDetailsPanel({
                   <div>
                     <h4 className="text-xs font-semibold text-foreground">需求开发</h4>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      基于当前需求内容进入开发流程。
+                      携带当前需求内容，进入项目模式，开启开发流程
                     </p>
                   </div>
                   <RequirementDevelopmentActions
@@ -1200,6 +1207,7 @@ export function RequirementDetailsPanel({
                   reloadToken={prdPreviewReloadToken}
                   workspacePath={workspacePath}
                   description="基于完整 PRD 生成，不属于某个单独功能"
+                  onOpenDesign={() => void runBatchPrototypeDesign([], "full-prd")}
                 />
               ) : null}
 
@@ -1223,9 +1231,6 @@ export function RequirementDetailsPanel({
                           key={`${functionInfo.fr}-${functionInfo.file}`}
                           functionInfo={functionInfo}
                           onRevealFile={revealRequirementFile}
-                          onPreviewFile={(filePath) =>
-                            openWorkspaceFilePreview(normalizeRequirementPrdFilePath(filePath))
-                          }
                           onOpenDetails={
                             functionInfo.file ? () => setSelectedFunction(functionInfo) : undefined
                           }
@@ -1239,6 +1244,7 @@ export function RequirementDetailsPanel({
                                   threadId={threadId}
                                   reloadToken={prdPreviewReloadToken}
                                   workspacePath={workspacePath}
+                                  onOpenDesign={() => requestPrototypeDesign(functionInfo)}
                                 />
                                 <RequirementPrototypeMenu
                                   needDesign={functionInfo.needDesign}

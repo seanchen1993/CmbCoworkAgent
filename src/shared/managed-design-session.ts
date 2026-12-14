@@ -61,9 +61,8 @@ export interface DesignBriefAnswer {
 }
 
 export function designVectorConstraint(
-  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext" | "htmlOutputOnly">
+  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext">
 ) {
-  if (state.htmlOutputOnly) return "此需求原型需要回写 HTML"
   const template = state.creationSelection?.template
   if (template?.mode !== "none" && (template?.html || template?.package))
     return "页面模板仅支持 HTML"

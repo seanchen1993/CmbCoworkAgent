@@ -1,4 +1,5 @@
 import { useEffect } from "react"
+import { readStoredRequirementPersona } from "@/components/requirement/requirement-persona"
 
 import {
   getRequirementDesignFilePaths,
@@ -6,6 +7,7 @@ import {
   type RequirementDesignEntry
 } from "@/lib/requirement-design-entry"
 import { getDesignSessionClient } from "./session-client"
+import { canUseCanvasAttachments } from "./can-use-canvas-attachments"
 import type { FileAttachment, SessionMeta } from "./types"
 import {
   setRequirementNavigation,
@@ -25,8 +27,8 @@ type CreateRequirementSession = (
     designSystemId?: string | null
     initialInputValue?: string
     initialAttachedFiles?: FileAttachment[]
+    outputMode?: "html" | "vector"
     workspacePath?: string
-    htmlOutputOnly?: boolean
   }
 ) => string
 
@@ -158,13 +160,17 @@ export function useRequirementDesignEntry({
                     getRequirementDesignFilePaths(entry),
                     entry.workspacePath
                   )
+            const prefersCanvas = readStoredRequirementPersona() === "design"
+            const useCanvas = prefersCanvas && canUseCanvasAttachments(requirementAttachments)
+            if (prefersCanvas && !useCanvas)
+              showToast("需求附件超出画布限制，已切换到 HTML 模式")
             const sessionId = createSession(
               { title: entry.functionName?.trim() || "需求原型" },
               {
                 designSystemId: entry.designSystemId ?? null,
                 initialInputValue: entry.prompt,
                 initialAttachedFiles: requirementAttachments,
-                htmlOutputOnly: true,
+                outputMode: useCanvas ? "vector" : "html",
                 // 空字符串用于阻止 DesignView 回退到其他会话或全局工作区。
                 workspacePath: entry.workspacePath || ""
               }

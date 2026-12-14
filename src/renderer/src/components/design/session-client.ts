@@ -400,14 +400,14 @@ export async function createPromptDesignSession(input: {
   title: string
   prompt: string
   attachment?: FileAttachment
-  htmlOutputOnly?: boolean
+  outputMode?: "html" | "vector"
 }): Promise<string> {
   const id = `ds_${crypto.randomUUID().slice(0, 8)}`
   const now = Date.now()
   const state = createDesignState()
   state.inputValue = input.prompt
   state.attachedFiles = input.attachment ? [input.attachment] : null
-  state.htmlOutputOnly = input.htmlOutputOnly
+  state.outputMode = input.outputMode ?? "html"
   await getDesignSessionClient().create({
     id,
     meta: {

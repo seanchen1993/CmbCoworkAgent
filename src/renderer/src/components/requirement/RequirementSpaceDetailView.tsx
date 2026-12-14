@@ -6,6 +6,7 @@ import {
   LockKeyhole,
   PenTool,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
   UserPlus
@@ -29,6 +30,7 @@ import {
 import { HtmlThumbnailPreview } from "@/components/ui/html-thumbnail-preview"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import { findRequirementDesignEntry } from "@/lib/requirement-design-entry"
+import { isCanvasPrototypeFile } from "./requirement-data"
 import type { RequirementRecord } from "./requirement-data"
 import { RequirementDevelopmentActions } from "./RequirementDevelopmentActions"
 import { isRequirementDevelopmentUnavailable } from "./requirement-persona"
@@ -131,7 +133,8 @@ export function RequirementSpaceDetailView({
   useEffect(() => {
     let cancelled = false
     const htmlFile = designBinding?.htmlFile?.trim()
-    if (!htmlFile) {
+    if (!htmlFile || !/\.html?$/i.test(htmlFile)) {
+      setPrototypeHtml("")
       setPrototypeAccessDenied(false)
       return
     }
@@ -242,7 +245,7 @@ export function RequirementSpaceDetailView({
           type="button"
           variant="outline"
           size="sm"
-          className="h-7 gap-1 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
           hint={
             isUploadedHtml
               ? "仅解除所选 HTML 文件与当前需求的关联，不会删除原始文件。"
@@ -250,8 +253,8 @@ export function RequirementSpaceDetailView({
           }
           onClick={() => setDesignResetOpen(true)}
         >
-          <Trash2 className="size-3" />
-          重置原型
+          <RotateCcw className="size-3" />
+          重置
         </RequirementActionButton>
       ) : null}
       {!isUploadedHtml ? (
@@ -461,7 +464,12 @@ export function RequirementSpaceDetailView({
                 <div className="ml-auto flex items-center gap-2">{prototypeActions}</div>
               ) : null}
             </div>
-            {prototypeHtml && designBinding?.htmlFile ? (
+            {isCanvasPrototypeFile(designBinding?.htmlFile) ? (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                <p>画布原型请前往设计模式预览</p>
+                {prototypeActions}
+              </div>
+            ) : prototypeHtml && designBinding?.htmlFile ? (
               <HtmlThumbnailPreview
                 html={prototypeHtml}
                 title={`原型预览 ${designBinding.htmlFile}`}

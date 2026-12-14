@@ -1,7 +1,7 @@
 import { CanvasImageAssets, type inspectCanvasImage } from "./image-assets"
 import type { DesignSystemInfo } from "../../../../shared/design-system"
 import { realpath, stat } from "node:fs/promises"
-import { isAbsolute } from "node:path"
+import { isAbsolute, join } from "node:path"
 import type {
   CanvasBatchResult,
   CanvasDiagnostic,
@@ -85,6 +85,19 @@ export class CanvasDocumentService {
 
   async flush(id: string) {
     await this.tails.get(id)
+  }
+
+  async projectedFile(id: string): Promise<string> {
+    return this.enqueue(id, async () => {
+      await this.project(id)
+      if (this.sessions.canvasOutbox().some((task) => task.id === id))
+        throw new Error("画布文件尚未写入，请稍后重试")
+      const { workspace } = this.current(id)
+      const filePath = join(await this.files.root(workspace, id), "canvas.json")
+      if (!(await stat(filePath).catch(() => null))?.isFile())
+        throw new Error("画布文件尚未写入，请稍后重试")
+      return filePath
+    })
   }
 
   current(id: string): { workspace: string; head: CanvasHead } {

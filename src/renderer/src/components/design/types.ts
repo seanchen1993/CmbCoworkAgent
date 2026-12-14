@@ -353,7 +353,6 @@ export interface DesignApprovalRequest {
 
 export interface TabState {
   outputMode?: DesignOutputMode
-  htmlOutputOnly?: boolean
   brief?: DesignBrief
   canvas?: CanvasSessionMeta
   canvasRun?: CanvasRunProgress

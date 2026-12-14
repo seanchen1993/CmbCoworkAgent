@@ -76,6 +76,10 @@ export function normalizeRequirementHtmlFilePath(filePath: string): string {
   return absolutePath ? normalized : ""
 }
 
+export function isCanvasPrototypeFile(filePath?: string | null): boolean {
+  return /(?:^|[\\/])canvas\.json$/i.test(filePath?.trim() ?? "")
+}
+
 export function getRequirementThreadIds(
   requirement: Pick<RequirementRecord, "threadIds">
 ): string[] {
