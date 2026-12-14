@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { compileAttachmentMessageV2, type AttachmentPartV2 } from "./attachment-message-v2"
+import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "./attachment-message-v2"
+import { attachmentDisplayBlock, attachmentEditText, admittedTranscriptContent, checkpointDisplayContent } from "./user-attachment-display"
 import { chatImageMarker } from "./attachment-message-parts"
 import type { FileAttachment } from "./file-attachment"
 
@@ -28,6 +29,19 @@ describe("visible attachment order and model input", () => {
     expect(text.message).toContain(literal)
     expect(text.message).toContain("3 张图片未发送")
     expect(text.message).not.toContain(a)
+  })
+  it.each(["", "左📎 photo.png", "😀" + literal])("uses proven bounds to re-edit around inline labels (%s)", before => {
+    const after = "请描述\n第二行📎 photo.png"
+    const draft: AttachmentPartV2[] = [{ type: "text", text: before }, parts[1], { type: "text", text: after }]
+    const visible = compileAttachmentMessageV2(draft, [photo]).displayMessage
+    const ranges = attachmentLabelRanges(visible, { partsV2: draft, files: [photo] })
+    const live = [attachmentDisplayBlock(visible, ranges)]
+    expect(attachmentEditText(live)).toBe(before + after)
+    expect(attachmentEditText(checkpointDisplayContent(visible, 2, ranges))).toBe(before + after)
+    expect(attachmentEditText(admittedTranscriptContent(live, visible))).toBe(before + after)
+    expect(attachmentEditText(admittedTranscriptContent(live, after))).toBe(after)
+    expect(attachmentEditText([attachmentDisplayBlock(visible)])).toBe(visible)
+    expect(attachmentEditText([attachmentDisplayBlock(visible, [[0, 999999]])])).toBe(visible)
   })
   it("rejects missing and duplicate identities and malformed parser positions", () => {
     expect(() => compileAttachmentMessageV2(parts.slice(0, 3), [doc, photo])).toThrow()

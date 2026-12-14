@@ -533,7 +533,7 @@ import {
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
 import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
-import { attachmentDisplayBlock } from "../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, attachmentLabelRanges } from "../../shared/attachment-message-v2"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -5082,7 +5082,8 @@ function persistVisibleUserTranscriptMessage(
   content: string,
   messageId?: string,
   goal?: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null,
-  attachmentLayoutV2 = false
+  attachmentLayoutV2 = false,
+  labelRanges?: number[][]
 ): boolean {
   if (!content.trim()) return true
   if (isWorkflowPlumbingTranscriptContent(content)) return true
@@ -5093,7 +5094,7 @@ function persistVisibleUserTranscriptMessage(
         {
           id: messageId?.trim() || uuid(),
           role: "user",
-          content: attachmentLayoutV2 ? [attachmentDisplayBlock(content)] : content,
+          content: attachmentLayoutV2 ? [attachmentDisplayBlock(content, labelRanges)] : content,
           ...(goal?.goalId ? { goal_id: goal.goalId } : {}),
           ...(goal?.activeWindowId ? { active_window_id: goal.activeWindowId } : {}),
           created_at: new Date()
@@ -7481,6 +7482,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             .filter(Boolean)
             .join("\n\n")
         }
+        const labelRanges = attachmentPresentation === undefined ? undefined :
+          runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentLabelRanges :
+          attachmentLabelRanges(visibleTranscriptUserMessage, request.attachmentInputs ?? request.attachmentPresentationV2)
+        const originalPresentation = visibleTranscriptUserMessage
         let prefixedCoordinatorModeCommitted = false
 
         // A coordinator prefix is both a mode transition request and the first
@@ -7574,7 +7579,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             isBotCommandNotificationInvoke ? "后台命令结果" : visibleTranscriptUserMessage,
             userMessageId,
             goalTranscriptBoundary,
-            attachmentPresentation !== undefined
+            attachmentPresentation !== undefined,
+            visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined
           )
         }
         if (runExecutionContext.remotePolicy?.disableHooks)
@@ -8525,7 +8531,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               visibleTranscriptUserMessage,
               userMessageId,
               goalTranscriptBoundary,
-              attachmentPresentation !== undefined
+              attachmentPresentation !== undefined,
+              visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined
             )
           }
 
@@ -8736,7 +8743,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     visibleTranscriptUserMessage,
                     userMessageId,
                     goalTranscriptBoundary,
-                    attachmentPresentation !== undefined
+                    attachmentPresentation !== undefined,
+                    visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined
                   )
                 }
               })
@@ -9234,7 +9242,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   }
                 })
 
-          if (userHumanMessage && attachmentPresentation !== undefined) userHumanMessage.additional_kwargs.cmb_attachment_layout_version = 2
+          if (userHumanMessage && attachmentPresentation !== undefined) {
+            userHumanMessage.additional_kwargs.cmb_attachment_layout_version = 2
+            if (labelRanges && visibleTranscriptUserMessage === originalPresentation)
+              userHumanMessage.additional_kwargs.cmb_attachment_label_ranges = labelRanges
+          }
           if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
             userHumanMessage.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = runExecutionContext.botAttachmentInput
           if (frozenAttachment && userHumanMessage) {

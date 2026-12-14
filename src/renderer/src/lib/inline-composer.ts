@@ -12,11 +12,11 @@ export function pasteCharacterCount(text: string) {
   return count
 }
 
-export function inlineRanges(parts: readonly InlinePart[]) {
+export function inlineRanges(parts: readonly InlinePart[], legacyLabels = false) {
   let offset = 0, number = 0
   return parts.map(part => {
     const label = part.type === "text" ? part.text : part.type === "paste" ?
-      `[粘贴文本 · ${pasteCharacterCount(part.text)} 字符]` : `[附件 ${++number}]`
+      `[粘贴文本 · ${pasteCharacterCount(part.text)} 字符]` : legacyLabels ? `[附件 ${++number}]` : ""
     const start = offset
     offset += label.length
     return { part, start, end: offset, label }
@@ -27,7 +27,19 @@ export function inlineDisplay(parts: readonly InlinePart[]) {
   return inlineRanges(parts).map(row => row.label).join("")
 }
 
-export function replaceInline(parts: readonly InlinePart[], start: number, end: number, insert: readonly InlinePart[]): InlineDraft {
+/** Strip only labels proven to belong to a previous structured draft. Never parse typed text. */
+export function migrateInlineDisplay(text: string, inline: InlineDraft) {
+  const value = inlineDisplay(inline.parts)
+  if (text === value) return { text, inline }
+  const legacy = inlineRanges(inline.parts, true)
+  if (text !== legacy.map(row => row.label).join("")) return { text, inline }
+  const project = (offset: number) => Math.min(offset, text.length) - legacy.reduce((removed, row) =>
+    row.part.type === "attachment" ? removed + Math.max(0, Math.min(offset, row.end) - row.start) : removed, 0)
+  return { text: value, inline: { ...inline, start: project(inline.start), end: project(inline.end) } }
+}
+
+export function replaceInline(parts: readonly InlinePart[], start: number, end: number,
+  insert: readonly InlinePart[], cut = false): InlineDraft {
   const before: InlinePart[] = [], after: InlinePart[] = []
   for (const row of inlineRanges(parts)) {
     if (row.end <= start) before.push(row.part)
@@ -35,7 +47,7 @@ export function replaceInline(parts: readonly InlinePart[], start: number, end: 
     else if (row.part.type === "text") {
       before.push({ type: "text", text: row.label.slice(0, Math.max(0, start - row.start)) })
       after.push({ type: "text", text: row.label.slice(Math.max(0, end - row.start)) })
-    } else if (start === end) before.push(row.part)
+    } else if (start === end || (row.part.type === "attachment" && !cut)) before.push(row.part)
   }
   const caret = inlineDisplay([...before, ...insert]).length
   const next: InlinePart[] = []

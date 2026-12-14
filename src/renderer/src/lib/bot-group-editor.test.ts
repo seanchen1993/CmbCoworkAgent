@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { getSchema } from "@tiptap/core"
-import { EditorState, TextSelection } from "@tiptap/pm/state"
+import { AllSelection, EditorState, TextSelection } from "@tiptap/pm/state"
 import type { EditorView } from "@tiptap/pm/view"
 import { history, undo, redo, closeHistory } from "@tiptap/pm/history"
 import {
+  botAttachmentPlugin,
   botEditorParts,
   groupEditorContent,
   privateEditorContent,
@@ -23,6 +24,53 @@ import { groupMessageRecipients, groupMentionQuery } from "./bot-group-mentions"
 const schema = getSchema(groupEditorExtensions())
 const member = { start: 0, end: 3, botId: "a", label: "甲乙" }
 afterEach(() => vi.unstubAllGlobals())
+
+describe("card-only Bot attachments", () => {
+  const file = (attachmentId: string) => schema.node("botAttachment", { attachmentId })
+  const doc = schema.node("doc", null, [schema.node("paragraph", null, [
+    file("before"), schema.text("甲"), file("one"), file("two"), schema.text("乙"), file("after")
+  ])])
+  const parts = (state: EditorState) => botEditorParts(state.doc.toJSON()).map(part =>
+    part.type === "text" ? part.text : part.attachmentId)
+
+  it("preserves edge files and remaps internal files through replacement, undo and redo", () => {
+    let state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin(), history()] })
+    const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }
+    dispatch(state.tr.setSelection(new AllSelection(doc)))
+    expect([state.selection.from, state.selection.to]).toEqual([2, 6])
+    dispatch(state.tr.insertText("新"))
+    expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+    expect(undo(state, dispatch)).toBe(true)
+    expect(state.doc.eq(doc)).toBe(true)
+    expect(redo(state, dispatch)).toBe(true)
+    expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+    dispatch(closeHistory(state.tr).delete(2, 3).setMeta("removeBotAttachments", true))
+    expect(parts(state)).toEqual(["before", "two", "新", "after"])
+    expect(undo(state, dispatch)).toBe(true)
+    expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+  })
+
+  it("keeps reversed selection direction and gives consecutive anchors no visible width", () => {
+    const state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin()] })
+    const reversed = state.apply(state.tr.setSelection(TextSelection.create(doc, 7, 1)))
+    expect([reversed.selection.anchor, reversed.selection.head]).toEqual([6, 2])
+    const hidden = state.apply(state.tr.setSelection(TextSelection.create(doc, 5, 3)))
+    expect(hidden.selection.empty).toBe(true)
+    expect(groupEditorOffset(doc, hidden.selection.head)).toBe(1)
+    expect(groupEditorOffset(doc, 3)).toBe(groupEditorOffset(doc, 5))
+  })
+
+  it("keeps a single paragraph after clearing all text spanning an attachment", () => {
+    const mixed = schema.node("doc", null, [
+      schema.node("paragraph", null, [schema.text("前"), file("one")]),
+      schema.node("paragraph", null, [file("two"), schema.text("后")])
+    ])
+    const state = EditorState.create({ schema, doc: mixed, plugins: [botAttachmentPlugin()] })
+    const cleared = state.apply(state.tr.setSelection(new AllSelection(mixed)).deleteSelection())
+    expect(cleared.doc.childCount).toBe(1)
+    expect(parts(cleared)).toEqual(["one", "two"])
+  })
+})
 
 describe("group editor draft projection", () => {
   it("retains the selected channel after editing and restoring a private group mention", () => {

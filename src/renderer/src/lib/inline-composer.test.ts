@@ -15,10 +15,21 @@ describe("inline attachment editor", () => {
     const text = "😀[附件 1]中"
     const draft = replaceInline([{ type: "text", text }], 2, 2,
       [{ type: "attachment", attachmentId: "a" }, { type: "attachment", attachmentId: "b" }])
-    expect(inlineDisplay(draft.parts)).toBe("😀[附件 1][附件 2][附件 1]中")
-    const changed = reconcileInline(draft, "😀[附件 1][附件 ][附件 1]中", "😀[附件 1][附件 ".length)
+    expect(inlineDisplay(draft.parts)).toBe(text)
+    expect(draft.start).toBe(2)
+    const changed = reconcileInline(draft, "😀新[附件 1]中", 3)
     expect(changed.parts).toEqual([{ type: "text", text: "😀" }, { type: "attachment", attachmentId: "a" },
-      { type: "text", text: "[附件 1]中" }])
+      { type: "attachment", attachmentId: "b" }, { type: "text", text: "新[附件 1]中" }])
+    const session = new InlineComposerSession()
+    session.restore(changed)
+    const value = inlineDisplay(changed.parts)
+    const removed = session.removeAttachment(value, "a", 2, 3)
+    expect(inlineDisplay(removed.parts)).toBe(value)
+    expect(removed.parts[1]).toEqual({ type: "attachment", attachmentId: "b" })
+    expect(session.undo(value, false)?.parts).toEqual(changed.parts)
+    expect(session.copied(value, 0, value.length)).toBe(value)
+    const replaced = session.edit(value, 0, value.length, [{ type: "text", text: "问" }])
+    expect(replaced.parts.slice(0, 2)).toEqual(changed.parts.slice(1, 3))
   })
   it("restores identity and paste contents from the draft and across undo/redo", () => {
     const store = new Map<string, string>()
@@ -35,7 +46,7 @@ describe("inline attachment editor", () => {
     expect(cold.takeCut(token, () => true)).toBeUndefined()
     expect(session.takeCut(token, id => id === "first")).toEqual(parts.parts)
     expect(session.takeCut(token, () => true)).toBeUndefined()
-    const empty = session.edit(value, 0, value.length, [])
+    const empty = session.edit(value, 0, value.length, [], true)
     expect(session.undo(inlineDisplay(empty.parts), false)?.parts).toEqual(parts.parts)
     expect(session.undo(value, true)?.parts).toEqual([])
   })

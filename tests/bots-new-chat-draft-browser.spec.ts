@@ -16,6 +16,7 @@ import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
 import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels,newChatFileText} from './src/renderer/src/lib/bot-new-chat-files';
 import {loadBotConversationDraft,saveBotConversationDraft} from './src/renderer/src/lib/bot-conversation-draft';
+import {botSubmissionParts,saveBotEditorLayout} from './src/renderer/src/lib/bot-editor-layout';
 import {useThreadContext} from '@/lib/thread-context';
 const f=window.fixture={change:null,host:null,groups:[],imports:[],sent:[],creates:[],privateSent:[],opens:[],updates:[],createCalls:0,failBotCreate:false,failQueue:false,failImport:false,failGroupSend:false,deferCreate:false,deferBotCreate:false,releaseBot:null,release:null,store:useBotViewStore,groupStore:useBotGroupDrafts};
 const clientFor=hostId=>({hostId,
@@ -30,6 +31,40 @@ const clientFor=hostId=>({hostId,
 });
 const clients={synthetic:clientFor('synthetic'),other:clientFor('other'),local:clientFor('local')};f.retryGroup=id=>{const group=f.groups.find(g=>g.id===id);return sendGroupDraft(clients[group.hostId],group)};
 window.api={models:{getUserInfo:async()=>null}};window.electron={onNotifyMsg:()=>()=>{}};
+f.seedDestination = (target,failSave) => {
+  const bot=f.snapshots.local.bots[0], group={id:"existing",hostId:"local",name:"Existing group",
+    memberIds:[bot.id],version:1,createdAt:1,updatedAt:1};
+  const isGroup=target==="group", groupKey=JSON.stringify(["local",group.id]);
+  const key=isGroup ? groupKey : "private:"+bot.threadId;
+  const recordKey=isGroup ? "cmb-bot-group-draft-v1:"+key : "cmb-bot-conversation-draft-v1:"+JSON.stringify(["local",bot.id]);
+  const attachmentId=crypto.randomUUID(), botInputId="input-"+crypto.randomUUID();
+  const attachments=[{attachmentId,botInputId,filename:"image.png",filePath:"synthetic/image.png",
+    mimeType:"image/png",size:1,content:"",truncated:false}];
+  if(isGroup){
+    f.snapshots.local={...f.snapshots.local,groups:[group]};
+    f.groupStore.getState().edit(key,{text:"LR",attachments});
+  } else {
+    // A prepared private recipient retries the draft handoff instead of creating a group.
+    f.store.getState().newChatDrafts.local.privateRecipient.current=bot;
+    localStorage.setItem(recordKey,JSON.stringify({version:2,text:"LR",attachments}));
+  }
+  const left={type:"text",text:"L"}, right={type:"text",text:"R"};
+  const atom={type:"botAttachment",attrs:{attachmentId}};
+  saveBotEditorLayout(key,{text:"LR",mentions:[],from:2,to:2,
+    doc:{type:"doc",content:[{type:"paragraph",content:[left,atom,right]}]},
+    parts:[left,{type:"attachment",attachmentId},right]});
+  f.destinationParts=()=>{
+    const draft=JSON.parse(localStorage.getItem(recordKey));
+    return botSubmissionParts(key,draft.text,draft.attachments).map(part=>part.text??part.attachmentId);
+  };
+  if(!failSave)return botInputId;
+  const save=Storage.prototype.setItem;
+  Storage.prototype.setItem=function(k,v){
+    if(k===recordKey){Storage.prototype.setItem=save;throw Error("synthetic destination failure")}
+    save.call(this,k,v);
+  };
+  return botInputId;
+};
 f.rejectFileHandoff=(concurrentEdit)=>{
   f.cancelled=[];f.accepted=[];
   window.api.file={
@@ -98,6 +133,8 @@ f.delayedHandoff = (confirmed=true) => {
       target=f.groupStore.getState().drafts[key];
     }else target=loadBotConversationDraft('local',scope.botId).draft;
     return {record,target:target.attachments.map(file=>file.botInputId),text:target.text,
+      parts:botSubmissionParts(scope.groupId?JSON.stringify(['local',scope.groupId]):"private:"+threadId,
+        target.text,target.attachments)?.map(part=>part.text??part.attachmentId),
       labels:newChatFileLabels('local').map(file=>file.name),sourceText:newChatFileText('local'),pending:!!pendingNewChatHandoff(),
       accepts:stored('accepts',0),query:stored('query'),forgot:stored('forgot'),opens:f.opens.length,view:f.store.getState().hosts.local};
   };
@@ -1266,6 +1303,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await openLocalComposer()
     await page.getByText("原件需重新选择", { exact: true }).waitFor()
     assert.equal(await authoredDraft(), "左右!")
+    assert.equal(await draft.textContent(), "左右!")
+    assert.equal(await draft.locator("[data-bot-attachment]").isHidden(), true)
     assert.equal(await recipients.isDisabled(), true)
     await page.evaluate(() => {
       const f = Reflect.get(window, "fixture")
@@ -1289,6 +1328,61 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         part.type === "text" ? part.text : "[file]")]
     }), ["synthetic-bot-local", "@甲 请看\n\n左", "[file]", "右!"])
     assert.deepEqual(await sourceStorage(), [null, null, null])
+    const reloadHandoff = async () => {
+      await page.reload()
+      await page.addScriptTag({ content: result.outputFiles[0].text })
+      await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+      await page.evaluate(() => {
+        const f = Reflect.get(window, "fixture")
+        f.delayedHandoff()
+        f.host("local")
+      })
+      await page.waitForFunction(() => !!Reflect.get(window, "fixture").batchState().forgot)
+    }
+    for (const target of ["group", "private"]) for (const cold of [false, true]) {
+      await resetFixture()
+      await openLocalComposer()
+      if (target === "private") {
+        await recipients.fill("Synthetic")
+        await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+      }
+      const receipt = await page.evaluate(
+        ({ target, cold }) => {
+          const f = Reflect.get(window, "fixture")
+          if (cold) f.delayedHandoff(false)
+          return f.seedDestination(target, !cold)
+        },
+        { target, cold }
+      )
+      await draft.fill("NEW")
+      if (cold) await page.locator('input[type="file"]').setInputFiles(inside)
+      const commit = async () => {
+        if (target === "private") return recipients.press("Enter")
+        await recipients.click()
+        await recipients.fill("Existing group")
+        await page.getByRole("option", { name: "Existing group", exact: true }).click()
+      }
+      const parts = () => page.evaluate(() => Reflect.get(window, "fixture").destinationParts())
+      await commit()
+      if (cold) {
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
+        const before = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.equal(before.text, "LR\n\nNEW")
+        await reloadHandoff()
+        const after = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.deepEqual(after.target, [receipt])
+        assert.equal(after.text, "LR")
+        assert.equal(after.sourceText, "NEW")
+        assert.deepEqual(after.parts, ["L", receipt, "R"])
+        continue
+      }
+      await page.getByRole("alert").getByText(/草稿暂未保存到本机/).waitFor()
+      assert.deepEqual(await parts(), ["L", receipt, "R"])
+      assert.equal(await authoredDraft(), "NEW")
+      await commit()
+      await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+      assert.deepEqual(await parts(), ["L", receipt, "R\n\nNEW"])
+    }
     await resetFixture()
     await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
     await page.locator('[data-fixture-host="local"]').waitFor()
@@ -1386,15 +1480,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         } else {
           // Same filename, distinct retained input. Only the failed batch may be withdrawn.
           if (outcome === "unconfirmed-reload") await page.evaluate(() => Reflect.get(window, "fixture").appendTargetNeighbor())
-          await page.reload()
-          await page.addScriptTag({ content: result.outputFiles[0].text })
-          await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
-          await page.evaluate(() => {
-            const f = Reflect.get(window, "fixture")
-            f.delayedHandoff()
-            f.host("local")
-          })
-          await page.waitForFunction(() => !!Reflect.get(window, "fixture").batchState().forgot)
+          await reloadHandoff()
         }
         const after = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
         assert.equal(after.accepts, 1, "the two-file batch must reach host acceptance once")

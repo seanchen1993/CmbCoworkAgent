@@ -5,6 +5,7 @@ import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
 import type { QueuedMessage, SkillMetadata, Thread } from "../types"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
+import { compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
 import { botInputFileIds } from "../../../shared/bots/input-files"
 import {
   resolveAtFileAttachments,
@@ -30,6 +31,7 @@ import {
 import { botThreadDraftKey, FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { ComposerFileJobs, holdsFileJob, matchesDraftJob } from "./composer-file-jobs"
 import { imageComposerSource } from "./image-outbox"
+import { InlineComposerSession } from "./inline-composer-session"
 import { parseFileBytes } from "../../../main/file-parser"
 import { findEnabledSkillSelection } from "./skill-ids"
 import type { ThreadDraftSkill } from "./thread-context"
@@ -115,6 +117,175 @@ beforeEach(() => {
   })
 })
 afterEach(() => vi.unstubAllGlobals())
+
+describe("ordinary composer workspace changes", () => {
+  const row: Thread = { thread_id: "switch", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const id = "10000000-2000-4000-8000-000000000126"
+  const selected = { ...file, attachmentId: id, draftJobId: id, draftJobWorkspace: "/a" }
+  const mention = toMentionedWorkspaceFile({
+    id: "/a.txt", displayPath: "a.txt", workspaceFilePath: "/a.txt", filename: "a.txt"
+  }, "/a")
+  const anchor = { type: "attachment" as const, attachmentId: id }
+  const open = (session: ReturnType<typeof fixture>, workspacePath: string, jobs?: ComposerFileJobs) => {
+    session.publish({ workspacePath })
+    const inline = new InlineComposerSession()
+    const previous = session.state().draftInline
+    if (previous) inline.restore(previous) // ChatContainer layout effect runs before draft binding.
+    const errors: string[] = []
+    const stop = bindOrdinaryImageDraft(session.context, row, workspacePath,
+      error => { if (error) errors.push(error) }, jobs, inline)
+    return { inline, stop, errors }
+  }
+
+  it.each([true, false])("keeps both ordered drafts across A → B → A and restart (mounted=%s)", mounted => {
+    const session = fixture()
+    const a = open(session, "/a")
+    const first = a.inline.edit("left-right", 4, 4, [anchor])
+    session.actions.setDraftInput("left-right", undefined, [selected], first)
+    session.actions.setDraftMentionedWorkspaceFiles([mention])
+    session.actions.setDraftSkill(skill)
+    a.inline.rememberSelection("left-right", 1, 6)
+    const original = [...values.values()][0]
+    if (!mounted) a.stop()
+    const b = open(session, "/b")
+    a.stop()
+    expect(session.state()).toMatchObject({ draftInput: "", draftAttachments: [], draftInline: undefined,
+      draftMentionedWorkspaceFiles: [], draftSkill: null })
+    expect(b.inline.semanticParts("left-right")).toBeUndefined()
+    const attachmentId = crypto.randomUUID()
+    const other = { ...file, attachmentId, draftJobId: attachmentId, draftJobWorkspace: "/b", content: "second" }
+    const second = b.inline.edit("left-right", 5, 5, [{ type: "attachment", attachmentId }])
+    session.actions.setDraftInput("left-right", undefined, [other], second)
+    expect(compileAttachmentMessageV2(b.inline.parts("left-right"), session.state().draftAttachments).message)
+      .toContain("left-\n\n核验.csv\nsecond\n\nright")
+    expect([...values.values()]).toContain(original)
+    const returned = open(session, "/a")
+    b.stop()
+    expect(session.state()).toMatchObject({ draftInput: "left-right", draftAttachments: [selected],
+      draftMentionedWorkspaceFiles: [mention], draftSkill: { ...skillIdentity, restored: true } })
+    expect(returned.inline.current("left-right")).toEqual({ ...first, start: 1, end: 6 })
+    returned.stop()
+    expect(session.listeners.size).toBe(0)
+    expect([...a.errors, ...b.errors, ...returned.errors]).toEqual([])
+    const cold = fixture()
+    const reopened = open(cold, "/b")
+    expect(cold.state().draftAttachments).toEqual([other])
+    expect(reopened.inline.current("left-right")).toEqual(second)
+    reopened.stop()
+  })
+
+  it("carries plain text between empty directories without persisting it", () => {
+    const session = fixture()
+    const stop = bindOrdinaryImageDraft(session.context, row, null, vi.fn())
+    session.actions.setDraftInput("choose a directory")
+    const a = open(session, "/a")
+    stop()
+    expect(session.state().draftInput).toBe("choose a directory")
+    a.stop()
+    const b = open(session, "/b")
+    expect(session.state().draftInput).toBe("choose a directory")
+    expect(values.size).toBe(0)
+    b.stop()
+  })
+
+  it("restores the last selection on remount only for matching parts", () => {
+    const session = fixture(), a = open(session, "/a")
+    const initial = a.inline.edit("left-right", 4, 4, [anchor])
+    session.actions.setDraftInput("left-right", undefined, [selected], initial)
+    a.inline.rememberSelection("left-right", 1, 8)
+    a.stop()
+    const same = open(session, "/a/")
+    expect(same.inline.current("left-right")).toEqual({ ...initial, start: 1, end: 8 })
+    same.stop()
+    const changed = new InlineComposerSession().edit("left-right", 5, 5, [anchor])
+    session.actions.setDraftInput("left-right", undefined, [selected], changed)
+    const replaced = open(session, "/a")
+    expect(replaced.inline.current("left-right")).toEqual(changed)
+    replaced.stop()
+  })
+
+  it("isolates an invisible pending anchor and retains an unsaved plain draft in the other directory", () => {
+    const session = fixture()
+    const jobs = new ComposerFileJobs("switch-a")
+    const a = open(session, "/a", jobs)
+    jobs.restoreUnready(id, "待重选.csv")
+    const only = a.inline.edit("", 0, 0, [anchor])
+    session.actions.setDraftInput("", undefined, [], only)
+    const b = open(session, "/b")
+    expect(session.state().draftInline).toBeUndefined()
+    expect(b.inline.parts("")).toEqual([{ type: "text", text: "" }])
+    expect(a.inline.onSelectionChange).toBeUndefined()
+    jobs.dispose()
+    a.stop()
+    session.actions.setDraftInput("plain in B")
+    const pending = new ComposerFileJobs("switch-a")
+    const returned = open(session, "/a", pending)
+    b.stop()
+    expect(session.state().draftInput).toBe("")
+    expect(returned.inline.current("")).toEqual(only)
+    expect(pending.snapshot()).toMatchObject([{ id, state: "failed" }])
+    const back = open(session, "/b")
+    returned.stop()
+    pending.dispose()
+    expect(session.state().draftInput).toBe("plain in B")
+    expect(back.inline.semanticParts("plain in B")).toBeUndefined()
+    back.stop()
+    const cold = fixture(), restarted = new ComposerFileJobs("switch-a")
+    const recovered = open(cold, "/a", restarted)
+    expect(recovered.inline.current("")).toEqual(only)
+    expect(restarted.hasUnresolved()).toBe(true)
+    recovered.stop()
+    restarted.dispose()
+  })
+
+  it("retries a failed save on returning without exposing the failed draft in another workspace", () => {
+    const session = fixture(), a = open(session, "/a")
+    const initial = a.inline.edit("a", 1, 1, [anchor])
+    session.actions.setDraftInput("a", undefined, [selected], initial)
+    vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })
+    session.actions.setDraftInput("ab", undefined, [selected], a.inline.edit("a", 1, 1, [{ type: "text", text: "b" }]))
+    expect(a.errors[0]).toContain("暂未保存")
+    const b = open(session, "/b")
+    expect(session.state().draftAttachments).toEqual([])
+    a.stop()
+    const returned = open(session, "/a")
+    b.stop()
+    expect(session.state().draftInput).toBe("ab")
+    returned.stop()
+    const cold = fixture(), reopened = open(cold, "/a")
+    expect(cold.state().draftInput).toBe("ab")
+    expect(reopened.inline.parts("ab")).toEqual([{ type: "text", text: "a" }, anchor, { type: "text", text: "b" }])
+    reopened.stop()
+  })
+
+  it.each([false, true])("migrates only structured numbering and recognizes old outbox receipts (queued=%s)", queued => {
+    const first = fixture(), original = open(first, "/a")
+    const plain = "😀[附件 1]-right"
+    const legacy = "😀[附件 1][附件 1]-right"
+    const draft = original.inline.edit(plain, 8, 8, [anchor])
+    first.actions.setDraftInput(plain, undefined, [selected], draft)
+    original.stop()
+    const [key, raw] = [...values.entries()][0]
+    const stored = JSON.parse(raw)
+    values.set(key, JSON.stringify({ ...stored, text: legacy, inline: { ...draft, start: 11, end: legacy.length } }))
+    const cold = fixture()
+    const source = imageComposerSource({ ...first.state(), draftInput: legacy }, original.inline.parts(plain))
+    if (queued) cold.publish({ queuedMessages: [{ id: crypto.randomUUID(), text: plain,
+      created_at: new Date(), updated_at: new Date(), imageDelivery: { workspacePath: "/a", incarnation: "legacy:1", source } }] })
+    const reopened = open(cold, "/a")
+    if (queued) {
+      expect(cold.state()).toMatchObject({ draftInput: "", draftAttachments: [], draftInline: undefined })
+      expect(values.has(key)).toBe(false)
+      expect(reopened.inline.semanticParts(plain)).toBeUndefined()
+    } else {
+      expect(cold.state().draftInput).toBe(plain)
+      const inline = { ...draft, start: 8, end: plain.length }
+      expect(reopened.inline.current(plain)).toEqual(inline)
+      expect(JSON.parse(values.get(key)!)).toMatchObject({ text: plain, inline })
+    }
+    reopened.stop()
+  })
+})
 
 it("recovers folded text and its UTF-16 selection from one workspace-bound record", async () => {
   const { InlineComposerSession } = await import("./inline-composer-session")

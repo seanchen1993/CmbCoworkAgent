@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
+import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
 import { canReadGroupOriginal, withoutOriginalReference } from "./attachment-delivery"
@@ -47,9 +47,11 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
   const excerpts = origin.kind === "user" ? origin.attachmentSubmission?.excerpts ?? [] : []
   const selected = new Set(parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : []))
   const retained = excerpts.filter(e => selected.has("excerpt-" + e.position))
-  const message = compileAttachmentMessageV2(parts, [...inputs, ...retained.map(e => ({
+  const selectedFiles = [...inputs, ...retained.map(e => ({
     ...excerptFile(e), attachmentId: "excerpt-" + e.position
-  }))], textOnly)
+  }))]
+  const message = compileAttachmentMessageV2(parts, selectedFiles, textOnly)
+  const labelRanges = attachmentLabelRanges(message.displayMessage, { partsV2: parts, files: selectedFiles })
   // Keep selectors in this task's tool schema, out of the transcript and group notifications.
   // They only locate a snapshot. The host still checks post-Hook admission and revocation.
   const selectors = new Map<string, string>()
@@ -65,7 +67,7 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
     if (!withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
       selectors.set(selector, file.id)
   }
-  return { ...message, toolReferences: {
+  return { ...message, labelRanges, toolReferences: {
     description: "Use these input IDs in message order (count visible documents including excerpts " +
       "and standalone photos separately, starting at 1): " + ([...selectors.keys()].join(", ") || "none") + ".",
     resolve: (id: string) => selectors.get(id) ?? id

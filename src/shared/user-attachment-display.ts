@@ -77,12 +77,31 @@ export function projectUserAttachmentContent(content: string): { text: string; i
 }
 
 /** Structured transcript text stops legacy XML projection from consuming user-authored examples. */
-export function attachmentDisplayBlock(text: string) {
-  return { type: "text" as const, text, attachmentLayoutVersion: 2 as const }
+export function attachmentDisplayBlock(text: string, ranges?: unknown) {
+  return { type: "text" as const, text, attachmentLayoutVersion: 2 as const,
+    ...(Array.isArray(ranges) && ranges.length ? { attachmentLabelRanges: ranges } : {}) }
 }
 
-export function checkpointDisplayContent(visible: string, layoutVersion: unknown) {
-  return layoutVersion === 2 ? [attachmentDisplayBlock(visible)] : visible
+export function checkpointDisplayContent(visible: string, layoutVersion: unknown, ranges?: unknown) {
+  return layoutVersion === 2 ? [attachmentDisplayBlock(visible, ranges)] : visible
+}
+
+/** Re-edit only the authored text. Old or rewritten rows have no proven label bounds. */
+export function attachmentEditText(content: unknown) {
+  const text = attachmentDisplayText(content)
+  if (text === undefined || !Array.isArray(content)) return
+  const ranges = content[0].attachmentLabelRanges
+  if (!Array.isArray(ranges)) return text
+  let end = 0, result = ""
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) return text
+    const [start, next] = range
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(next) || start < end ||
+        next <= start + 3 || next > text.length || !text.startsWith("📎 ", start)) return text
+    result += text.slice(end, start)
+    end = next
+  }
+  return result + text.slice(end)
 }
 
 export function attachmentDisplayText(content: unknown): string | undefined {
@@ -93,7 +112,9 @@ export function attachmentDisplayText(content: unknown): string | undefined {
 
 /** A provider hook may replace the input. Keep its admitted text and the transcript's layout. */
 export function admittedTranscriptContent(stored: unknown, admitted: string) {
-  return attachmentDisplayText(stored) === undefined ? admitted : [attachmentDisplayBlock(admitted)]
+  const visible = attachmentDisplayText(stored)
+  if (visible === undefined) return admitted
+  return visible === admitted && Array.isArray(stored) ? stored : [attachmentDisplayBlock(admitted)]
 }
 
 export function cleanUserAttachmentContentForDisplay(content: string): string {

@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { botReplyDisplayText, formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
-import { attachmentDisplayText } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayBlock, attachmentDisplayText, attachmentEditText } from "../../../../shared/user-attachment-display"
 import {
   ContextMenu,
   ContextMenuTrigger,
@@ -501,7 +501,13 @@ function MessageBubbleImpl({
     // An imported reference has no jump/reply identity in this task. Preserve
     // its context as ordinary quoted text when editing, never as a foreign ID.
     replyActions?.setDraftReply(transferredQuote ? null : quotedReply ?? null)
-    onEditUserMessage(replyActions || staticReply ? {
+    const authored = attachmentEditText(message.content)
+    if (authored !== undefined) {
+      const parsed = quotedReply && parseBotMessageReply(authored)
+      const body = parsed && parsed.reply.id === quotedReply?.id ? parsed.message : authored
+      const edit = transferredQuote ? formatTransferredBotReplyEdit(body, transferredQuote) : body
+      onEditUserMessage({ ...message, content: [attachmentDisplayBlock(edit)] })
+    } else onEditUserMessage(replyActions || staticReply ? {
       ...message,
       content: transferredQuote && typeof displayMessageContent === "string"
         ? formatTransferredBotReplyEdit(displayMessageContent, transferredQuote)

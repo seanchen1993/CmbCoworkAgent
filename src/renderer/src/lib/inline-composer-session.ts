@@ -35,11 +35,18 @@ export class InlineComposerSession {
     this.restoredSelection = next
   }
 
-  edit(value: string, start: number, end: number, insert: InlinePart[]) {
+  removeAttachment(value: string, id: string, start: number, end: number) {
     const prior = { ...this.current(value), start, end }
     this.remember(this.past, prior)
     this.future = []
-    return this.save(replaceInline(prior.parts, start, end, insert))
+    return this.save({ ...prior, parts: prior.parts.filter(p => p.type !== "attachment" || p.attachmentId !== id) })
+  }
+
+  edit(value: string, start: number, end: number, insert: InlinePart[], cut = false) {
+    const prior = { ...this.current(value), start, end }
+    this.remember(this.past, prior)
+    this.future = []
+    return this.save(replaceInline(prior.parts, start, end, insert, cut))
   }
 
   change(previous: string, value: string, caret: number) {

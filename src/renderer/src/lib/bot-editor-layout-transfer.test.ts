@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { groupEditorDraft } from "./bot-editor-document"
-import { botSubmissionParts, loadBotEditorLayout, saveBotEditorLayout, transferBotEditorLayout } from "./bot-editor-layout"
+import {
+  botSubmissionParts,
+  loadBotEditorLayout,
+  restoreTransferredBotLayout,
+  saveBotEditorLayout,
+  transferBotEditorLayout
+} from "./bot-editor-layout"
 import type { FileAttachment } from "../../../shared/file-attachment"
 
 const file: FileAttachment = { attachmentId: "picked", botInputId: "receipt", filename: "report.txt",
@@ -15,6 +21,67 @@ describe("new Bot chat draft transfer", () => {
       setItem: (k: string, v: string) => data.set(k, v), removeItem: (k: string) => data.delete(k) })
   })
   afterEach(() => { vi.unstubAllGlobals() })
+
+  it("retries a failed cold rollback and protects a later edit with the same text", () => {
+    const key = "private:retry"
+    const text = "original"
+    transferBotEditorLayout("new:local", key, text, "", text, [file], [])
+    const previous = loadBotEditorLayout(key, text)!
+    const incoming = { ...file, attachmentId: "new-label", botInputId: "new-receipt" }
+    const stage = () => transferBotEditorLayout(
+      "new:local", key, "", text, text, [incoming], [file], [], "new-label"
+    )
+    const recover = () => restoreTransferredBotLayout(key, text, "new-label", previous)
+    stage()
+    const staged = loadBotEditorLayout(key, text)
+    vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new Error("disk full") })
+    expect(recover).toThrow("disk full")
+    expect(loadBotEditorLayout(key, text)).toEqual(staged)
+    recover()
+    expect(loadBotEditorLayout(key, text)).toEqual(previous)
+
+    stage()
+    const later = { ...previous, from: 3, to: 3 }
+    saveBotEditorLayout(key, later)
+    recover()
+    expect(loadBotEditorLayout(key, text)).toEqual(later)
+  })
+
+  it.each(['["local","group"]', "private:thread"])(
+    "keeps a pending destination atom through text-only transfer and rollback in %s",
+    (key) => {
+      const left = { type: "text", text: "L" } as const
+      const right = { type: "text", text: "R" } as const
+      const atom = { type: "botAttachment", attrs: { attachmentId: "picked" } }
+      const original = {
+        doc: { type: "doc", content: [{ type: "paragraph", content: [left, atom, right] }] },
+        parts: [left, anchor, right],
+        text: "LR",
+        mentions: [],
+        from: 2,
+        to: 2
+      }
+      saveBotEditorLayout(key, original)
+      const merged = "LR\n\nNEW"
+      // A pending job already owns its editor position but has no retained file yet.
+      const undo = transferBotEditorLayout("new:local", key, "NEW", "LR", merged, [], [])
+      expect(loadBotEditorLayout(key, merged)?.doc.content?.[0]).toEqual(original.doc.content[0])
+      expect(botSubmissionParts(key, merged, [])).toBeUndefined()
+      expect(botSubmissionParts(key, merged, [file])).toEqual([
+        left,
+        { type: "attachment", attachmentId: "receipt" },
+        { type: "text", text: "R\n\nNEW" }
+      ])
+      undo?.()
+      expect(loadBotEditorLayout(key, "LR")).toEqual(original)
+
+      const rollback = transferBotEditorLayout("new:local", key, "NEW", "LR", merged, [], [file])
+      const later = { ...loadBotEditorLayout(key, merged)!, from: 3, to: 3 }
+      saveBotEditorLayout(key, later)
+      rollback?.()
+      expect(loadBotEditorLayout(key, merged)).toEqual(later)
+    }
+  )
 
   it("rebuilds an older destination mention and retains a file between the new words", () => {
     const doc = { type: "doc", content: [{ type: "paragraph", content: [
@@ -41,7 +108,7 @@ describe("new Bot chat draft transfer", () => {
     ])
   })
 
-  it("renumbers merged attachments before the destination's first edit", () => {
+  it("keeps the merged atom order without adding visible ordinals", () => {
     const first = { ...file, attachmentId: "first" }
     const text = "已有\n\n新增"
     transferBotEditorLayout("new", "group", "新增", "已有", text, [file], [first])
@@ -50,8 +117,8 @@ describe("new Bot chat draft transfer", () => {
       .content!.flatMap((p) => p.content ?? [])
       .filter((node) => node.type === "botAttachment")
     expect(anchors.map((node) => [node.attrs?.attachmentId, node.attrs?.ordinal])).toEqual([
-      ["first", 1],
-      ["picked", 2]
+      ["first", undefined],
+      ["picked", undefined]
     ])
   })
 })

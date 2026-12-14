@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { mkdir, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
 import { visualDocx } from "./document-attachment-fixtures.mjs"
@@ -162,7 +162,7 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
     }
     assert.ok(ticket, "the original IPC handler committed before the renderer switched threads")
     const pendingValue = await editor.inputValue()
-    assert.ok(pendingValue.includes("[附件 1]"))
+    assert.equal(pendingValue, question)
     await editor.selectText()
     await dispatchFiles(page, editor, [["blocked.txt", [65], "text/plain"]], "BLOCKED_REPLACEMENT")
     await page.waitForFunction(() => document.body.innerText.includes("附件正在保存到草稿"))
@@ -183,7 +183,7 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
     await page.getByText(title, { exact: true }).first().click()
     await chat.getByRole("button", { name: "移除附件 " + filename, exact: true }).waitFor()
     await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
-    assert.equal(await editor.inputValue(), question + "[附件 1]")
+    assert.equal(await editor.inputValue(), question)
     assert.equal(await chat.getByRole("button", { name: "发送消息", exact: true }).isEnabled(), true)
     assert.equal(await chat.getByRole("button", { name: "重新选择 " + filename, exact: true }).count(), 0)
     assert.equal(callsFor(requests, question).length, 0)
@@ -217,10 +217,11 @@ async function verifyPendingDraftReload(page, threadId, title, project = false) 
       if (file.name !== name) return read.call(this, file)
     }
   }, name)
+  await editor.fill("L")
   await dispatchFiles(page, editor, [[name, "must not reach the endpoint"]])
   await chart.getByRole("button", { name: "取消读取 " + name }).waitFor()
   await editor.press("End")
-  await page.keyboard.insertText(question)
+  await page.keyboard.insertText("R" + question)
   const job = () => page.evaluate(id => {
     const key = Object.keys(localStorage).find(key => key.startsWith("attachment-jobs:v1:") && key.includes(JSON.stringify(id)))
     return key && JSON.parse(localStorage.getItem(key))[0]
@@ -229,9 +230,9 @@ async function verifyPendingDraftReload(page, threadId, title, project = false) 
   assert.ok(original?.id)
   const move = async toEnd => {
     const clipboard = await editor.evaluateHandle(el => {
-      const label = "[附件 1]", start = el.value.indexOf(label)
-      if (start < 0) throw Error("Missing inline attachment")
-      el.setSelectionRange(start, start + label.length)
+      const start = el.value.indexOf("LR")
+      if (start < 0) throw Error("Missing text on either side of the internal anchor")
+      el.setSelectionRange(start, start + 2)
       const data = new DataTransfer()
       el.dispatchEvent(new ClipboardEvent("cut", { clipboardData: data, bubbles: true, cancelable: true }))
       return data
@@ -246,7 +247,7 @@ async function verifyPendingDraftReload(page, threadId, title, project = false) 
       }, { data: clipboard, toEnd })
     } finally { await clipboard.dispose() }
     await chart.getByRole("button", { name: "重新选择 " + name }).waitFor()
-    assert.equal(await editor.inputValue(), toEnd ? question + "[附件 1]" : "[附件 1]" + question)
+    assert.equal(await editor.inputValue(), toEnd ? question + "LR" : "LR" + question)
     const restored = await job()
     assert.equal(restored.id, original.id)
     assert.equal(restored.attempt, original.attempt)
@@ -258,18 +259,21 @@ async function verifyPendingDraftReload(page, threadId, title, project = false) 
   if (project) await page.getByRole("tab", { name: "项目模式" }).click()
   await page.getByText(title, { exact: true }).first().click()
   await chart.getByRole("button", { name: "重新选择 " + name }).waitFor()
-  assert.equal(await editor.inputValue(), question + "[附件 1]")
+  assert.equal(await editor.inputValue(), question + "LR")
   await move(false)
   assert.equal(await chart.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true)
   await chart.getByRole("button", { name: "移除附件 " + name, exact: true }).click()
-  assert.equal(await editor.inputValue(), question)
+  assert.equal(await editor.inputValue(), "LR" + question)
   const leftovers = await page.evaluate(id => Object.keys(localStorage).filter(key =>
     key.includes(JSON.stringify(id)) && /^(attachment-jobs:v1:|cmb-ordinary-image-draft-v1:)/.test(key)), threadId)
   assert.deepEqual(leftovers, [], "discarding the last incomplete file clears both persistent records")
   await editor.fill("")
 }
 
-async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
+async function verifyOrdinaryJobs({ app, page, workspacePath: profileRoot, png, requests }) {
+  // Keep both picker targets separate from the application's own storage.
+  const workspacePath = join(profileRoot, "ordinary-draft-A")
+  await mkdir(workspacePath, { recursive: true })
   const title = "B file job ordinary"
   const question = "B ordinary ordered files"
   const mention = "b-mention.txt"
@@ -286,6 +290,32 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
   const editor = chat.locator("textarea.composer-textarea")
   await verifyPendingDraftReload(page, thread, title)
+  const alternative = join(profileRoot, "ordinary-draft-B")
+  await mkdir(alternative, { recursive: true })
+  const switchFolder = async (from, to) => {
+    await chat.getByRole("button", { name: basename(from), exact: true }).first().click()
+    await setNextPickerResult(app, to)
+    await page.getByRole("button", { name: "更换文件夹", exact: true }).click()
+    await chat.getByRole("button", { name: basename(to), exact: true }).first().waitFor({ timeout: 12000 }).catch(async error => {
+      console.error("Workspace picker:", await page.evaluate(id => window.api.workspace.get(id), thread),
+        (await page.locator("body").innerText()).slice(-950))
+      throw error
+    })
+  }
+  for (const [from, to, id] of [[workspacePath, alternative, "A"], [alternative, workspacePath, "B"]]) {
+    await editor.fill("left-right-" + id)
+    await editor.evaluate(el => el.setSelectionRange(4, 4))
+    await dispatchFiles(page, editor, [[id + ".txt", "WORKSPACE_DRAFT_" + id]])
+    await chat.getByRole("button", { name: "移除附件 " + id + ".txt" }).waitFor()
+    assert.equal(await editor.inputValue(), "left-right-" + id)
+    await switchFolder(from, to)
+    await chat.getByRole("button", { name: "移除附件 " + id + ".txt" }).waitFor({ state: "detached" })
+  }
+  await chat.getByRole("button", { name: "移除附件 A.txt" }).waitFor()
+  assert.equal(await editor.inputValue(), "left-right-A")
+  await chat.getByRole("button", { name: "移除附件 A.txt" }).click()
+  await editor.fill("")
+  console.log("Workspace picker A to B to A restored the original draft without crossing attachment scopes")
   await page.evaluate(() => {
     const read = FileReader.prototype.readAsArrayBuffer
     const legacy = File.prototype.arrayBuffer
@@ -344,7 +374,7 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   await page.keyboard.insertText(question)
   await editor.press("Enter")
   await row("slow.txt").getByRole("button", { name: /重试/ }).waitFor()
-  assert.equal(await editor.inputValue(), "[附件 1][附件 2][附件 3]" + question)
+  assert.equal(await editor.inputValue(), question)
   assert.equal(callsFor(requests, question).length, 0)
   await row("slow.txt").getByRole("button", { name: /重试/ }).click()
   await row("retry.txt").getByRole("button", { name: /重试/ }).click()
@@ -371,7 +401,7 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   try {
     await dispatchFiles(page, editor, [["b-mixed.png", Array.from(png), "image/png"]], "BROWSER_TEXT_316")
     await ready("b-mixed.png").waitFor()
-    assert.ok((await editor.inputValue()).endsWith(" BROWSER_TEXT_316[附件 7]"))
+    assert.ok((await editor.inputValue()).endsWith(" BROWSER_TEXT_316"))
     await chat.getByRole("status").filter({ hasText: "附件 7 · b-mixed.png — 发送独立图片" }).first().waitFor()
     await editor.press("Enter")
     const content = await waitForCall(requests, question, "image-history")
@@ -616,7 +646,7 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   assert.equal(await editor.evaluate(input => input.value.slice(input.selectionStart)), "_RIGHT",
     "mixed-paste transaction preserves the insertion point")
   const beforeCut = await editor.inputValue()
-  assert.equal(beforeCut, "C_LEFT_PASTED\nA\nB[附件 1]_RIGHT")
+  assert.equal(beforeCut, "C_LEFT_PASTED\nA\nB_RIGHT")
   await editor.press("Control+z")
   assert.equal(await editor.inputValue(), "C_LEFT_BC_RIGHT", "one undo restores the pre-paste selection")
   await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor({ state: "detached" })
@@ -624,14 +654,15 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   assert.equal(await editor.inputValue(), beforeCut)
   await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor()
   const afterCut = await editor.evaluate(input => {
-    const start = input.value.indexOf("[附件 1]")
-    if (start === -1) throw Error("missing bound attachment")
-    input.setSelectionRange(start, start + "[附件 1]".length)
+    const start = input.value.indexOf("B_RIGHT")
+    if (start === -1) throw Error("missing adjacent text")
+    input.setSelectionRange(start, start + 2)
     const data = new DataTransfer()
     input.dispatchEvent(new ClipboardEvent("cut", { clipboardData: data, bubbles: true, cancelable: true }))
     return input.value
   })
-  assert.ok(!afterCut.includes("[附件 1]"))
+  assert.equal(afterCut, "C_LEFT_PASTED\nA\nRIGHT")
+  await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor({ state: "detached" })
   await editor.press("Control+z")
   assert.equal(await editor.inputValue(), beforeCut)
   await editor.press("Control+y")
@@ -668,6 +699,15 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   assert.match(JSON.stringify(body.slice(0, image)), /C_LEFT_/)
   assert.match(JSON.stringify(rollback ? body.slice(0, image) : body.slice(image + 1)), /NEXT_RIGHT/)
   assert.doesNotMatch(JSON.stringify(body), /<attachment|<chat_image|cmb-figure-/)
+  if (!rollback) {
+    const current = page.locator(`[data-chat-thread-id="${threadId}"]`)
+    const sent = current.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "C_LEFT_" }).last()
+    await sent.hover()
+    await sent.getByRole("button", { name: "编辑后重新发送" }).click()
+    const refilled = current.locator("textarea.composer-textarea")
+    assert.equal(await refilled.inputValue(), "C_LEFT_PASTED\nA\nBNEXT_RIGHT")
+    await refilled.fill("")
+  }
   console.log(rollback ? "After switching off V2 writes, Electron sent a recovered ordered draft in legacy text/image order" :
     "Electron mixed paste preserves the caret and sends text, image and trailing text in order")
 }

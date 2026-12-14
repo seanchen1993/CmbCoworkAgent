@@ -5,7 +5,7 @@ import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { isBotMessageReply } from "../../../shared/bots/message-reply"
 import { attachmentImages, type FileAttachment, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
-import type { useThreadContext } from "./thread-context"
+import type { ThreadActions, useThreadContext } from "./thread-context"
 import type { FileJobScope } from "../../../shared/file-jobs"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { isThreadRetired } from "./store"
@@ -13,7 +13,7 @@ import type { Thread } from "../types"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
 import { threadIncarnationKey } from "../../../shared/thread-incarnation"
 import { ownsParkedImageComposer } from "./image-outbox"
-import { inlineDisplay } from "./inline-composer"
+import { inlineDisplay, migrateInlineDisplay } from "./inline-composer"
 import { botLayoutFromInline, inlineFromBotLayout } from "./inline-bot-transfer"
 import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import {
@@ -102,6 +102,38 @@ function inDraftWorkspace(file: FileAttachment, root: string) {
     attachmentImages(file).every(image => image.draftWorkspace === root)
 }
 
+// ThreadActions survives a tab remount but is retired with its thread. Keep unsaved
+// edits (including ordinary text, which is not persisted) only for that lifetime.
+type OrdinaryDraftScope = {
+  key: string
+  unsaved: Map<string, ReturnType<typeof composerDraft>["draft"]>
+}
+const ordinaryScopes = new WeakMap<ThreadActions, OrdinaryDraftScope>()
+
+function switchOrdinaryWorkspace(scope: OrdinaryDraftScope, next: string, actions: ThreadActions) {
+  const previous = scope.key
+  scope.key = next
+  const resident = scope.unsaved.get(previous)
+  // A free-standing prompt follows the picker, unless it would hide an existing draft.
+  if (resident && !resident.inline && !resident.attachments.length && !resident.workspaceFiles &&
+      !scope.unsaved.has(next)) {
+    const destination = loadBotDraftRecord(next, ordinaryImageDraft)
+    if (!destination.error && !destination.draft) {
+      scope.unsaved.delete(previous)
+      return
+    }
+  }
+  clearOrdinaryComposer(actions)
+}
+
+function clearOrdinaryComposer(actions: ThreadActions) {
+  actions.setDraftInput("", undefined, [])
+  actions.setDraftMentionedWorkspaceFiles([])
+  actions.setDraftSkill(null)
+  actions.setDraftBuiltinBrowser(false)
+  actions.setDraftBotReplyTo(null)
+}
+
 /** Restore the file composer for this incarnation and workspace, including unready jobs. */
 export function bindOrdinaryImageDraft(context: DraftContext,
   row: Pick<Thread, "thread_id" | "created_at" | "metadata">, workspace: string | null,
@@ -111,32 +143,47 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   const id = row.thread_id
   const root = normalizeGitWorkspacePathKey(workspace ?? "")
   const incarnation = threadIncarnationKey(threadDraftIncarnation(row))
-  const key = ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([id, incarnation, root])
+  const keyFor = (path: string) => ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([id, incarnation, path])
+  const key = keyFor(root)
+  const actions = context.getThreadActions(id)
+  const scope: OrdinaryDraftScope = ordinaryScopes.get(actions) ?? { key, unsaved: new Map() }
+  ordinaryScopes.set(actions, scope)
   let saved = false
   const state = context.getThreadState(id)
-  const inWorkspace = (file: FileAttachment) => inDraftWorkspace(file, root)
-  if (state.draftAttachments.some(file => !inWorkspace(file)))
-    context.getThreadActions(id).setDraftAttachments(state.draftAttachments.filter(inWorkspace))
+  // The previous tab may have unmounted before the workspace changed. The new
+  // inline session may already have adopted its anchors in a layout effect.
+  if (scope.key !== key) {
+    inline?.clear()
+    switchOrdinaryWorkspace(scope, key, actions)
+  } else if (state.draftAttachments.some(file => !inDraftWorkspace(file, root))) {
+    inline?.clear()
+    clearOrdinaryComposer(actions)
+  }
   const restore = () => {
-    let fromStorage = false
-    const record = loadBotDraftRecord(key, ordinaryImageDraft)
-    if (record.draft?.inline && record.draft.text === context.getThreadState(id).draftInput) inline?.restore(record.draft.inline)
+    const unsaved = scope.unsaved.get(key)
+    const record = unsaved ? { draft: unsaved } : loadBotDraftRecord(key, ordinaryImageDraft)
+    let loaded = false
     const error = restoreDraft(context, id, () => {
       saved = Boolean(record.draft)
-      if (record.draft?.inline) inline?.restore(record.draft.inline)
-      fromStorage = saved
+      loaded = saved
       return record
     })
     const restored = context.getThreadState(id)
-    if (!error && fromStorage && !jobs?.hasUnresolved() &&
-        ownsParkedImageComposer(restored, restored.queuedMessages ?? [], workspace, incarnation, inline?.semanticParts(restored.draftInput))) {
-      const actions = context.getThreadActions(id)
-      actions.setDraftInput("")
-      actions.setDraftAttachments([])
-      actions.setDraftMentionedWorkspaceFiles([])
-      actions.setDraftSkill(null)
-      actions.setDraftBuiltinBrowser(false)
-      actions.setDraftBotReplyTo(null)
+    if (restored.draftInline && inlineDisplay(restored.draftInline.parts) === restored.draftInput) {
+      // Caret-only changes live in the session, not ThreadState. Equal visible
+      // text alone cannot prove that an old layout belongs to this composer.
+      const stored = record.draft?.inline
+      const sameParts = !loaded && stored && record.draft?.text === restored.draftInput &&
+        JSON.stringify(stored.parts) === JSON.stringify(restored.draftInline.parts)
+      inline?.restore(sameParts ? stored : restored.draftInline)
+    }
+    // Older outbox receipts include the numbered display text in their source.
+    const parked = (draftInput: string) => ownsParkedImageComposer({ ...restored, draftInput },
+      restored.queuedMessages ?? [], workspace, incarnation, inline?.semanticParts(restored.draftInput))
+    if (!error && loaded && !jobs?.hasUnresolved() && (parked(restored.draftInput) ||
+        (record.draft && record.draft.text !== restored.draftInput && parked(record.draft.text)))) {
+      inline?.clear()
+      clearOrdinaryComposer(actions)
     }
     return error
   }
@@ -144,13 +191,15 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   const save = () => {
     if (isThreadRetired(id) || normalizeGitWorkspacePathKey(context.getThreadState(id).workspacePath ?? "") !== root)
       return null
-    const { draft } = composerDraft(context, id)
-    const orderedDraft = inline?.semanticParts(draft.text) && inline.current(draft.text)
-    const hasStagedFiles = Boolean(orderedDraft) || pending || draft.attachments.some(file =>
+    const { draft, empty } = composerDraft(context, id)
+    const orderedDraft = inline?.semanticParts(draft.text) ? inline.current(draft.text) : draft.inline
+    const hasStagedFiles = Boolean(orderedDraft || draft.workspaceFiles) || pending || draft.attachments.some(file =>
       ("draftJobId" in file && Boolean(file.draftJobId)) || attachmentImages(file).some(image => image.draftWorkspace === root))
-    if (!hasStagedFiles && !saved) return null
-    const error = saveBotDraftRecord<unknown>(key, hasStagedFiles ? { ...draft, inline: orderedDraft } : { version: 2, text: "", attachments: [] },
-      ordinaryImageDraft, !hasStagedFiles)
+    const next = { ...draft, inline: orderedDraft }
+    const error = !hasStagedFiles && !saved ? null : saveBotDraftRecord<unknown>(key,
+      hasStagedFiles ? next : { version: 2, text: "", attachments: [] }, ordinaryImageDraft, !hasStagedFiles)
+    if ((error || !hasStagedFiles) && (!empty || orderedDraft)) scope.unsaved.set(key, next)
+    else scope.unsaved.delete(key)
     if (!error) saved = hasStagedFiles
     return error
   }
@@ -162,7 +211,27 @@ export function bindOrdinaryImageDraft(context: DraftContext,
     onError(save())
   })
   if (inline) inline.onSelectionChange = () => onError(save())
-  return () => { if (inline) inline.onSelectionChange = undefined; stopJobs?.(); stopDraft() }
+  let stopped = false
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    if (inline) inline.onSelectionChange = undefined
+    stopJobs?.()
+    stopDraft()
+    stopScope()
+  }
+  // Draft changes are saved synchronously above. Stop all writers before clearing
+  // the old composer, even if the next workspace metadata has not yet arrived.
+  const stopScope = context.subscribeToThreadState(id, () => {
+    const path = context.getThreadState(id).workspacePath
+    if (path === workspace) return
+    const next = normalizeGitWorkspacePathKey(path ?? "")
+    if (next === root) return
+    stop()
+    inline?.clear()
+    switchOrdinaryWorkspace(scope, keyFor(next), actions)
+  })
+  return stop
 }
 
 function sameIncarnation(a: BotOrdinaryThreadRef["incarnation"], b: BotOrdinaryThreadRef["incarnation"]): boolean {
@@ -340,7 +409,10 @@ function restoreDraft(context: DraftContext, threadId: string, load: () => Retur
     const actions = context.getThreadActions(threadId)
     if (saved.draft.version === 2 && saved.draft.mentions?.length)
       actions.setDraftBotInput(saved.draft.text, saved.draft.mentions)
-    else actions.setDraftInput(saved.draft.text, undefined, undefined, saved.draft.inline)
+    else if (saved.draft.inline) {
+      const { text, inline } = migrateInlineDisplay(saved.draft.text, saved.draft.inline)
+      actions.setDraftInput(text, undefined, undefined, inline)
+    } else actions.setDraftInput(saved.draft.text)
     actions.setDraftAttachments(saved.draft.attachments)
     if (saved.draft.replyTo) actions.setDraftBotReplyTo(saved.draft.replyTo)
     if (saved.draft.workspaceFiles?.length) {

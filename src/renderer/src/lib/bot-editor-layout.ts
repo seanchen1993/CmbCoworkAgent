@@ -6,13 +6,14 @@ import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import type { AtFileEdit } from "../features/mentions/atFileAttachments"
 import { replaceSubmissionText, resolveSubmissionParts } from "./ordered-submission"
 
-interface BotEditorLayout {
+export interface BotEditorLayout {
   doc: JSONContent
   parts: AttachmentPartV2[]
   text: string
   mentions: unknown[]
   from: number
   to: number
+  handoffLabel?: string
 }
 
 const unsaved = new Map<string, BotEditorLayout>()
@@ -90,9 +91,11 @@ export function botAttachmentLabels(files: readonly FileAttachment[]) {
 /** Move selection positions together with the exact files accepted by the destination. */
 export function transferBotEditorLayout(sourceKey: string, targetKey: string, sourceText: string, previousText: string,
   finalText: string, files: readonly FileAttachment[], previousFiles: readonly FileAttachment[],
-  previousMentions: (BotGroupMention | BotMessageMention)[] = []) {
-  if (!files.length || files.some(file => !file.attachmentId)) return
+  previousMentions: (BotGroupMention | BotMessageMention)[] = [], handoffLabel?: string) {
+  if (files.some(file => !file.attachmentId)) return
   const original = loadBotEditorLayout(targetKey, previousText, previousMentions)
+  if (!files.length && (finalText === previousText ||
+    !original?.parts.some(part => part.type === "attachment"))) return
   const read = (saved: BotEditorLayout | undefined, text: string, selected: readonly FileAttachment[],
     mentions: (BotGroupMention | BotMessageMention)[]) => {
     const doc = structuredClone(saved?.doc ?? mentionEditorContent(text, mentions))
@@ -106,7 +109,11 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
     return doc
   }
   const source = read(loadBotEditorLayout(sourceKey, sourceText), sourceText, files, [])
-  const prior = read(original, previousText, previousFiles, previousMentions)
+  // Appending text changes no file ownership. Keep pending atoms too, since they do not
+  // appear in previousFiles until their jobs finish.
+  const prior = !files.length && original
+    ? structuredClone(original.doc)
+    : read(original, previousText, previousFiles, previousMentions)
   const paragraphs = prior.content!
   const added = source.content!
   // A file-only handoff can omit whitespace while keeping every selected atom.
@@ -126,14 +133,11 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
     ;(paragraph.content ??= []).push(...(added[0]?.content ?? []))
     paragraphs.push(...added.slice(1))
   }
-  // A newly mounted editor displays the transferred document before its first transaction.
-  anchors(paragraphs).forEach((node, index) => {
-    node.attrs = { ...node.attrs, ordinal: index + 1 }
-  })
   const parts = botEditorParts(prior)
   if (parts.map(p => p.type === "text" ? p.text : "").join("") !== finalText)
     throw new Error("草稿位置已变化，请重新选择目标。")
-  const layout = { doc: prior, parts, text: finalText, mentions: mentionEditorDraft(prior).mentions, from: 1, to: 1 }
+  const layout = { doc: prior, parts, text: finalText, mentions: mentionEditorDraft(prior).mentions,
+    from: 1, to: 1, handoffLabel }
   const error = saveBotEditorLayout(targetKey, layout)
   const rollback = () => {
     if (JSON.stringify(loadBotEditorLayout(targetKey, finalText)) !== JSON.stringify(layout)) return
@@ -142,6 +146,17 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
   }
   if (error) { rollback(); throw new Error(error) }
   return rollback
+}
+
+/** Only the staged write has this label. A subsequent editor save owns its own layout. */
+export function restoreTransferredBotLayout(key: string, stagedText: string, label: string,
+  previous?: BotEditorLayout) {
+  if (loadBotEditorLayout(key, stagedText)?.handoffLabel !== label) return
+  // Keep the staged layout and recovery intent retryable if this write fails.
+  const storageKey = "bot-editor-v2:" + key
+  if (previous) localStorage.setItem(storageKey, JSON.stringify(previous))
+  else localStorage.removeItem(storageKey)
+  unsaved.delete(key)
 }
 
 export function botSubmissionParts(key: string, text: string, files: readonly FileAttachment[], raw = text,

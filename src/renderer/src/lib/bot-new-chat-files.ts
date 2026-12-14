@@ -2,6 +2,7 @@ import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { botDraftContentSchema } from "./bot-draft-storage"
+import { loadBotEditorLayout, restoreTransferredBotLayout, type BotEditorLayout } from "./bot-editor-layout"
 import { draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
@@ -104,6 +105,7 @@ export function newChatFileText(hostId: string, text?: string, recovered = false
 type HandoffEdit = {
   sourceText: string
   previousText?: string
+  previousLayout?: BotEditorLayout
   stagedText?: string
   replaced?: FileAttachment[]
 }
@@ -140,6 +142,9 @@ export function pendingNewChatHandoff(): NewChatHandoff | null {
         if (!replaced.success) return null
         edit.replaced = replaced.data
       }
+      const layout = edit.previousLayout
+      if (layout !== undefined && (!layout || layout.text !== edit.previousText ||
+        layout.doc?.type !== "doc" || !Array.isArray(layout.parts) || !Array.isArray(layout.mentions))) return null
     }
     return Array.isArray(record.items) && record.items.length > 0 && record.items.length <= MAX_ATTACHMENT_PICKER_FILES &&
       record.items.every((item: NewChatHandoff["items"][number]) => id(item?.ticket?.token) &&
@@ -162,12 +167,22 @@ export function finishAcceptedNewChatHandoff(record: NewChatHandoff) {
   finishNewChatHandoff(record)
 }
 
+function destinationLayoutKey(record: NewChatHandoff) {
+  return record.scope.groupId
+    ? JSON.stringify(["local", record.scope.groupId])
+    : "private:" + record.threadId
+}
+
 /** Replay the same merge rollback as a live rejection, including later edits to either end. */
 export function rollbackRecordedNewChatHandoff(record: NewChatHandoff, current: NewChatTarget): NewChatTarget {
   const before = { text: record.edit?.previousText ?? current.text, attachments: record.edit?.replaced ?? [] }
   const staged = { text: record.edit?.stagedText ?? current.text, attachments: [] }
   const added = current.attachments.filter(file => record.items.some(item => item.inputId === file.botInputId))
-  return added.length ? rollbackNewChatHandoff(before, staged, current, added) : current
+  const restored = added.length ? rollbackNewChatHandoff(before, staged, current, added) : current
+  if (record.edit?.stagedText !== undefined && restored.text === record.edit.previousText)
+    restoreTransferredBotLayout(destinationLayoutKey(record), record.edit.stagedText,
+      record.items[0].label, record.edit.previousLayout)
+  return restored
 }
 
 export function remainingNewChatFiles(files: NewChatFile[], record: NewChatHandoff) {
@@ -239,6 +254,8 @@ export class BotDraftFileTransfer {
     if (items.length !== files.length || pendingNewChatHandoff()) throw new Error("请先核对待移交的附件。")
     const scope = { kind: "bot" as const, botId: context.botId, groupId: context.groupId }
     const record = { scope, threadId, queuedId, items, edit }
+    if (!queuedId && edit.previousText !== undefined)
+      edit.previousLayout = loadBotEditorLayout(destinationLayoutKey(record), edit.previousText)
     localStorage.setItem(handoffKey, JSON.stringify(record))
     if (pendingNewChatHandoff()?.items[0]?.ticket.token !== items[0].ticket.token) {
       localStorage.removeItem(handoffKey)

@@ -66,22 +66,29 @@ function findLayoutEffectContaining(marker: string, hook = "useLayoutEffect"): s
   return callback.getText(source)
 }
 
-it("checks detached file receipts after hydration without installing a second draft writer", () => {
+it("checks detached file receipts after hydration without installing a second draft writer", async () => {
   const recoverHandoffs = vi.fn()
   const bindOrdinaryImageDraft = vi.fn()
   const bindings = {
     allowWorkspaceImages: true, historyOnly: false, restoredBotDraft: true, restoredBotDraftError: null,
     historyLoading: false, currentThread: { metadata: { workspacePath: "/work" } }, workspacePath: "/work",
     normalizeGitWorkspacePathKey: (value: string) => value, fileJobs: { controller: { recoverHandoffs } },
-    bindOrdinaryImageDraft, threadContext: {}, inlineEnabled: true, inline: {}
+    bindOrdinaryImageDraft, threadId: "active", inlineEnabled: true, inline: {},
+    threadContext: { getThreadState: () => ({ workspacePath: "/elsewhere" }) },
+    window: { api: { workspace: { get: vi.fn(async () => "/work") } } }
   }
   const effect = findLayoutEffectContaining("fileJobs.controller.recoverHandoffs()", "useEffect")
-  const run = new Function(...Object.keys(bindings), `return (${effect})()`)
+  const js = ts.transpileModule(`const callback = ${effect}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const run = new Function(...Object.keys(bindings), js + "\nreturn callback()")
   for (const guard of [{ historyLoading: true }, { historyOnly: true }, { allowWorkspaceImages: false },
     { restoredBotDraftError: "暂时无法恢复" }, { workspacePath: "/elsewhere" },
     { currentThread: { metadata: { workspacePath: "/work", botId: "linked" } } }]) {
     run(...Object.values({ ...bindings, ...guard }))
   }
+  await Promise.resolve()
+  expect(bindings.window.api.workspace.get).toHaveBeenCalledWith("active")
   expect(recoverHandoffs).not.toHaveBeenCalled()
   run(...Object.values(bindings))
   expect(recoverHandoffs).toHaveBeenCalledOnce()
@@ -89,6 +96,16 @@ it("checks detached file receipts after hydration without installing a second dr
   run(...Object.values({ ...bindings, restoredBotDraft: false }))
   expect(bindOrdinaryImageDraft).toHaveBeenCalledOnce()
   expect(recoverHandoffs).toHaveBeenCalledTimes(2)
+  bindings.window.api.workspace.get.mockResolvedValue("/elsewhere")
+  const switched = { ...bindings, workspacePath: "/elsewhere", restoredBotDraft: false }
+  const cancel = run(...Object.values(switched))
+  cancel()
+  await Promise.resolve()
+  expect(bindOrdinaryImageDraft).toHaveBeenCalledOnce()
+  run(...Object.values(switched))
+  await Promise.resolve()
+  expect(bindOrdinaryImageDraft).toHaveBeenCalledTimes(2)
+  expect(recoverHandoffs).toHaveBeenCalledTimes(3)
 })
 
 it.each([false, true])("waits for transcript hydration before reading a missing chat anchor (failed=%s)", async failed => {

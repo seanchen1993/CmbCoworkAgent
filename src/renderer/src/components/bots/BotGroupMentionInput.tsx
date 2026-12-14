@@ -19,7 +19,7 @@ import {
 } from "@tiptap/react"
 import type { EditorView } from "@tiptap/pm/view"
 import { EditorState } from "@tiptap/pm/state"
-import { isHistoryTransaction } from "@tiptap/pm/history"
+import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history"
 import { BotUndoFiles } from "@/lib/bot-undo-files"
 import { FileText, Users } from "lucide-react"
 import type { BotDefinition, BotMessageMention } from "../../../../shared/bots/contracts"
@@ -36,7 +36,8 @@ import {
   groupEditorPosition,
   pasteBotEditorFiles,
   privateEditorContent,
-  privateEditorDraft
+  privateEditorDraft,
+  skipBotAttachmentKey
 } from "@/lib/bot-group-editor"
 import type { AtFileSuggestion } from "@/features/mentions/useAtFileMentions"
 import { BotAvatar } from "./BotAvatar"
@@ -179,6 +180,8 @@ function BotMentionInput<M extends Mention>({
         const paste = readComposerPaste(event.clipboardData, event.isTrusted, true)
         if (!paste.handled) return false
         event.preventDefault()
+        // A mixed paste must never undo the preceding keystroke with its files.
+        view.dispatch(closeHistory(view.state.tr))
         if (paste.text) view.pasteText(paste.text)
         void paste.inputs.then(onPasteInputs).catch(cause => (onPasteError ?? toast.error)(
           cause instanceof Error ? cause.message : "剪贴板图片无法读取，请重新粘贴"))
@@ -202,7 +205,8 @@ function BotMentionInput<M extends Mention>({
           event.clipboardData.setData("application/x-cmb-editor-cut", token)
           cut.current = { token, until: Date.now() + 120000, slice, ids }
           event.preventDefault()
-          view.dispatch(view.state.tr.deleteSelection().scrollIntoView())
+          view.dispatch(view.state.tr.deleteSelection()
+            .setMeta("removeBotAttachments", true).scrollIntoView())
           return true
         },
         compositionstart: () => {
@@ -345,14 +349,14 @@ function BotMentionInput<M extends Mention>({
     }
     if (privateChat) {
       privateChat.onKeyDown(event)
-      return event.defaultPrevented
+      return event.defaultPrevented || skipBotAttachmentKey(view, event)
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault()
       view.dom.closest("form")?.requestSubmit()
       return true
     }
-    return false
+    return skipBotAttachmentKey(view, event)
   }
   useEffect(() => setSelected(0), [queryKey])
   useEffect(() => {
@@ -369,7 +373,10 @@ function BotMentionInput<M extends Mention>({
         editor.state.doc.descendants((node, at) => {
           if (node.type.name === "botAttachment" && node.attrs.attachmentId === id) pos = at
         })
-        return pos !== undefined && editor.commands.deleteRange({ from: pos, to: pos + 1 })
+        if (pos === undefined) return false
+        editor.view.dispatch(closeHistory(editor.state.tr).delete(pos, pos + 1)
+          .setMeta("removeBotAttachments", true))
+        return true
       },
       insertAttachments: (ids: string[], range?: { start: number; end: number }) => {
         if (editor.isDestroyed) return
@@ -467,7 +474,8 @@ function BotMentionInput<M extends Mention>({
           clean.delete(at, at + node.nodeSize)
         }
       })
-      if (clean.docChanged) editor.view.dispatch(clean.setMeta("preventUpdate", true).setMeta("addToHistory", false))
+      if (clean.docChanged) editor.view.dispatch(clean.setMeta("removeBotAttachments", true)
+        .setMeta("preventUpdate", true).setMeta("addToHistory", false))
       if (changed || clean.docChanged) {
         const doc = editor.getJSON()
         saveBotEditorLayout(layoutKey, { ...draft(doc), doc, parts: botEditorParts(doc),

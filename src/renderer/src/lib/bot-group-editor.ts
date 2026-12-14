@@ -5,6 +5,7 @@ import Text from "@tiptap/extension-text"
 import HardBreak from "@tiptap/extension-hard-break"
 import { Placeholder, UndoRedo } from "@tiptap/extensions"
 import { Plugin, TextSelection } from "@tiptap/pm/state"
+import { isHistoryTransaction } from "@tiptap/pm/history"
 import type { EditorView } from "@tiptap/pm/view"
 import { Slice, type Node as EditorNode } from "@tiptap/pm/model"
 import { groupEditorContent, mentionEditorDraft } from "./bot-editor-document"
@@ -180,24 +181,81 @@ const GroupEditorMotion = Extension.create({
   addProseMirrorPlugins: () => [groupEditorMotionPlugin()]
 })
 
-const BotAttachmentNode = Node.create({
-  name: "botAttachment", group: "inline", inline: true, atom: true, selectable: true,
-  addAttributes: () => ({ attachmentId: { default: "" }, label: { default: "附件" }, ordinal: { default: 1 } }),
-  parseHTML: () => [],
-  renderText: ({ node }) => `[附件 ${node.attrs.ordinal}]`,
-  renderHTML: ({ node }) => ["span", { class: "bot-composer-mention", "data-bot-attachment": "", contenteditable: "false" }, `[附件 ${node.attrs.ordinal}]`],
-  addProseMirrorPlugins: () => [new Plugin({
-    appendTransaction(transactions, _previous, state) {
-      if (!transactions.some(transaction => transaction.docChanged)) return null
-      const update = state.tr
-      let ordinal = 0
-      state.doc.descendants((node, position) => {
-        if (node.type.name === "botAttachment" && ++ordinal !== node.attrs.ordinal)
-          update.setNodeMarkup(position, undefined, { ...node.attrs, ordinal })
+function skipAttachments(doc: EditorNode, position: number, direction: number) {
+  for (;;) {
+    const point = doc.resolve(position)
+    const next = direction < 0 ? point.nodeBefore : point.nodeAfter
+    if (next?.type.name !== "botAttachment") return position
+    position += direction * next.nodeSize
+  }
+}
+
+/** Let the normal keymaps and browser handle the next visible character, including IME and emoji. */
+export function skipBotAttachmentKey(view: EditorView, event: KeyboardEvent) {
+  const { selection, doc } = view.state
+  const arrow = event.key === "ArrowLeft" || event.key === "ArrowRight"
+  if (!arrow && event.key !== "Backspace" && event.key !== "Delete") return false
+  if (!selection.empty && !(arrow && event.shiftKey)) return false
+  const direction = event.key === "ArrowLeft" || event.key === "Backspace" ? -1 : 1
+  const head = skipAttachments(doc, selection.head, direction)
+  if (head === selection.head) return false
+  if (head === 1 || head === doc.content.size - 1) return true
+  const anchor = selection.empty ? head : selection.anchor
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, anchor, head))
+    .setMeta("skipBotAttachment", true))
+  return false
+}
+
+export function botAttachmentPlugin() {
+  return new Plugin({
+    appendTransaction(transactions, previous, state) {
+      const { selection, doc } = state
+      if (!transactions.some(tr => tr.docChanged)) {
+        // Select only visible endpoints, even for Ctrl+A. A cut moves files
+        // strictly inside the selected text, never those touching its edges.
+        if (selection.empty || transactions.some(tr => tr.getMeta("skipBotAttachment"))) return null
+        const left = Math.max(1, selection.from)
+        const right = Math.min(doc.content.size - 1, selection.to)
+        const from = skipAttachments(doc, left, 1)
+        const to = skipAttachments(doc, right, -1)
+        if (from === left && to === right) return null
+        return state.tr.setSelection(selection.anchor <= selection.head
+          ? TextSelection.create(doc, from, Math.max(from, to))
+          : TextSelection.create(doc, Math.max(from, to), from))
+      }
+      // Typing over a selection, pasting or joining lines can remove invisible
+      // anchors. Reinsert them in the same history event as the text edit.
+      if (transactions.some(tr => isHistoryTransaction(tr) || tr.getMeta("removeBotAttachments")))
+        return null
+      const live = new Set<string>()
+      state.doc.descendants(node => {
+        if (node.type.name === "botAttachment") live.add(node.attrs.attachmentId)
       })
-      return update.docChanged ? update.setMeta("addToHistory", false) : null
+      const update = state.tr
+      previous.doc.descendants((node, position) => {
+        if (node.type.name !== "botAttachment" || live.has(node.attrs.attachmentId)) return
+        const at = transactions.reduce((pos, tr) => tr.mapping.map(pos, -1), position)
+        // AllSelection may map the entire document to its outer boundary.
+        const inside = TextSelection.near(doc.resolve(at)).from
+        update.insert(update.mapping.map(inside), node)
+      })
+      return update.docChanged ? update : null
     }
-  })]
+  })
+}
+
+const BotAttachmentNode = Node.create({
+  name: "botAttachment", group: "inline", inline: true, atom: true, selectable: false,
+  addAttributes: () => ({ attachmentId: { default: "" }, label: { default: "附件" } }),
+  parseHTML: () => [],
+  renderText: () => "",
+  // Chromium collapses display:none into the preceding text node while typing.
+  // Keep distinct DOM positions on both sides without painting any content.
+  renderHTML: () => ["span", {
+    "data-bot-attachment": "", "aria-hidden": "true", contenteditable: "false",
+    style: "display:inline-block;width:0;height:0;overflow:hidden"
+  }],
+  addProseMirrorPlugins: () => [botAttachmentPlugin()]
 })
 
 const PastedTextNode = Node.create({

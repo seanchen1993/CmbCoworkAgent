@@ -319,8 +319,8 @@ async function main() {
       const workEditor = chat().locator(
         '[data-bot-owner-composer] [role="textbox"][contenteditable="true"]'
       )
-      await workEditor.locator("[data-bot-attachment]").waitFor()
-      assert.equal(await workEditor.textContent(), "LINK_RETAINED_DRAFT [附件 1]")
+      await workEditor.locator("[data-bot-attachment]").waitFor({ state: "attached" })
+      assert.equal(await workEditor.textContent(), "LINK_RETAINED_DRAFT ")
     }
     const addExistingFile = async (text: string) => {
       await editor().fill(`${text} @existing`)
@@ -496,7 +496,7 @@ async function main() {
       await page.getByRole("button", { name: "确认解除", exact: true }).click()
       await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
       await fileChip.waitFor()
-      assert.equal(await editor().inputValue(), "LINK_RETAINED_DRAFT [附件 1]")
+      assert.equal(await editor().inputValue(), "LINK_RETAINED_DRAFT ")
       assert.ok(!calls.some(call => call.user.includes("LINK_RETAINED_DRAFT")))
       assert.deepEqual(errors, [])
       console.log("Draft position survived link, owner control changes and unlink without a send")
@@ -640,7 +640,7 @@ async function main() {
       window.getSelection()!.setBaseAndExtent(words, 0, words, "LINK_RETAINED_DRAFT".length)
     })
     await page.keyboard.insertText("LINK_MODIFY_FROM_BOT：从 Bot 入口修改。")
-    await editor().locator("[data-bot-attachment]").waitFor()
+    await editor().locator("[data-bot-attachment]").waitFor({ state: "attached" })
     await send()
     await fileChip.waitFor({ state: "hidden" })
     await page
@@ -832,7 +832,7 @@ async function main() {
     await page.getByRole("button", { name: "确认解除", exact: true }).click()
     await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
     await fileChip.waitFor()
-    assert.equal(await editor().inputValue(), unlinkedDraft + " [附件 1]")
+    assert.equal(await editor().inputValue(), unlinkedDraft + " ")
     assert.ok(!calls.some((call) => call.user.startsWith(unlinkedDraft)), "unlink must preserve the draft without sending it")
     assert.equal(
       await page.evaluate(

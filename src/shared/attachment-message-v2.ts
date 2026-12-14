@@ -34,6 +34,28 @@ export function orderedAttachmentFiles(parts: readonly AttachmentPartV2[], files
   return ordered
 }
 
+/** Bounds refer only to the visible transcript. They never identify or authorize an original. */
+export function attachmentLabelRanges(visible: string, inputs?: {
+  partsV2?: readonly AttachmentPartV2[]
+  files: readonly FileAttachment[]
+}) {
+  if (!inputs?.partsV2 || !inputs.files.length) return
+  const files = orderedAttachmentFiles(inputs.partsV2, inputs.files)
+  const ranges: [number, number][] = []
+  let body = ""
+  for (const part of inputs.partsV2) {
+    if (part.type === "text") body += part.text
+    else {
+      const start = body.length
+      body += "📎 " + files[ranges.length].filename
+      ranges.push([start, body.length])
+    }
+  }
+  const offset = visible.indexOf(body)
+  if (offset < 0 || offset !== visible.lastIndexOf(body)) return
+  return ranges.map(([start, end]) => [start + offset, end + offset])
+}
+
 export function compileAttachmentMessageV2(
   parts: readonly AttachmentPartV2[], files: readonly FileAttachment[], textOnly = false
 ): CompiledAttachmentMessageV2 {

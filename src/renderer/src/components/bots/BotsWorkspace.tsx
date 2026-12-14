@@ -1192,7 +1192,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     let rollbackLayout: (() => void) | undefined
     try {
       rollbackLayout = transferBotEditorLayout("new:" + client.hostId, key, text, replacePrepared ? "" : current?.text ?? "",
-        staged.text, attachments, replacePrepared ? [] : current?.attachments ?? [], replacePrepared ? [] : current?.mentions)
+        staged.text, attachments, replacePrepared ? [] : current?.attachments ?? [], replacePrepared ? [] : current?.mentions,
+        handoff?.items[0].label)
       useBotGroupDrafts.getState().edit(key, staged)
       const storageError = useBotGroupDrafts.getState().drafts[key]?.storageError
       if (storageError) throw new Error(storageError)
@@ -1445,7 +1446,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           let rollbackLayout: (() => void) | undefined
           try {
             rollbackLayout = transferBotEditorLayout("new:" + client.hostId, "private:" + bot.threadId, text,
-              draftInput, staged.text, attachments, draftAttachments, draftBotMentions)
+              draftInput, staged.text, attachments, draftAttachments, draftBotMentions, handoff?.items[0].label)
             if (text.trim()) actions.setDraftInput(staged.text)
             if (attachments.length) actions.setDraftAttachments(staged.attachments)
             const saveError = saveBotConversationDraft(threadContext, client.hostId, bot.id, bot.threadId)

@@ -2582,7 +2582,7 @@ function getCheckpointMessageTranscriptContent(
   const metadata = getCheckpointMessageAdditionalKwargs(msg)
   const visibleUserMessage = metadata?.cmb_visible_user_message
   if (role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0) {
-    return checkpointDisplayContent(visibleUserMessage, metadata?.cmb_attachment_layout_version)
+    return checkpointDisplayContent(visibleUserMessage, metadata?.cmb_attachment_layout_version, metadata?.cmb_attachment_label_ranges)
   }
   return getCheckpointMessageContent(msg)
 }
