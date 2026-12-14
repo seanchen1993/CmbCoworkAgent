@@ -33,6 +33,7 @@ import type { BotImConversation as Conversation } from "../../../../shared/bots/
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { ImGroupComposer } from "./ImGroupComposer"
+import type { ImComposerTarget } from "./use-im-group-reply"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
 import { BotAvatar } from "./BotAvatar"
 import { useBotReadState } from "./use-bot-read-state"
@@ -125,6 +126,9 @@ export function BotImConversation({
     !bot.archived && !bot.deleting && conversation.contextMode !== "reuse_bot_thread" && (conversation.threadId !== bot.threadId || conversation.contextMode === "connect_current")
   const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
   const appView = writableGroup && !!publicationMode
+  const imComposer: ImComposerTarget | undefined = writableGroup ? {
+    conversation, intent: appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"
+  } : undefined
   const headerMode = !appView && !detailOpen && publicationMode ? publicationModeLabels[publicationMode] : undefined
   const executionThreadId = (showExecutionDetails || appView) ? conversation.threadId : undefined
   const executionReady = useThreadStateSelector(
@@ -382,6 +386,7 @@ export function BotImConversation({
             botId={bot.id}
             imConversationId={conversation.id}
             conversationThreadId={executionThreadId}
+            imComposer={imComposer}
             bots={[bot]}
             onOpenWork={onWork}
             tasks={groupTasks.filter((task) => task.threadId === executionThreadId)}
@@ -583,10 +588,9 @@ export function BotImConversation({
           </button>
         </div>
       )}
-      {writableGroup ? <ImGroupComposer
+      {imComposer ? <ImGroupComposer
         key={JSON.stringify([client.hostId, conversation.id, conversation.bindingVersion, appView && conversation.publicationMode])}
-        client={client} conversation={conversation} botName={bot.name}
-        intent={appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"}
+        client={client} botName={bot.name} {...imComposer}
       /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />

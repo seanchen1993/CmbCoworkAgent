@@ -174,6 +174,8 @@ import {
 } from "./work-result-settlement"
 import {
   BOT_MESSAGE_REPLY_END,
+  type BotImMessageReply,
+  formatBotMessageReply,
   isBotMessageReply,
   parseBotMessageReply,
   projectBotReplyInput
@@ -5272,11 +5274,26 @@ export class BotStore {
         AND ${where}`, args)
   }
 
+  imMessageReply(botId: string, bindingId: string, messageId: string): BotImMessageReply {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    if (bot.archived || bot.deleting || (group.threadId === bot.threadId && bot.threadContext?.mode !== "connect_current"))
+      throw new BotError("CONFLICT", "本群连接已变化，请重新打开对话。")
+    return {
+      bindingId, bindingVersion: group.scope.grantVersion, threadId: group.threadId,
+      reply: this.readMessageReply(botId, group.threadId, messageId, undefined, bindingId)
+    }
+  }
+
   messageReply(botId: string, messageId: string, workId?: string, legacyDesktopQuote = false): BotMessageReply {
     const bot = this.getBot(botId)
     const work = workId ? this.getWork(botId, workId) : undefined
-    const threadId = work?.threadId ?? bot.threadId
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
+    return this.readMessageReply(botId, work?.threadId ?? bot.threadId, messageId, work, undefined, legacyDesktopQuote)
+  }
+
+  private readMessageReply(botId: string, threadId: string, messageId: string, work?: BotWorkItem,
+    bindingId?: string, legacyDesktopQuote = false): BotMessageReply {
     const desktopWork = Boolean(work && isDesktopOrSpaceWork(work))
     const source = desktopWork ? this.readReply?.(threadId, messageId, legacyDesktopQuote ? "legacy" : true) :
       this.readReply?.(threadId, messageId)
@@ -5286,7 +5303,7 @@ export class BotStore {
       const admitted = this.inputProjections(botId, threadId, [messageId], undefined, "reply").get(messageId)
       if (admitted === null) throw new BotError("CONFLICT", "原消息未获准发送，无法引用；请取消回复后发送新内容")
       if (admitted !== undefined) text = admitted
-      else text = this.replyInputBody(text, this.messageOrigins(botId, [messageId], undefined, workId, false)[0]?.origin)
+      else text = this.replyInputBody(text, this.messageOrigins(botId, [messageId], undefined, work?.id, false, bindingId)[0]?.origin)
     }
     const reply = {
       ...source,
@@ -5300,9 +5317,9 @@ export class BotStore {
     return reply
   }
 
-  private assertMessageReply(botId: string, message: string, messageId: string, workId?: string): BotMessageReply {
+  private assertMessageReply(botId: string, message: string, messageId: string, workId?: string, bindingId?: string): BotMessageReply {
     const parsed = parseBotMessageReply(message)
-    const reply = this.messageReply(botId, messageId, workId)
+    const reply = bindingId ? this.imMessageReply(botId, bindingId, messageId).reply : this.messageReply(botId, messageId, workId)
     if (!parsed || parsed.reply.id !== reply.id || parsed.reply.ordinal !== reply.ordinal || parsed.reply.role !== reply.role)
       throw new BotError("CONFLICT", "引用与原消息不一致，请重新选择原消息")
     if (parsed.reply.text !== reply.text) {
@@ -6324,15 +6341,15 @@ export class BotStore {
         throw new BotError("CONFLICT", "后台任务不能改变原交办的受众")
       const mentions = parseBotMessageMentions(input.message, input.mentions)
       const inputFileIds = parseBotInputFileIds(input.inputFileIds)
-      const attachmentBinding = origin.kind === "user" && !targetWork
+      const desktopGroupBinding = origin.kind === "user" && !targetWork
         ? origin.appGroupBindingId ?? (mockSource?.transport === "im" && mockSource.desktopMessageId ? mockSource.bindingId : undefined)
         : undefined
-      if (inputFileIds.length && (origin.kind !== "user" || (mockSource && !attachmentBinding) ||
+      if (inputFileIds.length && (origin.kind !== "user" || (mockSource && !desktopGroupBinding) ||
           (targetWork && !isDesktopOrSpaceWork(targetWork))))
         throw new BotError("INVALID_INPUT", "此附件引用只属于原私聊请求")
       const files = inputFileIds.length
         ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId,
-            attachmentBinding ? this.imAttachmentContext(input.botId, attachmentBinding).scope : undefined) : []
+            desktopGroupBinding ? this.imAttachmentContext(input.botId, desktopGroupBinding).scope : undefined) : []
       if (files.reduce((total, file) => total + botInputImageCount(file), 0) > 3)
         throw new BotError("INVALID_INPUT", "每条消息最多发送 3 张图片，含文档内嵌图片")
       if (origin.kind === "user" && files.some(hasBotInputImages) &&
@@ -6464,7 +6481,7 @@ export class BotStore {
       if (input.replyToId !== undefined) {
         if (origin.kind !== "user")
           throw new BotError("INVALID_INPUT", "仅用户消息可以引用私聊历史")
-        const reply = this.assertMessageReply(bot.id, input.message, input.replyToId, input.workId)
+        const reply = this.assertMessageReply(bot.id, input.message, input.replyToId, input.workId, desktopGroupBinding)
         // Keep the quote body only in the original transcript payload, not a second history.
         origin = {
           ...origin,
@@ -13119,42 +13136,53 @@ export class BotStore {
       group.threadId === bot.threadId ? botId : `mock-${context?.groupScopeId ?? bindingId}` }
   }
 
-  private imMessageInput(botId: string, bindingId: string, text: string, ids: string[]) {
-    const files = this.desktopInputFiles(botId, ids, undefined, this.imAttachmentContext(botId, bindingId).scope)
-    const message = text.trim() + buildAttachmentMessageParts(files.map(file => file.attachment!), true).attachmentModelBlocks
-    if (message.length > 30000) throw new BotError("INVALID_INPUT", "消息和附件内容过长，请减少附件或缩短正文。")
+  private imMessageInput(botId: string, group: ReturnType<BotStore["desktopWorkGroup"]>, text: string, ids: string[], quote?: BotImMessageReply) {
+    const { bindingId, grantVersion } = group.scope
+    const files = ids.length ? this.desktopInputFiles(botId, ids, undefined, this.imAttachmentContext(botId, bindingId).scope) : []
+    let message = text.trim()
+    if (files.length) message += buildAttachmentMessageParts(files.map(file => file.attachment!), true).attachmentModelBlocks
+    if (quote) {
+      if (quote.bindingId !== bindingId || quote.bindingVersion !== grantVersion || quote.threadId !== group.threadId)
+        throw new BotError("CONFLICT", "引用所属的群会话已变化，请重新选择原消息。")
+      // enqueue verifies the exact text and ordinal against the owning thread before accepting this turn.
+      const { id, ordinal, role, text } = quote.reply
+      message = formatBotMessageReply(message, { id, ordinal, role, text })
+    }
+    if (message.length > 30000) throw new BotError("INVALID_INPUT", "消息、引用和附件内容过长，请缩短正文或减少附件。")
     return { message, files }
   }
 
-  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = [], workReference?: BotWorkReference) {
+  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply) {
     ids = parseBotInputFileIds(ids)
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
     return this.transaction(() => {
       const group = this.appGroup(botId, bindingId)
       if (intent === "app")
-        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: ids.length ? this.imMessageInput(botId, bindingId, text, ids).message : text.trim(), inputFileIds: ids, workReference },
+        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: this.imMessageInput(botId, group, text, ids, quote).message,
+          inputFileIds: ids, workReference, replyToId: quote?.reply.id },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference)
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference, quote)
       return this.getTask(receipt.targetTaskId)
     })
   }
-  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = [], workReference?: BotWorkReference) {
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply) {
     ids = parseBotInputFileIds(ids)
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
     return this.transaction(() => {
       this.requireImGroup(botId, bindingId)
       return this.queueDesktopGroupMessage(
-        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference, quote
       )
     })
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference) {
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply) {
     const fingerprint = createHash("sha256")
       .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : []),
+        ...(quote ? [quote.threadId, quote.bindingVersion, quote.reply.id, quote.reply.ordinal, quote.reply.role, quote.reply.text] : []),
         ...(workReference ? [workReference.workId, workReference.threadId, workReference.parentThreadId, workReference.group?.version] : [])]))
       .digest("hex")
     const previous = this.rows(
@@ -13204,11 +13232,12 @@ export class BotStore {
       [id, taskId, callId, fingerprint, JSON.stringify(source)]
     )
     const message = direct ? text.trim() : `来自「${sender.name}」的交办：\n${text.trim()}`
-    const input = ids.length ? this.imMessageInput(sender.id, groupId, message, ids) : undefined
+    // Only the Bot turn receives the reference. The IM outbox below gets the authored body alone.
+    const input = ids.length || quote ? this.imMessageInput(sender.id, group, message, ids, quote) : undefined
     if (input?.files.some(({ file }) => file.size > BOT_IM_FILE_MAX_BYTES))
       throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发群。")
     const task = this.enqueue(
-      { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference },
+      { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference, replyToId: quote?.reply.id },
       sync ? { kind: "user", appGroupBindingId: groupId, groupReplySource: source }
         : { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
       sync ? undefined : source
@@ -13228,7 +13257,7 @@ export class BotStore {
       id
     ])
     this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff")
-    if (input) this.im.publishFiles(task, "desktop-input", input.files.map(({file}) => ({
+    if (input?.files.length) this.im.publishFiles(task, "desktop-input", input.files.map(({file}) => ({
       filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
     })))
     return receipt

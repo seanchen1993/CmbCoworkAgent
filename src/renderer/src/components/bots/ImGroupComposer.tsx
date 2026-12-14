@@ -1,6 +1,6 @@
 import { WorkReferenceChip } from "./BotWorkReference"
 import { useEffect, useRef, useState } from "react"
-import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Send, X } from "lucide-react"
+import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Reply, Send, X } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
@@ -8,6 +8,8 @@ import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuIte
 import { EMPTY_GROUP_DRAFT, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
+import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 
 const modeHints: Record<BotGroupPublicationMode, string> = {
   key_updates: "在 App 讨论，群里收重要进展",
@@ -29,6 +31,13 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
     return () => { mounted.current = false }
   }, [key])
   const reference = draft.workReference
+  const quote = draft.imReply
+  const reply = quote?.reply
+  const staleQuote = quote && (quote.bindingId !== conversation.id || quote.threadId !== conversation.threadId ||
+    (conversation.bindingVersion !== undefined && quote.bindingVersion !== conversation.bindingVersion))
+  useEffect(() => {
+    if (reply) input.current?.focus({ preventScroll: true })
+  }, [reply])
   useEffect(() => {
     if (reference) input.current?.focus({ preventScroll: true })
   }, [reference])
@@ -38,7 +47,7 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
   const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
   const offline = destination === "group" && !conversation.connected
   const busy = saving || draft.sending
-  const canSend = !busy && !offline && (!!draft.text.trim() || !!draft.attachments.length)
+  const canSend = !busy && !offline && !staleQuote && (!!draft.text.trim() || !!draft.attachments.length)
   async function send() {
     if (!canSend) return
     setError("")
@@ -75,6 +84,25 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
         useBotGroupDrafts.getState().edit(key, { workReference: undefined })
         input.current?.focus()
       }} />}
+      {quote && reply && (
+        <div className="bot-group-reply-draft">
+          <button type="button" className="bot-group-reply-preview" disabled={staleQuote}
+            aria-label="跳转到被回复的消息"
+            onClick={() => useChatSourceNavigation.getState().request({
+              threadId: quote.threadId, messageId: reply.id, ordinal: reply.ordinal
+            })}>
+            <Reply size={15} aria-hidden="true" />
+            <span>{staleQuote ? "原会话已变化，请取消引用后重新选择。" : cleanUserAttachmentContentForDisplay(reply.preview ?? reply.text)}</span>
+          </button>
+          <button type="button" className="bot-icon-button" aria-label="取消回复" title="取消回复" disabled={busy}
+            onClick={() => {
+              useBotGroupDrafts.getState().edit(key, { imReply: undefined })
+              input.current?.focus()
+            }}>
+            <X size={15} />
+          </button>
+        </div>
+      )}
       {draft.attachments.length > 0 && <div className="bot-im-compose-files">
         {draft.attachments.map((file, i) => <span key={file.botInputId} title={file.filename}>
           <FileText size={15}/><span>{file.filename}</span>

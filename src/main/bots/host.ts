@@ -611,15 +611,20 @@ export class LocalBotHost {
     this.requireRunning()
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
+  imMessageReply(botId: string, bindingId: string, messageId: string) {
+    this.requireRunning()
+    return this.store.imMessageReply(botId, bindingId, messageId)
+  }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
-    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[], workReference?: BotWorkReference) {
+    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[],
+    workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply) {
     this.requireRunning()
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference, quote)
     this.changed()
     this.wake()
   }

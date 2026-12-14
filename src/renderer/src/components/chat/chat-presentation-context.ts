@@ -14,6 +14,7 @@ type ChatWorkTopic = {
 
 /** Host-resolved Bot references. */
 export const ChatReplySourceContext = createContext<{
+  replyInComposer?(messageId: string): void
   resolve(messageId: string): Promise<BotMessageReply>
   quoteFor(message: Message): ChatQuotedReply | undefined
   workTopicFor?(messageId: string): ChatWorkTopic | undefined

@@ -1,4 +1,5 @@
 import { assertRemoteImEventV1, type RemoteImEventV1 } from "../im-gateway-contract"
+import type { BotImMessageReply } from "./message-reply"
 
 /** Persisted in the Bot control database. A channel grant identifies a request, not this scope. */
 export interface BotThreadContext {
@@ -256,7 +257,8 @@ export interface BotImClient {
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
   attachFiles?(botId: string, bindingId: string, count: number, chars: number): Promise<import("../file-attachment").FileAttachment[]>
-  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference): Promise<void>
+  messageReply?(botId: string, bindingId: string, messageId: string): Promise<BotImMessageReply>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference, quote?: BotImMessageReply): Promise<void>
   setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
   dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
   stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>

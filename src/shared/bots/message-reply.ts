@@ -45,6 +45,21 @@ export function isBotMessageReply(value: unknown): value is BotMessageReply {
   )
 }
 
+/** A local quote is pinned to the same conversation and grant that resolved it. */
+export interface BotImMessageReply {
+  bindingId: string
+  bindingVersion: number
+  threadId: string
+  reply: BotMessageReply
+}
+
+export function isBotImMessageReply(value: unknown): value is BotImMessageReply {
+  if (!value || typeof value !== "object") return false
+  const item = value as Partial<BotImMessageReply>
+  return isBotThreadMessageId(item.bindingId) && isBotThreadMessageId(item.threadId) &&
+    Number.isSafeInteger(item.bindingVersion) && item.bindingVersion! > 0 && isBotMessageReply(item.reply)
+}
+
 /** Keep browser and trailing skill transport in their original positions. */
 export function formatBotMessageReply(
   message: string, reply: BotMessageReply, surface: "bot" | "workbench" = "bot"

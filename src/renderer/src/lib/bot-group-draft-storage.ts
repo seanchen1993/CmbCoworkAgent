@@ -1,4 +1,5 @@
 import { botWorkReferenceSchema } from "../../../shared/bots/work-reference"
+import { isBotImMessageReply, type BotImMessageReply } from "../../../shared/bots/message-reply"
 import { z } from "zod"
 import {
   botDraftContentSchema,
@@ -9,9 +10,11 @@ import {
 
 const prefix = "cmb-bot-group-draft-v1:"
 const identifier = z.string().min(1).max(128)
+const imReply = z.custom<BotImMessageReply>(isBotImMessageReply).optional()
 const savedDraft = botDraftContentSchema.extend({
   version: z.literal(1),
   workReference: botWorkReferenceSchema.optional(),
+  imReply,
   targets: z.array(identifier).max(8).nullable(),
   replyTo: z
     .object({
@@ -41,6 +44,7 @@ const savedDraft = botDraftContentSchema.extend({
       targets: z.string().max(4096),
       inputFileIds: z.array(identifier).max(3).optional(),
       workReference: botWorkReferenceSchema.optional(),
+      imReply,
       referenceInParent: z.literal(true).optional(),
       imIntent: z.enum(["app", "sync", "group"]).optional(),
       inputImageIds: z.array(identifier).max(3).optional(),
@@ -65,7 +69,7 @@ export function saveGroupDraft(key: string, draft: SavedGroupDraft): string | nu
       !draft.attachments.length &&
       draft.targets === null &&
       !draft.request &&
-      !draft.workReference && !draft.replyTo
+      !draft.workReference && !draft.replyTo && !draft.imReply
   )
 }
 

@@ -531,6 +531,36 @@ describe("Bot group composer lifecycle", () => {
   })
 })
 
+it("keeps a quoted Bot message with its IM draft across restore and retries, without folding it into the public text", async () => {
+  const sendConversation = vi.fn().mockRejectedValueOnce(new Error("lost")).mockResolvedValue(undefined)
+  const client = { hostId: "local", im: { sendConversation } } as unknown as BotClient
+  const local = imDraftKey("local", "room", "app")
+  const sync = imDraftKey("local", "room", "sync")
+  const imReply = { bindingId: "room", bindingVersion: 2, threadId: "parent",
+    reply: { id: "assistant:1", role: "assistant" as const, ordinal: 0, text: "私下讨论的内容" } }
+  const workReference = { botId: "bot", workId: "work", title: "核对", threadId: "task",
+    parentThreadId: "parent", group: { id: "room", version: 2 } }
+  const { edit, restore } = useBotGroupDrafts.getState()
+  const current = () => useBotGroupDrafts.getState().drafts[local]
+  edit(local, { imReply })
+  useBotGroupDrafts.setState({ drafts: {} })
+  restore(local)
+  restore(sync)
+  expect(current().imReply).toEqual(imReply)
+  expect(useBotGroupDrafts.getState().drafts[sync].imReply).toBeUndefined()
+  edit(local, { workReference, text: "查一下进度" })
+  await sendImGroupDraft(client, "bot", "room", "app", true)
+  expect(sendConversation).toHaveBeenCalledWith("bot", "room", expect.any(String), "查一下进度", "group",
+    undefined, workReference, imReply)
+  useBotGroupDrafts.setState({ drafts: {} })
+  restore(local)
+  expect(current().imReply).toEqual(imReply)
+  await sendImGroupDraft(client, "bot", "room", "app")
+  expect(sendConversation.mock.calls[1]).toEqual(sendConversation.mock.calls[0])
+  expect(current().imReply).toBeUndefined()
+  expect(current().text).toBe("")
+})
+
 it("pins a quoted follow-up to the original group task across retries and clears it after success", async () => {
   const sendConversation = vi.fn().mockRejectedValueOnce(new Error("lost")).mockResolvedValue(undefined)
   const send = vi.fn()

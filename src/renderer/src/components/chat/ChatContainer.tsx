@@ -5833,12 +5833,13 @@ export function ChatContainer({
     useChatSourceNavigation.getState().clear()
     jumpToBotReply({ id: historySourceTarget.messageId, ordinal: historySourceTarget.ordinal })
   }, [historySourceTarget, threadId, historyLoading, scrollParent, jumpToBotReply])
+  const replyInComposer = !historyOnly && allowUserInputInReadOnly ? replySource?.replyInComposer : undefined
   const botReplyActions = useMemo(
     () =>
       surface !== "bot" || !replySource
         ? null
         : {
-            canReply: !readOnly && !composerReadOnly,
+            canReply: Boolean(replyInComposer) || (!readOnly && !composerReadOnly),
             editReady: replySource.editReady,
             quoteFor: replySource.quoteFor,
             workTopicFor: replySource.workTopicFor,
@@ -5848,6 +5849,7 @@ export function ChatContainer({
             },
             jump: jumpToBotReply,
             reply: (messageId: string) => {
+              if (replyInComposer) return replyInComposer(messageId)
               if (readOnly || managedTurnRef.current?.composerReadOnlyReason) return
               const selection = ++replySelection.current
               void replySource
@@ -5868,7 +5870,7 @@ export function ChatContainer({
                 })
             }
           },
-    [surface, replySource, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
+    [surface, replySource, replyInComposer, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
   )
   const handleScrollToQuestion = useCallback((): void => {
     cancelWidthAnchorRef.current?.(true)
