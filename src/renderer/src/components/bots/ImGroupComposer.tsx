@@ -38,7 +38,10 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
   useEffect(() => {
     if (reply) input.current?.focus({ preventScroll: true })
   }, [reply])
+  const previousReference = useRef(reference)
   useEffect(() => {
+    if (previousReference.current && previousReference.current.workId !== reference?.workId) setDirectOnce(false)
+    previousReference.current = reference
     if (reference) input.current?.focus({ preventScroll: true })
   }, [reference])
   const mode = intent !== "group" && configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
@@ -73,14 +76,21 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
       const added = await client.im.attachFiles(conversation.botId, conversation.id,
         MAX_ATTACHMENT_PICKER_FILES - draft.attachments.length,
         Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - draft.attachments.reduce((sum, file) => sum + file.content.length, 0)))
-      if (added.length && mounted.current) useBotGroupDrafts.getState().edit(key, { attachments: [...draft.attachments, ...added] })
+      if (added.length && mounted.current) {
+        const drafts = useBotGroupDrafts.getState()
+        if (drafts.drafts[key]?.workReference !== reference) {
+          setError("引用已变化，请在目标任务中重新添加文件。")
+          return
+        }
+        drafts.edit(key, { attachments: [...draft.attachments, ...added] })
+      }
     } catch (e) { if (mounted.current) setError(botErrorMessage(e, "文件添加失败，请重试。")) }
     finally { if (mounted.current) { setSaving(false); input.current?.focus() } }
   }
   return (
     <form className="bot-group-composer bot-im-compose" aria-label={label}
       onSubmit={event => { event.preventDefault(); void send() }}>
-      {reference && <WorkReferenceChip reference={reference} disabled={busy} onClear={() => {
+      {reference && <WorkReferenceChip reference={reference} disabled={busy || !!retryIntent} onClear={() => {
         useBotGroupDrafts.getState().edit(key, { workReference: undefined })
         input.current?.focus()
       }} />}

@@ -13,7 +13,7 @@ import { create } from "zustand"
 import type { BotClient, BotGroup, SendBotGroupMessageInput } from "../../../shared/bots/contracts"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
-import { loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts } from "./bot-group-draft-storage"
+import { loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts, switchGroupReference } from "./bot-group-draft-storage"
 import { parseGroupMessage } from "../../../shared/bots/validation"
 
 interface GroupDraft {
@@ -100,7 +100,19 @@ export const useBotGroupDrafts = create<{
     }),
   edit: (key, patch) =>
     set((state) => {
-      const previous = state.drafts[key] ?? EMPTY_GROUP_DRAFT
+      let previous = state.drafts[key] ?? EMPTY_GROUP_DRAFT
+      if ("workReference" in patch) {
+        if (previous.sending || hasUnchangedGroupRequest(previous)) return state
+        if (patch.workReference) {
+          const switched = switchGroupReference(key, previous, patch.workReference)
+          if (!switched.draft) return { drafts: { ...state.drafts, [key]: { ...previous, storageError: switched.error } } }
+          const next = switched.draft
+          previous = {
+            ...EMPTY_GROUP_DRAFT, ...next, revision: previous.revision, mentions: next.mentions ?? [],
+            replyTo: next.replyTo ? { ...next.replyTo, authorBotId: next.replyTo.authorBotId ?? null } : null
+          }
+        }
+      }
       const text = patch.text ?? previous.text
       const mentions = validGroupMentions(
         text,

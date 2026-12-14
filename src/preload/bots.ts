@@ -152,6 +152,8 @@ export const localBotsApi: BotClient = {
   },
   works: {
     eligibleForGroupImport: (botId, ids) => ipcRenderer.invoke("bots:work:eligible-for-group-import", LOCAL_BOT_HOST_ID, botId, ids),
+    activityPage: (botId, groupId, cursor) =>
+      ipcRenderer.invoke("bots:work:activity-page", LOCAL_BOT_HOST_ID, botId, groupId, cursor),
     recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
     pendingQuestions: (botId, groupId, workId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId, workId),
     answerQuestion: (botId, taskId, response, groupId) =>

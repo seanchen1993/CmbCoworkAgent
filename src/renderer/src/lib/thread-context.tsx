@@ -1065,7 +1065,9 @@ export interface ThreadActions {
   ) => void
   setDraftInput: (input: string, cursor?: PromptHistoryCursor) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
-  setDraftBotWorkReference: (reference: BotWorkReference | null) => void
+  setDraftBotWorkReference: (reference: BotWorkReference | null, contents?: Pick<ThreadState,
+    "draftInput" | "draftAttachments" | "draftBotReplyTo" | "draftBotMentions" | "draftMentionedWorkspaceFiles" |
+    "draftSkill" | "draftBuiltinBrowser">) => void
   setDraftBotReplyTo: (reply: BotMessageReply | null) => void
   setDraftAttachments: (update: DraftFilesUpdate<FileAttachment>) => void
   setDraftMentionedWorkspaceFiles: (update: DraftFilesUpdate<MentionedWorkspaceFile>) => void
@@ -6305,8 +6307,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           const selected = parseBotMessageMentions(input, mentions)
           updateThreadState(threadId, () => ({ draftInput: input, draftPromptHistoryCursor: undefined, draftBotMentions: selected }))
         },
-        setDraftBotWorkReference: (draftBotWorkReference) => {
-          updateThreadState(threadId, () => ({ draftBotWorkReference }))
+        setDraftBotWorkReference: (draftBotWorkReference, contents) => {
+          // Listeners persist synchronously. Never publish a new target with the previous payload.
+          updateThreadState(threadId, () => ({ draftBotWorkReference, ...(contents && {
+            ...contents, draftPromptHistoryCursor: undefined
+          }) }))
         },
         setDraftBotReplyTo: (draftBotReplyTo) => {
           updateThreadState(threadId, () => ({ draftBotReplyTo }))

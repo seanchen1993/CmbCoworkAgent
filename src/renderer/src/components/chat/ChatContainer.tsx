@@ -3166,6 +3166,7 @@ export function ChatContainer({
     ) => {
       if (managedAttachmentPendingRef.current || attachmentLoading) return
       const originalDraft = replacement ? threadContext.getThreadState(threadId) : undefined
+      const originalTopic = managedTurnRef.current?.workReference
       const originalAttachments = originalDraft?.draftAttachments ?? attachmentsRef.current
       if (replacement && !originalAttachments.includes(replacement)) return
       const existingAttachments = replacement
@@ -3188,6 +3189,10 @@ export function ChatContainer({
       try {
         const files = await collect(replacement ? 1 : maxFiles, Math.max(0, maxChars))
         if (!chatViewMountedRef.current) return
+        if (originalTopic !== managedTurnRef.current?.workReference) {
+          if (files.length) setError("引用已变化，请在目标任务中重新添加文件。")
+          return
+        }
         if (replacement && (currentThreadIdRef.current !== threadId ||
           !managedTurnRef.current?.attachFiles || managedTurnRef.current.composerReadOnlyReason)) return
         if (normalizeWorkspacePathKey(workspacePathRef.current) !== originalWorkspace) {
@@ -10020,8 +10025,17 @@ export function ChatContainer({
       const skillParsed = parseSkillUseBlock(original)
       // Bot sends keep the selected skill in their Host-verified origin instead
       // of the visible body. Ordinary chats retain their existing marker path.
-      if (surface === "bot" && replySource?.workTopicFor)
-        threadContext.getThreadActions(threadId).setDraftBotWorkReference(replySource.workTopicFor(message.id)?.reference ?? null)
+      if (surface === "bot" && replySource?.workTopicFor) {
+        const ref = replySource.workTopicFor(message.id)?.reference ?? null
+        const draft = threadContext.getThreadState(threadId)
+        if (draft.draftBotWorkReference?.workId !== ref?.workId &&
+            (draft.draftInput || draft.draftAttachments.length || draft.draftMentionedWorkspaceFiles.length ||
+             draft.draftBotReplyTo || draft.draftSkill || draft.draftBuiltinBrowser)) {
+          toast.info("切换任务前，请先处理当前草稿。")
+          return
+        }
+        threadContext.getThreadActions(threadId).setDraftBotWorkReference(ref)
+      }
       const originSkill = replySource?.skillFor?.(message.id) ?? (surface === "default" ? message.botHistoryInputOrigin?.explicitSkill : undefined)
       if (surface === "default" && message.botHistoryInputOrigin?.replyTo) setDraftBotReplyTo(null)
       const bodyAfterSkill = skillParsed ? skillParsed.rest : original

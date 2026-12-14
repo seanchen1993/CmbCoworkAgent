@@ -688,6 +688,7 @@ export function BotImConversationDetails({
                 <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}
                   description={connectionSummary} aria-haspopup="dialog" onClick={onManage} />
               </BotDetailCard>
+              {recentActivity}
               <BotWorkPanel
                 key={conversation.id}
                 client={client}
@@ -716,7 +717,6 @@ export function BotImConversationDetails({
                   (item) => item.audienceKey === `im:${conversation.groupScopeId ?? conversation.id}`
                 )}
               />
-              {recentActivity}
             </div>
           )}
         </TabsContent>

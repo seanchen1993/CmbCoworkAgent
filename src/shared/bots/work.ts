@@ -497,6 +497,7 @@ export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
 
 export interface BotWorkClient {
+  activityPage?(botId: string, groupId?: string, cursor?: string): Promise<BotWorkPage>
   recentForGroupImport?(botId: string): Promise<string[]>
   eligibleForGroupImport?(botId: string, workIds: string[]): Promise<string[]>
   pendingQuestions?(botId: string, groupId?: string, workId?: string): Promise<BotWorkInteraction[]>

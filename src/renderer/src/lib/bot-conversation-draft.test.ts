@@ -24,10 +24,11 @@ import {
   loadBotConversationDraft,
   preserveUnlinkComposerDraft,
   restoreBotConversationDraft,
+  referenceBotConversationDraft,
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "./bot-conversation-draft"
-import { botThreadDraftKey } from "./bot-draft-storage"
+import { botThreadDraftKey, clearBotWorkDrafts } from "./bot-draft-storage"
 import { imageComposerSource } from "./image-outbox"
 import { parseFileBytes } from "../../../main/file-parser"
 import { findEnabledSkillSelection } from "./skill-ids"
@@ -72,7 +73,8 @@ const fixture = () => {
   }
   const actions = {
     setDraftBotInput: (draftInput: string, draftBotMentions: BotMessageMention[]) => publish({ draftInput, draftBotMentions }),
-    setDraftBotWorkReference: (draftBotWorkReference: BotWorkReference | null) => publish({ draftBotWorkReference }),
+    setDraftBotWorkReference: (draftBotWorkReference: BotWorkReference | null, contents?: Partial<typeof state>) =>
+      publish({ ...contents, draftBotWorkReference }),
     setDraftBotReplyTo: (draftBotReplyTo: BotMessageReply | null) => publish({ draftBotReplyTo }),
     setDraftInput: (draftInput: string) => publish({ draftInput }),
     setDraftAttachments: (draftAttachments: FileAttachment[]) => publish({ draftAttachments }),
@@ -894,4 +896,46 @@ it("keeps a task selection across navigation and removes only the selection on c
   const restored = loadBotConversationDraft("local", "b")
   expect(restored.draft?.workReference).toBeUndefined()
   expect(restored.draft?.text).toBe("检查遗漏")
+})
+
+it("parks text, files, mentions and skill atomically when switching quoted work in the parent", () => {
+  const a = { botId: "b", workId: "a", parentThreadId: "parent", threadId: "ta", title: "同名任务" }
+  const b = { ...a, workId: "b", threadId: "tb" }
+  const first = fixture()
+  const leave = bindBotConversationDraft(first.context, "local", "b", "parent", vi.fn())
+  const mentions = [{ start: 0, end: 2, botId: "other", label: "乙" }]
+  first.actions.setDraftBotInput("@乙 继续核对", mentions)
+  first.actions.setDraftAttachments([file])
+  first.actions.setDraftSkill(skill)
+  expect(referenceBotConversationDraft(first.context, "local", a)).toBeNull()
+  expect(first.state().draftSkill).toBe(skill)
+  const changes: unknown[] = []
+  first.listeners.add(() => changes.push(first.state()))
+  expect(referenceBotConversationDraft(first.context, "local", b)).toBeNull()
+  expect(changes).toHaveLength(1)
+  expect(first.state()).toMatchObject({ draftBotWorkReference: b, draftInput: "", draftAttachments: [],
+    draftSkill: null, draftBotMentions: undefined, draftBotReplyTo: null, draftMentionedWorkspaceFiles: [] })
+  first.actions.setDraftInput("B 的补充")
+  leave()
+  const cold = fixture()
+  expect(referenceBotConversationDraft(cold.context, "local", { ...a, title: "改名后" })).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "@乙 继续核对", draftBotMentions: mentions, draftAttachments: [file],
+    draftSkill: { ...skillIdentity, restored: true }, draftBotWorkReference: { title: "改名后" } })
+  expect(referenceBotConversationDraft(cold.context, "local", b)).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "B 的补充", draftAttachments: [], draftSkill: null })
+  clearBotWorkDrafts("local", "b", a.workId)
+  expect(referenceBotConversationDraft(cold.context, "local", a)).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "", draftAttachments: [] })
+  expect(referenceBotConversationDraft(cold.context, "local", b)).toBeNull()
+  expect(cold.state().draftInput).toBe("B 的补充")
+})
+
+it("does not clear the editor if parking a reference fails", () => {
+  const current = fixture()
+  const a = { botId: "b", workId: "a", parentThreadId: "parent", threadId: "ta", title: "任务 A" }
+  current.actions.setDraftInput("不能丢失")
+  expect(referenceBotConversationDraft(current.context, "local", a)).toBeNull()
+  vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw new Error("quota") })
+  expect(referenceBotConversationDraft(current.context, "local", { ...a, workId: "b" })).toContain("草稿")
+  expect(current.state()).toMatchObject({ draftInput: "不能丢失", draftBotWorkReference: a })
 })

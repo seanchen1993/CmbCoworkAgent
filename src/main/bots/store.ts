@@ -2965,6 +2965,43 @@ export class BotStore {
       Buffer.from(JSON.stringify([botId, query, audience ?? null, lastOrdinal])).toString("base64url") }
   }
 
+  // Activity order differs from directory creation order. Select just the keys
+  // in this audience before projecting any execution or result metadata.
+  workActivityPage(botId: string, audience: string, cursor?: string): BotWorkPage {
+    const size = 15
+    let time = Number.MAX_SAFE_INTEGER, ordinal = Number.MAX_SAFE_INTEGER
+    if (cursor !== undefined) {
+      try {
+        const key = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))
+        if (!Array.isArray(key) || key.length !== 4 || key[0] !== botId || key[1] !== audience ||
+            !Number.isSafeInteger(key[2]) || !Number.isSafeInteger(key[3]) || key[3] < 1) throw Error()
+        time = key[2]
+        ordinal = key[3]
+      } catch {
+        throw new BotError("INVALID_INPUT", "最近活动游标无效")
+      }
+    }
+    const rows = this.rows(
+      `SELECT w.id,w.ordinal,COALESCE(w.closed_at,
+          MAX(a.updated_at,COALESCE(json_extract(w.last_check_json,'$.checkedAt'),0))) AS activity_at
+       FROM bot_work_items w JOIN bot_activity a ON a.kind='work' AND a.id=w.id
+       WHERE w.bot_id=? AND w.audience_key=? AND w.detached=0 AND w.space_id IS NULL
+         AND (activity_at,w.ordinal)<(?,?)
+       ORDER BY activity_at DESC,w.ordinal DESC LIMIT ?`,
+      [botId, audience, time, ordinal, size + 1]
+    )
+    const ids = rows.slice(0, size).map(row => String(row.id))
+    const summaries = new Map(this.workSummaries(botId, ids).map(work => [work.id, work]))
+    const last = rows[size - 1]
+    return {
+      items: ids.map(id => summaries.get(id)!),
+      priority: [],
+      nextCursor: rows.length > size
+        ? Buffer.from(JSON.stringify([botId, audience, last.activity_at, last.ordinal])).toString("base64url")
+        : null
+    }
+  }
+
   recentWorksForModel(botId: string, audience: string) {
     const { items, priority, lastOrdinal } = this.workDirectoryRows(botId, audience, "", Number.MAX_SAFE_INTEGER, 8, "model", true)
     return { items, priority, hasMore: lastOrdinal !== null }

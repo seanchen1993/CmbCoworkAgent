@@ -561,6 +561,41 @@ it("keeps a quoted Bot message with its IM draft across restore and retries, wit
   expect(current().text).toBe("")
 })
 
+it("keeps unsent text and attachments with the quoted task, room, binding version and publication mode", async () => {
+  const local = imDraftKey("local", "room", "app")
+  const a = { botId: "bot", workId: "a", threadId: "ta", title: "同名任务", parentThreadId: "p",
+    group: { id: "room", version: 1 } }
+  const b = { ...a, workId: "b", threadId: "tb" }
+  const file = { filename: "A.csv", filePath: "/group/A.csv", mimeType: "text/csv",
+    size: 1, content: "a", truncated: false, botInputId: "input-00000000-0000-4000-8000-000000000001" }
+  const { edit, restore } = useBotGroupDrafts.getState()
+  const current = () => useBotGroupDrafts.getState().drafts[local]
+  edit(local, { text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: a })
+  expect(current()).toMatchObject({ workReference: a, text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: b })
+  expect(current()).toMatchObject({ workReference: b, text: "", attachments: [] })
+  edit(local, { text: "B 的要求" })
+  useBotGroupDrafts.setState({ drafts: {} })
+  restore(local)
+  expect(current()).toMatchObject({ workReference: b, text: "B 的要求", attachments: [] })
+  const sync = imDraftKey("local", "room", "sync")
+  edit(sync, { workReference: a })
+  expect(useBotGroupDrafts.getState().drafts[sync]).toMatchObject({ text: "", attachments: [] })
+  edit(local, { workReference: { ...a, group: { id: "room", version: 2 } } })
+  expect(current()).toMatchObject({ text: "", attachments: [] })
+  edit(local, { workReference: a })
+  expect(current()).toMatchObject({ workReference: a, text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: b })
+  const sendConversation = vi.fn().mockResolvedValue(undefined)
+  await sendImGroupDraft({ hostId: "local", im: { sendConversation } } as unknown as BotClient, "bot", "room", "app")
+  expect(sendConversation).toHaveBeenCalledWith("bot", "room", expect.any(String), "B 的要求", "app", undefined, b)
+  edit(local, { workReference: a })
+  expect(current()).toMatchObject({ workReference: a, text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: b })
+  expect(current()).toMatchObject({ workReference: b, text: "", attachments: [] })
+})
+
 it("pins a quoted follow-up to the original group task across retries and clears it after success", async () => {
   const sendConversation = vi.fn().mockRejectedValueOnce(new Error("lost")).mockResolvedValue(undefined)
   const send = vi.fn()
@@ -572,6 +607,7 @@ it("pins a quoted follow-up to the original group task across retries and clears
   await sendImGroupDraft(client, "bot", "room", "sync")
   useBotGroupDrafts.setState({ drafts: {} })
   useBotGroupDrafts.getState().restore(local)
+  useBotGroupDrafts.getState().edit(local, { workReference: { ...workReference, workId: "another" } })
   expect(useBotGroupDrafts.getState().drafts[local].workReference).toEqual(workReference)
   await sendImGroupDraft(client, "bot", "room", "sync")
   expect(sendConversation.mock.calls[0]).toEqual(["bot", "room", expect.any(String), "继续", "sync", undefined, workReference])

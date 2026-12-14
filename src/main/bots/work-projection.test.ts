@@ -54,6 +54,28 @@ function addPrivateHistory(f: ReturnType<typeof fixture>, count: number) {
 }
 
 describe("work activity projection query boundaries", () => {
+  it("pages by activity and ordinal across the directory boundary and keeps cursors scoped", () => {
+    const { db, store, owner, other, works } = fixture()
+    const ids = works.map(({ work }) => work.id)
+    db.run("UPDATE bot_activity SET updated_at=2000 WHERE kind='work'")
+    db.run("UPDATE bot_activity SET updated_at=5000 WHERE kind='work' AND id=?", [ids[0]])
+    db.run("UPDATE bot_work_items SET audience_key='im:other' WHERE id=?", [ids[1]])
+    db.run("UPDATE bot_work_items SET detached=1 WHERE id=?", [ids[2]])
+    db.run("UPDATE bot_work_items SET closed_at=4000 WHERE id=?", [ids[3]])
+    db.run("UPDATE bot_work_items SET last_check_json=? WHERE id=?", [JSON.stringify({ checkedAt: 3000 }), ids[4]])
+    const page = (cursor?: string) => store.workActivityPage(owner.id, "desktop", cursor)
+    const first = page()
+    const second = page(first.nextCursor!)
+    const third = page(second.nextCursor!)
+    expect(first.items).toHaveLength(15)
+    expect([...first.items, ...second.items, ...third.items].map(row => row.id))
+      .toEqual([ids[0], ids[3], ids[4], ...ids.slice(5).reverse()])
+    expect(third.nextCursor).toBeNull()
+    expect(() => store.workActivityPage(other.id, "desktop", first.nextCursor!)).toThrow("游标无效")
+    expect(() => store.workActivityPage(owner.id, "im:other", first.nextCursor!)).toThrow("游标无效")
+    expect(() => page("broken")).toThrow("游标无效")
+  })
+
   it("suggests the three most recently dispatched private works, including stopped runs but excluding drafts and other scopes", () => {
     const { db, store, owner, other, works } = fixture()
     const create = (operationId: string, botId = owner.id) =>

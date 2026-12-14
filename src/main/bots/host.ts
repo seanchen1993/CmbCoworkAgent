@@ -1606,6 +1606,10 @@ export class LocalBotHost {
     }
     return result.slice(0, GROUP_IMPORT_RECENT_WORK.limit)
   }
+  workActivityPage(botId: string, groupId?: string, cursor?: string) {
+    const { audience } = this.featureScope(botId, groupId)
+    return this.withWorkExecution(this.store.workActivityPage(botId, audience, cursor))
+  }
   listWorks(botId: string, cursor?: string, query?: string) {
     this.getBot(botId)
     return this.withWorkExecution(

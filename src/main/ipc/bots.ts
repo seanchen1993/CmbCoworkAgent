@@ -682,6 +682,11 @@ export function registerBotHandlers(
       )
     }
   )
+  ipcMain.handle("bots:work:activity-page", (event, hostId, botId, groupId, cursor) =>
+    desktopHost(event, hostId).workActivityPage(
+      botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId), historyCursor(cursor)
+    )
+  )
   ipcMain.handle("bots:work:recent-for-group-import", (event, hostId, botId) =>
     desktopHost(event, hostId).recentWorksForGroupImport(botIdentifier(botId))
   )
