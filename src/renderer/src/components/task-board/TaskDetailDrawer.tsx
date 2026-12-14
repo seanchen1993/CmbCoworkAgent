@@ -1,4 +1,5 @@
 import * as DialogPrimitive from "@radix-ui/react-dialog"
+import { useRef } from "react"
 import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "@/components/ui/dialog"
@@ -26,20 +27,37 @@ export function TaskDetailDrawer({
   onChanged(): void
   onOpenWorkThread: OpenWorkThread
 }) {
+  const pendingSave = useRef<Promise<boolean> | null>(null)
+  const close = async () => {
+    // Closing controls keep focus until we can await the save triggered by blur.
+    const field = document.activeElement
+    if (field instanceof HTMLTextAreaElement && field.dataset.taskField) field.blur()
+    if (!pendingSave.current || (await pendingSave.current)) onClose()
+  }
   const closeButton = (
     <DialogPrimitive.Close asChild>
-      <Button size="icon" variant="ghost" className="size-7 rounded-lg" aria-label="关闭任务详情">
+      <Button
+        size="icon"
+        variant="ghost"
+        className="size-7 rounded-lg"
+        aria-label="关闭任务详情"
+        onMouseDown={event => event.preventDefault()}
+      >
         <X className="size-4" />
       </Button>
     </DialogPrimitive.Close>
   )
   return (
-    <Dialog open onOpenChange={open => { if (!open) onClose() }}>
+    <Dialog open onOpenChange={open => { if (!open) void close() }}>
       <DialogPortal>
-        <DialogOverlay />
+        <DialogOverlay onMouseDown={event => event.preventDefault()} />
         <DialogPrimitive.Content
           data-cmb-modal-dialog="true"
-          className="fixed inset-y-0 right-0 z-50 flex w-full max-w-lg flex-col border-l border-border bg-background shadow-xl outline-none [-webkit-app-region:no-drag] motion-safe:animate-in motion-safe:slide-in-from-right motion-safe:duration-200"
+          data-bot-settings
+          onEscapeKeyDown={event => {
+            if (event.target instanceof HTMLTextAreaElement && event.target.dataset.taskField) event.preventDefault()
+          }}
+          className="fixed inset-y-0 right-0 z-50 flex w-full max-w-lg flex-col border-l border-border bg-background shadow-xl outline-none [--muted:var(--bot-hover)] [-webkit-app-region:no-drag] motion-safe:animate-in motion-safe:slide-in-from-right motion-safe:duration-200"
         >
           <DialogDescription className="sr-only">查看和处理任务</DialogDescription>
           {error && (
@@ -58,6 +76,12 @@ export function TaskDetailDrawer({
               initialTab={initialTab}
               inDialog
               closeButton={closeButton}
+              onMetaSave={saving => {
+                pendingSave.current = saving
+                void saving.finally(() => {
+                  pendingSave.current = null
+                })
+              }}
               onChanged={onChanged}
               onDeleted={onClose}
               onOpenWorkThread={onOpenWorkThread}

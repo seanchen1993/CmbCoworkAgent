@@ -1,3 +1,4 @@
+import "../bots/bots.css"
 import { useId, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -45,26 +46,42 @@ export function TaskCreateDialog({ projectId, bots, onClose, onCreate }: {
   }
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
-      <DialogContent>
+      <DialogContent data-bot-settings className="p-5 sm:rounded-2xl">
         <DialogHeader><DialogTitle>新建任务</DialogTitle></DialogHeader>
         <form className="grid gap-4" onSubmit={event => void submit(event)}>
           <div className="grid gap-2">
             <label className="text-sm font-medium" htmlFor={`${id}-title`}>任务标题</label>
-            <Input id={`${id}-title`} value={title} onChange={event => setTitle(event.target.value)} disabled={busy} maxLength={160} />
+            <Input
+              className="rounded-xl bg-[var(--bot-elevated)] shadow-none"
+              id={`${id}-title`}
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              disabled={busy}
+              maxLength={160}
+            />
           </div>
           <div className="grid gap-2">
-            <label className="text-sm font-medium" htmlFor={`${id}-goal`}>目标说明</label>
-            <textarea className="min-h-20 w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50" id={`${id}-goal`} value={goal} onChange={event => setGoal(event.target.value)} disabled={busy} rows={4} maxLength={30000} />
+            <label className="text-sm font-medium" htmlFor={`${id}-goal`}>任务要求</label>
+            <textarea
+              className="min-h-20 w-full resize-y rounded-xl border border-input bg-[var(--bot-elevated)] px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+              id={`${id}-goal`}
+              value={goal}
+              onChange={(event) => setGoal(event.target.value)}
+              disabled={busy}
+              rows={4}
+              maxLength={30000}
+            />
           </div>
           {!projectId && <div className="grid gap-2">
             <label className="text-sm font-medium" htmlFor={`${id}-bot`}>负责 Bot</label>
-            <BotPicker id={`${id}-bot`} bots={bots} value={botId} onChange={setBotId} disabled={busy} />
+            <BotPicker id={`${id}-bot`} bots={bots} value={botId} onChange={setBotId} disabled={busy}
+              triggerClassName="rounded-xl bg-[var(--bot-elevated)] shadow-none" />
             {!bots.some(bot => !bot.archived && !bot.deleting) && <p className="text-xs text-muted-foreground">请先创建一个 Bot。</p>}
           </div>}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose} disabled={busy}>取消</Button>
-            <Button type="submit" disabled={busy}>{busy ? "正在创建…" : "创建任务"}</Button>
+            <Button type="button" variant="outline" className="rounded-lg" onClick={onClose} disabled={busy}>取消</Button>
+            <Button type="submit" className="rounded-lg" disabled={busy}>{busy ? "正在创建…" : "创建任务"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

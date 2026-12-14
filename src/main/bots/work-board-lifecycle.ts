@@ -138,7 +138,7 @@ export class BotWorkBoardLifecycle {
         throw new BotError("CONFLICT", "任务已取消，无法发送评论")
       if (work.featureSlug) return
       if (status === "todo")
-        throw new BotError("CONFLICT", "请先启动任务，或直接编辑目标说明")
+        throw new BotError("CONFLICT", "请先启动任务，或直接编辑任务要求")
       if (status === "done")
         throw new BotError("CONFLICT", "请先重新打开任务")
       if (status === "blocked" && work.blockedInfo?.kind === "browser")
@@ -170,7 +170,7 @@ export class BotWorkBoardLifecycle {
       if (work.featureSlug && meta.title !== undefined)
         throw new BotError("CONFLICT", "特性名称由项目模式管理")
       if (work.boardStatus !== "todo" && !(work.featureSlug && work.boardStatus === "in_progress") && meta.goal !== undefined)
-        throw new BotError("CONFLICT", "任务已启动，请通过新消息补充目标说明")
+        throw new BotError("CONFLICT", "任务已启动，请通过新消息补充任务要求")
       this.store.updateBoardMetadata(work, meta)
     })
   }

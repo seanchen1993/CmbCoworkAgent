@@ -10,7 +10,6 @@ import {
   GitCommitHorizontal,
   MessageSquare,
   MoreHorizontal,
-  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
@@ -22,7 +21,6 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
@@ -118,6 +116,8 @@ function TaskMarkdownBlock({
   )
 }
 
+type TaskTextField = "title" | "goal"
+
 export interface TaskDetailContentProps {
   client: BotClient
   work: BotBoardWorkItem
@@ -126,6 +126,7 @@ export interface TaskDetailContentProps {
   inDialog?: boolean
   closeButton?: ReactNode
   onOpenWorkThread: OpenWorkThread
+  onMetaSave?(saving: Promise<boolean>): void
   onChanged(): void
   onResolved?(): void
   onDeleted?(): void
@@ -133,20 +134,23 @@ export interface TaskDetailContentProps {
 
 export function TaskDetailContent({
   client,
-  work,
+  work: currentWork,
   projectName,
   initialTab = "overview",
   inDialog = false,
   closeButton,
   onOpenWorkThread,
+  onMetaSave,
   onChanged,
   onResolved,
   onDeleted
 }: TaskDetailContentProps) {
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
   const [goalExpanded, setGoalExpanded] = useState(false)
-  const [titleDraft, setTitleDraft] = useState<string | null>(null)
-  const [goalDraft, setGoalDraft] = useState<string | null>(null)
+  const [drafts, setDrafts] = useState<Partial<Record<TaskTextField, string>>>({})
+  const [savedWork, setSavedWork] = useState<BotBoardWorkItem>()
+  // Use the returned version immediately when switching fields before the board refreshes.
+  const work = savedWork && savedWork.version > currentWork.version ? savedWork : currentWork
   const [menuOpen, setMenuOpen] = useState(false)
   const [featureStartMenuOpen, setFeatureStartMenuOpen] = useState(false)
   const [selectedFeatureThreadId, setSelectedFeatureThreadId] = useState<string | null>(null)
@@ -167,7 +171,7 @@ export function TaskDetailContent({
   const status = work.boardStatus
   const isFeatureCard = isFeatureBoardWork(work)
   const canEditGoal = status === "todo" || (isFeatureCard && status === "in_progress")
-  const goalLabel = isFeatureCard ? "跟进要求" : "任务要求"
+  const canEditTitle = !isFeatureCard && status !== "cancelled"
   const { value: projectConfig } = useProjectBotConfig(client, work.projectId ?? undefined)
   const spaceImConfigured = Boolean(
     work.projectId && projectConfig?.imChannels?.some(channel => channel.syncEnabled && channel.state === "active")
@@ -296,14 +300,16 @@ export function TaskDetailContent({
   if (pendingBizRetry) handledNotificationIds.add(pendingBizRetry.notificationId)
 
   const run = async (action: () => Promise<unknown>, done?: () => void) => {
-    if (busy) return
+    if (busy) return false
     setBusy(true)
     setError("")
     try {
       await action()
       done?.()
+      return true
     } catch (cause) {
       setError(botErrorMessage(cause, "操作未完成，请重试。"))
+      return false
     } finally {
       onChanged()
       setBusy(false)
@@ -423,12 +429,60 @@ export function TaskDetailContent({
     requestAnimationFrame(() => commentInput.current?.focus())
   }
 
-  const renderTitleHeading = (className: string) =>
-    inDialog ? (
-      <DialogTitle className={className}>{work.title}</DialogTitle>
-    ) : (
-      <h2 className={cn("font-semibold tracking-tight", className)}>{work.title}</h2>
+  const saveField = (field: TaskTextField, value: string) => {
+    if (!board || busy || drafts[field] === undefined) return
+    const text = value.trim()
+    const clear = () => setDrafts(previous => ({ ...previous, [field]: undefined }))
+    if (!text || value === work[field] || text === work[field]) {
+      setError("")
+      clear()
+      return
+    }
+    const saving = run(async () => {
+      const updated = await board.updateMeta({ ...boardOperation(work), meta: { [field]: text } })
+      setSavedWork(updated)
+    }, clear)
+    onMetaSave?.(saving)
+  }
+
+  const renderField = (field: TaskTextField) => {
+    const title = field === "title"
+    return (
+      <textarea
+        data-task-field={field}
+        aria-label={title ? "任务标题" : "任务要求"}
+        rows={1}
+        maxLength={title ? 160 : 30000}
+        readOnly={busy}
+        className={cn(
+          "-mx-2 block w-[calc(100%+1rem)] resize-none rounded-lg bg-transparent px-2 py-1 outline-none [field-sizing:content] hover:bg-muted/50 focus:bg-background focus:ring-1 focus:ring-ring/40",
+          title
+            ? "-mt-1 max-h-32 text-lg font-semibold leading-snug tracking-tight"
+            : "mt-1 text-sm text-foreground/90",
+          !title && !goalExpanded && "max-h-12 overflow-hidden"
+        )}
+        value={drafts[field] ?? work[field]}
+        onFocus={() => { if (!title) setGoalExpanded(true) }}
+        onChange={event => {
+          const value = event.currentTarget.value
+          setDrafts(previous => ({ ...previous, [field]: title ? value.replace(/\n/g, " ") : value }))
+        }}
+        onBlur={event => saveField(field, event.currentTarget.value)}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return
+          if (event.key === "Escape") {
+            event.preventDefault()
+            event.stopPropagation()
+            event.currentTarget.value = work[field]
+            event.currentTarget.blur()
+          } else if (title && event.key === "Enter") {
+            event.preventDefault()
+            event.currentTarget.blur()
+          }
+        }}
+      />
     )
+  }
 
   const detailTabs: Array<{ id: TaskDetailTab; label: string; count?: number }> = [
     { id: "overview", label: "概览" },
@@ -505,22 +559,6 @@ export function TaskDetailContent({
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-48 rounded-xl p-1.5" aria-label="任务更多操作">
-              {status === "todo" && (
-                <button
-                  type="button"
-                  disabled={busy || !board}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-muted disabled:opacity-50"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    setActiveTab("overview")
-                    setGoalExpanded(true)
-                    setGoalDraft(work.goal)
-                  }}
-                >
-                  <Pencil className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                  编辑目标
-                </button>
-              )}
               {canCancel && (
                 <button
                   type="button"
@@ -571,48 +609,13 @@ export function TaskDetailContent({
 
       {/* Compact title + focused action area */}
       <div className="shrink-0 space-y-3 px-5 pt-4 pb-3">
-        {titleDraft !== null && status !== "cancelled" ? (
-          <form
-            className="flex flex-wrap items-center gap-2"
-            onSubmit={event => {
-              event.preventDefault()
-              const title = titleDraft.trim()
-              if (board && title) {
-                void run(() => board.updateMeta({ ...boardOperation(work), meta: { title } }), () => setTitleDraft(null))
-              }
-            }}
-          >
-            {inDialog && <DialogTitle className="sr-only">{work.title}</DialogTitle>}
-            <Input
-              className="h-8 min-w-36 flex-1"
-              aria-label="任务标题"
-              autoFocus
-              maxLength={160}
-              value={titleDraft}
-              onChange={event => setTitleDraft(event.target.value)}
-              disabled={busy}
-            />
-            <Button type="submit" size="sm" className="h-8" disabled={busy || !titleDraft.trim()}>保存</Button>
-            <Button type="button" size="sm" variant="ghost" className="h-8" disabled={busy} onClick={() => setTitleDraft(null)}>取消</Button>
-          </form>
-        ) : (
-          <div className="flex items-start gap-2">
-            {renderTitleHeading("min-w-0 flex-1 break-words text-lg leading-snug")}
-            {!isFeatureCard && status !== "cancelled" && (
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-                aria-label="编辑标题"
-                title="编辑标题"
-                disabled={busy || !board}
-                onClick={() => setTitleDraft(work.title)}
-              >
-                <Pencil className="size-3.5" aria-hidden="true" />
-              </Button>
-            )}
-          </div>
+        {inDialog && (
+          <DialogTitle className={canEditTitle && board ? "sr-only" : "break-words text-lg leading-snug"}>
+            {work.title}
+          </DialogTitle>
+        )}
+        {canEditTitle && board ? renderField("title") : !inDialog && (
+          <h2 className="break-words text-lg font-semibold leading-snug tracking-tight">{work.title}</h2>
         )}
 
         {/* Inline cancel confirmation */}
@@ -1194,73 +1197,22 @@ export function TaskDetailContent({
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
         {effectiveTab === "overview" && (
           <>
-            {/* Collapsible rounded card: 任务要求 */}
-            <section
-              aria-label={goalLabel}
-              className="rounded-xl border border-border/80 bg-muted/25 px-3.5 py-2.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  aria-expanded={goalExpanded || goalDraft !== null}
-                  onClick={() => setGoalExpanded(value => !value)}
-                  className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
-                >
-                  {goalExpanded || goalDraft !== null ? (
-                    <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
-                  )}
-                  <span>{goalLabel}</span>
-                </button>
-                {canEditGoal && goalDraft === null && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 px-2 text-xs"
-                    disabled={busy || !board}
-                    onClick={() => {
-                      setGoalExpanded(true)
-                      setGoalDraft(work.goal)
-                    }}
-                  >
-                    编辑
-                  </Button>
+            <section aria-label="任务要求" className="rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
+              <button
+                type="button"
+                aria-expanded={goalExpanded}
+                onClick={() => setGoalExpanded(value => !value)}
+                className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                {goalExpanded ? (
+                  <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
                 )}
-              </div>
-              {canEditGoal && goalDraft !== null ? (
-                <form
-                  className="mt-2.5 grid gap-2"
-                  onSubmit={event => {
-                    event.preventDefault()
-                    const goal = goalDraft.trim()
-                    if (board && goal) {
-                      void run(() => board.updateMeta({ ...boardOperation(work), meta: { goal } }), () => setGoalDraft(null))
-                    }
-                  }}
-                >
-                  <label className="sr-only" htmlFor="task-edit-goal">{goalLabel}</label>
-                  <textarea
-                    id="task-edit-goal"
-                    className="min-h-20 w-full resize-y rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                    value={goalDraft}
-                    onChange={event => setGoalDraft(event.target.value)}
-                    disabled={busy}
-                    maxLength={30000}
-                  />
-                  <div className="flex gap-2">
-                    <Button type="submit" size="sm" className="h-7 text-xs" disabled={busy || !goalDraft.trim()}>保存</Button>
-                    <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" disabled={busy} onClick={() => setGoalDraft(null)}>取消</Button>
-                  </div>
-                </form>
-              ) : (
-                <p
-                  className={cn(
-                    "mt-1.5 whitespace-pre-wrap break-words text-sm text-foreground/90",
-                    !goalExpanded && "line-clamp-2"
-                  )}
-                >
+                任务要求
+              </button>
+              {canEditGoal && board ? renderField("goal") : (
+                <p className={cn("mt-1.5 whitespace-pre-wrap break-words text-sm text-foreground/90", !goalExpanded && "line-clamp-2")}>
                   {work.goal}
                 </p>
               )}

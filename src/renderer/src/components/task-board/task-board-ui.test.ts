@@ -191,7 +191,8 @@ describe("任务看板交互", () => {
     expect(markup).not.toContain("仅列表预览")
     expect(markup).not.toContain("在执行对话中补充说明")
     expect(markup.match(/完整对话/g)).toHaveLength(1)
-    expect(markup).toContain('aria-label="编辑标题"')
+    expect(markup).toContain('data-task-field="title"')
+    expect(markup).not.toContain('data-task-field="goal"')
     expect(markup).toContain('aria-label="评论或补充指令"')
     const info = markup.match(/aria-label="任务要求"[^>]*>(.*?)<\/section>/)?.[1]
     expect(info).toContain(boardWork().goal)
@@ -251,7 +252,7 @@ describe("任务看板交互", () => {
 
   it("极简建卡表单按项目归属校验字段", () => {
     expect(taskDraftFields(" ", "目标", "bot")).toEqual({ error: "请填写任务标题。" })
-    expect(taskDraftFields("标题", " ", "bot")).toEqual({ error: "请填写目标说明。" })
+    expect(taskDraftFields("标题", " ", "bot")).toEqual({ error: "请填写任务要求。" })
     expect(taskDraftFields("标题", "目标", "")).toEqual({ error: "请选择负责 Bot。" })
     expect(taskDraftFields(" 标题 ", "目标 ", "", "A")).toEqual({ input: { title: "标题", goal: "目标", projectId: "A" } })
     expect(taskDraftFields("标题", "目标", "bot")).toEqual({ input: { title: "标题", goal: "目标", botId: "bot" } })
@@ -260,7 +261,7 @@ describe("任务看板交互", () => {
         projectId, bots: [], onClose: vi.fn(), onCreate: vi.fn()
       }))
       expect(markup).toContain("任务标题")
-      expect(markup).toContain("目标说明")
+      expect(markup).toContain("任务要求")
       expect(markup.includes('>负责 Bot</label>')).toBe(!projectId)
       expect(markup).not.toMatch(/技能|截止时间|结单策略/)
     }

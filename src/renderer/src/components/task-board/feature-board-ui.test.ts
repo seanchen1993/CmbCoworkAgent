@@ -99,7 +99,7 @@ describe("M3 Feature 看板入口", () => {
     }
   })
 
-  it("F05 特性卡展示跟进要求，不提供手动改名和结单操作", () => {
+  it("F05 特性卡在待办和进行中可编辑任务要求，不提供手动改名和结单操作", () => {
     const featureSnapshot: BotWorkFeatureSnapshot = { projectId: "p", slug: "linked", stageName: "设计",
       featureStatus: "done", updatedAt: 2, attentions: [] }
     for (const boardStatus of ["todo", "in_progress", "done"] as const) {
@@ -109,9 +109,9 @@ describe("M3 Feature 看板入口", () => {
       const drawer = renderToStaticMarkup(createElement(TaskDetailDrawer, {
         client, work, onChanged: noOp, onClose: noOp, onOpenWorkThread
       }))
-      expect(drawer).toContain("跟进要求")
-      expect(drawer).not.toMatch(/编辑标题|重新打开|标记完成|取消任务/)
-      if (boardStatus !== "done") expect(drawer).toContain("编辑")
+      expect(drawer).toContain("任务要求")
+      expect(drawer).not.toMatch(/data-task-field="title"|重新打开|标记完成|取消任务/)
+      expect(drawer.includes('data-task-field="goal"')).toBe(boardStatus !== "done")
       if (boardStatus === "todo") expect(drawer).toContain("开始托管")
     }
   })

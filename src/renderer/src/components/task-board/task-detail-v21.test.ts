@@ -61,10 +61,12 @@ describe("V2.1 任务详情主体与原位拍板", () => {
         onOpenWorkThread: vi.fn()
       }))
 
-    // todo: 开始执行 + 编辑目标 + 取消任务 + 删除任务(可用)
+    // 待办任务可以直接修改标题和任务要求。
     const todoHtml = render({ boardStatus: "todo", threadInitialized: false })
     expect(todoHtml).toContain("开始执行")
-    expect(todoHtml).toContain("编辑目标")
+    expect(todoHtml).toContain('data-task-field="title"')
+    expect(todoHtml).toContain('data-task-field="goal"')
+    expect(todoHtml).not.toMatch(/编辑目标|编辑标题|>编辑<|>保存</)
     expect(todoHtml).toContain("取消任务")
     expect(todoHtml).toContain("删除任务")
     expect(todoHtml).not.toContain("停止本轮后可删除")
@@ -99,6 +101,7 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     // cancelled: 只读提示 + 删除任务(可用)
     const cancelledHtml = render({ boardStatus: "cancelled" })
     expect(cancelledHtml).toContain("任务已取消")
+    expect(cancelledHtml).not.toContain("data-task-field")
     expect(cancelledHtml).toContain("删除任务")
   })
 
