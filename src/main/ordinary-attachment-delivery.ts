@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto"
+import { readBtwReferences } from "../shared/btw-references"
+import { parseSkillUseBlock } from "../shared/skill-use-block"
 import { compileAttachmentMessageV2, orderedAttachmentFiles } from "../shared/attachment-message-v2"
 import { basename, isAbsolute, relative } from "node:path"
 import {
@@ -111,11 +113,12 @@ export async function ordinaryAttachmentEndpoint(threadId: string, scope: DraftS
   const managedModels = metadata.harnessFeature
     ? await import("./harness-board/managed-run-model")
     : undefined
-  return () => {
+  return (hasImages: boolean) => {
     const override = managedModels?.getManagedRunModelOverride(threadId, managedExecution)
     return resolveAttachmentEndpoint(
       override || frozen?.modelId || requested || metadata.model,
-      Boolean(override || frozen) || getGlobalRoutingMode() === "pinned"
+      Boolean(override || frozen) || getGlobalRoutingMode() === "pinned",
+      hasImages
     )
   }
 }
@@ -135,11 +138,11 @@ async function prepare(
     throw new Error(invalid)
   const scope = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
   const currentEndpoint = await ordinaryAttachmentEndpoint(request.threadId, scope, request.modelId, frozen, managedExecution)
-  const endpoint = currentEndpoint()
   const refs = request.partsV2
     ? submittedAttachmentImages(orderedAttachmentFiles(request.partsV2, request.files)).map(ref => ({ ...ref, layoutVersion: 2 as const }))
     : submittedAttachmentImages(request.files)
   if (new Set(refs.map((ref) => ref.id)).size !== refs.length) throw new Error(invalid)
+  const endpoint = currentEndpoint(refs.length > 0)
   const assertOwnership = () => {
     scope.assertCurrent()
     if (recovered) {
@@ -192,7 +195,7 @@ async function prepare(
     throw new Error("附件投递范围或模型能力已变更，请重新确认")
   const assertReady = () => {
     assertOwnership()
-    const now = currentEndpoint()
+    const now = currentEndpoint(refs.length > 0)
     if (now.modelId !== endpoint.modelId || now.capability !== endpoint.capability)
       throw new Error("附件投递范围或模型能力已变更，请重新确认")
   }
@@ -223,8 +226,17 @@ export async function preflightOrdinaryAttachmentDelivery(
 /** Replace only the compiled body, retaining user quotes and skill preambles. */
 function visibleAttachmentMessage(message: string, compiled: ReturnType<typeof compileAttachmentMessageV2>) {
   const body = compiled.message.trim()
+  // References and skill metadata can quote the entire authored body. Only the
+  // primary segment may supply the attachment layout. Try an exact match first
+  // so a user-authored marker at the end of the body stays literal.
+  if (!body) throw new Error(invalid)
   const start = message.indexOf(body)
-  if (!body || start < 0 || message.indexOf(body, start + body.length) >= 0) throw new Error(invalid)
+  if (start < 0) throw new Error(invalid)
+  const end = start + body.length
+  let primary = message.trimEnd()
+  if (end < primary.length) primary = parseSkillUseBlock(primary)?.rest ?? primary
+  if (end < primary.length) primary = readBtwReferences(primary).body.trimEnd()
+  if (end !== primary.length) throw new Error(invalid)
   return message.slice(0, start) + compiled.displayMessage + message.slice(start + body.length)
 }
 

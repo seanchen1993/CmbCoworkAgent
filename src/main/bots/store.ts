@@ -430,7 +430,8 @@ function displayWorkAssignment(text: string): string {
 
 export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
-  attachmentEndpoint?: (bot: BotDefinition, work?: BotWorkItem | null) => import("../../shared/attachment-delivery").AttachmentEndpoint
+  attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) =>
+    import("../../shared/attachment-delivery").AttachmentEndpoint
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
     userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false) {
     if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
@@ -439,7 +440,8 @@ export class BotStore {
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
     if (!displayOnly && botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
       throw new BotError("CONFLICT", "草稿图片累计超过 24 MiB，请调整附件后重试")
-    return botDeliveryPlan(bot.id, files, userText, this.attachmentEndpoint(bot, work), allowTextOnly, excerpts)
+    const endpoint = this.attachmentEndpoint(bot, work, files.some(hasBotInputImages))
+    return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts)
   }
 
   readonly features: BotFeatureStore
@@ -4703,7 +4705,8 @@ export class BotStore {
         if (source.origin.kind !== "user" || !source.origin.attachmentDelivery || !selectedMainBotSkill(source))
           throw new BotError("CONFLICT", "原任务没有冻结的技能附件授权")
         const scope = source.origin.attachmentDelivery
-        const endpoint = this.attachmentEndpoint?.(bot, work)
+        // A text-only handoff can omit the parent's visual originals.
+        const endpoint = this.attachmentEndpoint?.(bot, work, scope.mode === "images" || scope.omittedImages > 0)
         if (mockSource || work.audienceKey !== "desktop" || source.botId !== bot.id ||
             source.origin.attachmentTargetTaskId || !source.origin.allowedInputFileIds ||
             endpoint?.modelId !== scope.modelId || (scope.mode === "images" && endpoint.capability !== "vision"))

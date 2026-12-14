@@ -133,7 +133,8 @@ export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest
   const opened = await openStableFileHandle(root, candidate)
   try {
     const resolveEndpoint = inspect && await (await import("./ordinary-attachment-delivery")).ordinaryAttachmentEndpoint(threadId, scope, inspect.modelId)
-    const endpoint = resolveEndpoint?.()
+    // The mention preview uses this endpoint only if the whole draft contains images.
+    const endpoint = resolveEndpoint?.(true)
     assertCurrent()
     if (endpoint && !isVisualDocumentPath(candidate) && !isChatImagePath(candidate)) {
       const { readRetainedWorkspaceText } = await import("./workspace-mention-inspection")

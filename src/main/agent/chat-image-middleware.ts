@@ -17,6 +17,7 @@ export { isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-imag
 
 export interface ChatImageBudgetOptions {
   textOnly?: boolean
+  historyOnly?: boolean
   desktopHistory?: { currentId?: string }
   botHistory?: {
     currentId?: string

@@ -27,7 +27,7 @@ function fixture() {
     cancelJob: vi.fn<(ticket: FileJobTicket) => Promise<void>>(async () => {}),
     acceptJob: vi.fn<(ticket: FileJobTicket) => Promise<void>>(async () => {}),
     clipboardImage: vi.fn(async () => ({ filename: "paste.png", size: 1, token: "bitmap" })),
-    readClipboardImage: vi.fn(async () => new ArrayBuffer(1)),
+    readClipboardImage: vi.fn<(token: string, ticket: FileJobTicket) => Promise<ArrayBuffer>>(async () => new ArrayBuffer(1)),
     forgetClipboardImage: vi.fn()
   }
   vi.stubGlobal("window", { api: { file: api } })
@@ -363,6 +363,45 @@ describe("one paste gesture", () => {
     expect(api.forgetClipboardImage).toHaveBeenCalledWith("delayed-token")
     expect(api.reserveJobs).not.toHaveBeenCalled()
   })
+  it("keeps an empty or rejected claim reselectable alongside a normal file", async () => {
+    const { api, jobs, files } = fixture()
+    const normal = jobs.add([upload("normal.txt")])
+    for (const empty of [true, false]) {
+      const unavailable = empty ? Promise.resolve(null) : Promise.reject(new Error("native read failed"))
+      const admitted: string[] = []
+      await jobs.add([{ kind: "clipboard-request", metadata: unavailable }], undefined, ids => admitted.push(...ids))
+      expect(admitted).toHaveLength(1)
+      const id = admitted[0]
+      expect(jobs.snapshot().find(row => row.id === id)).toMatchObject({ state: "failed", canRetry: false })
+      expect(jobs.hasUnresolved()).toBe(true)
+      jobs.remove(id)
+    }
+    await normal
+    expect(files().map(file => file.filename)).toEqual(["normal.txt"])
+    expect(jobs.hasUnresolved()).toBe(false)
+    expect(api.readClipboardImage).not.toHaveBeenCalled()
+  })
+
+  it("binds duplicate bitmap gestures independently and releases metadata arriving after unmount", async () => {
+    const { api, jobs, files } = fixture()
+    type Bitmap = { filename: string; token: string; size: number }
+    const first = deferred<Bitmap>(), second = deferred<Bitmap>(), abandoned = deferred<Bitmap>()
+    const admitted: string[] = []
+    const start = (metadata: Promise<Bitmap>) => jobs.add([{ kind: "clipboard-request", metadata }], undefined, ids => admitted.push(...ids))
+    const a = start(first.promise), b = start(second.promise), c = start(abandoned.promise)
+    expect(new Set(admitted).size).toEqual(3)
+    second.resolve({ filename: "same.png", size: 1, token: "second" })
+    await b
+    first.resolve({ filename: "same.png", size: 1, token: "first" })
+    await a
+    expect(files().map(file => file.attachmentId)).toEqual(admitted.slice(0, 2))
+    jobs.dispose()
+    abandoned.resolve({ filename: "same.png", size: 1, token: "other-scope" })
+    await c
+    expect(api.forgetClipboardImage).toHaveBeenCalledWith("other-scope")
+    expect(api.readClipboardImage.mock.calls.map(call => call[0])).toEqual(["second", "first"])
+  })
+
   it("only reserves metadata for a trusted bitmap and never fetches text or HTML links", async () => {
     const { api, jobs } = fixture()
     for (const [types, text] of [[["text/plain"], "abc"], [["text/html"], ""]] as const) {

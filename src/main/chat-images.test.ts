@@ -406,6 +406,17 @@ describe("chat image input", () => {
     expect(beginChatImageSubmission(input)).toHaveProperty("replay")
   })
 
+  it("matches only the primary layout when a side reference repeats the literal question", async () => {
+    const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
+    const { appendBtwReferences } = await import("../shared/btw-references")
+    const text = "<attachment>"
+    const inputs = { files: [], userText: text, partsV2: [{ type: "text" as const, text }], allowTextOnly: false }
+    const quoted = appendBtwReferences(text, [{ text }])
+    expect(plainAttachmentPresentation(quoted, inputs)).toBe(quoted)
+    expect(() => plainAttachmentPresentation(appendBtwReferences("other", [{ text }]), inputs)).toThrow()
+    expect(() => plainAttachmentPresentation(text + text, inputs)).toThrow()
+  })
+
   it("keeps literal XML visible and a long plain document available to native-tail and fork recovery", async () => {
     const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
     const { compileAttachmentMessageV2, attachmentDisplayBlock } = await import("../shared/attachment-message-v2")
@@ -420,6 +431,11 @@ describe("chat image input", () => {
     const inputs = { files: [file], userText: literal, allowTextOnly: false, partsV2: parts }
     const visible = plainAttachmentPresentation(compiled.message.trim(), inputs)
     expect(visible).toBe(literal + "📎 note.txt")
+    const { appendBtwReferences } = await import("../shared/btw-references")
+    const refs = [{ text: "literal quote" }]
+    const suffix = "\n\n<CMBDEVCLAW-SKILL-USE-V1><name>test</name><path>test/SKILL.md</path></CMBDEVCLAW-SKILL-USE-V1>"
+    expect(plainAttachmentPresentation(appendBtwReferences(compiled.message.trim(), refs) + suffix, inputs))
+      .toBe(appendBtwReferences(visible, refs) + suffix)
     expect(plainAttachmentPresentation(literal, { ...inputs, files: [], partsV2: [parts[0]] })).toBe(literal)
     const row = { role: "user" as const, id: crypto.randomUUID(), content: [attachmentDisplayBlock(visible)], created_at: new Date() }
     const source = crypto.randomUUID(), target = crypto.randomUUID()
@@ -443,6 +459,85 @@ describe("chat image input", () => {
       db.deleteThread(target)
     }
   })
+
+  it("sends confirmed desktop history alongside plain TXT only on its authorized vision endpoint", async () => {
+    const { preflightOrdinaryAttachmentDelivery, verifyOrdinaryAttachmentDispatch } = await import("./ordinary-attachment-delivery")
+    const { attachmentRequestImageMode } = await import("./agent/chat-image-plan")
+    const { getModelInstance } = await import("./agent/runtime")
+    const registry = await import("./models/registry")
+    const storage = await import("./storage")
+    const threadId = crypto.randomUUID(), previous = crypto.randomUUID(), current = crypto.randomUUID()
+    db.createThread(threadId)
+    const plain: import("./models/registry").ResolvedModelConfig = {
+      id: "plain", name: "plain", model: "plain", source: "custom", ref: "custom:plain",
+      apiKey: "fixture", baseUrl: "https://example.test/v1", inputModalities: ["text"] }
+    const vision: typeof plain = { ...plain, id: "vision", model: "vision", ref: "custom:vision",
+      inputModalities: ["text", "image"] }
+    const catalog = vi.spyOn(registry, "getModelConfigs").mockReturnValue([plain, vision])
+    const routing = vi.spyOn(storage, "getGlobalRoutingMode").mockReturnValue("auto")
+    const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      model: "vision", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }]
+    }))
+    try {
+      const png = await sharp({ create: { width: 7, height: 4, channels: 3, background: "blue" } }).png().toBuffer()
+      const file = await stageChatImage(threadId, "prior.png", Uint8Array.from(png).buffer, { draftWorkspace: "" })
+      const prior = { files: [file], userText: "Inspect", allowTextOnly: false }
+      const priorText = prior.userText + buildAttachmentMessageParts([file]).attachmentModelBlocks
+      const preflight = (modelId: string, inputs: typeof prior) => preflightOrdinaryAttachmentDelivery({
+        ...inputs, threadId, workspacePath: null, modelId
+      }, () => {})
+      const { fileSummaries: priorSummary, ...priorScope } = await preflight(plain.ref, prior)
+      expect(priorSummary?.[0].mode).toBe("images")
+      expect(priorScope.modelId).toBe(vision.ref)
+      const images = [{ id: file.image!.id, filename: file.filename, slot: 0 }]
+      const claim = beginChatImageSubmission({ threadId, userMessageId: previous, modelId: vision.ref,
+        message: priorText, chatImages: images, attachmentInputs: prior, attachmentDelivery: priorScope })
+      if (!claim || !("owner" in claim)) throw new Error("missing admission")
+      try {
+        claim.owner.accept(priorText, images)
+        claim.owner.start()
+        claim.owner.dispatching()
+        claim.owner.confirmed()
+        claim.owner.finish("success")
+      } finally { claim.owner.release() }
+      const inputs = { files: [{ filename: "plain.txt", filePath: "", mimeType: "text/plain",
+        content: "Notes", size: 5, truncated: false }], userText: "Compare", allowTextOnly: false }
+      const automatic = await preflight(plain.ref, inputs)
+      expect(automatic).toMatchObject({ modelId: plain.ref, mode: "text", omittedImages: 0 })
+      routing.mockReturnValue("pinned")
+      const { textAttachmentBlocks, fileSummaries, ...delivery } = await preflight(vision.ref, inputs)
+      expect(fileSummaries?.[0].mode).toBe("text")
+      expect(delivery).toMatchObject({ modelId: vision.ref, mode: "text", omittedImages: 0 })
+      const message = inputs.userText + textAttachmentBlocks
+      await verifyOrdinaryAttachmentDispatch({ threadId, userMessageId: current, modelId: vision.ref,
+        message, attachmentInputs: inputs, attachmentDelivery: delivery }, undefined, () => {})
+      const rows = [new HumanMessage({ id: previous, content: priorText }), new HumanMessage({ id: current, content: message })]
+      const desktop = { source: "desktop", messageId: current } as const
+      const bot = { source: "bot", messageId: current } as const
+      for (const [scope, frozen, model, expected] of [
+        [desktop, delivery, vision, "history"],
+        [desktop, automatic, plain, "text"],
+        [desktop, { ...delivery, omittedImages: 1 }, vision, "text"],
+        [bot, delivery, vision, "text"]
+      ] as const) {
+        const mode = attachmentRequestImageMode(scope, frozen)
+        expect(mode).toBe(expected)
+        const options = { desktopHistory: { currentId: current }, textOnly: mode === "text", historyOnly: mode === "history" }
+        const estimates = estimateChatImageTokens(threadId, rows, scope, options)
+        expect(estimates.map(Boolean)).toEqual([expected === "history", false])
+        const projected = await materializeChatImages(threadId, rows, scope, options)
+        await getModelInstance(model, undefined, 1, "agent", threadId, undefined, { mode }).invoke(projected)
+        const body = String(send.mock.calls.at(-1)?.[1]?.body)
+        expect(body.match(/data:image\/webp;base64,/g) ?? []).toHaveLength(expected === "history" ? 1 : 0)
+        expect(JSON.parse(body).messages.at(-1).content).toBe(message)
+      }
+    } finally {
+      send.mockRestore()
+      routing.mockRestore()
+      catalog.mockRestore()
+      db.deleteThread(threadId)
+    }
+  }, 30_000)
 
   it("delivers V2 caret order on HTTP and verifies the same frozen source on replay", async () => {
     const { verifyOrdinaryAttachmentDispatch, preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")

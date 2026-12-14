@@ -62,13 +62,17 @@ async function verifyBitmapPaste(app, page, editor, png) {
   await session.send("Runtime.enable")
   const preload = contexts.find(context => context.name === "Electron Isolated Context")
   assert.ok(preload, "Electron preload world available")
-  const mask = await session.send("Runtime.evaluate", { contextId: preload.id, expression:
-    `Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read: async () => [
-      { types: ["image/png"], getType: async () => new Blob([Uint8Array.from(${JSON.stringify(Array.from(png))})], { type: "image/png" }) }
-    ] } })` })
+  const inPreload = expression => session.send("Runtime.evaluate", { contextId: preload.id, expression })
+  const mask = await inPreload(`
+    let bitmapReads = 0
+    const bitmapGate = new Promise(resolve => { globalThis.releaseBitmapMetadata = resolve })
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read: async () => {
+      if (++bitmapReads === 1) return []
+      await bitmapGate
+      return [{ types: ["image/png"], getType: async () => new Blob([Uint8Array.from(${JSON.stringify(Array.from(png))})], { type: "image/png" }) }]
+    } } })`)
   assert.ok(!mask.exceptionDetails)
-  try {
-    assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
+  const paste = async () => {
     await editor.focus()
     await page.evaluate(() => window.addEventListener("paste", event => {
       const transfer = new DataTransfer()
@@ -80,11 +84,29 @@ async function verifyBitmapPaste(app, page, editor, png) {
       const win = BrowserWindow.getAllWindows().find(window => !window.isDestroyed() && window.isVisible())
       win.webContents.paste()
     })
+  }
+  try {
+    assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
+    const before = await editor.inputValue()
+    await paste()
+    await page.getByRole("button", { name: "重新选择 剪贴板图片", exact: true }).waitFor()
+    assert.equal(await page.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true)
+    await page.getByRole("button", { name: "移除附件 剪贴板图片", exact: true }).click()
+    assert.equal(await editor.inputValue(), before, "removing the empty claim also removes its inline anchor")
+
+    await paste()
+    await page.getByRole("button", { name: "取消读取 剪贴板图片", exact: true }).waitFor()
+    await editor.press(process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End")
+    await page.keyboard.insertText("BITMAP_TAIL_317")
+    const state = () => editor.evaluate(el => [el.value, el.selectionStart, el.selectionEnd])
+    const editing = await state()
+    await inPreload("releaseBitmapMetadata()")
     await page.getByRole("button", { name: "移除附件 粘贴图片.png", exact: true }).waitFor()
+    assert.deepEqual(await state(), editing, "late metadata must leave the draft and its current caret alone")
     assert.equal(await page.evaluate(() => window.bTrustedBitmap), true)
     assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
   } finally {
-    await session.send("Runtime.evaluate", { contextId: preload.id, expression: "delete navigator.clipboard" })
+    await inPreload("releaseBitmapMetadata(); delete globalThis.releaseBitmapMetadata; delete navigator.clipboard")
     await session.detach()
   }
 }
@@ -334,7 +356,7 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
   await chat.getByRole("option", { name: /b-mention\.txt/ }).click()
   await ready(mention).waitFor()
   await verifyBitmapPaste(app, page, editor, png)
-  await editor.press("End")
+  await editor.press(process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End")
   await page.keyboard.insertText(" ")
   let externalReads = 0
   const watch = request => { if (request.url().includes("invalid.example/b-remote.png")) externalReads++ }
@@ -358,6 +380,7 @@ async function verifyOrdinaryJobs({ app, page, workspacePath, png, requests }) {
       position = at
     }
     assert.ok(text.includes("BROWSER_TEXT_316"))
+    assert.ok(text.includes("BITMAP_TAIL_317"))
     assert.equal(externalReads, 0)
   } finally { page.off("request", watch) }
   console.log("Ordinary file jobs: late read, failed read, cancel/retry, picker, workspace and mixed paste verified on HTTP")

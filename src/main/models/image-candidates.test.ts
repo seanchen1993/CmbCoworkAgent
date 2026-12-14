@@ -15,18 +15,26 @@ beforeEach(() => catalog.mockReset())
 
 it("distinguishes unavailability from undeclared capabilities and re-queries both", () => {
   catalog.mockImplementation(() => { throw new Error("catalog offline") })
-  expect(resolveAttachmentEndpoint("text", true)).toEqual({ modelId: "text", capability: "catalog-unavailable" })
+  expect(resolveAttachmentEndpoint("text", true, true)).toEqual({ modelId: "text", capability: "catalog-unavailable" })
   expect(catalog).toHaveBeenCalledTimes(2)
   catalog.mockReset().mockReturnValue([legacy])
-  expect(resolveAttachmentEndpoint("text", true).capability).toBe("undeclared")
+  expect(resolveAttachmentEndpoint("text", true, true).capability).toBe("undeclared")
   expect(catalog).toHaveBeenCalledTimes(2)
   catalog.mockReset().mockReturnValueOnce([legacy]).mockReturnValue([text])
-  expect(resolveAttachmentEndpoint("text", true).capability).toBe("text")
+  expect(resolveAttachmentEndpoint("text", true, true).capability).toBe("text")
 })
 
 it("honors explicit pins and only selects an available visual candidate on automatic routing", () => {
   catalog.mockReturnValue([text, vision])
-  expect(resolveAttachmentEndpoint("text", true).modelId).toBe("custom:text")
-  expect(resolveAttachmentEndpoint("text", false)).toEqual({ modelId: "custom:vision", capability: "vision" })
-  expect(() => resolveAttachmentEndpoint("missing", true)).toThrow("不可用")
+  expect(resolveAttachmentEndpoint("text", true, true).modelId).toBe("custom:text")
+  expect(resolveAttachmentEndpoint("text", false, true)).toEqual({ modelId: "custom:vision", capability: "vision" })
+  expect(() => resolveAttachmentEndpoint("missing", true, true)).toThrow("不可用")
+})
+
+it("keeps the available selection for plain files and never substitutes an unavailable pin", () => {
+  catalog.mockReturnValue([text, vision])
+  expect(resolveAttachmentEndpoint(undefined, false, false).modelId).toBe("custom:text")
+  expect(resolveAttachmentEndpoint("vision", true, false).modelId).toBe("custom:vision")
+  expect(resolveAttachmentEndpoint("missing", false, false).modelId).toBe("custom:text")
+  expect(() => resolveAttachmentEndpoint("missing", true, false)).toThrow("不可用")
 })

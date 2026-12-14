@@ -9,6 +9,7 @@ import {
   type ChatImageBudgetOptions,
   type ChatImageRequestContext
 } from "./chat-image-middleware"
+import { attachmentRequestImageMode } from "./chat-image-plan"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
@@ -4470,7 +4471,7 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
  */
 interface FrozenDeliveryObserver {
   previouslyConfirmed?: boolean
-  mode?: "images" | "text"
+  mode?: ReturnType<typeof attachmentRequestImageMode>
   attempt?: () => void
   confirmed?: () => void
   rejected?: (status: number) => void
@@ -5526,6 +5527,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   if (options.attachmentDelivery?.mode === "images" && !customConfig.inputModalities?.includes("image"))
     throw new Error("冻结投递需要原视觉模型，请核对原提交")
   const activeImageScope = options.chatImageMessageScope
+  const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
   const validateMediaScope = desktopImageScope
     ? threadId ? captureDesktopImageAccess(threadId) : undefined
@@ -5536,7 +5538,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     : validateMediaScope
   const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId,
     validateImageAccess, options.attachmentDelivery ? {
-      mode: options.attachmentDelivery.mode,
+      mode: requestImageMode,
       previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
       attempt: options.onAttachmentDeliveryAttempt,
       confirmed: options.onAttachmentDeliveryConfirmed,
@@ -7729,7 +7731,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,
       desktopHistory: options.desktopHistory,
-      textOnly: modelPurpose === "bot-skill-dispatch" || options.attachmentDelivery?.mode === "text" ||
+      historyOnly: requestImageMode === "history",
+      textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
         !customConfig.inputModalities?.includes("image") },
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
     soloTaskTraceManager,

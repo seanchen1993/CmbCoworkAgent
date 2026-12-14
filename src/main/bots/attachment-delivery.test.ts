@@ -6,6 +6,8 @@ import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost } from "./host"
+import * as registry from "../models/registry"
+import * as storage from "../storage"
 import * as imageImport from "./image-import"
 import { BotStore } from "./store"
 import { projectTextBotAttachments } from "./attachment-delivery"
@@ -40,6 +42,67 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("uses the default for TXT through skill dispatch and preserves each group's route on retry", async () => {
+    const f = fixture()
+    const { store, a, b, c } = f
+    const text: registry.ResolvedModelConfig = { id: "plain", name: "plain", model: "plain",
+      source: "custom", ref: "custom:plain", apiKey: "fixture", baseUrl: "https://example.test",
+      inputModalities: ["text"] }
+    const vision: registry.ResolvedModelConfig = { ...text, id: "vision", model: "vision",
+      ref: "custom:vision", inputModalities: ["text", "image"] }
+    const catalog = vi.spyOn(registry, "getModelConfigs").mockReturnValue([text, vision])
+    const fallback = vi.spyOn(registry, "getAvailableModelConfigOrDefault").mockReturnValue(text)
+    const routing = vi.spyOn(storage, "getGlobalRoutingMode").mockReturnValue("auto")
+    const host = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+    try {
+      store.update({ ...b, expectedVersion: b.version, modelRef: vision.ref })
+      store.update({ ...c, expectedVersion: c.version, modelRef: text.ref })
+      const notes: FileAttachment = { filename: "notes.txt", size: 5, truncated: false, filePath: "",
+        mimeType: "text/plain", content: "notes", textSource: { firstAuthorOffset: 0 } }
+      const privateFile = store.retainInputFile(a.id, notes, "/private/notes.txt")
+      const ids = [privateFile.botInputId!], userText = "Review"
+      const recipients = await host.preflightAttachments({ botId: a.id, userText, inputIds: ids })
+      expect(recipients[0].scope).toMatchObject({ modelId: text.ref, mode: "text", omittedImages: 0 })
+      const parent = store.enqueue({ botId: a.id, requestId: "private", inputFileIds: ids,
+        explicitSkill: { name: "review", path: "/skills/review" }, attachmentSubmission: { userText, recipients },
+        message: userText + buildAttachmentMessageParts([privateFile]).attachmentModelBlocks })
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      store.recordPreparedInput(parent.id, projectTextBotAttachments(parent, store.inputFiles(a.id, ids), true))
+      const { task } = store.createWork({ botId: a.id, operationId: "delegate", title: "Notes",
+        goal: "Inspect notes", inputFileIds: ids }, { taskId: parent.id, callId: "delegate", key: "skill:private" })
+      expect(task.origin).toMatchObject({ kind: "work", attachmentDelivery: recipients[0].scope })
+      store.transition(parent.id, "completed")
+      const groupFile = store.retainGroupImage(f.group.id, notes, "/group/notes.txt")
+      const input = { groupId: f.group.id, inputIds: [groupFile.botInputId!], userText,
+        targetBotIds: [a.id, b.id, c.id] }
+      const plain = await host.preflightAttachments(input)
+      const models = (rows: typeof plain) => Object.fromEntries(rows.map(row => [row.botId, row.scope.modelId]))
+      expect(models(plain)).toEqual({ [a.id]: text.ref, [b.id]: vision.ref, [c.id]: text.ref })
+      const mixed = await host.preflightAttachments({ ...input, inputIds: [...input.inputIds, ...f.input.inputIds] })
+      expect(models(mixed)).toEqual({ [a.id]: vision.ref, [b.id]: vision.ref, [c.id]: text.ref })
+      const send = () => store.sendGroup({ ...f.request, replyToId: undefined, targetBotIds: input.targetBotIds,
+        text: userText + buildAttachmentMessageParts([groupFile]).attachmentModelBlocks,
+        inputImageIds: input.inputIds, attachmentSubmission: { userText, recipients: plain } })
+      fallback.mockReturnValue(vision)
+      expect(send).toThrow("发送范围")
+      fallback.mockReturnValue(text)
+      expect(send()).toBe(true)
+      const [initial] = f.tasks(a.id)
+      expect(initial.origin).toMatchObject({ attachmentDelivery: { modelId: text.ref } })
+      store.transition(initial.id, "failed")
+      fallback.mockReturnValue(vision)
+      store.retryGroupAttachment(f.group.id, "parent", a.id, 1)
+      expect(f.tasks(a.id)[1].origin).toMatchObject({ attachmentDelivery: { modelId: text.ref } })
+    } finally {
+      catalog.mockRestore()
+      fallback.mockRestore()
+      routing.mockRestore()
+      await host.stop()
+      f.db.close()
+    }
+  })
+
   it("persists exact user-authored attachment syntax with no file grants, including quotes and retries", () => {
     const f = fixture()
     try {

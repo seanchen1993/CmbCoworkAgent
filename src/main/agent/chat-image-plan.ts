@@ -1,5 +1,6 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
+import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import {
   MAX_MODEL_REQUEST_IMAGE_BYTES,
   resolveImageInputLimits,
@@ -18,6 +19,16 @@ export function isDesktopChatImageScope(
   return scope === "desktop" || scope?.source === "desktop"
 }
 
+/** A current text attachment grants no pixels. Only desktop turns can reuse earlier receipts. */
+export function attachmentRequestImageMode(
+  scope: ChatImageMessageScope | undefined,
+  delivery?: AttachmentDeliveryScope
+) {
+  if (delivery?.mode === "text" && delivery.capability === "vision" &&
+      delivery.omittedImages === 0 && isDesktopChatImageScope(scope)) return "history"
+  return delivery?.mode
+}
+
 type ImageReceipt = { source?: "bot"; images: SubmittedChatImage[] }
 
 export interface ChatImagePlanEntry {
@@ -28,6 +39,7 @@ export interface ChatImagePlanEntry {
 }
 
 export interface ChatImagePlanBudget {
+  historyOnly?: boolean
   limits?: ImageInputLimits
   inputBudgetTokens?: number
   textTokens?: number
@@ -58,6 +70,7 @@ export function planChatImages(
     if (desktop && message.additional_kwargs.cmb_chat_images_source === "bot") continue
     if (!desktop && message.id !== currentId) continue
     const exact = Boolean(currentId && message.id === currentId)
+    if (exact && budget.historyOnly) continue
     const declared = message.additional_kwargs.cmb_chat_images
     const hasDeclaration = Array.isArray(declared) && declared.length > 0
     const text = typeof message.content === "string" ? message.content : message.text

@@ -307,7 +307,10 @@ export class ComposerFileJobs {
             if (image) window.api.file.forgetClipboardImage(image.token)
             continue
           }
-          if (!image) { this.remove(row.id); continue }
+          if (!image) {
+            this.fail(row.id, new Error("剪贴板图片不可用，请重新选择或移除。"))
+            continue
+          }
           this.inputs.set(row.id, { kind: "clipboard", ...image })
           this.patch(row.id, { filename: image.filename })
         } catch (e) {

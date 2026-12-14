@@ -279,14 +279,14 @@ export class LocalBotHost {
       (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16)
     )
       throw new Error("Invalid Bot concurrency")
-    store.attachmentEndpoint = (bot, work) => {
+    store.attachmentEndpoint = (bot, work, hasImages) => {
       const metadata = work?.conversation ? JSON.parse(getThreadCore(work.threadId)?.metadata || "{}") : undefined
       const selected = work?.conversation ? botWorkFollowsGlobalModel(metadata) ? undefined : metadata.model : bot.modelRef
       const fallback = selected ? undefined : getAvailableModelConfigOrDefault()
       const requested = selected || (fallback ? toModelRef(fallback) : undefined)
       const pinned = (work?.conversation ? botWorkModelRoutingMode(metadata) === "pinned" : !!bot.modelRef) ||
         getGlobalRoutingMode() === "pinned"
-      return resolveAttachmentEndpoint(requested, pinned)
+      return resolveAttachmentEndpoint(requested, pinned, hasImages)
     }
     store.recover()
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
@@ -2103,7 +2103,8 @@ export class LocalBotHost {
   }
   workspaceMentionEndpoint(botId: string, workId?: string) {
     this.requireRunning()
-    return this.store.attachmentEndpoint!(this.getBot(botId), workId ? this.getWork(botId, workId) : null)
+    // The mention preview uses this endpoint only if the whole draft contains images.
+    return this.store.attachmentEndpoint!(this.getBot(botId), workId ? this.getWork(botId, workId) : null, true)
   }
 
   async preflightAttachments(input: BotAttachmentPreflight, assertSender?: () => void) {
