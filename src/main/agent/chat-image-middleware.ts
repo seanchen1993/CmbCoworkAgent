@@ -44,7 +44,7 @@ function requestPlan(
   context: ChatImageRequestContext,
   strict: boolean
 ) {
-  if (!scope) return []
+  if (!scope || (!isDesktopChatImageScope(scope) && !scope.messageId)) return []
   const counted = SystemMessage.isInstance(context.systemMessage)
     ? [context.systemMessage, ...messages]
     : messages
@@ -104,6 +104,17 @@ function projectRecordedMarkers(text: string, refs: unknown, notice: string) {
   return text
 }
 
+const anchorKeys = ["cmb_visible_user_message", BOT_PREPARED_USER_REQUEST_KEY]
+
+function hasInternalImageMarker(message: BaseMessage) {
+  if (!HumanMessage.isInstance(message)) return false
+  const text = typeof message.content === "string" ? message.content : message.text
+  return text.includes("\uFFF9image:") || anchorKeys.some(key => {
+    const anchor = message.additional_kwargs[key]
+    return typeof anchor === "string" && anchor.includes("\uFFF9image:")
+  })
+}
+
 /** Only a recorded sidecar identifies a generated marker. Other XML is ordinary user content. */
 export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
   return original.map(message => {
@@ -121,7 +132,6 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
     }
     const declared = message.additional_kwargs.cmb_chat_images
     const text = typeof parts === "string" ? parts : message.text
-    const anchorKeys = ["cmb_visible_user_message", BOT_PREPARED_USER_REQUEST_KEY]
     const hasAnchorMarker = anchorKeys.some(key => {
       const anchor = message.additional_kwargs[key]
       return typeof anchor === "string" && (anchor.includes('media="image"') || anchor.includes("\uFFF9image:"))
@@ -200,15 +210,15 @@ export async function materializeChatImages(
 ) {
   original = providerAttachmentHistory(threadId, original, options)
   if (options.textOnly) return textOnlyHistory(threadId, original)
-  if (!scope) return original
   const desktop = isDesktopChatImageScope(scope)
-  if (!desktop && !scope.messageId) return original
   const messages = [...original]
   const plan = requestPlan(threadId, original, scope, options, context, true)
   for (const { index, refs, required, action } of plan) {
     const message = messages[index]
     let text = typeof message.content === "string" ? message.content : message.text
     if (action === "unavailable") {
+      // A receipt owned by another source can label a marker, but cannot grant pixels.
+      if (!refs.length && hasInternalImageMarker(message)) continue
       messages[index] = new HumanMessage({
         id: message.id,
         content: projectRecordedMarkers(text, refs.length ? refs : message.additional_kwargs.cmb_chat_images, "（历史图片不可用）"),
@@ -216,7 +226,7 @@ export async function materializeChatImages(
       })
       continue
     }
-    if (!desktop) scope.validateAccess?.()
+    if (!desktop) scope?.validateAccess?.()
     if (action === "omit") {
       // Keep the document text and labels when older pixels no longer fit this request.
       for (const ref of refs)
@@ -252,13 +262,19 @@ export async function materializeChatImages(
       text = text.slice(position + marker.length)
     }
     if (text) parts.push(text)
-    if (!desktop) scope.validateAccess?.()
+    if (!desktop) scope?.validateAccess?.()
     const content = imageCount
       ? parts.map((part) =>
           typeof part === "string" ? { type: "text" as const, text: part } : part
         )
       : parts.join("")
     messages[index] = new HumanMessage({ id: message.id, content, name: message.name })
+  }
+  // The pixel plan skips other owners and non-current Bot turns, including unscoped
+  // follow-ups. Project only untouched V2 inputs, leaving legacy XML and tool images alone.
+  for (const [index, message] of messages.entries()) {
+    if (message === original[index] && hasInternalImageMarker(message))
+      messages[index] = textOnlyHistory(threadId, [message])[0]
   }
   return messages
 }

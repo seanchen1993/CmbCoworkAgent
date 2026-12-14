@@ -51,7 +51,13 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
     ...excerptFile(e), attachmentId: "excerpt-" + e.position
   }))]
   const message = compileAttachmentMessageV2(parts, selectedFiles, textOnly)
+  // Only private user messages have a verified quote/browser envelope. Never
+  // expose group or dispatcher routing instructions in the visible transcript.
+  const wire = origin.kind === "user" ? origin.attachmentSubmission?.userText || "📎 附件" : undefined
+  const prefix = wire && task.message.endsWith(wire) ? task.message.slice(0, -wire.length) : ""
+  const displayMessage = prefix + message.displayMessage
   const labelRanges = attachmentLabelRanges(message.displayMessage, { partsV2: parts, files: selectedFiles })
+    ?.map(([start, end]) => [prefix.length + start, prefix.length + end])
   // Keep selectors in this task's tool schema, out of the transcript and group notifications.
   // They only locate a snapshot. The host still checks post-Hook admission and revocation.
   const selectors = new Map<string, string>()
@@ -67,7 +73,7 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
     if (!withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
       selectors.set(selector, file.id)
   }
-  return { ...message, labelRanges, toolReferences: {
+  return { ...message, displayMessage, prefix, labelRanges, toolReferences: {
     description: "Use these input IDs in message order (count visible documents including excerpts " +
       "and standalone photos separately, starting at 1): " + ([...selectors.keys()].join(", ") || "none") + ".",
     resolve: (id: string) => selectors.get(id) ?? id

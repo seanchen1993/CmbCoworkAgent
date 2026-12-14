@@ -9,6 +9,21 @@ import { parseUserVisibleBuiltinBrowserContent } from "../features/builtin-brows
 import { projectPrivateBotMentions } from "./bot-private-mentions"
 
 describe("private Bot history mention projection", () => {
+  it("maps a private mention past its duplicate in the filename and a verified quote", () => {
+    const reply = { id: "prior", ordinal: 1, role: "assistant" as const, text: "@A" }
+    const label = "📎 @A.txt"
+    const prefix = formatBotMessageReply("", reply)
+    const text = prefix + label + "@A"
+    const ranges = [[prefix.length, prefix.length + label.length]]
+    const content = [{ type: "text", text, attachmentLayoutVersion: 2, attachmentLabelRanges: ranges }]
+    const origin: BotTaskOrigin = { kind: "user", replyTo: reply, mentions: [
+      { start: prefix.length, end: prefix.length + 2, botId: "selected", label: "A" }
+    ] }
+    expect(projectPrivateBotMentions(origin, content, label + "@A").mentions).toEqual([
+      { start: label.length, end: label.length + 2, botId: "selected", label: "A" }
+    ])
+    expect(projectPrivateBotMentions(origin, content, "@A").mentions).toEqual([])
+  })
   it.each(
     [false, true].flatMap((builtinBrowser) =>
       [false, true].map((groups) => ({ builtinBrowser, groups }))

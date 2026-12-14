@@ -2,7 +2,7 @@ import type { BotMessageMention, BotTaskOrigin } from "../../../shared/bots/cont
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { parseBotMessageReply } from "../../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../../shared/user-input-transport"
-import { cleanUserAttachmentContentForDisplay, userAttachmentSpans } from "../../../shared/user-attachment-display"
+import { attachmentDisplayText, attachmentEditText, cleanUserAttachmentContentForDisplay, userAttachmentSpans } from "../../../shared/user-attachment-display"
 import { parseSkillUseBlock } from "../features/slash-commands/skill-marker"
 import { parseUserVisibleBuiltinBrowserContent } from "../features/builtin-browser/chat-integration"
 
@@ -47,8 +47,8 @@ function cleanAttachments(projection: Projection): Projection | null {
   }
 }
 
-function project(projection: Projection, origin: Extract<BotTaskOrigin, { kind: "user" }>) {
-  let current = cleanAttachments(projection)
+function project(projection: Projection, origin: Extract<BotTaskOrigin, { kind: "user" }>, ordered = false) {
+  let current = ordered ? projection : cleanAttachments(projection)
   if (!current) return null
   if (origin.replyTo) {
     const parsed = parseBotMessageReply(current.text)
@@ -119,8 +119,34 @@ function projectMentions(
 /** Map only host-verified identities through known hydration/display transforms, never search names. */
 export function projectPrivateBotMentions(
   origin: BotTaskOrigin | undefined,
-  nativeContent: string,
+  nativeContent: unknown,
   visibleText: string
-) {
-  return projectMentions(origin, nativeContent, visibleText)
+): ReturnType<typeof projectMentions> {
+  if (typeof nativeContent === "string") return projectMentions(origin, nativeContent, visibleText)
+  const text = attachmentDisplayText(nativeContent)
+  if (text === undefined || origin?.kind !== "user" || !origin.mentions?.length) return { mentions: [] }
+  const authored = attachmentEditText(nativeContent)!
+  const ranges = Array.isArray(nativeContent) ? nativeContent[0].attachmentLabelRanges : undefined
+  const mismatch = { mentions: [], reason: "projection-mismatch" as const }
+  if (authored === text && (ranges?.length || text.includes("📎 "))) return mismatch
+  // Wire coordinates include the browser/reply prefix but exclude leading
+  // whitespace and attachment labels. Restore them before removing the envelope.
+  const parsed = origin.replyTo && parseBotMessageReply(authored)
+  const prefix = (authored.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? BOT_BROWSER_PROMPT_PREFIX.length : 0) +
+    (parsed ? authored.length - parsed.message.length : 0)
+  const body = authored.slice(prefix)
+  const leading = body.length - body.trimStart().length
+  try {
+    const mentions = origin.mentions.map(mention => {
+      let shift = leading
+      for (const [start, end] of ranges ?? []) {
+        if (start > mention.start + shift) break
+        shift += end - start
+      }
+      return { ...mention, start: mention.start + shift, end: mention.end + shift }
+    })
+    const result = project({ text, mentions: parseBotMessageMentions(text, mentions) }, origin, true)
+    if (result?.text !== visibleText) return mismatch
+    return { mentions: parseBotMessageMentions(visibleText, result.mentions) }
+  } catch { return mismatch }
 }

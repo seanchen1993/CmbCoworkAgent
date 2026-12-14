@@ -259,7 +259,7 @@ export function BotConversationTools({
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
   const presentUserText = useCallback(
     (message: Message, text: string) => {
-      if (groupId || typeof message.content !== "string") return text
+      if (groupId) return text
       const origin = taskByMessage.get(message.id)?.origin
       if (origin?.kind !== "user" || !origin.mentions?.length) return text
       const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text)

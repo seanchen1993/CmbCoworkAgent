@@ -4239,8 +4239,10 @@ export class BotStore {
     // without treating its empty sentinel as a rewrite of the user's request.
     const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
     const parts = botTaskParts(task)
-    const compiledBody = parts ? compileBotParts(task, parts, files).message.trim() : undefined
-    const displayAdmitted = Boolean(compiledBody && compiledBody === body?.trim())
+    const compiled = parts ? compileBotParts(task, parts, files) : undefined
+    const compiledBody = compiled?.message.trim()
+    const displayAdmitted = Boolean(compiled && compiledBody &&
+      (compiled.prefix + compiled.message).trim() === body?.trim())
     if (origin.kind === "user" && origin.attachmentSubmission?.excerpts?.length) {
       const submission = origin.attachmentSubmission
       if (!submission.parts) assertPreparedBotExcerpts(submission, body)
@@ -4345,9 +4347,9 @@ export class BotStore {
         `SELECT request_id,input_projection${purpose === "reply" ? ",origin_json" : ""} FROM bot_exchange_archive
          WHERE bot_id=? AND thread_id=? AND request_id IN (${placeholders}) AND (input_projection IS NOT NULL${purpose === "reply" ?
            " OR (json_extract(origin_json,'$.kind')='user' AND json_type(origin_json,'$.replyTo')='object')" : ""})${workFilter}`, args)
-      const layoutReplies: string[] = []
+      const layoutReplies = new Map<string, BotTaskOrigin>()
       const noteLayout = (id: string, origin?: BotTaskOrigin) => {
-        if ((origin?.kind === "user" || origin?.kind === "work") && origin.attachmentDisplayAdmitted) layoutReplies.push(id)
+        if ((origin?.kind === "user" || origin?.kind === "work") && origin.attachmentDisplayAdmitted) layoutReplies.set(id, origin)
       }
       const unchangedIds = archived.filter(row => row.input_projection === null).map(row => String(row.request_id))
       const unchanged = unchangedIds.length ? this.readTranscript?.(threadId, unchangedIds) : undefined
@@ -4373,9 +4375,9 @@ export class BotStore {
       if (purpose === "reply") {
         // A denied provider receipt still fences quotes. Confirmed V2 turns use the
         // authored display order instead of quoting internal image slots or file bodies.
-        const admitted = layoutReplies.filter(id => typeof result.get(id) === "string")
+        const admitted = [...layoutReplies.keys()].filter(id => typeof result.get(id) === "string")
         if (admitted.length) for (const [id, text] of this.readTranscript?.(threadId, admitted, true) ?? [])
-          result.set(id, text)
+          result.set(id, this.replyInputBody(text, layoutReplies.get(id)))
       }
     }
     return result
@@ -4729,8 +4731,16 @@ export class BotStore {
       if (input.attachmentSubmission) {
         if (origin.kind !== "user" || mockSource || (!input.attachmentSubmission.parts && retainedInputFileIds(files, input.message).length !== files.length))
           throw new BotError("INVALID_INPUT", "附件授权与当前请求不一致")
-        const planned = this.planBotAttachments(bot, work, files, input.attachmentSubmission.userText,
-          input.attachmentSubmission.allowTextOnly, input.attachmentSubmission.excerpts)
+        const submission = input.attachmentSubmission
+        // Mention offsets include any quote and browser prefix. V2's verified
+        // question occupies the suffix, with no file envelopes after it.
+        const offset = input.message.trimEnd().length - submission.userText.length
+        const question = submission.parts && mentions.length
+          ? groupAttachmentQuestion(submission.userText, mentions.filter(m => m.start >= offset)
+              .map(m => ({ start: m.start - offset, end: m.end - offset })))
+          : submission.userText
+        const planned = this.planBotAttachments(bot, work, files, question,
+          submission.allowTextOnly, submission.excerpts)
         assertFrozenBotRecipients(input.attachmentSubmission, [planned], files, input.message)
         origin = { ...origin, attachmentDelivery: planned.scope, attachmentSubmission: input.attachmentSubmission, imageAdmission: "pending" }
       }

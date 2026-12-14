@@ -41,6 +41,72 @@ describe("shared image selection for estimates and requests", () => {
       content: human.text + chatImageMarker(visual) })], { source: "desktop", messageId: "current" })).rejects.toThrow("已改变")
   })
 
+  it.each([
+    ["a Bot follow-up", undefined],
+    ["a Bot without an image grant", { source: "bot" as const }],
+    ["a switch to desktop", { source: "desktop" as const }]
+  ] as const)("projects only recorded V2 markers on %s without reading historical Bot pixels", async (_, scope) => {
+    const visual = { ...ref, layoutVersion: 2 as const }
+    const marker = chatImageMarker(visual)
+    const literal = chatImageMarker({ ...visual, id: "user-text" }) + chatImageMarker(ref)
+    const old = new HumanMessage({ id: "old", content: "前" + marker + "后" + literal,
+      additional_kwargs: { cmb_chat_images_source: "bot", cmb_chat_images: [visual],
+        cmb_visible_user_message: "visible " + marker, cmb_bot_prepared_user_request: "prepared " + marker } })
+    const tool = new ToolMessage({ tool_call_id: "call", content: [
+      { type: "image_url", image_url: { url: "data:image/webp;base64,AA==" } }
+    ] })
+    const next = new HumanMessage({ id: "next", content: marker })
+    const messages = [old, tool, next]
+    const before = JSON.stringify(messages)
+    const botHistory = { projections: () => new Map([["old", "approved"]]) }
+    mocks.receipt.mockImplementation((_thread, id) => id === "old"
+      ? { source: "bot", images: [visual] } : undefined)
+    expect(estimateChatImageTokens("thread", messages, scope, { botHistory })).toEqual([0, 0, 0])
+    const result = await materializeChatImages("thread", messages, scope, { botHistory })
+    const label = "chart.png（历史图片未随本次请求发送）"
+    expect(result[0].content).toBe("前" + label + "后" + literal)
+    expect(result[0].additional_kwargs).toEqual({ cmb_bot_attachment_input: true,
+      cmb_visible_user_message: "visible " + label, cmb_bot_prepared_user_request: "prepared " + label })
+    expect(result[1]).toBe(tool)
+    expect(result[2].content).toBe(marker)
+    expect(mocks.size).not.toHaveBeenCalled()
+    expect(mocks.read).not.toHaveBeenCalled()
+    expect(JSON.stringify(messages)).toBe(before)
+  })
+
+  it("projects other V2 turns while sending only the current Bot image", async () => {
+    const visual = { ...ref, layoutVersion: 2 as const }
+    const messages = ["desktop", "stale-bot", "current"].map(id => new HumanMessage({
+      id, content: chatImageMarker({ ...visual, id }), additional_kwargs: id === "desktop" ? {} :
+        { cmb_chat_images_source: "bot", cmb_chat_images: [{ ...visual, id }] }
+    }))
+    mocks.receipt.mockImplementation((_thread, id) => id === "stale-bot" ? undefined :
+      { images: [{ ...visual, id }], source: id === "desktop" ? undefined : "bot" })
+    const scope = { source: "bot" as const, messageId: "current" }
+    expect(estimateChatImageTokens("thread", messages, scope)).toEqual([0, 0, ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    const result = await materializeChatImages("thread", messages, scope)
+    expect(result[0].content).toBe("chart.png（历史图片未随本次请求发送）")
+    expect(result[1].content).toBe("chart.png（历史图片不可用）")
+    expect(result[2].content).toMatchObject([{ type: "image_url" }])
+    expect(mocks.read.mock.calls).toEqual([["thread", "current"]])
+  })
+
+  it("uses a Bot receipt only for text when desktop history has lost its source metadata", async () => {
+    const visual = { ...ref, layoutVersion: 2 as const }
+    const messages = ["bot", "desktop"].map(id =>
+      new HumanMessage({ id, content: chatImageMarker({ ...visual, id }) })
+    )
+    mocks.receipt.mockImplementation((_thread, id) => ({
+      images: [{ ...visual, id }], source: id === "bot" ? "bot" : undefined
+    }))
+    const scope = { source: "desktop" as const }
+    expect(estimateChatImageTokens("thread", messages, scope)).toEqual([0, ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    const result = await materializeChatImages("thread", messages, scope)
+    expect(result[0].content).toBe("chart.png（历史图片未随本次请求发送）")
+    expect(result[1].content).toMatchObject([{ type: "image_url" }])
+    expect(mocks.read.mock.calls).toEqual([["thread", "desktop"]])
+  })
+
   it("estimates the same model-selected pictures that are sent, without reading pixels", async () => {
     const messages = Array.from({ length: 40 }, (_, index) => turn(String(index)))
     const before = JSON.stringify(messages)

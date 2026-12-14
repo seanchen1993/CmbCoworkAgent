@@ -17,6 +17,17 @@ const parts: AttachmentPartV2[] = [{ type: "text", text: literal }, { type: "att
   { type: "text", text: "中间" }, { type: "attachment", attachmentId: "first" }, { type: "text", text: "末尾" }]
 
 describe("visible attachment order and model input", () => {
+  it("retains file bounds when editing from a raw checkpoint fallback", async () => {
+    const { readCheckpointToolReplayMessages } = await import("./checkpoint-transcript")
+    const label = "📎 note.txt"
+    const messages = readCheckpointToolReplayMessages({ channel_values: { messages: [
+      { type: "human", id: "turn", content: "internal", additional_kwargs: {
+        cmb_visible_user_message: label + "请看", cmb_attachment_layout_version: 2,
+        cmb_attachment_label_ranges: [[0, label.length]]
+      } }
+    ] } })
+    expect(attachmentEditText(messages[0]?.content)).toBe("请看")
+  })
   it("places selected pixels at the caret, parsed figures beside their text and unplaced figures after the document", () => {
     const result = compileAttachmentMessageV2(parts, [doc, photo])
     expect(result.chatImages.map(ref => ref.id)).toEqual(["photo", "chart1", "chart2"])

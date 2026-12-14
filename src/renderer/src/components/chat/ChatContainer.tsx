@@ -7975,7 +7975,7 @@ export function ChatContainer({
 
       const legacyInput = attachmentUserText(rawMessage, cleanedMessage,
         [...atFileResolution.textEdits, ...selectedBotMentions])
-      const botParts = v2WriteEnabled && surface === "bot" && (!selectedBotMentions.length || legacyInput)
+      const botParts = v2WriteEnabled && surface === "bot"
         ? botSubmissionParts("private:" + threadId, input, resolvedAttachments, rawMessage, atFileResolution.textEdits) : undefined
       const botText = botParts?.map(part => part.type === "text" ? part.text : "").join("")
       const authoredInput = ordered ? ordered.map(part => part.type === "text" ? part.text : "").join("") :
@@ -8074,7 +8074,9 @@ export function ChatContainer({
       if (hasVisualFiles || botParts) {
         try {
           deliveryPlan = await authorizeAttachmentDelivery(
-            allow => preflightFiles(resolvedAttachments, authoredInput, allow, false, botParts ?? ordered), recipients =>
+            // Keep selected mentions in ordered text, but never count just an address as a question.
+            allow => preflightFiles(resolvedAttachments, botParts && !legacyInput ? "" : authoredInput,
+              allow, false, botParts ?? ordered), recipients =>
               chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
               latestModelSelection.current === currentModel && confirmTextDelivery(recipients),
             recipients => { if (hasVisualFiles) reviewAttachmentChange(shownAtSubmit, recipients) }

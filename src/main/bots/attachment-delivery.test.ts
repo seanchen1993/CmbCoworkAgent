@@ -42,6 +42,63 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("keeps the verified quote and browser envelope while removing labels only from the edit", async () => {
+    const { db, store, a } = fixture()
+    try {
+      const { formatBotMessageReply } = await import("../../shared/bots/message-reply")
+      const { BOT_BROWSER_PROMPT_PREFIX: browser } = await import("../../shared/user-input-transport")
+      const { attachmentEditText, attachmentDisplayBlock } = await import("../../shared/user-attachment-display")
+      const reply = { id: "prior", ordinal: 2, role: "assistant" as const, text: "previous" }
+      vi.spyOn(store, "messageReply").mockReturnValue(reply)
+      const id = store.retainInputFile(a.id, report,
+        join(tmpdir(), ".bot-deliveries", "a".repeat(64), "report.docx")).botInputId!
+      const recipients = store.preflightAttachments({ botId: a.id, userText: "请看", inputIds: [id] })
+      const parts = [{ type: "attachment" as const, attachmentId: id }, { type: "text" as const, text: "请看" }]
+      const message = formatBotMessageReply(browser + "请看", reply)
+      const task = store.enqueue({ botId: a.id, requestId: "quoted-files", inputFileIds: [id],
+        message, replyToId: reply.id, attachmentSubmission: { userText: "请看", recipients, parts } })
+      const { compileBotParts } = await import("./input-images")
+      const compiled = compileBotParts(task, parts, store.inputFiles(a.id, [id]))
+      const visible = compiled.displayMessage
+      expect(visible).toBe(formatBotMessageReply(browser + "📎 report.docx请看", reply))
+      expect(attachmentEditText([attachmentDisplayBlock(visible, compiled.labelRanges)])).toBe(message)
+      store.transition(task.id, "running")
+      store.recordPreparedInput(task.id, compiled.prefix + compiled.message)
+      store.attachmentTransportEvent(task.id, "attempt")
+      store.attachmentTransportEvent(task.id, "confirmed")
+      const reader = new BotStore(db, Date.now, () => new Map([[task.requestId, visible]]))
+      expect(reader.inputProjections(a.id, task.threadId, [task.requestId], undefined, "reply").get(task.requestId))
+        .toBe(browser + "📎 report.docx请看")
+    } finally { db.close() }
+  })
+
+  it("preserves reversed files around a selected private mention without making it authored text", async () => {
+    const { db, store, a, b, c } = fixture()
+    try {
+      for (const bot of [a, b]) {
+        const ids = ["one.docx", "two.docx"].map(filename =>
+          store.retainInputFile(bot.id, { ...report, filename, textSource: { firstAuthorOffset: null } },
+            join(tmpdir(), ".bot-deliveries", "b".repeat(64), filename)).botInputId!)
+        const userText = "@C"
+        const parts = [{ type: "attachment" as const, attachmentId: ids[1] },
+          { type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: ids[0] }]
+        const recipients = store.preflightAttachments({ botId: bot.id, inputIds: ids, userText, allowTextOnly: true })
+        const submit = () => store.enqueue({ botId: bot.id, requestId: "inline-" + bot.id,
+          message: userText, inputFileIds: ids, mentions: [{ start: 0, end: 2, botId: c.id, label: "C" }],
+          attachmentSubmission: { userText, recipients, parts, allowTextOnly: true } })
+        if (bot.id === b.id) {
+          expect(submit).toThrow("没有可发送")
+          continue
+        }
+        const task = submit()
+        const { compileBotParts } = await import("./input-images")
+        const compiled = compileBotParts(task, parts, store.inputFiles(bot.id, ids))
+        expect(compiled.displayMessage).toBe("📎 two.docx@C📎 one.docx")
+        expect(compiled.message).not.toContain("<attachment")
+      }
+    } finally { db.close() }
+  })
+
   it("uses the default for TXT through skill dispatch and preserves each group's route on retry", async () => {
     const f = fixture()
     const { store, a, b, c } = f
