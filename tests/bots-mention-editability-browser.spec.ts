@@ -33,7 +33,8 @@ function Fixture(){
  const props={...value,...(bounded?{layoutKey:key,attachments:files,updateAttachments:next=>{setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next))}}:{}),members:[],inputRef:ref,onEdit:next=>{state.edits.push(next);state.editCaret=ref.current?.selectionStart;setValue(next);if(bounded)localStorage.setItem('fixture-text',JSON.stringify(next))},onCancelReply:()=>false,onPasteFiles:()=>{}};
  props.onPasteError=message=>state.pasteError=message;
  props.onPasteInputs=()=>state.add("pasted.png");
- return state.mode==='group'?<BotGroupMentionInput {...props}/>:<BotPrivateMentionInput {...props} privateChat={{groups:[],files:bounded?[{id:'pick',displayPath:'picked.txt'}]:[],disabled:state.disabled,onSelectFile:(file,range)=>state.add(file.id,range),onKeyDown:()=>{},onCaret:offset=>state.carets.push(offset)}}/>;
+ const input=state.mode==='group'?<BotGroupMentionInput {...props}/>:<BotPrivateMentionInput {...props} privateChat={{groups:[],files:bounded?[{id:'pick',displayPath:'picked.txt'}]:[],disabled:state.disabled,onSelectFile:(file,range)=>state.add(file.id,range),onKeyDown:()=>{},onCaret:offset=>state.carets.push(offset)}}/>;
+ return <div onDrop={event=>{event.preventDefault();state.add('dropped')}}>{input}</div>;
 }
 state.render=()=>root.render(<Fixture key={state.mode+state.generation}/>);
 state.render();`
@@ -121,6 +122,18 @@ state.render();`
         state.render()
       }, mode)
       await page.getByRole("textbox", { name: mode === "private" ? "私聊消息" : "群聊消息" }).click()
+      await page.keyboard.insertText("after")
+      // A native drop can arrive before the editor sees the asynchronous selectionchange.
+      await rich.evaluate(element => {
+        window.getSelection()!.collapse(element.querySelector("p")!.firstChild!, 0)
+        const data = new DataTransfer()
+        data.items.add(new File(["x"], "drop.txt", { type: "text/plain" }))
+        element.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }))
+      })
+      assert.deepEqual(await parts(), ["dropped", "after"])
+      await page.evaluate(() => Reflect.get(window, "fixture").accept())
+      await atoms.waitFor({ state: "detached" })
+      await rich.click()
       await add("first")
       await page.keyboard.insertText("AB")
       await rich.press("Home")

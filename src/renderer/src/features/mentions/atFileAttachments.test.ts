@@ -19,6 +19,22 @@ afterEach(() => {
 })
 
 describe("bounded @file attachment reads", () => {
+  it("does not admit hidden image jobs for typed text-only workspace references", async () => {
+    const workspace = "/work"
+    const files = ["x.png", "source.html", "notes.txt"].map(path => ({ path, is_dir: false, size: 11 })) as FileInfo[]
+    const rawMessage = "看看 @x.png"
+    const read = vi.fn()
+    expect(workspaceMentionDraftView(rawMessage, [], [], workspace, files, [], false).paths).toEqual([])
+    expect(workspaceMentionDraftView(rawMessage, [], [], workspace, files, [], true).paths).toEqual(["x.png"])
+    const mixed = rawMessage + " @source.html @notes.txt"
+    expect(workspaceMentionDraftView(mixed, [], [], workspace, files, [], false).paths).toEqual(["notes.txt"])
+    const resolved = await resolveAtFileAttachments({ rawMessage, attachments: [], mentionedFiles: [],
+      workspacePath: workspace, workspaceFiles: files, maxAttachments: 256, maxTotalChars: 24000,
+      readWorkspaceFile: read })
+    expect(resolved).toMatchObject({ cleanedMessage: rawMessage, attachments: [], textEdits: [] })
+    expect(read).not.toHaveBeenCalled()
+  })
+
   it("consumes an exact typed reference to an already prepared workspace job without fetching a second original", async () => {
     const prepared = { filename: "report.docx", filePath: "bot-input:opaque", draftWorkspaceJob: "/work/report.docx",
       botInputId: "current-input", size: 20, content: "Row 2", mimeType: "application/octet-stream", truncated: false }

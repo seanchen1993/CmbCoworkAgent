@@ -1173,6 +1173,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         )
       : []
     if (!isCurrent()) return
+    if (files !== newChatFilesRef.current) throw new Error("附件已变化，已保留新聊天草稿，请重试。")
     if (useBotGroupDrafts.getState().drafts[key]?.revision !== current?.revision)
       throw new Error("群聊草稿已变化，请重试。")
     const text = newChatDraftRef.current
@@ -1390,6 +1391,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           () => attempt === newChatAttempt.current
         )
         if (attempt !== newChatAttempt.current) return
+        if (selectedFiles !== newChatFilesRef.current) throw new Error("附件已变化，已保留新聊天草稿，请重试。")
         const text = newChatDraftRef.current
         const actions = threadContext.getThreadActions(bot.threadId)
         if (send) {

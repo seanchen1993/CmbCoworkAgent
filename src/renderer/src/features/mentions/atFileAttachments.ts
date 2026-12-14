@@ -338,12 +338,15 @@ export function splitWorkspaceTokens(text: string, boundaries: readonly number[]
 export function workspaceMentionDraftView(
   input: string, protectedRanges: readonly { start: number; end: number }[],
   selected: readonly MentionedWorkspaceFile[], workspace: string,
-  files: readonly FileInfo[], attachments: readonly FileAttachment[]
+  files: readonly FileInfo[], attachments: readonly FileAttachment[], allowImages = true
 ) {
   let fileText = input
   for (const range of [...protectedRanges].sort((a, b) => b.start - a.start))
     fileText = fileText.slice(0, range.start) + " ".repeat(range.end - range.start) + fileText.slice(range.end)
-  const matches = matchedWorkspaceMentions(fileText, files, true)
+  // A text-only workspace mention must not acquire pixels during job admission.
+  // Leave HTML to the plain source reader when visual documents are disabled.
+  const eligible = (path: string) => allowImages || (!isChatImagePath(path) && !isVisualDocumentPath(path))
+  const matches = matchedWorkspaceMentions(fileText, files, allowImages).filter(file => eligible(file.path))
   const paths = new Map<string, string>()
   const existing = selectedWorkspacePaths(attachments)
   const add = (path: string) => {
@@ -354,7 +357,9 @@ export function workspaceMentionDraftView(
     }
     return existing.get(key)!
   }
-  for (const chip of selected) if (isMentionedWorkspaceFileForWorkspace(chip, workspace)) add(chip.workspaceFilePath)
+  for (const chip of selected)
+    if (eligible(chip.workspaceFilePath) && isMentionedWorkspaceFileForWorkspace(chip, workspace))
+      add(chip.workspaceFilePath)
   const { textEdits } = stripHandledAtFileMentions(input,
     new Map(matches.map(file => [normalizeAtFileMentionPath(file.path), add(file.path)])), protectedRanges)
   const replacing = selected.filter(file => isMentionedWorkspaceFileForWorkspace(file, workspace) &&

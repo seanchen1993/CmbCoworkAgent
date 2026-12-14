@@ -7183,7 +7183,9 @@ export function ChatContainer({
       }
 
       clearError()
-      if (fileJobScope && !sideComposer) {
+      if (fileJobScope && !sideComposer &&
+          (allowWorkspaceImages || managedTurn?.attachWorkspaceFile ||
+            !isVisualDocumentPath(selection.mentionedFile.workspaceFilePath))) {
         const selected = [workspaceCandidateInput(selection.mentionedFile.workspaceFilePath, fileJobScope)]
         if (inlineEnabled) {
           void handleAttachmentInputs(selected, { start: atFileMentions.mode.startPos, end: atFileMentions.mode.endPos })
@@ -7796,7 +7798,7 @@ export function ChatContainer({
       // item lifecycle as an explicit selection, before any part of the draft is cleared.
       if (fileJobScope && workspacePath && !sideComposer && (trimmedInput.includes("@") || mentionedFiles.length)) {
         const { paths, replacing } = workspaceMentionDraftView(trimmedInput, protectedRanges, mentionedFiles,
-          workspacePath, workspaceFiles, attachments)
+          workspacePath, workspaceFiles, attachments, allowWorkspaceImages || Boolean(managedTurn?.attachWorkspaceFile))
         if (paths.length) {
           const current = threadContext.getThreadState(threadId)
           if (!chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||

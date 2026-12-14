@@ -1351,7 +1351,9 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       })
       await page.waitForFunction(() => !!Reflect.get(window, "fixture").batchState().forgot)
     }
-    for (const target of ["group", "private"]) for (const cold of [false, true]) {
+    for (const target of ["group", "private"]) for (const scenario of ["quota", "cold", "late"]) {
+      const cold = scenario === "cold"
+      const late = scenario === "late"
       await resetFixture()
       await openLocalComposer()
       if (target === "private") {
@@ -1359,15 +1361,25 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
       }
       const receipt = await page.evaluate(
-        ({ target, cold }) => {
+        ({ target, cold, late }) => {
           const f = Reflect.get(window, "fixture")
           if (cold) f.delayedHandoff(false)
-          return f.seedDestination(target, !cold)
+          if (late) {
+            f.delayedHandoff()
+            const file = Reflect.get(window, "api").file
+            const run = file.runJob
+            file.runJob = async (...args: unknown[]) => {
+              file.runJob = run
+              await new Promise(resolve => { f.releaseJob = resolve })
+              return run(...args)
+            }
+          }
+          return f.seedDestination(target, !cold && !late)
         },
-        { target, cold }
+        { target, cold, late }
       )
       await draft.fill("NEW")
-      if (cold) await page.locator('input[type="file"]').setInputFiles(inside)
+      if (cold || late) await page.locator('input[type="file"]').setInputFiles(inside)
       const commit = async () => {
         if (target === "private") return recipients.press("Enter")
         await recipients.click()
@@ -1376,6 +1388,33 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       }
       const parts = () => page.evaluate(() => Reflect.get(window, "fixture").destinationParts())
       await commit()
+      if (late) {
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseJob)
+        await draft.click()
+        await draft.press("End")
+        await draft.evaluate(element => {
+          const data = new DataTransfer()
+          data.setData("text/plain", "pasted")
+          data.items.add(new File(["second"], "second.txt", { type: "text/plain" }))
+          element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+        })
+        await page.locator(".bot-new-chat").getByText("second.txt", { exact: true }).waitFor()
+        await page.evaluate(() => Reflect.get(window, "fixture").releaseJob())
+        await page.getByRole("alert").getByText(/附件已变化/).waitFor()
+        assert.equal(await authoredDraft(), "NEWpasted")
+        assert.deepEqual(await parts(), ["L", receipt, "R"])
+        assert.equal(await page.evaluate(() => !!Reflect.get(window, "fixture").releaseAck), false)
+        await commit()
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
+        const batch = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.equal(batch.text, "LR\n\nNEWpasted")
+        assert.equal(batch.accepts, 1)
+        assert.equal(batch.target.length, 3)
+        assert.equal(new Set(batch.target).size, 3)
+        await page.evaluate(() => Reflect.get(window, "fixture").releaseAck())
+        await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+        continue
+      }
       if (cold) {
         await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
         const before = await page.evaluate(() => Reflect.get(window, "fixture").batchState())

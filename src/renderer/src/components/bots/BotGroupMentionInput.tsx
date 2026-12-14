@@ -18,7 +18,7 @@ import {
   type NodeViewProps
 } from "@tiptap/react"
 import type { EditorView } from "@tiptap/pm/view"
-import { EditorState } from "@tiptap/pm/state"
+import { EditorState, TextSelection } from "@tiptap/pm/state"
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history"
 import { BotUndoFiles } from "@/lib/bot-undo-files"
 import { FileText, Users } from "lucide-react"
@@ -192,6 +192,19 @@ function BotMentionInput<M extends Mention>({
         return Boolean(event.dataTransfer?.files.length)
       },
       handleDOMEvents: {
+        drop(view, event) {
+          // Chromium may dispatch a file drop before selectionchange (e.g. Home).
+          // Read the active caret now, before the composer claims attachment slots.
+          if (event.dataTransfer?.files.length && view.hasFocus() && !view.composing) {
+            const selection = view.dom.ownerDocument.getSelection()
+            if (selection?.isCollapsed && selection.anchorNode && view.dom.contains(selection.anchorNode)) {
+              const pos = view.posAtDOM(selection.anchorNode, selection.anchorOffset)
+              if (pos >= 0 && (view.state.selection.head !== pos || !view.state.selection.empty))
+                view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(pos))))
+            }
+          }
+          return false
+        },
         cut(view, event) {
           if (!event.clipboardData || !view.editable || view.state.selection.empty) return false
           const slice = view.state.selection.content()
