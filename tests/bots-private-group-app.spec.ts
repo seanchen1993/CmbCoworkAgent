@@ -13,17 +13,7 @@ import { _electron, type Page } from "playwright"
 import { WebSocketServer, type WebSocket } from "ws"
 import { botTestAppOutput } from "./support/bot-test-app"
 import { waitForBotAppState } from "./support/bot-app-state"
-
-async function openBotChats(page: Page): Promise<void> {
-  const chats = page.locator(".bots-workspace")
-  const manage = page.getByRole("button", { name: /^Bot 会话与管理/ })
-  const entry = page.getByRole("button", { name: "Bots 工作区", exact: true })
-  await chats.or(manage).or(entry).first().waitFor()
-  if (await chats.isVisible()) return
-  if (!await manage.isVisible()) await entry.click()
-  await manage.click()
-  await chats.waitFor()
-}
+import { openBotChats } from "./support/open-bot-chats.cjs"
 
 async function main() {
   const root = resolve("."),

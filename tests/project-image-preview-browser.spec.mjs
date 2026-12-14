@@ -123,6 +123,9 @@ try {
     server: {
       host: "127.0.0.1",
       port: 0,
+      // Electron writes its profile under the fixture. Watching those cache writes
+      // can reload the page mid-test. Only the explicit page.reload() should do so.
+      watch: null,
       fs: { allow: [root, await realpath(join(root, "node_modules"))] }
     }
   })
