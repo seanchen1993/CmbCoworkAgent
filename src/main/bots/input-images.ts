@@ -16,6 +16,14 @@ import {
 import { stageChatImage, holdBotImageStage, chatImageIdForKey } from "../chat-images"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { inputFileSnapshot, retainedInputFileIds } from "./input-files"
+import { parseSkillUseBlock, SKILL_USE_TAG_NAME } from "../../shared/skill-use-block"
+
+export function literalBotSkillMarker(text: string): string {
+  const parsed = parseSkillUseBlock(text)
+  if (!parsed) return text
+  const start = text.lastIndexOf(`<${SKILL_USE_TAG_NAME}>`)
+  return text.slice(0, start) + "&lt;" + text.slice(start + 1)
+}
 
 export function botStageKey(task: BotTask, file: BotInputFile) {
   return JSON.stringify([task.requestId, file.id, inputFileSnapshot(file).digest])
@@ -73,7 +81,10 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
     if (!withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
       selectors.set(selector, file.id)
   }
-  return { ...message, displayMessage, prefix, labelRanges, toolReferences: {
+  // Match the private runtime's literal projection before binding the post-Hook
+  // grants. Display and edit text still carry the author's original example.
+  const body = origin.kind === "group" ? message.message : literalBotSkillMarker(message.message)
+  return { ...message, message: body, displayMessage, prefix, labelRanges, toolReferences: {
     description: "Use these input IDs in message order (count visible documents including excerpts " +
       "and standalone photos separately, starting at 1): " + ([...selectors.keys()].join(", ") || "none") + ".",
     resolve: (id: string) => selectors.get(id) ?? id

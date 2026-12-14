@@ -3104,7 +3104,7 @@ export class BotStore {
           selections.set(id, { name: namedSkill.name, path: namedSkill.path })
         } else if (!row.mock_source_json && origin.kind === "user") {
           if (origin.explicitSkill) selections.set(id, origin.explicitSkill)
-          else {
+          else if (!origin.attachmentSubmission?.parts) {
             const selected = parseSkillUseBlock(text)
             if (selected) selections.set(id, { name: selected.skillName, path: selected.skillPath })
           }

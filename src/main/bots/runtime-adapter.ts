@@ -20,7 +20,7 @@ import { lstatSync, realpathSync } from "node:fs"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { createThread, getThreadCore, updateThread } from "../db"
 import { boundChatImageReceipt } from "../chat-images"
-import { hasBotInputImages, prepareBotInputImages, botBoundImageIds, botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
+import { hasBotInputImages, prepareBotInputImages, botBoundImageIds, botTaskParts, botV2InputIds, compileBotParts, literalBotSkillMarker } from "./input-images"
 import { botInputImageCount } from "../../shared/bots/input-files"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
 import {
@@ -54,8 +54,6 @@ import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { parseBotMessageMentions } from "../../shared/bots/message-mentions"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
-import { SKILL_USE_TAG_NAME } from "../../shared/skill-use-block"
-import { parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { BotRunPort, LocalBotHost } from "./host"
 import { isBotDeliverySnapshotPath, type BotHistoricalDeliveryReference, type BotHistoricalDeliveryUse } from "./delivery-receipt"
 import type { BotWorkflowReference } from "./store"
@@ -176,13 +174,6 @@ function botModelId(bot: BotDefinition): string | undefined {
 function defaultBotModelId(): string | undefined {
   const model = getAvailableModelConfigOrDefault()
   return model ? toModelRef(model) : undefined
-}
-
-function literalBotSkillMarker(text: string): string {
-  const parsed = parseSkillUseBlock(text)
-  if (!parsed) return text
-  const start = text.lastIndexOf(`<${SKILL_USE_TAG_NAME}>`)
-  return text.slice(0, start) + "&lt;" + text.slice(start + 1)
 }
 
 function memoryUserText(task: Pick<BotTask, "message" | "origin" | "workId">, prepared = task.message): string {

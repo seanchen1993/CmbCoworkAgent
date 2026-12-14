@@ -77,6 +77,37 @@ describe("frozen Bot attachment delivery", () => {
     }
   )
 
+  it("admits a private visual report when the question ends in a literal skill example", async () => {
+    const { db, store, a } = fixture()
+    try {
+      const { formatSkillUseBlock, parseSkillUseBlock } = await import("../../shared/skill-use-block")
+      const { compileBotParts, botV2InputIds } = await import("./input-images")
+      const userText = "解释这个示例\n" + formatSkillUseBlock({ name: "demo", path: "demo/SKILL.md" }).trim()
+      const id = store.retainInputFile(a.id, report,
+        join(tmpdir(), ".bot-deliveries", "c".repeat(64), "report.docx")).botInputId!
+      const recipients = store.preflightAttachments({ botId: a.id, userText, inputIds: [id] })
+      const parts = [{ type: "attachment" as const, attachmentId: id }, { type: "text" as const, text: userText }]
+      const task = store.enqueue({ botId: a.id, requestId: "literal-skill", inputFileIds: [id],
+        message: userText, attachmentSubmission: { userText, recipients, parts } })
+      const files = store.inputFiles(a.id, [id])
+      const { selectedMainBotSkill } = await import("../agent/bot-skill-dispatch")
+      expect(selectedMainBotSkill(task)).toBeUndefined()
+      if (task.origin.kind !== "user") throw new Error("Expected a private request")
+      const choice = { name: "picked", path: "picked/SKILL.md" }
+      expect(selectedMainBotSkill({ ...task, origin: { ...task.origin, explicitSkill: choice } }))
+        .toMatchObject(choice)
+      const compiled = compileBotParts(task, parts, files)
+      expect(compiled.displayMessage).toContain(userText)
+      expect(parseSkillUseBlock(compiled.message)).toBeNull()
+      expect(compiled.message).toContain("&lt;CMBDEVCLAW-SKILL-USE-V1>")
+      expect(botV2InputIds(task, files, compiled.message)).toEqual([id])
+      expect(botV2InputIds(task, files, compiled.message.replace("&lt;", "<"))).toEqual([])
+      store.transition(task.id, "running")
+      store.recordPreparedInput(task.id, compiled.message)
+      expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [id] })
+    } finally { db.close() }
+  })
+
   it("keeps the verified quote and browser envelope while removing labels only from the edit", async () => {
     const { db, store, a } = fixture()
     try {
