@@ -2008,6 +2008,48 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(await composer.inputValue(), "Wait for admission")
     assert.equal(await queue.count(), 0)
+    const accept = async () => {
+      await app.evaluate((_electron, workspace) => {
+        const [run] = globalThis.attachmentQueueFixture.runs
+        run.sender.send(run.channel, { type: "custom", data: { type: "user_prompt_accepted", workspacePath: workspace } })
+      }, workspacePath)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    }
+    if (process.argv.includes("--pending-file")) {
+      // The second insertion only changes the internal layout until its read completes.
+      await page.evaluate(() => {
+        const read = FileReader.prototype.readAsArrayBuffer
+        FileReader.prototype.readAsArrayBuffer = function (file) {
+          if (file.name !== "second.txt") return read.call(this, file)
+          FileReader.prototype.readAsArrayBuffer = read
+          globalThis.finishSecondRead = () => read.call(this, file)
+        }
+      })
+      await composer.press("End")
+      const ready = dropFile("second.txt", Buffer.from("LATER_FILE"))
+      await page.waitForFunction(() => typeof globalThis.finishSecondRead === "function")
+      await accept()
+      const retained = await composer.inputValue()
+      await composer.press("End")
+      await page.keyboard.insertText(" AFTER")
+      await page.evaluate(() => globalThis.finishSecondRead())
+      await ready
+      assert.equal(retained, "Wait for admission")
+      assert.equal(await composer.inputValue(), "Wait for admission AFTER")
+      await composer.press("Enter")
+      await queue.first().waitFor({ timeout: 8000 })
+      const [queued] = await page.evaluate(id =>
+        JSON.parse(localStorage.getItem("cmbcowork:message-queue:" + id)), threadId)
+      const { files, partsV2 } = queued.attachmentInputs
+      assert.equal(files.length, 2)
+      assert.equal(files[1].content, "LATER_FILE")
+      assert.deepEqual(partsV2.slice(-2), [
+        { type: "attachment", attachmentId: files[1].attachmentId },
+        { type: "text", text: " AFTER" }
+      ])
+      console.log("Prompt acceptance preserved a pending file's position before subsequent text")
+      return
+    }
     // Even before the live handler settles, a different draft can enqueue.
     await composer.press("End")
     await page.keyboard.insertText(" again")
@@ -2019,11 +2061,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     assert.equal(parked[0].attachmentInputs.userText, "Wait for admission again")
     assert.equal(parked[0].attachmentInputs.files[0].content, "ACK_TEST_FILE")
     await composer.fill("New draft")
-    await app.evaluate((_electron, workspace) => {
-      const [run] = globalThis.attachmentQueueFixture.runs
-      run.sender.send(run.channel, { type: "custom", data: { type: "user_prompt_accepted", workspacePath: workspace } })
-    }, workspacePath)
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await accept()
     assert.equal(await composer.inputValue(), "New draft")
     assert.equal(await app.evaluate(() => globalThis.attachmentQueueFixture.runs.length), 1)
     console.log("Delayed prompt acceptance blocked duplicate TXT submission and preserved a later edit")

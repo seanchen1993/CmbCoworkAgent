@@ -7464,7 +7464,8 @@ export function ChatContainer({
     e.preventDefault()
     const liveComposerSource = () => {
       const draft = threadContext.getThreadState(threadId)
-      return imageComposerSource(draft, inlineEnabled ? inline.semanticParts(draft.draftInput) : undefined)
+      return imageComposerSource(draft, inlineEnabled
+        ? inline.semanticParts(draft.draftInput, draft.draftInline) : undefined)
     }
     const shownAtSubmit = presentedDelivery.current
     if (fileJobs.hasUnresolved()) {
@@ -8154,10 +8155,11 @@ export function ChatContainer({
       const clearClaimedDraft = () => {
         const currentDraft = threadContext.getThreadState(threadId)
         const unchangedText = currentDraft.draftInput === input
-        // A delayed acceptance must not detach the atoms in a newly edited draft.
+        // An in-progress drop changes the layout before it publishes an attachment.
         if (!sideComposer && !managedTurn && keepComposerDraft && !defaultText &&
             (!unchangedText || currentDraft.draftAttachments !== claimedAttachments ||
-              currentDraft.draftMentionedWorkspaceFiles !== claimedMentionedFiles)) return
+              currentDraft.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
+              (imageSource !== undefined && liveComposerSource() !== imageSource))) return
         if (!defaultText && unchangedText &&
           (!managedTurn?.mentionOptions || currentDraft.draftBotMentions === draftBotMentions)) {
           if (surface === "bot" && currentDraft.draftAttachments === claimedAttachments)

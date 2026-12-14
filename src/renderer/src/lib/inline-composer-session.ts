@@ -93,8 +93,10 @@ export class InlineComposerSession {
       draft.parts.flatMap(part => part.type === "attachment" ? [part.attachmentId] : [])))
   }
 
-  semanticParts(value: string) {
-    const draft = this.current(value)
+  semanticParts(value: string, threadDraft?: InlineDraft) {
+    // A delayed receipt may outlive the editor instance that submitted this text.
+    const draft = threadDraft && inlineDisplay(threadDraft.parts) === value
+      ? threadDraft : this.current(value)
     return draft.parts.some(part => part.type !== "text") ? expandedParts(draft.parts) : undefined
   }
 

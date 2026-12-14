@@ -20,6 +20,16 @@ describe("inline attachment editor", () => {
     expect(session.replaceText("after", "goal")?.parts).toEqual([first, { type: "text", text: "goal" }, second])
     expect(session.undo("goal", false)?.parts).toEqual([first, { type: "text", text: "after" }, second])
   })
+  it("checks the current thread layout when an old editor receives a delayed receipt", () => {
+    const original = new InlineComposerSession()
+    const first = original.edit("AB", 0, 0, [{ type: "attachment", attachmentId: "first" }])
+    const reopened = new InlineComposerSession()
+    reopened.restore(first)
+    const pending = reopened.edit("AB", 1, 1, [{ type: "attachment", attachmentId: "second" }])
+    expect(original.semanticParts("AB", pending)).toEqual(pending.parts)
+    expect(original.semanticParts("AB")).toEqual(first.parts)
+    expect(original.semanticParts("changed", pending)).toBeUndefined()
+  })
   it("preserves the replacement caret between a pair of surviving characters", () => {
     const draft = replaceInline([{ type: "text", text: "ABCD" }], 1, 3, [{ type: "text", text: "XX" }])
     expect(inlineDisplay(draft.parts)).toBe("AXXD")
