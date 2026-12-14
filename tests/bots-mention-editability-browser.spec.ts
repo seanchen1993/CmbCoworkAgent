@@ -24,6 +24,7 @@ function Fixture(){
  const [value,setValue]=useState(()=>bounded ? JSON.parse(localStorage.getItem('fixture-text')||'{"text":"","mentions":[]}') : {text:'@Peer saved draft',mentions:[{start:0,end:5,botId:'peer',label:'Peer'}]});
  const [files,setFiles]=useState(()=>bounded?JSON.parse(localStorage.getItem('fixture-files')||'[]'):[]);
  state.selection=()=>ref.current?.selectionStart;
+ state.replaceText=text=>setValue({text,mentions:[]});
  state.remove=id=>ref.current.removeAttachment(id);
  state.add=(id,range)=>{const next=[...files,{attachmentId:id,filename:id,size:1,content:'test'}];setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next));ref.current.insertAttachments([id],range)};
  state.accept=()=>{clearBotEditorLayout(key);setValue({text:'',mentions:[]});setFiles([]);localStorage.removeItem('fixture-text');localStorage.removeItem('fixture-files')};
@@ -119,6 +120,17 @@ state.render();`
       state.render()
     })
     await page.getByRole("textbox", { name: "私聊消息" }).click()
+    await add("leading")
+    await page.keyboard.insertText("/bro")
+    assert.deepEqual(await parts(), ["leading", "/bro"])
+    await page.evaluate(() => Reflect.get(window, "fixture").replaceText(""))
+    await page.waitForFunction(() => Reflect.get(window, "fixture").selection() === 0)
+    assert.equal(await atoms.count(), 1)
+    await page.keyboard.insertText("after")
+    assert.deepEqual(await parts(), ["leading", "after"])
+    await page.evaluate(() => Reflect.get(window, "fixture").accept())
+    await atoms.waitFor({ state: "detached" })
+    await rich.focus()
     await page.keyboard.insertText("ABCD")
     await rich.press("Home")
     await rich.press("ArrowRight")

@@ -301,7 +301,7 @@ import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, p
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import type { AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
-import { reviewAttachmentChange, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { ordinarySubmissionFile, reviewAttachmentChange, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -6766,7 +6766,8 @@ export function ChatContainer({
     if (botPreflight) return botPreflight(files, userText, allowTextOnly, displayOnly)
     if (!desktopImageSurface || managedUpload) throw new Error("当前会话无法核对附件发送范围")
     const result = await window.api.file.preflightAttachmentDelivery({
-      threadId, workspacePath: workspacePath ?? null, modelId: currentModel, files, userText, allowTextOnly,
+      threadId, workspacePath: workspacePath ?? null, modelId: currentModel,
+      files: files.map(ordinarySubmissionFile), userText, allowTextOnly,
       ...(partsV2 ? { partsV2 } : {})
     })
     return [{ botId: "", scope: deliveryScope(result), fileSummaries: result.fileSummaries }]
@@ -7967,11 +7968,12 @@ export function ChatContainer({
       if (isBtwSubmissionBlocked(threadId)) return
       const {
         cleanedMessage,
-        attachments: parsedAttachments,
+        attachments: selectedFiles,
         mentionCountLimitHit,
         mentionAttachmentLimitHit,
         warningMessage: atFileWarningMessage
       } = atFileResolution
+      const parsedAttachments = surface === "bot" ? selectedFiles : selectedFiles.map(ordinarySubmissionFile)
       const useOrdered = v2WriteEnabled && submissionParts && surface !== "bot" &&
         (parsedAttachments.length > 0 || /<\/?attachment\b/i.test(rawMessage))
       const resolvedAttachments = useOrdered ? parsedAttachments.map(file => file.attachmentId ? file :

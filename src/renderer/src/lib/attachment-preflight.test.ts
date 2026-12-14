@@ -1,10 +1,31 @@
 import { describe, expect, it, vi } from "vitest"
-import { attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery,
+import { ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery,
   inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
 import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 
 const text: AttachmentDeliveryScope = { version: 1, mode: "text", capability: "text", modelId: "m", omittedImages: 20 }
 const recipient = [{ botId: "b", scope: text }]
+
+it("sends detached Bot text beside an ordinary image without carrying the Bot's original", async () => {
+  const { validateOrdinaryAttachmentInputs } = await import("../../../shared/ordinary-attachment-delivery")
+  const { compileAttachmentMessageV2 } = await import("../../../shared/attachment-message-v2")
+  const source = { botInputId: "retained-id", attachmentId: "doc", filename: "existing.md",
+    filePath: "/private/original", content: "Original text", size: 13, truncated: false,
+    mimeType: "text/plain", draftJobId: "private-job" }
+  const image = { attachmentId: "img", filename: "photo.png", filePath: "", content: "",
+    size: 42, mimeType: "image/webp", truncated: false,
+    image: { id: crypto.randomUUID(), filename: "photo.png", width: 3, height: 4, draftWorkspace: "" } }
+  const files = [source, image].map(ordinarySubmissionFile)
+  const partsV2 = [{ type: "text" as const, text: "left" }, { type: "attachment" as const, attachmentId: "doc" },
+    { type: "attachment" as const, attachmentId: "img" }]
+  validateOrdinaryAttachmentInputs({ files, userText: "left", allowTextOnly: false, partsV2 })
+  expect(files[1]).toBe(image)
+  expect(JSON.stringify(files)).not.toMatch(/retained-id|private|botInputId/)
+  expect(source.filePath).toBe("/private/original")
+  expect(compileAttachmentMessageV2(partsV2, files).message).toMatch(/left[\s\S]*Original text[\s\S]*image:/)
+  expect(() => ordinarySubmissionFile({ ...source, embeddedImageCount: 1 })).toThrow("重新添加")
+  expect(() => ordinarySubmissionFile({ ...source, mimeType: "image/png" })).toThrow("重新添加")
+})
 
 describe("renderer attachment delivery decisions", () => {
   it("does not claim a model limitation for a plain text attachment", () => {

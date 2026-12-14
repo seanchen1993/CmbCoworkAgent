@@ -491,15 +491,28 @@ async function main() {
       await assertManagedGoalReadOnly()
       await takeControl()
       await assertLinkedDraft()
+      const fromBot = process.argv.includes("--detach-file")
+      if (fromBot) {
+        await fileChip.click()
+        await fileChip.waitFor({ state: "hidden" })
+        await addExistingFile("LINK_UNLINKED")
+      }
       await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
       await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
       await page.getByRole("button", { name: "确认解除", exact: true }).click()
       await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
       await fileChip.waitFor()
-      assert.equal(await editor().inputValue(), "LINK_RETAINED_DRAFT ")
-      assert.ok(!calls.some(call => call.user.includes("LINK_RETAINED_DRAFT")))
+      assert.equal(await editor().inputValue(), fromBot ? "LINK_UNLINKED " : "LINK_RETAINED_DRAFT ")
+      assert.ok(!calls.some(call => call.user.includes("LINK_RETAINED_DRAFT") || call.user.includes("LINK_UNLINKED")))
+      if (fromBot) {
+        await send()
+        await page.getByText(/LINK_UNLINKED_REPLY/).last().waitFor({ timeout: 45_000 })
+        const posted = calls.find(call => call.user.startsWith("LINK_UNLINKED"))?.user ?? ""
+        assert.match(posted, /existing\.md[\s\S]*Original workspace content\./)
+        assert.doesNotMatch(posted, /input_id=|Unrelated workspace content\.|<attachment\b/)
+        console.log("Detached Bot file reached ordinary HTTP as extracted text")
+      } else console.log("Draft position survived link, owner control changes and unlink without a send")
       assert.deepEqual(errors, [])
-      console.log("Draft position survived link, owner control changes and unlink without a send")
       return
     }
     await returnToTask(linked.work.id)

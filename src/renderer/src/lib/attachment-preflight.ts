@@ -1,4 +1,5 @@
-import type { AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
+import { attachmentVisualCount, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
+import type { FileAttachment } from "../../../shared/file-attachment"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 
 export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted") {
@@ -7,6 +8,15 @@ export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejecte
   if (status === "not-attempted") return "未向端点发送"
   if (status === "unknown") return "投递结果待核对"
   return "投递范围待确认"
+}
+
+/** A detached work draft owns its extracted text, never the Bot's file capability. */
+export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
+  if (!file.botInputId) return file
+  if (attachmentVisualCount(file))
+    throw new Error("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
+  const { attachmentId, filename, content, mimeType, size, truncated } = file
+  return { attachmentId, filename, content, mimeType, size, truncated, filePath: "", originalUnavailable: true }
 }
 
 export function describeDelivery(scope: AttachmentDeliveryScope): string {

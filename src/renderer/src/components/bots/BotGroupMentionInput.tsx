@@ -463,9 +463,27 @@ function BotMentionInput<M extends Mention>({
       if (changed) {
         const saved = loadBotEditorLayout(layoutKey, text, mentions)
         const state = editor.state
+        const next = saved?.doc ?? content(text, mentions)
+        // A parent replacing a slash query or recalling text leaves the cards
+        // selected. Preserve the same boundary affinity as the textarea.
+        let trailing = 0
+        let retainedCount = 0
+        if (!saved && authorized.size && next.content?.length) {
+          const parts = botEditorParts(editor.getJSON())
+          const lastText = parts.map(part => part.type).lastIndexOf("text")
+          const nodes = parts.flatMap((part, index) => {
+            if (part.type !== "attachment" || !authorized.has(part.attachmentId)) return []
+            if (lastText >= 0 && index > lastText) trailing++
+            return [{ type: "botAttachment", attrs: { attachmentId: part.attachmentId, label: "附件" } }]
+          })
+          retainedCount = nodes.length
+          next.content[0].content!.unshift(...nodes.slice(0, retainedCount - trailing))
+          next.content.at(-1)!.content!.push(...nodes.slice(retainedCount - trailing))
+        }
         editor.view.updateState(EditorState.create({ schema: state.schema, plugins: state.plugins,
-          doc: state.schema.nodeFromJSON(saved?.doc ?? content(text, mentions)) }))
+          doc: state.schema.nodeFromJSON(next) }))
         if (saved) editor.commands.setTextSelection({ from: saved.from, to: saved.to })
+        else if (retainedCount) editor.commands.setTextSelection(editor.state.doc.content.size - 1 - trailing)
       }
       const clean = editor.state.tr
       editor.state.doc.descendants((node, pos) => {
