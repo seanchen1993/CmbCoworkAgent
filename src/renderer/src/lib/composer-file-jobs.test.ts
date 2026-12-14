@@ -347,6 +347,15 @@ describe("one paste gesture", () => {
     expect(await paste.inputs).toEqual([{ kind: "file", file: image }])
     expect(api.clipboardImage).not.toHaveBeenCalled()
   })
+  it.each([true, false])("retains unsupported entries in a mixed paste (file list=%s)", async listed => {
+    const { api } = fixture()
+    const files = [upload("first.txt").file, upload("legacy.doc").file, upload("last.png").file]
+    const items = files.map(file => ({ kind: "file", getAsFile: () => file }))
+    const paste = readComposerPaste(event(listed ? files : [], items, ["Files", "image/png"], "read all"), true)
+    expect(paste.text).toBe("read all")
+    expect(await paste.inputs).toEqual(files.map(file => ({ kind: "file", file })))
+    expect(api.clipboardImage).not.toHaveBeenCalled()
+  })
   it("falls back from an unsupported file list to the bitmap once, retaining accompanying text", async () => {
     const { api } = fixture()
     const unknown = upload("shortcut.url").file, picture = upload("shot.png").file

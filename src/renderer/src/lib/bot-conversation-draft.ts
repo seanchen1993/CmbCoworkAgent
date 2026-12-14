@@ -7,7 +7,7 @@ import { isBotMessageReply } from "../../../shared/bots/message-reply"
 import { attachmentImages, type FileAttachment, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
 import type { ThreadActions, useThreadContext } from "./thread-context"
 import type { FileJobScope } from "../../../shared/file-jobs"
-import { hasPendingComposerFileJobs } from "./composer-file-jobs"
+import { hasPendingComposerFileJobs, THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { isThreadRetired } from "./store"
 import type { Thread } from "../types"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
@@ -336,7 +336,7 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
   const current = composerDraft(context, ref.threadId)
   const jobScope = { kind: "thread" as const, threadId: ref.threadId, workspacePath: workspace ?? null }
   const { token, legacyCreatedAt } = ref.incarnation
-  if (["default", "harness-project", "harness-feature-session"].some(surface =>
+  if (THREAD_ATTACHMENT_SURFACES.some(surface =>
     hasPendingComposerFileJobs(chatFileJobDraftKey(surface, ref.threadId, workspace, jobScope, { token, legacyCreatedAt }))))
     throw new Error("普通聊天仍有未确认的附件，请先处理或移除，再关联 Bot。")
   const root = normalizeGitWorkspacePathKey(workspace ?? "")

@@ -1,3 +1,4 @@
+import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { appendBtwReferences } from "../../../shared/btw-references"
 import { attachmentSourceBudgetError } from "../../../shared/file-attachment"
 import { botSubmissionParts, clearBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
@@ -165,6 +166,33 @@ describe("replacing a text-only Bot draft attachment", () => {
 })
 
 describe("Bot and Harness chat surface boundaries", () => {
+  it.each(["default", "requirement-session", "harness-project", "harness-feature-session", "btw", "bot"])(
+    "routes %s through the appropriate attachment preflight", async surface => {
+      const declaration = find(chat, node =>
+        ts.isVariableDeclaration(node) && node.name.getText(chat) === "desktopImageSurface") as ts.VariableDeclaration
+      const desktopImageSurface = compile<boolean>(declaration.initializer!, chat, { surface, THREAD_ATTACHMENT_SURFACES })
+      const preflightAttachmentDelivery = vi.fn(async () => ({ mode: "images", fileSummaries: [] }))
+      const botPreflight = surface === "bot" ? vi.fn(async () => []) : undefined
+      const preflight = compile<(files: unknown[], text: string, allow: boolean) => Promise<unknown>>(
+        callback("preflightFiles"), chat, {
+          desktopImageSurface, managedUpload: !!botPreflight, botPreflight,
+          botPreflightFiles: (files: unknown[]) => files, anchorOrder: "[]",
+          threadId: "thread", workspacePath: "/work", currentModel: "vision",
+          ordinarySubmissionFile: (file: unknown) => file, deliveryScope: (result: unknown) => result,
+          window: { api: { file: { preflightAttachmentDelivery } } }
+        })
+      const files = [{ filename: "image.png", mimeType: "image/png" }]
+      const result = preflight(files, "what", false)
+      if (surface === "btw") await expect(result).rejects.toThrow("当前会话无法核对")
+      else await result
+      if (botPreflight) expect(botPreflight).toHaveBeenCalledOnce()
+      if (surface === "btw" || botPreflight) expect(preflightAttachmentDelivery).not.toHaveBeenCalled()
+      else expect(preflightAttachmentDelivery).toHaveBeenCalledExactlyOnceWith({
+        threadId: "thread", workspacePath: "/work", modelId: "vision", files, userText: "what", allowTextOnly: false
+      })
+    }
+  )
+
   it.each([
     ["default", false, ["bound", "other", "shared"]],
     ["bot", false, ["bound", "other", "shared"]],

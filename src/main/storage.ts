@@ -2334,10 +2334,12 @@ function migrateLegacyCustomModel(): void {
 
 // Before declaration provenance was stored, even a missing field was written as ["text"].
 function storedModalities(record: StoredCustomModelRecord) {
+  const inputModalities = modelInputModalities(record.inputModalities)
   return {
-    inputModalities: modelInputModalities(record.inputModalities),
-    inputModalitiesDeclared: record.inputModalities?.includes("image") === true ||
-      record.inputModalitiesDeclared === true
+    inputModalities,
+    inputModalitiesDeclared: inputModalities.includes("image") ||
+      (record.inputModalitiesDeclared === true && Array.isArray(record.inputModalities) &&
+        record.inputModalities.includes("text"))
   }
 }
 

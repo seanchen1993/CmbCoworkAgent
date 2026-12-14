@@ -7,6 +7,10 @@ import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import { botMentionTextBudgets } from "../features/mentions/atFileAttachments"
 
+export const THREAD_ATTACHMENT_SURFACES: readonly string[] = [
+  "default", "requirement-session", "harness-project", "harness-feature-session"
+]
+
 type ClipboardImage = { filename: string; token: string; size: number }
 export type ComposerFileInput = { kind: "file"; file: File } |
   { kind: "clipboard-request"; metadata: Promise<ClipboardImage | null> } |
@@ -482,17 +486,19 @@ export function readComposerPaste(data: DataTransfer, trusted: boolean, allowAll
   const text = data.getData("text/plain").replace(/\r\n?/g, "\n")
   const list = Array.from(data.files ?? [])
   const supported = (file: File) => allowAllFiles || chatUploadExtensions.some(ext => file.name.toLowerCase().endsWith(ext))
-  const listed = list.filter(supported)
-  const itemFiles = listed.length ? [] : Array.from(data.items ?? []).flatMap(item => {
-    if (item.kind !== "file") return []
-    const file = item.getAsFile()
-    return file && supported(file) ? [file] : []
+  // Choose one clipboard representation, then give every file in it a job.
+  // Filtering individual entries could silently send only part of the batch.
+  const useList = list.some(supported)
+  const itemFiles = useList ? [] : Array.from(data.items ?? []).flatMap(item => {
+    const file = item.kind === "file" ? item.getAsFile() : null
+    return file ? [file] : []
   })
-  const files = listed.length ? listed : itemFiles
-  if (files.length) return { handled: true, inputs: Promise.resolve(files.map(file => ({ kind: "file" as const, file }))), text }
+  const files = useList ? list : itemFiles
+  if (useList || files.some(supported))
+    return { handled: true, inputs: Promise.resolve(files.map(file => ({ kind: "file" as const, file }))), text }
   const types = Array.from(data.types ?? [])
   const bitmap = trusted && (types.some(type => /^image\//i.test(type)) || (!text && !types.length))
   const inputs: ComposerFileInput[] = bitmap ? [{ kind: "clipboard-request", metadata: window.api.file.clipboardImage() }] :
-    list.map(file => ({ kind: "file", file }))
+    (list.length ? list : itemFiles).map(file => ({ kind: "file", file }))
   return { handled: inputs.length > 0, inputs: Promise.resolve(inputs), text }
 }

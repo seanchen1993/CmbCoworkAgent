@@ -90,6 +90,24 @@ describe("stored model token budgets", () => {
     expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(false)
   })
 
+  it("keeps malformed modality fields undeclared without hiding other models", async () => {
+    const storage = await import("./storage")
+    const configs = [{}, false, "image", ["image"]].map((inputModalities, index) => ({
+      id: "model-" + index, name: "Model " + index, model: "model-" + index,
+      baseUrl: "https://example.test/v1", inputModalities, inputModalitiesDeclared: index < 3
+    }))
+    await writeFile(join(storage.getOpenworkDir(), "custom-models.json"), JSON.stringify(configs))
+    const models = storage.getCustomModelConfigs(true)
+    expect(models).toHaveLength(4)
+    for (const { id } of configs) {
+      const expected = id === "model-3"
+        ? { inputModalitiesDeclared: true, inputModalities: ["text", "image"] }
+        : { inputModalitiesDeclared: false, inputModalities: ["text"] }
+      expect(models.find(model => model.id === id)).toMatchObject(expected)
+      expect(storage.getCustomModelPublicConfigById(id)).toMatchObject(expected)
+    }
+  })
+
   it("round trips optional image limits through persisted and public model projections", async () => {
     const storage = await import("./storage")
     const imageInputLimits = {

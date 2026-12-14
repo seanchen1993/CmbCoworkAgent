@@ -114,11 +114,39 @@ state.render();`
         part.text ?? part.attachmentId)
     })
     const add = (id: string) => page.evaluate(id => Reflect.get(window, "fixture").add(id), id)
-    await page.evaluate(() => {
-      const state = Reflect.get(window, "fixture")
-      state.mode = "private"
-      state.render()
-    })
+    for (const mode of ["group", "private"]) {
+      await page.evaluate(mode => {
+        const state = Reflect.get(window, "fixture")
+        state.mode = mode
+        state.render()
+      }, mode)
+      await page.getByRole("textbox", { name: mode === "private" ? "私聊消息" : "群聊消息" }).click()
+      await add("first")
+      await page.keyboard.insertText("AB")
+      await rich.press("Home")
+      await page.waitForFunction(() => Reflect.get(window, "fixture").selection() === 0)
+      await add("second")
+      await page.keyboard.insertText("x")
+      assert.deepEqual(await parts(), ["first", "second", "xAB"])
+      await rich.press("ArrowRight")
+      await add("middle-1")
+      await rich.press("Home")
+      await rich.press("ArrowRight")
+      await rich.press("ArrowRight")
+      await page.waitForFunction(() => Reflect.get(window, "fixture").selection() === 2)
+      await add("middle-2")
+      await page.keyboard.insertText("y")
+      assert.deepEqual(await parts(), ["first", "second", "xA", "middle-1", "middle-2", "yB"])
+      await rich.evaluate(element => {
+        const left = Array.from(element.querySelector("p")!.childNodes).find(n => n.textContent === "xA")!
+        window.getSelection()!.collapse(left, 2)
+      })
+      await page.waitForFunction(() => Reflect.get(window, "fixture").selection() === 2)
+      await page.keyboard.insertText("z")
+      assert.deepEqual(await parts(), ["first", "second", "xA", "middle-1", "middle-2", "zyB"])
+      await page.evaluate(() => Reflect.get(window, "fixture").accept())
+      await atoms.waitFor({ state: "detached" })
+    }
     await page.getByRole("textbox", { name: "私聊消息" }).click()
     await add("leading")
     await page.keyboard.insertText("/bro")

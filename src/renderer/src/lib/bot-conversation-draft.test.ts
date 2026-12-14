@@ -542,12 +542,14 @@ describe("drafts that remain with an unlinked native thread", () => {
     const key = botThreadDraftKey(ref.threadId)
     const before = values.get(key)
     const scope = { kind: "thread", threadId: ref.threadId, workspacePath: null }
-    const jobs = FILE_JOB_DRAFT_PREFIX + JSON.stringify(["default", ref.threadId, null, scope, ref.incarnation])
-    values.set(jobs, JSON.stringify([{ id: textFile.draftJobId, filename: file.filename,
-      attempt: 1, state: "saving", receiptToken: "pending" }]))
-    expect(() => preserveLinkComposerDraft(fixture().context, ref, null)).toThrow("未确认的附件")
-    expect(values.get(key)).toBe(before)
-    values.delete(jobs)
+    for (const surface of ["default", "requirement-session", "harness-project", "harness-feature-session"]) {
+      const jobs = FILE_JOB_DRAFT_PREFIX + JSON.stringify([surface, ref.threadId, null, scope, ref.incarnation])
+      values.set(jobs, JSON.stringify([{ id: textFile.draftJobId, filename: file.filename,
+        attempt: 1, state: "saving", receiptToken: "pending" }]))
+      expect(() => preserveLinkComposerDraft(fixture().context, ref, null)).toThrow("未确认的附件")
+      expect(values.get(key)).toBe(before)
+      values.delete(jobs)
+    }
     const rollback = preserveLinkComposerDraft(fixture().context, ref, null)
     expect(JSON.parse(values.get(key)!).draft.attachments[1].originalUnavailable).toBe(true)
     rollback?.()

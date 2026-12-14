@@ -273,7 +273,7 @@ import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-event
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
-import { draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { THREAD_ATTACHMENT_SURFACES, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { FileJobChip } from "./FileJobChip"
 import type { FileJobScope } from "../../../../shared/file-jobs"
 import { usePromptHistory } from "./usePromptHistory"
@@ -3021,7 +3021,7 @@ export function ChatContainer({
 
   const fileJobScope: FileJobScope | null = managedUpload ? managedTurn?.fileJobScope ?? null :
     { kind: "thread", threadId, workspacePath: workspacePath ?? null }
-  const desktopImageSurface = surface === "default" || surface === "harness-project" || surface === "harness-feature-session"
+  const desktopImageSurface = THREAD_ATTACHMENT_SURFACES.includes(surface)
   const inlineKey = JSON.stringify([surface, threadId, workspacePath, currentThread && threadDraftIncarnation(currentThread)])
   const inline = useMemo(() => new InlineComposerSession(), [inlineKey])
   const inlineEnabled = desktopImageSurface && !managedUpload

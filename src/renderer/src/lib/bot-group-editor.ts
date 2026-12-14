@@ -213,7 +213,14 @@ export function botAttachmentPlugin() {
       if (!transactions.some(tr => tr.docChanged)) {
         // Select only visible endpoints, even for Ctrl+A. A cut moves files
         // strictly inside the selected text, never those touching its edges.
-        if (selection.empty || transactions.some(tr => tr.getMeta("skipBotAttachment"))) return null
+        if (transactions.some(tr => tr.getMeta("skipBotAttachment"))) return null
+        // Home, mouse clicks and arrow keys may land on either side of invisible
+        // atoms. Use the same right affinity as the textarea at a shared offset.
+        if (selection.empty) {
+          if (!transactions.some(tr => tr.selectionSet)) return null
+          const at = skipAttachments(doc, selection.head, 1)
+          return at === selection.head ? null : state.tr.setSelection(TextSelection.create(doc, at))
+        }
         const left = Math.max(1, selection.from)
         const right = Math.min(doc.content.size - 1, selection.to)
         const from = skipAttachments(doc, left, 1)
