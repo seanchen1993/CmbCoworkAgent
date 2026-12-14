@@ -1,3 +1,4 @@
+import { botWorkReferenceSchema } from "../../../shared/bots/work-reference"
 import { z } from "zod"
 import { LOCAL_BOT_HOST_ID, type BotMessageMention } from "../../../shared/bots/contracts"
 import type { BotWorkConversationResolution } from "../../../shared/bots/conversation"
@@ -28,6 +29,7 @@ type DraftContext = Pick<
   "initializeThread" | "getThreadState" | "getThreadActions" | "subscribeToThreadState"
 >
 const draftFields = botDraftContentSchema.extend({
+  workReference: botWorkReferenceSchema.optional(),
   version: z.union([z.literal(1), z.literal(2)]),
   mentions: z.array(z.custom<BotMessageMention>()).optional(),
   skill: z.object({
@@ -274,6 +276,8 @@ function restoreDraft(context: DraftContext, threadId: string, load: () => Retur
     else actions.setDraftInput(saved.draft.text)
     actions.setDraftAttachments(saved.draft.attachments)
     if (saved.draft.replyTo) actions.setDraftBotReplyTo(saved.draft.replyTo)
+    if (saved.draft.workReference && !current.draftBotWorkReference)
+      actions.setDraftBotWorkReference(saved.draft.workReference)
     if (saved.draft.workspaceFiles?.length) {
       actions.setDraftMentionedWorkspaceFiles(saved.draft.workspaceFiles)
     }
@@ -315,9 +319,10 @@ function composerDraft(context: DraftContext, threadId: string) {
       ...(builtinBrowser ? { builtinBrowser } : {}),
       text: current.draftInput,
       attachments: current.draftAttachments,
+      ...(current.draftBotWorkReference ? { workReference: current.draftBotWorkReference } : {}),
       replyTo: current.draftBotReplyTo ?? null
     },
-    empty: !current.draftInput && !current.draftAttachments.length && !current.draftBotReplyTo &&
+    empty: !current.draftBotWorkReference && !current.draftInput && !current.draftAttachments.length && !current.draftBotReplyTo &&
       !workspaceFiles.length && !skill && !builtinBrowser
   }
 }
@@ -355,6 +360,7 @@ function bindDraft(
     draftInput: previousText,
     draftAttachments: previousAttachments,
     draftMentionedWorkspaceFiles: previousWorkspaceFiles,
+    draftBotWorkReference: previousWorkReference,
     draftBotReplyTo: previousReply,
     draftBotMentions: previousMentions,
     draftSkill: previousSkill,
@@ -369,6 +375,7 @@ function bindDraft(
       current.draftInput === previousText &&
       current.draftAttachments === previousAttachments &&
       current.draftMentionedWorkspaceFiles === previousWorkspaceFiles &&
+      current.draftBotWorkReference === previousWorkReference &&
       current.draftBotReplyTo === previousReply &&
       current.draftBotMentions === previousMentions &&
       current.draftSkill === previousSkill &&
@@ -378,6 +385,7 @@ function bindDraft(
     previousText = current.draftInput
     previousAttachments = current.draftAttachments
     previousWorkspaceFiles = current.draftMentionedWorkspaceFiles
+    previousWorkReference = current.draftBotWorkReference
     previousReply = current.draftBotReplyTo
     previousMentions = current.draftBotMentions
     previousSkill = current.draftSkill

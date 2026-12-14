@@ -87,7 +87,11 @@ export function queueBotChatDraft(
 
 async function checkFor(draft: QueuedMessage): Promise<BotRequestCheck> {
   const input = getQueuedBotMessageInput(draft)
-  const bytes = new TextEncoder().encode(canonicalBotMessageInput(input.message, input.mentions, input.inputFileIds, input.explicitSkill))
+  // Pre-coordination receipts are scoped to the task, never replay them into a parent.
+  const topic = draft.botHandoffTarget ? undefined : draft.botWorkReference
+  const bytes = new TextEncoder().encode(canonicalBotMessageInput(
+    input.message, input.mentions, input.inputFileIds, input.explicitSkill, topic
+  ))
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
   return {
     requestId: draft.id,
@@ -192,6 +196,7 @@ export class BotDraftSender {
     const current = this.queue.getQueuedMessage(draft.id)
     if (!current) return false
     if (getQueuedModelContent(current, "bot") !== getQueuedModelContent(draft, "bot")) return false
+    if (JSON.stringify(current.botWorkReference) !== JSON.stringify(draft.botWorkReference)) return false
     if (JSON.stringify(current.botSkillTarget) !== JSON.stringify(draft.botSkillTarget)) return false
     const actual = getQueuedBotMessageInput(current),
       expected = getQueuedBotMessageInput(draft)
@@ -236,6 +241,9 @@ export class BotDraftSender {
   }
 
   private assertTarget(draft: QueuedMessage): void {
+    const reference = draft.botWorkReference
+    if (reference && (this.target || reference.botId !== this.botId || reference.group || draft.botSkillTarget))
+      throw new Error(handoffTargetError)
     if (draft.botHandoffTarget &&
         (draft.botHandoffTarget.botId !== this.target?.botId ||
           draft.botHandoffTarget.workId !== this.target?.workId))
@@ -245,6 +253,8 @@ export class BotDraftSender {
   private receiptWorkId(draft: QueuedMessage): string | undefined {
     const destination = draft.botSkillTarget
     const handoff = draft.botHandoffTarget
+    if (!this.target && handoff?.botId === this.botId && draft.botWorkReference?.workId === handoff.workId)
+      return handoff.workId
     if (destination?.kind === "work" && destination.workId !== this.target?.workId) {
       if (!this.target && draft.botExplicitSkill &&
           handoff?.botId === this.botId && handoff.workId === destination.workId) return handoff.workId
@@ -368,19 +378,22 @@ export class BotDraftSender {
           ...(inputFileIds?.length ? { inputFileIds } : {}),
           ...(explicitSkill ? { explicitSkill } : {}),
           ...(skillWork ? { skillDraftFromMain: true, skillDraftSourceThreadId: this.skillDraftSourceThreadId } : {}),
+          ...(draft.botWorkReference ? { workReference: draft.botWorkReference } : {}),
           ...(draft.botReplyTo && !skillWork ? { replyToId: draft.botReplyTo.id } : {})
         })
         if (
           task.botId !== this.botId ||
           task.requestId !== draft.id ||
           task.message !== message ||
-          ((mentions?.length || inputFileIds?.length || explicitSkill) &&
+          (draft.botWorkReference && (task.workId || task.threadId !== draft.botWorkReference.parentThreadId)) ||
+          ((mentions?.length || inputFileIds?.length || explicitSkill || draft.botWorkReference) &&
             canonicalBotMessageInput(
               task.message,
               task.origin?.kind === "user" ? task.origin.mentions : undefined,
               task.origin?.kind === "user" ? task.origin.inputFileIds : undefined,
-              task.origin?.kind === "user" ? task.origin.explicitSkill : undefined
-            ) !== canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill))
+              task.origin?.kind === "user" ? task.origin.explicitSkill : undefined,
+              task.origin?.kind === "user" ? task.origin.workReference : undefined
+            ) !== canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill, draft.botWorkReference))
         )
           throw new Error("收到的发送确认与原消息不一致，请核对回执。")
         if (task.origin?.kind === "user" && task.origin.imageAdmission === "pending") {

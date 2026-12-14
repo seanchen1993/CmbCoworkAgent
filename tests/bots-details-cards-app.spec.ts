@@ -66,6 +66,8 @@ function seed(database: string) {
       store.transition(task.id, "waiting_user")
       store.transition(task.id, "running")
       store.transition(task.id, "completed")
+      // Seed the same visible update as the original thread without starting a model review.
+      db.run("UPDATE bot_activity SET preview=? WHERE kind='work' AND id=?", [marker + "已完成", work.id])
       return { id: work.id, threadId: work.threadId, marker }
     })
     return { bot, work: works[0], finished, group, imTitle, groupWork, sameName }
@@ -181,6 +183,7 @@ async function main() {
       return { id: target.id, name: target.name, initialIds: routines.map(item => item.id) }
     }, { id: bot.id, threadId: bot.threadId })
     await page.getByText("Bots", { exact: true }).first().click()
+    await page.getByRole("group", { name: "视图切换" }).getByRole("button", { name: /^Bots/ }).click()
     const sidebar = page.locator(".bots-sidebar")
     await sidebar.getByText(bot.name, { exact: true }).first().click()
     const pane = page.getByRole("complementary", { name: "Bot 详情" })
@@ -194,8 +197,19 @@ async function main() {
       const arrow = row.getByRole("button", { name: "进入任务：同名周报" })
       await arrow.waitFor()
       await row.locator(".bot-work-unread").waitFor()
-      assert.equal(await targetPane.getByText("同名周报", { exact: true }).count(), 1)
-      const origin = index ? page.getByLabel((index === 1 ? imTitle : "资料协作群") + "消息记录", { exact: true })
+      assert.equal(await targetPane.locator(".bot-work-list").getByText("同名周报", { exact: true }).count(), 1)
+      const recent = targetPane.locator(".bot-detail-activity")
+      await recent.getByText(current.marker + "已完成", { exact: true }).waitFor()
+      const chip = page.getByRole("group", { name: "引用的任务" })
+      for (const entry of [row, recent]) {
+        await entry.getByRole("button", { name: "引用任务：同名周报" }).press("Enter")
+        await chip.getByText("同名周报", { exact: true }).waitFor()
+        await page.waitForFunction(() => document.activeElement?.matches("textarea, [contenteditable=true]"))
+        await chip.getByRole("button", { name: "取消引用任务" }).click()
+        await chip.waitFor({ state: "detached" })
+      }
+      assert.equal(await recent.getByText(/任务有新结果 · 原任务/).count(), 0)
+      const origin = index ? page.locator("main [data-chat-thread-id]:visible").first()
         : page.locator('[data-chat-thread-id="' + bot.threadId + '"]')
       await origin.waitFor()
       if (index === 0) await body.getByText("同名周报", { exact: true }).click()
@@ -223,6 +237,9 @@ async function main() {
       } else {
         await preview.getByRole("button", { name: /返回任务列表|关闭任务预览/ }).click()
       }
+      await recent.getByRole("button", { name: "查看任务：同名周报" }).click()
+      await preview.getByText(current.marker + "已完成", { exact: true }).waitFor()
+      await preview.getByRole("button", { name: /返回任务列表|关闭任务预览/ }).click()
     }
     await sidebar.getByText(bot.name, { exact: true }).first().click()
     console.log("PASS: three identically named tasks, each preview reads only its own original thread")
@@ -318,6 +335,9 @@ async function main() {
     await previewButton.press("Space")
     await page.getByRole("button", { name: "返回任务列表" }).click()
     await previewButton.press("Tab")
+    const quote = taskRow.getByRole("button", { name: "引用任务：" + work.title })
+    assert.ok(await quote.evaluate(el => el === document.activeElement))
+    await quote.press("Tab")
     const enter = taskRow.getByRole("button", { name: "进入任务：" + work.title })
     assert.ok(await enter.evaluate(el => el === document.activeElement))
     await enter.press("Enter")
@@ -391,7 +411,7 @@ async function main() {
     await pane.getByRole("button", { name: "返回详情" }).click()
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "管理记忆")
     await settings.getByRole("button", { name: "招乎接入" }).click()
-    await page.getByRole("dialog", { name: /招乎接入/ }).waitFor()
+    await page.getByRole("dialog", { name: /接入招乎/ }).waitFor()
     await page.keyboard.press("Escape")
     const detailsTab = pane.getByRole("tab", { name: "详情", exact: true })
     await detailsTab.focus()
@@ -404,8 +424,9 @@ async function main() {
     await pane.getByRole("tab", { name: "详情" }).click()
     const activity = pane.locator(".bot-detail-activity")
     await activity.locator(":scope > summary").click()
-    await activity.locator(".bot-detail-activity-item > summary").first().waitFor()
-    await activity.locator(":scope > summary").click()
+    await activity.locator(".bot-recent-entry").first().waitFor({ state: "hidden" })
+    await activity.locator(":scope > summary").press("Enter")
+    await activity.locator(".bot-recent-entry").first().waitFor()
     console.log("PASS: search and focus, completed tasks, preview and open, create, settings, memory, binding and activity")
 
     await page.setViewportSize({ width: 1000, height: 750 })
@@ -455,7 +476,7 @@ async function main() {
     const groupTasks = im.getByRole("region", { name: "群内任务" })
     await groupTasks.getByText(groupWork.title, { exact: true }).waitFor()
     assert.equal(await groupTasks.getByText(work.title, { exact: true }).count(), 0)
-    await checkCards(im, ["群聊设置", "群内任务", "例行任务"], join(artifacts, "bot-details-im-group.png"))
+    await checkCards(im, ["群聊设置", "群内任务", "例行任务", "最近活动"], join(artifacts, "bot-details-im-group.png"))
     await im.getByText("在群里安排一项定期工作，或点击 + 创建。", { exact: true }).waitFor()
     await im.getByRole("button", { name: "添加任务" }).click()
     await im.getByPlaceholder("留空使用本群默认目录").waitFor()

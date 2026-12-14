@@ -1,3 +1,4 @@
+import { WorkReferenceChip } from "./BotWorkReference"
 import { useEffect, useRef, useState } from "react"
 import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Send, X } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
@@ -27,10 +28,14 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
     useBotGroupDrafts.getState().restore(key)
     return () => { mounted.current = false }
   }, [key])
+  const reference = draft.workReference
+  useEffect(() => {
+    if (reference) input.current?.focus({ preventScroll: true })
+  }, [reference])
   const mode = intent !== "group" && configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
   const retryIntent = draft.request?.revision === draft.revision ? draft.request?.imIntent : undefined
   const destination = retryIntent ?? (directOnce ? "group" : intent)
-  const label = destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
+  const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
   const offline = destination === "group" && !conversation.connected
   const busy = saving || draft.sending
   const canSend = !busy && !offline && (!!draft.text.trim() || !!draft.attachments.length)
@@ -38,7 +43,9 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
     if (!canSend) return
     setError("")
     await sendImGroupDraft(client, conversation.botId, conversation.id, intent, directOnce)
-    if (mounted.current && !useBotGroupDrafts.getState().drafts[key]?.error) setDirectOnce(false)
+    if (mounted.current && !useBotGroupDrafts.getState().drafts[key]?.error) {
+      setDirectOnce(false)
+    }
   }
   async function changeMode(value: BotGroupPublicationMode) {
     setDirectOnce(false)
@@ -64,6 +71,10 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
   return (
     <form className="bot-group-composer bot-im-compose" aria-label={label}
       onSubmit={event => { event.preventDefault(); void send() }}>
+      {reference && <WorkReferenceChip reference={reference} disabled={busy} onClear={() => {
+        useBotGroupDrafts.getState().edit(key, { workReference: undefined })
+        input.current?.focus()
+      }} />}
       {draft.attachments.length > 0 && <div className="bot-im-compose-files">
         {draft.attachments.map((file, i) => <span key={file.botInputId} title={file.filename}>
           <FileText size={15}/><span>{file.filename}</span>

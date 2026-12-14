@@ -1,3 +1,6 @@
+import { BotRecentActivity } from "./BotRecentActivity"
+import type { ReferenceWork } from "./BotWorkReference"
+import type { BotWorkReference } from "../../../../shared/bots/work-reference"
 import { BotShareWorkResult } from "./BotShareWorkResult"
 import { BoardBotConversation } from "./BoardBotConversation"
 import type { BotConversationDestination } from "./view-store"
@@ -14,7 +17,6 @@ import {
   Brain,
   CircleAlert,
   ChevronRight,
-  History,
   Loader2,
   MessageCircle,
   MoreHorizontal,
@@ -54,7 +56,6 @@ import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { useThreadContext, useThreadStateSummaries } from "@/lib/thread-context"
 import {
   privateBotTasksByBot,
-  botTaskPreview,
   botConversationState,
   botFileRefreshKey
 } from "@/lib/bot-task-view"
@@ -68,7 +69,7 @@ import {
   type BotSidebarDrag,
   type BotSidebarDrop
 } from "@/lib/bot-sidebar-view"
-import { groupDraftKey, sendGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
+import { groupDraftKey, imDraftKey, sendGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import {
   restoreBotConversationDraft,
   saveBotConversationDraft,
@@ -1054,7 +1055,50 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     }
   }
   const tasks = selected ? (tasksByThread.get(selectedThreadId) ?? []) : []
-  const recentTasks = tasks.slice(-6).reverse()
+  const referenceGroup = selectedIm ?? (groupScopeId ? snapshot?.imConversations?.find(group =>
+    group.botId === selected?.id && group.state === "active" && group.contextMode === "connect_current" &&
+    group.threadId === selected.threadId && (group.groupScopeId ?? group.id) === groupScopeId) : undefined)
+  const parentThreadId = selectedIm ? selectedIm.threadId : selected?.threadId
+  const referenceWork: ReferenceWork | undefined = selected && parentThreadId && !selected.archived &&
+    !selected.deleting && client.hostId === "local" && selected.threadContext?.mode !== "reuse_bot_thread" &&
+    (!groupScopeId || (referenceGroup?.state === "active" && referenceGroup.bindingVersion &&
+      referenceGroup.contextMode !== "reuse_bot_thread" && !referenceGroup.spaceProjectId && client.im?.sendConversation))
+    ? work => {
+      if (work.botId !== selected.id || work.parentThreadId !== parentThreadId) {
+        toast.error("任务所属对话已变化，请重新选择。")
+        return
+      }
+      const reference: BotWorkReference = {
+        botId: selected.id, workId: work.id, title: work.title, threadId: work.threadId, parentThreadId,
+        ...(referenceGroup ? { group: { id: referenceGroup.id, version: referenceGroup.bindingVersion! } } : {})
+      }
+      if (referenceGroup) {
+        const intent = selectedIm && !client.im?.setPublicationMode ? "group"
+          : referenceGroup.publicationMode === "sync_conversation" ? "sync" : "app"
+        const key = imDraftKey(client.hostId, referenceGroup.id, intent)
+        const drafts = useBotGroupDrafts.getState()
+        drafts.restore(key)
+        const current = useBotGroupDrafts.getState().drafts[key]
+        if (current?.sending || (current?.request && current.request.revision === current.revision)) {
+          toast.error("请先处理上一条待确认的群消息。")
+          return
+        }
+        drafts.edit(key, { workReference: reference })
+      } else {
+        const error = restoreBotConversationDraft(threadContext, client.hostId, selected.id, parentThreadId)
+        if (error) { toast.error(error); return }
+        threadContext.getThreadActions(parentThreadId).setDraftBotWorkReference(reference)
+      }
+      if (activeWorkId || preview) selectWork(null)
+      if (window.matchMedia("(max-width: 760px)").matches) setDetailOpen(false)
+    } : undefined
+  const recentActivity = selected && parentThreadId && detailOpen ? (
+    <BotRecentActivity key={parentThreadId} client={client} botId={selected.id} threadId={parentThreadId}
+      audience={conversationAudience} tasks={tasksByThread.get(parentThreadId) ?? []}
+      works={[...works.priority, ...works.items]} states={STATE_LABELS}
+      onReference={referenceWork} onOpen={(work, trigger) => canPreviewWork
+        ? openWorkPreview(work.id, trigger, work.title) : selectWork(work.id)} />
+  ) : null
   const selectedState = botConversationState(
     tasks,
     selected ? threadSummaries[selectedThreadId] : undefined,
@@ -2575,6 +2619,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   onOpenWork={openWork}
                   captureWorkNavigation={captureWorkNavigation}
                   onOpenWorkConversation={selectWork}
+                  onPreviewWork={canPreviewWork ? openWorkPreview : undefined}
                   onOpenBot={openPrivateMain}
                   groups={snapshot?.groups ?? []}
                   imGroups={snapshot?.imConversations ?? []}
@@ -2675,6 +2720,8 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 onMain={() => openPrivateMain(selected.id)}
                 onWork={selectWork}
                 controller={works}
+                recentActivity={recentActivity}
+                onReference={referenceWork}
                 captureWorkNavigation={captureWorkNavigation}
                 onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
                 selectedWork={selectedWork}
@@ -2950,6 +2997,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                         controller={works}
                         selected={selectedWork}
                         onSelect={selectWork}
+                        onReference={referenceWork}
                         captureWorkNavigation={captureWorkNavigation}
                         onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
                         disabled={Boolean(selected.archived || selected.deleting)}
@@ -2982,20 +3030,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                               item.workMonitor?.workId === desktopScheduleWork.id)
                         )}
                       />
-                      {tasks.length > 0 && <details className="bot-detail-card bot-detail-activity">
-                        <summary className="bot-detail-row">
-                          <History size={16} aria-hidden="true" />
-                          <span className="bot-detail-row-copy"><span>最近活动{recentTasks.some(task => task.error) && <small className="bot-detail-activity-error"> · 有异常</small>}</span></span>
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </summary>
-                        {recentTasks.map((task) => (
-                          <details className="bot-detail-activity-item" key={task.id}>
-                            <summary><span>{STATE_LABELS[task.state]}</span><span>{botTaskPreview(task).replace(/\s+/g, " ").slice(0, 100)}</span></summary>
-                            <p>{botTaskPreview(task)}</p>
-                            {task.error && <small role="alert">{task.error}</small>}
-                          </details>
-                        ))}
-                      </details>}
+                      {recentActivity}
                     </div>
                   )}
                 </TabsContent>

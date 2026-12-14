@@ -115,8 +115,9 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
     attachFiles: (botId, id, count, chars) =>
       ipcRenderer.invoke("bots:im:attach-files", LOCAL_BOT_HOST_ID, botId, id, count, chars),
-    sendConversation: (botId, id, requestId, text, intent, inputFileIds) =>
-      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds),
+    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference) =>
+      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds,
+        ...(reference ? [reference] : [])),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
     questionGroupShare: (taskId, requestId, send) =>
@@ -281,8 +282,9 @@ export const localBotsApi: BotClient = {
   hasUnread: () => ipcRenderer.invoke("bots:has-unread", LOCAL_BOT_HOST_ID),
   exchange: (botId, taskId, groupId, workId, imConversationId) =>
     ipcRenderer.invoke("bots:exchange", LOCAL_BOT_HOST_ID, botId, taskId, groupId, workId, imConversationId),
-  messageOrigins: (botId, ids, groupId, workId) =>
-    ipcRenderer.invoke("bots:message-origins", LOCAL_BOT_HOST_ID, botId, ids, groupId, workId),
+  messageOrigins: (botId, ids, groupId, workId, imConversationId) =>
+    ipcRenderer.invoke("bots:message-origins", LOCAL_BOT_HOST_ID, botId, ids, groupId, workId,
+      ...(imConversationId ? [imConversationId] : [])),
   messageReply: (botId, messageId, workId) =>
     ipcRenderer.invoke("bots:message-reply", LOCAL_BOT_HOST_ID, botId, messageId, workId),
   messageReactions: (target, messageIds) =>

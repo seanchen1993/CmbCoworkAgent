@@ -1045,6 +1045,7 @@ export interface ManagedChatTurn {
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
+  workReference?: import("../../../../shared/bots/work-reference").BotWorkReference
   userOwnsComposer?: boolean
   controlColor?: string
   /** Bot-owned task details keep the original draft while hiding all compose controls. */
@@ -4016,7 +4017,7 @@ export function ChatContainer({
     surface === "bot" &&
     !readOnly &&
     !composerReadOnly &&
-    managedTurn?.canReplyToQuestionsInComposer === true &&
+    !managedTurn?.workReference && managedTurn?.canReplyToQuestionsInComposer === true &&
     pendingUserInput?.questions.length === 1 &&
     inlineQuestion?.isMain === true
   const presentInlineQuestion = useCallback(
@@ -5840,6 +5841,7 @@ export function ChatContainer({
             canReply: !readOnly && !composerReadOnly,
             editReady: replySource.editReady,
             quoteFor: replySource.quoteFor,
+            workTopicFor: replySource.workTopicFor,
             setDraftReply: (reply) => {
               if (managedTurnRef.current?.composerReadOnlyReason) return
               setDraftBotReplyTo(reply)
@@ -7872,6 +7874,7 @@ export function ChatContainer({
           ? { contextLabel: "requirement-workbench" as const }
           : {}),
         ...(selectedBotMentions.length ? { botMentions: parseBotMessageMentions(userText, selectedBotMentions) } : {}),
+        ...(managedTurn?.workReference ? { botWorkReference: managedTurn.workReference } : {}),
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
         chatImages: submittedAttachmentImages(attachmentPayload ?? []),
@@ -7919,6 +7922,10 @@ export function ChatContainer({
         // Preparation can span a control handoff. Keep the original composer
         // untouched if the task became managed again while reading attachments.
         if (managedTurnRef.current?.composerReadOnlyReason) return
+        if (managedTurn.workReference !== managedTurnRef.current?.workReference) {
+          setError("引用的任务已变化，请核对后发送。")
+          return
+        }
         const validationError = managedTurn.validateDraft?.(composedDraft)
         if (validationError) {
           setError(validationError)
@@ -7933,6 +7940,8 @@ export function ChatContainer({
           setError(storageError)
           return
         }
+        if (composedDraft.botWorkReference)
+          threadContext.getThreadActions(threadId).setDraftBotWorkReference(null)
         clearClaimedDraft()
         // The Host, rather than the native queue pump, serializes execution.
         // Dispatch now even during an approval or another Bot task.
@@ -8612,7 +8621,7 @@ export function ChatContainer({
         await managedTurn.submitDraft(queued)
         return
       }
-      if (queued.botHandoffTarget || queued.botExplicitSkill) {
+      if (queued.botHandoffTarget || queued.botExplicitSkill || queued.botWorkReference) {
         setError(
           "此草稿曾交给 Bot 任务，请先核对原任务记录。不要重复发送；确认后可删除旧草稿并明确发送新消息。"
         )
@@ -10009,6 +10018,8 @@ export function ChatContainer({
       const skillParsed = parseSkillUseBlock(original)
       // Bot sends keep the selected skill in their Host-verified origin instead
       // of the visible body. Ordinary chats retain their existing marker path.
+      if (surface === "bot" && replySource?.workTopicFor)
+        threadContext.getThreadActions(threadId).setDraftBotWorkReference(replySource.workTopicFor(message.id)?.reference ?? null)
       const originSkill = replySource?.skillFor?.(message.id) ?? (surface === "default" ? message.botHistoryInputOrigin?.explicitSkill : undefined)
       if (surface === "default" && message.botHistoryInputOrigin?.replyTo) setDraftBotReplyTo(null)
       const bodyAfterSkill = skillParsed ? skillParsed.rest : original
@@ -10072,6 +10083,8 @@ export function ChatContainer({
       setSelectedBuiltinBrowser,
       skills,
       replySource,
+      threadContext,
+      threadId,
       surface,
       setDraftBotReplyTo,
       setSelectedSkill
@@ -11648,6 +11661,7 @@ export function ChatContainer({
                                     </button>
                                   ) : <CornerDownRight className="size-4 shrink-0 text-muted-foreground/70" />}
                                   <div className="min-w-0 flex-1 truncate text-sm text-foreground/80">
+                                    {queued.botWorkReference && <span className="font-medium">「{queued.botWorkReference.title}」</span>}
                                     {sideQueuePreviews?.get(queued.id) ?? getQueuedPreview(queued)}
                                   </div>
                                   {canResumeParked && (
@@ -11709,7 +11723,7 @@ export function ChatContainer({
                                               : "queued"
                                         : undefined
                                     }
-                                    onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && managedTurn?.chooseSkillTarget
+                                    onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && !queued.botWorkReference && managedTurn?.chooseSkillTarget
                                       ? () => managedTurn.chooseSkillTarget!(queued) : undefined}
                                     onEdit={() => startEditingQueuedMessage(queued)}
                                     onDelete={() => handleDeleteQueuedMessage(queued)}

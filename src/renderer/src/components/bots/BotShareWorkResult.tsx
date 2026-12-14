@@ -1,10 +1,33 @@
-import { useState } from "react"
+import { memo, useState } from "react"
+import ReactMarkdown from "react-markdown"
+import remarkGfm from "remark-gfm"
 import { ArrowUpRight, UsersRound, Search } from "lucide-react"
 import { toast } from "sonner"
+import { remarkBotAutolinks } from "@/lib/bot-autolink-remark"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupDeliveryState, BotGroupStageSource, BotStageShareDetails } from "../../../../shared/bots/im-channel"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
+
+// Keep the preview read-only. Opening it should never fetch embedded images or local files.
+const ShareMessagePreview = memo(function ShareMessagePreview({ text }: { text: string }) {
+  return (
+    <div className="bot-share-body streaming-markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkBotAutolinks]}
+        components={{
+          a: ({ href, children }) => href && /^https?:\/\//i.test(href)
+            ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+            : <span>{children}</span>,
+          img: ({ alt }) => <span>{alt || "图片"}</span>,
+          table: ({ children }) => <div className="streaming-markdown-table-wrap"><table>{children}</table></div>
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+})
 
 function deliveryNotice(status: BotGroupDeliveryState, group: string): string {
   switch (status) {
@@ -150,7 +173,7 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
                 </div>
               </div>}
           <div className="bot-share-caption">消息预览</div>
-          <p className="bot-share-body">{packet.summary}</p>
+          <ShareMessagePreview text={packet.summary} />
           {packet.files.length > 0 && (
             <div className="bot-share-caption bot-share-files">
               <span>随附文件 · 已选 {files.length}/{packet.files.length}</span>

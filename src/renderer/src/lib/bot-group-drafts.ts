@@ -1,3 +1,4 @@
+import type { BotWorkReference } from "../../../shared/bots/work-reference"
 import type { BotGroupComposerIntent } from "../../../shared/bots/im-channel"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
 import {
@@ -15,6 +16,7 @@ import { loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts } from "./bot-gro
 import { parseGroupMessage } from "../../../shared/bots/validation"
 
 interface GroupDraft {
+  workReference?: BotWorkReference
   text: string
   targets: string[] | null
   mentions: BotGroupMention[]
@@ -30,6 +32,8 @@ interface GroupDraft {
     targets: string
     inputFileIds?: string[]
     imIntent?: BotGroupComposerIntent
+    workReference?: BotWorkReference
+    referenceInParent?: true
     inputImageIds?: string[]
     mentions?: string
     replyToId?: string
@@ -63,7 +67,7 @@ export const useBotGroupDrafts = create<{
   restore(key: string): void
   edit(
     key: string,
-    patch: Partial<Pick<GroupDraft, "text" | "targets" | "attachments" | "mentions" | "replyTo">>
+    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo">>
   ): void
   prune(hostId: string, groupIds: readonly string[]): void
 }>()((set) => ({
@@ -236,9 +240,21 @@ export async function sendImGroupDraft(client: BotClient, botId: string, binding
   if (!send || (!text && !draft.attachments.length) || draft.sending) return
   const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
     ...(draft.attachments.length ? { inputFileIds: draft.attachments.map(file => file.botInputId!) } : {}),
-    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: directOnce ? "group" as const : intent
+    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: directOnce ? "group" as const : intent,
+    ...(draft.workReference ? { workReference: draft.workReference, referenceInParent: true as const } : {})
   }
   const destination = request.imIntent ?? intent
+  const reference = request.workReference
+  if (reference) {
+    return deliverGroupDraft(key, draft, request, async () => {
+      // An older pending direct send never consented to publishing a group message.
+      if (!request.referenceInParent)
+        throw new Error("旧版引用消息的发送结果待确认，请核对原任务后重新引用。")
+      if (reference.botId !== botId || reference.group?.id !== bindingId)
+        throw new Error("引用的任务不属于本群，请重新选择。")
+      await send(botId, bindingId, request.id, request.text, destination, request.inputFileIds, reference)
+    })
+  }
   return deliverGroupDraft(key, draft, request, () => request.inputFileIds?.length
     ? send(botId, bindingId, request.id, request.text, destination, request.inputFileIds)
     : destination === "group" ? send(botId, bindingId, request.id, request.text) : send(botId, bindingId, request.id, request.text, destination))
@@ -271,6 +287,7 @@ async function deliverGroupDraft(
           ...current,
           sending: false,
           error,
+          workReference: !error && current.revision === request.revision ? undefined : current.workReference,
           text: !error && current.revision === request.revision ? "" : current.text,
           mentions: !error && current.revision === request.revision ? [] : current.mentions,
           replyTo: !error && current.revision === request.revision ? null : current.replyTo,

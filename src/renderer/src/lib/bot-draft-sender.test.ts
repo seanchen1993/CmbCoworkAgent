@@ -927,3 +927,21 @@ it("keeps a rejected image draft editable under a fresh request identity", async
   expect(after.handoffRequestedAt).toBeUndefined()
   expect(f.report).toHaveBeenCalledWith(expect.stringContaining("没有可用视觉模型"))
 })
+
+it("retries a main-composer task reference with the original destination after reload", async () => {
+  const f = fixture()
+  const ref = { botId: "bot-1", workId: "w", threadId: "work-thread", parentThreadId: "main", title: "检查" }
+  f.patch({ botWorkReference: ref })
+  f.client.send.mockRejectedValueOnce(new Error("lost")).mockImplementationOnce(async input =>
+    ({ ...input, threadId: ref.parentThreadId, origin: { kind: "user", workReference: ref }, state: "queued" }) as BotTask)
+  await f.sender().send(f.draft())
+  f.reload()
+  expect(f.draft().botWorkReference).toEqual(ref)
+  expect(f.draft().botHandoffTarget).toBeUndefined()
+  await f.sender().send(f.draft())
+  expect(f.client.send).toHaveBeenCalledTimes(2)
+  expect(f.client.send.mock.calls[1][0]).toMatchObject({ workReference: ref, requestId: "request-1" })
+  expect(f.client.send.mock.calls[1][0].workId).toBeUndefined()
+  expect(f.client.requestReceipts).toHaveBeenCalledWith("bot-1", expect.any(Array))
+  expect(f.draft()).toBeUndefined()
+})

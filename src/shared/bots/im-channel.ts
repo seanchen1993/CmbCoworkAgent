@@ -256,7 +256,7 @@ export interface BotImClient {
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
   attachFiles?(botId: string, bindingId: string, count: number, chars: number): Promise<import("../file-attachment").FileAttachment[]>
-  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[]): Promise<void>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference): Promise<void>
   setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
   dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
   stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>

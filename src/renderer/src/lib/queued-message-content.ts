@@ -111,7 +111,7 @@ export function getQueuedPreview(message: QueuedMessage, sideConversation = fals
 /** Parked drafts only resume on request. A possibly accepted handoff still fences the whole queue. */
 export function nextOrdinaryQueuedMessage(messages: readonly QueuedMessage[]): QueuedMessage | undefined {
   if (hasUnresolvedQueuedHandoff(messages)) return
-  return messages.find(message => !message.parkedForConversationLink && !message.botExplicitSkill)
+  return messages.find(message => !message.parkedForConversationLink && !message.botExplicitSkill && !message.botWorkReference)
 }
 
 export function hasUnresolvedQueuedHandoff(messages: readonly QueuedMessage[]): boolean {
@@ -120,7 +120,7 @@ export function hasUnresolvedQueuedHandoff(messages: readonly QueuedMessage[]): 
 
 export function canResumeParkedQueuedMessage(message: QueuedMessage): boolean {
   return message.parkedForConversationLink === true && !message.handoffRequestedAt &&
-    !message.botHandoffTarget && !message.botSkillTarget
+    !message.botHandoffTarget && !message.botSkillTarget && !message.botWorkReference
 }
 
 /** Only an explicitly resumed parked skill can leave the Bot queue with its original selection. */
@@ -184,7 +184,7 @@ export function canClaimQueuedMessage(
     !current.handoffRequestedAt &&
     !current.parkedForConversationLink &&
     !current.botHandoffTarget &&
-    !current.botExplicitSkill &&
+    !current.botExplicitSkill && !current.botWorkReference &&
     current.updated_at.getTime() === expected.updated_at.getTime()
   )
 }

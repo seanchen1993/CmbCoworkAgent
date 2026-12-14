@@ -1,3 +1,4 @@
+import { botWorkReferenceSchema } from "../../shared/bots/work-reference"
 import type { BuiltinRobotManager } from "../services/im/manager"
 import { botThreadOwners } from "../bots/work-owners"
 import { BrowserWindow, powerMonitor, type IpcMain, type IpcMainInvokeEvent } from "electron"
@@ -403,11 +404,15 @@ export function registerBotHandlers(
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().history(botId, botImExternalId(id), historyCursor(before))
   })
-  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds) =>
-    desktopHost(event, hostId).sendImConversation(
-      botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent, inputFileIds
-    )
-  )
+  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference) => {
+    const host = desktopHost(event, hostId)
+    const args = [botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent, inputFileIds] as const
+    if (reference === undefined) return host.sendImConversation(...args)
+    const parsed = botWorkReferenceSchema.safeParse(reference)
+    if (!parsed.success || parsed.data.botId !== botId || parsed.data.group?.id !== id)
+      throw new BotError("INVALID_INPUT", "引用的任务不属于本群，请重新选择。")
+    return host.sendImConversation(...args, parsed.data)
+  })
   ipcMain.handle("bots:im:publication-mode", (event, hostId, botId, id, mode) => {
     if (mode !== "key_updates" && mode !== "sync_conversation" && mode !== "manual")
       throw new BotError("INVALID_INPUT", "请选择有效的群消息设置。")
@@ -799,19 +804,21 @@ export function registerBotHandlers(
   )
   ipcMain.handle(
     "bots:message-origins",
-    (_event, hostId: unknown, botId: unknown, ids: unknown, groupId: unknown, workId: unknown) => {
+    (event, hostId: unknown, botId: unknown, ids: unknown, groupId: unknown, workId: unknown, imConversationId: unknown) => {
       if (!Array.isArray(ids) || ids.length > 100)
         throw new BotError("INVALID_INPUT", "消息来源查询无效")
+      const messageIds = ids.map((id) => {
+        // Transcript IDs include host notification namespaces. Never use them as filesystem owners.
+        if (typeof id !== "string" || !/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/.test(id))
+          throw new BotError("INVALID_INPUT", "消息标识格式无效")
+        return id
+      })
+      if (imConversationId != null) {
+        if (groupId != null || workId != null) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+        return desktopHost(event, hostId).imMessageOrigins(botIdentifier(botId), messageIds, botIdentifier(imConversationId))
+      }
       return hostFor(hostId).messageOrigins(
-        botIdentifier(botId),
-        ids.map((id) => {
-          // Transcript IDs also include host notification namespaces. They are SQL values,
-          // never filesystem owners; keep Bot/group validation strict and separate.
-          if (typeof id !== "string" || !/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/.test(id))
-            throw new BotError("INVALID_INPUT", "消息标识格式无效")
-          return id
-        }),
-        groupId == null ? undefined : botIdentifier(groupId),
+        botIdentifier(botId), messageIds, groupId == null ? undefined : botIdentifier(groupId),
         workId == null ? undefined : botIdentifier(workId)
       )
     }

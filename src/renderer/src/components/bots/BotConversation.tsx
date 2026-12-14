@@ -1,3 +1,4 @@
+import { WorkReferenceChip } from "./BotWorkReference"
 import { BotShareWorkResult } from "./BotShareWorkResult"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
@@ -109,11 +110,14 @@ export function BotConversation({
   const projectId = projectConversation?.projectId
   const threadId = projectConversation?.threadId ?? work?.threadId ?? bot.threadId
   const sendMessage = useCallback<BotClient["send"]>(async input => {
+    const reference = input.workReference
+    if (reference && (projectId || work || directGroup || reference.parentThreadId !== threadId || reference.botId !== bot.id))
+      throw new Error("这条引用属于其他对话，请返回原对话。")
     if (!projectId) return client.send(input)
     const receipt = await client.send(input, projectId)
     if (receipt.threadId !== threadId) throw new Error("项目会话的发送回执不一致。")
     return receipt
-  }, [client, projectId, threadId])
+  }, [client, projectId, threadId, bot.id, directGroup, work?.id])
   const source = work?.source
   const schedulesReadOnly = Boolean(projectId || bot.archived || bot.deleting || (
     source?.transport === "im" && !source.personal &&
@@ -173,6 +177,11 @@ export function BotConversation({
     return () => { mounted.current = false }
   }, [])
   const queue = useMemo(() => threadContext.getThreadActions(threadId), [threadContext, threadId])
+  const draftReference = useThreadStateSelector(threadId, state => state.draftBotWorkReference)
+  const workReference = !work && !directGroup && !projectId ? draftReference ?? undefined : undefined
+  useEffect(() => {
+    if (workReference) setControlFocusRequest(previous => ({ id: (previous?.id ?? 0) + 1, target: "composer" }))
+  }, [workReference])
   const sender = useMemo(
     () =>
       new BotDraftSender(
@@ -518,6 +527,14 @@ export function BotConversation({
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       independentWork: Boolean(work),
+      ...(!work && !projectId ? { controlFocusRequest } : {}),
+      ...(workReference ? {
+        workReference,
+        composerHeader: <WorkReferenceChip reference={workReference} onClear={() => {
+          queue.setDraftBotWorkReference(null)
+          setControlFocusRequest(previous => ({ id: (previous?.id ?? 0) + 1, target: "composer" }))
+        }} />
+      } : {}),
       templateSkills: projectId ? undefined : templateCatalog,
       allowedSkillNames: projectId ? [] : bot.allowedSkillNames,
       ...(projectId ? { textOnlyReason: "项目主会话目前仅支持文字消息。" }
@@ -581,7 +598,7 @@ export function BotConversation({
       ...(!projectId && (!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
-      placeholder: `给 ${bot.name} 发消息…`
+      placeholder: workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
     }),
     [
       submit,
@@ -600,6 +617,8 @@ export function BotConversation({
       sender,
       sendingRevision,
       workRevision,
+      workReference,
+      queue,
       controlFocusRequest,
       tasks,
       visualAdmissions,

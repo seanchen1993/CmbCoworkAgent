@@ -1,3 +1,4 @@
+import type { BotWorkReference } from "../../../shared/bots/work-reference"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotMessageMention, BotMessageReply } from "../../../shared/bots/contracts"
 import type { BotWorkConversationResolution } from "../../../shared/bots/conversation"
@@ -57,6 +58,7 @@ const fixture = () => {
     draftBotMentions: undefined as BotMessageMention[] | undefined,
     draftAttachments: [] as FileAttachment[],
     draftMentionedWorkspaceFiles: [] as MentionedWorkspaceFile[],
+    draftBotWorkReference: null as BotWorkReference | null,
     draftBotReplyTo: null as BotMessageReply | null,
     draftSkill: null as ThreadDraftSkill | null,
     draftBuiltinBrowser: false,
@@ -70,6 +72,7 @@ const fixture = () => {
   }
   const actions = {
     setDraftBotInput: (draftInput: string, draftBotMentions: BotMessageMention[]) => publish({ draftInput, draftBotMentions }),
+    setDraftBotWorkReference: (draftBotWorkReference: BotWorkReference | null) => publish({ draftBotWorkReference }),
     setDraftBotReplyTo: (draftBotReplyTo: BotMessageReply | null) => publish({ draftBotReplyTo }),
     setDraftInput: (draftInput: string) => publish({ draftInput }),
     setDraftAttachments: (draftAttachments: FileAttachment[]) => publish({ draftAttachments }),
@@ -874,4 +877,21 @@ it("persists a selected identity with its draft, but rejects damaged identity/te
   expect(restoreBotConversationDraft(broken.context, "local", "a", "thread")).toBeTruthy()
   expect(broken.state().draftInput).toBe("")
   unbind()
+})
+
+it("keeps a task selection across navigation and removes only the selection on cancel", () => {
+  const first = fixture()
+  const ref = { botId: "b", workId: "w", parentThreadId: "parent", threadId: "task", title: "原检查" }
+  const leave = bindBotConversationDraft(first.context, "local", "b", "parent", vi.fn())
+  first.actions.setDraftBotWorkReference(ref)
+  leave()
+  const next = fixture()
+  const stop = bindBotConversationDraft(next.context, "local", "b", "parent", vi.fn())
+  expect(next.state().draftBotWorkReference).toEqual(ref)
+  next.actions.setDraftInput("检查遗漏")
+  next.actions.setDraftBotWorkReference(null)
+  stop()
+  const restored = loadBotConversationDraft("local", "b")
+  expect(restored.draft?.workReference).toBeUndefined()
+  expect(restored.draft?.text).toBe("检查遗漏")
 })

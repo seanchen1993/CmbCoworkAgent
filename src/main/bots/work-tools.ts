@@ -96,7 +96,10 @@ export function createBotWorkTools(
         )
       if (!callId) throw new Error("缺少可信工具调用标识，未执行工作操作")
       const host = getHost()
-      host.workToolSource(taskId)
+      const current = host.workToolSource(taskId)
+      const reference = current?.origin?.kind === "user" ? current.origin.workReference : undefined
+      if (reference && (name === "bot_work_create" || (args?.workId && args.workId !== reference.workId)))
+        throw new Error("请使用本条消息已引用的原任务，不能新建或改投其他任务。")
       const receipt = await action(host)
       const envelope = { kind: "bot-work-receipt", operation: name, receipt }
       if (attempt?.isRetry) {
@@ -410,6 +413,12 @@ export function createBotWorkTools(
           signal.throwIfAborted()
           const admitted = host.workToolSource(taskId)
           const inputFileIds = admitted.origin.kind === "user" ? admitted.origin.allowedInputFileIds ?? [] : []
+          const ref = admitted.origin.kind === "user" ? admitted.origin.workReference : undefined
+          if (ref) {
+            if (workId && workId !== ref.workId) throw new Error("技能目标与引用的任务不一致。")
+            workId = ref.workId
+            workQuery = undefined
+          }
           if (workId && workQuery) throw new Error("请只指定任务 ID 或任务名称")
           if (workQuery) {
             const page = host.workTargets(taskId, undefined, workQuery)

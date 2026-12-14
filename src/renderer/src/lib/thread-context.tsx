@@ -1,3 +1,4 @@
+import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
 import type { PromptHistoryCursor } from "./prompt-history"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
@@ -799,6 +800,7 @@ export interface ThreadState {
   harnessAgentmdLoadStatus: HarnessAgentmdLoadStatusState | null
   draftInput: string
   draftPromptHistoryCursor?: PromptHistoryCursor
+  draftBotWorkReference?: BotWorkReference | null
   draftBotReplyTo?: BotMessageReply | null
   draftBotMentions?: BotMessageMention[]
   /** Managed Bot composer attachments survive navigation; no binary data is retained here. */
@@ -1063,6 +1065,7 @@ export interface ThreadActions {
   ) => void
   setDraftInput: (input: string, cursor?: PromptHistoryCursor) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
+  setDraftBotWorkReference: (reference: BotWorkReference | null) => void
   setDraftBotReplyTo: (reply: BotMessageReply | null) => void
   setDraftAttachments: (update: DraftFilesUpdate<FileAttachment>) => void
   setDraftMentionedWorkspaceFiles: (update: DraftFilesUpdate<MentionedWorkspaceFile>) => void
@@ -1114,6 +1117,8 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
   const createdAt = item.created_at ? new Date(item.created_at) : new Date()
   const updatedAt = item.updated_at ? new Date(item.updated_at) : createdAt
   const handoffRequestedAt = item.handoffRequestedAt ? new Date(item.handoffRequestedAt) : null
+  const reference = item.botWorkReference && botWorkReferenceSchema.safeParse(item.botWorkReference)
+  if (reference && !reference.success) return null
   const skillTarget = item.botSkillTarget
   const validSkillTarget = skillTarget && (
     skillTarget.kind === "main" ||
@@ -1147,6 +1152,7 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
     skillName: typeof item.skillName === "string" ? item.skillName : undefined,
     ...(item.botExplicitSkill && typeof item.botExplicitSkill.name === "string" &&
       typeof item.botExplicitSkill.path === "string" ? { botExplicitSkill: item.botExplicitSkill } : {}),
+    ...(reference?.success ? { botWorkReference: reference.data } : {}),
     ...(validSkillTarget ? { botSkillTarget: skillTarget } : {}),
     builtinBrowser: item.builtinBrowser === true,
     modelId: typeof item.modelId === "string" ? item.modelId : undefined,
@@ -6298,6 +6304,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         setDraftBotInput: (input, mentions) => {
           const selected = parseBotMessageMentions(input, mentions)
           updateThreadState(threadId, () => ({ draftInput: input, draftPromptHistoryCursor: undefined, draftBotMentions: selected }))
+        },
+        setDraftBotWorkReference: (draftBotWorkReference) => {
+          updateThreadState(threadId, () => ({ draftBotWorkReference }))
         },
         setDraftBotReplyTo: (draftBotReplyTo) => {
           updateThreadState(threadId, () => ({ draftBotReplyTo }))

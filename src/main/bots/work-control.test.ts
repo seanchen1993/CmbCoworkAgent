@@ -52,6 +52,47 @@ async function fixture() {
 }
 
 describe("user control of Bot work", () => {
+  it("discusses a reference in the parent before steering the exact live task", async () => {
+    const f = await fixture()
+    const ref = { botId: f.bot.id, workId: f.work.id, parentThreadId: f.bot.threadId,
+      threadId: f.work.threadId, title: f.work.title }
+    f.host.onSteeringReady(f.task.id)
+    const input = await f.host.sendDesktopMessage({ botId: f.bot.id, requestId: "quoted", message: "再补一列", workReference: ref })
+    await vi.waitFor(() => expect(f.starts).toContain(input.id))
+    expect(input.threadId).toBe(f.bot.threadId)
+    expect(f.injections.size).toBe(0)
+    expect(f.host.workStatusContext(input.id)).toMatchObject({
+      referencedWorkId: f.work.id, items: [{ workId: f.work.id, execution: { runActive: true } }]
+    })
+    f.host.recordPreparedInput(input.id, input.id, input.message)
+    const source = { taskId: input.id, callId: "change", key: "change" }
+    const supplement = f.host.sendWork(source, f.work.id, "补充字段")
+    await vi.waitFor(() => expect(f.injections.has(supplement.id)).toBe(true))
+    expect(f.injections.get(supplement.id)!.inject()).toBe(true)
+    expect(f.store.getTask(supplement.id).injectedInto).toBe(f.task.id)
+    expect(f.signals.get(f.task.id)?.aborted).toBe(false)
+    expect(f.store.getWork(f.bot.id, f.work.id).userControl).toBeFalsy()
+    f.control("take")
+    expect(() => f.host.sendWork({ ...source, callId: "held", key: "held" }, f.work.id, "修改")).toThrow("归还控制权")
+  })
+
+  it("does not mix a quoted topic into a different main turn or inherit it through steer", async () => {
+    const f = await fixture()
+    const ref = { botId: f.bot.id, workId: f.work.id, parentThreadId: f.bot.threadId,
+      threadId: f.work.threadId, title: f.work.title }
+    const plain = f.host.send({ botId: f.bot.id, requestId: "plain", message: "你好" })
+    await vi.waitFor(() => expect(f.starts).toContain(plain.id))
+    f.host.onSteeringReady(plain.id)
+    const quoted = await f.host.sendDesktopMessage({ botId: f.bot.id, requestId: "ask", message: "进展如何", workReference: ref })
+    expect(f.injections.has(quoted.id)).toBe(false)
+    f.finishes.get(plain.id)!({ state: "completed" })
+    await vi.waitFor(() => expect(f.starts).toContain(quoted.id))
+    f.host.onSteeringReady(quoted.id)
+    const other = f.host.send({ botId: f.bot.id, requestId: "plain-2", message: "再聊件别的事" })
+    expect(f.injections.has(other.id)).toBe(false)
+    expect(f.store.getTask(other.id).state).toBe("queued")
+  })
+
   it("requires desktop control even with a live run ID and never replays a legacy supplement into a later run", async () => {
     const f = await fixture()
     const draft = { botId: f.bot.id, workId: f.work.id, requestId: "live-note", message: "Use the revised heading" }
@@ -845,4 +886,26 @@ it.each([true, false])("adopts a checked service during normal results (takeover
   expect(f.store.activeCommandThreads()).toContain(f.work.threadId)
   expect(f.cancelBackgroundCommands).not.toHaveBeenCalled()
   expect(f.store.recentTasks().some(t => t.origin.kind === "work" && t.origin.dispatch === "repair")).toBe(false)
+})
+
+it("pins discussion tools to the referenced work, including an explicit stop", async () => {
+  const f = await fixture()
+  const source = await f.host.sendDesktopMessage({ botId: f.bot.id, requestId: "stop-quoted", message: "先别执行了",
+    workReference: { botId: f.bot.id, workId: f.work.id, title: f.work.title, threadId: f.work.threadId,
+      parentThreadId: f.bot.threadId } })
+  await vi.waitFor(() => expect(f.starts).toContain(source.id))
+  f.host.recordPreparedInput(source.id, source.id, source.message)
+  const tools = createBotWorkTools(source, () => f.host, new AbortController().signal)
+  const call = async (name: string, id: string, args: Record<string, unknown>) => {
+    const result = await tools.find(t => t.name === name)!.invoke({ type: "tool_call", id, name, args: { ...args, requestKey: id } })
+    return JSON.parse(String((result as { content: unknown }).content))
+  }
+  const expectedVersion = f.store.getWork(f.bot.id, f.work.id).version
+  expect(await call("bot_work_create", "replace", { title: "Report", goal: "Do it again" })).toMatchObject({ ok: false })
+  expect(await call("bot_work_stop", "foreign", { workId: "other", expectedVersion })).toMatchObject({ ok: false })
+  expect(f.signals.get(f.task.id)?.aborted).toBe(false)
+  expect(await call("bot_work_stop", "stop", { workId: f.work.id, expectedVersion })).toMatchObject({
+    operation: "bot_work_stop", receipt: { id: f.work.id }
+  })
+  expect(f.signals.get(f.task.id)?.aborted).toBe(true)
 })

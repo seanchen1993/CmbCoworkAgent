@@ -219,6 +219,8 @@ export type BotTaskOrigin = {
   | {
       kind: "user"
       controlMode?: "takeover"
+      /** Verified selection for this parent turn, also retained for transcript rendering. */
+      workReference?: import("./work-reference").BotWorkReference
       replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role"> & {
         /** Host-validated quote transferred from another thread; never a local jump target. */
         sourceThreadId?: string
@@ -479,6 +481,8 @@ export interface BotSchedule extends BotScheduleInput {
 }
 
 export interface SendBotMessageInput {
+  /** A task the user is discussing in the main conversation. Mutually exclusive with workId. */
+  workReference?: import("./work-reference").BotWorkReference
   /** Older desktop drafts retained this run ID. Never replay them as new task turns. */
   supplementRunId?: string
   botId: string
@@ -738,7 +742,8 @@ export interface BotClient {
     botId: string,
     messageIds: string[],
     groupId?: string,
-    workId?: string
+    workId?: string,
+    imConversationId?: string
   ): Promise<BotMessageOrigin[]>
   messageReply(botId: string, messageId: string, workId?: string): Promise<BotMessageReply>
   messageReactions(target: BotReactionTarget, messageIds: string[]): Promise<BotMessageReactions>

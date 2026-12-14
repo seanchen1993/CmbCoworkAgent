@@ -1,0 +1,36 @@
+import { CornerDownRight, Reply, X } from "lucide-react"
+import type { BotWorkReference } from "../../../../shared/bots/work-reference"
+import type { BotWorkSummary } from "../../../../shared/bots/work"
+
+export type ReferenceWork = (work: BotWorkSummary) => void
+
+export function ReferenceWorkButton({ work, onReference }: {
+  work: BotWorkSummary
+  onReference?: ReferenceWork
+}) {
+  if (!onReference || work.spaceId || work.deletionPending || work.deletionCommitted ||
+      work.boardStatus === "cancelled" || work.boardStatus === "todo" ||
+      (work.conversation && work.conversation.state !== "bound")) return null
+  return (
+    <button className="bot-reference-action" type="button" title="在主对话中引用"
+      aria-label={`引用任务：${work.title}`} onClick={() => onReference(work)}>
+      <Reply size={15} aria-hidden="true" />
+    </button>
+  )
+}
+
+export function WorkReferenceChip({ reference, onClear, disabled }: {
+  reference: BotWorkReference
+  onClear(): void
+  disabled?: boolean
+}) {
+  return (
+    <div className="bot-work-reference" role="group" aria-label="引用的任务">
+      <CornerDownRight size={15} aria-hidden="true" />
+      <span>引用任务</span>
+      <strong title={reference.title}>{reference.title}</strong>
+      <button type="button" className="bot-icon-button" aria-label="取消引用任务" title="取消引用任务"
+        disabled={disabled} onClick={onClear}><X size={15} aria-hidden="true" /></button>
+    </div>
+  )
+}

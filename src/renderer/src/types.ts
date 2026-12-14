@@ -396,6 +396,7 @@ export interface QueuedMessage {
   text: string
   contextLabel?: "requirement-workbench"
   /** Bot-only durable reference; ordinary thread composition does not use it. */
+  botWorkReference?: import("../../shared/bots/work-reference").BotWorkReference
   botReplyTo?: import("../../shared/bots/contracts").BotMessageReply
   /** Legacy queued Bot request identity; new composer drafts do not create this field. */
   botMentions?: import("../../shared/bots/contracts").BotMessageMention[]

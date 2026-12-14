@@ -610,6 +610,8 @@ export function BotImConversationDetails({
   onMain,
   onWork,
   onPreview,
+  onReference,
+  recentActivity,
   captureWorkNavigation,
   controller,
   selectedWork,
@@ -627,6 +629,8 @@ export function BotImConversationDetails({
   onMain(): void
   onWork(id: string): void
   onPreview?: React.ComponentProps<typeof BotWorkPanel>["onPreview"]
+  onReference?: React.ComponentProps<typeof BotWorkPanel>["onReference"]
+  recentActivity?: React.ReactNode
   captureWorkNavigation?: React.ComponentProps<typeof BotWorkPanel>["captureWorkNavigation"]
   controller: ReturnType<typeof useBotWorks>
   selectedWork: BotWorkItem | null
@@ -686,6 +690,7 @@ export function BotImConversationDetails({
                 botId={bot.id}
                 controller={controller}
                 onPreview={onPreview}
+                onReference={onReference}
                 captureWorkNavigation={captureWorkNavigation}
                 selected={selectedWork}
                 onSelect={(id) => (id ? onWork(id) : onBack())}
@@ -707,6 +712,7 @@ export function BotImConversationDetails({
                   (item) => item.audienceKey === `im:${conversation.groupScopeId ?? conversation.id}`
                 )}
               />
+              {recentActivity}
             </div>
           )}
         </TabsContent>

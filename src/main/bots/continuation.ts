@@ -66,6 +66,10 @@ export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
   // Selected skills need their own destination decision. Do not inject them into
   // an old inline run, or inject unrelated input into the short dispatch turn.
   // Independent task corrections still use the existing safe-boundary queue.
+  // A quoted topic belongs to exactly one parent turn. Mixing its instructions
+  // with another user's prompt would lose or inherit the wrong task identity.
+  if ((source.origin.kind === "user" && source.origin.workReference) ||
+      (incoming.origin.kind === "user" && incoming.origin.workReference)) return false
   if (selectedMainBotSkill(source) || selectedMainBotSkill(incoming)) return false
   if (
     source.botId !== incoming.botId ||

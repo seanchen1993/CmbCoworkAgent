@@ -197,7 +197,7 @@ export function BotConversationTools({
       const found: BotMessageOrigin[] = []
       for (let offset = 0; offset < ids.length && !disposed; offset += 100)
         found.push(
-          ...(await client.messageOrigins(botId, ids.slice(offset, offset + 100), groupId))
+          ...(await client.messageOrigins(botId, ids.slice(offset, offset + 100), groupId, undefined, imConversationId))
         )
       if (!disposed) {
         setOrigins(found)
@@ -216,7 +216,7 @@ export function BotConversationTools({
     return () => {
       disposed = true
     }
-  }, [client, botId, groupId, threadId, windowKey, context, originWindow, originRetry])
+  }, [client, botId, groupId, imConversationId, threadId, windowKey, context, originWindow, originRetry])
   const taskByMessage = useMemo(() => mergeBotMessageOrigins(origins, tasks), [tasks, origins])
   const workTitleScope = JSON.stringify([client.hostId, botId, threadId])
   const [workTitleState, setWorkTitleState] = useState<{ scope: string; titles: Map<string, string> }>()
@@ -246,6 +246,15 @@ export function BotConversationTools({
         : {
             editReady: loadedOriginWindow === originWindow,
             resolve: (messageId: string) => client.messageReply(botId, messageId),
+            workTopicFor: (messageId: string) => {
+              const origin = taskByMessage.get(messageId)?.origin
+              const reference = origin?.kind === "user" ? origin.workReference : undefined
+              if (!reference || reference.botId !== botId || reference.parentThreadId !== threadId) return
+              return { reference, open(trigger: HTMLButtonElement) {
+                if (onPreviewWork) onPreviewWork(reference.workId, trigger, reference.title)
+                else onOpenWork?.(reference.workId)
+              } }
+            },
             skillFor: (messageId: string) => {
               const origin = taskByMessage.get(messageId)?.origin
               return origin?.kind === "user" ? origin.explicitSkill : undefined
@@ -262,7 +271,7 @@ export function BotConversationTools({
                 : undefined
             }
           },
-    [allowReplies, client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
+    [allowReplies, client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow, threadId, onPreviewWork, onOpenWork]
   )
   const presentUserImages = useCallback((message: Message) => {
     const read = client.readAttachmentImages

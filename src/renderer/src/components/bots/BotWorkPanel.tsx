@@ -1,3 +1,4 @@
+import { ReferenceWorkButton, type ReferenceWork } from "./BotWorkReference"
 import { useId, useRef, useState } from "react"
 import { Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePause, CircleCheck, CircleAlert, CircleStop, CircleDot, CircleDashed, FolderOpen } from "lucide-react"
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
@@ -49,6 +50,7 @@ export function BotWorkPanel({
   selected,
   onSelect,
   onPreview,
+  onReference,
   captureWorkNavigation,
   disabled,
   groupId,
@@ -61,6 +63,7 @@ export function BotWorkPanel({
   selected: BotWorkItem | null
   onSelect(id: string | null): void
   onPreview?(work: BotWorkSummary, trigger: HTMLButtonElement): void
+  onReference?: ReferenceWork
   captureWorkNavigation?(): () => boolean
   groupId?: string
   readOnlyGroup?: boolean
@@ -290,6 +293,7 @@ export function BotWorkPanel({
                 {work.activity?.unread && <span className="bot-work-unread" aria-hidden="true" />}
                 {!onPreview && <ChevronRight size={14} className="bot-work-row-chevron" aria-hidden="true" />}
               </button>
+              {canAdd && <ReferenceWorkButton work={work} onReference={onReference} />}
               {onPreview && (
                 <button type="button" className="bot-work-open-action"
                   aria-label={`进入任务：${work.title}`} title="进入任务对话"

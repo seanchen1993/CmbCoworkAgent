@@ -530,3 +530,41 @@ describe("Bot group composer lifecycle", () => {
     expect(useBotGroupDrafts.getState().drafts[remoteKey].text).toBe("Remote draft")
   })
 })
+
+it("pins a quoted follow-up to the original group task across retries and clears it after success", async () => {
+  const sendConversation = vi.fn().mockRejectedValueOnce(new Error("lost")).mockResolvedValue(undefined)
+  const send = vi.fn()
+  const client = { hostId: "local", send, im: { sendConversation } } as unknown as BotClient
+  const local = imDraftKey("local", "room", "sync")
+  const workReference = { botId: "bot", workId: "work", threadId: "work-thread", title: "核对",
+    parentThreadId: "main", group: { id: "room", version: 4 } }
+  useBotGroupDrafts.getState().edit(local, { text: "继续", workReference })
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  useBotGroupDrafts.setState({ drafts: {} })
+  useBotGroupDrafts.getState().restore(local)
+  expect(useBotGroupDrafts.getState().drafts[local].workReference).toEqual(workReference)
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  expect(sendConversation.mock.calls[0]).toEqual(["bot", "room", expect.any(String), "继续", "sync", undefined, workReference])
+  expect(sendConversation.mock.calls[1]).toEqual(sendConversation.mock.calls[0])
+  expect(useBotGroupDrafts.getState().drafts[local].workReference).toBeUndefined()
+  useBotGroupDrafts.getState().edit(local, { text: "另一条", workReference: { ...workReference, group: { id: "other", version: 1 } } })
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  expect(useBotGroupDrafts.getState().drafts[local].error).toBeTruthy()
+  expect(sendConversation).toHaveBeenCalledTimes(2)
+  expect(send).not.toHaveBeenCalled()
+})
+
+it("never publishes an older unconfirmed direct send on a sync retry", async () => {
+  const sendConversation = vi.fn()
+  const client = { hostId: "local", im: { sendConversation } } as unknown as BotClient
+  const local = imDraftKey("local", "room", "sync")
+  const workReference = { botId: "bot", workId: "work", threadId: "task", title: "检查",
+    parentThreadId: "main", group: { id: "room", version: 1 } }
+  useBotGroupDrafts.getState().edit(local, { text: "仅给任务", workReference })
+  const draft = useBotGroupDrafts.getState().drafts[local]
+  useBotGroupDrafts.setState({ drafts: { [local]: { ...draft,
+    request: { id: "legacy", text: draft.text, targets: "[]", revision: draft.revision, imIntent: "sync", workReference } } } })
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  expect(sendConversation).not.toHaveBeenCalled()
+  expect(useBotGroupDrafts.getState().drafts[local].error).toContain("旧版")
+})

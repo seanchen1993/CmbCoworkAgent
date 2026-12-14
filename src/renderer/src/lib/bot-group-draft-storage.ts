@@ -1,3 +1,4 @@
+import { botWorkReferenceSchema } from "../../../shared/bots/work-reference"
 import { z } from "zod"
 import {
   botDraftContentSchema,
@@ -10,6 +11,7 @@ const prefix = "cmb-bot-group-draft-v1:"
 const identifier = z.string().min(1).max(128)
 const savedDraft = botDraftContentSchema.extend({
   version: z.literal(1),
+  workReference: botWorkReferenceSchema.optional(),
   targets: z.array(identifier).max(8).nullable(),
   replyTo: z
     .object({
@@ -38,6 +40,8 @@ const savedDraft = botDraftContentSchema.extend({
       text: z.string().max(30_000),
       targets: z.string().max(4096),
       inputFileIds: z.array(identifier).max(3).optional(),
+      workReference: botWorkReferenceSchema.optional(),
+      referenceInParent: z.literal(true).optional(),
       imIntent: z.enum(["app", "sync", "group"]).optional(),
       inputImageIds: z.array(identifier).max(3).optional(),
       mentions: z.string().max(64_000).optional(),
@@ -61,7 +65,7 @@ export function saveGroupDraft(key: string, draft: SavedGroupDraft): string | nu
       !draft.attachments.length &&
       draft.targets === null &&
       !draft.request &&
-      !draft.replyTo
+      !draft.workReference && !draft.replyTo
   )
 }
 

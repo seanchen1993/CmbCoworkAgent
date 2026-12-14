@@ -1,3 +1,4 @@
+import type { BotWorkReference } from "../../shared/bots/work-reference"
 import { canReadBotFeatures } from "./mock-runtime-policy"
 import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
 import { eligibleChatImageModels } from "../models/image-candidates"
@@ -611,14 +612,14 @@ export class LocalBotHost {
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
-    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[]) {
+    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[], workReference?: BotWorkReference) {
     this.requireRunning()
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference)
     this.changed()
     this.wake()
   }
@@ -1644,6 +1645,20 @@ export class LocalBotHost {
   /** A bounded, same-audience snapshot for each main Bot turn, including automatic reports. */
   workStatusContext(taskId: string) {
     const task = this.workToolSource(taskId)
+    if (task.origin.kind === "user" && task.origin.workReference) {
+      // References can be outside the recent page. Resolve only this exact work at
+      // execution time, including after a queued turn or a binding change.
+      const ref = task.origin.workReference
+      const work = this.store.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId)
+      const { title } = this.store.projectWorkForModel(work)
+      return {
+        referencedWorkId: work.id, hasMore: false,
+        items: [{ workId: work.id, title, ...this.workStatusForModel(work),
+          ...(work.resultConclusion ? { lastResult: work.resultConclusion.summary } : {}),
+          ...(work.resultNeedsUser ? { needsUser: work.resultNeedsUser } : {}),
+          ...(work.userControl ? { userHasControl: true } : {}) }]
+      }
+    }
     const page = this.store.recentWorksForModel(task.botId, botTaskAudience(task))
     const works = new Map<string, BotWorkSummary>()
     if (task.origin.kind === "work_result") {
@@ -3215,6 +3230,10 @@ export class LocalBotHost {
   messageOrigins(botId: string, messageIds: string[], groupId?: string, workId?: string) {
     this.requireRunning()
     return this.store.messageOrigins(botId, messageIds, groupId, workId)
+  }
+  imMessageOrigins(botId: string, messageIds: string[], imConversationId: string) {
+    this.requireRunning()
+    return this.store.messageOrigins(botId, messageIds, undefined, undefined, false, imConversationId)
   }
   requestReceipts(botId: string, checks: BotRequestCheck[], workId?: string) {
     this.requireRunning()

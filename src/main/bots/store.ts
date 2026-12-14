@@ -1,3 +1,4 @@
+import type { BotWorkReference } from "../../shared/bots/work-reference"
 import type { BotBoardFeatureCutoverNotice } from "../../shared/bots/work"
 import {
   BOT_WORK_FOLLOWUP_MAX_SECONDS, BOT_WORK_FOLLOWUP_MIN_SECONDS, MANUAL_TASK_CHECK_PREFIX,
@@ -4916,7 +4917,12 @@ export class BotStore {
   }
 
   assertWorkAudience(task: BotTask, workId: string): BotWorkItem {
-    const work = this.getWork(task.botId, workId)
+    const ref = task.origin.kind === "user" ? task.origin.workReference : undefined
+    if (ref && workId !== ref.workId)
+      throw new BotError("CONFLICT", "选择的任务与本次引用不一致。")
+    const work = ref
+      ? this.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId)
+      : this.getWork(task.botId, workId)
     if (work.audienceKey !== this.taskWorkAudience(task) ||
         ((task.spaceId || task.mockSource?.transport === "im" && !task.mockSource.personal) && !this.matchesTaskWorkAudience(work, task)))
       throw new BotError("CONFLICT", "工作不属于当前会话受众")
@@ -5730,8 +5736,9 @@ export class BotStore {
       [botId, threadId, workId ?? null, messageId, inputId])[0]
     if (!row) throw new BotError("NOT_FOUND", "此消息没有该附件")
     const [file] = this.inputFiles(botId, [inputId])
-    // A skill dispatched from the private composer may retain its original private receipt.
-    if (file.workId !== workId && !(workId && !file.workId && JSON.parse(String(row.origin_json)).explicitSkill))
+    // Earlier direct sends from the parent composer may retain its private attachment receipt.
+    const origin = JSON.parse(String(row.origin_json))
+    if (file.workId !== workId && !(workId && !file.workId && (origin.explicitSkill || origin.referencedFromMain)))
       throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
     return file
   }
@@ -6195,6 +6202,30 @@ export class BotStore {
       ids: attachments.map(file => file.botInputId!) }
   }
 
+  /** Only the original parent may discuss a work. Never select by title or resume on admission. */
+  referencedWork(botId: string, ref: BotWorkReference, bindingId?: string): BotWorkItem {
+    const work = this.getWork(botId, ref.workId)
+    if (ref.botId !== botId || work.threadId !== ref.threadId || work.parentThreadId !== ref.parentThreadId ||
+        work.spaceId || !isLocalBotWork(work) || work.conversation?.state === "detached" || bindingId !== ref.group?.id)
+      throw new BotError("CONFLICT", "任务所属对话已变化，请重新引用。")
+    this.assertWorkNotDeleting(work)
+    if (ref.group) {
+      const group = this.appGroup(botId, ref.group.id)
+      const scope = this.contexts.forBinding(botId, ref.group.id)?.groupScopeId ?? ref.group.id
+      if (group.scope.grantVersion !== ref.group.version || group.threadId !== work.parentThreadId ||
+          work.audienceKey !== `im:${scope}`)
+        throw new BotError("CONFLICT", "原群连接已变化，请重新引用任务。")
+      // Legacy dedicated groups can predate thread contexts. A forwarded turn
+      // needs the same stable audience as its newly admitted parent.
+      this.restoreNativeGroupWork(work, scope)
+    } else {
+      const bot = this.getBot(botId)
+      if (work.source || work.audienceKey !== "desktop" || bot.threadContext?.groupScopeId || bot.threadId !== work.parentThreadId)
+        throw new BotError("CONFLICT", "请从任务所属的主对话中引用。")
+    }
+    return work
+  }
+
   enqueue(
     input: SendBotMessageInput,
     origin: BotTaskOrigin = { kind: "user" },
@@ -6203,6 +6234,13 @@ export class BotStore {
   ): BotTask {
     return this.transaction(() => {
       const targetWork = input.workId ? this.getWork(input.botId, input.workId) : null
+      if (input.workReference) {
+        if (targetWork || projectThreadId || origin.kind !== "user" || input.skillDraftFromMain ||
+            input.supplementRunId || (mockSource && (mockSource.transport !== "im" || !mockSource.desktopMessageId)))
+          throw new BotError("INVALID_INPUT", "请在原主对话中引用任务。")
+        const selected = this.referencedWork(input.botId, input.workReference, origin.appGroupBindingId ?? mockSource?.bindingId)
+        origin = { ...origin, workReference: { ...input.workReference, title: selected.title } }
+      }
       if (targetWork) this.assertWorkNotDeleting(targetWork)
       if (targetWork) this.assertBoardNotCancelled(targetWork)
       if (targetWork) this.assertBoardDraftStarted(targetWork)
@@ -6341,12 +6379,13 @@ export class BotStore {
           prior.message !== input.message ||
           previousOrigin.appGroupBindingId !== origin.appGroupBindingId ||
           previousReply !== input.replyToId ||
-          canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill) !==
+          canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.workReference) !==
             canonicalBotMessageInput(
               String(prior.message),
               previousOrigin.kind === "user" ? previousOrigin.mentions : undefined,
               previousOrigin.kind === "user" ? previousOrigin.inputFileIds : undefined,
-              previousOrigin.kind === "user" ? previousOrigin.explicitSkill : undefined
+              previousOrigin.kind === "user" ? previousOrigin.explicitSkill : undefined,
+              previousOrigin.kind === "user" ? previousOrigin.workReference : undefined
             ) ||
           (prior.work_id ?? null) !== (input.workId ?? null)
         )
@@ -6368,7 +6407,7 @@ export class BotStore {
           (receipt.work_id ?? null) !== (input.workId ?? null) ||
           receipt.message_hash !==
             createHash("sha256")
-              .update(canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill))
+              .update(canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.workReference))
               .digest("hex")
         )
           throw new BotError("CONFLICT", "请求标识已用于另一条消息")
@@ -7018,7 +7057,8 @@ export class BotStore {
                     String(row.message),
                     origin?.kind === "user" ? origin.mentions : undefined,
                     origin?.kind === "user" ? origin.inputFileIds : undefined,
-                    origin?.kind === "user" ? origin.explicitSkill : undefined
+                    origin?.kind === "user" ? origin.explicitSkill : undefined,
+                    origin?.kind === "user" ? origin.workReference : undefined
                   )
                 )
                 .digest("hex") === messageHash
@@ -7199,7 +7239,8 @@ export class BotStore {
     messageIds: string[],
     groupId?: string,
     workId?: string,
-    includeHistoricalEdits = true
+    includeHistoricalEdits = true,
+    imConversationId?: string
   ): BotMessageOrigin[] {
     const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
@@ -7209,11 +7250,9 @@ export class BotStore {
         throw new BotError("NOT_FOUND", "Bot 不在当前群聊中")
     }
     const work = workId ? this.getWork(botId, workId) : undefined
-    const threadId = work
-      ? work.threadId
-      : groupId
-        ? `group-${groupId}-${botId}`
-        : bot.threadId
+    const threadId = imConversationId
+      ? this.exchangeScope(botId, groupId, workId, imConversationId).threadId
+      : work?.threadId ?? (groupId ? `group-${groupId}-${botId}` : bot.threadId)
     if (!messageIds.length) return []
     if (messageIds.length > 100) throw new BotError("INVALID_INPUT", "消息来源查询过多")
     const aliases = new Map(messageIds.map((id) => [id, botContinuationTaskId(id)]))
@@ -7250,7 +7289,7 @@ export class BotStore {
           origin.kind === "notification" &&
           ["command", "reaction"].includes(origin.notificationKind)
         ) &&
-        !(origin.kind === "user" && (origin.replyTo || origin.explicitSkill || origin.mentions?.length || origin.inputFileIds?.length))
+        !(origin.kind === "user" && (origin.workReference || origin.replyTo || origin.explicitSkill || origin.mentions?.length || origin.inputFileIds?.length))
       )
         return []
       return [{ id: String(row.id), requestId, state: String(row.state) as BotTaskState, origin }]
@@ -7592,7 +7631,7 @@ export class BotStore {
             (["command", "reaction"].includes(task.origin.notificationKind) ||
               (task.origin.notificationKind === "workflow" && task.origin.rootTaskId && task.origin.sourceTaskId))) ||
           botTaskGroupId(task) ||
-          (task.origin.kind === "user" && (task.origin.replyTo || task.origin.explicitSkill || task.origin.mentions?.length || task.origin.inputFileIds?.length))
+          (task.origin.kind === "user" && (task.origin.workReference || task.origin.replyTo || task.origin.explicitSkill || task.origin.mentions?.length || task.origin.inputFileIds?.length))
         ) {
           const original = storedMessages.get(task.threadId)?.get(task.requestId)
           const prefix =
@@ -7626,7 +7665,8 @@ export class BotStore {
             String(row.message),
             task.origin.kind === "user" ? task.origin.mentions : undefined,
             task.origin.kind === "user" ? task.origin.inputFileIds : undefined,
-            task.origin.kind === "user" ? task.origin.explicitSkill : undefined
+            task.origin.kind === "user" ? task.origin.explicitSkill : undefined,
+            task.origin.kind === "user" ? task.origin.workReference : undefined
           )).digest("hex"),
           row.updated_at,
           row.work_id ?? null,
@@ -13086,35 +13126,36 @@ export class BotStore {
     return { message, files }
   }
 
-  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = []) {
+  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = [], workReference?: BotWorkReference) {
     ids = parseBotInputFileIds(ids)
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
     return this.transaction(() => {
       const group = this.appGroup(botId, bindingId)
       if (intent === "app")
-        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: ids.length ? this.imMessageInput(botId, bindingId, text, ids).message : text.trim(), inputFileIds: ids },
+        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: ids.length ? this.imMessageInput(botId, bindingId, text, ids).message : text.trim(), inputFileIds: ids, workReference },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids)
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference)
       return this.getTask(receipt.targetTaskId)
     })
   }
-  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = []) {
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = [], workReference?: BotWorkReference) {
     ids = parseBotInputFileIds(ids)
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
     return this.transaction(() => {
       this.requireImGroup(botId, bindingId)
       return this.queueDesktopGroupMessage(
-        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference
       )
     })
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = []) {
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference) {
     const fingerprint = createHash("sha256")
-      .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : [])]))
+      .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : []),
+        ...(workReference ? [workReference.workId, workReference.threadId, workReference.parentThreadId, workReference.group?.version] : [])]))
       .digest("hex")
     const previous = this.rows(
       "SELECT * FROM bot_im_handoffs WHERE source_task_id=? AND call_id=?",
@@ -13167,7 +13208,7 @@ export class BotStore {
     if (input?.files.some(({ file }) => file.size > BOT_IM_FILE_MAX_BYTES))
       throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发群。")
     const task = this.enqueue(
-      { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids },
+      { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference },
       sync ? { kind: "user", appGroupBindingId: groupId, groupReplySource: source }
         : { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
       sync ? undefined : source

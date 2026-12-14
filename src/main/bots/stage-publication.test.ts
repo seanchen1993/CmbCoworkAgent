@@ -1,3 +1,4 @@
+import { parseSendBotMessage } from "../../shared/bots/validation"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -243,4 +244,114 @@ it("recognizes a standalone published result even with no preceding user message
   expect(store.stageDetails(bot.id, { threadId: bot.threadId, messageId: publication.requestId })).toMatchObject({
     summary: "核对无误", workResult: { workId: work.id, messageId: publication.requestId, files: [] }
   })
+})
+
+it.each(["private", "app", "sync"] as const)("stores the quote in the %s parent only, then forwards and returns the selected result", channel => {
+  const { store, bot, group } = fixture()
+  const room = group("quote")
+  const other = group("other")
+  const inGroup = channel !== "private"
+  if (channel === "sync") store.setGroupPublicationMode(bot.id, room, "sync_conversation")
+  const create = (operationId: string) => store.createWork({ botId: bot.id, operationId, title: "检查", goal: "检查页面",
+    ...(inGroup ? { imConversationId: room } : {}) })
+  const sibling = create("sibling")
+  const { task, work } = create("target")
+  store.transition(task.id, "running")
+  store.transition(task.id, "completed")
+  const ref = { botId: bot.id, workId: work.id, parentThreadId: work.parentThreadId, threadId: work.threadId,
+    title: "过期的标题", group: inGroup ? { id: room, version: 1 } : undefined }
+  const post = (workReference = ref) => channel === "private"
+    ? store.enqueue(parseSendBotMessage({ botId: bot.id, requestId: "more", message: "再补一张截图", workReference }))
+    : store.sendAppGroupConversation(bot.id, room, "more", "再补一张截图", channel, [], workReference)
+  expect(() => post({ ...ref, workId: sibling.work.id })).toThrow(/引用|变化/)
+  expect(() => post({ ...ref, threadId: sibling.work.threadId })).toThrow()
+  expect(() => post({ ...ref, group: { id: other, version: 1 } })).toThrow()
+  if (inGroup) {
+    expect(() => post({ ...ref, group: undefined })).toThrow()
+    expect(() => post({ ...ref, group: { id: room, version: 2 } })).toThrow()
+  }
+  expect(store.im.beginDelivery("text")).toBeNull()
+  const parent = post()
+  expect(post().id).toBe(parent.id)
+  expect(() => post({ ...ref, workId: sibling.work.id, threadId: sibling.work.threadId })).toThrow()
+  expect(parent.workId).toBeFalsy()
+  expect(parent).toMatchObject({ threadId: work.parentThreadId, message: "再补一张截图",
+    origin: { kind: "user", workReference: { workId: work.id, title: work.title } } })
+  const origins = (bindingId?: string) => store.messageOrigins(bot.id, [parent.requestId], undefined, undefined, true, bindingId)
+  expect(origins(inGroup ? room : undefined)[0].origin).toMatchObject({ workReference: { workId: work.id } })
+  expect(origins(other)).toEqual([])
+  if (inGroup) expect(origins()).toEqual([])
+  expect(store.recentTasks().filter(t => t.workId === work.id)).toHaveLength(1)
+  if (channel === "sync") {
+    const item = store.im.beginDelivery("text")!
+    expect(item).toMatchObject({ bindingId: room, text: expect.stringContaining("再补一张截图") })
+    expect(item.text).not.toContain(work.id)
+    store.im.delivered(item.id, "sent")
+  }
+  expect(store.im.beginDelivery("text")).toBeNull()
+  store.transition(parent.id, "running")
+  store.recordPreparedInput(parent.id, parent.message)
+  const source = { taskId: parent.id, callId: "follow", key: "follow" }
+  expect(() => store.sendWork(source, sibling.work.id, "继续")).toThrow(/引用/)
+  const run = store.sendWork(source, work.id, "补截图")
+  expect(store.sendWork(source, work.id, "补截图").id).toBe(run.id)
+  expect(run).toMatchObject({ workId: work.id, threadId: work.threadId,
+    origin: { kind: "work", sourceTaskId: parent.id, dispatch: "follow_up" } })
+  expect(run.message).toContain("再补一张截图")
+  expect(store.recentTasks().filter(t => t.workId === sibling.work.id)).toHaveLength(1)
+  store.settle(parent.id, "completed", null)
+  store.transition(run.id, "running")
+  store.recordPreparedInput(run.id, run.message)
+  expect(store.armWorkResultReview(run.id, "new-incarnation", true, true)).toBe(true)
+  store.settle(run.id, "completed", null, "截图已补齐")
+  store.flushReplies()
+  const review = store.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.executionTaskId === run.id)
+  expect(review?.threadId).toBe(work.parentThreadId)
+  expect(review?.origin).toMatchObject({ workId: work.id })
+})
+
+it.each(["stopped", "completed"])("quoting a %s task does not resume it until an explicit, versioned send", state => {
+  const { store, db, bot } = fixture()
+  const { task, work } = store.createWork({ botId: bot.id, operationId: "old", title: "报表", goal: "查看报表" })
+  store.transition(task.id, "running")
+  store.transition(task.id, "completed")
+  db.run("UPDATE bot_work_items SET state=?, dispatch_stopped=?, version=9 WHERE id=?",
+    [state === "completed" ? "completed" : "active", Number(state === "stopped"), work.id])
+  const workReference = { botId: bot.id, workId: work.id, title: work.title,
+    parentThreadId: bot.threadId, threadId: work.threadId }
+  const input = { botId: bot.id, requestId: "check", message: "为什么停止了？", workReference }
+  expect(() => parseSendBotMessage({ ...input, workId: work.id })).toThrow(/引用/)
+  const check = store.enqueue(parseSendBotMessage(input))
+  store.transition(check.id, "running")
+  store.settle(check.id, "completed", null, "这是上次的结果")
+  expect(store.getWork(bot.id, work.id).version).toBe(9)
+  expect(store.recentTasks().filter(t => t.workId === work.id)).toHaveLength(1)
+  const change = store.enqueue({ ...input, requestId: "change", message: "换成昨天的数据" })
+  store.transition(change.id, "running")
+  store.recordPreparedInput(change.id, change.message)
+  const send = (version?: number) => store.sendWork({ taskId: change.id, callId: "change", key: "change" }, work.id, "继续", version)
+  expect(() => send()).toThrow()
+  expect(() => send(8)).toThrow()
+  expect(store.getWork(bot.id, work.id).version).toBe(9)
+  expect(send(9).threadId).toBe(work.threadId)
+  expect(store.getWork(bot.id, work.id).dispatchStopped).toBeFalsy()
+  expect(store.getWork(bot.id, work.id).state).toBe("active")
+})
+
+it("preserves the parent topic after the live task leaves both the snapshot and the inbox", () => {
+  const { store, db, bot } = fixture()
+  const { work } = store.createWork({ botId: bot.id, operationId: "topic", title: "检查", goal: "检查页面" })
+  const workReference = { botId: bot.id, workId: work.id, threadId: work.threadId, parentThreadId: bot.threadId, title: "检查" }
+  const post = store.enqueue({ botId: bot.id, requestId: "quoted", message: "进展如何", workReference })
+  store.transition(post.id, "running")
+  store.transition(post.id, "completed")
+  db.run("UPDATE bot_tasks SET updated_at=1,created_at=1 WHERE id=?", [post.id])
+  for (let i = 0; i < 100; i++) {
+    const item = store.enqueue({ botId: bot.id, requestId: "later-" + i, message: "你好" })
+    store.transition(item.id, "running")
+    store.transition(item.id, "completed")
+  }
+  expect(store.pruneTaskHistory()).toBeGreaterThan(0)
+  expect(store.recentTasks().some(t => t.id === post.id)).toBe(false)
+  expect(store.messageOrigins(bot.id, [post.requestId])[0]?.origin).toMatchObject({ workReference })
 })
