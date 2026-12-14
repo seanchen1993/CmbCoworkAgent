@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { BotError, botTaskAudience, isSpaceGroupRequest, type BotTask } from "../../shared/bots/contracts"
-import type {
-  BotBoardControlFeatureInput,
-  BotBoardStartWorkInput,
-  BotBoardWorkItem
+import {
+  DEFAULT_FEATURE_GOAL,
+  type BotBoardControlFeatureInput,
+  type BotBoardStartWorkInput,
+  type BotBoardWorkItem
 } from "../../shared/bots/work"
 import type { ManagedRunModelSelection } from "../../shared/managed-run-model"
 import { steerFeatureTurn } from "./feature-steering"
@@ -118,6 +119,8 @@ async function executeFeatureAction(params: {
   const store = host.featureStore
   const projectId = work.projectId!
   const slug = work.featureSlug!
+  const goal = work.goal?.trim()
+  const followupGoal = goal && goal !== DEFAULT_FEATURE_GOAL ? goal : undefined
   const checkProject = () => host.assertProjectWritable(scope, projectId)
   checkProject()
   const ownerId = workFeatureOwnerId(work.id)
@@ -126,9 +129,9 @@ async function executeFeatureAction(params: {
     const live = host.workFeatureOwner(work.id)
     if (
       !stopping &&
-      (!live || live.boardStatus === "done" || live.boardStatus === "cancelled" || live.dispatchStopped)
+      (!live || live.boardStatus === "cancelled" || live.dispatchStopped)
     )
-      throw new BotError("CONFLICT", "任务已结束或暂停派发，请先继续任务")
+      throw new BotError("CONFLICT", "特性卡已取消或暂停派发")
   }
   let workspace = work.workspace?.path ?? ""
   const owner = stopping
@@ -182,7 +185,9 @@ async function executeFeatureAction(params: {
           featureId,
           workspacePath: workspace,
           modelSelection: params.modelSelection ?? "default",
-          initialUserMessage: params.message,
+          initialUserMessage: followupGoal
+            ? [params.message, "跟进要求：" + followupGoal].filter(Boolean).join("\n\n")
+            : params.message,
           existingThreadId: params.threadId,
           delivery: featureDelivery()
         },
@@ -273,7 +278,7 @@ async function executeFeatureAction(params: {
         let preparedMessage: { modelMessage: string; displayMessage: string; userMessageId: string }
         if (params.action === "session") {
           if (threadId) throw new Error("新建会话无需指定已有会话")
-          preparedMessage = await prepareBotFeatureSessionMessage(projectId, featureId, rawMessage)
+          preparedMessage = await prepareBotFeatureSessionMessage(projectId, featureId, rawMessage, followupGoal)
           authorize()
           verifySelected()
           const titleSource = rawMessage || preparedMessage.displayMessage
@@ -496,12 +501,15 @@ export async function runBotFeatureCommand(
     const work =
       ownWork && ownWork.projectId === projectId && ownWork.featureSlug === slug
         ? ownWork
-        : host.activeFeatureWork(projectId, slug)
+        : host.featureWork(projectId, slug)
     const owner =
-      work && work.botId === scope.botId && work.audienceKey === scope.audience
+      work && work.boardStatus !== "cancelled" && work.botId === scope.botId && work.audienceKey === scope.audience
         ? store.owner(workFeatureOwnerId(work.id), scope)
         : undefined
-    const detail = await readDetail(projectId, slug, owner?.workId)
+    const detail = {
+      ...await readDetail(projectId, slug, owner?.workId),
+      ...(owner && !isGroup ? { goal: work?.goal } : {})
+    }
     if (!input.threadId) return detail
     const { getThreadMessagesPage } = await import("../db")
     authorize()
@@ -543,12 +551,7 @@ export async function runBotFeatureCommand(
       if (!access.valid) throw new BotError("CONFLICT", access.message)
       featureTitle = access.feature?.title ?? input.slug
     }
-    work = await host.ensureActiveFeatureWorkForDirectControl(
-      input.projectId,
-      input.slug,
-      featureTitle,
-      stopping
-    )
+    work = await host.ensureFeatureWorkForDirectControl(input.projectId, input.slug, featureTitle)
     authorize()
   }
 

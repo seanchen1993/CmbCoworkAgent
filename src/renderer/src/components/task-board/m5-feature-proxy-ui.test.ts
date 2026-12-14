@@ -206,7 +206,26 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(todoHtml).toContain("闲时模型")
     expect(todoHtml).toContain("单开当前阶段会话")
 
-    // in_progress 托管运行中：主按钮「停止托管」，删除禁用，顶栏「当前项目会话」启用
+    for (const boardStatus of ["todo", "done"] as const) {
+      const snapshot = { projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [] }
+      const managed = render({ boardStatus }, { ...snapshot, managedRun: { runId: "running", status: "running" } })
+      expect(managed).toContain("停止托管")
+      expect(managed).not.toMatch(/开始托管|继续托管/)
+      const session = render({ boardStatus }, { ...snapshot, sessions: [sampleSessions[1]] })
+      expect(session).toContain("停止本轮")
+      expect(session).not.toMatch(/开始托管|继续托管/)
+    }
+    const done = render({ boardStatus: "done" }, {
+      projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], featureStatus: "done"
+    })
+    expect(done).toContain("继续托管")
+    expect(done).toContain("单开当前阶段会话")
+    expect(done).toContain("发送补充说明或纠偏指令到目标项目会话")
+    const archived = render({ boardStatus: "done" }, {
+      projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], featureStatus: "archived"
+    })
+    expect(archived).not.toMatch(/开始托管|继续托管|单开当前阶段会话|发送补充说明/)
+    // in_progress 托管运行中：主按钮「停止托管」，顶栏「当前项目会话」启用
     const managedHtml = render({ boardStatus: "in_progress" }, {
       projectId: "proj-1",
       slug: "feat-auth",
@@ -216,7 +235,8 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       sessions: sampleSessions.slice(0, 2)
     })
     expect(managedHtml).toContain("停止托管")
-    expect(managedHtml).toContain("停止本轮后可删除")
+    expect(managedHtml).not.toContain("停止本轮")
+    expect(managedHtml).not.toContain("删除")
     expect(managedHtml).not.toMatch(/<button[^>]*disabled=""[^>]*>[^]*?当前项目会话<\/button>/)
 
     // in_progress 单原生会话运行中：主按钮「停止本轮」
@@ -231,7 +251,7 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(singleRunningHtml).toContain("停止本轮")
     expect(singleRunningHtml).not.toContain("停止托管")
 
-    // in_progress 空闲：主按钮「标记完成」+ 次按钮「继续托管」+ 切换模型/单会话菜单
+    // in_progress 空闲：主按钮「继续托管」+ 切换模型/单会话菜单
     const idleHtml = render({ boardStatus: "in_progress" }, {
       projectId: "proj-1",
       slug: "feat-auth",
@@ -240,7 +260,7 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       managedRun: { runId: "run-1", status: "completed", currentThreadId: "ft-1" },
       sessions: [sampleSessions[0]]
     })
-    expect(idleHtml).toContain("标记完成")
+    expect(idleHtml).not.toContain("标记完成")
     expect(idleHtml).toContain("继续托管")
     expect(idleHtml).toContain("单开当前阶段会话")
   })

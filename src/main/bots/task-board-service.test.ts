@@ -116,6 +116,20 @@ it("每个活跃列独立限流与分页，终态列各返回 30 条，游标保
   expect(f.executionProbe).not.toHaveBeenCalled()
 })
 
+it("表中存在同名 project_id 列时，仍按任务实际归属统计项目和非项目任务", async () => {
+  const f = setup()
+  f.db.run("ALTER TABLE bot_work_items ADD COLUMN project_id TEXT")
+  f.projects.push({ projectId: "two", name: "项目二", archived: false })
+  f.populate("todo", 2)
+  f.populate("in_progress", 2, "two")
+  f.populate("blocked", 1, "archived")
+  f.populate("in_review", 3, null)
+  expect(await f.host.board.sidebar()).toMatchObject({
+    allActiveCount: 7, attentionCount: 3, unassignedCount: 3,
+    projects: [{ projectId: "one", activeCount: 2 }, { projectId: "two", activeCount: 2 }]
+  })
+})
+
 it("从看板列表、计数、预览和历史项目中隐藏删除中及已删除的任务", async () => {
   const f = setup()
   f.populate("in_review", 2)

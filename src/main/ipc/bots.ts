@@ -123,12 +123,10 @@ export function registerBotHandlers(
   // Optional workspace initialization must not prevent the existing workbench from opening.
   try {
     const featureHost = hostFor(LOCAL_BOT_HOST_ID)
-    const projects = featureHost.featureStore.activeFeatureProjects()
-    const bindingIds = featureHost.listProjectConfigs()
-      .filter(config => !config.hasTaskHistory).map(config => config.projectId)
+    const projects = featureHost.listProjectConfigs().map(config => config.projectId)
     const unfinished = featureHost.featureStore.unfinished()
-    if (projects.length || bindingIds.length || unfinished.length)
-      void refreshBotFeatureProjects(projects, bindingIds)
+    if (projects.length || unfinished.length)
+      void refreshBotFeatureProjects(projects)
         .then(async () => {
           if (unfinished.length)
             (await import("../bots/feature-service")).recoverFeatureOperations(featureHost, unfinished)
@@ -184,16 +182,10 @@ export function registerBotHandlers(
     desktopHost(event, hostId).board.query(input))
   ipcMain.handle("bots:board:get", (event, hostId, workId) =>
     desktopHost(event, hostId).board.get(botIdentifier(workId)))
-  ipcMain.handle("bots:board:features:list", (event, hostId, projectId) =>
-    desktopHost(event, hostId).listImportableFeatures(projectId))
-  ipcMain.handle("bots:board:features:batchImport", (event, hostId, input) =>
-    desktopHost(event, hostId).batchCreateFromFeatures(input))
+  ipcMain.handle("bots:board:features:workId", (event, hostId, projectId, slug) =>
+    desktopHost(event, hostId).featureWorkId(projectId, slug))
   ipcMain.handle("bots:board:features:detail", (event, hostId, workId) =>
     desktopHost(event, hostId).getBoardWorkFeatureDetail(workId))
-  ipcMain.handle("bots:board:features:cutoverNotice", (event, hostId) =>
-    desktopHost(event, hostId).featureCutoverNotice())
-  ipcMain.handle("bots:board:features:dismissCutoverNotice", (event, hostId) =>
-    desktopHost(event, hostId).dismissFeatureCutoverNotice())
   ipcMain.handle("bots:board:wakeups:list", (event, hostId, workId) =>
     desktopHost(event, hostId).listBoardWorkWakeups(workId))
   ipcMain.handle("bots:board:wakeups:save", (event, hostId, input) =>

@@ -15,6 +15,7 @@ import { selectSpaceGroupHistory } from "./work-im-history"
 import { BotStore } from "./store"
 import { LocalBotHost, type BotRunLease } from "./host"
 import { botImScopeId } from "./im-gateway-store"
+import { workFeatureOwnerId } from "./feature-store"
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0)) await close() })
@@ -171,6 +172,47 @@ describe("M4 project Zhaohu channels", () => {
     await f.service.unbindSpaceImGroup("alpha")
     expect(f.host.getProjectConfig("alpha")?.imChannels).toBeUndefined()
     expect(f.store.getPendingWorkUserInput(work.id)?.requestId).toBe("pending")
+  })
+
+  it("同步已完成特性不补发历史通知，换绑后的新完成事件只通知当前群", async () => {
+    const f = fixture()
+    await f.prepare()
+    const original = await f.bind("alpha", "原群", "before")
+    const old = f.store.ensureFeatureWork("alpha", "old", "已完成特性")
+    const active = f.store.ensureFeatureWork("alpha", "active", "当前特性")
+    const archived = f.store.ensureFeatureWork("alpha", "archived", "归档特性")
+    f.host.syncFeatureProgress("alpha", "archived", "in_progress")
+    f.host.syncFeatureProgress("alpha", "archived", "archived")
+    expect(f.get(archived).boardStatus).toBe("done")
+    await f.host.syncProjectFeatures("alpha", [
+      { slug: "old", featureStatus: "done" }, { slug: "active", featureStatus: "in_progress" }
+    ])
+    expect(f.get(old).boardStatus).toBe("done")
+    const replacement = await f.bind("alpha", "新群", "after", original.id)
+    const pushes = () => f.database.prepare("SELECT work_id,binding_id,milestone FROM bot_work_im_pushes").all()
+    expect(pushes()).toEqual([])
+    f.host.syncFeatureProgress("alpha", "active", "done")
+    f.host.syncFeatureProgress("alpha", "active", "done")
+    expect(pushes()).toEqual([{ work_id: active.id, binding_id: f.scopeId(replacement.id), milestone: "done" }])
+  })
+
+  it("项目群换绑和解绑不改变运行中或等待回答的特性会话", async () => {
+    const f = fixture()
+    await f.prepare()
+    const group = await f.bind("alpha", "原群", "original")
+    const work = f.store.insertBoardDraft({ projectId: "alpha", featureSlug: "sort",
+      requestKey: "feature", title: "排序", goal: "实现排序" })
+    const owner = f.store.features.owner(workFeatureOwnerId(work.id))
+    const turns = f.host.featureTurns
+    const turn = turns.begin(owner, "session", "operation")
+    await f.bind("alpha", "新群", "next", group.id)
+    expect(turn.signal.aborted).toBe(false)
+    expect(turns.phase("session")).toBe("running")
+    turns.setPhase("session", "operation", "question")
+    await f.service.unbindSpaceImGroup("alpha")
+    expect(turn.signal.aborted).toBe(false)
+    expect(turns.phase("session")).toBe("question")
+    turn.release()
   })
 
   it("C01 permits separate Bot grants for the same group in one Space and fences old group model history", async () => {

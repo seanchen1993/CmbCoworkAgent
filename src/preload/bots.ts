@@ -32,11 +32,8 @@ export const localBotsApi: BotClient = {
     unbindSpaceImGroup: (id) => ipcRenderer.invoke("bots:projectConfig:unbindSpaceImGroup", LOCAL_BOT_HOST_ID, id)
   },
   board: {
-    listImportableFeatures: (projectId) => ipcRenderer.invoke("bots:board:features:list", LOCAL_BOT_HOST_ID, projectId),
-    batchCreateFromFeatures: (input) => ipcRenderer.invoke("bots:board:features:batchImport", LOCAL_BOT_HOST_ID, input),
+    featureWorkId: (projectId, slug) => ipcRenderer.invoke("bots:board:features:workId", LOCAL_BOT_HOST_ID, projectId, slug),
     getFeatureDetail: (workId) => ipcRenderer.invoke("bots:board:features:detail", LOCAL_BOT_HOST_ID, workId),
-    featureCutoverNotice: () => ipcRenderer.invoke("bots:board:features:cutoverNotice", LOCAL_BOT_HOST_ID),
-    dismissFeatureCutoverNotice: () => ipcRenderer.invoke("bots:board:features:dismissCutoverNotice", LOCAL_BOT_HOST_ID),
     sidebar: (ids) => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID, ids),
     hasAttention: () => ipcRenderer.invoke("bots:board:hasAttention", LOCAL_BOT_HOST_ID),
     projectActiveCount: id => ipcRenderer.invoke("bots:board:projectActiveCount", LOCAL_BOT_HOST_ID, id),

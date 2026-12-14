@@ -110,14 +110,14 @@ export class BotFeatureStore {
       )
     if (this.db.getRowsModified()) this.touch(op.followId)
   }
-  private workClosed(id: string) {
+  private workCancelled(id: string) {
     const { workId } = this.owner(id)
     const status = this.rows("SELECT board_status FROM bot_work_items WHERE id=?", [workId])[0].board_status
-    return status === "done" || status === "cancelled"
+    return status === "cancelled"
   }
   addSession(owner: FeatureOwner, threadId: string, incarnation: string, nodeId?: string) {
-    if (this.workClosed(owner.id))
-      throw new Error("这项任务已结束，请先重新打开任务")
+    if (this.workCancelled(owner.id))
+      throw new Error("任务已取消，无法操控特性")
     this.db.run(
       `INSERT INTO bot_feature_sessions VALUES(?,?,?,?)
       ON CONFLICT(thread_id) DO UPDATE SET node_id=COALESCE(excluded.node_id,node_id)
@@ -165,12 +165,12 @@ export class BotFeatureStore {
       .update(JSON.stringify([owner.id, action, input]))
       .digest("hex")
     if (
-      this.workClosed(owner.id) &&
+      this.workCancelled(owner.id) &&
       action !== "stop" &&
       action !== "interrupt" &&
       !this.rows("SELECT 1 FROM bot_feature_ops WHERE id=?", [id]).length
     )
-      throw new Error("这项任务已结束，请先重新打开任务")
+      throw new Error("任务已取消，无法操控特性")
     this.db.run(
       "INSERT OR IGNORE INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state) VALUES(?,?,?,?,?,'starting')",
       [id, owner.id, taskId, action, hash]

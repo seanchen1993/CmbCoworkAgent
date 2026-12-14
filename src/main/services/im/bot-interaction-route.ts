@@ -13,6 +13,7 @@ export interface BotInteractionRoute {
   botBindingRef?: string
   senderId?: string
   isCurrent: () => boolean
+  featureBindingId?: string
   durableBindingId?: string
   spaceId?: string
   onQuestionDelivered?: (requestId: string) => void
@@ -43,6 +44,10 @@ export interface DurableImWorkInputs {
   answerRecovered?(response: UserInputResponse, principalId: string, conversationKey: string): boolean
   sendText(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean>
 }
+interface ThreadRoutes {
+  route?: BotInteractionRoute
+  forQuestion?: () => BotInteractionRoute | undefined
+}
 class BotInteractionRoutes {
   private bindingListeners = new Set<(bindingId: string, spaceId?: string) => void>()
   onBindingInvalidated(listener: (bindingId: string, spaceId?: string) => void): () => void {
@@ -57,7 +62,7 @@ class BotInteractionRoutes {
     this.workInputs = handler
     return () => { if (this.workInputs === handler) this.workInputs = undefined }
   }
-  private routes = new Map<string, BotInteractionRoute>()
+  private routes = new Map<string, ThreadRoutes>()
   private connected: ((realm: string, principal: string) => boolean) | null = null
   setTransport(check: (realm: string, principal: string) => boolean): () => void {
     this.connected = check
@@ -72,12 +77,15 @@ class BotInteractionRoutes {
     return this.connected !== null
   }
   register(route: BotInteractionRoute): () => void {
-    this.routes.set(route.threadId, route)
+    return this.registerThread(route.threadId, { route })
+  }
+  registerThread(threadId: string, routes: ThreadRoutes): () => void {
+    this.routes.set(threadId, routes)
     return () => {
-      if (this.routes.get(route.threadId) === route) this.routes.delete(route.threadId)
+      if (this.routes.get(threadId) === routes) this.routes.delete(threadId)
     }
   }
-  private registered(threadId: string): BotInteractionRoute | undefined {
+  private registered(threadId: string): ThreadRoutes | undefined {
     // Runtime subthreads append "__<scope>" to their owning conversation id.
     let key = threadId
     while (true) {
@@ -93,18 +101,32 @@ class BotInteractionRoutes {
   }
   /** A frozen Bot group can enqueue a text question offline. Never use this as approval authority. */
   queuedGroup(threadId: string): BotInteractionRoute | null {
-    const route = this.registered(threadId)
+    const route = this.registered(threadId)?.route
     if (route?.kind !== "group" || route.spaceId || !route.sendAppApprovalNotice) return null
     try { return route.isCurrent() ? route : null } catch { return null }
   }
   get(threadId: string): BotInteractionRoute | null {
-    const route = this.registered(threadId)
+    const route = this.registered(threadId)?.route
     if (!route || !this.available(route)) return null
     try {
       return route.isCurrent() ? route : null
     } catch {
       return null
     }
+  }
+  /** Resolve once per question. An existing card never changes its audience. */
+  forQuestion(threadId: string): BotInteractionRoute | null {
+    const routes = this.registered(threadId)
+    const route = routes?.forQuestion ? routes.forQuestion() : routes?.route
+    if (!route) return null
+    const isCurrent = () => {
+      try {
+        return this.registered(threadId) === routes && this.available(route) && route.isCurrent()
+      } catch {
+        return false
+      }
+    }
+    return isCurrent() ? { ...route, isCurrent } : null
   }
 }
 export const botInteractionRoutes = new BotInteractionRoutes()

@@ -1,20 +1,21 @@
 import { canReadBotFeatures } from "./mock-runtime-policy"
-import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
+import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
 import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/project-page"
 import { botIdentifier } from "../../shared/bots/validation"
+import { getHarnessFeatureNameError } from "../../shared/harness-feature-name"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput } from "./task-wakeup"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { botPublicationLease, type BotWorkResultPublication } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
-  BatchCreateFromFeaturesResult, BotBoardPendingApproval, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
+  BotBoardPendingApproval, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
 } from "../../shared/bots/work"
 import {
-  BotWorkBoardLifecycle, parseBatchCreateFromFeatures, parseBoardBatchComplete, parseBoardComment, parseBoardControlFeature,
+  BotWorkBoardLifecycle, parseBoardBatchComplete, parseBoardComment, parseBoardControlFeature,
   parseBoardDraft, parseBoardMeta, parseBoardOperation, parseBoardRejection, parseBoardStartWork,
   type BotBoardProject, type BotWorkCompletionVerifier
 } from "./work-board-lifecycle"
@@ -247,6 +248,7 @@ export interface BotRunPort {
   renameWork?(work: BotWorkItem, commit: () => BotWorkItem, lease?: ThreadMutationLease): Promise<BotWorkItem>
   browser?: boolean
   workspaces?: BotWorkWorkspacePort
+  refreshProjectFeatures?(projectId: string): Promise<void>
   boardProjects?(ids?: readonly string[]): Promise<readonly BotBoardProject[]>
   prepareProjectMainThread?(bot: BotDefinition, config: BotProjectConfig, workspace: BotWorkWorkspace): void
   validateSkillSelection?(selection: BotSkillSelection, bot: BotDefinition): Promise<void>
@@ -285,8 +287,25 @@ type BotProfileUpdateReceipt = BotDefinition & {
   changes: { name: boolean; instructions: boolean }
 }
 
+export function featureBoardStatus(status: CatalogFeature["featureStatus"]): "todo" | "in_progress" | "done" | undefined {
+  switch (status) {
+    case "not_started": return "todo"
+    case "in_progress":
+    case "blocked":
+    case "warning":
+    case "error":
+    case "skipped": return "in_progress"
+    case "done":
+    case "archived": return "done"
+    case "unknown":
+    case undefined: return undefined
+  }
+}
+
 /** No Electron or renderer dependency. The host owns the queue even with no open workspace. */
 export class LocalBotHost {
+  readonly featureStages = new Map<string, Pick<BotWorkFeatureSnapshot,
+    "stageName" | "stageStatus" | "featureStatus" | "updatedAt">>()
   private featureBoardProjection?: (projectId: string, slug: string) => BotWorkFeatureSnapshot
   setFeatureBoardProjection(project: (projectId: string, slug: string) => BotWorkFeatureSnapshot): void {
     this.featureBoardProjection = project
@@ -409,7 +428,10 @@ export class LocalBotHost {
         this.changed()
       }
     })
+    const unsubscribeFeatures = runtime.refreshProjectFeatures && observeHarnessFeatureCatalogReads(() =>
+      (id, _slugs, isCurrent, runs) => this.syncProjectFeatures(id, runs, isCurrent).catch(this.reportError))
     this.unsubscribe = () => {
+      unsubscribeFeatures?.()
       unsubscribeAvailable()
       unsubscribeQuestions?.()
       unsubscribeApprovals?.()
@@ -1823,42 +1845,33 @@ export class LocalBotHost {
     return result
   }
   activeFeatureWork(projectId: string, slug: string) { return this.store.activeFeatureWork(projectId, slug) }
+  featureWork(projectId: string, slug: string) {
+    const id = this.store.featureWorkId(projectId, slug)
+    return id ? this.store.getBoardWork(id) : undefined
+  }
   activeFeatureWorkMap(projectId: string) { return this.store.activeFeatureWorkMap(projectId) }
-  hasLinkedFeatureWork(projectId: string, slug: string) { return this.store.hasLinkedFeatureWork(projectId, slug) }
+  hasLinkedFeatureWork(projectId: string, slug: string) { return this.store.featureWorkId(projectId, slug) !== null }
   listActiveFeatureWorks() { return this.store.listActiveFeatureWorks() }
   workFeatureOwner(workId: string) { return this.store.workFeatureOwner(workId) }
-  dispatchFeatureCompletion(projectId: string, slug: string, completionEventId: string): void {
-    if (this.stopping) return
-    const work = this.activeFeatureWork(projectId, slug)
-    if (work?.boardStatus !== "in_progress" || work.dispatchStopped) return
-    const bot = this.getBot(work.botId)
-    if (bot.archived || bot.deleting) return
-    const eventKey = createHash("sha256").update(completionEventId).digest("hex")
-    const requestId = `feature-done-${work.id}-${eventKey}`
-    const input = { workId: work.id, completionEventId }
-    if (this.store.boardCommandReceipt(requestId, input)) return
-    this.store.boardCommand(requestId, input, () => {
-      const latest = this.activeFeatureWork(projectId, slug)
-      if (!latest || latest.id !== work.id || latest.boardStatus !== "in_progress" || latest.dispatchStopped) {
-        return { transitioned: false }
-      }
-      const now = this.store.boardTimestamp()
-      const transitioned = this.store.transitionBoardStatusWithCas(
-        latest.id,
-        latest.boardEpoch,
-        "in_progress",
-        "in_review",
-        {
-          review: {
-            kind: "delivery",
-            summary: `项目特性「${latest.title || slug}」的全部阶段已完成，请确认验收。`,
-            sinceAt: now
-          }
-        }
-      )
-      return { transitioned }
-    })
-    this.changed()
+  syncFeatureProgress(projectId: string, slug: string, status: CatalogFeature["featureStatus"], silent = false) {
+    const target = featureBoardStatus(status)
+    if (this.stopping || !target) return
+    const id = this.store.featureWorkId(projectId, slug)
+    if (!id) return
+    const work = this.store.getBoardWork(id)
+    const key = JSON.stringify([projectId, slug])
+    const previous = this.featureStages.get(key)
+    const featureStatus = status === "archived" || status === "error" ? status : target
+    const changed = previous?.featureStatus !== featureStatus
+    if (changed) this.featureStages.set(key, { ...previous, featureStatus, updatedAt: Date.now() })
+    if (work.boardStatus === target) {
+      if (changed) this.featureBoardChanged()
+      return
+    }
+    if (this.store.transitionBoardStatusWithCas(id, work.boardEpoch, work.boardStatus, target, {
+      bumpEpoch: target === "done" || work.boardStatus === "done",
+      silent: silent || status === "archived"
+    })) this.changed()
   }
 
   get featureStore() {
@@ -1874,7 +1887,7 @@ export class LocalBotHost {
         this.changed({ featureTargetsChanged: true })
       }
     }
-    if (this.featureStore.activeFeatureProjects().includes(projectId)) this.featureBoardChanged()
+    if (projectDeleted && this.featureStore.activeFeatureProjects().includes(projectId)) this.featureBoardChanged()
   }
   featureScope(botId: string, groupId?: string) {
     const bot = this.getBot(botId)
@@ -2136,7 +2149,6 @@ export class LocalBotHost {
     this.requireRunning()
     this.store.revokeImChannel(botId, id, version)
     botInteractionRoutes.invalidateBinding(id)
-    this.featureTurns.cancel(botId, id)
     const execution = this.store.suppressRevokedImExecution(botId, id)
     this.cancelWorkflows(execution.workflows)
     for (const task of execution.tasks) this.cancel(task.id, false)
@@ -2500,10 +2512,13 @@ export class LocalBotHost {
       await this.requireBoardProject(projectId)
       if (deleted) throw new BotError("NOT_FOUND", "项目已删除")
       const previous = this.store.getProjectConfig(projectId)
-      const result = this.store.setProjectConfig(projectId, botId)!
-      if (previous?.defaultBotId !== botId) this.revokePreviousProjectChannels(previous)
+      this.store.setProjectConfig(projectId, botId)
+      if (previous?.defaultBotId !== botId) {
+        this.revokePreviousProjectChannels(previous)
+        void this.runtime.refreshProjectFeatures?.(projectId).catch(this.reportError)
+      }
       this.changed({ featureTargetsChanged: true })
-      return result
+      return this.store.requireProjectConfig(projectId)
     } finally {
       stop()
     }
@@ -2549,62 +2564,53 @@ export class LocalBotHost {
     })
   }
 
-  async listImportableFeatures(projectId: unknown) {
-    const id = botIdentifier(projectId)
-    const { desktopFeatureCatalog } = await import("../services/im/feature-binding-service")
-    const features = await desktopFeatureCatalog.listRemoteFeatures(id)
-    const active = this.store.activeFeatureWorkMap(id)
-    return features.map(({ slug, title, status }) => ({ slug, title, featureStatus: status, activeWorkId: active.get(slug) ?? null }))
+  featureWorkId(projectId: unknown, slug: unknown) {
+    if (typeof slug !== "string" || getHarnessFeatureNameError(slug)) return null
+    return this.store.featureWorkId(botIdentifier(projectId), slug)
   }
 
-  async batchCreateFromFeatures(input: unknown): Promise<BatchCreateFromFeaturesResult> {
-    this.requireRunning()
-    const parsed = parseBatchCreateFromFeatures(input)
-    const { projectId, slugs, requestKey } = parsed
-    const key = `batchImportFeatures:${requestKey}`
-    const receipt = this.store.boardCommandReceipt<BatchCreateFromFeaturesResult>(key, parsed)
-    if (receipt) return receipt
-    const project = await this.requireBoardProject(projectId)
-    const config = this.store.requireProjectConfig(projectId)
+  async syncProjectFeatures(projectId: string, features: readonly CatalogFeature[], isCurrent = () => true) {
+    if (this.stopping || !isCurrent()) return
+    const config = this.store.getProjectConfig(projectId)
+    if (!config) return
     const bot = this.getBot(config.defaultBotId)
-    if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "负责 Bot 当前不可用")
-    const workspace = await this.runtime.workspaces?.resolve(config.defaultBotId, { kind: "project", projectId })
-    if (!workspace || !this.runtime.prepareProjectMainThread)
-      throw new BotError("CONFLICT", "项目主会话服务尚未就绪")
-    const { desktopFeatureCatalog } = await import("../services/im/feature-binding-service")
-    const catalog = await desktopFeatureCatalog.listRemoteFeatures(projectId, { requireProjectDirectory: true })
-    const features = new Map(catalog.map(feature => [feature.slug, feature]))
-    this.requireRunning()
-    const result = this.store.boardCommand<BatchCreateFromFeaturesResult>(key, parsed, () => {
+    if (bot.archived || bot.deleting) return
+    const visible = features.filter(f => f.slug && f.location !== "archived" && f.featureStatus !== "archived")
+    for (const { slug, location, featureStatus } of features) {
+      if (slug && (location === "archived" || featureStatus === "archived"))
+        this.syncFeatureProgress(projectId, slug, "archived", true)
+    }
+    const missing = visible.filter(f => !this.store.featureWorkId(projectId, f.slug))
+    if (missing.length) {
+      const project = await this.requireBoardProject(projectId)
+      const workspace = await this.runtime.workspaces?.resolve(bot.id, { kind: "project", projectId })
+      if (!workspace || !this.runtime.prepareProjectMainThread || this.stopping || !isCurrent() ||
+          this.store.getProjectConfig(projectId)?.defaultBotId !== bot.id) return
       this.ensureBoardProjectThread(config, workspace)
-      const created: BotBoardWorkItem[] = []
-      const skippedExisting: BatchCreateFromFeaturesResult["skippedExisting"] = []
-      const failed: BatchCreateFromFeaturesResult["failed"] = []
-      for (const slug of slugs) {
-        const active = this.store.activeFeatureWork(projectId, slug)
-        if (active) {
-          skippedExisting.push({ slug, workId: active.id })
-          continue
-        }
-        const feature = features.get(slug)
-        if (!feature || feature.status === "archived") {
-          failed.push({ slug, error: "项目特性不存在或已归档" })
-          continue
-        }
-        created.push(this.store.insertBoardDraft({ requestKey: `${requestKey}:${slug}`,
-          featureSlug: slug, projectId, botId: config.defaultBotId, title: feature.title.slice(0, 160),
-          goal: `跟进并完成项目特性「${feature.title}」（${slug}）` }, workspace, project.projectCode))
+      for (const { slug, title } of missing) {
+        this.store.ensureFeatureWork(projectId, slug, title || slug, workspace, project.projectCode)
       }
-      return { created, skippedExisting, failed }
-    })
-    if (result.created.length) void import("./feature-service").then(async ({ refreshFeatureStage }) => {
-      for (const work of result.created) {
-        if (this.stopping) return
-        await refreshFeatureStage(this, projectId, work.featureSlug!)
+      this.changed()
+      void import("./feature-service").then(async ({ refreshFeatureStage }) => {
+        for (const { slug } of missing) {
+          if (this.stopping) return
+          await refreshFeatureStage(this, projectId, slug)
+        }
+      }).catch(this.reportError)
+    }
+    for (const feature of visible) {
+      const { slug, title, featureStatus } = feature
+      const id = this.store.featureWorkId(projectId, slug)
+      const name = title?.trim().slice(0, 160)
+      if (id && name) {
+        const work = this.store.getBoardWork(id)
+        if (work.title !== name) {
+          this.store.updateBoardMetadata(work, { title: name })
+          this.changed()
+        }
       }
-    }).catch(this.reportError)
-    this.changed()
-    return result
+      this.syncFeatureProgress(projectId, slug, featureStatus, true)
+    }
   }
 
   async getBoardWorkFeatureDetail(workId: unknown) {
@@ -2614,16 +2620,10 @@ export class LocalBotHost {
     return readFeatureSnapshotFull(this, work.projectId, work.featureSlug, this.store.workFeatureOwner(work.id)?.id)
   }
 
-  featureCutoverNotice() { return this.store.featureCutoverNotice() }
-
-  dismissFeatureCutoverNotice() {
-    this.store.dismissFeatureCutoverNotice()
-    this.changed()
-  }
-
   async createDraftWork(input: unknown): Promise<BotBoardWorkItem> {
     this.requireRunning()
     const draft = parseBoardDraft(input)
+    if (draft.featureSlug) throw new BotError("INVALID_INPUT", "特性卡由项目模式自动同步")
     const key = `draft:${draft.requestKey}`
     const old = this.store.boardCommandReceipt<BotBoardWorkItem>(key, draft)
     if (old) return this.board.projectItem(old)
@@ -2633,14 +2633,6 @@ export class LocalBotHost {
       project ? { kind: "project", projectId: project.projectId } : undefined)
     if (config && (!workspace || !this.runtime.prepareProjectMainThread))
       throw new BotError("CONFLICT", "项目主会话服务尚未就绪")
-    if (draft.featureSlug) {
-      if (!project) throw new BotError("INVALID_INPUT", "Feature 任务必须关联项目")
-      const { desktopFeatureCatalog } = await import("../services/im/feature-binding-service")
-      const entry = await desktopFeatureCatalog.featureAccess(project.projectId, draft.featureSlug)
-      if (!entry.valid) throw new BotError("CONFLICT", entry.message)
-      if (this.store.activeFeatureWork(project.projectId, draft.featureSlug))
-        throw new BotError("CONFLICT", "该特性已有活跃看板任务")
-    }
     const result = this.store.boardCommand(key, draft, () => {
       if (config && workspace) this.ensureBoardProjectThread(config, workspace)
       return this.store.insertBoardDraft(draft, workspace, project?.projectCode)
@@ -2696,19 +2688,14 @@ export class LocalBotHost {
     return schedule
   }
 
-  async ensureActiveFeatureWorkForDirectControl(
+  async ensureFeatureWorkForDirectControl(
     projectId: string,
     slug: string,
-    title: string,
-    stopping = false
+    title: string
   ): Promise<BotBoardWorkItem> {
     this.requireRunning()
-    const existing = this.store.activeFeatureWork(projectId, slug)
-    if (existing) {
-      const updated = this.store.ensureActiveFeatureWork(projectId, slug, title, existing.workspace, undefined, stopping)
-      this.changed()
-      return updated
-    }
+    const id = this.store.featureWorkId(projectId, slug)
+    if (id) return this.store.getBoardWork(id)
     const project = await this.requireBoardProject(projectId)
     const config = this.store.requireProjectConfig(projectId)
     const bot = this.getBot(config.defaultBotId)
@@ -2718,7 +2705,7 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "项目主会话服务尚未就绪")
     this.requireRunning()
     this.ensureBoardProjectThread(config, workspace)
-    const created = this.store.ensureActiveFeatureWork(projectId, slug, title, workspace, project.projectCode, stopping)
+    const created = this.store.ensureFeatureWork(projectId, slug, title, workspace, project.projectCode)
     void import("./feature-service").then(({ refreshFeatureStage }) =>
       refreshFeatureStage(this, projectId, slug)).catch(this.reportError)
     this.changed()
@@ -2839,19 +2826,7 @@ export class LocalBotHost {
 
   rejectWorkReview(input: unknown) {
     const operation = parseBoardRejection(input)
-    return this.boardMutation("rejectReview", operation, async work => {
-      if (work.projectId && work.featureSlug) {
-        const { assertBoardFeatureCommentAllowed, commentBoardFeatureWork } = await import("./feature-command")
-        assertBoardFeatureCommentAllowed(work)
-        const updated = this.boardLifecycle.rejectWorkReview(operation)
-        await commentBoardFeatureWork(this, updated, {
-          operationId: operation.operationId,
-          message: operation.feedback
-        })
-        return this.store.getBoardWork(updated.id)
-      }
-      return this.boardLifecycle.rejectWorkReview(operation)
-    })
+    return this.boardMutation("rejectReview", operation, () => this.boardLifecycle.rejectWorkReview(operation))
   }
 
   reopenWork(input: unknown) {
@@ -2885,6 +2860,7 @@ export class LocalBotHost {
     const operation = parseBoardOperation(input)
     if (this.boardLifecycle.receipt<{ deleted: true }>("delete", operation)) return
     const work = this.store.getBoardWork(operation.workId)
+    if (work.featureSlug) throw new BotError("CONFLICT", "特性卡由项目模式管理")
     if (work.deletionCommitted) return
     if (work.deletionPending) throw new BotError("CONFLICT", "原工作正在删除，请等待清理结果。")
     if (work.version !== operation.expectedVersion)
@@ -3026,12 +3002,12 @@ export class LocalBotHost {
       if (work) works.set(workId, work)
     }
     for (const work of this.store.listActiveFeatureWorks()) {
-      if (work.boardStatus !== "in_progress" || works.has(work.id) || !work.projectId || !work.featureSlug) continue
+      if ((work.boardStatus !== "todo" && work.boardStatus !== "in_progress") || works.has(work.id) || !work.projectId || !work.featureSlug) continue
       const snapshot = this.featureBoardProjection?.(work.projectId, work.featureSlug)
       if (snapshot?.attentions.length) continue
       const runningManaged = snapshot?.managedRun?.status === "running"
       const runningTurn = this.featureTurns.activity(workFeatureOwnerId(work.id))?.phase === "running"
-      if (runningManaged || runningTurn) {
+      if (runningManaged || runningTurn || snapshot?.sessionRunning) {
         works.set(work.id, { id: work.id, projectId: work.projectId })
       }
     }

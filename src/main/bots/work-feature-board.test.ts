@@ -4,16 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotTask } from "../../shared/bots/contracts"
 import type { BotBoardWorkItem } from "../../shared/bots/work"
 import type { ManagedRunSummary } from "../../shared/harness-board-types"
+import { beginHarnessFeatureCatalogRead, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
-import { LocalBotHost, type BotRunPort } from "./host"
+import { featureBoardStatus, LocalBotHost, type BotRunPort } from "./host"
 import { BotStore } from "./store"
 import { workFeatureOwnerId } from "./feature-store"
-import { buildFeatureSnapshotSync, handleFeatureAllDone, publishFeatureRun, refreshFeatureStage, useNativeManagedFeatureExecution } from "./feature-service"
+import { buildFeatureSnapshotSync, publishFeatureRun, refreshFeatureStage, useNativeManagedFeatureExecution } from "./feature-service"
 import { runBotFeatureCommand } from "./feature-command"
+import { prepareBotFeatureSessionMessage } from "./feature-skill"
 import { createBotWorkTools } from "./work-tools"
 
 const native = vi.hoisted(() => ({
-  host: vi.fn(), list: vi.fn(), access: vi.fn(), validate: vi.fn(), stage: vi.fn(), status: vi.fn(), run: vi.fn(),
+  host: vi.fn(), active: vi.fn(), list: vi.fn(), access: vi.fn(), validate: vi.fn(), stage: vi.fn(), status: vi.fn(), run: vi.fn(),
   findRunningRun: vi.fn(), notes: vi.fn(), sessions: vi.fn(), question: vi.fn(), approval: vi.fn(),
   startManaged: vi.fn(), stop: vi.fn(), page: vi.fn()
 }))
@@ -46,6 +48,7 @@ vi.mock("../services/user-input", async original => ({
   ...await original<typeof import("../services/user-input")>(),
   summarizePendingUserInputForRuntimeThread: native.question
 }))
+vi.mock("../agent/agent-run-service", () => ({ hasActiveTopLevelAgentRun: native.active }))
 vi.mock("../agent/runtime", () => ({ hasPendingApprovalForRuntimeThread: native.approval,
   setCurrentRunTranscriptFlushBeforeInjection: vi.fn() }))
 vi.mock("../services/thread-service", () => ({ createThreadService: vi.fn() }))
@@ -94,13 +97,23 @@ afterEach(async () => {
   expect(native.stop).not.toHaveBeenCalled()
 })
 
-function fixture(runTurns = false) {
+async function inspectProject(projectId: string, runs: CatalogFeature[]) {
+  const read = beginHarnessFeatureCatalogRead([projectId])
+  try {
+    await read.observed(projectId, runs)
+  } finally {
+    read.finish()
+  }
+}
+
+function fixture(runTurns = false, catalog?: CatalogFeature[]) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const store = new BotStore(db)
   const bot = store.create({ name: "负责 Bot", instructions: "", color: "#168bea", modelRef: null })
   const finish = new Map<string, () => void>()
   const runtime: BotRunPort = {
     onAvailable: () => () => {},
+    refreshProjectFeatures: catalog ? id => inspectProject(id, catalog) : undefined,
     boardProjects: async () => ["p", "other"].map(projectId => ({ projectId, name: projectId, archived: false })),
     prepareProjectMainThread: () => {},
     workspaces: {
@@ -133,34 +146,116 @@ function fixture(runTurns = false) {
     await host.ensureProjectMainThread("p")
     return { config, draft, running }
   }
-  return { db, store, bot, host, setup, finish }
+  return { db, store, bot, host, setup, finish, runtime }
 }
 
 describe("M3 Feature 看板", () => {
-  it("F01 批量导入五张待办且不启动执行，重放同一请求并独立返回跳过和失败", async () => {
+  it("按特性状态映射列，只有进入或离开已完成才增加轮次", async () => {
     const { host, store, setup } = fixture()
-    await setup()
-    const input = { projectId: "p", slugs: features.map(feature => feature.slug), requestKey: "import-5" }
-    const result = await host.batchCreateFromFeatures(input)
-    expect(result.created).toHaveLength(5)
-    for (const work of result.created) {
-      expect(work).toMatchObject({ boardStatus: "todo", taskOriginKind: "feature",
-        completionPolicy: "review_required", threadInitialized: false, entityId: "p" })
+    const { draft } = await setup()
+    const initial = draft()
+    for (const status of ["in_progress", "blocked", "warning", "error", "skipped"] as const) {
+      expect(featureBoardStatus(status)).toBe("in_progress")
+      host.syncFeatureProgress("p", slug, status)
+      expect(store.getBoardWork(initial.id)).toMatchObject({ boardStatus: "in_progress", boardEpoch: initial.boardEpoch })
     }
+    for (const status of ["unknown", undefined] as const) {
+      expect(featureBoardStatus(status)).toBeUndefined()
+      host.syncFeatureProgress("p", slug, status)
+      expect(store.getBoardWork(initial.id).boardStatus).toBe("in_progress")
+    }
+    for (const [status, boardStatus, delta] of [
+      ["not_started", "todo", 0], ["done", "done", 1], ["done", "done", 1],
+      ["in_progress", "in_progress", 2], ["archived", "done", 3]
+    ] as const) {
+      host.syncFeatureProgress("p", slug, status)
+      expect(store.getBoardWork(initial.id)).toMatchObject({ boardStatus, boardEpoch: initial.boardEpoch + delta })
+    }
+  })
+
+  it("负责 Bot 绑定成功即可返回，不等待插件扫描结束", async () => {
+    const { host, bot, runtime } = fixture(false, [])
+    let finish!: () => void
+    const scan = new Promise<void>(resolve => { finish = resolve })
+    runtime.refreshProjectFeatures = vi.fn(() => scan)
+    try {
+      await host.setProjectConfig("p", bot.id)
+      expect(runtime.refreshProjectFeatures).toHaveBeenCalledWith("p")
+      expect(host.getProjectConfig("p")?.defaultBotId).toBe(bot.id)
+    } finally {
+      finish()
+    }
+  })
+
+  it("目录归档已有卡时静默收口，历史归档特性不建卡", async () => {
+    const { host, store, setup } = fixture()
+    const { draft } = await setup()
+    const card = draft()
+    host.syncFeatureProgress("p", slug, "in_progress")
+    await host.syncProjectFeatures("p", [
+      { slug, location: "archived", featureStatus: "in_progress" }, { slug: "old", featureStatus: "archived" }
+    ])
+    expect(store.getBoardWork(card.id).boardStatus).toBe("done")
+    expect((await host.getBoardWorkFeatureDetail(card.id))?.featureStatus).toBe("archived")
+    expect(host.featureWorkId("p", "old")).toBeNull()
+  })
+
+  it("待办特性可启动并计入运行中，托管开始与结束均不代替项目状态", async () => {
+    const { host, store, setup } = fixture()
+    const { draft } = await setup()
+    native.status.mockResolvedValue({ featureStatus: "not_started" })
+    const card = draft()
+    await host.syncProjectFeatures("p", [{ slug, featureStatus: "not_started", managedRunStatus: "running" }])
+    const started = await host.startWork(operation(card, "start-todo"))
+    expect(started.boardStatus).toBe("todo")
+    const run = { projectId: "p", featureId: slug, runId: "r", status: "running" } as ManagedRunSummary
+    native.run.mockReturnValue(run)
+    publishFeatureRun(run)
+    expect((await host.board.query({ scope: "running" })).todo.items).toMatchObject([{ id: card.id }])
+    const completed = { ...run, status: "completed" as const }
+    native.run.mockReturnValue(completed)
+    publishFeatureRun(completed)
+    await refreshFeatureStage(host, "p", slug, true)
+    expect(store.getBoardWork(card.id).boardStatus).toBe("todo")
+  })
+
+  it("单开阶段会话时将跟进要求附在默认阶段消息之后", async () => {
+    native.status.mockResolvedValue({ nextAction: { userMessage: "执行当前阶段" } })
+    const prepared = await prepareBotFeatureSessionMessage("p", slug, undefined, "检查边界")
+    expect(prepared.modelMessage).toBe("执行当前阶段\n\n跟进要求：检查边界")
+  })
+
+  it("F01 绑定时同步特性，后续读取只补充新卡，不启动托管或子会话", async () => {
+    const { host, store, bot } = fixture(false, features)
+    native.status.mockResolvedValue({ featureStatus: "not_started" })
+    await inspectProject("p", features)
+    expect(host.featureWorkId("p", slug)).toBeNull()
+    await host.setProjectConfig("p", bot.id)
+    await vi.waitFor(() => expect(host.listActiveFeatureWorks()).toHaveLength(5))
+    const id = host.featureWorkId("p", slug)!
+    expect(store.getBoardWork(id)).toMatchObject({ boardStatus: "todo", taskOriginKind: "feature",
+      goal: "追踪该特性的进展。", threadInitialized: false })
+    const stale = beginHarnessFeatureCatalogRead(["p"])
+    await inspectProject("p", [...features, { slug: "特性2-堆排序", title: "特性2-堆排序" },
+      { slug: "old", location: "archived" }, { slug: "finished", featureStatus: "done" }])
+    await stale.observed("p", [{ slug: "stale" }])
+    stale.finish()
+    expect(host.featureWorkId("p", "stale")).toBeNull()
+    expect(host.listActiveFeatureWorks()).toHaveLength(6)
+    expect(host.featureWorkId("p", "old")).toBeNull()
+    expect(host.featureWorkId("p", "特性2-堆排序")).toBeTruthy()
+    expect(host.featureWorkId("p", slug)).toBe(id)
+    const finished = host.featureWorkId("p", "finished")!
+    expect(store.getBoardWork(finished).boardStatus).toBe("done")
+    await inspectProject("p", [{ slug: "finished", featureStatus: "done" }])
+    expect(host.featureWorkId("p", "finished")).toBe(finished)
+    expect(native.startManaged).not.toHaveBeenCalled()
     expect(store.recentTasks()).toEqual([])
-    expect(await host.batchCreateFromFeatures(input)).toEqual(result)
-    expect(await host.listImportableFeatures("p")).toMatchObject(result.created.map(work => ({
-      slug: work.featureSlug, activeWorkId: work.id
-    })))
-    native.list.mockResolvedValue([...features, { slug: "fresh", title: "新特性" }])
-    expect(await host.batchCreateFromFeatures({ ...input, slugs: [slug, "missing", "fresh"], requestKey: "mixed" }))
-      .toMatchObject({ created: [{ featureSlug: "fresh" }], skippedExisting: [{ slug, workId: result.created[0].id }],
-        failed: [{ slug: "missing" }] })
-    await expect(host.batchCreateFromFeatures({ ...input, slugs: [] })).rejects.toThrow("参数无效")
   })
 
   it("F01 项目主会话通过 bot_feature_update 直连操控特性，原子复用或自动建卡且不生成 Bot 子会话，并拒绝 bot_work_create(featureSlug)", async () => {
     const { host, store, bot, setup } = fixture(true)
+    native.status.mockResolvedValue({ featureStatus: "not_started" })
     const { draft, running } = await setup()
     const first = draft()
     const task = await running(await host.sendProjectMessage("p", { botId: bot.id, requestId: "main", message: "推进项目交付" }))
@@ -173,7 +268,7 @@ describe("M3 Feature 看板", () => {
       action: "manage", projectId: "p", slug, requestKey: "start-existing", modelSelection: "ultra"
     })
     expect(started).toMatchObject({ operation: { followId: workFeatureOwnerId(first.id), state: "active" } })
-    expect(store.getBoardWork(first.id)).toMatchObject({ boardStatus: "in_progress", threadInitialized: false })
+    expect(store.getBoardWork(first.id)).toMatchObject({ boardStatus: "todo", threadInitialized: false })
     expect(native.startManaged).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: "p", featureId: slug, modelSelection: "ultra" }),
       expect.any(Object)
@@ -183,31 +278,43 @@ describe("M3 Feature 看板", () => {
       action: "manage", projectId: "p", slug: features[1].slug, requestKey: "create-fresh"
     })
     const secondWork = store.activeFeatureWork("p", features[1].slug)!
-    expect(secondWork).toMatchObject({ featureSlug: features[1].slug, boardStatus: "in_progress", threadInitialized: false, completionPolicy: "review_required" })
+    expect(secondWork).toMatchObject({ featureSlug: features[1].slug, boardStatus: "todo", threadInitialized: false, completionPolicy: "review_required" })
     expect(created).toMatchObject({ operation: { followId: workFeatureOwnerId(secondWork.id), state: "active" } })
     expect(store.recentTasks().filter(item => item.workId === first.id || item.workId === secondWork.id)).toEqual([])
     expect(store.activeFeatureWorkMap("p").size).toBe(2)
+
+    native.status.mockResolvedValue({ featureStatus: "done" })
+    await refreshFeatureStage(host, "p", slug)
+    const done = store.getBoardWork(first.id)
+    expect(done.boardStatus).toBe("done")
+    expect(await runBotFeatureCommand(host, task.id, { action: "read", projectId: "p", slug }))
+      .toMatchObject({ goal: first.goal })
+    await runBotFeatureCommand(host, task.id, {
+      action: "manage", projectId: "p", slug, requestKey: "manage-done"
+    })
+    expect(host.featureWorkId("p", slug)).toBe(first.id)
+    expect(store.getBoardWork(first.id)).toMatchObject({ boardStatus: "done", boardEpoch: done.boardEpoch })
   })
 
-  it("F02 约束活跃卡唯一，完成、取消和开始删除后释放位置，旧卡重开冲突", async () => {
+  it("F02 复用已关联任务，跟进要求可编辑，名称和状态由项目模式维护", async () => {
     const { host, store, setup } = fixture()
     const { draft } = await setup()
     const old = draft()
-    expect(() => draft()).toThrow(/UNIQUE/)
-    const started = await host.startWork(operation(old, "start"))
-    store.cancelBoardQueue(started)
-    const completed = await host.completeWorkManually(operation(started, "complete"))
-    expect(completed.boardStatus).toBe("done")
-    const replacement = draft()
-    await expect(host.reopenWork(operation(completed, "conflict"))).rejects.toMatchObject({ code: "CONFLICT" })
-    const cancelled = await host.cancelWork(operation(replacement, "cancel"))
-    expect(cancelled.boardStatus).toBe("cancelled")
-    const deleting = draft()
-    store.beginWorkDeletion({ ...operation(deleting, "delete"), botId: deleting.botId,
-      version: deleting.version, threadId: deleting.threadId, incarnation: null, audienceKey: deleting.audienceKey })
-    expect(store.getBoardWork(deleting.id).featureSlug).toBe(slug)
-    expect(store.workFeatureOwner(deleting.id)).toBeUndefined()
-    expect(draft().id).not.toBe(deleting.id)
+    await host.syncProjectFeatures("p", [{ slug, title: "新的名称", featureStatus: "in_progress" }])
+    const work = store.getBoardWork(old.id)
+    expect(work).toMatchObject({ title: "新的名称", goal: old.goal, taskKey: old.taskKey, boardStatus: "in_progress" })
+    await expect(host.cancelWork(operation(work, "cancel"))).rejects.toThrow("项目模式")
+    await expect(host.boardDeleteWork(operation(work, "delete"))).rejects.toThrow("项目模式")
+    await expect(host.completeWorkManually(operation(work, "complete"))).rejects.toThrow("项目模式")
+    await expect(host.updateBoardWorkMeta({ ...operation(work, "rename"), meta: { title: "改名" } })).rejects.toThrow("项目模式")
+    await host.updateBoardWorkMeta({ ...operation(work, "goal"), meta: { goal: "检查测试结果" } })
+    await host.syncProjectFeatures("p", features)
+    expect(store.getBoardWork(old.id).goal).toBe("检查测试结果")
+    expect(host.featureWorkId("p", slug)).toBe(old.id)
+    await host.controlFeatureWork({ ...operation(store.getBoardWork(old.id), "manage"), action: "manage" })
+    expect(native.startManaged).toHaveBeenCalledWith(expect.objectContaining({
+      initialUserMessage: expect.stringContaining("检查测试结果")
+    }), expect.anything())
   })
 
   it("F02 兼容空库和旧库，仅清理旧 Bot 归属并保留一次性提示", () => {
@@ -266,7 +373,25 @@ describe("M3 Feature 看板", () => {
       .rejects.toThrow("仅可操控")
   })
 
-  it("F04 手动与 Bot 托管的状态进入独立快照，Feature 卡点和任务问答共存", async () => {
+  it("项目模式会话从运行转为待回答时，刷新目录后仍可从收件箱处理", async () => {
+    const { host, bot } = fixture(false, [{ slug, featureStatus: "in_progress" }])
+    native.sessions.mockReturnValue([{ thread_id: "native-thread" }])
+    native.active.mockReturnValue(true)
+    await host.setProjectConfig("p", bot.id)
+    await vi.waitFor(() => expect(host.featureWorkId("p", slug)).toBeTruthy())
+    const id = host.featureWorkId("p", slug)
+    expect((await host.board.query({ scope: "running" })).in_progress.items.map(item => item.id)).toEqual([id])
+    native.question.mockReturnValue({ count: 1, questions: ["选择编程语言"] })
+    await inspectProject("p", [{ slug, featureStatus: "in_progress" }])
+    expect((await host.board.query({ scope: "running" })).in_progress.items).toEqual([])
+    const inbox = await host.board.query({ scope: "attention" })
+    expect(inbox.in_progress.items).toMatchObject([{ id, featureSnapshot: {
+      attentions: [{ kind: "question", threadId: "native-thread" }]
+    } }])
+    expect(native.startManaged).not.toHaveBeenCalled()
+  })
+
+  it("F04 特性卡点和问答投影到收件箱，项目阻塞时仍在进行中列", async () => {
     const { host, store, setup } = fixture()
     const { draft } = await setup()
     const work = await host.startWork(operation(draft(), "start"))
@@ -287,57 +412,46 @@ describe("M3 Feature 看板", () => {
     const expanded = await host.board.sidebar(["p"])
     expect(expanded.projects.find(project => project.projectId === "p")?.preview[0])
       .toMatchObject({ id: work.id, featureSnapshot: { attentions: expect.any(Array) } })
-    const block = { kind: "user_input" as const, requestId: "task-question", reason: "等待任务回答", sinceAt: 1000 }
-    store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "blocked", { blocked: block })
+    native.status.mockResolvedValue({ featureStatus: "blocked" })
     const failed = { ...managed, runId: "bot-run", status: "failed" as const, failureReason: "托管失败" }
     native.run.mockReturnValue(failed)
     const owner = store.features.owner(workFeatureOwnerId(work.id))
     const op = store.features.begin(owner, "bot-turn", "manage", "manage", {}).receipt
     store.features.active(op.id, undefined, failed.runId)
     publishFeatureRun({ ...failed, botOperationId: op.id })
+    await refreshFeatureStage(host, "p", slug)
     const projected = await host.board.get(work.id)
-    expect(projected).toMatchObject({ boardStatus: "blocked", boardEpoch: work.boardEpoch, blockedInfo: block })
+    expect(projected).toMatchObject({ boardStatus: "in_progress", boardEpoch: work.boardEpoch })
+    expect(projected.blockedInfo).toBeFalsy()
     expect(projected.featureSnapshot?.attentions.map(attention => attention.kind))
       .toEqual(expect.arrayContaining(["human_gate", "biz_retry", "approval", "question", "failed"]))
-    expect(store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress")).toBe(true)
-    expect(store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "todo")).toBe(true)
+    native.status.mockResolvedValue({ featureStatus: "not_started" })
+    await refreshFeatureStage(host, "p", slug)
+    expect(store.getBoardWork(work.id).boardStatus).toBe("todo")
     expect(await host.board.hasAttention()).toBe(true)
   })
 
-  it("F05 特性完成直接 CAS 转入 in_review（不要求 threadInitialized、不入队子会话），并保留原生托管执行隔离", async () => {
+  it("F05 特性完成自动结单且保留原生托管执行隔离", async () => {
     const { host, store, setup } = fixture()
     const { draft } = await setup()
-    const old = await host.startWork(operation(draft(), "start-old"))
-    await host.completeWorkManually(operation(old, "finish-old"))
-    const todo = draft()
-    handleFeatureAllDone(host, "p", slug, "early")
-    expect(store.recentTasks()).toEqual([])
-    expect(store.getBoardWork(todo.id).boardStatus).toBe("todo")
-    for (const work of [old, todo]) {
-      expect((await host.board.get(work.id)).featureSnapshot?.featureStatus).toBe("done")
-    }
-    const active = await host.startWork(operation(todo, "start-new"))
+    const active = await host.startWork(operation(draft(), "start-new"))
     expect(active.threadInitialized).toBe(false)
     const owner = store.features.owner(workFeatureOwnerId(active.id))
     const op = store.features.begin(owner, "board:managed", "managed", "manage", {}).receipt
     store.features.active(op.id, undefined, "native")
     expect(useNativeManagedFeatureExecution(op.id)).toBe(false)
-    handleFeatureAllDone(host, "p", slug, "duplicate")
-    handleFeatureAllDone(host, "p", slug, "duplicate")
+    host.syncFeatureProgress("p", slug, "done")
+    host.syncFeatureProgress("p", slug, "done")
     expect(store.recentTasks()).toEqual([])
-    const reviewed = store.getBoardWork(active.id)
-    expect(reviewed.boardStatus).toBe("in_review")
-    expect(reviewed.reviewInfo?.kind).toBe("delivery")
-    expect(reviewed.reviewInfo?.summary).toContain("全部阶段已完成")
-    host.stopWork(active.botId, active.id)
-    expect(useNativeManagedFeatureExecution(op.id)).toBe(true)
-    const paused = store.getBoardWork(active.id)
-    await host.cancelWork(operation(paused, "cancel"))
+    const done = store.getBoardWork(active.id)
+    expect(done.boardStatus).toBe("done")
+    expect(done.reviewInfo).toBeFalsy()
+    await expect(host.reopenWork(operation(done, "reopen"))).rejects.toThrow("项目模式")
     expect(store.features.receipt(op.id).state).toBe("active")
-    expect(useNativeManagedFeatureExecution(op.id)).toBe(true)
+    expect(useNativeManagedFeatureExecution(op.id)).toBe(false)
   })
 
-  it("F05 原生阶段与托管完成事件同时到达时幂等转入审核中且不入队子会话", async () => {
+  it("F05 原生阶段与托管完成事件同时到达时只结单一次且不入队子会话", async () => {
     const { host, store, setup } = fixture()
     const { draft } = await setup()
     const work = await host.startWork(operation(draft(), "start"))
@@ -350,7 +464,7 @@ describe("M3 Feature 看板", () => {
     await refreshFeatureStage(host, "p", slug, true)
     publishFeatureRun(completed)
     expect(store.recentTasks()).toEqual([])
-    expect(store.getBoardWork(work.id).boardStatus).toBe("in_review")
+    expect(store.getBoardWork(work.id).boardStatus).toBe("done")
   })
 
   it("F05 普通任务卡以实时原生状态确定本轮是否可以自动结单", async () => {

@@ -21,7 +21,7 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
   initialBoard?: HarnessBoardReturn
   onOpenWork(work: BotBoardWorkItem, target: HarnessBoardReturn, destination: Parameters<OpenWorkThread>[1]): void
   onBindBot(): void
-  children: ReactNode | ((openBoard: (workId?: string) => void) => ReactNode)
+  children: ReactNode
 }) {
   const initial = initialBoard?.projectId === projectId ? initialBoard : undefined
   const [tab, setTab] = useState<HarnessBoardReturn["tab"]>(initial?.tab ?? "features")
@@ -30,12 +30,11 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
     setPreferences(current => ({ ...current, selectedWorkId: workId ?? null }))
     setTab("tasks")
   }
-  const featureList = typeof children === "function" ? children(openBoard) : children
   const count = useProjectActiveCount(client, projectId)
   const returnTarget: HarnessBoardReturn = { kind: "harness", projectId, tab, preferences }
   const openProjectChat = () => setTab("chat")
   const tabClass = "h-9 rounded-b-none rounded-t-lg border border-transparent px-4 data-[state=active]:border-border data-[state=active]:border-b-card data-[state=active]:bg-card data-[state=active]:shadow-none"
-  if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{featureList}</div>
+  if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{children}</div>
   return (
     <Tabs value={tab} onValueChange={next => { if (next === "features" || next === "tasks" || next === "chat") setTab(next) }}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
@@ -47,7 +46,7 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
         </TabsList>
         <ProjectZhaohuBadge client={client} projectId={projectId} projectName={projectName} className="mb-1.5" />
       </div>
-      <TabsContent value="features" className="mt-0 min-h-0 flex-1 p-4 data-[state=active]:flex data-[state=active]:flex-col">{featureList}</TabsContent>
+      <TabsContent value="features" className="mt-0 min-h-0 flex-1 p-4 data-[state=active]:flex data-[state=active]:flex-col">{children}</TabsContent>
       <TabsContent value="tasks" className="mt-0 min-h-0 min-w-0 flex-1 data-[state=active]:flex">
         <ProjectTaskBoard client={client} scope="project" projectId={projectId} preferences={preferences}
           onPreferencesChange={patch => setPreferences(current => ({ ...current, ...patch }))}

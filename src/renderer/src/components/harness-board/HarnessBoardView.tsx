@@ -124,8 +124,7 @@ import { ManagedRunIcon } from "@/components/ui/managed-run-icon"
 import { ManagedRunHistory } from "@/components/harness-board/ManagedRunHistory"
 import { ManagedRunScheduleBadge } from "./ManagedRunScheduleBadge"
 import { useManagedRunSchedule, useManagedRunScheduleIndex } from "@/lib/use-managed-run-schedule"
-import { FeatureBotLinkButton, addCreatedFeatureToBoard } from "./FeatureBotLinkButton"
-import { FeatureListBoardSelection } from "./FeatureListBoardSelection"
+import { FeatureBotLinkButton } from "./FeatureBotLinkButton"
 import { ManagedRunStartDialog } from "./ManagedRunStartDialog"
 import { buildManagedRunSessionOptions } from "@/lib/managed-run-session-options"
 import {
@@ -3412,17 +3411,15 @@ function FeatureCreateDialog({
   onWorkflowNodeToggle: (nodeId: string, checked: boolean) => void
   onDeployUnitToggle: (deployUnitIdMapping: string, checked: boolean) => void
   onOpenDeployUnitSettings: () => void
-  onSubmit: (addToBoard: boolean) => void
+  onSubmit: () => void
 }): React.JSX.Element {
   const [pathPickerId, setPathPickerId] = useState<string | null>(null)
   const [dialogContentElement, setDialogContentElement] = useState<HTMLDivElement | null>(null)
   const workspaceInputRef = useRef<HTMLInputElement>(null)
   const dialogTitleRef = useRef<HTMLHeadingElement>(null)
-  const [addToBoard, setAddToBoard] = useState(false)
   const isFeatureNameComposingRef = useRef(false)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
   useEffect(() => {
-    setAddToBoard(false)
     isFeatureNameComposingRef.current = false
     setIsFeatureNameComposing(false)
   }, [project?.projectId, mode])
@@ -3741,7 +3738,7 @@ function FeatureCreateDialog({
           onSubmit={(event) => {
             event.preventDefault()
             if (!workspacePath.trim()) return
-            onSubmit(!editing && addToBoard)
+            onSubmit()
           }}
         >
           <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
@@ -3867,17 +3864,6 @@ function FeatureCreateDialog({
             </div>
           )}
           <DialogFooter>
-            {!editing && (
-              <div className="min-w-0 sm:mr-auto sm:max-w-[55%]">
-                <FeatureBotLinkButton
-                  mode="create"
-                  projectId={project?.projectId}
-                  checked={addToBoard}
-                  onCheckedChange={setAddToBoard}
-                  disabled={creating}
-                />
-              </div>
-            )}
             <Button
               type="button"
               variant="ghost"
@@ -5911,7 +5897,7 @@ function ProjectDetailPage({
                     projectId={project.projectId} projectName={project.name} featureCount={runs.length} initialBoard={initialBoard}
                     onOpenWork={onOpenBoardWork}
                     onBindBot={() => onEditProject(project)}>
-                    {openBoard => loading || !detail ? (
+                    {loading || !detail ? (
                       <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-dashed border-border/80 text-sm text-muted-foreground">
                         <Loader2 className="mr-2 size-4 animate-spin text-status-info" />
                         读取项目详情
@@ -5965,27 +5951,21 @@ function ProjectDetailPage({
                         </div>
                       </div>
                     ) : (
-                      <FeatureListBoardSelection client={window.api.bots} projectId={project.projectId}
-                        disabled={archived} onBindBot={() => onEditProject(project)} onImported={openBoard}>
-                        {renderCheckbox => (
-                          <ScrollArea className="min-h-0 flex-1">
-                            <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3 pr-2">
-                              {runs.map(run => (
-                                <div key={run.slug} className="min-w-0">
-                                  {renderCheckbox(run.slug, run.title)}
-                                  <FeatureCard
-                                    projectId={project.projectId}
-                                    run={run}
-                                    scheduledAt={managedScheduleIndex.get(JSON.stringify([project.projectId, run.slug]))}
-                                    workflowNodes={workflowForProjectRun(detail, run).nodes}
-                                    onOpen={() => onOpenFeature(project.projectId, run.slug)}
-                                  />
-                                </div>
-                              ))}
+                      <ScrollArea className="min-h-0 flex-1">
+                        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3 pr-2">
+                          {runs.map(run => (
+                            <div key={run.slug} className="min-w-0">
+                              <FeatureCard
+                                projectId={project.projectId}
+                                run={run}
+                                scheduledAt={managedScheduleIndex.get(JSON.stringify([project.projectId, run.slug]))}
+                                workflowNodes={workflowForProjectRun(detail, run).nodes}
+                                onOpen={() => onOpenFeature(project.projectId, run.slug)}
+                              />
                             </div>
-                          </ScrollArea>
-                        )}
-                      </FeatureListBoardSelection>
+                          ))}
+                        </div>
+                      </ScrollArea>
                     )}
                   </ProjectDetailTabs>
                 </div>
@@ -6220,7 +6200,6 @@ function FeatureDetailPage({
   onBackToList,
   onBackToProject,
   onOpenBoardTask,
-  onBindBoardBot,
   onEditDeployUnits,
   knowledgeBases,
   onArtifactsArchived,
@@ -6245,7 +6224,6 @@ function FeatureDetailPage({
   onBackToList: () => void
   onBackToProject: () => void
   onOpenBoardTask(projectId: string, workId: string): void
-  onBindBoardBot(projectId: string): void
   onEditDeployUnits: () => void
   knowledgeBases: KnowledgeBaseListResult | null
   onArtifactsArchived: (knowledgeBaseId: string) => void
@@ -7308,11 +7286,9 @@ function FeatureDetailPage({
                     <div className="ml-auto">
                       <FeatureBotLinkButton
                         key={detailKey}
-                        mode="detail"
                         projectId={detail.project.projectId}
                         slug={detail.run.slug}
                         onOpenBoardTask={workId => onOpenBoardTask(detail.project.projectId, workId)}
-                        onBindBot={() => onBindBoardBot(detail.project.projectId)}
                         disabled={projectInteractionDisabled || detail.run.featureStatus === "archived"}
                       />
                     </div>
@@ -10227,7 +10203,7 @@ export function HarnessBoardView({
     [featureMappings, featureWorkspace, handleSelectFeaturePath]
   )
 
-  const handleSubmitFeature = useCallback(async (addToBoard: boolean): Promise<void> => {
+  const handleSubmitFeature = useCallback(async (): Promise<void> => {
     if (!featureDialogProject || creatingFeatureRef.current) return
     const feature = sanitizeHarnessNameInput(featureName).trim()
     if (!feature) {
@@ -10305,16 +10281,6 @@ export function HarnessBoardView({
           createThread
         })
         setRequirementProjectChoice(null)
-      }
-
-      if (addToBoard) {
-        try {
-          await addCreatedFeatureToBoard(result.projectId, result.slug)
-        } catch (error) {
-          toast.error("特性已创建，加入任务看板失败：" + cleanIpcError(error), {
-            description: "可在特性详情中重新加入。"
-          })
-        }
       }
 
       setFeatureDialogProject(null)
@@ -10723,12 +10689,12 @@ export function HarnessBoardView({
   ])
   const featureDialogSubmitting =
     featureDialogMode === "edit" ? updatingFeatureDeployUnits : creatingFeatureProjectId !== null
-  const handleSubmitFeatureDialog = useCallback((addToBoard: boolean): void => {
+  const handleSubmitFeatureDialog = useCallback((): void => {
     if (featureDialogMode === "edit") {
       void handleSubmitFeatureDeployUnits()
       return
     }
-    void handleSubmitFeature(addToBoard)
+    void handleSubmitFeature()
   }, [featureDialogMode, handleSubmitFeature, handleSubmitFeatureDeployUnits])
   const selectedProjectSessionThread = selectedProjectSession
     ? (threadsById.get(selectedProjectSession.threadId) ?? null)
@@ -11874,10 +11840,6 @@ export function HarnessBoardView({
           onBackToList={handleBackToProjectList}
           onBackToProject={handleBackToProject}
           onOpenBoardTask={openFeatureBoardTask}
-          onBindBoardBot={projectId => {
-            const project = selectedProject?.projectId === projectId ? selectedProject : null
-            if (project) handleEditProject(project)
-          }}
           onEditDeployUnits={openFeatureDeployUnitEditDialog}
           knowledgeBases={knowledgeBaseResult}
           onArtifactsArchived={(knowledgeBaseId) => {

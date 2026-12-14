@@ -336,7 +336,6 @@ export function TaskAttentionInbox({
             onChanged={refreshAll}
             onResolved={refreshAll}
             onDeleted={refreshAll}
-            onOpenBoardWork={workId => selectWork(workId)}
             onOpenWorkThread={(work, target) => {
               if (target === "parent" && work.projectId && onOpenProjectChat) onOpenProjectChat(work.projectId)
               else onOpenWorkThread(work, target)

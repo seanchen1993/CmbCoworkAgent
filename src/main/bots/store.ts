@@ -7,7 +7,7 @@ import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { admittedWorkDelivery, groupAttachmentLabels } from "./work-result-settlement"
-import { GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
+import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
   BotBoardWorkItem, BotBoardWorkMeta, BotWorkBoardProjection, BotSpaceEntityType,
   BotBoardWorkSummary, BotProjectConfig, BotWorkBlockedInfo, BotWorkBoardStatus,
@@ -1802,9 +1802,10 @@ export class BotStore {
       projectId ? [projectId] : []).map(row => this.getBoardWork(String(row.id)))
   }
 
-  hasLinkedFeatureWork(projectId: string, slug: string): boolean {
-    return this.rows(`SELECT 1 FROM bot_work_items WHERE entity_type='harness_project' AND entity_id=? AND feature_slug=?
-      AND detached=0 AND deleting=0 LIMIT 1`, [projectId, slug]).length > 0
+  featureWorkId(projectId: string, slug: string): string | null {
+    const row = this.rows(`SELECT id FROM bot_work_items WHERE entity_type='harness_project' AND entity_id=? AND feature_slug=?
+      AND detached=0 AND deleting=0 ORDER BY state='active' DESC, ordinal DESC LIMIT 1`, [projectId, slug])[0]
+    return row ? String(row.id) : null
   }
 
   workFeatureOwner(workId: string): BotBoardWorkItem | undefined {
@@ -1826,31 +1827,16 @@ export class BotStore {
     return this.getBoardWork(id)
   }
 
-  ensureActiveFeatureWork(
+  ensureFeatureWork(
     projectId: string,
     slug: string,
     title: string,
     workspace?: BotWorkWorkspace,
-    projectCode?: string,
-    stopping = false
+    projectCode?: string
   ): BotBoardWorkItem {
     return this.transaction(() => {
-      const syncExisting = (existing: BotBoardWorkItem): BotBoardWorkItem => {
-        if (!stopping) {
-          if (existing.boardStatus === "todo") {
-            this.transitionBoardStatusWithCas(existing.id, existing.boardEpoch, "todo", "in_progress")
-          } else if (existing.boardStatus === "in_review" || existing.boardStatus === "blocked") {
-            this.transitionBoardStatusWithCas(existing.id, existing.boardEpoch, existing.boardStatus, "in_progress",
-              { bumpEpoch: true, clearDispatchStop: true })
-          } else if (existing.boardStatus === "in_progress" && existing.dispatchStopped) {
-            this.transitionBoardStatusWithCas(existing.id, existing.boardEpoch, "in_progress", "in_progress",
-              { clearDispatchStop: true })
-          }
-        }
-        return this.getBoardWork(existing.id)
-      }
-      const existing = this.activeFeatureWork(projectId, slug)
-      if (existing) return syncExisting(existing)
+      const linked = this.featureWorkId(projectId, slug)
+      if (linked) return this.getBoardWork(linked)
       const project = this.requireProjectConfig(projectId)
       const bot = this.requireBoardBot(project.defaultBotId)
       if (!project.mainThreadId) throw new BotError("CONFLICT", "项目主会话尚未就绪")
@@ -1858,14 +1844,16 @@ export class BotStore {
       const displayTitle = (title.trim() || slug).slice(0, 160)
       try {
         this.insertWorkItem(id, bot.id, project.mainThreadId, displayTitle,
-          `跟进并完成项目特性「${displayTitle}」（${slug}）`, undefined, workspace,
-          { spaceId: project.spaceId, projectId, projectCode, featureSlug: slug })
+          DEFAULT_FEATURE_GOAL, undefined, workspace,
+          { spaceId: project.spaceId, projectId, projectCode, featureSlug: slug,
+            status: "todo" })
+        this.changed()
         return this.getBoardWork(id)
       } catch (error) {
         if (!isActiveFeatureConstraint(error)) throw error
         const raced = this.activeFeatureWork(projectId, slug)
         if (!raced) throw error
-        return syncExisting(raced)
+        return raced
       }
     })
   }
@@ -1889,7 +1877,7 @@ export class BotStore {
   transitionBoardStatusWithCas(
     workId: string, epoch: number, from: BotWorkBoardStatus, to: BotWorkBoardStatus,
     options: { bumpEpoch?: boolean; lastCheck?: BotWorkLastCheck; review?: BotWorkReviewInfo;
-      blocked?: BotWorkBlockedInfo; clearDispatchStop?: boolean } = {}
+      blocked?: BotWorkBlockedInfo; clearDispatchStop?: boolean; silent?: boolean } = {}
   ): boolean {
     return this.transaction(() => {
       const closed = to === "done" || to === "cancelled"
@@ -1908,7 +1896,7 @@ export class BotStore {
         this.pauseBoardSchedules(workId, to)
         if (to === "cancelled") this.revokeSpaceImPushes("work_id=? AND milestone IN ('blocked','in_review')", [workId])
       }
-      if (Object.hasOwn(WORK_IM_MILESTONES, to) &&
+      if (!options.silent && Object.hasOwn(WORK_IM_MILESTONES, to) &&
           (from !== to || (to === "blocked" && options.blocked?.kind === "user_input")))
         this.queueWorkImPushes(workId, to as WorkImMilestone)
       this.changed()
@@ -2239,7 +2227,7 @@ export class BotStore {
     return this.rows(`SELECT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id,count(*) AS active,sum(w.board_status IN ('in_review','blocked') OR
       (w.board_status IN ('todo','in_progress') AND w.id IN (SELECT value FROM json_each(?)))) AS attention
       FROM bot_work_items w WHERE ${VISIBLE_BOARD_WORK} AND w.board_status IN ('todo','in_progress','in_review','blocked')
-      GROUP BY project_id`, [JSON.stringify(approvalIds)]).map(row => ({
+      GROUP BY CASE WHEN w.entity_type='harness_project' THEN w.entity_id END`, [JSON.stringify(approvalIds)]).map(row => ({
       projectId: row.project_id == null ? null : String(row.project_id),
       active: Number(row.active), attention: Number(row.attention)
     }))

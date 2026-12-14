@@ -19,7 +19,6 @@ import { botWorkApprovals } from "./work-approvals"
 import { workFeatureOwnerId } from "./feature-store"
 import {
   buildFeatureSnapshotSync,
-  handleFeatureAllDone,
   publishFeatureRun,
   startFeatureTurn
 } from "./feature-service"
@@ -350,6 +349,8 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     expect(prepared.modelMessage).toContain("<CMBDEVCLAW-SKILL-USE-V1>")
     expect(prepared.modelMessage).toContain("<name>stage-dev</name>")
     expect(prepared.displayMessage).toBe(prepared.modelMessage)
+    const withGoal = await prepareBotFeatureSessionMessage("proj-1", "feat-1", undefined, "补充测试")
+    expect(withGoal.modelMessage).toContain("按规范执行开发阶段\n\n跟进要求：补充测试\n\n<CMBDEVCLAW-SKILL-USE-V1>")
 
     // Bound plugin skill takes priority over local skill of same name
     io.listAllSkills.mockResolvedValue([
@@ -395,14 +396,14 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     })
     await host.startWork({
       ...op(card2, "start-session"),
-      featureStart: { mode: "session", message: "开始单阶段会话" }
+      featureStart: { mode: "session" }
     })
     expect(io.startManagedRun).not.toHaveBeenCalled()
     expect(io.createThread).toHaveBeenCalledTimes(1)
     expect(io.prepareManaged).toHaveBeenCalledWith(
       "native-thread-1",
       expect.objectContaining({
-        modelMessage: expect.stringContaining("<CMBDEVCLAW-SKILL-USE-V1>")
+        modelMessage: expect.stringContaining("按规范执行开发阶段\n\n跟进要求：跟进特性\n\n<CMBDEVCLAW-SKILL-USE-V1>")
       }),
       expect.anything()
     )
@@ -426,7 +427,7 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     expect(store.recentTasks()).toEqual([])
   })
 
-  it("commentBoardWork 与 rejectWorkReview 零 Bot 子会话：托管中锁定纠偏、非托管支持切换/新建带 slashSkill 原生会话", async () => {
+  it("commentBoardWork 不创建 Bot 子会话：托管中锁定纠偏、非托管支持切换/新建带 slashSkill 原生会话", async () => {
     const { host, store, draft } = await createFixture()
     const card = draft("feat-1")
     const started = await host.startWork(op(card, "start"))
@@ -481,32 +482,31 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
       expect.anything()
     )
 
-    // rejectWorkReview transitions in_review -> in_progress and continues latest native session (no Bot subsession)
-    handleFeatureAllDone(host, "proj-1", "feat-1", "done-1")
-    const inReview = store.getBoardWork(started.id)
-    expect(inReview.boardStatus).toBe("in_review")
+    io.inspectStatus.mockResolvedValue({ featureStatus: "done" })
+    host.syncFeatureProgress("proj-1", "feat-1", "done")
+    await host.commentBoardWork({
+      ...op(store.getBoardWork(started.id), "new-from-done"), message: "检查已完成特性", targetThreadId: "__new__"
+    })
+    expect(io.createThread).toHaveBeenCalledTimes(2)
+    const done = store.getBoardWork(started.id)
+    expect(done.boardStatus).toBe("done")
     io.prepareManaged.mockClear()
-    const rejected = await host.rejectWorkReview({ ...op(inReview, "reject-1"), feedback: "请补全单元测试" })
-    expect(rejected.boardStatus).toBe("in_progress")
-    expect(io.prepareManaged).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ modelMessage: "请补全单元测试" }),
-      expect.anything()
-    )
+    await expect(host.rejectWorkReview({ ...op(done, "reject-1"), feedback: "请补全单元测试" })).rejects.toThrow("项目模式")
+    expect(io.prepareManaged).not.toHaveBeenCalled()
     expect(store.recentTasks()).toEqual([])
   })
 
-  it("controlFeatureWork 支持 manage（选模型/自动 todo→in_progress）、session、stop（含项目模式直启托管）与 interrupt", async () => {
+  it("controlFeatureWork 支持 manage（选择模型并保持待办列）、session、stop（含项目模式直启托管）与 interrupt", async () => {
     const { host, store, draft } = await createFixture()
     const card = draft("feat-1")
 
-    // controlFeature manage from todo auto-transitions to in_progress with chosen modelSelection
+    io.inspectStatus.mockResolvedValue({ featureStatus: "not_started" })
     const managed = await host.controlFeatureWork({
       ...op(card, "ctrl-manage"),
       action: "manage",
       modelSelection: "idle-ultra"
     })
-    expect(managed.boardStatus).toBe("in_progress")
+    expect(managed.boardStatus).toBe("todo")
     expect(io.startManagedRun).toHaveBeenCalledWith(
       expect.objectContaining({ modelSelection: "idle-ultra" }),
       expect.any(Object)
@@ -671,7 +671,7 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     }
   })
 
-  it("桌面看板直连托管的终态通知回写至项目主对话，且删除特性卡保持反向隔离并清理跟踪表", async () => {
+  it("桌面看板直连托管的终态通知回写至项目主对话，且拒绝删除特性卡并保留原生会话", async () => {
     const { host, store, config, draft } = await createFixture()
     const card = await host.startWork(op(draft("feat-1"), "start-notice"))
     registerNativeThread("t-board-1", "proj-1", "feat-1", {
@@ -699,15 +699,12 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
       expect(io.savedMessages.some((entry) => entry.threadId === config.mainThreadId)).toBe(true)
     )
 
-    // Deleting the feature card does NOT require deleteThread, does NOT call stopManagedRun,
-    // does NOT remove native project threads, and cleans bot_feature_sessions + bot_feature_ops
     io.stopManagedRun.mockClear()
     const current = store.getBoardWork(card.id)
-    await host.boardDeleteWork(op(current, "delete-feature-card"))
+    await expect(host.boardDeleteWork(op(current, "delete-feature-card"))).rejects.toThrow("项目模式")
     expect(io.stopManagedRun).not.toHaveBeenCalled()
     expect(io.threads.has("t-board-1")).toBe(true)
-    expect(store.features.sessions(workFeatureOwnerId(card.id))).toEqual([])
-    expect(store.features.unfinished()).toEqual([])
+    expect(store.features.sessions(workFeatureOwnerId(card.id))).toHaveLength(1)
   })
 
   it("bot_work_create 工具传入 featureSlug 时明确拒绝并引导改用 bot_feature_update", async () => {

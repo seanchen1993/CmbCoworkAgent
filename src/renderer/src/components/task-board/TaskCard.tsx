@@ -41,7 +41,7 @@ export function TaskCard({
   const [confirmMode, setConfirmMode] = useState<"cancel" | "delete" | null>(null)
   const { approval, origin, running, subtitle, statusSubtitle, nextWakeup } = projectBoardCard(work)
   const accent = cardAccentBorder(work, running, approval)
-  const canQuickStart = work.boardStatus === "todo" && Boolean(onQuickStart)
+  const canQuickStart = !work.featureSlug && work.boardStatus === "todo" && Boolean(onQuickStart)
   const runningOrBusy = running ||
     Boolean(approval) ||
     Boolean(work.pendingApprovalRequestId) ||
@@ -54,7 +54,7 @@ export function TaskCard({
     work.boardStatus === "cancelled"
   )
   const showDisabledDeleteHint = Boolean(onDelete) && work.boardStatus === "in_progress" && runningOrBusy
-  const showMenu = canCancel || canDelete || showDisabledDeleteHint
+  const showMenu = !work.featureSlug && (canCancel || canDelete || showDisabledDeleteHint)
   const handleMenuOpenChange = (open: boolean) => {
     setMenuOpen(open)
     if (!open) setConfirmMode(null)
@@ -63,8 +63,8 @@ export function TaskCard({
     <div className="group relative">
       <button
         type="button"
-        draggable={Boolean(onDragStart)}
-        onDragStart={onDragStart}
+        draggable={!work.featureSlug && Boolean(onDragStart)}
+        onDragStart={work.featureSlug ? undefined : onDragStart}
         onDragEnd={onDragEnd}
         onClick={onOpen}
         className={cn(
@@ -148,7 +148,7 @@ export function TaskCard({
               </div>
             ) : confirmMode === "delete" && canDelete ? (
               <div className="space-y-2 p-1.5">
-                <p className="text-xs text-foreground">彻底删除后无法恢复，关联项目模式特性不受影响。</p>
+                <p className="text-xs text-foreground">彻底删除后无法恢复。</p>
                 <div className="flex gap-1.5">
                   <Button
                     type="button"

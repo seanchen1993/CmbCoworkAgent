@@ -59,6 +59,7 @@ interface RemoteUserInputRoute {
   botBindingRef?: string
   senderId?: string
   isCurrent?: () => boolean
+  featureBindingId?: string
   durableBindingId?: string
   spaceId?: string
   onQuestionDelivered?: (requestId: string) => void
@@ -252,7 +253,8 @@ export class ImRemoteUserInputService {
     })
     this.unsubscribeBinding = botInteractionRoutes.onBindingInvalidated((bindingId, spaceId) => {
       for (const session of this.sessions.values()) {
-        if (session.route.durableBindingId !== bindingId || (spaceId && session.route.spaceId !== spaceId)) continue
+        const route = session.route
+        if ((route.featureBindingId ?? route.durableBindingId) !== bindingId || (spaceId && route.spaceId !== spaceId)) continue
         session.pendingCardOutcome = "原连接已变化"
         this.removeSession(session.request.requestId)
       }
@@ -576,7 +578,7 @@ export class ImRemoteUserInputService {
     if (request.questions.length === 0) return
     const queue = botInteractionRoutes.queuedGroup(request.threadId)
     if (!settings.enabled) {
-      const route = queue ?? botInteractionRoutes.get(request.threadId)
+      const route = queue ?? botInteractionRoutes.forQuestion(request.threadId)
       route?.onQuestionUndeliverable?.(request.requestId)
       return
     }
@@ -796,10 +798,7 @@ export class ImRemoteUserInputService {
 
   private resolveRoute(threadId: string): RemoteUserInputRoute | null {
     if (botInteractionRoutes.has(threadId)) {
-      const route = botInteractionRoutes.get(threadId)
-      return route
-        ? { ...route, isCurrent: () => botInteractionRoutes.get(threadId) === route }
-        : null
+      return botInteractionRoutes.forQuestion(threadId)
     }
     const thread = this.dependencies.getThread(threadId)
     if (!thread) return null

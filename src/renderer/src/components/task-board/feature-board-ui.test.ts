@@ -3,10 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkFeatureSnapshot } from "../../../../shared/bots/work"
-import { addCreatedFeatureToBoard, FeatureBotLinkButton } from "../harness-board/FeatureBotLinkButton"
-import { FeatureListBoardSelection } from "../harness-board/FeatureListBoardSelection"
+import { FeatureBotLinkButton } from "../harness-board/FeatureBotLinkButton"
 import { featureBoardTaskEntry, ProjectDetailTabs } from "../harness-board/ProjectDetailTabs"
-import { FeatureBatchImportDialog } from "./FeatureBatchImportDialog"
 import { ProjectTaskBoard } from "./ProjectTaskBoard"
 import { TaskCard } from "./TaskCard"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
@@ -14,10 +12,7 @@ import { boardWork } from "./board-test-fixture"
 
 const data = vi.hoisted(() => ({
   bound: true,
-  features: [{ slug: "unlinked", title: "可导入特性", activeWorkId: null },
-    { slug: "linked", title: "已有任务的特性", activeWorkId: "active-work" }],
-  notice: { cleanedCount: 2, dismissed: false },
-  batch: vi.fn()
+  workId: "active-work" as string | null
 }))
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock("@radix-ui/react-dialog", async original => ({
@@ -31,7 +26,7 @@ vi.mock("../bots/use-bots", () => ({
 vi.mock("./use-task-board", async original => ({
   ...await original<typeof import("./use-task-board")>(),
   useBoardRead: (_client: BotClient, _read: unknown, fallback: string) => ({
-    value: fallback.includes("项目特性") ? data.features : fallback.includes("迁移提示") ? data.notice : undefined,
+    value: fallback.includes("特性卡") ? data.workId : undefined,
     refresh: () => {}
   }),
   useTaskBoard: () => ({ detail: { value: undefined } }),
@@ -40,62 +35,32 @@ vi.mock("./use-task-board", async original => ({
   useHistoryProjectCount: () => undefined
 }))
 
-const client = { hostId: "local", board: { batchCreateFromFeatures: data.batch } } as unknown as BotClient
+const client = { hostId: "local", board: { featureWorkId: vi.fn() } } as unknown as BotClient
 const onOpenWorkThread = vi.fn()
 const noOp = () => {}
 afterEach(() => {
   data.bound = true
-  data.notice.dismissed = false
+  data.workId = "active-work"
   vi.unstubAllGlobals()
 })
 
 describe("M3 Feature 看板入口", () => {
-  it("F01 看板导入只允许选中尚无活跃卡的特性，特性列表也提供多选入口", () => {
-    const dialog = renderToStaticMarkup(createElement(FeatureBatchImportDialog, {
-      client, projectId: "p", onClose: noOp, onImported: noOp
-    }))
-    expect(dialog).toContain("全选当前结果")
-    expect(dialog).toContain("搜索特性")
-    expect(dialog).toMatch(/<input[^>]*type="checkbox"[^>]*\/><span[^>]*>可导入特性/)
-    expect(dialog).toMatch(/<input[^>]*disabled=""[^>]*\/><span[^>]*>已有任务的特性/)
-    expect(dialog).toContain("已关联")
-    const list = renderToStaticMarkup(createElement(FeatureListBoardSelection, {
-      client, projectId: "p", onBindBot: noOp, onImported: noOp, children: () => null
-    }))
-    expect(list).toContain("多选加入任务看板")
-  })
-
-  it("F01 新建特性复用批量接口，未绑定负责 Bot 时禁用同步建卡", async () => {
+  it("项目看板不再提供手动导入，未关联的特性不显示建卡操作", () => {
     vi.stubGlobal("window", { api: { bots: client } })
-    const props = { mode: "create" as const, projectId: "p", checked: true, onCheckedChange: noOp }
-    const enabled = renderToStaticMarkup(createElement(FeatureBotLinkButton, props))
-    expect(enabled).toContain("同时加入本项目任务看板（生成待办卡）")
-    expect(enabled).toContain("项目助手")
-    expect(enabled).toContain('checked=""')
-    data.bound = false
-    const disabled = renderToStaticMarkup(createElement(FeatureBotLinkButton, props))
-    expect(disabled).toContain('disabled=""')
-    expect(disabled).toContain("请先为项目绑定负责 Bot")
-    data.batch.mockResolvedValueOnce({ created: [{ id: "new-work" }], skippedExisting: [], failed: [] })
-    await addCreatedFeatureToBoard("p", "new-feature")
-    expect(data.batch).toHaveBeenCalledExactlyOnceWith({ projectId: "p", slugs: ["new-feature"], requestKey: expect.any(String) })
-  })
-
-  it("F02 已迁移未确认时展示导入提示，确认后保留正常导入入口", () => {
-    const markup = () => renderToStaticMarkup(createElement(ProjectTaskBoard, {
+    const board = renderToStaticMarkup(createElement(ProjectTaskBoard, {
       client, scope: "project", projectId: "p", onOpenWorkThread, onRequestBindBot: noOp
     }))
-    expect(markup()).toContain("已升级为任务看板管理 Feature")
-    expect(markup()).toContain("知道了")
-    data.notice.dismissed = true
-    expect(markup()).not.toContain("已升级为任务看板管理 Feature")
-    expect(markup()).toContain("从 Feature 导入")
+    expect(board).not.toContain("从 Feature 导入")
+    data.workId = null
+    expect(renderToStaticMarkup(createElement(FeatureBotLinkButton, {
+      projectId: "p", slug: "unlinked", onOpenBoardTask: noOp
+    }))).toBe("")
   })
 
   it("F03 已关联的特性原位进入该项目的任务 Tab 并指定任务抽屉", () => {
     vi.stubGlobal("window", { api: { bots: client } })
     const button = renderToStaticMarkup(createElement(FeatureBotLinkButton, {
-      mode: "detail", projectId: "p", slug: "linked", onOpenBoardTask: noOp, onBindBot: noOp
+      projectId: "p", slug: "linked", onOpenBoardTask: noOp
     }))
     expect(button).toContain("查看看板任务")
     vi.unstubAllGlobals()
@@ -123,17 +88,31 @@ describe("M3 Feature 看板入口", () => {
     for (const text of ["已阻塞", "等你确认任务范围", "待项目确认", "前往处理", "在项目模式中打开"]) expect(drawer).toContain(text)
   })
 
-  it("F05 Feature 完成标记与看板待办及已完成任务的操作并存", () => {
+  it("待办和已完成特性卡都展示运行态，不提供悬停快捷启动", () => {
+    for (const boardStatus of ["todo", "done"] as const) {
+      const work = boardWork({ boardStatus, projectId: "p", featureSlug: "linked", featureSnapshot: {
+        projectId: "p", slug: "linked", updatedAt: 2, attentions: [], sessionRunning: true
+      } })
+      const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp, onQuickStart: noOp }))
+      expect(card).toContain("正在处理中…")
+      expect(card).not.toContain("开始")
+    }
+  })
+
+  it("F05 特性卡展示跟进要求，不提供手动改名和结单操作", () => {
     const featureSnapshot: BotWorkFeatureSnapshot = { projectId: "p", slug: "linked", stageName: "设计",
       featureStatus: "done", updatedAt: 2, attentions: [] }
-    for (const [boardStatus, action] of [["todo", "开始托管"], ["done", "重新打开"]] as const) {
+    for (const boardStatus of ["todo", "in_progress", "done"] as const) {
       const work = boardWork({ projectId: "p", featureSlug: "linked", boardStatus, featureSnapshot })
       const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp }))
       expect(card).toContain("设计 · 已完成")
       const drawer = renderToStaticMarkup(createElement(TaskDetailDrawer, {
         client, work, onChanged: noOp, onClose: noOp, onOpenWorkThread
       }))
-      expect(drawer).toContain(action)
+      expect(drawer).toContain("跟进要求")
+      expect(drawer).not.toMatch(/编辑标题|重新打开|标记完成|取消任务/)
+      if (boardStatus !== "done") expect(drawer).toContain("编辑")
+      if (boardStatus === "todo") expect(drawer).toContain("开始托管")
     }
   })
 })
