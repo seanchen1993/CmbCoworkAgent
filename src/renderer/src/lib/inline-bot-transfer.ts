@@ -6,13 +6,17 @@ import { expandedParts, inlineDisplay, type InlineDraft, type InlinePart } from 
 export function botLayoutFromInline(draft: InlineDraft, files: readonly FileAttachment[]) {
   const selected = new Map(files.map(file => [file.attachmentId, file.filename]))
   const paragraphs: JSONContent[] = [{ type: "paragraph", content: [] }]
+  let ordinal = 0
   for (const part of draft.parts) {
     const line = paragraphs[paragraphs.length - 1].content!
     if (part.type === "attachment") {
       const label = selected.get(part.attachmentId)
       if (!label) throw Error("附件仍在准备或已变化，请检查草稿后再关联。")
       selected.delete(part.attachmentId)
-      line.push({ type: "botAttachment", attrs: { attachmentId: part.attachmentId, label } })
+      line.push({
+        type: "botAttachment",
+        attrs: { attachmentId: part.attachmentId, label, ordinal: ++ordinal }
+      })
     } else if (part.type === "paste") line.push({ type: "pastedText", attrs: { text: part.text } })
     else part.text.split("\n").forEach((text, i) => {
       if (i) paragraphs.push({ type: "paragraph", content: [] })

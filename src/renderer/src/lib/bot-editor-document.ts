@@ -76,17 +76,26 @@ export function mentionEditorDraft(doc: JSONContent): { text: string; mentions: 
 }
 
 /** Renderer state contains local selection IDs only. IPC receives immutable Bot receipt IDs. */
-export function botEditorParts(doc: JSONContent): import("../../../shared/attachment-message-v2").AttachmentPartV2[] {
+export function botEditorParts(doc: JSONContent, boundaries?: number[]): import("../../../shared/attachment-message-v2").AttachmentPartV2[] {
+  let offset = 0
   const parts: import("../../../shared/attachment-message-v2").AttachmentPartV2[] = []
   const append = (text: string) => {
+    offset += text.length
     const last = parts.at(-1)
     if (last?.type === "text") last.text += text
     else if (text) parts.push({ type: "text", text })
   }
   const visit = (node: JSONContent) => {
-    if (node.type === "botAttachment") parts.push({ type: "attachment", attachmentId: String(node.attrs?.attachmentId) })
+    if (node.type === "botAttachment") {
+      boundaries?.push(offset)
+      parts.push({ type: "attachment", attachmentId: String(node.attrs?.attachmentId) })
+    }
     else if (node.type === "groupMention") append("@" + node.attrs?.label)
-    else if (node.type === "pastedText") append(String(node.attrs?.text ?? ""))
+    else if (node.type === "pastedText") {
+      boundaries?.push(offset)
+      append(String(node.attrs?.text ?? ""))
+      boundaries?.push(offset)
+    }
     else if (node.type === "hardBreak") append("\n")
     else if (node.type === "text") append(node.text ?? "")
     else node.content?.forEach(visit)

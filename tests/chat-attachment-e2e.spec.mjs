@@ -177,6 +177,7 @@ async function verifyAllAttachments(page, bytes) {
   assert.equal(highResolutionResult.rejected.success, false)
   assert.match(highResolutionResult.rejected.error, /1600 万像素/)
   console.log("HTML, DOCX, XLSX, PNG, workspace mentions, image validation and queue ownership passed through Electron IPC")
+  if (process.argv.includes("--busy")) return verifyImageSendPresentation(app, page, result.threadId, profile, bytes)
   await verifyBotAttachmentPreviews(page, bytes, docx)
   await verifyFeatureImageAttachments(page, profile, bytes, docx)
   await verifySentImageHistory(page, profile, bytes)
@@ -602,7 +603,14 @@ async function writeTypedBotFiles(root, folder, label) {
   return files
 }
 
-async function verifyTypedBotWorkspaceFiles(editor, requests, model, files, question) {
+async function verifyTypedBotWorkspaceFiles(
+  editor,
+  requests,
+  model,
+  files,
+  question,
+  filesOnly = false
+) {
   const start = requests.length
   // Keep the caret outside the @ token and submit without clicking a suggestion.
   const draft = [...files.map(file => "@" + file.path), question].join(" ")
@@ -614,8 +622,8 @@ async function verifyTypedBotWorkspaceFiles(editor, requests, model, files, ques
     if (!(await contents())) await new Promise(resolve => setTimeout(resolve, 100))
   }
   assert.equal(await contents(), draft)
-  // Bot names may contain spaces. Dismiss its mention suggestions without accepting any candidate.
-  await editor.press("Escape")
+  // Private chat names may contain spaces. Work has no such candidates and must allow Enter.
+  if (!filesOnly) await editor.press("Escape")
   await editor.press("Enter")
   const findTurn = () => requests.slice(start).filter(body => body.model === model)
     .map(body => JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content))
@@ -648,19 +656,38 @@ async function verifyTypedBotWorkspaceFiles(editor, requests, model, files, ques
   assert.ok(Math.abs(lengths[0] - lengths[1]) < 32, "Both equally large inputs must share the budget evenly")
 }
 
+function linkedWorkEditor(chat) {
+  return chat.locator('[data-bot-owner-composer] [role="textbox"][contenteditable="true"]')
+}
+
 async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const title = "A2 linked excerpt draft", botName = "A2 excerpt recipient"
   const text = "A2 saved excerpt without an original file.".padEnd(24_000, "x")
   const docName = "budget-mention.docx"
   await writeFile(join(workspacePath, docName), visualDocx([png]))
   const typedWork = await writeTypedBotFiles(workspacePath, "nested-work", "WORK_TYPED_1481")
-  const thread = await page.evaluate(async ({ title, botName, workspacePath }) => {
-    await window.api.bots.create({ name: botName, modelRef: "custom:attachment-text", instructions: "Read the existing excerpt",
-      color: "#168bea", memoryMode: "disabled" })
-    const thread = await window.api.threads.create({ title, workspacePath, model: "custom:attachment-text", agentMode: "normal" })
-    await window.api.workspace.set(thread.thread_id, workspacePath)
-    return thread.thread_id
-  }, { title, botName, workspacePath })
+  const thread = await page.evaluate(
+    async ({ title, botName, workspacePath }) => {
+      for (const name of [botName, "budget-mention peer"]) {
+        await window.api.bots.create({
+          name,
+          modelRef: "custom:attachment-text",
+          instructions: "Read the existing excerpt",
+          color: "#168bea",
+          memoryMode: "disabled"
+        })
+      }
+      const thread = await window.api.threads.create({
+        title,
+        workspacePath,
+        model: "custom:attachment-text",
+        agentMode: "normal"
+      })
+      await window.api.workspace.set(thread.thread_id, workspacePath)
+      return thread.thread_id
+    },
+    { title, botName, workspacePath }
+  )
   await page.reload({ waitUntil: "domcontentloaded" })
   await page.getByText(title, { exact: true }).first().click()
   const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
@@ -675,10 +702,20 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   await dialog.getByLabel("任务目标").fill("Read the excerpt.")
   await dialog.getByRole("button", { name: "关联此会话", exact: true }).click()
   await page.getByRole("button", { name: "获取控制权", exact: true }).click()
-  const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
+  const editor = linkedWorkEditor(chat)
+  const atoms = editor.locator("[data-bot-attachment]")
+  await atoms.waitFor()
+  await editor.press("Control+End")
   await dropDeliveryFiles(page, editor, [{ filename: "new.png", bytes: Array.from(png) }])
+  await atoms.nth(1).waitFor()
   await typeWithFiles(page, editor, " @budget-mention", true)
-  await chat.getByRole("option", { name: /budget-mention\.docx/ }).click()
+  const documentOption = chat.getByRole("option", { name: /budget-mention\.docx/ })
+  await documentOption.waitFor()
+  assert.equal(await chat.getByRole("option", { name: /budget-mention peer/ }).count(), 0)
+  await documentOption.click()
+  await atoms.nth(2).waitFor()
+  assert.deepEqual(await atoms.allTextContents(), ["[附件 1]", "[附件 2]", "[附件 3]"])
+  assert.doesNotMatch(await editor.innerText(), /@budget-mention/)
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 完全跳过独立图片，省略 1 张图",
     "附件 3 · budget-mention.docx — 完全跳过纯图文档，省略 1 张图"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
@@ -693,7 +730,14 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
   await chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "archived.txt" })
     .getByText(/端点已确认/).waitFor({ timeout: 90_000 })
-  await verifyTypedBotWorkspaceFiles(editor, requests, "attachment-text", typedWork, "Read the typed work references.")
+  await verifyTypedBotWorkspaceFiles(
+    editor,
+    requests,
+    "attachment-text",
+    typedWork,
+    "Read the typed work references.",
+    true
+  )
   console.log("Linked work: the full excerpt, selected workspace document and exact typed workspace file reached HTTP")
 }
 
@@ -1643,7 +1687,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await openQuestionImage(1, message, filename)
 
   await page.getByRole("button", { name: "获取控制权", exact: true }).click()
-  const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
+  const editor = linkedWorkEditor(chat)
   const workFilename = "linked-work-figure.png"
   const workQuestion = "Inspect the linked work figure."
   await submitImage(page, chat.getByRole("button", { name: "添加文件", exact: true }),
@@ -1986,6 +2030,39 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await sending.waitFor({ state: "hidden" })
   assert.equal(await queue.count(), 0, "an acknowledged image is only shown in the transcript")
   await chat.getByRole("button", { name: "停止生成" }).waitFor()
+  await dropFile("busy.txt", Buffer.from("UNIQUE_BUSY_FILE"))
+  await typeWithFiles(page, composer, "Park one document")
+  const pendingDraft = await composer.inputValue()
+  await page.evaluate(threadId => {
+    const original = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "cmbcowork:message-queue:" + threadId && value.includes("UNIQUE_BUSY_FILE")) {
+        Storage.prototype.setItem = original
+        window.busyWriteFailed = true
+        throw new Error("Synthetic quota failure")
+      }
+      return original.call(this, key, value)
+    }
+  }, threadId)
+  await composer.press("Enter")
+  await page.waitForFunction(() => window.busyWriteFailed)
+  assert.equal(await composer.inputValue(), pendingDraft)
+  assert.equal(await queue.count(), 0)
+  await composer.press("Enter")
+  await queue.getByText(/Park one document/).waitFor()
+  assert.equal(await composer.inputValue(), "")
+  assert.equal(await queue.getByRole("button", { name: "引导", exact: true }).count(), 0)
+  await composer.fill("Independent next draft")
+  const parked = await page.evaluate(id => JSON.parse(localStorage.getItem("cmbcowork:message-queue:" + id)), threadId)
+  // The active image remains in the durable outbox until its run settles.
+  const waiting = parked.filter(entry => entry.id !== accepted.id)
+  assert.equal(waiting.length, 1)
+  assert.equal(waiting[0].attachmentInputs.files[0].content, "UNIQUE_BUSY_FILE")
+  await queue.getByRole("button", { name: "删除", exact: true }).click()
+  await queue.waitFor({ state: "hidden" })
+  assert.equal(await composer.inputValue(), "Independent next draft")
+  await composer.fill("")
+  console.log("Busy TXT draft survived quota failure, was consumed once and left the next edit independent")
   await sendImage("wait-behind-turn.png", "Remove this waiting image")
   await queue.getByText(/Remove this waiting image/).waitFor()
   await queue.getByRole("button", { name: "删除", exact: true }).click()

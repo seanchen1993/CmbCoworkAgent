@@ -27,7 +27,8 @@ import {
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "./bot-conversation-draft"
-import { botThreadDraftKey } from "./bot-draft-storage"
+import { botThreadDraftKey, FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
+import { ComposerFileJobs, holdsFileJob, matchesDraftJob } from "./composer-file-jobs"
 import { imageComposerSource } from "./image-outbox"
 import { parseFileBytes } from "../../../main/file-parser"
 import { findEnabledSkillSelection } from "./skill-ids"
@@ -282,6 +283,112 @@ describe("drafts that remain with an unlinked native thread", () => {
 
   const linkRequest = { id: "natural-link", action: "link" as const, threadId: ref.threadId,
     incarnation: ref.incarnation }
+
+  it.each([true, false])("recovers a detached mixed draft against the ordinary receipt (accepted=%s)", async accepted => {
+    const { inlineDisplay } = await import("./inline-composer")
+    const workspacePath = "/work"
+    const scoped = { ...row, metadata: { ...row.metadata, workspacePath } }
+    const original = fixture()
+    original.publish(payload)
+    preserveLinkComposerDraft(original.context, ref, workspacePath)
+    const open = () => {
+      const ordinary = fixture()
+      ordinary.publish({ workspacePath })
+      const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, scoped,
+        error => expect(error).toBeNull(), vi.fn())!
+      return { ...ordinary, close }
+    }
+    const first = open()
+    const image = { filename: "图.png", width: 2, height: 2, draftWorkspace: workspacePath, id: crypto.randomUUID() }
+    const id = crypto.randomUUID()
+    const direct = { ...file, filename: image.filename, filePath: "", content: "", mimeType: "image/webp", image,
+      draftJobId: id, draftJobAttempt: 2, attachmentId: id }
+    const report = { ...file, filename: "report.docx", sourceSeal: "proof", embeddedImageCount: 1,
+      embeddedImages: [{ ...image, id: crypto.randomUUID() }], attachmentId: crypto.randomUUID(),
+      figureAnchors: [{ index: 0, start: 0, end: 3 }] }
+    const inline = { version: 2 as const, parts: [{ type: "text" as const, text: payload.draftInput },
+      { type: "attachment" as const, attachmentId: report.attachmentId },
+      { type: "attachment" as const, attachmentId: id }], start: 0, end: 1 }
+    first.actions.setDraftInput(inlineDisplay(inline.parts), undefined, [attachment, report, direct], inline)
+    expect(() => preserveLinkComposerDraft(first.context, ref, workspacePath)).toThrow("包含图片")
+    first.close()
+    const cold = fixture()
+    const previous = values.get(botThreadDraftKey(ref.threadId))
+    const wrong = vi.fn()
+    expect(bindDetachedBotThreadDraft(cold.context, ref.threadId, row, wrong, vi.fn())).toBeUndefined()
+    expect(wrong).toHaveBeenCalledWith(expect.stringContaining("其他工作区"))
+    expect(cold.state().draftAttachments).toEqual([])
+    expect(() => preserveLinkComposerDraft(cold.context, ref, "/other")).toThrow("其他工作区")
+    expect(() => preserveLinkComposerDraft(cold.context, ref, workspacePath)).toThrow("包含图片")
+    expect(values.get(botThreadDraftKey(ref.threadId))).toBe(previous)
+
+    const scope = { kind: "thread" as const, threadId: ref.threadId, workspacePath }
+    const key = JSON.stringify(["default", ref.threadId, workspacePath, scope, ref.incarnation])
+    const ticket = { attachmentId: id, attempt: 2, token: "cold-ack" }
+    values.set(FILE_JOB_DRAFT_PREFIX + key, JSON.stringify([{ id, attempt: 2, filename: image.filename,
+      state: "saving", receiptScope: scope, receiptToken: ticket.token }]))
+    const lookup = vi.fn(async () => accepted ? [id] : [])
+    const cancel = vi.fn(async () => undefined)
+    vi.stubGlobal("window", { api: { file: { acceptedJobIds: lookup, cancelJob: cancel } } })
+    const reopened = open()
+    expect(reopened.state()).toMatchObject({ draftAttachments: [attachment, report, direct], draftInline: inline,
+      draftBotReplyTo: quote, draftMentionedWorkspaceFiles: [workspaceFile] })
+    const jobs = new ComposerFileJobs(key)
+    jobs.configure({ key, scope, holds: proof => holdsFileJob(reopened.state().draftAttachments, proof),
+      budget: () => ({ bytes: 0, count: 0, images: 0, chars: 0 }), publish: vi.fn(),
+      retract: (job, attempt) => reopened.actions.setDraftAttachments(reopened.state().draftAttachments
+        .filter(item => !matchesDraftJob(item, job, attempt))) })
+    await jobs.recoverHandoffs()
+    expect(lookup).toHaveBeenCalledWith(scope, [ticket])
+    expect(jobs.snapshot()[0].state).toBe(accepted ? "ready" : "failed")
+    expect(cancel).toHaveBeenCalledTimes(accepted ? 0 : 1)
+    jobs.dispose()
+    reopened.close()
+    const after = open()
+    expect(after.state().draftAttachments).toEqual(accepted ? [attachment, report, direct] : [attachment, report])
+    after.actions.setDraftInput(payload.draftInput, undefined, [attachment])
+    after.close()
+    const last = open()
+    expect(last.state()).toMatchObject(payload)
+    last.close()
+  })
+
+  it("propagates detached save failures synchronously and rolls back ordinary text ownership on relink", () => {
+    const original = fixture()
+    original.publish(payload)
+    preserveLinkComposerDraft(original.context, ref)
+    const ordinary = fixture()
+    const saveError = vi.fn()
+    const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, row, saveError, vi.fn())!
+    const textFile = { ...file, attachmentId: crypto.randomUUID(), draftJobId: crypto.randomUUID(), draftJobAttempt: 1 }
+    vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })
+    ordinary.actions.setDraftAttachments([attachment, textFile])
+    expect(saveError).toHaveBeenLastCalledWith(expect.stringContaining("暂未保存"))
+    ordinary.actions.setDraftAttachments([attachment])
+    expect(saveError).toHaveBeenLastCalledWith(null)
+    ordinary.actions.setDraftAttachments([attachment, textFile])
+    close()
+    const key = botThreadDraftKey(ref.threadId)
+    const before = values.get(key)
+    const scope = { kind: "thread", threadId: ref.threadId, workspacePath: null }
+    const jobs = FILE_JOB_DRAFT_PREFIX + JSON.stringify(["default", ref.threadId, null, scope, ref.incarnation])
+    values.set(jobs, JSON.stringify([{ id: textFile.draftJobId, filename: file.filename,
+      attempt: 1, state: "saving", receiptToken: "pending" }]))
+    expect(() => preserveLinkComposerDraft(fixture().context, ref, null)).toThrow("未确认的附件")
+    expect(values.get(key)).toBe(before)
+    values.delete(jobs)
+    const rollback = preserveLinkComposerDraft(fixture().context, ref, null)
+    expect(JSON.parse(values.get(key)!).draft.attachments[1].originalUnavailable).toBe(true)
+    rollback?.()
+    expect(values.get(key)).toBe(before)
+    preserveLinkComposerDraft(fixture().context, ref, null)
+    const linked = fixture()
+    const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "new-work", ref)
+    expect(linked.state().draftAttachments).toEqual([attachment, { ...textFile, originalUnavailable: true }])
+    stop()
+  })
+
   it("transfers only genuine anchors through link and cold detach and keeps typed labels literal", async () => {
     const { inlineDisplay } = await import("./inline-composer")
     const { loadBotEditorLayout } = await import("./bot-editor-layout")

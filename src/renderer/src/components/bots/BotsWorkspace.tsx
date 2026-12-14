@@ -83,7 +83,7 @@ import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
-import { botSubmissionParts, clearBotEditorLayout, transferBotEditorLayout } from "@/lib/bot-editor-layout"
+import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout, transferBotEditorLayout } from "@/lib/bot-editor-layout"
 import { BotStorefrontIcon } from "./BotStorefrontIcon"
 import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../shared/bots/contracts"
 import type {
@@ -1403,7 +1403,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
           const delivery = parts || attachments.some(attachmentVisualCount)
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
-                botId: bot.id, inputIds: attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
+                botId: bot.id, inputIds: botPreflightFiles(attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
                 userText: text.trim(), allowTextOnly
               }), confirmTextDelivery) : undefined
           if (attempt !== newChatAttempt.current || text !== newChatDraftRef.current || selectedFiles !== newChatFilesRef.current) return

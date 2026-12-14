@@ -72,6 +72,16 @@ export function loadBotEditorLayout(key: string | undefined, text: string, menti
   return undefined
 }
 
+/** Order the preflight copy only. Snapshot and excerpt identities stay in selection order. */
+export function botPreflightFiles(files: FileAttachment[], parts?: readonly AttachmentPartV2[]) {
+  if (!parts) return files
+  const rank = new Map(parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : [])
+    .map((id, index) => [id, index]))
+  return files.map((file, index) => ({
+    file, at: rank.get(file.botInputId ?? "excerpt-" + (index + 1)) ?? rank.size
+  })).sort((a, b) => a.at - b.at).map(item => item.file)
+}
+
 export function botAttachmentLabels(files: readonly FileAttachment[]) {
   return Object.fromEntries(files.map((f, i) => [f.botInputId ?? "excerpt-" + (i + 1), f.filename]))
 }
@@ -115,6 +125,10 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
     ;(paragraph.content ??= []).push(...(added[0]?.content ?? []))
     paragraphs.push(...added.slice(1))
   }
+  // A newly mounted editor displays the transferred document before its first transaction.
+  anchors(paragraphs).forEach((node, index) => {
+    node.attrs = { ...node.attrs, ordinal: index + 1 }
+  })
   const parts = botEditorParts(prior)
   if (parts.map(p => p.type === "text" ? p.text : "").join("") !== finalText)
     throw new Error("草稿位置已变化，请重新选择目标。")

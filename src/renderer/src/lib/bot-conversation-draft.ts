@@ -6,6 +6,8 @@ import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { isBotMessageReply } from "../../../shared/bots/message-reply"
 import { attachmentImages, type FileAttachment, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
 import type { useThreadContext } from "./thread-context"
+import type { FileJobScope } from "../../../shared/file-jobs"
+import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { isThreadRetired } from "./store"
 import type { Thread } from "../types"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
@@ -69,6 +71,8 @@ const schema = draftFields.superRefine((draft, ctx) => {
 })
 const threadSchema = z.object({
   incarnation: z.object({ token: z.string().min(1).nullable(), legacyCreatedAt: z.number().int() }),
+  // A detached draft with local file ownership must go through preserveLinkComposerDraft.
+  ordinaryWorkspace: z.never().optional(),
   draft: schema
 })
 
@@ -82,12 +86,21 @@ const ordinaryImageFile = z.object({
   filename: z.string().min(1).max(512), filePath: z.literal(""), content: z.literal(""),
   mimeType: z.literal("image/webp"), size: z.number().int().nonnegative(), truncated: z.literal(false)
 })
-const ordinaryImageDraft = draftFields.extend({
-
+const ordinaryImageDraft = schema.safeExtend({
   attachments: z.array(z.union([ordinaryImageFile, botDraftContentSchema.shape.attachments.element
     .safeExtend({ sourceSeal: z.string().max(256).optional(), embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
+const detachedThreadSchema = threadSchema.extend({
+  ordinaryWorkspace: z.string().max(32_768).optional(),
+  draft: ordinaryImageDraft
+})
+
+function inDraftWorkspace(file: FileAttachment, root: string) {
+  const origin = (file as FileAttachment & { draftJobWorkspace?: string }).draftJobWorkspace
+  return (!origin || normalizeGitWorkspacePathKey(origin) === root) &&
+    attachmentImages(file).every(image => image.draftWorkspace === root)
+}
 
 /** Restore the file composer for this incarnation and workspace, including unready jobs. */
 export function bindOrdinaryImageDraft(context: DraftContext,
@@ -101,11 +114,7 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   const key = ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([id, incarnation, root])
   let saved = false
   const state = context.getThreadState(id)
-  const inWorkspace = (file: FileAttachment) => {
-    const origin = (file as FileAttachment & { draftJobWorkspace?: string }).draftJobWorkspace
-    return (!origin || normalizeGitWorkspacePathKey(origin) === root) &&
-      attachmentImages(file).every(image => image.draftWorkspace === root)
-  }
+  const inWorkspace = (file: FileAttachment) => inDraftWorkspace(file, root)
   if (state.draftAttachments.some(file => !inWorkspace(file)))
     context.getThreadActions(id).setDraftAttachments(state.draftAttachments.filter(inWorkspace))
   const restore = () => {
@@ -244,23 +253,38 @@ function writeThreadComposerDraft(ref: BotOrdinaryThreadRef, draft: z.infer<type
   if (error) throw new Error(error)
 }
 
+export function chatFileJobDraftKey(surface: string, threadId: string, workspacePath: string | null | undefined,
+  scope: FileJobScope | null, incarnation: BotOrdinaryThreadRef["incarnation"] | null) {
+  return JSON.stringify([surface, threadId, workspacePath, scope, incarnation])
+}
+
 /** Save the existing composer before acknowledging a link, even when its chat is unmounted. */
 export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinaryThreadRef,
   workspace?: string | null): (() => void) | undefined {
   const current = composerDraft(context, ref.threadId)
-  const ordinaryKey = ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([ref.threadId, threadIncarnationKey(ref.incarnation),
-    normalizeGitWorkspacePathKey(workspace ?? "")])
-  const cold = current.empty && workspace !== undefined ? loadBotDraftRecord(ordinaryKey, ordinaryImageDraft) : undefined
-  if (cold?.error) throw Error(cold.error)
-  if (current.empty && !cold?.draft) return
-  const draft = cold?.draft ? { ...cold.draft, attachments: cold.draft.attachments as FileAttachment[] } : current.draft
-  if (draft.attachments.some(file => attachmentImages(file).length))
-    throw new Error("普通聊天草稿包含图片，请先发送或移除，再关联 Bot。")
+  const scope = { kind: "thread" as const, threadId: ref.threadId, workspacePath: workspace ?? null }
+  const { token, legacyCreatedAt } = ref.incarnation
+  if (["default", "harness-project", "harness-feature-session"].some(surface =>
+    hasPendingComposerFileJobs(chatFileJobDraftKey(surface, ref.threadId, workspace, scope, { token, legacyCreatedAt }))))
+    throw new Error("普通聊天仍有未确认的附件，请先处理或移除，再关联 Bot。")
+  const root = normalizeGitWorkspacePathKey(workspace ?? "")
   const key = botThreadDraftKey(ref.threadId)
-  const previous = loadBotDraftRecord(key, threadSchema)
+  const previous = loadBotDraftRecord(key, detachedThreadSchema)
   if (previous.error) throw new Error(previous.error)
   if (previous.draft && !sameIncarnation(previous.draft.incarnation, ref.incarnation))
     throw new Error("本机草稿属于其他会话身份，未改变原记录。")
+  if (previous.draft?.ordinaryWorkspace !== undefined && previous.draft.ordinaryWorkspace !== root)
+    throw new Error("原草稿的附件属于其他工作区，请先返回原工作区处理。")
+  const ordinaryKey = ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([ref.threadId, threadIncarnationKey(ref.incarnation), root])
+  const cold = current.empty && !previous.draft && workspace !== undefined
+    ? loadBotDraftRecord(ordinaryKey, ordinaryImageDraft) : undefined
+  if (cold?.error) throw Error(cold.error)
+  const saved = previous.draft?.draft ?? cold?.draft
+  if (current.empty && !saved) return
+  const draft = current.empty && saved ? { ...saved, attachments: saved.attachments as FileAttachment[] } : current.draft
+  if (draft.attachments.some(file => attachmentImages(file).length))
+    throw new Error("普通聊天草稿包含图片，请先发送或移除，再关联 Bot。")
+  if (draft.inline) botLayoutFromInline(draft.inline, draft.attachments)
   const storage = globalThis.localStorage
   const original = storage.getItem(key)
   const attachments = draft.attachments.some(file => !file.botInputId && !file.originalUnavailable)
@@ -399,6 +423,7 @@ function bindDraft(
   const restoreError = restore()
   let {
     draftInput: previousText,
+    draftInline: previousInline,
     draftAttachments: previousAttachments,
     draftMentionedWorkspaceFiles: previousWorkspaceFiles,
     draftBotReplyTo: previousReply,
@@ -413,6 +438,7 @@ function bindDraft(
     const current = context.getThreadState(threadId)
     if (
       current.draftInput === previousText &&
+      current.draftInline === previousInline &&
       current.draftAttachments === previousAttachments &&
       current.draftMentionedWorkspaceFiles === previousWorkspaceFiles &&
       current.draftBotReplyTo === previousReply &&
@@ -422,6 +448,7 @@ function bindDraft(
     )
       return
     previousText = current.draftInput
+    previousInline = current.draftInline
     previousAttachments = current.draftAttachments
     previousWorkspaceFiles = current.draftMentionedWorkspaceFiles
     previousReply = current.draftBotReplyTo
@@ -433,13 +460,13 @@ function bindDraft(
 }
 
 function bindThreadDraft(context: DraftContext, ref: BotOrdinaryThreadRef,
-  onError: (error: string | null) => void, onConsumed?: () => void
+  onError: (error: string | null) => void, detached?: { root: string; onConsumed: () => void }
 ) {
   const key = botThreadDraftKey(ref.threadId)
   let consumed = false
   return bindDraft(context, ref.threadId, () => {
     const error = restoreDraft(context, ref.threadId, () => {
-      const stored = loadBotDraftRecord(key, threadSchema)
+      const stored = detached ? loadBotDraftRecord(key, detachedThreadSchema) : loadBotDraftRecord(key, threadSchema)
       if (stored.error) return { error: stored.error }
       return { draft: stored.draft && sameIncarnation(stored.draft.incarnation, ref.incarnation)
         ? stored.draft.draft : undefined }
@@ -449,12 +476,12 @@ function bindThreadDraft(context: DraftContext, ref: BotOrdinaryThreadRef,
     const editorKey = "private:" + ref.threadId
     const actions = context.getThreadActions(ref.threadId)
     try {
-      if (!onConsumed && state.draftInline && inlineDisplay(state.draftInline.parts) === state.draftInput) {
+      if (!detached && state.draftInline && inlineDisplay(state.draftInline.parts) === state.draftInput) {
         const layout = botLayoutFromInline(state.draftInline, state.draftAttachments)
         const writeError = saveBotEditorLayout(editorKey, layout)
         if (writeError) return writeError
         actions.setDraftInput(layout.text)
-      } else if (onConsumed && !state.draftInline && !state.draftBotMentions?.length) {
+      } else if (detached && !state.draftInline && !state.draftBotMentions?.length) {
         const layout = loadBotEditorLayout(editorKey, state.draftInput)
         if (layout) {
           const inline = inlineFromBotLayout(layout.doc, state.draftInput, state.draftAttachments)
@@ -466,10 +493,17 @@ function bindThreadDraft(context: DraftContext, ref: BotOrdinaryThreadRef,
   }, () => {
     if (consumed || isThreadRetired(ref.threadId)) return null
     const { draft, empty } = composerDraft(context, ref.threadId)
-    const error = saveBotDraftRecord(key, { incarnation: ref.incarnation, draft }, threadSchema, empty)
-    if (!error && empty && onConsumed) {
+    const ordinary = detached && draft.attachments.some(file => attachmentImages(file).length ||
+      (!file.botInputId && !file.originalUnavailable))
+    if (ordinary && draft.attachments.some(file => !file.botInputId && !inDraftWorkspace(file, detached.root)))
+      return "原草稿的附件属于其他工作区，请先返回原工作区处理。"
+    const record = { incarnation: ref.incarnation, draft }
+    const error = ordinary
+      ? saveBotDraftRecord<unknown>(key, { ...record, ordinaryWorkspace: detached.root }, detachedThreadSchema, empty)
+      : saveBotDraftRecord<z.infer<typeof threadSchema>>(key, record, threadSchema, empty)
+    if (!error && empty && detached) {
       consumed = true
-      onConsumed()
+      detached.onConsumed()
     }
     return error
   }, onError)
@@ -489,13 +523,19 @@ export function bindDetachedBotThreadDraft(
       row.metadata?.botLocalConversation === true ||
       isThreadRetired(threadId)) return
   const incarnation = threadDraftIncarnation(row)
-  const stored = loadBotDraftRecord(botThreadDraftKey(threadId), threadSchema)
+  const stored = loadBotDraftRecord(botThreadDraftKey(threadId), detachedThreadSchema)
   if (stored.error) {
     onError(stored.error)
     return
   }
   if (!stored.draft || !sameIncarnation(stored.draft.incarnation, incarnation)) return
-  return bindThreadDraft(context, { kind: "local_thread", threadId, incarnation }, onError, onConsumed)
+  const root = normalizeGitWorkspacePathKey(typeof row.metadata?.workspacePath === "string" ? row.metadata.workspacePath : "")
+  if ((stored.draft.ordinaryWorkspace !== undefined && stored.draft.ordinaryWorkspace !== root) ||
+      stored.draft.draft.attachments.some(file => !("botInputId" in file && file.botInputId) && !inDraftWorkspace(file, root))) {
+    onError("原草稿的附件属于其他工作区，请先返回原工作区处理。")
+    return
+  }
+  return bindThreadDraft(context, { kind: "local_thread", threadId, incarnation }, onError, { root, onConsumed })
 }
 
 let lastPruned = ""

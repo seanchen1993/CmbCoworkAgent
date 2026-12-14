@@ -485,9 +485,6 @@ export function BotConversation({
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       allowedSkillNames: bot.allowedSkillNames,
-      ...(work?.source && work.source.transport !== "im"
-        ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
-        : {}),
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
       ...(work && !work.source ? {
         composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
@@ -501,6 +498,7 @@ export function BotConversation({
         userOwnsComposer,
         controlColor: botWorkControlColor(bot.color)
       } : {}),
+      // Both work entrances share the attachment editor. Simulated channels stay text-only.
       ...(!work
         ? {
             mentionOptions: {
@@ -514,7 +512,9 @@ export function BotConversation({
               groups: mentionGroups
             }
           }
-        : {}),
+        : work.source && work.source.transport !== "im"
+          ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
+          : { mentionOptions: { filesOnly: true, bots: [], groups: [] } }),
       submit,
       submitDraft,
       preflightAttachments,

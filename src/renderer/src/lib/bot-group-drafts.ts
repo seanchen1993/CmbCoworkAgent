@@ -1,7 +1,7 @@
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
-import { botSubmissionParts, clearBotEditorLayout } from "./bot-editor-layout"
+import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout } from "./bot-editor-layout"
 import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
@@ -242,7 +242,8 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
       try {
         const userText = draft.text.trim()
         const check = (allowTextOnly: boolean) => client.preflightAttachments({
-          groupId: group.id, inputIds: inputImageIds, userText, targetBotIds, mentions: sentMentions, allowTextOnly
+          groupId: group.id, inputIds: botPreflightFiles(draft.attachments, parts).flatMap(f => f.botInputId ? [f.botInputId] : []),
+          userText, targetBotIds, mentions: sentMentions, allowTextOnly
         })
         const outcome = await authorizeAttachmentDelivery(check, recipients =>
           useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), recipients => {

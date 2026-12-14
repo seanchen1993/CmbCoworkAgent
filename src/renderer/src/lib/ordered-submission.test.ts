@@ -6,9 +6,10 @@ import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { parseBotAttachmentPreflight, parseSendBotMessage } from "../../../shared/bots/validation"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { validateOrdinaryAttachmentInputs } from "../../../shared/ordinary-attachment-delivery"
-import { resolveAtFileAttachments, workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
+import { resolveAtFileAttachments, splitWorkspaceTokens, workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
+import { botEditorParts } from "./bot-editor-document"
 import { attachmentUserText } from "./attachment-preflight"
-import { botSubmissionParts, projectBotMentions } from "./bot-editor-layout"
+import { botPreflightFiles, botSubmissionParts, projectBotMentions } from "./bot-editor-layout"
 import { replaceSubmissionText, resolveSubmissionParts } from "./ordered-submission"
 import { getQueuedBotMessageInput, getQueuedBotWorkCreationInput } from "./queued-message-content"
 
@@ -28,6 +29,29 @@ const workspace = { workspacePath: "/work", workspaceFiles, mentionedFiles: [], 
   maxTotalChars: 24000, readWorkspaceFile: read }
 
 describe("ordered submission", () => {
+  it.each(["botAttachment", "pastedText"])("never joins a workspace path across %s", async type => {
+    const boundaries: number[] = []
+    const parts = botEditorParts({ type: "doc", content: [{ type: "paragraph", content: [
+      { type: "text", text: "ask @a" }, { type, attrs: { attachmentId: "mine", text: ".txt" } },
+      { type: "text", text: type === "botAttachment" ? ".txt please" : " please" }
+    ] }] }, boundaries)
+    const rawMessage = parts.map(p => p.type === "text" ? p.text : "").join("")
+    expect(rawMessage).toBe("ask @a.txt please")
+    const protectedRanges = splitWorkspaceTokens(rawMessage, boundaries)
+    expect(protectedRanges).toEqual([{ start: 4, end: 10 }])
+    expect(workspaceMentionDraftView(rawMessage, protectedRanges, [], "/work", workspaceFiles, []).paths).toEqual([])
+    const resolved = await resolveAtFileAttachments({ ...workspace, rawMessage, protectedRanges, attachments: [] })
+    expect(resolved).toMatchObject({ textEdits: [], attachments: [], cleanedMessage: rawMessage })
+  })
+
+  it("orders same-name Bot preflight summaries without reassigning excerpt or receipt identities", () => {
+    const files: FileAttachment[] = [{ ...file("a", "a"), botInputId: "one" }, { ...file("b", "b"), originalUnavailable: true },
+      { ...file("c", "c"), botInputId: "two" }]
+    const parts = ["two", "one", "excerpt-2"].map(attachmentId => ({ type: "attachment" as const, attachmentId }))
+    expect(botPreflightFiles(files, parts).map(f => f.attachmentId)).toEqual(["c", "a", "b"])
+    expect(botPreflightFiles(files).map(f => f.attachmentId)).toEqual(["a", "b", "c"])
+  })
+
   it("binds a resolved mention at its edited position using the full path", async () => {
     const text = "左 @b/notes.txt 右"
     const resolved = await resolveAtFileAttachments({ ...workspace, rawMessage: text, attachments: [

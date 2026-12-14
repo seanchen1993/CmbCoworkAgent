@@ -1,4 +1,6 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
+import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
+import { attachmentV2WriteEnabled } from "@/lib/attachment-write-rollout"
 import { FileJobChip } from "@/components/chat/FileJobChip"
 import { draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
@@ -1211,9 +1213,11 @@ function GroupComposer({
     [bot.id, bot.modelRef, bot.archived, bot.deleting]))
   const leading = draft.text.length - draft.text.trimStart().length
   const recipientError = mentioned.error
+  const parts = attachmentV2WriteEnabled("bot-group")
+    ? botSubmissionParts(draftKey, draft.text, draft.attachments) : undefined
   const requestKey = JSON.stringify({ memberPolicy, catalogPolicy, request: {
     groupId: group.id, userText: draft.text.trim(),
-    inputIds: draft.attachments.flatMap(file => file.botInputId ? [file.botInputId] : []),
+    inputIds: botPreflightFiles(draft.attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
     targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
   const check = useGroupDeliveryCheck(client, requestKey, recipientError)
   return (

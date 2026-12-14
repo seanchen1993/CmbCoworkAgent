@@ -161,6 +161,13 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
       if (!ticket) await delay(100)
     }
     assert.ok(ticket, "the original IPC handler committed before the renderer switched threads")
+    const pendingValue = await editor.inputValue()
+    assert.ok(pendingValue.includes("[附件 1]"))
+    await editor.selectText()
+    await dispatchFiles(page, editor, [["blocked.txt", [65], "text/plain"]], "BLOCKED_REPLACEMENT")
+    await page.waitForFunction(() => document.body.innerText.includes("附件正在保存到草稿"))
+    assert.equal(await editor.inputValue(), pendingValue)
+    assert.equal(await chat.getByText("blocked.txt", { exact: true }).count(), 0)
     const scope = { kind: "thread", threadId: thread, workspacePath }
     assert.deepEqual(await page.evaluate(({ scope, ticket }) => window.api.file.acceptedJobIds(scope, [ticket]),
       { scope, ticket }), [ticket.attachmentId])

@@ -43,6 +43,13 @@ function fixture() {
   return { jobs, api, budget, files: () => files }
 }
 function upload(name: string) { return { kind: "file" as const, file: new File(["x"], name) } }
+
+it("does not start a file job if the editor rejects replacement of a saving atom", async () => {
+  const { jobs, api } = fixture()
+  expect(await jobs.add([upload("new.txt")], undefined, () => false)).toEqual([])
+  expect(jobs.snapshot()).toEqual([])
+  expect(api.reserveJobs).not.toHaveBeenCalled()
+})
 beforeEach(() => {
   const saved = new Map<string, string>()
   vi.stubGlobal("localStorage", { getItem: (key: string) => saved.get(key) ?? null,

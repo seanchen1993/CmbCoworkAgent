@@ -46,7 +46,7 @@ import { loadBotEditorLayout, observeBotLayoutReset, saveBotEditorLayout } from 
 import type { FileAttachment } from "../../../../shared/file-attachment"
 
 export interface BotGroupInputControl {
-  insertAttachments?(ids: string[]): void
+  insertAttachments?(ids: string[], range?: { start: number; end: number }): void
   removeAttachment?(id: string): boolean
   focus(): void
   readonly selectionStart: number
@@ -102,7 +102,8 @@ interface PrivateInputOptions {
   groups: readonly (Pick<BotGroupTarget, "id" | "name"> & Partial<BotGroupTarget>)[]
   disabled: boolean
   files: readonly AtFileSuggestion[]
-  onSelectFile(file: AtFileSuggestion): void
+  filesOnly?: boolean
+  onSelectFile(file: AtFileSuggestion, range: { start: number; end: number }): void
   onKeyDown(event: KeyboardEvent): void
   onCaret(offset: number): void
   className?: string
@@ -257,9 +258,14 @@ function BotMentionInput<M extends Mention>({
       current.current.onEdit(edited)
     }
   })
-  const query = focused && !composing ? groupMentionQuery(text, caret, mentions) : null
+  const candidateQuery = focused && !composing ? groupMentionQuery(text, caret, mentions) : null
+  // Attachments have zero plain-text width. A picker may only replace contiguous
+  // text immediately before the caret, never an intervening file or collapsed paste.
+  const before = editor?.state.selection.$from.nodeBefore
+  const query = candidateQuery && before?.isText &&
+    before.text?.endsWith(text.slice(candidateQuery.start, candidateQuery.end)) ? candidateQuery : null
   const queryKey = query ? `${query.start}:${query.end}:${query.query}` : null
-  const open = query !== null && queryKey !== dismissed
+  const open = query !== null && queryKey !== dismissed && (!privateChat?.filesOnly || !!privateChat.files.length)
   type Candidate = { key: string; id: string | null; name: string; bot?: BotDefinition; groupId?: string; file?: AtFileSuggestion; source?: "app" | "zhaohu"; description?: string; available?: boolean }
   const identities: Candidate[] = [
     ...(!privateChat ? [{ key: "all", id: null, name: "所有人" }] : []),
@@ -277,7 +283,11 @@ function BotMentionInput<M extends Mention>({
     Boolean(query && text.length - (query.end - query.start) + name.length + 2 <= 30_000)
   const choose = (candidate: (typeof candidates)[number]) => {
     if (!editor || !query || privateChat?.disabled || candidate.available === false) return
-    if (candidate.file) { privateChat?.onSelectFile(candidate.file); return }
+    if (candidate.file) {
+      const end = editor.state.selection.from
+      privateChat?.onSelectFile(candidate.file, { start: end - (query.end - query.start), end })
+      return
+    }
     if (!canChoose(candidate.name)) return
     // Active queries contain only text: their plain length is also their PM length.
     const end = editor.state.selection.from
@@ -349,15 +359,18 @@ function BotMentionInput<M extends Mention>({
         })
         return pos !== undefined && editor.commands.deleteRange({ from: pos, to: pos + 1 })
       },
-      insertAttachments: (ids: string[]) => {
+      insertAttachments: (ids: string[], range?: { start: number; end: number }) => {
         if (editor.isDestroyed) return
         const missing = new Set(ids)
         editor.state.doc.descendants(node => {
           if (node.type.name === "botAttachment") missing.delete(String(node.attrs.attachmentId))
         })
-        if (missing.size) editor.commands.insertContent([...missing].map(attachmentId => ({
+        if (!missing.size) return
+        const atoms = [...missing].map(attachmentId => ({
           type: "botAttachment", attrs: { attachmentId, label: "附件" }
-        })))
+        }))
+        if (range) editor.chain().focus().insertContentAt({ from: range.start, to: range.end }, atoms).run()
+        else editor.commands.insertContent(atoms)
       },
       focus: () => {
         if (!editor.isDestroyed) editor.commands.focus()

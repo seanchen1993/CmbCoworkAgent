@@ -40,4 +40,18 @@ describe("new Bot chat draft transfer", () => {
       { type: "text", text: "保留原文" }, { type: "attachment", attachmentId: "receipt" }
     ])
   })
+
+  it("renumbers merged attachments before the destination's first edit", () => {
+    const first = { ...file, attachmentId: "first" }
+    const text = "已有\n\n新增"
+    transferBotEditorLayout("new", "group", "新增", "已有", text, [file], [first])
+    const doc = loadBotEditorLayout("group", text)!.doc
+    const anchors = doc
+      .content!.flatMap((p) => p.content ?? [])
+      .filter((node) => node.type === "botAttachment")
+    expect(anchors.map((node) => [node.attrs?.attachmentId, node.attrs?.ordinal])).toEqual([
+      ["first", 1],
+      ["picked", 2]
+    ])
+  })
 })

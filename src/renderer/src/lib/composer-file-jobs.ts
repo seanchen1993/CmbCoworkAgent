@@ -263,7 +263,7 @@ export class ComposerFileJobs {
     this.patch(id, next)
     await this.start([next])
   }
-  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => void) => {
+  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => unknown) => {
     if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
     const budget = this.options().budget()
     const pending = this.rows.filter(row => row.state !== "ready")
@@ -290,7 +290,12 @@ export class ComposerFileJobs {
     // Before admission the old chips remain intact. Once claimed, each source has a
     // durable placeholder and a retryable workspace job, including host reservation failures.
     mentions?.claim()
-    admitted?.(rows.map(row => row.id))
+    if (admitted?.(rows.map(row => row.id)) === false) {
+      // A saving attachment intersected the replacement. No new atom was inserted.
+      for (const row of rows) this.remove(row.id)
+      forgetPaste(inputs.filter(input => input.kind === "clipboard-request"))
+      return []
+    }
     await this.start(rows, Boolean(mentions && this.options().scope?.kind === "bot"))
     return rows.map(row => row.id)
   }

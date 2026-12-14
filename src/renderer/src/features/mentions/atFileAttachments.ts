@@ -322,6 +322,18 @@ function selectedWorkspacePaths(files: readonly FileAttachment[]) {
   return paths
 }
 
+/** Removing display atoms must never manufacture a path from separate text runs. */
+export function splitWorkspaceTokens(text: string, boundaries: readonly number[]) {
+  const ranges: { start: number; end: number }[] = []
+  if (!boundaries.length) return ranges
+  for (const match of text.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s"]+))/gu)) {
+    const start = match.index! + (/^\s/u.test(match[0]) ? 1 : 0)
+    const end = match.index! + match[0].length
+    if (boundaries.some(offset => offset > start && offset < end)) ranges.push({ start, end })
+  }
+  return ranges
+}
+
 /** Use the same selected chips, exact typed paths and non-file mention ranges as submission. */
 export function workspaceMentionDraftView(
   input: string, protectedRanges: readonly { start: number; end: number }[],

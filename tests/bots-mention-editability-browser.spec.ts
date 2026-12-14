@@ -24,12 +24,12 @@ function Fixture(){
  const [value,setValue]=useState(()=>bounded ? JSON.parse(localStorage.getItem('fixture-text')||'{"text":"","mentions":[]}') : {text:'@Peer saved draft',mentions:[{start:0,end:5,botId:'peer',label:'Peer'}]});
  const [files,setFiles]=useState(()=>bounded?JSON.parse(localStorage.getItem('fixture-files')||'[]'):[]);
  state.selection=()=>ref.current?.selectionStart;
- state.add=id=>{const next=[...files,{attachmentId:id,filename:id,size:1,content:'test'}];setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next));ref.current.insertAttachments([id])};
+ state.add=(id,range)=>{const next=[...files,{attachmentId:id,filename:id,size:1,content:'test'}];setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next));ref.current.insertAttachments([id],range)};
  state.accept=()=>{clearBotEditorLayout(key);setValue({text:'',mentions:[]});setFiles([]);localStorage.removeItem('fixture-text');localStorage.removeItem('fixture-files')};
  state.prune=()=>pruneBotEditorLayouts('local',[]);
  state.key=key;
  const props={...value,...(bounded?{layoutKey:key,attachments:files,updateAttachments:next=>{setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next))}}:{}),members:[],inputRef:ref,onEdit:next=>{state.edits.push(next);state.editCaret=ref.current?.selectionStart;setValue(next);if(bounded)localStorage.setItem('fixture-text',JSON.stringify(next))},onCancelReply:()=>false,onPasteFiles:()=>{}};
- return state.mode==='group'?<BotGroupMentionInput {...props}/>:<BotPrivateMentionInput {...props} privateChat={{groups:[],files:[],disabled:state.disabled,onSelectFile:()=>{},onKeyDown:()=>{},onCaret:offset=>state.carets.push(offset)}}/>;
+ return state.mode==='group'?<BotGroupMentionInput {...props}/>:<BotPrivateMentionInput {...props} privateChat={{groups:[],files:bounded?[{id:'pick',displayPath:'picked.txt'}]:[],disabled:state.disabled,onSelectFile:(file,range)=>state.add(file.id,range),onKeyDown:()=>{},onCaret:offset=>state.carets.push(offset)}}/>;
 }
 state.render=()=>root.render(<Fixture key={state.mode+state.generation}/>);
 state.render();`
@@ -104,6 +104,26 @@ state.render();`
     await page.goto(page.url().split("?")[0] + "?layout=1")
     const rich = page.getByRole("textbox")
     const atoms = rich.locator("[data-bot-attachment]")
+    await page.evaluate(() => {
+      const state = Reflect.get(window, "fixture")
+      state.mode = "private"
+      state.render()
+    })
+    await page.getByRole("textbox", { name: "私聊消息" }).click()
+    await page.keyboard.insertText("LEFT  RIGHT")
+    await rich.press("Home")
+    for (let step = 0; step < 5; step++) await rich.press("ArrowRight")
+    await page.evaluate(() => Reflect.get(window, "fixture").add("prior"))
+    await page.keyboard.insertText("@pick")
+    await page.getByText("picked.txt", { exact: true }).click()
+    assert.equal(await atoms.count(), 2)
+    const layout = await page.evaluate(() => JSON.parse(localStorage.getItem("bot-editor-v2:" + Reflect.get(window, "fixture").key)!))
+    assert.deepEqual(layout.parts.map((part: { text?: string; attachmentId?: string }) => part.text ?? part.attachmentId),
+      ["LEFT ", "prior", "pick", " RIGHT"])
+    await page.evaluate(() => Reflect.get(window, "fixture").accept())
+    await atoms.waitFor({ state: "detached" })
+    await page.reload()
+    await rich.waitFor()
     await rich.click()
     await page.evaluate(() => Reflect.get(window, "fixture").add("first.txt"))
     await atoms.waitFor()

@@ -54,10 +54,10 @@ function findCallback(name: string): string {
   return callback.getText(source)
 }
 
-function findLayoutEffectContaining(marker: string): string {
+function findLayoutEffectContaining(marker: string, hook = "useLayoutEffect"): string {
   let callback: ts.Expression | undefined
   function visit(node: ts.Node): void {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useLayoutEffect" &&
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === hook &&
         node.arguments[0]?.getText(source).includes(marker)) callback = node.arguments[0]
     if (!callback) ts.forEachChild(node, visit)
   }
@@ -65,6 +65,31 @@ function findLayoutEffectContaining(marker: string): string {
   if (!callback) throw new Error(`Cannot find layout effect containing ${marker}`)
   return callback.getText(source)
 }
+
+it("checks detached file receipts after hydration without installing a second draft writer", () => {
+  const recoverHandoffs = vi.fn()
+  const bindOrdinaryImageDraft = vi.fn()
+  const bindings = {
+    allowWorkspaceImages: true, historyOnly: false, restoredBotDraft: true, restoredBotDraftError: null,
+    historyLoading: false, currentThread: { metadata: { workspacePath: "/work" } }, workspacePath: "/work",
+    normalizeGitWorkspacePathKey: (value: string) => value, fileJobs: { controller: { recoverHandoffs } },
+    bindOrdinaryImageDraft, threadContext: {}, inlineEnabled: true, inline: {}
+  }
+  const effect = findLayoutEffectContaining("fileJobs.controller.recoverHandoffs()", "useEffect")
+  const run = new Function(...Object.keys(bindings), `return (${effect})()`)
+  for (const guard of [{ historyLoading: true }, { historyOnly: true }, { allowWorkspaceImages: false },
+    { restoredBotDraftError: "暂时无法恢复" }, { workspacePath: "/elsewhere" },
+    { currentThread: { metadata: { workspacePath: "/work", botId: "linked" } } }]) {
+    run(...Object.values({ ...bindings, ...guard }))
+  }
+  expect(recoverHandoffs).not.toHaveBeenCalled()
+  run(...Object.values(bindings))
+  expect(recoverHandoffs).toHaveBeenCalledOnce()
+  expect(bindOrdinaryImageDraft).not.toHaveBeenCalled()
+  run(...Object.values({ ...bindings, restoredBotDraft: false }))
+  expect(bindOrdinaryImageDraft).toHaveBeenCalledOnce()
+  expect(recoverHandoffs).toHaveBeenCalledTimes(2)
+})
 
 it.each([false, true])("waits for transcript hydration before reading a missing chat anchor (failed=%s)", async failed => {
   const threadId = "reading-thread"
