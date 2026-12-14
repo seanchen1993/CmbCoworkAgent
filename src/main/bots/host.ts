@@ -565,6 +565,15 @@ export class LocalBotHost {
     this.store.setGroupPublicationMode(botId, bindingId, mode)
     this.changed()
   }
+  pendingQuestionGroupTarget(taskId: string, requestId: string) {
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) return null
+    const request = this.runtime.pendingUserInput?.(run.task)
+    if (!canAnswerWorkRequest(request, run.task) || request.requestId !== requestId || request.kind) return null
+    const target = this.store.questionGroupTarget(run.task)
+    return target && { request, target }
+  }
+
   stageDetails(botId: string, source: import("../../shared/bots/im-channel").BotGroupStageSource) {
     return this.store.stageDetails(botId, source)
   }

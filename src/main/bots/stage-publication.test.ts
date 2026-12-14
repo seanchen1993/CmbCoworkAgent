@@ -141,3 +141,16 @@ it("rejects unowned transcripts, tool traces, user instructions and results that
   const foreign = store.create({ name: "Other", instructions: "", color: "#345678", modelRef: null })
   expect(() => store.stageDetails(foreign.id, source)).toThrow()
 })
+
+it("derives a pending question's audience from the turn and rechecks its original grant", () => {
+  const { store, bot, group, db } = fixture()
+  const room = group("original-room"), other = group("other-room")
+  const main = store.sendAppGroupConversation(bot.id, room, "ask", "核对一下", "app")
+  const work = store.createWork({ botId: bot.id, imConversationId: room, operationId: "ask-work", title: "核对", goal: "核对" }).task
+  const privateWork = store.createWork({ botId: bot.id, operationId: "private", title: "私人核对", goal: "核对" }).task
+  for (const task of [main, work]) expect(store.questionGroupTarget(task)?.id).toBe(room)
+  expect(store.questionGroupTarget(privateWork)).toBeNull()
+  expect(store.questionGroupTarget({ ...main, origin: { ...main.origin, appGroupBindingId: other } })).toBeNull()
+  db.run("UPDATE bot_im_bindings SET grant_version=2 WHERE id=?", [room])
+  for (const task of [main, work]) expect(store.questionGroupTarget(task)).toBeNull()
+})

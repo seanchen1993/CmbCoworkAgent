@@ -238,7 +238,13 @@ export interface BotImReplacement {
   version: number
 }
 
+export interface BotQuestionGroupShare {
+  groupName: string
+  state: "ready" | "sent"
+}
+
 export interface BotImClient {
+  questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(
     botId: string,
     threadId: string,

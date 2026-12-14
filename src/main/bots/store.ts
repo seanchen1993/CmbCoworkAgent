@@ -3544,6 +3544,30 @@ export class BotStore {
     return { ...stage, taskId: String(receipt.id), groupScopeId, replyBinding, workspace }
   }
 
+  /** The physical turn fixes the only group that may answer this question. */
+  questionGroupTarget(task: BotTask) {
+    if (task.spaceId || !["user", "mock", "work"].includes(task.origin.kind)) return null
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (proof && (proof.transport !== "im" || proof.personal)) return null
+    const bindingId = task.origin.appGroupBindingId ?? proof?.bindingId
+    if (!bindingId || (proof && proof.bindingId !== bindingId)) return null
+    const version = task.origin.appGroupGrantVersion ?? proof?.grantVersion ?? 1
+    const target = this.imGateway.binding(bindingId)
+    if (!target?.binding.conversationKey || target.binding.version !== version ||
+        (proof && proof.grantVersion !== version)) return null
+    try {
+      const group = this.appGroup(task.botId, bindingId)
+      const work = task.workId ? this.getWork(task.botId, task.workId) : undefined
+      if (work && (work.spaceId || work.state !== "active" || work.deletionPending || work.deletionCommitted ||
+          work.threadId !== task.threadId || !isLocalBotWork(work))) return null
+      if ((work?.parentThreadId ?? task.threadId) !== group.threadId) return null
+      return { ...target, conversationKey: target.binding.conversationKey, title: work?.title || this.getBot(task.botId).name }
+    } catch (error) {
+      if (error instanceof BotError) return null
+      throw error
+    }
+  }
+
   stageDetails(botId: string, source: BotGroupStageSource): BotStageShareDetails {
     const { summary, fingerprint, groupScopeId, replyBinding } = this.stageMessage(botId, source)
     return { summary, fingerprint, groupScopeId, replyBinding }
