@@ -6,6 +6,21 @@ import { declaredAttachmentClosingStart } from "./user-attachment-display"
 const escXml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 
+/** Strip the Bot-generated path only when it matches this retained file. */
+export function withoutOriginalReference(file: FileAttachment): FileAttachment {
+  const ref = [`Original file retained in your workspace: ${JSON.stringify(file.filePath)}.`,
+    `Original file retained at ${JSON.stringify(file.filePath)}.`]
+    .find(text => file.content.startsWith(text) || (file.truncated && text.startsWith(file.content)))
+  if (!ref) return file
+  const skip = Math.min(file.content.length, ref.length + 2)
+  const offset = file.textSource?.firstAuthorOffset
+  return { ...file, content: file.content.slice(skip),
+    ...(file.figureAnchors ? { figureAnchors: file.figureAnchors.filter(a => a.start >= skip)
+      .map(a => ({ ...a, start: a.start - skip, end: a.end - skip })) } : {}),
+    ...(file.textSource
+    ? { textSource: { firstAuthorOffset: offset != null && offset >= skip ? offset - skip : null } } : {}) }
+}
+
 export function chatImageMarker(image: Pick<SubmittedChatImage, "filename" | "slot" | "layoutVersion"> & { id?: string }) {
   if (image.layoutVersion === 2) return `\uFFF9image:${image.id}:${image.slot}\uFFFB`
   return `<attachment filename="${escXml(image.filename)}" media="image" slot="${image.slot}" />`

@@ -4,7 +4,7 @@ import type { BotInputFile } from "../../shared/bots/input-files"
 import { excerptFile, withBotExcerpts, type BotAttachmentExcerpt } from "../../shared/bots/attachment-excerpts"
 import { hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
 import { compileTextAttachmentParts, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentEndpoint } from "../../shared/attachment-delivery"
-import { BOT_EXCERPT_NOTICE, buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
+import { BOT_EXCERPT_NOTICE, buildAttachmentMessageParts, withoutOriginalReference } from "../../shared/attachment-message-parts"
 import { userAttachmentSpans } from "../../shared/user-attachment-display"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
@@ -13,6 +13,8 @@ import { inputAttachmentHash, inputFileSnapshot, taskInputAttachment } from "./i
 import { createHash } from "node:crypto"
 import { MAX_ATTACHMENT_FILE_BYTES, isVisualDocumentPath } from "../../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
+
+export { withoutOriginalReference }
 
 function verified(file: BotInputFile): FileAttachment {
   if (!file.attachment || !file.blockHash || inputAttachmentHash(file.attachment) !== file.blockHash)
@@ -56,20 +58,6 @@ export async function recoverBotTextSource(file: BotInputFile) {
     const offset = parsed.textSource.firstAuthorOffset
     return { firstAuthorOffset: offset == null ? null : attachment.content.length - excerpt.length + offset }
   } finally { await opened.handle.close() }
-}
-
-export function withoutOriginalReference(file: FileAttachment): FileAttachment {
-  const ref = [`Original file retained in your workspace: ${JSON.stringify(file.filePath)}.`,
-    `Original file retained at ${JSON.stringify(file.filePath)}.`]
-    .find(text => file.content.startsWith(text) || (file.truncated && text.startsWith(file.content)))
-  if (!ref) return file
-  const skip = Math.min(file.content.length, ref.length + 2)
-  const offset = file.textSource?.firstAuthorOffset
-  return { ...file, content: file.content.slice(skip),
-    ...(file.figureAnchors ? { figureAnchors: file.figureAnchors.filter(a => a.start >= skip)
-      .map(a => ({ ...a, start: a.start - skip, end: a.end - skip })) } : {}),
-    ...(file.textSource
-    ? { textSource: { firstAuthorOffset: offset != null && offset >= skip ? offset - skip : null } } : {}) }
 }
 
 export function assertBotParts(submission: BotAttachmentSubmission, files: readonly BotInputFile[], body: string) {

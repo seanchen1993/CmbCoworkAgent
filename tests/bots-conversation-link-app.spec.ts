@@ -509,7 +509,8 @@ async function main() {
         await page.getByText(/LINK_UNLINKED_REPLY/).last().waitFor({ timeout: 45_000 })
         const posted = calls.find(call => call.user.startsWith("LINK_UNLINKED"))?.user ?? ""
         assert.match(posted, /existing\.md[\s\S]*Original workspace content\./)
-        assert.doesNotMatch(posted, /input_id=|Unrelated workspace content\.|<attachment\b/)
+        assert.doesNotMatch(posted, /input_id=|Unrelated workspace content\.|<attachment\b|Original file retained|\.bot-deliveries/)
+        assert.ok(!posted.includes(originalWorkspace))
         console.log("Detached Bot file reached ordinary HTTP as extracted text")
       } else console.log("Draft position survived link, owner control changes and unlink without a send")
       assert.deepEqual(errors, [])

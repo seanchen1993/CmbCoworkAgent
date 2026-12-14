@@ -1,5 +1,6 @@
 import { attachmentVisualCount, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 import type { FileAttachment } from "../../../shared/file-attachment"
+import { withoutOriginalReference } from "../../../shared/attachment-message-parts"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 
 export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted") {
@@ -15,7 +16,8 @@ export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
   if (!file.botInputId) return file
   if (attachmentVisualCount(file))
     throw new Error("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
-  const { attachmentId, filename, content, mimeType, size, truncated } = file
+  const { attachmentId, filename, content, mimeType, size, truncated } = withoutOriginalReference(file)
+  if (!content.trim()) throw new Error("Bot 附件没有可转交的正文，请移除后在当前聊天中重新添加。")
   return { attachmentId, filename, content, mimeType, size, truncated, filePath: "", originalUnavailable: true }
 }
 

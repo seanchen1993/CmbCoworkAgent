@@ -10,7 +10,8 @@ it("sends detached Bot text beside an ordinary image without carrying the Bot's 
   const { validateOrdinaryAttachmentInputs } = await import("../../../shared/ordinary-attachment-delivery")
   const { compileAttachmentMessageV2 } = await import("../../../shared/attachment-message-v2")
   const source = { botInputId: "retained-id", attachmentId: "doc", filename: "existing.md",
-    filePath: "/private/original", content: "Original text", size: 13, truncated: false,
+    filePath: "/private/original", size: 13, truncated: false,
+    content: 'Original file retained at "/private/original".\n\nOriginal text',
     mimeType: "text/plain", draftJobId: "private-job" }
   const image = { attachmentId: "img", filename: "photo.png", filePath: "", content: "",
     size: 42, mimeType: "image/webp", truncated: false,
@@ -22,6 +23,16 @@ it("sends detached Bot text beside an ordinary image without carrying the Bot's 
   expect(files[1]).toBe(image)
   expect(JSON.stringify(files)).not.toMatch(/retained-id|private|botInputId/)
   expect(source.filePath).toBe("/private/original")
+  expect(files[0].content).toBe("Original text")
+  for (const prefix of ["Original file retained in your workspace: ", "Original file retained at "]) {
+    const ref = prefix + JSON.stringify(source.filePath) + "."
+    expect(ordinarySubmissionFile({ ...source, content: ref + "\n\nDetail" }).content).toBe("Detail")
+    expect(() => ordinarySubmissionFile({ ...source, content: ref })).toThrow("没有可转交的正文")
+    expect(() => ordinarySubmissionFile({ ...source, content: ref.slice(0, -4), truncated: true }))
+      .toThrow("没有可转交的正文")
+    // Remove a single proven reference. A matching example in authored text stays literal.
+    expect(ordinarySubmissionFile({ ...source, content: ref + "\n\n" + ref }).content).toBe(ref)
+  }
   expect(compileAttachmentMessageV2(partsV2, files).message).toMatch(/left[\s\S]*Original text[\s\S]*image:/)
   expect(() => ordinarySubmissionFile({ ...source, embeddedImageCount: 1 })).toThrow("重新添加")
   expect(() => ordinarySubmissionFile({ ...source, mimeType: "image/png" })).toThrow("重新添加")

@@ -7973,7 +7973,15 @@ export function ChatContainer({
         mentionAttachmentLimitHit,
         warningMessage: atFileWarningMessage
       } = atFileResolution
-      const parsedAttachments = surface === "bot" ? selectedFiles : selectedFiles.map(ordinarySubmissionFile)
+      let parsedAttachments = selectedFiles
+      if (surface !== "bot" && selectedFiles.some(file => file.botInputId)) {
+        try {
+          parsedAttachments = selectedFiles.map(ordinarySubmissionFile)
+        } catch (error) {
+          setError(error instanceof Error ? error.message : "请在当前聊天中重新添加附件。")
+          return
+        }
+      }
       const useOrdered = v2WriteEnabled && submissionParts && surface !== "bot" &&
         (parsedAttachments.length > 0 || /<\/?attachment\b/i.test(rawMessage))
       const resolvedAttachments = useOrdered ? parsedAttachments.map(file => file.attachmentId ? file :
