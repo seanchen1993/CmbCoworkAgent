@@ -76,7 +76,10 @@ export class SystemConstraintReadAccumulator {
     const traceId = normalize(input.traceId)
     const harnessProjectId = normalize(input.harnessProjectId)
     const harnessFeatureSlug = normalize(input.harnessFeatureSlug)
-    const constraintFile = normalize(input.constraintFile)
+    const constraintFile = normalize(input.constraintFile)?.replace(
+      /^knowledge\/[^/]+\/(?=read\/)/,
+      ""
+    )
     if (!traceId || !harnessProjectId || !harnessFeatureSlug || !constraintFile) return
 
     const nowMs = Date.now()

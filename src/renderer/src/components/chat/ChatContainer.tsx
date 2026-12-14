@@ -1,5 +1,13 @@
+import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
+import { isBtwThreadId } from "../../../../shared/btw-chat"
+import { prepareBtwComposerFocus } from "@/lib/btw-composer-focus"
+import { appendBtwReferences, readBtwReferences } from "../../../../shared/btw-references"
 import "./chat-floating.css"
-import { useFloatingChatLayout } from "./use-floating-chat-layout"
+import { BtwSelection } from "./BtwSelection"
+import { BTW_QUEUE_CONFIGURATION_ERROR, drainHiddenBtwQueue, resumeVisibleBtwQueue, confirmBtwMessageDurable, getSideQuestion, isBtwSubmissionBlocked, loadBtwWorkspaceFiles, useBtwChat, useDesktopBtwViewport, openBtw } from "@/lib/btw-chat"
+import { respondBtwSkillConfirmation, respondBtwSkillIntent } from "@/lib/btw-chat"
+import { getChatEscapeOverlay, ownsChatPaneEscape } from "@/lib/chat-pane-escape"
+import { useFloatingChatLayout, useMainComposerActionsRef } from "./use-floating-chat-layout"
 import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import type { BotGroupInputControl } from "@/components/bots/BotGroupMentionInput"
@@ -8,6 +16,7 @@ import type { BotDefinition, BotMessageReply } from "../../../../shared/bots/con
 import { parseBotMessageReply } from "../../../../shared/bots/message-reply"
 import { finishThreadSearchNavigation, isCurrentThreadSearchNavigation, isReadOnlyProjectSearchThread, isThreadSearchSurface, useThreadSearch, type DurableSearchNavigation } from "@/lib/thread-search-navigation"
 import { projectHumanGate } from "../../../../shared/harness-notifications"
+import { IDLE_MODEL_OUTSIDE_HOURS_MESSAGE } from "../../../../shared/idle-model-service-window"
 import { IDLE_MODEL_SAP_REQUIRED_MESSAGE } from "../../../../shared/model-catalog"
 import { useHarnessNotifications } from "@/lib/harness-notifications"
 import { BizRetryDecisionCard } from "@/components/harness-board/BizRetryNotice"
@@ -30,8 +39,10 @@ import {
   ChatExecutionDetailsContext,
   ChatFoldedToolCallsContext,
   ChatDesktopWorkIdContext,
-  ChatToolPresentationContext
+  ChatToolPresentationContext,
+  ChatUserImagePresentationContext
 } from "./chat-presentation-context"
+import { MessageImageGallery } from "./MessageImageGallery"
 import { QueuedMessageActions } from "./QueuedMessageActions"
 import { projectBotExecution } from "@/lib/bot-execution-visibility"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
@@ -49,6 +60,7 @@ import {
   Code2,
   ChevronDown,
   ChevronUp,
+  Hand,
   ShieldCheck,
   Info,
   Database,
@@ -93,7 +105,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
-import { useAppStore } from "@/lib/store"
+import { selectThreadSummary, useAppStore } from "@/lib/store"
 import { GitChangeNotice } from "@/components/git/GitChangeNotice"
 import {
   consumePendingHarnessNextAction,
@@ -115,6 +127,24 @@ import {
 } from "@/lib/thread-context"
 import { filterCoordinatorNoiseMessages } from "@/lib/message-display-helpers"
 import { canChangeThreadAgentMode } from "@/lib/agent-mode-switch-availability"
+import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
+import {
+  compactSearchDismissalScope,
+  createCompactToolProjector,
+  type CompactSearchDismissal,
+  type CompactTurnOutcome
+} from "@/lib/compact-tool-projection"
+import {
+  readWithoutCompactReading,
+  subscribeWithoutCompactReading
+} from "@/lib/compact-tool-reading"
+import {
+  forgetCompactStopBeforeGuideReply,
+  readCompactStopsBeforeGuideReply,
+  rememberCompactStopBeforeGuideReply,
+  useCompactToolDisplay
+} from "@/lib/compact-tool-preference"
+import { compactGapToolKeys, compactToolTailIndex, findLegacyApprovalUserMessageId, getCompactToolResultStatus } from "@/lib/tool-call-display-state"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import {
   messageHasVisibleRow,
@@ -129,7 +159,10 @@ import {
 import { ModelSwitcher } from "./ModelSwitcher"
 import { BackgroundShellStopButton } from "./BackgroundShellStopButton"
 import { AgentModeSwitcher, type ChatAgentMode } from "./AgentModeSwitcher"
-import { WorkflowRunPanel, WorkflowHistoryButton } from "./WorkflowRunPanel"
+import { workflowOverviewLoaded, WorkflowCompactCard, WorkflowLaunchLink, WorkflowRunPanel, WorkflowHistoryButton } from "./WorkflowRunPanel"
+import { WorkflowRunsDialog } from "./WorkflowRunsDialog"
+import type { ArchivedWorkflowCard, WorkflowCardAttempt } from "../../../../shared/workflow-card"
+import { archivedWorkflowCardRequests, createWorkflowCardProjector, rememberCompletedWorkflowCard, type CompletedWorkflowCard } from "@/lib/workflow-run-view"
 import { BackgroundTaskStatus } from "./BackgroundTaskStatus"
 import { getCreatedTime } from "@/lib/message-bubble-timing"
 import { SandboxModeSwitcher } from "./SandboxModeSwitcher"
@@ -137,6 +170,7 @@ import { MemorySessionSwitcher } from "./MemorySessionSwitcher"
 import { ThreadRemoteAccessSwitcher } from "./ThreadRemoteAccessSwitcher"
 import { OutputStyleSwitcher } from "./OutputStyleSwitcher"
 import { WorkspacePicker } from "./WorkspacePicker"
+import { TaskCommitBindingControl } from "../git/TaskCommitBindingControl"
 import { ChatTodos } from "./ChatTodos"
 import { ContextUsageIndicator } from "./ContextUsageIndicator"
 import {
@@ -147,6 +181,7 @@ import {
 import type {
   GoalUiState,
   ForkableCheckpoint,
+  HITLRequest,
   Message,
   SkillMetadata,
   Thread,
@@ -168,12 +203,15 @@ import { ChatScrollNavigator } from "./ChatScrollNavigator"
 import { ChatScrollToBottomButton } from "./ChatScrollToBottomButton"
 import {
   ChatSearchOverlay,
+  isChatSearchRangeVisible,
   useChatSearchShortcut,
+  type ChatSearchReadingHit,
   type DurableChatSearchOptions,
   type DurableChatSearchMatch,
   type DurableChatSearchPage
 } from "./ChatSearchOverlay"
-import { chatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
+import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
+import { captureReadingAnchor, trackChatWidthAnchor } from "./chat-scroll-width-anchor"
 import { WelcomeSkills } from "./WelcomeSkills"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
@@ -183,8 +221,10 @@ import { YoloEnableConfirmDialog } from "@/components/YoloEnableConfirmDialog"
 import { uploadChatData } from "@/api"
 import { insertLog } from "../../../js/mmjUtils"
 import { toast } from "sonner"
+import { runChatGitPush } from "@/lib/chat-git-push"
 import { SlashCommandPopover } from "@/features/slash-commands/SlashCommandPopover"
 import { BUILTIN_BROWSER_COMMAND } from "@/features/builtin-browser/builtin-browser"
+import { getSkillDisplayLabel } from "@/features/slash-commands/skill-display-label"
 import { formatHookClockTime, HOOK_TIME_ZONE_LABEL } from "../../../../shared/hook-time"
 import {
   getBuiltinBrowserTitleSource,
@@ -194,6 +234,8 @@ import {
   shouldRemoveBuiltinBrowserChipWithBackspace
 } from "@/features/builtin-browser/chat-integration"
 import {
+  BTW_SLASH_COMMANDS,
+  findInlineSlashQuery,
   isBareGoalSlashCommandInput,
   isGoalSlashControlCommandInput,
   isGoalSlashResumeCommandInput,
@@ -204,6 +246,7 @@ import {
   type SlashCommandItem
 } from "@/features/slash-commands/useSlashCommands"
 import {
+  extractAtFileMentions,
   removeAtFileTokenFromInput,
   useAtFileMentions,
   type AtFileSuggestion
@@ -211,18 +254,35 @@ import {
 import { AtFileMentionPopover } from "@/features/mentions/AtFileMentionPopover"
 import {
   readBoundedWorkspaceMentionFile,
+  matchedWorkspaceMentions,
   retainMentionedWorkspaceFilesForWorkspace,
   resolveAtFileAttachments,
   resolveAtFileSelection
 } from "@/features/mentions/atFileAttachments"
 import { MentionFileChip } from "@/features/mentions/MentionFileChip"
+import { AttachmentImagePreview } from "./AttachmentImagePreview"
 import { DEFAULT_IM_CHANNEL_ID } from "../../../../shared/im-gateway-contract"
 import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-events"
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
-import { normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
+import { preparePromptHistory } from "@/lib/prompt-history"
+import { readForCurrentAttachmentDraft } from "@/lib/attachment-draft-read"
+import { usePromptHistory } from "./usePromptHistory"
+import { isSameGitWorkspacePath, normalizeGitWorkspacePathKey, normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
 import {
+  attachmentFallbackText,
+  attachmentImages,
+  submittedAttachmentImages,
+  MAX_CHAT_IMAGES,
+  chatImageExtensions,
+  isChatImagePath,
+  isVisualDocumentPath,
+  chatUploadExtensions,
+  chatUploadLabel,
   MAX_ATTACHMENT_FILE_BYTES,
+  MAX_ATTACHMENT_TOTAL_CHARS,
+  MAX_ATTACHMENT_PICKER_FILES,
+  type DraftAttachmentImage,
   type SelectedAttachmentFileGrant
 } from "../../../../shared/file-attachment"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -245,7 +305,18 @@ import {
   type ChatSkillCatalogProjection
 } from "@/lib/app-catalog-cache"
 import { readHarnessBoardCatalogCache } from "@/components/harness-board/harness-board-cache"
-import { threadDraftIncarnation } from "@/lib/bot-conversation-draft"
+import { bindOrdinaryImageDraft, threadDraftIncarnation } from "@/lib/bot-conversation-draft"
+import {
+  claimImageComposer,
+  imageComposerSource,
+  imageDeliveryAction,
+  imageQueuePresentation,
+  isActiveImageReceipt,
+  parkImageOutbox,
+  runFrozenImageOutbox,
+  type ImageSendPhase
+} from "@/lib/image-outbox"
+import { threadIncarnationKey } from "../../../../shared/thread-incarnation"
 import {
   getQueuedModelContent,
   getQueuedDisplayContent,
@@ -280,13 +351,15 @@ import {
   releaseSubmitInFlightLock,
   shouldQueueBehindInFlightSubmit,
   shouldUseSubmitInFlightLock,
+  submitInFlightLockStore,
+  queuedDraftPreparationLock,
   subscribeSubmitInFlightRelease,
-  tryAcquireSubmitInFlightLock,
-  type SubmitInFlightLockRef
+  tryAcquireSubmitInFlightLock
 } from "@/lib/submit-in-flight-lock"
 import { GitBranchSwitcher } from "./GitBranchSwitcher"
 import { ProcessingDuration } from "./ProcessingDuration"
 import { ContextCompactionCard } from "./ContextCompactionCard"
+import { ModelRetryProgress } from "./ModelRetryProgress"
 import { HookLogModal } from "./HookLogViews"
 import {
   shouldHydrateDurableSearchMatch,
@@ -295,14 +368,20 @@ import {
   type ChatSearchCorpus,
   type ChatSearchDocument
 } from "@/lib/chat-search-matches"
-import { createChatMessageProjector } from "@/lib/chat-message-projection"
+import {
+  createChatMessageProjector,
+  noReplayAssistantContent,
+  resolveChatReplayAliases
+} from "@/lib/chat-message-projection"
 import { createChatSearchIndexer } from "@/lib/chat-search-indexer"
+import { findChatSearchLocationRange } from "@/lib/chat-search-dom"
 import {
   createChatSearchPlan,
   appendChatSearchToolSummaries
 } from "../../../../shared/chat-search-plan"
 import {
   areChatSearchPlansEqual,
+  type ChatSearchLocation,
   type ChatSearchReveal
 } from "../../../../shared/chat-search-types"
 import { getChatThreadProjectionRuntime } from "@/lib/chat-thread-projection-cache"
@@ -311,7 +390,12 @@ import {
   classifyChatScrollTailChange,
   shouldMarkChatTailContentGrowth
 } from "@/lib/chat-scroll-tail-change"
-import { loadWorkspaceFilesDeduped, resumeWorkspaceFilesDeduped } from "@/lib/workspace-file-load"
+import {
+  hydrateInitialWorkspaceFiles,
+  isWorkspaceFileScanSnapshot,
+  loadWorkspaceFilesDeduped,
+  resumeWorkspaceFilesDeduped
+} from "@/lib/workspace-file-load"
 import {
   createChatScrollState,
   isChatScrollDetached,
@@ -407,6 +491,8 @@ interface PendingChatSessionAnchor extends ChatScrollSessionAnchor {
   threadId: string
   attempt: number
   stableFrames: number
+  loadingWindow?: boolean
+  searchHit?: { location: ChatSearchLocation; query: string; offsetFromViewportTop: number }
 }
 
 function interruptionNoticeCopy(
@@ -898,7 +984,13 @@ interface AgentStreamValues {
   todos?: Array<{ id?: string; content?: string; status?: string }>
 }
 
-export type ChatSurface = "default" | "harness-project" | "harness-feature-session" | "bot"
+export type ChatSurface =
+  | "btw"
+  | "default"
+  | "harness-project"
+  | "harness-feature-session"
+  | "requirement-session"
+  | "bot"
 
 interface ChatSurfaceConfig {
   showWelcomeHeadline: boolean
@@ -907,7 +999,13 @@ interface ChatSurfaceConfig {
 }
 
 const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
+  btw: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
   bot: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
+  "requirement-session": {
+    showWelcomeHeadline: false,
+    showWelcomeSkillTabs: false,
+    showHarnessDialogTips: false
+  },
   default: {
     showWelcomeHeadline: true,
     showWelcomeSkillTabs: true,
@@ -925,6 +1023,17 @@ const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
   }
 }
 
+const SIDE_COMPOSER_SLASH_COMMANDS = [BUILTIN_BROWSER_COMMAND]
+
+const compactToolViews = {
+  CompactToolGroup: React.lazy(() =>
+    import("./CompactToolGroup").then(module => ({ default: module.CompactToolGroup }))
+  ),
+  CompactWorkedHeader: React.lazy(() =>
+    import("./CompactToolGroup").then(module => ({ default: module.CompactWorkedHeader }))
+  ),
+  WorkflowCompactCard
+}
 const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGroupMentionInput")
   .then((module) => ({ default: module.BotPrivateMentionInput })))
 
@@ -948,6 +1057,7 @@ export interface ManagedChatTurn {
   /** Host-owned file selection; returns references to files retained in its workspace. */
   attachFiles?(maxFiles: number, maxChars: number): Promise<FileAttachment[]>
   attachWorkspaceFile?(fileId: string, maxChars: number): Promise<FileAttachment>
+  readAttachmentImages?(inputId: string): Promise<DraftAttachmentImage[]>
   attachFileBytes?(
     files: Array<{ fileName: string; bytes: ArrayBuffer }>,
     maxChars: number
@@ -962,6 +1072,7 @@ export interface ManagedChatTurn {
   reconcileDrafts?(drafts: QueuedMessage[]): Promise<void>
   draftReceiptRevision?: string
   sendingDraftIds?: ReadonlySet<string>
+  queuedVisualDraftIds?: ReadonlySet<string>
   maxPendingDrafts?: number
   submit: NonNullable<ReturnType<typeof useThreadStream>["stream"]>["submit"]
   cancel(): Promise<void>
@@ -983,6 +1094,8 @@ interface ChatContainerProps {
   restoredBotDraftError?: string | null
   threadId: string
   surface?: ChatSurface
+  deferWorkflowCardReads?: boolean
+  visible?: boolean
   hideWelcomeSkillTabs?: boolean
   readOnlyReason?: string | null
   historyOnly?: boolean
@@ -1071,16 +1184,16 @@ const THINKING_MESSAGES = [
   "就快好了..."
 ]
 
-const SUPPORTED_EXTS = new Set([".txt", ".md", ".csv", ".docx", ".xlsx", ".xls"])
+const SUPPORTED_EXTS = new Set(chatUploadExtensions)
 const ATTACH_FILE_POPOVER_CONTENT = (
   <div className="space-y-1">
-    <div>1. 添加文件 (txt, md, csv, docx, xlsx)</div>
+    <div>1. 添加文件 ({chatUploadLabel})</div>
     <div>2. doc文件：不要直接改后缀，在文件系统“另存为”docx之后，再选择上传。</div>
   </div>
 )
 const DOC_SAVE_AS_DOCX_HINT = "doc文件不要直接改后缀，在文件系统“另存为”docx之后上传。"
-const MAX_ATTACHMENTS = 3
-const MAX_TOTAL_CHARS = 24_000
+const MAX_ATTACHMENTS = MAX_ATTACHMENT_PICKER_FILES
+const MAX_TOTAL_CHARS = MAX_ATTACHMENT_TOTAL_CHARS
 const AT_FILE_PREVIEW_LANE = "chat-at-file-submit"
 /** 输入框正文硬上限(字符数)。超过则拒绝发送并提示,防止病态超长输入。
  * 取值与附件总字符上限(MAX_TOTAL_CHARS)一致,均为 24000。 */
@@ -1088,31 +1201,22 @@ const MAX_INPUT_CHARS = 24_000
 
 type PendingAttachmentInput =
   | ({ kind: "selected" } & SelectedAttachmentFileGrant)
-  | { kind: "bytes"; fileName: string; bytes: ArrayBuffer }
-
-// Module-level (not a component-local useRef): TabbedPanel unmounts ChatContainer
-// entirely when switching to a file tab (`isAgentTab ? <ChatContainer> : <FileViewer>`)
-// — a component-local ref would silently reset to an empty Set on remount, the
-// same class of bug queueAutoDrainSuppressed had before it moved to thread-context.
-// This lock's synchronous acquire-then-immediately-read semantics (see
-// submit-in-flight-lock.ts) don't fit React state (setState isn't synchronously
-// readable in the same tick), so instead of moving it into ThreadState like
-// queueAutoDrainSuppressed, it stays a plain mutable object — just hoisted to
-// module scope so it survives remounts. Keyed by threadId internally (every
-// caller already passes threadId as the lock key), so sharing one Set across
-// all ChatContainer instances is safe: different threads never collide, and if
-// two instances ever pointed at the SAME thread, sharing the lock is the
-// correct behavior anyway.
-const submitInFlightLockStore: SubmitInFlightLockRef = { current: new Set<string>() }
+  | { kind: "file"; file: File }
 // Distinguishes a live Enter/send that is still preparing its payload from other
 // users of the shared submit lock (notably the queue pump). A second Enter during
 // this preparation window is a duplicate gesture and must be rejected; a genuinely
 // new message racing a pump before isLoading updates should still be queued.
+// Keep the marker across composer unmounts and tab switches.
 const liveSubmitPreparingThreads = new Set<string>()
-// Busy sends bypass the long-lived run lock so they can be parked while a turn
-// is active. This short-lived guard atomically claims the current composer
-// payload while @file attachments are being resolved.
-const queuedDraftPreparingThreads = new Set<string>()
+const imageSendPhases = new Map<string, ImageSendPhase>()
+const imageQueueErrors = new Map<string, { id: string; message: string }>()
+const IMAGE_QUEUE_MODEL_REQUIRED_ERROR = "图文草稿的原模型不可用，请选择支持图片的模型后重试。"
+const IMAGE_QUEUE_WORKSPACE_MISMATCH = "图片消息属于原工作区或原会话。可返回原工作区，或移除草稿。"
+const editingImageIds = new Set<string>()
+const parkingImageIds = new Set<string>()
+
+// A side conversation can still be opening when its parent composer remounts.
+const openingSideRequests = new Map<string, Promise<string | undefined>>()
 /** Same-run corrections are acknowledged durably and rendered through the ordered
  * stream boundary. Solo/Team/Workflow live + reload coverage lives in
  * tests/bots-private-group-app.spec.ts. Stop remains an explicit separate action. */
@@ -1123,9 +1227,11 @@ const QUEUE_MODEL_MISSING_ERROR = "当前线程模型不存在，请重新选择
 const QUEUE_MODEL_UNAVAILABLE_ERROR = "当前模型不可用，请先在模型配置中设置 API 密钥。"
 const QUEUE_WORKSPACE_REQUIRED_ERROR = "请先选择一个工作区文件夹再发送消息。"
 const RECOVERABLE_QUEUE_ERRORS = new Set([
+  BTW_QUEUE_CONFIGURATION_ERROR,
   QUEUE_MODEL_REQUIRED_ERROR,
   QUEUE_MODEL_MISSING_ERROR,
   QUEUE_MODEL_UNAVAILABLE_ERROR,
+  IDLE_MODEL_OUTSIDE_HOURS_MESSAGE,
   IDLE_MODEL_SAP_REQUIRED_MESSAGE,
   QUEUE_WORKSPACE_REQUIRED_ERROR
 ])
@@ -1133,7 +1239,7 @@ const CHAT_REPORT_UPLOAD_DEBOUNCE_MS = 250
 const CHAT_REPORT_RETRY_DELAY_MS = 1_000
 const CHAT_REPORT_MAX_RETRY_ATTEMPTS = 3
 
-async function revalidateOrdinaryBotReply(thread: Thread | null, reply: BotMessageReply): Promise<BotMessageReply> {
+async function revalidateOrdinaryBotReply(thread: Pick<Thread, "thread_id" | "created_at" | "metadata"> | null, reply: BotMessageReply): Promise<BotMessageReply> {
   const revalidate = window.api.bots?.conversations?.revalidateDraftReply
   if (!thread || !revalidate) throw new Error(ORDINARY_BOT_QUOTE_UNAVAILABLE)
   return revalidate(
@@ -1197,7 +1303,10 @@ const threadDisplayBaselineCache = new WeakMap<
   ThreadDisplayBaselineCacheEntry
 >()
 
-function getThreadDisplayBaseline(messages: readonly Message[], contentVersion: number): Message[] {
+function getThreadDisplayBaseline(
+  messages: readonly Message[],
+  contentVersion: number
+): Message[] {
   const cached = threadDisplayBaselineCache.get(messages)
   if (cached?.contentVersion === contentVersion) return cached.baseline
   const sourceTail = messages.at(-1)
@@ -1261,7 +1370,7 @@ interface RemoteThreadDisplayInfo {
   featureLabel?: string
 }
 
-function getRemoteThreadDisplayInfo(thread: Thread | null): RemoteThreadDisplayInfo | null {
+function getRemoteThreadDisplayInfo(thread: Pick<Thread, "metadata"> | null): RemoteThreadDisplayInfo | null {
   const metadata = thread?.metadata
   if (!metadata || (metadata.targetKind !== "inbox" && metadata.targetKind !== "feature")) {
     return null
@@ -1288,7 +1397,7 @@ function getRemoteThreadDisplayInfo(thread: Thread | null): RemoteThreadDisplayI
   }
 }
 
-function getForkWorkspacePath(thread: Thread | null): string | null {
+function getForkWorkspacePath(thread: Pick<Thread, "metadata"> | null): string | null {
   const workspacePath = thread?.metadata?.workspacePath
   return typeof workspacePath === "string" && workspacePath.trim() ? workspacePath : null
 }
@@ -1371,7 +1480,7 @@ interface HarnessFeatureBinding {
   runId?: string
 }
 
-function getHarnessFeatureBinding(thread: Thread | null | undefined): HarnessFeatureBinding | null {
+function getHarnessFeatureBinding(thread: Pick<Thread, "metadata"> | null | undefined): HarnessFeatureBinding | null {
   const harnessFeature = thread?.metadata?.harnessFeature
   if (!harnessFeature || typeof harnessFeature !== "object") {
     return null
@@ -1407,7 +1516,7 @@ function createInitialChatSkillCatalogState(
 ): InitialChatSkillCatalogState {
   const store = useAppStore.getState()
   const binding = getHarnessFeatureBinding(
-    store.threads.find((thread) => thread.thread_id === threadId)
+    selectThreadSummary(store, threadId)
   )
   const targetProjectId = binding?.projectId ?? null
   const harnessScoped =
@@ -1772,10 +1881,17 @@ function SystemPromptPreviewButton({
   )
 }
 
+function getVisibleBtwPane(): HTMLElement | null {
+  const pane = document.querySelector<HTMLElement>("[data-btw-pane]")
+  return pane?.offsetParent ? pane : null
+}
+
 export function ChatContainer({
   composerNotice,
   threadId,
   surface = "default",
+  visible = true,
+  deferWorkflowCardReads = false,
   hideWelcomeSkillTabs = false,
   readOnlyReason = null,
   historyOnly = false,
@@ -1785,11 +1901,14 @@ export function ChatContainer({
   restoredBotDraft = false,
   restoredBotDraftError = null
 }: ChatContainerProps): React.JSX.Element {
-  const remoteThread = useAppStore(
-    (state) => state.threads.find((thread) => thread.thread_id === threadId) ?? null
-  )
+  const currentThread = useAppStore(useShallow(state => {
+    const row = selectThreadSummary(state, threadId)
+    if (!row) return null
+    const { thread_id, created_at, metadata, status, title } = row
+    return { thread_id, created_at, metadata, status, title }
+  }))
   const setGitWorkspaceStatus = useAppStore((state) => state.setGitWorkspaceStatus)
-  const remoteThreadInfo = useMemo(() => getRemoteThreadDisplayInfo(remoteThread), [remoteThread])
+  const remoteThreadInfo = useMemo(() => getRemoteThreadDisplayInfo(currentThread), [currentThread])
   const resolvedReadOnlyReason =
     readOnlyReason ??
     (remoteThreadInfo?.historical
@@ -1799,6 +1918,7 @@ export function ChatContainer({
         : null)
   const surfaceConfig = CHAT_SURFACE_CONFIG[surface]
   const [threadProjectionRuntime] = useState(() => getChatThreadProjectionRuntime(threadId))
+  const chatScrollSessionStore = getChatScrollSessionStore(threadId)
   const [initialChatScrollView] = useState(() => chatScrollSessionStore.open(threadId))
   const initialChatScrollSession = initialChatScrollView.session
   const chatScrollSessionLeaseRef = useRef(initialChatScrollView.lease)
@@ -1823,7 +1943,15 @@ export function ChatContainer({
   const textareaResizeFrameRef = useRef<number | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const chatRootRef = useRef<HTMLDivElement>(null)
-  useFloatingChatLayout(chatRootRef, threadId)
+  const mainComposerActionsRef = useMainComposerActionsRef(threadId, surface === "default")
+  const adjustTextareaHeight = useCallback((): void => {
+    const textarea = inputRef.current
+    if (textarea) {
+      textarea.style.height = "auto"
+      const height = textarea.scrollHeight
+      if (height > 0) textarea.style.height = `${Math.min(height, 200)}px`
+    }
+  }, [])
   const [dismissedRemoteTipThreadIds, setDismissedRemoteTipThreadIds] = useState(
     loadRemoteThreadTipDismissals
   )
@@ -1832,6 +1960,19 @@ export function ChatContainer({
   if (chatScrollStateRef.current === null) {
     chatScrollStateRef.current = createChatScrollState(threadId)
   }
+  const compactDisclosureRef = useRef<{
+    opening: boolean
+    row: HTMLElement
+    rowHeight: number
+    group: HTMLElement | null
+    groupHeight: number
+    lastRowIndex?: number
+    settlingLayout?: boolean
+    viewport: HTMLElement
+    viewportHeight: number
+    viewportWidth: number
+  } | null>(null)
+  const detachedByCompactDisclosureRef = useRef(false)
   const pendingChatSessionAnchorRef = useRef<PendingChatSessionAnchor | null>(
     initialChatScrollSession?.anchor
       ? {
@@ -1842,12 +1983,21 @@ export function ChatContainer({
         }
       : null
   )
+  const [chatSessionAnchorPhase, setChatSessionAnchorPhase] = useState<"restoring" | "window-loaded" | "layout" | null>(
+    initialChatScrollSession?.anchor ? "restoring" : null
+  )
+  const clearPendingChatSessionAnchor = useCallback(() => {
+    if (!pendingChatSessionAnchorRef.current) return
+    pendingChatSessionAnchorRef.current = null
+    setChatSessionAnchorPhase(null)
+  }, [])
   const [chatScrollUiState, setChatScrollUiState] = useState(() => ({
     generation: chatScrollStateRef.current?.generation ?? 0,
     mode: chatScrollStateRef.current?.mode ?? "initializing",
     hasUnread: chatScrollStateRef.current?.hasUnread ?? false,
     unreadCount: chatScrollStateRef.current?.unreadCount ?? 0
   }))
+  const cancelWidthAnchorRef = useRef<((forgetAnchor?: boolean) => void) | undefined>(undefined)
   const pendingBottomScrollEffectRef = useRef<ChatScrollEffect | null>(null)
   const bottomScrollFrameRef = useRef<number | null>(null)
   const bottomSettleAttemptRef = useRef(0)
@@ -1877,6 +2027,7 @@ export function ChatContainer({
   const navigation = useThreadSearch((state) => state.navigation &&
     isThreadSearchSurface(state.navigation, threadId, surface, state.projectRoute) ? state.navigation : null)
   const [searchReveal, setSearchReveal] = useState<ChatSearchReveal | null>(null)
+  const readingSearchHitRef = useRef<ChatSearchReadingHit | null>(null)
   const searchIndexerRef = useRef<ReturnType<typeof createChatSearchIndexer> | null>(null)
   const searchLocalCorpus = useCallback((corpus: ChatSearchCorpus, query: string) => {
     searchIndexerRef.current ??= createChatSearchIndexer()
@@ -1927,11 +2078,21 @@ export function ChatContainer({
     useState<UserInputRequestDialogLayout | null>(null)
   const [goalDetailsOpen, setGoalDetailsOpen] = useState(false)
   // Skill creation human-confirmation state
-  const [skillConfirmRequest, setSkillConfirmRequest] = useState<SkillConfirmRequest | null>(null)
+  const [localSkillConfirmRequest, setSkillConfirmRequest] = useState<SkillConfirmRequest | null>(null)
   // Skill intent banner state ("Want to save as a skill?")
-  const [skillIntentRequest, setSkillIntentRequest] = useState<SkillIntentBannerRequest | null>(
+  const [localSkillIntentRequest, setSkillIntentRequest] = useState<SkillIntentBannerRequest | null>(
     null
   )
+  const sideSkillRequests = useBtwChat(state => surface === "btw"
+    ? state.tabs.find(tab => tab.id === threadId)?.skillRequests
+    : undefined
+  )
+  const skillConfirmRequest = surface === "btw"
+    ? sideSkillRequests?.find(entry => entry.kind === "confirm")?.request ?? null
+    : localSkillConfirmRequest
+  const skillIntentRequest = surface === "btw"
+    ? sideSkillRequests?.find(entry => entry.kind === "intent")?.request ?? null
+    : localSkillIntentRequest
 
   // Skill generation state stored globally so RightPanel can render the virtual subagent card
   const { setSkillGenerationPhase, appendSkillGenerationToken, setSkillRetryContext } = useAppStore(
@@ -1947,6 +2108,9 @@ export function ChatContainer({
   const [yoloModePending, setYoloModePending] = useState(false)
   const [yoloEnableConfirmOpen, setYoloEnableConfirmOpen] = useState(false)
   const [composerSettingsOpen, setComposerSettingsOpen] = useState(false)
+  const [commitSettingsContainer, setCommitSettingsContainer] = useState<HTMLDivElement | null>(null)
+  const composerSettingsTriggerRef = useRef<HTMLButtonElement>(null)
+  const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const yoloModeLoaded = yoloModeLoadState === "loaded"
   const yoloModeLoadFailed = yoloModeLoadState === "failed"
@@ -1980,9 +2144,7 @@ export function ChatContainer({
   const wasLoadingRef = useRef(false)
   const loadingMessageCountRef = useRef(0)
   const [modelContextLimit, setModelContextLimit] = useState<number | undefined>(undefined)
-  const initialThreadMetadata = useAppStore
-    .getState()
-    .threads.find((thread) => thread.thread_id === threadId)?.metadata
+  const initialThreadMetadata = currentThread?.metadata
   const initialAgentMode: ChatAgentMode = isWorkflowModeMetadata(initialThreadMetadata)
     ? "workflow"
     : isCoordinatorModeMetadata(initialThreadMetadata)
@@ -2006,6 +2168,12 @@ export function ChatContainer({
   const queuedEditRequestRef = useRef(0)
   const guidingQueuedMessageIdsRef = useRef(new Set<string>())
   const [queuePumpTick, setQueuePumpTick] = useState(0)
+  const [checkedImageReceiptKey, setCheckedImageReceiptKey] = useState("")
+  const [observedImageReceipt, setObservedImageReceipt] = useState<{
+    threadId: string
+    id: string
+    status: "pending" | "running" | "awaiting"
+  } | null>(null)
   const subscribeToSubmitRelease = useCallback(
     (listener: () => void) => subscribeSubmitInFlightRelease(submitInFlightRef, threadId, listener),
     [submitInFlightRef, threadId]
@@ -2037,7 +2205,6 @@ export function ChatContainer({
   }, [streamData.stream, managedTurn])
 
   const {
-    threads,
     models,
     createThread,
     forkThread,
@@ -2050,7 +2217,6 @@ export function ChatContainer({
     requestOpenRightPanelSystemConstraints
   } = useAppStore(
     useShallow((state) => ({
-      threads: state.threads,
       models: state.models,
       createThread: state.createThread,
       forkThread: state.forkThread,
@@ -2064,10 +2230,6 @@ export function ChatContainer({
     }))
   )
   const [forkingMessageId, setForkingMessageId] = useState<string | null>(null)
-  const currentThread = useMemo(
-    () => threads.find((thread) => thread.thread_id === threadId) ?? null,
-    [threadId, threads]
-  )
   const currentForkWorkspacePath = useMemo(
     () => getForkWorkspacePath(currentThread),
     [currentThread]
@@ -2229,9 +2391,7 @@ export function ChatContainer({
   )
 
   const loadResolvedAgentMode = useCallback(async (): Promise<ChatAgentMode> => {
-    const currentThread = useAppStore
-      .getState()
-      .threads.find((thread) => thread.thread_id === threadId)
+    const currentThread = selectThreadSummary(useAppStore.getState(), threadId)
     if (currentThread) {
       return resolveAgentMode(currentThread.metadata ?? {})
     }
@@ -2239,19 +2399,19 @@ export function ChatContainer({
     return resolveAgentMode(thread?.metadata ?? {})
   }, [resolveAgentMode, threadId])
 
+  const hasThreadSummary = currentThread !== null
   useEffect(() => {
     let cancelled = false
-    const currentThread = threads.find((thread) => thread.thread_id === threadId)
     const metadataDerivedMode: ChatAgentMode =
-      disableCoordinatorModeOption && isCoordinatorModeMetadata(currentThread?.metadata)
+      disableCoordinatorModeOption && isCoordinatorModeMetadata(initialThreadMetadata)
         ? "normal"
-        : disableWorkflowModeOption && isWorkflowModeMetadata(currentThread?.metadata)
+        : disableWorkflowModeOption && isWorkflowModeMetadata(initialThreadMetadata)
           ? "normal"
-          : isWorkflowModeMetadata(currentThread?.metadata)
+          : isWorkflowModeMetadata(initialThreadMetadata)
             ? "workflow"
-            : isCoordinatorModeMetadata(currentThread?.metadata)
+            : isCoordinatorModeMetadata(initialThreadMetadata)
               ? "coordinator"
-              : isMultiModeMetadata(currentThread?.metadata)
+              : isMultiModeMetadata(initialThreadMetadata)
                 ? "multi"
                 : "normal"
     setAgentMode(metadataDerivedMode)
@@ -2274,7 +2434,8 @@ export function ChatContainer({
     }
   }, [
     threadId,
-    threads,
+    initialThreadMetadata,
+    hasThreadSummary,
     loadResolvedAgentMode,
     disableCoordinatorModeOption,
     disableWorkflowModeOption
@@ -2382,6 +2543,7 @@ export function ChatContainer({
     messagesContentVersion,
     queuedMessages,
     queueAutoDrainSuppressed,
+    compactTurnOutcomes,
     toolCallStates,
     pendingApprovals,
     goalUi,
@@ -2399,6 +2561,7 @@ export function ChatContainer({
     harnessAgentmdLoadStatus,
     currentModel,
     draftInput: input,
+    draftPromptHistoryCursor,
     draftBotReplyTo,
     draftBotMentions,
     draftAttachments: attachments,
@@ -2450,6 +2613,7 @@ export function ChatContainer({
     reorderQueuedMessages,
     promoteQueuedMessage,
     setQueueAutoDrainSuppressed,
+    recordCompactTurnOutcome,
     refreshGoalUi,
     setError,
     clearError,
@@ -2461,6 +2625,7 @@ export function ChatContainer({
     setDraftBotReplyTo,
     setDraftAttachments: setAttachments,
     setDraftMentionedWorkspaceFiles: setMentionedFiles,
+    setWorkspaceFiles,
     setHarnessNextActionDialogTips,
     setDraftSkill: setSelectedSkill,
     draftBuiltinBrowser: selectedBuiltinBrowser,
@@ -2767,7 +2932,24 @@ export function ChatContainer({
   )
 
   // ── File attachments state ──
-  const [attachmentLoading, setAttachmentLoading] = useState(false)
+  const [managedAttachmentLoading, setAttachmentLoading] = useState(false)
+  const managedUpload = Boolean(managedTurn)
+  const readBotAttachmentImages = managedTurn?.readAttachmentImages
+  const readAttachmentImages = useCallback(async (file: FileAttachment) => {
+    if (file.botInputId) return await readBotAttachmentImages?.(file.botInputId) ?? []
+    if (managedUpload) return []
+    return Promise.all(attachmentImages(file).map(async ({ id, filename }) => ({
+      filename,
+      url: await window.api.file.readDraftChatImage({ threadId, workspacePath: workspacePath ?? null, imageId: id })
+    })))
+  }, [managedUpload, readBotAttachmentImages, threadId, workspacePath])
+  const uploadDraft = useMemo(() => ({ threadId, workspacePath, managedUpload }),
+    [threadId, workspacePath, managedUpload])
+  const uploadDraftRef = useRef(uploadDraft)
+  uploadDraftRef.current = uploadDraft
+  const ordinaryUploadPending = useRef<typeof uploadDraft | null>(null)
+  const [ordinaryReadOwner, setOrdinaryReadOwner] = useState<typeof uploadDraft | null>(null)
+  const attachmentLoading = managedAttachmentLoading || ordinaryReadOwner === uploadDraft
   const [dragOver, setDragOver] = useState(false)
   const attachmentsRef = useRef(attachments)
   const managedAttachmentPendingRef = useRef(false)
@@ -2793,6 +2975,8 @@ export function ChatContainer({
   }, [workspacePath, historyLoading, historyOnly, mentionedFiles, setMentionedFiles])
   useEffect(
     () => () => {
+      // A submitted side question keeps reading its files when its tab is hidden.
+      if (surface === "btw" && !isBtwSubmissionBlocked(threadId)) return
       for (const requestToken of activeAtFilePreviewTokensRef.current) {
         void window.api.workspace.cancelFilePreview({
           lanePrefix: AT_FILE_PREVIEW_LANE,
@@ -2801,7 +2985,7 @@ export function ChatContainer({
       }
       activeAtFilePreviewTokensRef.current.clear()
     },
-    []
+    [surface, threadId]
   )
 
   const totalAttachmentChars = useMemo(
@@ -2814,26 +2998,43 @@ export function ChatContainer({
   )
   const totalPendingFileChars = totalAttachmentChars + totalMentionedFileChars
   const totalPendingFileCount = attachments.length + mentionedFiles.length
+  const sideReferences = useBtwReferences(surface === "btw" ? threadId : undefined)
   const hasPendingFilePayload = totalPendingFileCount > 0
 
   const handleAttachmentInputs = useCallback(
-    async (inputs: PendingAttachmentInput[]) => {
-      if (inputs.length === 0 || attachmentLoading) return
-      setAttachmentLoading(true)
+    async (inputsOrPicker: PendingAttachmentInput[] | (() => Promise<PendingAttachmentInput[]>)) => {
+      if (ordinaryUploadPending.current === uploadDraft || managedAttachmentLoading || managedUpload) return
+      const initialDraft = threadContext.getThreadState(threadId)
+      const isCurrent = () => chatViewMountedRef.current && uploadDraftRef.current === uploadDraft &&
+        threadContext.getThreadState(threadId).draftAttachments === initialDraft.draftAttachments &&
+        threadContext.getThreadState(threadId).draftMentionedWorkspaceFiles === initialDraft.draftMentionedWorkspaceFiles
+      ordinaryUploadPending.current = uploadDraft
+      setOrdinaryReadOwner(uploadDraft)
+      const stagedImages: string[] = []
       clearError()
       try {
+        const inputs = typeof inputsOrPicker === "function"
+          ? await readForCurrentAttachmentDraft(isCurrent, inputsOrPicker) : inputsOrPicker
+        if (!inputs || !isCurrent()) return
         const snapshot = attachmentsRef.current
+        const added: FileAttachment[] = []
         let currentCount = snapshot.length + mentionedFilesRef.current.length
-        let currentChars = snapshot.reduce((sum, a) => sum + a.content.length, 0)
+        let currentChars = snapshot.reduce((sum, a) => sum + a.content.length, 0) +
+          mentionedFilesRef.current.reduce((sum, file) => sum + (file.contentChars ?? 0), 0)
         const existingPaths = new Set([
           ...snapshot.map((a) => a.filePath),
           ...mentionedFilesRef.current.map((item) => item.absolutePath)
         ])
 
         for (const input of inputs) {
-          const displayIdentity = input.kind === "selected" ? input.filePath : input.fileName
+          if (!isCurrent()) return
+          const displayIdentity = input.kind === "selected" ? input.filePath : input.file.name
+          if (surface === "btw" && isChatImagePath(displayIdentity)) {
+            setError("请在主对话发送图片或含图片的文档。")
+            continue
+          }
           // #7: skip duplicates
-          if (existingPaths.has(displayIdentity)) {
+          if (!isChatImagePath(displayIdentity) && existingPaths.has(displayIdentity)) {
             const dupName = displayIdentity.replace(/^.*[/\\]/, "") || displayIdentity
             setError(`文件"${dupName}"已添加，跳过重复`)
             continue
@@ -2847,7 +3048,7 @@ export function ChatContainer({
             if (ext === ".doc") {
               setError(`不支持的文件类型"${fileName}"；${DOC_SAVE_AS_DOCX_HINT}`)
             } else {
-              setError(`不支持的文件类型"${fileName}"，仅支持 txt、md、csv、docx、xlsx、xls`)
+              setError(`不支持的文件类型"${fileName}"，仅支持 ${chatUploadLabel}`)
             }
             continue
           }
@@ -2858,25 +3059,47 @@ export function ChatContainer({
           }
 
           const remaining = MAX_TOTAL_CHARS - currentChars
-          if (remaining <= 0) {
+          if (remaining <= 0 && !chatImageExtensions.includes(ext) && !isVisualDocumentPath(displayIdentity)) {
             setError(`附件总内容已达上限（${MAX_TOTAL_CHARS.toLocaleString()} 字符）`)
-            break
+            continue
           }
-          const result =
-            input.kind === "selected"
-              ? await window.api.file.parseSelected({
+          const file = input.kind === "file" ? input.file : undefined
+          if (file && file.size > MAX_ATTACHMENT_FILE_BYTES) {
+            setError("单文件不超过 5MB")
+            continue
+          }
+          const parseInput = async () => {
+            if (input.kind === "selected") {
+              return window.api.file.parseSelected({
+                  threadId,
+                  workspacePath: uploadDraft.workspacePath ?? null,
                   grant: input.grant,
                   filePath: input.filePath,
-                  maxLength: remaining
-                })
-              : await window.api.file.parseBytes({
-                  fileName: input.fileName,
-                  bytes: input.bytes,
-                  maxLength: remaining
-                })
+                  maxLength: Math.max(1, remaining)
+              })
+            }
+            const file = input.file
+            const bytes = await readForCurrentAttachmentDraft(isCurrent, async () => await file.arrayBuffer())
+            if (!bytes) return undefined
+            return window.api.file.parseBytes({
+                  threadId,
+                  workspacePath: uploadDraft.workspacePath ?? null,
+                  fileName: file.name,
+                  bytes,
+                  maxLength: Math.max(1, remaining)
+            })
+          }
+          const result = await parseInput()
+          const selectedImages = result?.attachment ? attachmentImages(result.attachment) : []
+          stagedImages.push(...selectedImages.map(image => image.id))
+          if (!result || !isCurrent()) return
+          if (surface === "btw" && selectedImages.length) {
+            setError("请在主对话发送图片或含图片的文档。")
+            continue
+          }
           if (result.success && result.attachment) {
             // #12: skip empty files
-            if (!result.attachment.content.trim()) {
+            if (!selectedImages.length && !result.attachment.content.trim()) {
               if (result.attachment.filename.toLowerCase().endsWith(".docx")) {
                 setError(
                   `文件 "${result.attachment.filename}" 内容为空；若原始文件为 doc，请${DOC_SAVE_AS_DOCX_HINT}`
@@ -2886,21 +3109,48 @@ export function ChatContainer({
               }
               continue
             }
-            setAttachments((prev) => [...prev, result.attachment!])
+            if (remaining <= 0 && !selectedImages.length) {
+              setError("附件文字已达上限，请缩减文字附件后重试。")
+              continue
+            }
+            const attachment = remaining <= 0 && result.attachment.content.length
+              ? { ...result.attachment, content: "", truncated: true }
+              : result.attachment
+            if ([...snapshot, ...added, attachment].flatMap(attachmentImages).length > MAX_CHAT_IMAGES) {
+              setError("每条消息最多发送 3 张图片，含文档内嵌图片")
+              continue
+            }
+            added.push(attachment.image ? { ...attachment, image: { ...attachment.image,
+              draftWorkspace: normalizeGitWorkspacePathKey(uploadDraft.workspacePath ?? "") } } : attachment)
             existingPaths.add(result.attachment.filePath)
             currentCount++
-            currentChars += result.attachment.content.length
+            currentChars += attachment.content.length
           } else {
             setError(result.error || "文件解析失败")
           }
         }
+        if (added.length && isCurrent()) {
+          setAttachments([...snapshot, ...added])
+          const adopted = new Set(added.flatMap(attachmentImages).map(image => image.id))
+          for (let i = stagedImages.length - 1; i >= 0; i--) {
+            if (adopted.has(stagedImages[i])) stagedImages.splice(i, 1)
+          }
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "文件处理异常")
+        if (isCurrent()) setError(err instanceof Error ? err.message : "文件处理异常")
       } finally {
-        setAttachmentLoading(false)
+        for (let offset = 0; offset < stagedImages.length; offset += MAX_CHAT_IMAGES) {
+          void window.api.file.updateImageOwners({ action: "discard", threadId,
+            workspacePath: uploadDraft.workspacePath ?? null,
+            ids: stagedImages.slice(offset, offset + MAX_CHAT_IMAGES) }).catch(() => undefined)
+        }
+        if (ordinaryUploadPending.current === uploadDraft) {
+          ordinaryUploadPending.current = null
+          if (chatViewMountedRef.current) setOrdinaryReadOwner(null)
+        }
       }
     },
-    [setError, clearError, attachmentLoading, setAttachments]
+    [uploadDraft, managedUpload, managedAttachmentLoading, surface, threadId, threadContext, setError, clearError, setAttachments]
   )
 
   const addManagedAttachments = useCallback(
@@ -2921,8 +3171,8 @@ export function ChatContainer({
         MAX_TOTAL_CHARS -
         existingAttachments.reduce((sum, item) => sum + item.content.length, 0) -
         existingMentions.reduce((sum, item) => sum + (item.contentChars ?? 0), 0)
-      if (maxFiles <= 0 || maxChars <= 0) {
-        setError(maxFiles <= 0 ? `最多只能添加 ${MAX_ATTACHMENTS} 个文件` : "附件内容已达上限")
+      if (maxFiles <= 0) {
+        setError(`最多只能添加 ${MAX_ATTACHMENTS} 个文件`)
         return
       }
       managedAttachmentPendingRef.current = true
@@ -2930,7 +3180,7 @@ export function ChatContainer({
       clearError()
       const originalWorkspace = normalizeWorkspacePathKey(workspacePathRef.current)
       try {
-        const files = await collect(replacement ? 1 : maxFiles, maxChars)
+        const files = await collect(replacement ? 1 : maxFiles, Math.max(0, maxChars))
         if (!chatViewMountedRef.current) return
         if (replacement && (currentThreadIdRef.current !== threadId ||
           !managedTurnRef.current?.attachFiles || managedTurnRef.current.composerReadOnlyReason)) return
@@ -2977,20 +3227,23 @@ export function ChatContainer({
       setError(`最多只能添加 ${MAX_ATTACHMENTS} 个文件`)
       return
     }
-    const result = await window.api.file.select()
-    if (result.error) setError(result.error)
-    if (!result.canceled && result.files.length > 0) {
-      await handleAttachmentInputs(
-        result.files.map((file) => ({ kind: "selected" as const, ...file }))
-      )
-    }
-  }, [handleAttachmentInputs, setError, managedTurn, addManagedAttachments])
+    await handleAttachmentInputs(async () => {
+      const result = await window.api.file.select()
+      if (result.error && uploadDraftRef.current === uploadDraft) setError(result.error)
+      return result.canceled ? [] : result.files.map(file => ({ kind: "selected", ...file }))
+    })
+  }, [handleAttachmentInputs, setError, managedTurn, addManagedAttachments, uploadDraft])
 
   const removeAttachment = useCallback(
     (index: number) => {
+      const removed = attachments[index]
+      const ids = removed ? attachmentImages(removed).map(image => image.id) : []
       setAttachments((prev) => prev.filter((_, i) => i !== index))
+      if (ids.length && !managedUpload)
+        void window.api.file.updateImageOwners({ action: "discard", threadId, workspacePath: workspacePath ?? null,
+          ids }).catch(() => undefined)
     },
-    [setAttachments]
+    [attachments, managedUpload, setAttachments, threadId, workspacePath]
   )
   const removeMentionedFile = useCallback((index: number) => {
     setMentionedFiles((prev) => prev.filter((_, i) => i !== index))
@@ -3029,23 +3282,7 @@ export function ChatContainer({
           })
           return
         }
-        const inputs: PendingAttachmentInput[] = []
-        for (const file of dropped) {
-          const lastDot = file.name.lastIndexOf(".")
-          const ext = lastDot >= 0 ? file.name.substring(lastDot).toLowerCase() : ""
-          if (!SUPPORTED_EXTS.has(ext)) {
-            setError(`不支持的文件类型"${file.name}"，仅支持 txt、md、csv、docx、xlsx、xls`)
-            continue
-          }
-          if (file.size > MAX_ATTACHMENT_FILE_BYTES) {
-            setError(`文件"${file.name}"过大，单文件不超过 5MB`)
-            continue
-          }
-          inputs.push({ kind: "bytes", fileName: file.name, bytes: await file.arrayBuffer() })
-        }
-        if (inputs.length > 0) {
-          await handleAttachmentInputs(inputs)
-        }
+        await handleAttachmentInputs(dropped.map(file => ({ kind: "file", file })))
       }
     },
     [handleAttachmentInputs, attachmentLoading, setError, managedTurn, addManagedAttachments]
@@ -3359,7 +3596,17 @@ export function ChatContainer({
 
   // Guards against a rapid double-click on the git_push approve button firing two
   // workspace:pushWorktree calls before the pending approval is cleared on re-render.
+  const visiblePushThread = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    visiblePushThread.current = visible && !historyOnly ? threadId : null
+    return () => { visiblePushThread.current = null }
+  }, [visible, historyOnly, threadId])
   const gitPushInFlightRef = useRef<Set<string>>(new Set())
+  const legacyApprovalOwnerRef = useRef<{
+    request: HITLRequest
+    readUserMessageId: () => string | undefined
+    trackCompactOutcome: boolean
+  } | null>(null)
   const handleApprovalDecision = useCallback(
     async (decision: ChatApprovalDecision): Promise<void> => {
       if (historyOnly || !pendingApproval) return
@@ -3384,15 +3631,16 @@ export function ChatContainer({
           setToolCallState(toolCallId, { status: "running" })
           removePendingApproval(pendingApproval.id)
           try {
-            const res = await window.api.workspace.pushWorktree(threadId, {
-              worktreePath:
-                typeof approvalAny.suggestedGitWorktreePath === "string"
-                  ? approvalAny.suggestedGitWorktreePath
-                  : undefined
+            const res = await runChatGitPush({
+              threadId, requestId, autoApproved: autoApproveGitPush, visibleThread: visiblePushThread,
+              worktreePath: typeof approvalAny.suggestedGitWorktreePath === "string"
+                ? approvalAny.suggestedGitWorktreePath : undefined,
+              interrupt: () => setToolCallState(toolCallId, { status: "interrupted", reason: "推送已取消" })
             })
+            if (!res) return
             if (!res.success) {
               setToolCallState(toolCallId, {
-                status: "failed",
+                status: res.kind === "cancelled" ? "interrupted" : "failed",
                 reason: res.error || "推送失败"
               })
             }
@@ -3444,6 +3692,9 @@ export function ChatContainer({
         removePendingApproval(pendingApproval.id)
         return
       }
+      const recordedOwner = legacyApprovalOwnerRef.current
+      const owner = recordedOwner?.request === pendingApproval ? recordedOwner : undefined
+      const ownerUserMessageId = owner?.readUserMessageId()
       setToolCallState(pendingApproval.tool_call?.id || "", {
         status:
           decision === "approve" ||
@@ -3458,6 +3709,8 @@ export function ChatContainer({
         const legacyDecision =
           decision === "approve_session" || decision === "approve_permanent" ? "approve" : decision
         await stream.submit(null, {
+          trackCompactOutcome: Boolean(ownerUserMessageId && owner?.trackCompactOutcome),
+          visibleUserMessageId: ownerUserMessageId,
           command: {
             resume: {
               decision: legacyDecision,
@@ -3481,6 +3734,7 @@ export function ChatContainer({
     [
       currentModel,
       agentMode,
+      autoApproveGitPush,
       historyOnly,
       pendingApproval,
       setToolCallState,
@@ -3508,6 +3762,7 @@ export function ChatContainer({
           suggestedCommitFilePaths?: string[]
           suggestedCommitFileBasePath?: string
           suggestedGitWorktreePath?: string
+          commitBindingVersion?: string
           suggestedGitRepositories?: Array<{
             path: string
             displayPath: string
@@ -3630,6 +3885,18 @@ export function ChatContainer({
     () => getThreadDisplayBaseline(threadMessages, messagesContentVersion),
     [messagesContentVersion, threadMessages]
   )
+  const retainedHistory = useMemo(() => {
+    if (!historyWindowGap) return undefined
+    return { messages: threadMessages, tailStart: findThreadMessageGapTailStart(threadMessages, historyWindowGap) }
+  }, [historyWindowGap, threadMessages])
+  const historyGapBeforeRawMessageId = retainedHistory && (threadMessages[retainedHistory.tailStart]?.id ?? null)
+  const compactEnabled = useCompactToolDisplay(captureCompactReadingAnchor) && surface !== "bot"
+  // Count visible rows in the retained prefix before live ordering can move a receipt.
+  const compactGapIndex = useMemo(() => {
+    if (!compactEnabled || historyGapBeforeRawMessageId === undefined) return undefined
+    return historyGapBeforeRawMessageId === null ? threadDisplayBaseline.length
+      : resolveChatSearchContiguousTailStart(threadMessages, threadDisplayBaseline, historyGapBeforeRawMessageId)
+  }, [compactEnabled, historyGapBeforeRawMessageId, threadDisplayBaseline, threadMessages])
   const liveDisplayProjection = threadProjectionRuntime.projectLiveDisplayMessages(
     threadMessages,
     streamData.liveMessages || []
@@ -3645,11 +3912,47 @@ export function ChatContainer({
     liveDisplayMessages,
     streamData.messages,
     messagesContentVersion,
-    liveDisplayProjection
+    liveDisplayProjection,
+    streamData.stream?.messageOrderRevision,
+    compactGapIndex,
+    retainedHistory
   )
   const displayMessages = displayMessageProjection.messages
   const displayMessagesContentVersion = displayMessageProjection.contentVersion
   const displayMessagesStructureVersion = displayMessageProjection.structureVersion
+  const historyGapMessageIndex = useMemo(() => {
+    if (compactEnabled || !historyGapBeforeRawMessageId) return compactGapIndex
+    const index = displayMessageProjection.indexById.get(historyGapBeforeRawMessageId)
+    if (index !== undefined) return index
+    const boundary = threadDisplayBaseline[resolveChatSearchContiguousTailStart(
+      threadMessages, threadDisplayBaseline, historyGapBeforeRawMessageId
+    )]
+    return boundary && displayMessageProjection.indexById.get(boundary.id)
+  }, [compactEnabled, compactGapIndex, historyGapBeforeRawMessageId, threadMessages, threadDisplayBaseline,
+    displayMessageProjection.indexById, displayMessagesStructureVersion])
+  // Values hints can reorder results sharing one provider call ID. Prove the
+  // pairs on the same order used by the tool cards before filtering any rows.
+  const replayProjection = threadProjectionRuntime.projectReplayAliases(displayMessageProjection, compactGapIndex)
+  const replayAliases = resolveChatReplayAliases(
+    replayProjection.aliases,
+    liveDisplayMessages,
+    displayMessageProjection,
+    liveDisplayProjection.messageIds
+  )
+  const assistantReplayContent = replayAliases === replayProjection.aliases
+    ? replayProjection.assistantContent
+    : noReplayAssistantContent
+  const toolDerivationProjection = threadProjectionRuntime.projectToolDerivationMessages(
+    displayMessages,
+    displayMessageProjection.changedMessages,
+    displayMessagesStructureVersion,
+    replayAliases.size ? replayAliases : undefined
+  )
+  const toolDerivationMessages = toolDerivationProjection.messages
+  const resolveDisplayMessageId = useCallback(
+    (messageId: string) => replayAliases.get(messageId) ?? messageId,
+    [replayAliases]
+  )
   const chatScrollQuestionStructureRevision =
     threadProjectionRuntime.projectChatScrollQuestionRevision({
       scopeKey: threadId,
@@ -3741,13 +4044,6 @@ export function ChatContainer({
     hookLogBuckets
   })
 
-  // Fold the actual committed + streamed timeline. The parent only owns committed history.
-  // Reuse the existing tool projection version so ordinary text tokens do not rescan results.
-  const toolDerivationProjection = threadProjectionRuntime.projectToolDerivationMessages(
-    displayMessages,
-    displayMessageProjection.changedMessages,
-    displayMessagesStructureVersion
-  )
   const inlineQuestion = useMemo(() => {
     const callId =
       surface === "bot" && canAnswerUserInput && pendingUserInput?.threadId === threadId
@@ -3782,46 +4078,163 @@ export function ChatContainer({
         : parentToolPresentation?.(tool, result, assistantMessageId, deliveryScope),
     [showExecutionDetails, searchExpandsExecutionDetails, inlineQuestionCallId, parentToolPresentation]
   )
-  // Ordinary assistant tokens update only the changed display slot. Keep the
-  // tool projection stable and replace a slot only when that changed row is
-  // itself tool-relevant.
-  const toolDerivationMessages = toolDerivationProjection.messages
-  const toolResults = threadProjectionRuntime.projectToolResults(
-    toolDerivationMessages,
-    toolDerivationProjection.version
-  )
 
   const { assistantDurationMsById, userSendTimeLabelById } =
     threadProjectionRuntime.projectTimingMeta(displayMessages, displayMessagesStructureVersion)
 
   const presentedApproval = historyOnly ? null : pendingApproval
-  const { toolCallDisplayStates, pendingApprovalToolCallKeys } =
+  function captureCompactReadingAnchor() {
+    if (surface === "bot") return
+    if (pendingChatSessionAnchorRef.current?.loadingWindow) {
+      cancelMessageWindowLoad()
+      clearPendingChatSessionAnchor()
+    }
+    const range = readingSearchHitRef.current?.range
+    if (range && (range.collapsed || !scrollParent?.contains(range.commonAncestorContainer))) {
+      readingSearchHitRef.current = null
+    }
+    const state = chatScrollStateRef.current
+    if (!scrollParent || state?.threadId !== threadId ||
+        !isChatScrollDetached(state) || pendingChatSessionAnchorRef.current ||
+        pendingDurableHistoryAnchorRef.current || pendingDurableSearchRevealIdRef.current) return
+    const selected = searchOpen ? readingSearchHitRef.current : null
+    const origin = selected?.range.startContainer.parentElement
+    const row = origin?.closest<HTMLElement>("[data-chat-message-id]")
+    const isExcerpt = Boolean(origin?.closest("[data-chat-search-context-key]"))
+    let anchor: Pick<PendingChatSessionAnchor, "messageId" | "offsetFromViewportTop" | "searchHit"> | undefined
+    if (selected && (compactEnabled || isExcerpt) &&
+        row?.dataset.chatMessageId && scrollParent.contains(row) &&
+        isChatSearchRangeVisible(scrollParent, selected.range)) {
+      const hit = selected.range.getBoundingClientRect()
+      const viewport = scrollParent.getBoundingClientRect()
+      const inset = chatScrollInsets(scrollParent)
+      if (hit.top >= viewport.top + inset.top && hit.bottom <= viewport.bottom - inset.bottom) {
+        anchor = {
+          messageId: row.dataset.chatMessageId,
+          offsetFromViewportTop: row.getBoundingClientRect().top - viewport.top,
+          searchHit: {
+            location: selected.location, query: selected.query,
+            offsetFromViewportTop: hit.top - viewport.top
+          }
+        }
+      }
+    }
+    anchor ??= captureReadingAnchor(scrollParent)
+    if (!anchor) return
+    cancelWidthAnchorRef.current?.(true)
+    pendingChatSessionAnchorRef.current = { ...anchor, threadId, attempt: 0, stableFrames: 0 }
+    setChatSessionAnchorPhase("layout")
+  }
+  const lastOldIndex = compactGapIndex === undefined ? undefined : compactGapIndex - 1
+  const compactToolTailStart = useMemo(() => {
+    if (compactGapIndex === undefined) return undefined
+    return compactToolTailIndex(toolDerivationMessages, displayMessageProjection.indexById, compactGapIndex)
+  }, [compactGapIndex, toolDerivationMessages, displayMessageProjection.indexById, displayMessagesStructureVersion])
+  const toolResults = threadProjectionRuntime.projectToolResults(
+    toolDerivationMessages, toolDerivationProjection.version, compactToolTailStart
+  )
+  const restoringChatSessionAnchor = compactEnabled && (
+    chatSessionAnchorPhase === "restoring" || chatSessionAnchorPhase === "window-loaded"
+  )
+  const hasDurableCompactHistory = compactEnabled && historyLoadedMessageCount > 0
+  const [restoredCompactStops, setRestoredCompactStops] =
+    useState<{ threadId: string; userMessageIds?: string[] }>()
+  const compactStopRestorePending = hasDurableCompactHistory && restoredCompactStops?.threadId !== threadId
+  useEffect(() => {
+    if (!hasDurableCompactHistory || !visible) return
+    let current = true
+    setRestoredCompactStops((previous) =>
+      previous?.threadId === threadId && previous.userMessageIds === undefined ? undefined : previous
+    )
+    async function restore(): Promise<void> {
+      try {
+        const userMessageIds = await window.api.threads.getInterruptedTurnUserIds(threadId)
+        if (!current) return
+        setRestoredCompactStops((previous) =>
+          previous?.threadId === threadId && previous.userMessageIds?.length === userMessageIds.length &&
+          previous.userMessageIds.every((id, index) => id === userMessageIds[index])
+            ? previous
+            : { threadId, userMessageIds }
+        )
+      } catch (error) {
+        if (!current) return
+        console.warn("[ChatContainer] Failed to restore stopped compact turns:", error)
+        // An unavailable lookup must not replace IDs from an earlier successful read.
+        setRestoredCompactStops((previous) => previous?.threadId === threadId ? previous : { threadId })
+      }
+    }
+    void restore()
+    return () => {
+      current = false
+    }
+  }, [hasDurableCompactHistory, threadId, visible])
+  const profileCompactStops = useMemo(
+    () => compactEnabled ? readCompactStopsBeforeGuideReply(threadId) : [],
+    [compactEnabled, compactTurnOutcomes, isLoading, threadId]
+  )
+  const projectedCompactTurnOutcomes = useMemo(() => {
+    if (!compactEnabled) return compactTurnOutcomes
+    const checkpointStops = restoredCompactStops?.threadId === threadId ? restoredCompactStops.userMessageIds : undefined
+    if (!checkpointStops?.length && !profileCompactStops.length) return compactTurnOutcomes
+    const outcomes = new Map<string, CompactTurnOutcome>(
+      [...checkpointStops ?? [], ...profileCompactStops].map((id) => [id, "interrupted"])
+    )
+    for (const [id, outcome] of compactTurnOutcomes ?? []) outcomes.set(id, outcome)
+    return outcomes
+  }, [compactEnabled, compactTurnOutcomes, profileCompactStops, restoredCompactStops, threadId])
+  const { toolCallDisplayStates, pendingApprovalToolCallKeys, completedTodoKeys, deliveredFileKeys } =
     threadProjectionRuntime.projectToolCallDisplayState({
       messages: toolDerivationMessages,
       projectionVersion: toolDerivationProjection.version,
       toolResults,
       toolCallStates,
       pendingApproval: presentedApproval,
+      compactEnabled,
       isLoading,
+      historyGapIndex: compactGapIndex,
+      toolTailStart: compactToolTailStart,
       compute: () => {
+        const gapCalls = compactGapToolKeys(
+          displayMessages,
+          lastOldIndex,
+          replayAliases.size ? replayAliases : undefined
+        )
         const orderedToolCalls: Array<{
           key: string
           call: { id: string; name: string; args: Record<string, unknown> }
+          historicalStatus?: ToolCallStatus
+          beforeGap: boolean
         }> = []
 
-        for (const message of toolDerivationMessages) {
+        const lastOccurrenceKeyByCallId = new Map<string, string>()
+        let deliveredFileKeys: Set<string> | undefined
+        for (const [messageIndex, message] of toolDerivationMessages.entries()) {
           if (!Array.isArray(message.tool_calls)) continue
           message.tool_calls.forEach((toolCall, index) => {
             if (!toolCall?.id) return
+            const key = getWorkerToolUiKey(message.id, toolCall.id, index)
+            // Live state and approvals carry only a raw call ID, so they belong to the contiguous tail.
+            if (compactToolTailStart === undefined || messageIndex >= compactToolTailStart) {
+              lastOccurrenceKeyByCallId.set(toolCall.id, key)
+            }
+            if (compactEnabled && toolCall.name === "bot_deliver_files" && message.botHistoryDeliveryScope &&
+                window.api?.bots?.authorizeDeliveredFile) {
+              const result = toolResults.get(key)
+              if (result && !result.is_error && parseBotHistoryFileDelivery(result.content, message.botHistoryDeliveryScope)
+                ?.some(file => file.attachmentPath)) {
+                (deliveredFileKeys ??= new Set()).add(key)
+              }
+            }
             orderedToolCalls.push({
-              key: getWorkerToolUiKey(message.id, toolCall.id, index),
-              call: toolCall
+              key,
+              call: toolCall,
+              beforeGap: compactToolTailStart !== undefined && messageIndex < compactToolTailStart,
+              historicalStatus: message.legacy_checkpoint_tool_outcomes?.find((outcome) =>
+                outcome.assistantId === message.id && outcome.slot === index && outcome.callId === toolCall.id
+              )?.status
             })
           })
         }
-
-        const lastOccurrenceKeyByCallId = new Map<string, string>()
-        for (const { key, call } of orderedToolCalls) lastOccurrenceKeyByCallId.set(call.id, key)
 
         const currentApprovalIds = new Set<string>()
         if (presentedApproval?.pendingToolCallIds?.length) {
@@ -3839,8 +4252,9 @@ export function ChatContainer({
 
         let activeAssigned = false
         const nextStates = new Map<string, ToolCallState>()
+        let completedTodoKeys: Set<string> | undefined
 
-        for (const { key, call: toolCall } of orderedToolCalls) {
+        for (const { key, call: toolCall, historicalStatus, beforeGap } of orderedToolCalls) {
           const baseState =
             lastOccurrenceKeyByCallId.get(toolCall.id) === key
               ? toolCallStates[toolCall.id]
@@ -3850,13 +4264,21 @@ export function ChatContainer({
           let status: ToolCallStatus
 
           if (result !== undefined) {
-            status = result.is_error ? "failed" : "completed"
-          } else if (isTerminalToolCallStatus(baseState?.status)) {
+            const compactStatus = compactEnabled
+              ? getCompactToolResultStatus(toolCall, result, historicalStatus ?? baseState?.status)
+              : undefined
+            status = compactStatus ?? (result.is_error ? "failed" : "completed")
+          } else if (historicalStatus) {
+            status = historicalStatus
+          } else if (isTerminalToolCallStatus(baseState?.status) && !(compactEnabled && approvalKeys.has(key))) {
             status = baseState!.status
           } else if (approvalKeys.has(key)) {
             status = "awaiting_approval"
             activeAssigned = true
-          } else if (!isLoading) {
+          } else if (gapCalls?.has(key)) {
+            status = "result_unloaded"
+          } else if (!isLoading || beforeGap) {
+            // An older-page call cannot be the active one, and must not flip state with the live run.
             status = "interrupted"
           } else if (!activeAssigned) {
             status = "running"
@@ -3865,6 +4287,9 @@ export function ChatContainer({
             status = "queued"
           }
 
+          if (compactEnabled && toolCall.name === "write_todos" && status === "completed") {
+            (completedTodoKeys ??= new Set()).add(key)
+          }
           nextStates.set(key, {
             id: toolCall.id,
             status,
@@ -3882,7 +4307,9 @@ export function ChatContainer({
 
         return {
           toolCallDisplayStates: nextStates,
-          pendingApprovalToolCallKeys: approvalKeys
+          pendingApprovalToolCallKeys: approvalKeys,
+          completedTodoKeys,
+          deliveredFileKeys
         }
       }
     })
@@ -3891,7 +4318,7 @@ export function ChatContainer({
     () =>
       surface === "bot" && !showExecutionDetails
         ? projectBotExecution(
-            displayMessages,
+            replayAliases.size ? displayMessages.filter((message) => !replayAliases.has(message.id)) : displayMessages,
             isLoading,
             executionCardCallIds,
             inlineQuestionCallId,
@@ -3907,6 +4334,7 @@ export function ChatContainer({
       displayMessages,
       displayMessagesStructureVersion,
       toolDerivationProjection.version,
+      replayAliases,
       dynamicVisibilityProjection.version,
       inlineQuestionCallId,
       toolCallDisplayStates,
@@ -3924,51 +4352,48 @@ export function ChatContainer({
   })
   const visibleMessageIndexes = useMemo(
     () =>
-      hiddenMessageIds.size || (!searchExpandsExecutionDetails && foldedMessageIds.size)
+      hiddenMessageIds.size || replayAliases.size || (!searchExpandsExecutionDetails && foldedMessageIds.size)
         ? unfilteredVisibleMessageIndexes.filter(
             (index) =>
               !hiddenMessageIds.has(displayMessages[index].id) &&
+              !replayAliases.has(displayMessages[index].id) &&
               (searchExpandsExecutionDetails || !foldedMessageIds.has(displayMessages[index].id))
           )
         : unfilteredVisibleMessageIndexes,
     [
       unfilteredVisibleMessageIndexes,
       hiddenMessageIds,
+      replayAliases,
       foldedMessageIds,
       searchExpandsExecutionDetails,
       displayMessages,
       displayMessagesStructureVersion
     ]
   )
-  const historyGapBeforeRawMessageId = useMemo(() => {
-    if (!historyWindowGap) return undefined
-    return threadMessages[findThreadMessageGapTailStart(threadMessages, historyWindowGap)]?.id ?? null
-  }, [historyWindowGap, threadMessages])
+  useLayoutEffect(() => {
+    // Resolve ownership before mutating the approval, only when it will actually resume.
+    legacyApprovalOwnerRef.current = surface !== "bot" && presentedApproval &&
+      !("_orchestratorRequestId" in presentedApproval) &&
+      (!historyWindowGap || historyGapMessageIndex !== undefined)
+      ? {
+          request: presentedApproval,
+          readUserMessageId: () => findLegacyApprovalUserMessageId(
+            displayMessages, pendingApprovalToolCallKeys, toolCallDisplayStates, historyGapMessageIndex ?? 0
+          ),
+          trackCompactOutcome: compactEnabled
+        }
+      : null
+  }, [
+    compactEnabled, displayMessages, displayMessagesStructureVersion, historyGapMessageIndex, historyWindowGap,
+    pendingApprovalToolCallKeys, presentedApproval, surface, toolCallDisplayStates
+  ])
   const historyGapBeforeVisibleMessageId = useMemo(() => {
-    const beforeMessageId = historyGapBeforeRawMessageId
-    if (!beforeMessageId) return null
-    let boundaryIndex = displayMessageProjection.indexById.get(beforeMessageId)
-    if (boundaryIndex === undefined) {
-      const tailStart = resolveChatSearchContiguousTailStart(
-        threadMessages, threadDisplayBaseline, beforeMessageId
-      )
-      const boundary = threadDisplayBaseline[tailStart]
-      boundaryIndex = boundary && displayMessageProjection.indexById.get(boundary.id)
-    }
-    if (boundaryIndex === undefined) return null
-    const visibleBoundaryIndex = visibleMessageIndexes.find((index) => index >= boundaryIndex)
+    if (historyGapMessageIndex === undefined) return null
+    const visibleBoundaryIndex = visibleMessageIndexes.find((index) => index >= historyGapMessageIndex)
     return visibleBoundaryIndex === undefined
       ? null
       : (displayMessages[visibleBoundaryIndex]?.id ?? null)
-  }, [
-    displayMessageProjection.indexById,
-    displayMessages,
-    displayMessagesStructureVersion,
-    historyGapBeforeRawMessageId,
-    threadDisplayBaseline,
-    threadMessages,
-    visibleMessageIndexes
-  ])
+  }, [displayMessages, displayMessagesStructureVersion, historyGapMessageIndex, visibleMessageIndexes])
   const lastVisibleMessageIndex = visibleMessageIndexes[visibleMessageIndexes.length - 1]
   const lastContentMessageId =
     lastVisibleMessageIndex === undefined
@@ -3976,7 +4401,9 @@ export function ChatContainer({
       : (displayMessages[lastVisibleMessageIndex]?.id ?? null)
 
   const buildSearchDocument = useCallback(
-    (message: Message, sortIndex: number): ChatSearchDocument | null => {
+    (row: Message, sortIndex: number): ChatSearchDocument | null => {
+      const content = assistantReplayContent.get(row.id)
+      const message = content === undefined ? row : { ...row, content }
       const hookLogBucket =
         hookLogConfig.enabled && message.role === "user"
           ? hookLogBucketByTurnId.get(message.id)
@@ -3999,7 +4426,8 @@ export function ChatContainer({
           ? parsedReply
           : null
       const plan = createChatSearchPlan(message.role, verifiedReply?.message ?? message.content, {
-        stripThink: hasVisibleReasoning || (searchBodyOnly && message.role === "assistant")
+        stripThink: hasVisibleReasoning || (message.role === "assistant" && searchBodyOnly),
+        sideConversation: isBtwThreadId(threadId)
       })
       plan.truncated ||= Boolean(message.content_preview_notice)
       if (!searchBodyOnly) appendChatSearchToolSummaries(plan, message.tool_calls ?? [])
@@ -4016,13 +4444,14 @@ export function ChatContainer({
         sortIndex
       }
     },
-    [hookLogBucketByTurnId, hookLogConfig.enabled, searchBodyOnly, surface, replySource]
+    [assistantReplayContent, hookLogBucketByTurnId, hookLogConfig.enabled, searchBodyOnly, replySource, threadId]
   )
   const stableSearchDocumentsRef = useRef<{
     baseline: readonly Message[]
     baselineIndexLookup: MessageIdIndexLookup
     rawMessages: readonly Message[]
     indexById: ReadonlyMap<string, number>
+    replayAliases: ReadonlyMap<string, string>
     buildDocument: typeof buildSearchDocument
     gapBeforeMessageId: string | null | undefined
     contentVersion: number
@@ -4038,6 +4467,7 @@ export function ChatContainer({
     liveStructureVersion: number
     liveContentVersion: number
     displayIndexById: ReadonlyMap<string, number>
+    replayAliases: ReadonlyMap<string, string>
     buildDocument: typeof buildSearchDocument
     documents: ChatSearchDocument[]
     documentIndexById: Map<string, number>
@@ -4059,6 +4489,7 @@ export function ChatContainer({
         cached.baseline === threadDisplayBaseline &&
         cached.rawMessages === threadMessages &&
         cached.indexById === displayMessageProjection.indexById &&
+        cached.replayAliases === replayAliases &&
         cached.buildDocument === buildSearchDocument &&
         cached.gapBeforeMessageId === historyGapBeforeRawMessageId
       if (cached && stableIdentityMatches && cached.contentVersion !== messagesContentVersion) {
@@ -4116,6 +4547,7 @@ export function ChatContainer({
         cached.baseline !== threadDisplayBaseline ||
         cached.rawMessages !== threadMessages ||
         cached.indexById !== displayMessageProjection.indexById ||
+        cached.replayAliases !== replayAliases ||
         cached.buildDocument !== buildSearchDocument ||
         cached.gapBeforeMessageId !== historyGapBeforeRawMessageId
       ) {
@@ -4134,6 +4566,7 @@ export function ChatContainer({
         const startIndex = Math.max(0, threadDisplayBaseline.length - CHAT_LOCAL_SEARCH_HISTORY_LIMIT)
         const addDocument = (messageIndex: number): boolean => {
           const message = threadDisplayBaseline[messageIndex]
+          if (replayAliases.has(message.id)) return true
           const sortIndex = displayMessageProjection.indexById.get(message.id)
           if (sortIndex === undefined) return true
           const detached = messageIndex < contiguousTailStartIndex
@@ -4168,6 +4601,7 @@ export function ChatContainer({
           baselineIndexLookup: createMessageIdIndexLookup(threadDisplayBaseline),
           rawMessages: threadMessages,
           indexById: displayMessageProjection.indexById,
+          replayAliases,
           buildDocument: buildSearchDocument,
           gapBeforeMessageId: historyGapBeforeRawMessageId,
           contentVersion: messagesContentVersion,
@@ -4194,6 +4628,7 @@ export function ChatContainer({
         ) {
           await yieldIfNeeded()
           const liveMessage = liveDisplayMessages[liveIndex]
+          if (replayAliases.has(liveMessage.id)) continue
           const sortIndex = displayMessageProjection.indexById.get(liveMessage.id)
           if (sortIndex === undefined) continue
           const message = displayMessages[sortIndex]
@@ -4219,6 +4654,7 @@ export function ChatContainer({
           liveStructureVersion: liveDisplayProjection.structureVersion,
           liveContentVersion: liveDisplayProjection.contentVersion,
           displayIndexById: displayMessageProjection.indexById,
+          replayAliases,
           buildDocument: buildSearchDocument,
           documents,
           documentIndexById: new Map(
@@ -4232,6 +4668,7 @@ export function ChatContainer({
         !dynamicCache ||
         dynamicCache.liveStructureVersion !== liveDisplayProjection.structureVersion ||
         dynamicCache.displayIndexById !== displayMessageProjection.indexById ||
+        dynamicCache.replayAliases !== replayAliases ||
         dynamicCache.buildDocument !== buildSearchDocument
       ) {
         dynamicCache = await rebuildDynamicDocuments()
@@ -4240,6 +4677,7 @@ export function ChatContainer({
         dynamicCache = { ...dynamicCache, documents: [...dynamicCache.documents] }
         for (const liveMessage of liveDisplayProjection.changedMessages) {
           await yieldIfNeeded()
+          if (replayAliases.has(liveMessage.id)) continue
           const sortIndex = displayMessageProjection.indexById.get(liveMessage.id)
           if (sortIndex === undefined) {
             requiresRebuild = true
@@ -4301,6 +4739,7 @@ export function ChatContainer({
       liveDisplayMessages,
       historyGapBeforeRawMessageId,
       messagesContentVersion,
+      replayAliases,
       threadMessages,
       threadDisplayBaseline
     ]
@@ -4360,13 +4799,14 @@ export function ChatContainer({
       if (lease.threadId !== threadId) return
       chatScrollSessionStore.setPendingRevealMessageId(lease, messageId)
     },
-    [threadId]
+    [chatScrollSessionStore, threadId]
   )
   const invalidateDurableMessageReveal = useCallback((): void => {
     durableMessageWindowGenerationRef.current += 1
+    if (compactEnabled || chatSessionAnchorPhase === "layout") clearPendingChatSessionAnchor()
     setPendingDurableRevealMessageId(null)
     cancelMessageWindowLoad()
-  }, [cancelMessageWindowLoad, setPendingDurableRevealMessageId])
+  }, [cancelMessageWindowLoad, chatSessionAnchorPhase, clearPendingChatSessionAnchor, compactEnabled, setPendingDurableRevealMessageId])
   const closeSearch = useCallback((): void => {
     invalidateDurableMessageReveal()
     stableSearchDocumentsRef.current = null
@@ -4374,6 +4814,9 @@ export function ChatContainer({
     setSearchOpen(false)
   }, [invalidateDurableMessageReveal])
 
+  const trackTranscriptScroll = surface !== "btw" || displayMessages.length > 0
+  const browsingWelcome = surface === "default" && displayMessages.length === 0 &&
+    !isLoading && !historyLoading && !navigation
   // Get the actual scrollable viewport element from Radix ScrollArea
   const getViewport = useCallback((): HTMLDivElement | null => {
     return scrollRef.current?.querySelector(
@@ -4382,8 +4825,8 @@ export function ChatContainer({
   }, [])
 
   useLayoutEffect(() => {
-    setScrollParent(getViewport())
-  }, [getViewport, threadId])
+    setScrollParent(trackTranscriptScroll ? getViewport() : null)
+  }, [getViewport, threadId, trackTranscriptScroll])
 
   const applyChatScrollEvent = useCallback(
     (event: ChatScrollEvent): ChatScrollTransition => {
@@ -4425,6 +4868,7 @@ export function ChatContainer({
       pendingChatSessionAnchorRef.current = restored?.anchor
         ? { ...restored.anchor, threadId, attempt: 0, stableFrames: 0 }
         : null
+      setChatSessionAnchorPhase(restored?.anchor ? "restoring" : null)
       chatContentSnapshotRef.current = restored?.contentSnapshot ?? null
       pendingDurableSearchRevealIdRef.current = opened.pendingRevealMessageId
       setChatScrollUiState({
@@ -4441,12 +4885,12 @@ export function ChatContainer({
     upwardUserScrollIntentUntilRef.current = 0
     downwardUserScrollIntentUntilRef.current = 0
     scrollbarUserIntentActiveRef.current = false
-  }, [threadId])
+  }, [chatScrollSessionStore, threadId])
 
   useEffect(() => {
-    if (scrollParent || !scrollRef.current) return
+    if (!trackTranscriptScroll || scrollParent || !scrollRef.current) return
     setScrollParent(getViewport())
-  }, [getViewport, scrollParent])
+  }, [getViewport, scrollParent, trackTranscriptScroll])
 
   const visibleMessageIndexById = useMemo(() => {
     const indexById = new Map<string, number>()
@@ -4454,17 +4898,331 @@ export function ChatContainer({
       const message = displayMessages[messageIndex]
       if (message) indexById.set(message.id, visibleIndex)
     })
+    for (const [alias, canonical] of replayAliases) {
+      const visibleIndex = indexById.get(canonical)
+      if (visibleIndex !== undefined) indexById.set(alias, visibleIndex)
+    }
     return indexById
-  }, [displayMessages, displayMessagesStructureVersion, visibleMessageIndexes])
+  }, [displayMessages, displayMessagesStructureVersion, replayAliases, visibleMessageIndexes])
+  const compactProjector = useMemo(
+    () => compactEnabled ? createCompactToolProjector() : undefined,
+    [compactEnabled, threadId]
+  )
+  const compactReading = useMemo(
+    () => compactEnabled ? threadProjectionRuntime.getCompactReading() : undefined,
+    [compactEnabled, threadProjectionRuntime]
+  )
+  const readOpenToolHistories = compactReading?.readHistories ?? readWithoutCompactReading
+  const openToolHistories = useSyncExternalStore(
+    compactReading?.subscribe ?? subscribeWithoutCompactReading,
+    readOpenToolHistories,
+    readOpenToolHistories
+  )
+  const [dismissedCompactSearch, setDismissedCompactSearch] = useState<CompactSearchDismissal>()
+  const [fileAnchors, setFileAnchors] = useState<ReadonlyMap<string, boolean>>()
+  const [compactThread, setCompactThread] = useState(threadId)
+  if (compactEnabled ? compactThread !== threadId : fileAnchors || dismissedCompactSearch) {
+    setCompactThread(threadId)
+    setDismissedCompactSearch(undefined)
+    setFileAnchors(undefined)
+  }
+  const updateCompactFileAnchors = useCallback((anchors: ReadonlyMap<string, boolean>) => {
+    setFileAnchors(current => {
+      if (!anchors.size && !current) return current
+      if (current?.size === anchors.size && Array.from(anchors).every(([id, endsTurn]) => current.get(id) === endsTurn)) return current
+      return anchors
+    })
+  }, [])
+  const selectedCompactSearch = compactEnabled && (searchOpen || navigation) ? searchReveal : null
+  const canShowWorkflowCards = surface === "default" && !historyOnly && !managedTurn &&
+    (Boolean(workflowRun) || hasWorkflowPanelCapability(currentThread?.metadata))
+  const showCompactWorkflows = compactEnabled && canShowWorkflowCards
+  const [workflowDialog, setWorkflowDialog] = useState<{ threadId: string; runId?: string; trigger?: HTMLButtonElement } | null>(null)
+  if (workflowDialog && (!canShowWorkflowCards || workflowDialog.threadId !== threadId)) {
+    setWorkflowDialog(null)
+  }
+  const openWorkflowDetails = useCallback((runId?: string, trigger?: HTMLButtonElement) => {
+    setWorkflowDialog(current => !trigger && current?.threadId === threadId ? current : { threadId, runId, trigger })
+  }, [threadId])
+  const openWorkflowHistory = useCallback((trigger: HTMLButtonElement) =>
+    openWorkflowDetails(undefined, trigger), [openWorkflowDetails])
+  const closeWorkflowDetails = useCallback((open: boolean) => {
+    if (!open) setWorkflowDialog(null)
+  }, [])
+  // Restoring a hit on a mode switch can open its history without seeking to it.
+  // Its history and group are still dismissible until the next explicit search navigation.
+  const compactSearchVersion = selectedCompactSearch ? selectedCompactSearch.navigationVersion ?? 0 : undefined
+  const dismissal = selectedCompactSearch
+    ? compactSearchDismissalScope(compactSearchVersion, dismissedCompactSearch)
+    : undefined
+  const compactSearch = dismissal === "history" ? null : selectedCompactSearch
+  let compactSearchCall: string | undefined
+  if (compactSearch?.location.kind === "summary") {
+    const index = displayMessageProjection.indexById.get(compactSearch.messageId)
+    const slot = compactSearch.location.blockIndex
+    const call = index !== undefined ? displayMessages[index]?.tool_calls?.[slot] : undefined
+    if (call) compactSearchCall = getWorkerToolUiKey(compactSearch.messageId, call.id, slot)
+  }
+  const compactProjection = compactProjector?.({
+    enabled: true,
+    threadId,
+    messages: displayMessages,
+    visibleMessageIndexes,
+    changedMessages: displayMessageProjection.changedMessages,
+    structureVersion: displayMessagesStructureVersion,
+    contentVersion: displayMessagesContentVersion,
+    assistantReplayContent,
+    pendingApprovalToolCallKeys,
+    // Other chat surfaces do not own the workbench task panel.
+    completedTodoKeys: surface === "default" ? completedTodoKeys : undefined,
+    deliveredFileKeys,
+    revealToolCallKey: compactSearchCall,
+    workspacePath,
+    isLoading,
+    activeWorkUserMessageIds: stream?.getActiveWorkUserMessageIds(),
+    interrupted: currentThread?.status === "interrupted",
+    failed: currentThread?.status === "error",
+    turnOutcomes: projectedCompactTurnOutcomes,
+    gapIndex: historyGapMessageIndex,
+    openHistoryKeys: openToolHistories,
+    reading: compactReading,
+    fileAnchors,
+    revealMessageId: compactSearch?.messageId
+  })
+  const workflowRunId = workflowRun?.runId
+  const resumedStart = workflowRun?.resumed ? workflowRun.startedAtMs : undefined
+  const workflowRunning = workflowRun?.status === "running"
+  const workflowSites = showCompactWorkflows ? compactProjection?.workflowSites : undefined
+  // The exclusive durable prefix boundary is recorded for every fork, including non-Bot forks.
+  const copiedWorkflowBoundary = currentThread?.metadata?.cmb_bot_fork_delivery_boundary
+  const workflowForkBoundary = typeof currentThread?.metadata?.forkedFromThreadId === "string"
+    ? typeof copiedWorkflowBoundary === "number" ? copiedWorkflowBoundary : Number.POSITIVE_INFINITY
+    : undefined
+  const hasWorkflowSites = Boolean(workflowSites?.size)
+  const projectWorkflowCards = useMemo(
+    () => hasWorkflowSites ? createWorkflowCardProjector() : undefined,
+    [hasWorkflowSites, threadId]
+  )
+  const workflowCards = useMemo(() =>
+    projectWorkflowCards?.(workflowSites, toolResults, workflowRunId, workflowForkBoundary, threadId, { running: workflowRunning, resumedAt: resumedStart }),
+    [projectWorkflowCards, threadId, toolResults, workflowForkBoundary, workflowRunId, workflowRunning, resumedStart, workflowSites]
+  )
+  // A released interval can hide a newer resume only for an anchor before the contiguous tail.
+  const projectedWorkflowAnchor = workflowCards?.liveAnchor
+  const liveWorkflowAnchor = !historyWindowGap || (
+    projectedWorkflowAnchor !== undefined &&
+    projectedWorkflowAnchor >= (historyGapMessageIndex ?? Number.POSITIVE_INFINITY)
+  ) ? projectedWorkflowAnchor : undefined
+  // Keep the observed launch across presentation switches, scoped to this chat and workspace.
+  const workflowCardCache = useMemo(() => canShowWorkflowCards ? {
+    cards: new Map<string, CompletedWorkflowCard>(),
+    receipt: undefined as { runId: string; startedAtMs: number; callKey: string } | undefined
+  } : undefined, [canShowWorkflowCards, threadId, workspacePath])
+  const renderWorkflowContext = useCallback((callKey: string) => {
+    const draft = workflowCards?.drafts.get(callKey)
+    if (draft) return (
+      <span className="inline-flex shrink-0 items-center gap-2 text-muted-foreground">
+        {draft.ordinal && <span>第 {draft.ordinal} 稿</span>}
+        <span aria-hidden className={draft.superseded ? "size-2 rounded-full border border-muted-foreground" : "size-2 rounded-full border border-status-warning-foreground"} />
+      </span>
+    )
+    const launch = workflowCards?.byCall.get(callKey)
+    return launch ? (
+      <WorkflowLaunchLink launch={launch} threadId={threadId} live={liveWorkflowAnchor !== undefined && workflowCards?.liveCallKey === callKey}
+        completedCards={workflowCardCache?.cards} onDetails={openWorkflowDetails} />
+    ) : null
+  }, [threadId, workflowCards, workflowCardCache, liveWorkflowAnchor, openWorkflowDetails])
+  const workflowCallKey = liveWorkflowAnchor === undefined ? undefined : workflowCards?.liveCallKey
+  // A partial history window cannot disprove a launch we already observed.
+  const canResolveWorkflowReceipt = showCompactWorkflows && (!historyWindowGap || workflowCallKey !== undefined)
+  const workflowStartedAt = workflowRun?.startedAtMs
+  const terminalWorkflowRun = workflowRun?.status === "running" ? undefined : workflowRun
+  useLayoutEffect(() => {
+    if (!workflowCardCache) return
+    if (canResolveWorkflowReceipt) {
+      workflowCardCache.receipt = workflowCallKey && workflowRunId && workflowStartedAt !== undefined
+        ? { runId: workflowRunId, startedAtMs: workflowStartedAt, callKey: workflowCallKey } : undefined
+    }
+    const receipt = workflowCardCache.receipt
+    if (receipt && receipt.runId === workflowRunId && receipt.startedAtMs === workflowStartedAt) {
+      if (terminalWorkflowRun) rememberCompletedWorkflowCard(workflowCardCache.cards, receipt.callKey, terminalWorkflowRun)
+    } else if (resumedStart !== undefined && workflowRunId && workflowCardCache.cards.get(workflowRunId)?.startedAtMs !== resumedStart) {
+      workflowCardCache.cards.delete(workflowRunId)
+    }
+  }, [workflowCardCache, canResolveWorkflowReceipt, workflowCallKey, workflowRunId, workflowStartedAt, terminalWorkflowRun, resumedStart])
+  const completeHistoryStart = historyWindowGap ? historyGapMessageIndex ?? Infinity : 0
+  const requestedCards = useMemo(() => archivedWorkflowCardRequests(workflowCards?.cards, workflowSites,
+    completeHistoryStart, workflowRunId, workflowCardCache?.cards),
+    [workflowCards, workflowSites, completeHistoryStart, workflowRunId, workflowCardCache])
+  const stableRequests = useShallow((requests: Map<string, string>) => requests)(requestedCards)
+  const archiveRequests = useMemo(() => Array.from(stableRequests), [stableRequests])
+  const archiveReads = useMemo(() => new Map<string, Promise<ArchivedWorkflowCard | undefined>>(),
+    [threadId, workspacePath, showCompactWorkflows])
+  const [archive, setArchive] = useState<{
+    scope: typeof archiveReads
+    cards: ReadonlyMap<string, ArchivedWorkflowCard>
+  } | null>(null)
+  const [archiveRevision, setArchiveRevision] = useState(0)
+  const loadArchiveCards = useCallback((missing: [string, string][], afterOverview = false) => {
+    const attempts: Record<string, WorkflowCardAttempt> = {}
+    for (const [id, key] of missing) {
+      const [, , attempt] = JSON.parse(key) as [string, string, WorkflowCardAttempt | null]
+      if (attempt) attempts[id] = attempt
+    }
+    const batch = window.api.workflows.archivedCards(threadId, missing.map(([id]) => id), attempts, afterOverview)
+    for (const [id, attempt] of missing) {
+      const request = batch.then(cards => cards.find(card => card.runId === id)).catch(() => {
+        if (archiveReads.get(attempt) === request) archiveReads.delete(attempt)
+        return undefined
+      })
+      archiveReads.set(attempt, request)
+    }
+  }, [archiveReads, threadId])
+  useEffect(() => {
+    if (!visible || deferWorkflowCardReads || !stableRequests.size || !window.api.workflows?.archivedCards) return
+    let active = true
+    const refreshCard = async (event: Event) => {
+      const { threadId: owner, runId } = (event as CustomEvent<{ threadId: string; runId: string }>).detail
+      if (owner !== threadId) return
+      const attempt = stableRequests.get(runId)
+      if (!attempt) return
+      const pending = archiveReads.get(attempt)
+      if (await pending || !active) return
+      const current = archiveReads.get(attempt)
+      if (current && current !== pending) return
+      loadArchiveCards([[runId, attempt]], true)
+      setArchiveRevision(revision => revision + 1)
+    }
+    window.addEventListener(workflowOverviewLoaded, refreshCard)
+    return () => {
+      active = false
+      window.removeEventListener(workflowOverviewLoaded, refreshCard)
+    }
+  }, [archiveReads, stableRequests, threadId, visible, deferWorkflowCardReads, loadArchiveCards])
+  useEffect(() => {
+    for (const key of archiveReads.keys()) {
+      if (!archiveRequests.some(([, attempt]) => attempt === key)) archiveReads.delete(key)
+    }
+    if (!archiveRequests.length) {
+      setArchive(null)
+      return
+    }
+    if (!visible || deferWorkflowCardReads || !window.api.workflows?.archivedCards) return
+    let active = true
+    const missing = archiveRequests.filter(([, attempt]) => !archiveReads.has(attempt))
+    if (missing.length) loadArchiveCards(missing)
+    void Promise.all(archiveRequests.map(([, attempt]) => archiveReads.get(attempt))).then(results => {
+      if (!active) return
+      const cards = new Map<string, ArchivedWorkflowCard>()
+      results.forEach((card, index) => { if (card) cards.set(archiveRequests[index][1], card) })
+      setArchive({ scope: archiveReads, cards })
+    })
+    return () => { active = false }
+  }, [archiveRequests, archiveReads, visible, deferWorkflowCardReads, archiveRevision, loadArchiveCards])
+  const visibleArchiveCards = useMemo(() => {
+    if (archive?.scope !== archiveReads) return undefined
+    return new Map(archiveRequests.flatMap(([id, attempt]) => {
+      const card = archive.cards.get(attempt)
+      return card ? [[id, card] as const] : []
+    }))
+  }, [archive, archiveReads, archiveRequests])
+  const renderedIndexes = compactProjection?.visibleMessageIndexes ?? visibleMessageIndexes
+  const historyGapBeforeRenderedMessageId = useMemo(() => {
+    if (renderedIndexes === visibleMessageIndexes) return historyGapBeforeVisibleMessageId
+    if (historyGapMessageIndex === undefined) return null
+    const visibleBoundaryIndex = renderedIndexes.find((index) => index >= historyGapMessageIndex)
+    return visibleBoundaryIndex === undefined
+      ? null
+      : (displayMessages[visibleBoundaryIndex]?.id ?? null)
+  }, [displayMessages, displayMessagesStructureVersion, historyGapMessageIndex, renderedIndexes, visibleMessageIndexes, historyGapBeforeVisibleMessageId])
+  const compactSearchGroup = compactSearchCall && compactProjection?.groupByToolKey.get(compactSearchCall)
+  const compactSearchMessageIndex = compactSearch && displayMessageProjection.indexById.get(compactSearch.messageId)
+  const revealedHistoryKey = compactSearch &&
+    (compactSearchCall || (typeof compactSearchMessageIndex === "number" &&
+      !compactProjection?.rows.get(compactSearchMessageIndex)?.finalBody))
+    ? compactProjection?.historyByMessageId.get(compactSearch.messageId) : undefined
+  const toggleToolHistory = useCallback((key: string, open: boolean, messageId: string) => {
+    compactReading?.setHistoryOpen(key, open, messageId)
+    if (!open && revealedHistoryKey === key && compactSearchVersion !== undefined) {
+      setDismissedCompactSearch({ version: compactSearchVersion, scope: "history" })
+    }
+  }, [compactReading, compactSearchVersion, revealedHistoryKey])
+  const dismissCompactSearchGroup = useCallback(() => {
+    if (compactSearchVersion !== undefined) {
+      setDismissedCompactSearch({ version: compactSearchVersion, scope: "group" })
+    }
+  }, [compactSearchVersion])
+  const getRenderedOwner = useCallback((id: string) => {
+    const canonical = replayAliases.get(id) ?? id
+    return compactSearchGroup && compactSearch?.messageId === canonical
+      ? compactProjection?.ownerByGroupKey.get(compactSearchGroup)
+      : compactProjection?.ownerByMessageId.get(canonical)
+  }, [compactProjection, compactSearchGroup, compactSearch?.messageId, replayAliases])
+  const getRenderedIndex = useCallback((id: string): number | undefined => {
+    if (!compactProjection) return visibleMessageIndexById.get(id)
+    const owner = getRenderedOwner(id)
+    // Only navigation requests a virtual offset. Streaming edits need no new index map.
+    return owner === undefined ? undefined : renderedIndexes.indexOf(owner)
+  }, [compactProjection, getRenderedOwner, renderedIndexes, visibleMessageIndexById])
+  const getRenderedIndexRef = useRef(getRenderedIndex)
+  useLayoutEffect(() => {
+    getRenderedIndexRef.current = getRenderedIndex
+  }, [getRenderedIndex])
+
+  useLayoutEffect(() => {
+    if (surface !== "default" || !visible || !scrollParent ||
+        chatScrollUiState.mode !== "detached" || typeof ResizeObserver === "undefined") return
+    const readingAnchor = trackChatWidthAnchor(
+      scrollParent,
+      () => chatScrollStateRef.current?.mode === "detached" &&
+        !scrollbarUserIntentActiveRef.current &&
+        !pendingChatSessionAnchorRef.current &&
+        !pendingDurableHistoryAnchorRef.current &&
+        !pendingDurableSearchRevealIdRef.current,
+      (messageId) => {
+        const index = getRenderedIndexRef.current(messageId)
+        if (index !== undefined) virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: "auto" })
+      },
+      compactEnabled
+    )
+    cancelWidthAnchorRef.current = readingAnchor.cancel
+    return () => {
+      cancelWidthAnchorRef.current = undefined
+      readingAnchor.disconnect()
+    }
+  }, [chatScrollUiState.mode, compactEnabled, scrollParent, surface, threadId, visible])
+  const getRenderedId = useCallback((id: string): string => {
+    const owner = getRenderedOwner(id)
+    return owner === undefined ? replayAliases.get(id) ?? id : displayMessages[owner].id
+  }, [displayMessages, getRenderedOwner, replayAliases])
   const [releasedHistoryRevealRevision, setReleasedHistoryRevealRevision] = useState(0)
   const isMessageVirtualizationEnabled = shouldVirtualizeChatMessageList(
-    visibleMessageIndexes.length
+    renderedIndexes.length
   )
-  lastVisibleMessageIndexRef.current = visibleMessageIndexes.length - 1
+  lastVisibleMessageIndexRef.current = renderedIndexes.length - 1
   messageVirtualizationEnabledRef.current = isMessageVirtualizationEnabled
   useEffect(() => {
     pendingDurableHistoryAnchorRef.current = null
   }, [threadId])
+
+  const getCompactDisclosureDistance = useCallback((): number | null => {
+    const disclosure = compactDisclosureRef.current
+    if (!disclosure) return null
+    const { viewport, row, group } = disclosure
+    if (!row.isConnected || (group && !group.isConnected) ||
+        viewport.clientHeight !== disclosure.viewportHeight || viewport.clientWidth !== disclosure.viewportWidth) {
+      compactDisclosureRef.current = null
+      return null
+    }
+    const direction = disclosure.opening ? 1 : -1
+    const rowChanged = direction * (row.offsetHeight - disclosure.rowHeight) > 0
+    const countDelta = disclosure.lastRowIndex === undefined ? 0
+      : lastVisibleMessageIndexRef.current - disclosure.lastRowIndex
+    const changed = group
+      ? rowChanged && direction * (group.offsetHeight - disclosure.groupHeight) > 0
+      : rowChanged || direction * countDelta > 0
+    return changed ? viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight : null
+  }, [])
 
   const scheduleBottomScrollEffect = useCallback(
     (effect: ChatScrollEffect): void => {
@@ -4480,6 +5238,10 @@ export function ChatContainer({
         pendingBottomScrollEffectRef.current = null
         const state = chatScrollStateRef.current
         if (!pending || !state || pending.generation !== state.generation) return
+        if (pending.reason === "content-grown" && getCompactDisclosureDistance() !== null) {
+          applyChatScrollEvent({ type: "PROGRAMMATIC_SCROLL_END", generation: pending.generation })
+          return
+        }
 
         const viewport = getViewport()
         const lastVisibleIndex = lastVisibleMessageIndexRef.current
@@ -4567,7 +5329,7 @@ export function ChatContainer({
 
       bottomScrollFrameRef.current = window.requestAnimationFrame(run)
     },
-    [applyChatScrollEvent, getViewport, surface]
+    [applyChatScrollEvent, getCompactDisclosureDistance, getViewport, surface]
   )
 
   const runChatScrollTransition = useCallback(
@@ -4587,6 +5349,12 @@ export function ChatContainer({
 
   const dispatchChatScrollEvent = useCallback(
     (event: ChatScrollEvent): ChatScrollState => {
+      if (event.type === "USER_DETACH" || event.type === "RETURN_TO_BOTTOM" ||
+          event.type === "RESTORE_BEGIN" ||
+          (event.type === "BOTTOM_CONFIRMED" && detachedByCompactDisclosureRef.current)) {
+        compactDisclosureRef.current = null
+        detachedByCompactDisclosureRef.current = false
+      }
       let nextState = runChatScrollTransition(applyChatScrollEvent(event))
       // A real user gesture during page-anchor restoration owns the viewport. Cancel the restore
       // session immediately so its next animation frame cannot pull the reader back to the old
@@ -4625,7 +5393,7 @@ export function ChatContainer({
     durableMessageWindowGenerationRef.current = revealGeneration
     setPendingDurableRevealMessageId(null)
     cancelMessageWindowLoad()
-    pendingChatSessionAnchorRef.current = null
+    clearPendingChatSessionAnchor()
     // Persist the user's intent before waiting for disk. If the chat unmounts while the latest
     // page is loading (for example, a file tab opens), cleanup must save `following`, not the
     // detached state that existed before the click.
@@ -4657,6 +5425,7 @@ export function ChatContainer({
   }, [
     cancelActiveSearchNavigation,
     cancelMessageWindowLoad,
+    clearPendingChatSessionAnchor,
     dispatchChatScrollEvent,
     hasTargetedHistoryWindow,
     historyPageLoading,
@@ -4677,6 +5446,8 @@ export function ChatContainer({
       if (consumed !== null && isCurrentThreadSearchNavigation(consumed)) {
         finishThreadSearchNavigation(consumed)
         cancelMessageWindowLoad()
+      } else if (pendingChatSessionAnchorRef.current?.loadingWindow) {
+        cancelMessageWindowLoad()
       }
       const state = chatScrollStateRef.current
       if (state?.threadId === threadId) {
@@ -4684,19 +5455,25 @@ export function ChatContainer({
         let anchor: ChatScrollSessionAnchor | null = null
         // A durable reveal that is still loading owns the remount destination. Saving the old
         // viewport anchor here would race it and pull the reopened chat back to stale content.
-        if (viewport && isChatScrollDetached(state) && !pendingDurableSearchRevealIdRef.current) {
-          const viewportTop = viewport.getBoundingClientRect().top
-          let closestDistance = Number.POSITIVE_INFINITY
-          for (const candidate of viewport.querySelectorAll<HTMLElement>(
-            "[data-chat-message-id]"
-          )) {
-            const messageId = candidate.dataset.chatMessageId
-            if (!messageId) continue
-            const offsetFromViewportTop = candidate.getBoundingClientRect().top - viewportTop
-            const distance = Math.abs(offsetFromViewportTop)
-            if (distance >= closestDistance) continue
-            closestDistance = distance
-            anchor = { messageId, offsetFromViewportTop }
+        if (isChatScrollDetached(state) && !pendingDurableSearchRevealIdRef.current) {
+          const pendingAnchor = pendingChatSessionAnchorRef.current
+          if (pendingAnchor?.threadId === threadId) {
+            anchor = {
+              messageId: pendingAnchor.messageId,
+              offsetFromViewportTop: pendingAnchor.offsetFromViewportTop
+            }
+          } else if (viewport) {
+            const viewportTop = viewport.getBoundingClientRect().top
+            let closestDistance = Number.POSITIVE_INFINITY
+            for (const candidate of viewport.querySelectorAll<HTMLElement>("[data-chat-message-id]")) {
+              const messageId = candidate.dataset.chatMessageId
+              if (!messageId) continue
+              const offsetFromViewportTop = candidate.getBoundingClientRect().top - viewportTop
+              const distance = Math.abs(offsetFromViewportTop)
+              if (distance >= closestDistance) continue
+              closestDistance = distance
+              anchor = { messageId, offsetFromViewportTop }
+            }
           }
         }
         chatScrollSessionStore.save(sessionLease, {
@@ -4711,7 +5488,9 @@ export function ChatContainer({
         bottomScrollFrameRef.current = null
       }
     }
-  }, [cancelMessageWindowLoad, getViewport, threadId])
+  }, [cancelMessageWindowLoad, chatScrollSessionStore, getViewport, threadId])
+  // Sample the old viewport before the floating composer cleanup changes its layout.
+  useFloatingChatLayout(chatRootRef, threadId, adjustTextareaHeight)
   const searchDurableMessages = useCallback(
     (query: string, options: DurableChatSearchOptions): Promise<DurableChatSearchPage> => {
       return window.api.threads.searchMessages(threadId, query, {
@@ -4751,7 +5530,7 @@ export function ChatContainer({
   }, [navigation, navigationReady, historyRestorationFailed, historyRestorationPending, retryHistoryRestoration])
 
   const revealDurableMessage = useCallback(
-    async (match: Pick<DurableChatSearchMatch, "messageId" | "ordinal" | "externalNavigation">): Promise<void> => {
+    async (match: Pick<DurableChatSearchMatch, "messageId" | "ordinal" | "externalNavigation">): Promise<string | void> => {
       const request = match.externalNavigation
       if (request) {
         if (!isCurrentThreadSearchNavigation(request.id)) throw new Error("Search navigation superseded")
@@ -4764,7 +5543,7 @@ export function ChatContainer({
       }
       const revealGeneration = durableMessageWindowGenerationRef.current + 1
       durableMessageWindowGenerationRef.current = revealGeneration
-      pendingChatSessionAnchorRef.current = null
+      clearPendingChatSessionAnchor()
       setPendingDurableRevealMessageId(match.messageId)
       dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
       pendingBottomScrollEffectRef.current = null
@@ -4787,7 +5566,7 @@ export function ChatContainer({
         if (resolved.status !== "resolved") return null
         if (request.onProjectAccessResolved) confirmedProjectTargetAccess.current = request.id
         return resolved
-      } : undefined)
+      } : undefined, setPendingDurableRevealMessageId)
       if (
         !chatViewMountedRef.current ||
         durableMessageWindowGenerationRef.current !== revealGeneration
@@ -4799,8 +5578,10 @@ export function ChatContainer({
         throw new Error("Unable to hydrate durable chat search result")
       }
       await waitForTranscriptCommit()
+      return loaded
     },
     [
+      clearPendingChatSessionAnchor,
       dispatchChatScrollEvent,
       loadMessageWindowAround,
       setPendingDurableRevealMessageId,
@@ -4810,7 +5591,8 @@ export function ChatContainer({
   )
 
   useEffect(() => {
-    if (!scrollParent) return
+    // Browsing welcome skills must not opt the first conversation turn out of following.
+    if (!scrollParent || !trackTranscriptScroll || browsingWelcome) return
     lastObservedScrollTopRef.current = scrollParent.scrollTop
 
     const confirmOrDetachFromScroll = (): void => {
@@ -4844,7 +5626,8 @@ export function ChatContainer({
       }
     }
     const cancelPendingHistoryAnchorFromUserGesture = (): void => {
-      pendingChatSessionAnchorRef.current = null
+      clearPendingChatSessionAnchor()
+      cancelWidthAnchorRef.current?.()
       cancelActiveSearchNavigation()
       invalidateDurableMessageReveal()
       const anchor = pendingDurableHistoryAnchorRef.current
@@ -4916,15 +5699,20 @@ export function ChatContainer({
       lastTouchY = nextTouchY
     }
     const detachFromKeyboardScroll = (event: KeyboardEvent): void => {
-      if (useAppStore.getState().showCustomizeView) return
-      if (!chatRootRef.current || chatRootRef.current.offsetParent === null) return
-      if (
-        !chatRootRef.current.contains(document.activeElement) &&
-        document.activeElement !== document.body
-      ) {
-        return
-      }
+      // The listener sees composer keystrokes too. Check for scroll intent before reading layout.
+      const movesUp =
+        event.key === "ArrowUp" ||
+        event.key === "PageUp" ||
+        event.key === "Home" ||
+        (event.key === " " && event.shiftKey)
+      const movesDown =
+        event.key === "ArrowDown" ||
+        event.key === "PageDown" ||
+        event.key === "End" ||
+        (event.key === " " && !event.shiftKey)
+      if (!movesUp && !movesDown) return
       const target = event.target
+      if (event.key === " " && target instanceof Element && target.closest("button")) return
       if (
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
@@ -4932,22 +5720,21 @@ export function ChatContainer({
       ) {
         return
       }
+      if (useAppStore.getState().showCustomizeView) return
+      const root = chatRootRef.current
+      if (!root || root.offsetParent === null) return
       if (
-        event.key === "ArrowUp" ||
-        event.key === "PageUp" ||
-        event.key === "Home" ||
-        (event.key === " " && event.shiftKey)
+        !root.contains(document.activeElement) &&
+        document.activeElement !== document.body
       ) {
+        return
+      }
+      if (movesUp) {
         downwardUserScrollIntentUntilRef.current = 0
         upwardUserScrollIntentUntilRef.current =
           performance.now() + CHAT_USER_SCROLL_INTENT_WINDOW_MS
         cancelPendingHistoryAnchorFromUserGesture()
-      } else if (
-        event.key === "ArrowDown" ||
-        event.key === "PageDown" ||
-        event.key === "End" ||
-        (event.key === " " && !event.shiftKey)
-      ) {
+      } else {
         upwardUserScrollIntentUntilRef.current = 0
         downwardUserScrollIntentUntilRef.current =
           performance.now() + CHAT_USER_SCROLL_INTENT_WINDOW_MS
@@ -4979,16 +5766,18 @@ export function ChatContainer({
       window.removeEventListener("pointercancel", cancelScrollbarPointerIntent, true)
       window.removeEventListener("blur", cancelScrollbarPointerIntent)
     }
-  }, [cancelActiveSearchNavigation, dispatchChatScrollEvent, invalidateDurableMessageReveal, scrollParent])
+  }, [browsingWelcome, cancelActiveSearchNavigation, clearPendingChatSessionAnchor, dispatchChatScrollEvent,
+    invalidateDurableMessageReveal, scrollParent, trackTranscriptScroll])
 
   const scrollToMessageById = useCallback(
     (messageId: string, virtualBehavior: "smooth" | "auto" = "smooth"): void => {
-      const index = visibleMessageIndexById.get(messageId)
+      const index = getRenderedIndex(messageId)
       if (index === undefined) return
+      cancelWidthAnchorRef.current?.(true)
       cancelActiveSearchNavigation()
       invalidateDurableMessageReveal()
       dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
-      const targetElement = contentMessageRefs.current.get(messageId)
+      const targetElement = contentMessageRefs.current.get(getRenderedId(messageId))
       const viewport = getViewport()
       const topInset = chatScrollInsets(viewport).top
       if (targetElement && viewport) {
@@ -5002,46 +5791,72 @@ export function ChatContainer({
       }
       virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: virtualBehavior, offset: -topInset })
     },
-    [cancelActiveSearchNavigation, dispatchChatScrollEvent, getViewport, invalidateDurableMessageReveal, visibleMessageIndexById]
+    [cancelActiveSearchNavigation, dispatchChatScrollEvent, getViewport, invalidateDurableMessageReveal, getRenderedId, getRenderedIndex]
   )
   const revealMessage = useCallback(
     (messageId: string): void => {
-      const index = visibleMessageIndexById.get(messageId)
+      const index = getRenderedIndex(messageId)
       if (index === undefined) return
+      cancelWidthAnchorRef.current?.(true)
       if (pendingDurableSearchRevealIdRef.current !== messageId) {
         invalidateDurableMessageReveal()
         dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
       }
-      const targetElement = contentMessageRefs.current.get(messageId)
+      const targetElement = contentMessageRefs.current.get(getRenderedId(messageId))
       if (targetElement?.isConnected) return
       virtuosoRef.current?.scrollToIndex({ index, align: "center", behavior: "auto" })
     },
-    [dispatchChatScrollEvent, invalidateDurableMessageReveal, visibleMessageIndexById]
+    [dispatchChatScrollEvent, invalidateDurableMessageReveal, getRenderedId, getRenderedIndex]
   )
+  const handledCompactSearchRevealRef = useRef<number | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (compactSearch?.navigationVersion === undefined) {
+      handledCompactSearchRevealRef.current = undefined
+      return
+    }
+    if (handledCompactSearchRevealRef.current === compactSearch.navigationVersion) return
+    const list = virtuosoRef.current
+    const index = getRenderedIndex(compactSearch.messageId)
+    if (!list || index === undefined || index < 0) return
+    handledCompactSearchRevealRef.current = compactSearch.navigationVersion
+    // The overlay's first seek can still use the source row. A mixed row may
+    // stay mounted while the row containing its grouped tool is offscreen.
+    const ownerId = getRenderedId(compactSearch.messageId)
+    if (!contentMessageRefs.current.get(ownerId)?.isConnected) {
+      list.scrollToIndex({ index, align: "center", behavior: "auto" })
+    }
+  }, [compactSearch, compactSearchGroup, getRenderedId, getRenderedIndex, scrollParent])
   const replySelection = useRef(0)
   const cancelBotReply = useCallback(() => {
     replySelection.current++
     setDraftBotReplyTo(null)
     ;(botInputRef.current ?? inputRef.current)?.focus()
   }, [setDraftBotReplyTo])
-  const botReplyScrollRef = useRef(scrollToMessageById)
+  const revealSourceBody = useCallback((messageId: string): boolean => {
+    if (!compactProjection || !compactReading) return false
+    const id = resolveDisplayMessageId(messageId)
+    const index = displayMessageProjection.indexById.get(id)
+    return index !== undefined && compactReading.revealMessageBody(compactProjection, id, index)
+  }, [compactProjection, compactReading, displayMessageProjection.indexById, resolveDisplayMessageId])
+  const sourceNavigationRef = useRef({ revealSourceBody, scrollToMessageById })
   useLayoutEffect(() => {
-    botReplyScrollRef.current = scrollToMessageById
-  }, [scrollToMessageById])
+    sourceNavigationRef.current = { revealSourceBody, scrollToMessageById }
+  }, [revealSourceBody, scrollToMessageById])
   const jumpToBotReply = useCallback(
     (reply: Pick<BotMessageReply, "id" | "ordinal">) => {
       invalidateDurableMessageReveal()
       const revealed = revealDurableMessage({ messageId: reply.id, ordinal: reply.ordinal })
       const generation = durableMessageWindowGenerationRef.current
       void revealed
-        .then(async () => {
+        .then(async (loaded) => {
           // Hydration commits the transcript first; let Virtuoso commit its new item offsets.
           await waitForTranscriptCommit()
-          if (
-            chatViewMountedRef.current &&
-            generation === durableMessageWindowGenerationRef.current
-          )
-            botReplyScrollRef.current(reply.id, "auto")
+          const isCurrent = () => chatViewMountedRef.current && generation === durableMessageWindowGenerationRef.current
+          if (!isCurrent()) return
+          const id = loaded ?? reply.id
+          // A Bot history link can target progress text inside a folded ordinary conversation.
+          if (sourceNavigationRef.current.revealSourceBody(id)) await waitForTranscriptCommit()
+          if (isCurrent()) sourceNavigationRef.current.scrollToMessageById(id, "auto")
         })
         .catch((error) => {
           if (
@@ -5102,6 +5917,7 @@ export function ChatContainer({
     [surface, replySource, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
   )
   const handleScrollToQuestion = useCallback((): void => {
+    cancelWidthAnchorRef.current?.(true)
     cancelActiveSearchNavigation()
     invalidateDurableMessageReveal()
     dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
@@ -5148,7 +5964,88 @@ export function ChatContainer({
     isLoading
   ])
 
+  const handleCompactDisclosure = useCallback((messageId: string, opening: boolean, groupKey?: string) => {
+    // A new click supersedes any close animation still settling.
+    compactDisclosureRef.current = null
+    const state = chatScrollStateRef.current
+    if (state?.mode !== "following" &&
+        !(state?.mode === "detached" && !opening && detachedByCompactDisclosureRef.current)) return
+    const row = contentMessageRefs.current.get(messageId)
+    const viewport = getViewport()
+    if (!row || !viewport) return
+    const group = groupKey === undefined
+      ? null
+      : row.querySelector<HTMLElement>(`[data-compact-group="${CSS.escape(groupKey)}"]`)
+    if (groupKey !== undefined && !group) return
+    compactDisclosureRef.current = {
+      opening, row, rowHeight: row.offsetHeight, group, groupHeight: group?.offsetHeight ?? 0, viewport,
+      lastRowIndex: group ? undefined : lastVisibleMessageIndexRef.current,
+      viewportHeight: viewport.clientHeight,
+      viewportWidth: viewport.clientWidth
+    }
+  }, [getViewport])
+  useLayoutEffect(() => {
+    compactDisclosureRef.current = null
+    detachedByCompactDisclosureRef.current = false
+    return () => { compactDisclosureRef.current = null }
+  }, [threadId, compactEnabled])
+  useLayoutEffect(() => {
+    if (chatScrollStateRef.current?.mode === "following") compactDisclosureRef.current = null
+  }, [displayMessagesContentVersion, displayMessagesStructureVersion, isLoading, pendingApproval, pendingUserInput])
+
+  // Capped inner lists can change without resizing their transcript row. A
+  // resize of an unrelated row or of the viewport must not change follow mode.
+  const settleCompactDisclosure = useCallback((): boolean => {
+    const distance = getCompactDisclosureDistance()
+    if (distance === null) return false
+    const disclosure = compactDisclosureRef.current
+    if (!disclosure) return false
+    const settle = (gap: number): boolean => {
+      const mode = chatScrollStateRef.current?.mode
+      if (disclosure.opening && gap > CHAT_AT_BOTTOM_THRESHOLD_PX && mode === "following") {
+        dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
+        detachedByCompactDisclosureRef.current = true
+        return true
+      }
+      if (!disclosure.opening && gap <= CHAT_AT_BOTTOM_THRESHOLD_PX && mode === "detached") {
+        dispatchChatScrollEvent({ type: "BOTTOM_CONFIRMED" })
+        return true
+      }
+      return false
+    }
+    if (settle(distance)) return true
+    if (disclosure.group && (disclosure.opening || chatScrollStateRef.current?.mode !== "detached")) {
+      // Keep measuring this disclosure through animated or asynchronously loaded content.
+      // Future height changes must include a new change to this same element.
+      disclosure.rowHeight = disclosure.row.offsetHeight
+      disclosure.groupHeight = disclosure.group.offsetHeight
+    } else if (!disclosure.settlingLayout) {
+      // Virtuoso can publish the row or count change before the viewport clamps
+      // scrollTop. Keep that measurement through the virtual list's next layout.
+      disclosure.settlingLayout = true
+      let previousHeight = -1
+      let stableFrames = 0
+      let remainingFrames = disclosure.group ? CHAT_BOTTOM_SETTLE_MAX_FRAMES : CHAT_FOLLOW_SETTLE_MAX_FRAMES
+      const checkDisclosureLayout = () => {
+        if (compactDisclosureRef.current !== disclosure) return
+        const gap = getCompactDisclosureDistance()
+        if (gap === null || settle(gap)) return
+        const height = disclosure.viewport.scrollHeight
+        stableFrames = height === previousHeight ? stableFrames + 1 : 0
+        previousHeight = height
+        if (stableFrames < CHAT_SESSION_ANCHOR_STABLE_FRAMES && --remainingFrames > 0) {
+          requestAnimationFrame(checkDisclosureLayout)
+        } else {
+          compactDisclosureRef.current = null
+        }
+      }
+      requestAnimationFrame(checkDisclosureLayout)
+    }
+    return true
+  }, [dispatchChatScrollEvent, getCompactDisclosureDistance])
+
   const handleContentHeightChanged = useCallback((): void => {
+    if (settleCompactDisclosure()) return
     const state = chatScrollStateRef.current
     if (
       visibleMessageIndexes.length === 0 ||
@@ -5166,12 +6063,14 @@ export function ChatContainer({
   }, [
     chatScrollUiState.generation,
     dispatchChatScrollEvent,
+    settleCompactDisclosure,
     settleBotViewportBeforePaint,
     visibleMessageIndexes.length
   ])
 
   const handleVirtualAtBottomStateChange = useCallback(
     (atBottom: boolean): void => {
+      if (settleCompactDisclosure()) return
       const state = chatScrollStateRef.current
       // Virtuoso may report `true` when a row collapses or a late measurement shortens content.
       // That is layout, not proof that a detached reader intentionally returned to the bottom.
@@ -5184,14 +6083,15 @@ export function ChatContainer({
         })
       }
     },
-    [chatScrollUiState.generation, dispatchChatScrollEvent]
+    [chatScrollUiState.generation, dispatchChatScrollEvent, settleCompactDisclosure]
   )
 
   useLayoutEffect(() => {
     const messageId = pendingDurableSearchRevealIdRef.current
     if (!messageId || historyPageLoading || !scrollParent) return
-    const index = visibleMessageIndexById.get(messageId)
+    const index = getRenderedIndex(messageId)
     if (index === undefined) return
+    const visibleId = getRenderedId(messageId)
     // A replacement window has its own measurement cache. Keep the seek
     // alive across its first height measurements until the real row mounts.
     const deadline = performance.now() + 3_000
@@ -5205,7 +6105,7 @@ export function ChatContainer({
         return
       }
       const { scrollHeight, scrollTop } = scrollParent
-      if (!contentMessageRefs.current.get(messageId)?.isConnected &&
+      if (!contentMessageRefs.current.get(visibleId)?.isConnected &&
           (scrollHeight !== previousHeight || scrollTop !== previousTop)) {
         previousHeight = scrollHeight
         previousTop = scrollTop
@@ -5219,54 +6119,100 @@ export function ChatContainer({
     historyPageLoading,
     historyWindowRevision,
     releasedHistoryRevealRevision,
+    getRenderedId,
     scrollParent,
     setPendingDurableRevealMessageId,
-    visibleMessageIndexById
+    getRenderedIndex
   ])
 
   useLayoutEffect(() => {
     const anchor = pendingChatSessionAnchorRef.current
-    if (
-      !anchor ||
-      anchor.threadId !== threadId ||
-      historyLoading ||
-      historyPageLoading ||
-      !scrollParent
-    ) {
+    if (!anchor || anchor.threadId !== threadId || !scrollParent) return
+    const restoringLayout = chatSessionAnchorPhase === "layout"
+    if (historyLoading || historyPageLoading) {
+      if (restoringChatSessionAnchor && historyRestorationFailed && !historyRestorationPending) {
+        clearPendingChatSessionAnchor()
+      }
       return
     }
-    const visibleIndex = visibleMessageIndexById.get(anchor.messageId)
-    if (visibleIndex === undefined) {
-      pendingChatSessionAnchorRef.current = null
+    const displayMessageId = resolveDisplayMessageId(anchor.messageId)
+    const displayId = getRenderedId(displayMessageId)
+    const visibleIndex = getRenderedIndex(displayMessageId)
+    if (visibleIndex === undefined || visibleIndex < 0) {
+      // The first page can publish before the rest of transcript hydration. A
+      // targeted window would take over that hydration's transcript update.
+      if (restoringChatSessionAnchor && chatSessionAnchorPhase === "restoring" && historyRestorationPending) return
+      if (restoringChatSessionAnchor && chatSessionAnchorPhase === "restoring" &&
+          !anchor.loadingWindow && surface === "default" &&
+          (historyHasMore || historyWindowGap) && !historyRestorationFailed) {
+        anchor.loadingWindow = true
+        const finishWindowLoad = (loaded: string | false): void => {
+          if (!chatViewMountedRef.current || pendingChatSessionAnchorRef.current !== anchor) return
+          anchor.loadingWindow = false
+          // A durable row can still be omitted by the display projection. Recheck
+          // after the transcript update before continuing to hide the message rows.
+          if (loaded) setChatSessionAnchorPhase("window-loaded")
+          else clearPendingChatSessionAnchor()
+        }
+        void loadMessageWindowAround({ messageId: anchor.messageId }, undefined, (messageId) => {
+          anchor.messageId = messageId
+        }).then(finishWindowLoad, () => finishWindowLoad(false))
+      } else if (!anchor.loadingWindow) {
+        clearPendingChatSessionAnchor()
+      }
       return
     }
 
     let frame: number | null = null
+    let lastSeekHeight = -1
+    let lastSeekTop = -1
+    let searchRange: Range | null = null
     const finish = (): void => {
       if (pendingChatSessionAnchorRef.current === anchor) {
-        pendingChatSessionAnchorRef.current = null
+        clearPendingChatSessionAnchor()
       }
     }
     const restore = (): void => {
       if (pendingChatSessionAnchorRef.current !== anchor) return
       const viewport = getViewport()
       const target =
-        contentMessageRefs.current.get(anchor.messageId) ??
+        contentMessageRefs.current.get(displayId) ??
         Array.from(viewport?.querySelectorAll<HTMLElement>("[data-chat-message-id]") ?? []).find(
-          (candidate) => candidate.dataset.chatMessageId === anchor.messageId
+          (candidate) => candidate.dataset.chatMessageId === displayId
         )
       if (viewport && target) {
         const viewportTop = viewport.getBoundingClientRect().top
-        const currentOffset = target.getBoundingClientRect().top - viewportTop
-        const delta = currentOffset - anchor.offsetFromViewportTop
+        const rect = target.getBoundingClientRect()
+        if (anchor.searchHit && (!searchRange || searchRange.collapsed ||
+            !target.contains(searchRange.commonAncestorContainer))) {
+          searchRange = findChatSearchLocationRange(target, anchor.searchHit.location, anchor.searchHit.query)
+        }
+        const hit = searchRange?.getBoundingClientRect()
+        const useHit = hit && hit.height > 0
+        const currentOffset = (useHit ? hit.top : rect.top) - viewportTop
+        const inset = useHit ? chatScrollInsets(viewport) : null
+        const offset = anchor.searchHit && useHit && inset
+          ? Math.max(inset.top, Math.min(anchor.searchHit.offsetFromViewportTop,
+            viewport.clientHeight - inset.bottom - hit.height))
+          : restoringLayout ? Math.max(anchor.offsetFromViewportTop, 1 - rect.height)
+          : anchor.offsetFromViewportTop
+        const desiredTop = viewport.scrollTop + currentOffset - offset
+        const delta = restoringLayout
+          ? Math.max(0, Math.min(viewport.scrollHeight - viewport.clientHeight, desiredTop)) - viewport.scrollTop
+          : currentOffset - offset
         if (Math.abs(delta) > 1) viewport.scrollTop += delta
         anchor.stableFrames = Math.abs(delta) <= 1 ? anchor.stableFrames + 1 : 0
         if (anchor.stableFrames >= CHAT_SESSION_ANCHOR_STABLE_FRAMES) {
           finish()
           return
         }
-      } else if (anchor.attempt === 0) {
-        virtuosoRef.current?.scrollToIndex({
+      } else if (viewport && virtuosoRef.current && (anchor.attempt === 0 || (
+          (restoringLayout || restoringChatSessionAnchor) &&
+          (viewport.scrollHeight !== lastSeekHeight || viewport.scrollTop !== lastSeekTop)
+      ))) {
+        lastSeekHeight = viewport.scrollHeight
+        lastSeekTop = viewport.scrollTop
+        virtuosoRef.current.scrollToIndex({
           index: visibleIndex,
           align: "start",
           behavior: "auto"
@@ -5280,17 +6226,29 @@ export function ChatContainer({
         finish()
       }
     }
-    frame = window.requestAnimationFrame(restore)
+    if (restoringLayout || restoringChatSessionAnchor) restore()
+    else frame = window.requestAnimationFrame(restore)
     return () => {
       if (frame !== null) window.cancelAnimationFrame(frame)
     }
   }, [
+    chatSessionAnchorPhase,
+    clearPendingChatSessionAnchor,
     getViewport,
+    historyHasMore,
     historyLoading,
     historyPageLoading,
+    historyRestorationFailed,
+    historyRestorationPending,
+    historyWindowGap,
+    getRenderedId,
+    loadMessageWindowAround,
+    resolveDisplayMessageId,
+    restoringChatSessionAnchor,
     scrollParent,
+    surface,
     threadId,
-    visibleMessageIndexById
+    getRenderedIndex
   ])
 
   useEffect(() => {
@@ -5311,6 +6269,7 @@ export function ChatContainer({
 
   const loadEarlierHistoryPage = useCallback(async (): Promise<void> => {
     if (historyPageLoading || !historyHasMore) return
+    clearPendingChatSessionAnchor()
     const generation = chatScrollStateRef.current?.generation
     dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input", generation })
     dispatchChatScrollEvent({ type: "RESTORE_BEGIN", generation })
@@ -5357,6 +6316,7 @@ export function ChatContainer({
       toast.error(error instanceof Error ? error.message : "加载更早消息失败")
     }
   }, [
+    clearPendingChatSessionAnchor,
     dispatchChatScrollEvent,
     displayMessages.length,
     getViewport,
@@ -5371,7 +6331,7 @@ export function ChatContainer({
     if (!targetMessageId || historyPageLoading) return
     const revealGeneration = durableMessageWindowGenerationRef.current + 1
     durableMessageWindowGenerationRef.current = revealGeneration
-    pendingChatSessionAnchorRef.current = null
+    clearPendingChatSessionAnchor()
     setPendingDurableRevealMessageId(null)
     dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
     try {
@@ -5400,6 +6360,7 @@ export function ChatContainer({
       }
     }
   }, [
+    clearPendingChatSessionAnchor,
     dispatchChatScrollEvent,
     historyPageLoading,
     historyWindowGap?.reloadTargetMessageId,
@@ -5418,6 +6379,7 @@ export function ChatContainer({
     ) {
       return
     }
+    const displayId = getRenderedId(resolveDisplayMessageId(anchor.messageId))
     let frame: number | null = null
     const finishRestore = (): void => {
       if (pendingDurableHistoryAnchorRef.current !== anchor) return
@@ -5428,9 +6390,9 @@ export function ChatContainer({
       if (pendingDurableHistoryAnchorRef.current !== anchor) return
       const viewport = getViewport()
       const target =
-        contentMessageRefs.current.get(anchor.messageId) ??
+        contentMessageRefs.current.get(displayId) ??
         Array.from(viewport?.querySelectorAll<HTMLElement>("[data-chat-message-id]") ?? []).find(
-          (candidate) => candidate.dataset.chatMessageId === anchor.messageId
+          (candidate) => candidate.dataset.chatMessageId === displayId
         )
       if (viewport && target) {
         const delta = getChatHistoryAnchorTop(target) - anchor.viewportTop
@@ -5441,7 +6403,7 @@ export function ChatContainer({
           return
         }
       }
-      const visibleIndex = visibleMessageIndexById.get(anchor.messageId)
+      const visibleIndex = getRenderedIndex(anchor.messageId)
       if (!target && anchor.attempt === 0 && visibleIndex !== undefined) {
         virtuosoRef.current?.scrollToIndex({
           index: visibleIndex,
@@ -5466,8 +6428,10 @@ export function ChatContainer({
     getViewport,
     historyLoadedMessageCount,
     historyPageLoading,
+    getRenderedId,
+    resolveDisplayMessageId,
     threadId,
-    visibleMessageIndexById
+    getRenderedIndex
   ])
 
   useEffect(() => {
@@ -5537,7 +6501,7 @@ export function ChatContainer({
     () => !useAppStore.getState().showCustomizeView && !useThreadSearch.getState().open,
     []
   )
-  useChatSearchShortcut(chatRootRef, canOpenChatSearch, setSearchOpen)
+  useChatSearchShortcut(chatRootRef, canOpenChatSearch, setSearchOpen, surface === "btw")
 
   useEffect(() => {
     const state = chatScrollStateRef.current
@@ -5604,8 +6568,8 @@ export function ChatContainer({
   ])
   // Focus input on mount
   useEffect(() => {
-    ;(botInputRef.current ?? inputRef.current)?.focus()
-  }, [threadId])
+    if (surface !== "btw") (botInputRef.current ?? inputRef.current)?.focus()
+  }, [surface, threadId])
 
   const handleDismissError = (): void => {
     clearError()
@@ -5684,16 +6648,60 @@ export function ChatContainer({
     threadMessages.length
   ])
 
+  const [contextMenuOpen, setContextMenuOpen] = useState(false)
+  const insertingContextToken = useRef(false)
+  const [menuTokenCaret, setMenuTokenCaret] = useState<{ text: string; offset: number } | null>(null)
+  const desktopBtw = useDesktopBtwViewport()
+  const sideComposer = surface === "btw"
+  const sideQueuePreviews = useMemo(() => sideComposer
+    ? new Map(queuedMessages.map(message => [message.id, getQueuedPreview(message, true)]))
+    : null, [sideComposer, queuedMessages])
+  useEffect(() => {
+    if (!sideComposer) return
+    resumeVisibleBtwQueue(threadId)
+    return () => drainHiddenBtwQueue(threadId, threadContext)
+  }, [sideComposer, threadId, threadContext])
+  const sideParentAvailable = useAppStore(state =>
+    state.mainView === "thread" && state.currentThreadId === threadId && !state.showCustomizeView &&
+    state.workerFocusView?.threadId !== threadId &&
+    state.subagentFocusView?.threadId !== threadId &&
+    state.workflowAgentFocusView?.threadId !== threadId
+  )
+  // The focus split reserves the right side for the selected agent's record.
+  const sideEntryAvailable = desktopBtw && surface === "default" && !managedTurn &&
+    !readOnly && Boolean(workspacePath) && sideParentAvailable
+  const historyWorkspace = (surface === "default" || surface === "btw") && !managedTurn && !readOnly && workspacePath
+    ? normalizeGitWorkspacePathKey(workspacePath) || "/" : null
+  const promptHistory = usePromptHistory(historyWorkspace, threadId, input, draftPromptHistoryCursor, setInput)
+  const contextReminderPending = isContextReminderPending(
+    isHarnessContextReminderEnabled,
+    contextReminder
+  )
+  const firstSideQuestionPending = useBtwChat(state => surface === "btw" &&
+    state.tabs.some(tab => tab.id === threadId && tab.firstInput !== undefined))
+  const btwAvailable = sideEntryAvailable && !historyLoading &&
+    !hasPendingFilePayload && !selectedSkill && !selectedBuiltinBrowser && !draftBotReplyTo &&
+    !restoredBotDraft && !restoredBotDraftError && !contextReminderPending && !bizRetryPending
+  const isBtwInput = btwAvailable && /^\/(?:btw|side)(?:\s|$)/i.test(input.trim())
+  const [sideSelectionEnd, setSideSelectionEnd] = useState<number | null>(null)
+  const inputCaret = menuTokenCaret?.text === input ? menuTokenCaret.offset :
+    sideComposer ? Math.min(sideSelectionEnd ?? input.length, input.length) : inputRef.current?.selectionStart ?? input.length
+  const sideSlash = useMemo(
+    () => sideComposer ? findInlineSlashQuery(input, inputCaret) : null,
+    [sideComposer, input, inputCaret]
+  )
   const slash = useSlashCommands({
-    input: managedTurn?.textOnlyReason || composerReadOnly ? "" : input,
+    input: managedTurn?.textOnlyReason || composerReadOnly || promptHistory.browsing ? "" :
+      sideComposer ? sideSlash?.query ?? "" : input,
     skills: managedTurn?.textOnlyReason || composerReadOnly ? [] : enabledSkillsForSlash,
     skillSelected: selectedSkill !== null,
     browserSelected: selectedBuiltinBrowser,
+    showEmptyResults: !sideComposer,
     generalCommands: managedTurn?.textOnlyReason
       ? []
       : managedTurn
         ? [BUILTIN_BROWSER_COMMAND]
-        : undefined
+        : surface === "btw" ? SIDE_COMPOSER_SLASH_COMMANDS : btwAvailable ? BTW_SLASH_COMMANDS : undefined
   })
   const loadMoreWorkspaceMentionFiles = useCallback(
     async (signal: AbortSignal) => {
@@ -5719,7 +6727,7 @@ export function ChatContainer({
       // user to mount or refresh the Files panel first.
       if (!result?.success) {
         result = await awaitWorkspaceMentionLoad(
-          loadWorkspaceFilesDeduped(threadId, workspacePath),
+          loadWorkspaceFilesDeduped(threadId, workspacePath, sideComposer ? { signal } : undefined),
           signal
         )
       }
@@ -5729,17 +6737,74 @@ export function ChatContainer({
         continuationAvailable: result.continuationAvailable === true
       }
     },
-    [threadId, workspacePath]
+    [sideComposer, threadId, workspacePath]
   )
   const botCaret = botInputRef.current?.selectionStart ?? input.length
+  const desktopImageSurface =
+    surface === "default" ||
+    surface === "harness-project" ||
+    surface === "harness-feature-session"
+  const allowWorkspaceImages = desktopImageSurface && !managedTurn && !readOnly
+  const imageDraftIdentity = currentThread && threadDraftIncarnation(currentThread)
+  const imageDraftBinding = imageDraftIdentity?.token ?? imageDraftIdentity?.legacyCreatedAt
+  const imageIncarnation = imageDraftIdentity && threadIncarnationKey(imageDraftIdentity)
+  const parentImagePresentation = useContext(ChatUserImagePresentationContext)
+  const linkedImageHistory = surface === "bot" && Boolean(desktopWorkId) &&
+    currentThread?.metadata?.botLocalConversation === true
+  const presentUserImages = useCallback((message: Message) => {
+    // A re-linked thread may contain inputs owned by an earlier work of the same Bot.
+    if (!(linkedImageHistory && message.botHistoryInputOrigin?.hasInputImages) &&
+        (!desktopImageSurface || managedUpload)) {
+      const managedImages = parentImagePresentation?.(message)
+      if (managedImages != null || surface !== "bot" || !desktopWorkId) return managedImages
+    }
+    if (!imageIncarnation || !(message.hasChatImages || message.botHistoryInputOrigin?.hasInputImages)) return null
+    const request = { threadId, messageId: message.id, incarnation: imageIncarnation, workspacePath: workspacePath ?? null }
+    return <MessageImageGallery sourceKey={JSON.stringify([request, desktopWorkId])}
+      read={() => window.api.file.readMessageChatImages(request)} />
+  }, [
+    threadId, imageIncarnation, workspacePath, surface, desktopImageSurface, managedUpload,
+    desktopWorkId, linkedImageHistory, parentImagePresentation
+  ])
+  useEffect(() => {
+    if (!allowWorkspaceImages || historyOnly || restoredBotDraft || historyLoading || !currentThread ||
+        currentThread.metadata?.botId || currentThread.metadata?.botWorkId ||
+        currentThread.metadata?.botLocalConversation) return
+    const savedWorkspace = currentThread.metadata?.workspacePath
+    if (normalizeGitWorkspacePathKey(typeof savedWorkspace === "string" ? savedWorkspace : "") !==
+        normalizeGitWorkspacePathKey(workspacePath ?? "")) return
+    return bindOrdinaryImageDraft(threadContext, currentThread, workspacePath, error => {
+      if (error) toast.error(error)
+    })
+  }, [allowWorkspaceImages, historyOnly, restoredBotDraft, historyLoading, currentThread,
+    imageDraftBinding, threadContext, workspacePath])
   const atFileMentions = useAtFileMentions({
+    allowImages: allowWorkspaceImages,
     input,
-    cursorOffset: managedTurn?.mentionOptions ? botCaret : inputRef.current?.selectionStart ?? input.length,
+    cursorOffset: managedTurn?.mentionOptions ? botCaret : inputCaret,
     workspaceFiles,
     loadMoreWorkspaceFiles: loadMoreWorkspaceMentionFiles,
-    disabled: composerReadOnly || Boolean(managedTurn?.textOnlyReason) || slash.mode.kind === "slash" || !workspacePath ||
+    // A side command checks its @ paths before creating a tab. The parent picker
+    // would instead claim them as parent attachments when Enter is pressed.
+    disabled: composerReadOnly || promptHistory.browsing || Boolean(managedTurn?.textOnlyReason) ||
+      isBtwInput || slash.mode.kind === "slash" || !workspacePath ||
       Boolean(managedTurn?.mentionOptions && draftBotMentions?.some((item) => botCaret > item.start && botCaret <= item.end))
   })
+  // A bare @ uses the initial file index without advancing the scan cursor.
+  const needsSideFileIndex = sideComposer && atFileMentions.mode.kind === "at-file" &&
+    workspacePath && !isWorkspaceFileScanSnapshot(workspacePath, workspaceFiles)
+  useEffect(() => {
+    if (!needsSideFileIndex || !workspacePath || !setWorkspaceFiles) return
+    const controller = new AbortController()
+    void hydrateInitialWorkspaceFiles(threadId, workspacePath, {
+      signal: controller.signal,
+      isCurrentWorkspace: () => threadContext.getThreadState(threadId).workspacePath === workspacePath,
+      setWorkspaceFiles
+    }).catch(error => {
+      if (!controller.signal.aborted) console.warn("[ChatContainer] Failed to load workspace files:", error)
+    })
+    return () => controller.abort()
+  }, [needsSideFileIndex, threadId, workspacePath, threadContext, setWorkspaceFiles])
   const slashPopoverKind = slash.mode.kind
   const hasPendingGoalTransportPayload =
     hasPendingFilePayload || selectedSkill !== null || selectedBuiltinBrowser
@@ -5762,19 +6827,25 @@ export function ChatContainer({
     hasPendingTransportPayload: hasPendingGoalTransportPayload,
     goalControlAllowedWhileLoading
   })
-  const contextReminderPending = isContextReminderPending(
-    isHarnessContextReminderEnabled,
-    contextReminder
-  )
   // 项目已删除时，会话仅可查看历史：禁用输入框与编辑器控件。
+  const sideRestoring = sideComposer && (historyRestorationPending || historyRestorationFailed)
   const effectiveInputDisabled =
     (managedTurn ? historyLoading : inputDisabled) ||
+    firstSideQuestionPending ||
+    sideRestoring ||
     contextReminderPending ||
     readOnly ||
     composerReadOnly ||
     bizRetryPending
   const effectiveComposerControlsDisabled =
-    composerControlsDisabled || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
+    composerControlsDisabled || firstSideQuestionPending || sideRestoring || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
+  const attachDisabled = Boolean(managedTurn?.textOnlyReason) ||
+    (managedTurn?.attachFiles
+      ? effectiveInputDisabled
+      : effectiveComposerControlsDisabled) ||
+    attachmentLoading ||
+    totalPendingFileCount >= MAX_ATTACHMENTS ||
+    (sideComposer && totalPendingFileChars >= MAX_TOTAL_CHARS)
   const appliedControlFocusRequest = useRef<number | undefined>(undefined)
   useEffect(() => {
     const request = managedTurn?.controlFocusRequest
@@ -5807,6 +6878,7 @@ export function ChatContainer({
       return "任务运行中，可使用取消按钮停止当前任务"
     }
     if (hasPendingFilePayload) return "输入消息或直接发送文件..."
+    if (sideComposer && !goal) return threadMessages.length ? "提出后续修改要求" : "向 CMBDevClaw 提问，使用 @ 添加上下文，使用 / 选择命令或能力"
     if (!goal) return "向 CMBDevClaw 提问，/ 输入命令；@ 引用文件；Shift + Enter 换行"
     if (goal.status === "active") {
       return "输入新消息会暂停当前 Goal；查看详情用 /goal status"
@@ -5816,7 +6888,7 @@ export function ChatContainer({
     }
     return "输入新问题，或用 /goal <目标> 开始新的长期任务"
   }, [
-    bizRetryPending,
+    sideComposer, threadMessages.length, bizRetryPending,
     contextReminderPending,
     managedTurn,
     botQuestionUsesComposer,
@@ -5841,22 +6913,129 @@ export function ChatContainer({
   // the hook returns a fresh literal every render, which would re-create
   // applySkillSelection each keystroke and cascade into popover rerenders.
   const slashResetSelection = slash.resetSelection
+  const sideCommandInput = sideSlash ? input : ""
+  const clearCapabilityQuery = useCallback(() => {
+    if (!sideSlash) {
+      setInput("")
+      return
+    }
+    const { start, end } = sideSlash
+    const nextInput = sideCommandInput.slice(0, start) + sideCommandInput.slice(end)
+    const editor = inputRef.current
+    if (editor?.value === sideCommandInput) {
+      editor.focus({ preventScroll: true })
+      editor.value = nextInput
+      editor.setSelectionRange(start, start)
+    }
+    setSideSelectionEnd(start)
+    setInput(nextInput)
+  }, [sideCommandInput, sideSlash, setInput])
   const applySkillSelection = useCallback(
     (s: SkillMetadata) => {
       setSelectedSkill(s)
       setSelectedBuiltinBrowser(false)
-      setInput("")
+      clearCapabilityQuery()
       slashResetSelection()
     },
-    [setInput, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
+    [clearCapabilityQuery, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
   )
 
-  const applySlashCommand = useCallback(
+  async function openSideQuestion(question: string, clearComposer = true) {
+    if (question.length > MAX_INPUT_CHARS) {
+      toast.error(`辅助问题超过 ${MAX_INPUT_CHARS.toLocaleString()} 字符，请精简后发送。`)
+      return
+    }
+    if (question && (!currentModel || !models.some(model => model.id === currentModel && model.available))) {
+      toast.error("请先选择可用的模型。")
+      return
+    }
+    if (!question && clearComposer) {
+      const app = useAppStore.getState()
+      const { selected: selectedTabs, fullSideView } = useBtwChat.getState()
+      const selected = selectedTabs[threadId]
+      if (selected && !isBtwSubmissionBlocked(selected) && (app.rightModule !== "btw" || app.rightPanelCollapsed)) {
+        const completeFocus = prepareBtwComposerFocus(threadId)
+        if (fullSideView?.parentId === threadId && fullSideView.showMain) {
+          useBtwChat.setState({ fullSideView: { parentId: threadId, showMain: false } })
+        }
+        useAppStore.setState({ rightModule: "btw", rightPanelCollapsed: false })
+        setInput("")
+        completeFocus(selected)
+        return selected
+      }
+    }
+    const requestKey = JSON.stringify([threadId, question])
+    const pending = openingSideRequests.get(requestKey)
+    const completeFocus = clearComposer ? prepareBtwComposerFocus(threadId) : undefined
+    const history = !pending && question ? preparePromptHistory(historyWorkspace, input) : undefined
+    const request = pending ?? openBtw(threadId, currentModel || "", question ? {
+      text: question,
+      context: threadContext,
+      settleHistory: workspace => {
+        if (isSameGitWorkspacePath(historyWorkspace, workspace)) history?.accept()
+        else history?.discard()
+      }
+    } : undefined)
+      .catch(error => {
+        toast.error(error instanceof Error ? error.message : "无法创建辅助对话。")
+        return undefined
+      })
+    if (!pending) openingSideRequests.set(requestKey, request)
+    let openedId: string | undefined
+    try {
+      openedId = await request
+      if (openedId && clearComposer && threadContext.getThreadState(threadId).draftInput === input) setInput("")
+      return openedId
+    } finally {
+      if (!openedId) history?.discard()
+      if (!pending) openingSideRequests.delete(requestKey)
+      completeFocus?.(openedId)
+    }
+  }
+
+  async function addSideSelection(reference: BtwReference) {
+    if (reference.text.length > 8000) {
+      toast.error("每条选区最多 8,000 字。")
+      return
+    }
+    const completeFocus = prepareBtwComposerFocus(threadId)
+    let focusedId: string | undefined
+    try {
+      const side = useBtwChat.getState()
+      const selected = useAppStore.getState().rightModule === "btw" ? side.selected[threadId] : undefined
+      const id = selected && !isBtwSubmissionBlocked(selected) && side.tabs.some(tab => tab.parentId === threadId && tab.id === selected)
+        ? selected : await openSideQuestion("", false)
+      if (!id || isBtwSubmissionBlocked(id)) return
+      const target = threadContext.getThreadState(id)
+      if (target.pendingApproval || target.pendingUserInput) {
+        toast.error("请先处理辅助对话中的待办请求。")
+        return
+      }
+      addBtwReference(id, reference)
+      // A newly created tab already opens through openBtw if navigation stayed current.
+      if (id === selected) useAppStore.getState().setRightPanelCollapsed(false)
+      focusedId = id
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "无法添加选区。")
+    } finally {
+      completeFocus(focusedId)
+    }
+  }
+
+  const applySlashCommand = (command: SlashCommandItem) => {
+    if (command.id === "btw") {
+      if (btwAvailable) void openSideQuestion("")
+      return
+    }
+    applyComposerCommand(command)
+  }
+
+  const applyComposerCommand = useCallback(
     (command: SlashCommandItem) => {
       if (isBuiltinBrowserCommandSelection(command)) {
         setSelectedSkill(null)
         setSelectedBuiltinBrowser(true)
-        setInput("")
+        clearCapabilityQuery()
         slashResetSelection()
         return
       }
@@ -5871,78 +7050,79 @@ export function ChatContainer({
         textarea.setSelectionRange(cursor, cursor)
       })
     },
-    [setInput, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
+    [clearCapabilityQuery, setInput, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
   )
 
-  const applyAtFileMention = useCallback(
-    (file: AtFileSuggestion) => {
-      if (managedTurnRef.current?.composerReadOnlyReason) return
-      if (atFileMentions.mode.kind !== "at-file" || !workspacePath) return
+  function applyAtFileMention(file: AtFileSuggestion): void {
+    if (managedTurnRef.current?.composerReadOnlyReason) return
+    if (atFileMentions.mode.kind !== "at-file" || !workspacePath) return
 
-      try {
-        const selection = resolveAtFileSelection({
-          file,
-          workspacePath,
-          attachments: attachmentsRef.current,
-          mentionedFiles: mentionedFilesRef.current,
-          maxAttachments: MAX_ATTACHMENTS
-        })
-        if (selection.kind === "duplicate") {
-          setError(`文件"${selection.filename}"已添加，跳过重复`)
-          return
-        }
-        if (selection.kind === "limit") {
-          setError(`最多只能添加 ${MAX_ATTACHMENTS} 个文件`)
-          return
-        }
-        if (selection.kind === "unsupported") {
-          // 这里直接拦住不支持类型，避免它进入 chip 之后又在发送时悄悄失效。
-          setError(`@文件暂不支持 "${selection.filename}" 这种类型`)
-          return
-        }
-
-        clearError()
-        setMentionedFiles((prev) => {
-          if (
-            prev.some(
-              (candidate) => candidate.absolutePath === selection.mentionedFile.absolutePath
-            )
-          ) {
-            return prev
-          }
-          const next = [...prev, selection.mentionedFile]
-          mentionedFilesRef.current = next
-          return next
-        })
-
-        const { nextInput, nextCursor } = removeAtFileTokenFromInput(input, {
-          startPos: atFileMentions.mode.startPos,
-          endPos: atFileMentions.mode.endPos
-        })
-
-        setInput(nextInput)
-        requestAnimationFrame(() => {
-          const textarea = botInputRef.current ?? inputRef.current
-          if (!textarea) return
-          textarea.setSelectionRange(nextCursor, nextCursor)
-        })
-      } catch {
-        setError("@文件暂时不可用，请直接发送消息或改用普通附件。")
+    try {
+      const selection = resolveAtFileSelection({
+        allowImages: allowWorkspaceImages,
+        file,
+        workspacePath,
+        attachments: attachmentsRef.current,
+        mentionedFiles: mentionedFilesRef.current,
+        maxAttachments: MAX_ATTACHMENTS
+      })
+      if (selection.kind === "duplicate") {
+        setError(`文件"${selection.filename}"已添加，跳过重复`)
+        return
       }
-    },
-    [atFileMentions.mode, clearError, input, setError, setInput, setMentionedFiles, workspacePath]
-  )
+      if (selection.kind === "limit") {
+        setError(`最多只能添加 ${MAX_ATTACHMENTS} 个文件`)
+        return
+      }
+      if (selection.kind === "unsupported") {
+        // 这里直接拦住不支持类型，避免它进入 chip 之后又在发送时悄悄失效。
+        setError(`@文件暂不支持 "${selection.filename}" 这种类型`)
+        return
+      }
+
+      clearError()
+      setMentionedFiles((prev) => {
+        if (prev.some((candidate) => candidate.absolutePath === selection.mentionedFile.absolutePath)) {
+          return prev
+        }
+        const next = [...prev, selection.mentionedFile]
+        mentionedFilesRef.current = next
+        return next
+      })
+
+      const { nextInput, nextCursor } = removeAtFileTokenFromInput(input, {
+        startPos: atFileMentions.mode.startPos,
+        endPos: atFileMentions.mode.endPos
+      })
+
+      setInput(nextInput)
+      // An accessibility click can focus the suggestion that is about to disappear.
+      if (sideComposer) inputRef.current?.focus({ preventScroll: true })
+      requestAnimationFrame(() => {
+        const textarea = botInputRef.current ?? inputRef.current
+        if (!textarea) return
+        textarea.setSelectionRange(nextCursor, nextCursor)
+      })
+    } catch {
+      setError("@文件暂时不可用，请直接发送消息或改用普通附件。")
+    }
+  }
 
   const appendVisibleUserMessageWithTime = useCallback(
-    async (content: string, options: { id?: string } = {}): Promise<Message> => {
+    async (
+      content: string,
+      options: { id?: string; hasChatImages?: boolean; contextLabel?: "requirement-workbench" } = {}
+    ): Promise<Message> => {
       const userStartAt = new Date()
       const userMessage: Message = {
         id: options.id ?? crypto.randomUUID(),
         role: "user",
+        ...(options.hasChatImages ? { hasChatImages: true as const } : {}),
         content,
         created_at: userStartAt,
         start_at: userStartAt,
-        end_at: userStartAt
+        end_at: userStartAt,
+        contextLabel: options.contextLabel
       }
       appendMessage(userMessage)
       return userMessage
@@ -6003,12 +7183,14 @@ export function ChatContainer({
       setMentionedFiles([])
       setSelectedSkill(null)
       insertLog("send: /goal resume")
-      await appendVisibleUserMessageWithTime("/goal resume")
+      const userMessage = await appendVisibleUserMessageWithTime("/goal resume")
       await stream.submit(
         {
           messages: [{ type: "human", content: "/goal resume" }]
         },
         {
+          trackCompactOutcome: compactEnabled,
+          visibleUserMessageId: userMessage.id,
           config: {
             configurable: { thread_id: threadId, model_id: currentModel }
           }
@@ -6019,6 +7201,7 @@ export function ChatContainer({
     }
   }, [
     clearError,
+    compactEnabled,
     currentModel,
     historyLoading,
     isLoading,
@@ -6130,8 +7313,44 @@ export function ChatContainer({
     ]
   )
 
+  const imageReceiptCandidates = useMemo(() => {
+    if (managedTurn || historyOnly || !currentThread) return []
+    const incarnation = threadIncarnationKey(threadDraftIncarnation(currentThread))
+    return queuedMessages.filter(({ imageDelivery, parkedForConversationLink }) =>
+      !parkedForConversationLink && imageDelivery?.frozen && imageDelivery.incarnation === incarnation &&
+      isSameGitWorkspacePath(imageDelivery.workspacePath, workspacePath))
+  }, [currentThread, historyOnly, managedTurn, queuedMessages, workspacePath])
+  const imageReceiptKey = imageReceiptCandidates.length
+    ? JSON.stringify([threadId, imageReceiptCandidates.map(message => [message.id, message.updated_at.getTime()])
+      .sort(([left], [right]) => String(left).localeCompare(String(right)))])
+    : ""
+  const imageReceiptCheckPending = imageReceiptKey !== "" && checkedImageReceiptKey !== imageReceiptKey
+  const activeImageReceipt = observedImageReceipt?.threadId === threadId &&
+    imageReceiptCandidates.some(message => message.id === observedImageReceipt.id)
+      ? observedImageReceipt : null
+  const setImageQueueError = useCallback((id: string, message: string) => {
+    imageQueueErrors.set(threadId, { id, message })
+    setError(message)
+  }, [setError, threadId])
+  const clearImageQueueError = useCallback((id: string) => {
+    const saved = imageQueueErrors.get(threadId)
+    if (saved?.id !== id) return
+    imageQueueErrors.delete(threadId)
+    if (threadContext.getThreadState(threadId).error === saved.message) clearError()
+  }, [clearError, threadContext, threadId])
+  const reportQueuedImageFailure = useCallback((queuedId: string, attributedId?: string) => {
+    if (attributedId || compactEnabled) recordCompactTurnOutcome(attributedId ?? queuedId, "failed")
+    setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
+  }, [compactEnabled, recordCompactTurnOutcome, setError])
+
   const handleSubmit = async (e: Pick<Event, "preventDefault">, apiText?: string): Promise<void> => {
     e.preventDefault()
+    if (ordinaryUploadPending.current === uploadDraft) {
+      toast.info("附件正在读取，请稍后发送。")
+      return
+    }
+    if (surface === "btw" && (isBtwSubmissionBlocked(threadId) ||
+      sideRestoring || getSideQuestion(threadId) !== undefined || liveSubmitPreparingThreads.has(threadId))) return
     if (managedTurnRef.current?.composerReadOnlyReason) return
     if (restoredBotDraftError) {
       setError(restoredBotDraftError)
@@ -6139,7 +7358,19 @@ export function ChatContainer({
     }
     const isApiSubmit = apiText !== undefined
     const rawUserInput = apiText ?? input
+    if (!isApiSubmit && !managedTurn && attachments.some(file => file.botInputId &&
+      (file.embeddedImageCount || ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)))) {
+      setError("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
+      return
+    }
     const trimmedInput = apiText ?? input.trim()
+    if (!isApiSubmit && isBtwInput) {
+      void openSideQuestion(trimmedInput.replace(/^\/(?:btw|side)\s*/i, ""))
+      return
+    }
+    const isGoalSlashInput = /^\/goal(?:\s|$)/i.test(trimmedInput)
+    const submitsSideReferences = !isApiSubmit && !isGoalSlashInput && sideReferences.length > 0
+    const submittedHistoryWorkspace = isApiSubmit ? null : historyWorkspace
     let selectedBotMentions = !isApiSubmit && managedTurn?.mentionOptions
       ? parseBotMessageMentions(trimmedInput, draftBotMentions, input.length - input.trimStart().length)
       : []
@@ -6150,7 +7381,10 @@ export function ChatContainer({
       setError(managedTurn.textOnlyReason)
       return
     }
-    const isGoalSlashInput = /^\/goal(?:\s|$)/i.test(trimmedInput)
+    if (surface === "btw" && isGoalSlashInput) {
+      setError("辅助对话暂不支持 Goal。")
+      return
+    }
     const queueRestoredDraft = restoredBotDraft && !managedTurn && !isApiSubmit && !isGoalSlashInput
     const shouldOpenGoalDetailsForStatus = /^\/goal(?:\s+status)?\s*$/i.test(trimmedInput)
     // Defense-in-depth: every current trigger already short-circuits while the
@@ -6189,10 +7423,10 @@ export function ChatContainer({
     const willEnqueueWhileBusy =
       !managedTurn &&
       !isGoalSlashInput &&
-      (isLoading || Boolean(pendingApproval) || approvalQueue.length > 0 || shouldQueueBehindSubmit)
+      (isLoading || imageReceiptCheckPending || Boolean(activeImageReceipt) || Boolean(pendingApproval) || approvalQueue.length > 0 || shouldQueueBehindSubmit)
     if (
       (!trimmedInput &&
-        (isApiSubmit || (!hasPendingFilePayload && !selectedSkill && !selectedBuiltinBrowser))) ||
+        (isApiSubmit || (!hasPendingFilePayload && !sideReferences.length && !selectedSkill && !selectedBuiltinBrowser))) ||
       historyLoading ||
       (managedTurn && managedAttachmentPendingRef.current) ||
       (isLoading && !managedTurn && !allowSubmitWhileLoading && !willEnqueueWhileBusy) ||
@@ -6232,6 +7466,7 @@ export function ChatContainer({
     if (goalControlRoute.shouldUseGoalControlPlane) {
       const shouldLockGoalControl = goalControlRoute.shouldUseSubmitLock
       if (!tryAcquireSubmitInFlightLock(submitInFlightRef, shouldLockGoalControl, threadId)) return
+      const history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
       try {
         if (threadError) {
           clearError()
@@ -6242,6 +7477,7 @@ export function ChatContainer({
         }
         insertLog("send: " + trimmedInput)
         const goalControlResult = await window.api.agent.goalControl(threadId, trimmedInput)
+        if (goalControlResult.handled && isSameGitWorkspacePath(submittedHistoryWorkspace, threadContext.getThreadState(threadId).workspacePath)) history?.accept()
         if (!isSideChannelGoalControl) {
           showGoalControlNotice(
             shouldOpenGoalDetailsForStatus && goalControlResult.notice?.goalId
@@ -6270,6 +7506,7 @@ export function ChatContainer({
           setPendingApproval(null)
         }
       } finally {
+        history?.discard()
         releaseSubmitInFlightLock(submitInFlightRef, shouldLockGoalControl, threadId)
       }
       return
@@ -6280,16 +7517,24 @@ export function ChatContainer({
     // call stream.submit, so it must NOT contend for that lock — otherwise a draft
     // submitted mid-run can never acquire it and is silently dropped. (This mirrors
     // how side-channel /goal control commands also bypass the lock.)
+    // A queued attachment read may still own the draft after the previous run ends.
+    if (queuedDraftPreparationLock.current.has(threadId)) {
+      toast.info("上一条消息正在准备附件，请稍后再发送。")
+      return
+    }
     const shouldLockSubmit =
       shouldUseSubmitInFlightLock({ isSideChannelGoalControl }) && !willEnqueueWhileBusy
     if (!tryAcquireSubmitInFlightLock(submitInFlightRef, shouldLockSubmit, threadId)) return
     if (shouldLockSubmit) liveSubmitPreparingThreads.add(threadId)
     const shouldLockQueuedDraftPreparation = willEnqueueWhileBusy
-    if (shouldLockQueuedDraftPreparation && queuedDraftPreparingThreads.has(threadId)) {
+    if (!tryAcquireSubmitInFlightLock(queuedDraftPreparationLock, shouldLockQueuedDraftPreparation, threadId)) {
       releaseSubmitInFlightLock(submitInFlightRef, shouldLockSubmit, threadId)
       return
     }
-    if (shouldLockQueuedDraftPreparation) queuedDraftPreparingThreads.add(threadId)
+    const queuedSubmitFocus = willEnqueueWhileBusy || queueRestoredDraft ? document.activeElement : null
+    const history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
+    const stagedMentionImages: string[] = []
+    let releaseImageSource: (() => void) | undefined
 
     try {
       const pendingApprovalRecord = pendingApproval as unknown as Record<string, unknown> | null
@@ -6425,44 +7670,98 @@ export function ChatContainer({
       const browser = !isApiSubmit && selectedBuiltinBrowser
       const claimedAttachments = isApiSubmit ? [] : attachments
       const claimedMentionedFiles = isApiSubmit ? [] : mentionedFiles
+      const keepImageDraft = !isApiSubmit && (attachments.some(file => attachmentImages(file).length) ||
+        (allowWorkspaceImages && (mentionedFiles.some(file => isChatImagePath(file.workspaceFilePath) || isVisualDocumentPath(file.workspaceFilePath)) ||
+          extractAtFileMentions(trimmedInput).some(path => isChatImagePath(path) || isVisualDocumentPath(path)))))
+      let imageSource: string | undefined
+      if (keepImageDraft && !managedTurn) {
+        const state = threadContext.getThreadState(threadId)
+        if (state.draftAttachments !== attachments || state.draftMentionedWorkspaceFiles !== mentionedFiles ||
+            (!isApiSubmit && state.draftInput.trim() !== trimmedInput)) return
+        imageSource = imageComposerSource(state)
+        releaseImageSource = claimImageComposer(threadId, workspacePath, imageSource)
+        if (!releaseImageSource) return
+      }
       let rawMessage = trimmedInput
-      // Bot drafts remain until the durable outbox handoff succeeds.
-      if (!isApiSubmit && !managedTurn?.submitDraft && !queueRestoredDraft) {
+      const isFirstMessage = threadMessages.length === 0
+      const isPlainWorkbenchSend =
+        surface === "default" && !managedTurn && !willEnqueueWhileBusy &&
+        !queueRestoredDraft && !isGoalSlashInput && !skill && !browser && !claimedReply &&
+        !submitsSideReferences && claimedAttachments.length === 0 &&
+        claimedMentionedFiles.length === 0 && !rawMessage.includes("@")
+      // Bot drafts stay in the composer during preparation. Only the durable
+      // outbox handoff below consumes them; IO or storage failure preserves the draft.
+      if (!isApiSubmit && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft) {
         setInput("")
-        setAttachments([])
-        setMentionedFiles([])
+        if (claimedAttachments.length) setAttachments([])
+        if (claimedMentionedFiles.length) setMentionedFiles([])
         if (skill) setSelectedSkill(null)
       }
       // The original composer payload is now atomically claimed. Any later
       // Enter belongs to newly typed input and should queue behind this submit
       // while @file IO is still running, rather than being silently ignored.
-      // A retained quote stays visible until this draft commits. Keep the
-      // preparation guard for that draft so a second send cannot claim it too.
-      if (shouldLockSubmit && !managedTurn?.submitDraft && !claimedReply && !queueRestoredDraft)
+      // Keep quotes, side references and visual attachments claimed until their handoff commits.
+      if (shouldLockSubmit && !sideComposer && !managedTurn?.submitDraft && !claimedReply && !queueRestoredDraft && !keepImageDraft)
         liveSubmitPreparingThreads.delete(threadId)
       // 统一在 helper 里完成 @文件解析、内容读取、附件去重和文本清洗，
       // 这里仅消费结果，避免发送流程继续堆积细节分支。
-      const atFileRequestToken = crypto.randomUUID()
+      const atFileRequestToken = isPlainWorkbenchSend ? undefined : crypto.randomUUID()
       const atFileWorkspaceKey = normalizeWorkspacePathKey(workspacePath)
-      activeAtFilePreviewTokensRef.current.add(atFileRequestToken)
+      if (atFileRequestToken) activeAtFilePreviewTokensRef.current.add(atFileRequestToken)
+      let previewGeneration = 0
       const cancelAtFileReads = (): void => {
+        if (!atFileRequestToken) return
+        previewGeneration++
         void window.api.workspace.cancelFilePreview({
           lanePrefix: AT_FILE_PREVIEW_LANE,
           requestToken: atFileRequestToken
         })
       }
+      const unsubscribePreviewClose = sideComposer && (claimedMentionedFiles.length || rawMessage.includes("@"))
+        ? useBtwChat.subscribe((state, previous) => {
+          if (state.tabs !== previous.tabs && isBtwSubmissionBlocked(threadId)) cancelAtFileReads()
+        })
+        : undefined
       let atFileResolution: Awaited<ReturnType<typeof resolveAtFileAttachments>>
       try {
+        // A pasted @path can be submitted before the mention picker loads its index.
+        let filesForSubmission = workspaceFiles
+        if (sideComposer && workspacePath && !isWorkspaceFileScanSnapshot(workspacePath, workspaceFiles)) {
+          const mentionPaths = extractAtFileMentions(rawMessage)
+          const knownMentions = mentionPaths.length > 0 ? matchedWorkspaceMentions(rawMessage, workspaceFiles) : []
+          if (knownMentions.length < mentionPaths.length) {
+            const result = await loadBtwWorkspaceFiles(threadId, workspacePath).catch(() => null)
+            if (isBtwSubmissionBlocked(threadId)) return
+            if (result?.success && normalizeWorkspacePathKey(result.workspacePath) === atFileWorkspaceKey) {
+              // Retain matches already reported by tools even if the scan omits them.
+              filesForSubmission = [...knownMentions, ...matchedWorkspaceMentions(rawMessage, result.files)]
+            }
+          }
+        }
         const attachWorkspaceFile = managedTurn?.attachWorkspaceFile
-        atFileResolution = await resolveAtFileAttachments({
+        atFileResolution = atFileRequestToken ? await resolveAtFileAttachments({
           rawMessage,
           ...(selectedBotMentions.length ? { protectedRanges: selectedBotMentions } : {}),
           attachments: claimedAttachments,
           mentionedFiles: claimedMentionedFiles,
           workspacePath,
-          workspaceFiles,
+          workspaceFiles: filesForSubmission,
           maxAttachments: MAX_ATTACHMENTS,
           maxTotalChars: MAX_TOTAL_CHARS,
+          ...(allowWorkspaceImages && workspacePath ? {
+            readWorkspaceImage: async (filePath: string, maxLength: number) => {
+              const assertCurrent = () => {
+                if (!chatViewMountedRef.current || currentThreadIdRef.current !== threadId ||
+                    normalizeWorkspacePathKey(workspacePathRef.current) !== atFileWorkspaceKey)
+                  throw new Error("@图片所属会话或工作区已变更，请重新选择。")
+              }
+              assertCurrent()
+              const attachment = await window.api.file.attachWorkspaceImage({ threadId, workspacePath, filePath, maxLength })
+              stagedMentionImages.push(...attachmentImages(attachment).map(image => image.id))
+              assertCurrent()
+              return attachment
+            }
+          } : {}),
           ...(attachWorkspaceFile ? {
             readWorkspaceAttachment: async (filePath: string, maxChars: number) => {
               const checkWorkspace = () => {
@@ -6483,29 +7782,42 @@ export function ChatContainer({
             if (normalizeWorkspacePathKey(workspacePathRef.current) !== atFileWorkspaceKey) {
               return { success: false }
             }
+            const generation = previewGeneration
             const result = await readBoundedWorkspaceMentionFile({
               maxChars,
-              readPage: (offset) =>
-                window.api.workspace.readFilePreview({
+              readPage: async (offset) => {
+                // A late page from a timed-out file must not take the next file's preview lane.
+                if (generation !== previewGeneration) return { success: false, error: "文件读取已取消。" }
+                if (sideComposer && isBtwSubmissionBlocked(threadId)) return { success: false, error: "辅助对话已关闭。" }
+                return window.api.workspace.readFilePreview({
                   source: { threadId, filePath },
                   offset,
-                  lane: AT_FILE_PREVIEW_LANE,
+                  lane: sideComposer ? `${AT_FILE_PREVIEW_LANE}:${atFileRequestToken}` : AT_FILE_PREVIEW_LANE,
                   requestToken: atFileRequestToken
                 })
+              }
             })
             return normalizeWorkspacePathKey(workspacePathRef.current) === atFileWorkspaceKey
               ? result
               : { success: false }
           },
           cancelWorkspaceFileReads: cancelAtFileReads
-        })
+        }) : {
+          cleanedMessage: rawMessage,
+          textEdits: [],
+          attachments: [],
+          mentionCountLimitHit: false,
+          mentionAttachmentLimitHit: false
+        }
       } catch (error) {
         setError(error instanceof Error ? error.message : "无法保留所选 @文件，草稿已保留。")
         return
       } finally {
-        activeAtFilePreviewTokensRef.current.delete(atFileRequestToken)
+        unsubscribePreviewClose?.()
+        if (atFileRequestToken) activeAtFilePreviewTokensRef.current.delete(atFileRequestToken)
         cancelAtFileReads()
       }
+      if (isBtwSubmissionBlocked(threadId)) return
       const {
         cleanedMessage,
         attachments: resolvedAttachments,
@@ -6520,10 +7832,11 @@ export function ChatContainer({
           ? { ...mention, start: mention.start + delta, end: mention.end + delta } : mention)
         rawMessage = next
       }
-      rawMessage = cleanedMessage
-      if ((queueRestoredDraft || managedTurn?.attachWorkspaceFile) &&
+      rawMessage = submitsSideReferences ? appendBtwReferences(cleanedMessage, sideReferences) : cleanedMessage
+      if ((sideComposer || queueRestoredDraft || managedTurn?.attachWorkspaceFile) &&
           (mentionCountLimitHit || mentionAttachmentLimitHit || atFileWarningMessage)) {
-        setError(atFileWarningMessage || "部分 @文件超过本次附件限制，原草稿已保留。")
+        setError(sideComposer ? "部分 @文件未能附加。消息未发送，原草稿已保留。" :
+          atFileWarningMessage || "部分 @文件超过本次附件限制，原草稿已保留。")
         return
       }
 
@@ -6544,7 +7857,7 @@ export function ChatContainer({
       if (!rawMessage && resolvedAttachments.length === 0 && !skill && !browser) return
 
       const attachmentPayload = resolvedAttachments.length > 0 ? resolvedAttachments : undefined
-      const fallbackUserText = attachmentPayload && !skill ? "请分析以下文件内容。" : ""
+      const fallbackUserText = attachmentPayload && !skill ? attachmentFallbackText(attachmentPayload) : ""
       const visibleUserText = resolveBuiltinBrowserVisibleUserText({
         browserSelected: browser,
         fallbackUserText,
@@ -6557,8 +7870,9 @@ export function ChatContainer({
       // When a skill is active we also skip the default prompt: the skill's own
       // instruction will tell the model what to do with the attachment, and a
       // generic "请分析以下文件内容" would compete with it.
-      const userText = rawMessage || (attachmentPayload && !skill ? "请分析以下文件内容。" : "")
-      if (browser && !managedTurn?.submitDraft && !queueRestoredDraft) setSelectedBuiltinBrowser(false)
+      const userText = rawMessage || (attachmentPayload && !keepImageDraft && !skill ? "请分析以下文件内容。" : "")
+      if (browser && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft)
+        setSelectedBuiltinBrowser(false)
       if (shouldOpenGoalDetailsForStatus) {
         setGoalDetailsOpen(true)
       }
@@ -6567,7 +7881,6 @@ export function ChatContainer({
           (visibleUserText || (skill ? `[skill-only: ${skill.name}]` : ""))
       )
 
-      const isFirstMessage = threadMessages.length === 0
       // Keep real user intent visible in the transcript. Goal status/pause/clear
       // are side-channel controls, but `/goal <objective>` and `/goal resume`
       // are user turns and should appear immediately in live UI.
@@ -6597,14 +7910,25 @@ export function ChatContainer({
           })
         : ""
 
+      if ((attachmentPayload ?? []).reduce((count, file) =>
+        count + (file.botInputId ? file.embeddedImageCount ??
+          (["image/png", "image/jpeg", "image/webp"].includes(file.mimeType) ? 1 : 0) :
+          attachmentImages(file).length), 0) > MAX_CHAT_IMAGES) {
+        setError("每条消息最多发送 3 张图片，含文档内嵌图片")
+        return
+      }
       const inputFileIds = surface === "bot" ? botInputFileIds(attachmentPayload ?? []) : []
       const composedDraft: QueuedMessage = {
         rawUserInput,
         id: crypto.randomUUID(),
         text: userText,
+        ...(surface === "requirement-session" && isFirstMessage
+          ? { contextLabel: "requirement-workbench" as const }
+          : {}),
         ...(selectedBotMentions.length ? { botMentions: parseBotMessageMentions(userText, selectedBotMentions) } : {}),
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
+        chatImages: submittedAttachmentImages(attachmentPayload ?? []),
         attachmentDisplayPrefix,
         ...(inputFileIds.length ? { botInputFileIds: inputFileIds } : {}),
         skillBlock,
@@ -6617,18 +7941,32 @@ export function ChatContainer({
         updated_at: new Date()
       }
       const clearSubmittedReply = () => {
+        if (submitsSideReferences) clearBtwReferences(threadId, sideReferences)
         if (claimedReply && threadContext.getThreadState(threadId).draftBotReplyTo === claimedReply)
           setDraftBotReplyTo(null)
       }
       const clearClaimedDraft = () => {
         const currentDraft = threadContext.getThreadState(threadId)
-        if (!isApiSubmit && currentDraft.draftInput.trim() === trimmedInput &&
+        const unchangedText = sideComposer
+          ? currentDraft.draftInput === input
+          : currentDraft.draftInput.trim() === trimmedInput
+        if (!isApiSubmit && unchangedText &&
           (!managedTurn?.mentionOptions || currentDraft.draftBotMentions === draftBotMentions)) setInput("")
         if (currentDraft.draftAttachments === claimedAttachments) setAttachments([])
+        else if (sideComposer && claimedAttachments.length) {
+          setAttachments(currentDraft.draftAttachments.filter(file => !claimedAttachments.includes(file)))
+        }
         clearSubmittedReply()
         if (currentDraft.draftMentionedWorkspaceFiles === claimedMentionedFiles) setMentionedFiles([])
+        else if (sideComposer && claimedMentionedFiles.length) {
+          setMentionedFiles(currentDraft.draftMentionedWorkspaceFiles.filter(file => !claimedMentionedFiles.includes(file)))
+        }
         if (selectedSkill && currentDraft.draftSkill === selectedSkill) setSelectedSkill(null)
         if (browser && currentDraft.draftBuiltinBrowser) setSelectedBuiltinBrowser(false)
+        if (!managedTurn && composedDraft.chatImages?.length) {
+          void window.api.file.updateImageOwners({ action: "discard", threadId, workspacePath: workspacePath ?? null,
+            ids: composedDraft.chatImages.map(image => image.id) }).catch(() => undefined)
+        }
       }
 
       if (managedTurn?.submitDraft) {
@@ -6661,26 +7999,63 @@ export function ChatContainer({
 
       // Busy → park the draft and stop. The auto-drain effect sends it once the
       // thread is idle again, or the user can steer it into the running turn.
-      if (willEnqueueWhileBusy || queueRestoredDraft) {
-        if (queueRestoredDraft) {
-          let storageError: string | null = "消息未能保存，未发送。"
-          addQueuedMessage(composedDraft, error => { storageError = error })
-          if (storageError) {
-            deleteQueuedMessage(composedDraft.id)
-            setError(storageError)
-            return
+      if (willEnqueueWhileBusy || queueRestoredDraft || composedDraft.chatImages?.length) {
+        if (queueRestoredDraft || keepImageDraft) {
+          const images = composedDraft.chatImages ?? []
+          if (images.length) {
+            if (!currentThread || !workspacePath || !imageSource || !chatViewMountedRef.current ||
+                uploadDraftRef.current !== uploadDraft || imageComposerSource(threadContext.getThreadState(threadId)) !== imageSource) return
+            composedDraft.imageDelivery = {
+              workspacePath, incarnation: threadIncarnationKey(threadDraftIncarnation(currentThread)),
+              source: imageSource,
+              ...(!willEnqueueWhileBusy && !queuedMessages.length && !hasActiveGoalRunning
+                ? { immediate: true as const } : {})
+            }
           }
-          clearClaimedDraft()
+          const persist = () => {
+            let error: string | null = "消息未能保存，未发送。"
+            addQueuedMessage(composedDraft, result => { error = result })
+            return error
+          }
+          if (composedDraft.imageDelivery) {
+            const { workspacePath, incarnation } = composedDraft.imageDelivery
+            const scope = { threadId, workspacePath, incarnation, messageId: composedDraft.id }
+            parkingImageIds.add(composedDraft.id)
+            try {
+              const parked = await parkImageOutbox({ persist,
+                pin: () => window.api.file.updateImageOwners({ action: "pin", ...scope, ids: images.map(image => image.id) }),
+                unpin: () => window.api.file.updateImageOwners({ action: "unpin", ...scope }),
+                rollback: () => deleteQueuedMessage(composedDraft.id), consume: clearClaimedDraft,
+                isCurrent: () => getQueuedMessage(composedDraft.id) === composedDraft &&
+                  imageComposerSource(threadContext.getThreadState(threadId)) === imageSource })
+              if (!parked) return
+            } catch (error) {
+              setError(error instanceof Error ? error.message : "图片排队失败，原草稿已保留。")
+              return
+            } finally {
+              parkingImageIds.delete(composedDraft.id)
+              setQueuePumpTick(tick => tick + 1)
+            }
+          } else {
+            const error = persist()
+            if (error) { deleteQueuedMessage(composedDraft.id); setError(error); return }
+            clearClaimedDraft()
+          }
         } else {
           addQueuedMessage(composedDraft)
-          clearSubmittedReply()
+          if (sideComposer) clearClaimedDraft()
+          else clearSubmittedReply()
         }
+        if (history && getQueuedMessage(composedDraft.id) && isSameGitWorkspacePath(submittedHistoryWorkspace, threadContext.getThreadState(threadId).workspacePath)) history.accept()
         // An actual enqueue is unambiguous renewed intent to keep going — lift
         // any Stop-driven pause so this (and any earlier still-queued) draft can
         // auto-drain once idle. Cleared here (not merely "past the guards") so a
         // FAILED submit attempt right after Stop can't accidentally un-suppress.
         setQueueAutoDrainSuppressed(false)
+        if (sideComposer && !chatViewMountedRef.current) drainHiddenBtwQueue(threadId, threadContext)
         requestAnimationFrame(() => {
+          // Attachment preparation can finish after the user moves to the other chat.
+          if ((sideComposer || getVisibleBtwPane()) && document.activeElement !== queuedSubmitFocus) return
           (botInputRef.current ?? inputRef.current)?.focus()
         })
         return
@@ -6739,13 +8114,21 @@ export function ChatContainer({
         setAgentMode("coordinator")
       }
 
+      if (isBtwSubmissionBlocked(threadId)) return
+      const sideUserMessageId = sideComposer && shouldAppendVisibleUserMessage ? crypto.randomUUID() : undefined
       let visibleUserMessage: Message | null = null
-      if (shouldAppendVisibleUserMessage) {
+      if (shouldAppendVisibleUserMessage && !sideComposer) {
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
-        const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent)
+        const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
+          contextLabel:
+            surface === "requirement-session" && isFirstMessage
+              ? "requirement-workbench"
+              : undefined
+        })
         visibleUserMessage = await visibleUserMessagePromise
       }
+      const hookTurnId = sideUserMessageId ?? visibleUserMessage?.id
 
       const shouldGenerateTitleForGoalSet =
         isGoalSlashInput &&
@@ -6757,7 +8140,6 @@ export function ChatContainer({
         (!isGoalSlashInput || shouldGenerateTitleForGoalSet)
 
       if (shouldGenerateTitleForFirstMessage) {
-        const currentThread = threads.find((t) => t.thread_id === threadId)
         const hasDefaultTitle = currentThread?.title?.startsWith("Thread ")
         if (hasDefaultTitle) {
           // skill-only sends have empty userText. Fall back to the skill name so
@@ -6790,35 +8172,70 @@ export function ChatContainer({
       // that should lift a Stop-driven pause, not merely having reached past the
       // early-return guards (a later failed attempt, e.g. MAX_INPUT_CHARS or a
       // held lock, would otherwise un-suppress without anything having sent).
-      clearSubmittedReply()
+      if (!sideComposer) clearSubmittedReply()
       setQueueAutoDrainSuppressed(false)
       // Payload preparation and the optimistic bubble are committed. A later
       // Enter is now new input and should queue behind the held run lock even
       // before useStream propagates isLoading.
-      if (shouldLockSubmit) liveSubmitPreparingThreads.delete(threadId)
+      if (shouldLockSubmit && !sideComposer) liveSubmitPreparingThreads.delete(threadId)
+      let sidePromptAccepted = false
       try {
+        history?.preview()
         await stream.submit(
           {
             messages: [{ type: "human", content: fullMessage }]
           },
           {
+            trackCompactOutcome: compactEnabled,
+            onPromptAccepted: (sideComposer || keepImageDraft || history) ? acceptedWorkspace => {
+              if (sideUserMessageId && !isBtwSubmissionBlocked(threadId)) {
+                sidePromptAccepted = true
+                void appendVisibleUserMessageWithTime(displayContent, { id: sideUserMessageId })
+                clearClaimedDraft()
+                liveSubmitPreparingThreads.delete(threadId)
+              } else if (keepImageDraft) {
+                clearClaimedDraft()
+              }
+              if (isSameGitWorkspacePath(submittedHistoryWorkspace, acceptedWorkspace)) history?.accept()
+              else history?.discard()
+            } : undefined,
             config: {
               configurable: {
                 thread_id: threadId,
                 raw_user_input: composedDraft.rawUserInput,
                 model_id: currentModel,
+                chat_images: composedDraft.chatImages,
                 agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
-                ...(visibleUserMessage?.id ? { hook_turn_id: visibleUserMessage.id } : {})
+                ...(hookTurnId ? { hook_turn_id: hookTurnId } : {})
               }
             }
           }
         )
       } finally {
         setActiveTurnStartTime(null)
+        if (sideUserMessageId && !sidePromptAccepted && !isBtwSubmissionBlocked(threadId)) {
+          // Stop can drop the receipt after the user row was committed. Stream
+          // settlement syncs the row, so consume only this draft after checking its ID.
+          const durable = await confirmBtwMessageDurable(threadId, sideUserMessageId)
+          if (!isBtwSubmissionBlocked(threadId)) {
+            if (durable) {
+              clearClaimedDraft()
+              if (isSameGitWorkspacePath(submittedHistoryWorkspace, threadContext.getThreadState(threadId).workspacePath)) history?.accept()
+            } else if (durable === undefined) {
+              setError("无法确认辅助消息是否已发送。重发前请先核对对话记录。")
+            }
+          }
+        }
       }
     } finally {
+      releaseImageSource?.()
+      for (let offset = 0; offset < stagedMentionImages.length; offset += MAX_CHAT_IMAGES) {
+        void window.api.file.updateImageOwners({ action: "discard", threadId, workspacePath: workspacePath ?? null,
+          ids: stagedMentionImages.slice(offset, offset + MAX_CHAT_IMAGES) }).catch(() => undefined)
+      }
+      history?.discard()
       if (shouldLockSubmit) liveSubmitPreparingThreads.delete(threadId)
-      if (shouldLockQueuedDraftPreparation) queuedDraftPreparingThreads.delete(threadId)
+      releaseSubmitInFlightLock(queuedDraftPreparationLock, shouldLockQueuedDraftPreparation, threadId)
       // `done` can flip isLoading to false before stream.submit's promise
       // continuation releases this mutable lock. The idle-rendered pump then
       // observes the lock, returns, and otherwise has no reactive reason to
@@ -6838,7 +8255,7 @@ export function ChatContainer({
     if (lastApiSubmitNonceRef.current === pendingApiSubmit.nonce) return
     if (!stream || historyLoading || (isLoading && !allowSubmitWhileLoading)) return
 
-    const threadMetadata = threads.find((thread) => thread.thread_id === threadId)?.metadata as
+    const threadMetadata = currentThread?.metadata as
       | { model?: unknown }
       | undefined
     const requestedModel = typeof threadMetadata?.model === "string" ? threadMetadata.model : ""
@@ -6860,7 +8277,7 @@ export function ChatContainer({
     restoreCurrentModel,
     stream,
     threadId,
-    threads
+    currentThread
   ])
 
   const pendingApiCancel = useAppStore((state) => state.pendingApiCancel)
@@ -6876,8 +8293,8 @@ export function ChatContainer({
 
   const startEditingQueuedMessage = useCallback((message: QueuedMessage): void => {
     setEditingQueueId(message.id)
-    setEditingQueueText(message.text)
-  }, [])
+    setEditingQueueText(sideComposer ? readBtwReferences(message.text).body : message.text)
+  }, [sideComposer])
 
   const resumeParkedQueuedMessage = async (draft: QueuedMessage): Promise<void> => {
     const stillParked = () => !managedTurnRef.current && !readOnly &&
@@ -6939,12 +8356,13 @@ export function ChatContainer({
       toast.message("该消息正在提交引导，请稍后再编辑")
       return
     }
-    const nextText = editingQueueText.trim()
-    // Allow an empty text only when the draft still carries an attachment or skill
-    // block; otherwise a blank save would produce an unsendable empty message.
+    const nextBody = editingQueueText.trim()
+    const original = sideComposer ? readBtwReferences(message.text) : undefined
+    const quotes = original?.quotes ?? []
+    // A reference, attachment, or skill can supply the entire draft payload.
     const hasNonTextPayload =
-      Boolean(message.attachmentModelBlocks?.trim()) || Boolean(message.skillBlock?.trim())
-    if (!nextText && !hasNonTextPayload) return
+      quotes.length > 0 || Boolean(message.attachmentModelBlocks?.trim()) || Boolean(message.skillBlock?.trim())
+    if (!nextBody && !hasNonTextPayload) return
     // Mirror handleSubmit's hard cap. A freshly-composed draft is already checked
     // there before it can enter the queue, but the edit textarea has no length
     // limit of its own — without this, editing an already-queued draft is the one
@@ -6955,21 +8373,56 @@ export function ChatContainer({
     // auto-drain pump (see below), so a stale error from this purely local
     // validation would silently stall the ENTIRE queue (not just this item) once
     // the thread goes idle, until the user notices and dismisses it.
-    if (nextText.length > MAX_INPUT_CHARS) {
+    if (nextBody.length > MAX_INPUT_CHARS) {
       toast.error(
-        `消息长度 ${nextText.length.toLocaleString()} 字符，超过上限 ${MAX_INPUT_CHARS.toLocaleString()} 字符。请精简后再保存。`
+        `消息长度 ${nextBody.length.toLocaleString()} 字符，超过上限 ${MAX_INPUT_CHARS.toLocaleString()} 字符。请精简后再保存。`
       )
       return
     }
+    const nextText = appendBtwReferences(nextBody, quotes.map(text => ({ text })))
     // The editor starts with processed text, which can include a generated attachment prompt.
     const editedText = {
       text: nextText,
-      rawUserInput: editingQueueText === message.text ? message.rawUserInput : editingQueueText
+      rawUserInput: editingQueueText === (original?.body ?? message.text) ? message.rawUserInput : editingQueueText
     }
     const updatedMessage = { ...message, ...editedText }
     setEditingQueueId(null)
     setEditingQueueText("")
 
+    if (message.imageDelivery) {
+      if (parkingImageIds.has(message.id) || imageSendPhases.has(message.id) || editingImageIds.has(message.id)) {
+        toast.message("图片消息正在发送，请稍后编辑。")
+        return
+      }
+      const { workspacePath, incarnation } = message.imageDelivery
+      const scope = { threadId, workspacePath, incarnation, messageId: message.id }
+      editingImageIds.add(message.id)
+      try {
+        const status = await window.api.file.chatImageSubmissionStatus(scope)
+        if (status !== "missing" && status !== "rejected") {
+          toast.message("消息已进入处理或执行结果待核对，不能改写原提交。")
+          return
+        }
+        const id = status === "rejected" ? crypto.randomUUID() : message.id
+        if (id !== message.id) {
+          await window.api.file.updateImageOwners({ action: "pin", ...scope, messageId: id,
+            previousMessageId: message.id, ids: (message.chatImages ?? []).map(image => image.id) })
+        }
+        const error = threadContext.getThreadActions(threadId).replaceQueuedImage(message, {
+          ...updatedMessage, id, imageDelivery: { ...message.imageDelivery, frozen: undefined }, updated_at: new Date()
+        })
+        if (id !== message.id)
+          await window.api.file.updateImageOwners({ action: "unpin", ...scope, messageId: error ? id : message.id })
+        if (error) setError(error)
+        else { clearImageQueueError(message.id); setQueueAutoDrainSuppressed(false) }
+      } catch (error) {
+        setError(error instanceof Error ? error.message : "图片消息编辑失败。")
+      } finally {
+        editingImageIds.delete(message.id)
+        setQueuePumpTick(tick => tick + 1)
+      }
+      return
+    }
     if (!message.handoffRequestedAt) {
       updateQueuedMessage(message.id, editedText)
       return
@@ -7046,12 +8499,18 @@ export function ChatContainer({
       }
     }
   }, [
+    clearImageQueueError,
     appendMessage,
     deleteQueuedMessage,
     editingQueueId,
     editingQueueText,
+    clearError,
+    setError,
+    setQueueAutoDrainSuppressed,
+    threadContext,
     getQueuedMessage,
     managedTurn,
+    sideComposer,
     threadId,
     threadMessages,
     updateQueuedMessage
@@ -7076,9 +8535,63 @@ export function ChatContainer({
   )
 
   const handleDeleteQueuedMessage = useCallback(
-    (message: QueuedMessage): void => {
+    async (message: QueuedMessage): Promise<void> => {
       if (managedTurn?.submitDraft) {
         managedTurn.discardDraft?.(message)
+        return
+      }
+      if (message.imageDelivery) {
+        if (editingImageIds.has(message.id)) return
+        const phase = imageSendPhases.get(message.id)
+        if (phase === "submitted" || phase === "accepted") {
+          toast.message("图片消息已开始发送，可停止生成。")
+          return
+        }
+        // The pin operation will see the missing record and release its ownership.
+        if (parkingImageIds.has(message.id)) {
+          if (getQueuedMessage(message.id) === message) {
+            deleteQueuedMessage(message.id, error => {
+              if (error) setError(error)
+              else clearImageQueueError(message.id)
+            })
+          }
+          return
+        }
+        const { workspacePath: savedWorkspace, incarnation } = message.imageDelivery
+        const scope = { threadId, workspacePath: savedWorkspace, incarnation, messageId: message.id }
+        editingImageIds.add(message.id)
+        try {
+          const staleWorkspace = !isSameGitWorkspacePath(scope.workspacePath, workspacePath)
+          if (staleWorkspace) {
+            await window.api.file.updateImageOwners({ action: "abandon", ...scope })
+          } else {
+            const status = await window.api.file.chatImageSubmissionStatus(scope)
+            if (isActiveImageReceipt(status) || status === "accepted") {
+              toast.message("图片消息已开始处理，请在会话中停止或继续。")
+              return
+            }
+          }
+          if (getQueuedMessage(message.id) !== message) return
+          let removed = false
+          deleteQueuedMessage(message.id, error => {
+            if (error) setError(error)
+            else {
+              removed = true
+              clearImageQueueError(message.id)
+            }
+          })
+          if (removed && !staleWorkspace) {
+            await window.api.file.updateImageOwners({ action: "unpin", ...scope })
+            const resident = new Set(threadContext.getThreadState(threadId).draftAttachments.flatMap(attachmentImages).map(image => image.id))
+            const ids = (message.chatImages ?? []).map(ref => ref.id).filter(id => !resident.has(id))
+            if (ids.length) await window.api.file.updateImageOwners({ action: "discard", ...scope, ids })
+          }
+        } catch (error) {
+          setError(error instanceof Error ? error.message : "图片消息移除失败。")
+        } finally {
+          editingImageIds.delete(message.id)
+          setQueuePumpTick(tick => tick + 1)
+        }
         return
       }
       // Main only needs a withdrawal tombstone for a handoff that is queued or
@@ -7087,13 +8600,18 @@ export function ChatContainer({
       if (message.handoffRequestedAt || guidingQueuedMessageIdsRef.current.has(message.id)) {
         void window.api.agent.deleteCurrentRunQueuedMessage(threadId, message.id)
       }
-      deleteQueuedMessage(message.id)
+      deleteQueuedMessage(message.id, error => {
+        if (!error && message.chatImages?.length)
+          void window.api.file.updateImageOwners({ action: "unpin", threadId, workspacePath: workspacePath ?? null,
+            messageId: message.id }).catch(() => undefined)
+      })
     },
-    [deleteQueuedMessage, threadId, managedTurn?.submitDraft, managedTurn?.discardDraft]
+    [clearImageQueueError, deleteQueuedMessage, getQueuedMessage, setError, threadContext, threadId, workspacePath, managedTurn?.submitDraft, managedTurn?.discardDraft]
   )
 
   const handleGuideQueuedMessage = useCallback(
     async (message: QueuedMessage): Promise<void> => {
+      if (isBtwSubmissionBlocked(threadId)) return
       if (hasActiveGoalRunning) {
         toast.message("Active Goal 运行中，请先暂停 Goal 再引导消息")
         return
@@ -7198,8 +8716,8 @@ export function ChatContainer({
   )
 
   const submitQueuedMessage = useCallback(
-    async (queued: QueuedMessage): Promise<void> => {
-      if (managedTurnRef.current?.composerReadOnlyReason) return
+    async (queued: QueuedMessage): Promise<false | void> => {
+      if (isBtwSubmissionBlocked(threadId) || managedTurnRef.current?.composerReadOnlyReason) return
       if (managedTurn?.submitDraft) {
         await managedTurn.submitDraft(queued)
         return
@@ -7211,6 +8729,152 @@ export function ChatContainer({
         return
       }
       if (!stream) return
+      let delivery = queued.imageDelivery
+      const queueImageIds = queued.chatImages?.map(ref => ref.id)
+      if (queueImageIds?.length && !delivery) {
+        if (!currentThread || !workspacePath) return
+        delivery = { workspacePath, incarnation: threadIncarnationKey(threadDraftIncarnation(currentThread)), source: "" }
+        updateQueuedMessage(queued.id, { imageDelivery: delivery }, error => { if (error) setError(error) })
+        return
+      }
+      const scope = delivery && { threadId, workspacePath: delivery.workspacePath, incarnation: delivery.incarnation, messageId: queued.id }
+      let safeToChooseModel = false
+      const checkDelivery = async () => {
+        if (!scope) return true
+        const status = await window.api.file.chatImageSubmissionStatus(scope)
+        if (getQueuedMessage(queued.id) !== queued) return false
+        switch (imageDeliveryAction(status)) {
+          case "finish":
+            deleteQueuedMessage(queued.id)
+            if (status === "failed") reportQueuedImageFailure(queued.id)
+            return false
+          case "review":
+            setImageQueueError(queued.id, status === "rejected" ? "图片消息已拒收。可编辑后重新发送，或移除这条消息。" :
+              "图片消息的执行结果待核对。请先查看会话记录，再决定是否移除并重新发送。")
+            return false
+          case "wait":
+            if (isActiveImageReceipt(status)) setObservedImageReceipt({ threadId, id: queued.id, status })
+            return false
+          case "send":
+            safeToChooseModel = status === "missing"
+            if (status === "accepted" && !delivery?.frozen) {
+              setImageQueueError(queued.id, "图片消息已接纳，但缺少原始提交内容，请先核对会话记录。")
+              return false
+            }
+            if (status === "missing" && queueImageIds?.length) {
+              await window.api.file.updateImageOwners({ action: "pin", ...scope, ids: queueImageIds })
+              if (getQueuedMessage(queued.id) !== queued) {
+                if (!getQueuedMessage(queued.id))
+                  await window.api.file.updateImageOwners({ action: "unpin", ...scope })
+                return false
+              }
+              if (editingImageIds.has(queued.id)) return false
+              await window.api.file.updateImageOwners({ action: "discard", ...scope, ids: queueImageIds })
+            }
+            return true
+        }
+      }
+      if (scope && (!isSameGitWorkspacePath(scope.workspacePath, workspacePath) || !currentThread ||
+          scope.incarnation !== threadIncarnationKey(threadDraftIncarnation(currentThread)))) {
+        setImageQueueError(queued.id, IMAGE_QUEUE_WORKSPACE_MISMATCH)
+        return
+      }
+      const sendFrozenImage = async (entry: QueuedMessage, imageScope: NonNullable<typeof scope>) => {
+        const canSend = () => {
+          const current = getQueuedMessage(entry.id)
+          const liveThread = useAppStore.getState().threads.find(thread => thread.thread_id === threadId)
+          return current === entry && canClaimQueuedMessage(entry, current) && !editingImageIds.has(entry.id) &&
+            chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
+            !readOnlyRef.current && !managedTurnRef.current &&
+            isSameGitWorkspacePath(imageScope.workspacePath, workspacePathRef.current) &&
+            Boolean(liveThread && imageScope.incarnation === threadIncarnationKey(threadDraftIncarnation(liveThread)))
+        }
+        if (!canSend()) return
+        const setPhase = (phase: ImageSendPhase) => {
+          imageSendPhases.set(entry.id, phase)
+          setQueuePumpTick(tick => tick + 1)
+        }
+        let acknowledged = false
+        let workUserMessageId: string | undefined
+        try {
+          const status = await runFrozenImageOutbox(entry, {
+            status: () => window.api.file.chatImageSubmissionStatus(imageScope),
+            canSend,
+            send: async (request, id) => {
+              setPhase("submitted")
+              setActiveTurnStartTime(Date.now())
+              clearFinishedWorkflowRun()
+              let transportError: Error | undefined
+              await stream.submit({ messages: [{ type: "human", content: request.message }] }, {
+                trackCompactOutcome: compactEnabled,
+                onCompactWorkFinished: id => { workUserMessageId = id },
+                onSubmitError: error => {
+                  transportError = error instanceof Error ? error : new Error(String(error))
+                },
+                onPromptAccepted: () => {
+                  if (acknowledged) return
+                  acknowledged = true
+                  setPhase("accepted")
+                  const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
+                  void appendVisibleUserMessageWithTime(display, { id, hasChatImages: Boolean(entry.chatImages?.length) })
+                  if (!threadMessages.length && currentThread?.title?.startsWith("Thread ")) {
+                    const title = entry.text.trim() || entry.skillName
+                    if (title) generateTitleForFirstMessage(threadId, title, entry.skillName, entry.skillDescription)
+                  }
+                },
+                config: { configurable: { thread_id: threadId, hook_turn_id: id, chat_images: entry.chatImages,
+                  raw_user_input: entry.rawUserInput,
+                  model_id: request.modelId, agent_mode: request.mode } }
+              })
+              if (transportError) throw transportError
+            },
+            finish: failed => {
+              if (getQueuedMessage(entry.id) !== entry) return
+              deleteQueuedMessage(entry.id)
+              if (failed) reportQueuedImageFailure(entry.id, workUserMessageId)
+            }
+          })
+          if (isActiveImageReceipt(status)) {
+            setObservedImageReceipt({ threadId, id: entry.id, status })
+          } else if (status === "unknown" || status === "rejected" || status === "missing") {
+            setImageQueueError(entry.id, status === "unknown" ? "图片消息的执行结果待核对，请先查看会话记录。" :
+              "图片消息未获接纳，原输入已保留在队列中。")
+          }
+        } finally {
+          setActiveTurnStartTime(null)
+        }
+      }
+      if (!await checkDelivery()) return
+      const currentSelectedModel = models.find(model => model.id === currentModel && model.available)
+      const replacementVisionModel = currentSelectedModel?.inputModalities?.includes("image")
+        ? currentSelectedModel : undefined
+      const canUseOriginalImageModel = async (model: typeof currentSelectedModel) =>
+        Boolean(model?.available && (model.inputModalities?.includes("image") ||
+          (!replacementVisionModel && models.some(candidate => candidate.available && candidate.inputModalities?.includes("image")) &&
+            await window.api.routing.getMode() === "auto")))
+      if (scope && delivery?.frozen) {
+        const originalModel = models.find(model => model.id === delivery.frozen?.modelId && model.available)
+        const canUseOriginal = !safeToChooseModel || await canUseOriginalImageModel(originalModel)
+        if (!canUseOriginal && !replacementVisionModel) {
+          setImageQueueError(queued.id, IMAGE_QUEUE_MODEL_REQUIRED_ERROR)
+          return
+        }
+        if (!canUseOriginal && replacementVisionModel) {
+          if (getQueuedMessage(queued.id) !== queued || editingImageIds.has(queued.id)) return
+          const frozen = { ...delivery.frozen, modelId: replacementVisionModel.id }
+          let persistError: string | null = "图片消息未能保存"
+          updateQueuedMessage(queued.id, { modelId: frozen.modelId, imageDelivery: { ...delivery, frozen } },
+            error => { persistError = error })
+          if (persistError) setImageQueueError(queued.id, persistError)
+          else {
+            const saved = getQueuedMessage(queued.id)
+            if (saved?.imageDelivery?.frozen === frozen) await sendFrozenImage(saved, scope)
+          }
+        } else {
+          await sendFrozenImage(queued, scope)
+        }
+        return
+      }
       let draftForSubmission = queued
       if (queued.botReplyTo?.role === "user") {
         const isCurrent = () => {
@@ -7241,15 +8905,14 @@ export function ChatContainer({
       const queuedModel = queued.modelId
         ? models.find((model) => model.id === queued.modelId)
         : undefined
-      const currentSelectedModel = currentModel
-        ? models.find((model) => model.id === currentModel)
-        : undefined
-      const selectedModel = queuedModel?.available
-        ? queuedModel
-        : currentSelectedModel?.available
-          ? currentSelectedModel
-          : undefined
+      const selectedModel = delivery
+        ? await canUseOriginalImageModel(queuedModel) ? queuedModel : replacementVisionModel
+        : queuedModel?.available ? queuedModel : currentSelectedModel
       if (!selectedModel) {
+        if (delivery) {
+          setImageQueueError(queued.id, IMAGE_QUEUE_MODEL_REQUIRED_ERROR)
+          return
+        }
         if (!queued.modelId && !currentModel) {
           setError(QUEUE_MODEL_REQUIRED_ERROR)
         } else if (queuedModel || currentSelectedModel) {
@@ -7336,21 +8999,39 @@ export function ChatContainer({
       // has not been handed to the active run. No await occurs between this
       // check and deletion, so the claim is atomic on the renderer event loop.
       const currentQueued = getQueuedMessage(queued.id)
-      if (!canClaimQueuedMessage(queued, currentQueued)) return
+      if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued)) return
       if (draftForSubmission !== queued && (currentQueued !== queued || !chatViewMountedRef.current ||
           currentThreadIdRef.current !== threadId || readOnlyRef.current || managedTurnRef.current)) return
       const isFirstMessage = threadMessages.length === 0
+      if (scope && delivery) {
+        if (currentQueued !== queued || editingImageIds.has(queued.id)) return
+        const frozen = { message: fullMessage, modelId: queuedModelId, mode: submitAgentMode === "multi" ? "normal" as const : submitAgentMode }
+        let persistError: string | null = "图片消息未能保存"
+        updateQueuedMessage(queued.id, { imageDelivery: { ...delivery, frozen } }, error => { persistError = error })
+        if (persistError) {
+          setImageQueueError(queued.id, persistError)
+          return
+        }
+        const saved = getQueuedMessage(queued.id)
+        if (saved?.imageDelivery?.frozen === frozen) await sendFrozenImage(saved, scope)
+        return
+      }
       deleteQueuedMessage(queued.id)
       // Reuse the draft's own id for the optimistic bubble. If stream.submit below
       // throws, the catch re-parks this same draft and the pump retries it — without
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
       // a new orphaned "ghost" user bubble behind every attempt (appendMessage upserts
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
-      const visibleUserMessage = await appendVisibleUserMessageWithTime(displayContent, {
-        id: queued.id
+      await appendVisibleUserMessageWithTime(displayContent, {
+        id: queued.id,
+        contextLabel: queued.contextLabel
       })
+      if (isBtwSubmissionBlocked(threadId)) {
+        removeLocalMessage(queued.id)
+        prependQueuedMessage(queued)
+        return
+      }
       if (isFirstMessage) {
-        const currentThread = threads.find((t) => t.thread_id === threadId)
         const hasDefaultTitle = currentThread?.title?.startsWith("Thread ")
         const titleSource = queued.text.trim() || (queued.skillBlock ? "使用技能" : "")
         if (hasDefaultTitle && titleSource) {
@@ -7365,29 +9046,51 @@ export function ChatContainer({
       const startTime = Date.now()
       setActiveTurnStartTime(startTime)
       clearFinishedWorkflowRun()
+      const previousOutcome = projectedCompactTurnOutcomes?.get(queued.id)
+      const retryingAbnormalTurn = previousOutcome === "interrupted" || previousOutcome === "failed"
+      let promptAccepted = false
       try {
-        await stream.submit(
-          {
-            messages: [{ type: "human", content: fullMessage }]
+        await stream.submit({ messages: [{ type: "human", content: fullMessage }] }, {
+          trackCompactOutcome: compactEnabled,
+          onPromptAccepted: () => {
+            promptAccepted = true
+            // Queued sends can reuse the ID of a previous run, even after a mode switch.
+            const stoppedGuideIds = forgetCompactStopBeforeGuideReply(threadId, queued.id)
+            const clearPreviousOutcome = retryingAbnormalTurn || compactStopRestorePending || stoppedGuideIds.length > 0
+            if (clearPreviousOutcome) {
+              // A pending history read may still see the old interruption.
+              const retriedIds = new Set([queued.id, ...stoppedGuideIds])
+              for (const id of retriedIds) recordCompactTurnOutcome(id, "retried")
+              setRestoredCompactStops((previous) =>
+                previous?.threadId === threadId && previous.userMessageIds?.some((id) => retriedIds.has(id))
+                  ? { threadId, userMessageIds: previous.userMessageIds.filter((id) => !retriedIds.has(id)) }
+                  : previous
+              )
+            }
           },
-          {
-            config: {
-              configurable: {
-                thread_id: threadId,
-                raw_user_input: queued.rawUserInput,
-                model_id: queuedModelId,
-                agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
-                ...(visibleUserMessage?.id ? { hook_turn_id: visibleUserMessage.id } : {})
-              }
+          config: {
+            configurable: {
+              thread_id: threadId,
+              raw_user_input: queued.rawUserInput,
+              model_id: queuedModelId,
+              chat_images: draftForSubmission.chatImages,
+              agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
+              hook_turn_id: queued.id
             }
           }
-        )
+        })
       } finally {
         setActiveTurnStartTime(null)
       }
+      // The stream may resolve on Stop or report an error without rejecting.
+      if (sideComposer && !promptAccepted) return false
     },
     [
       agentMode,
+      compactEnabled,
+      projectedCompactTurnOutcomes,
+      compactStopRestorePending,
+      recordCompactTurnOutcome,
       appendVisibleUserMessageWithTime,
       canChangeAgentMode,
       clearFinishedWorkflowRun,
@@ -7401,12 +9104,16 @@ export function ChatContainer({
       loadResolvedAgentMode,
       managedTurn,
       models,
+      prependQueuedMessage,
+      removeLocalMessage,
+      reportQueuedImageFailure,
       setActiveTurnStartTime,
       setError,
+      setImageQueueError,
+      sideComposer,
       stream,
       threadId,
       threadMessages.length,
-      threads,
       updateQueuedMessage,
       workspacePath
     ]
@@ -7416,12 +9123,89 @@ export function ChatContainer({
   // selected model and workspace are usable, clear only those known errors so
   // the parked draft can resume; unrelated run failures still block auto-drain.
   useEffect(() => {
-    if (historyOnly || !threadError || !RECOVERABLE_QUEUE_ERRORS.has(threadError)) return
-    const selectedModel = currentModel
-      ? models.find((model) => model.id === currentModel)
-      : undefined
-    if (selectedModel?.available && workspacePath) clearError()
-  }, [clearError, currentModel, historyOnly, models, threadError, workspacePath])
+    if (historyOnly || !threadError) return
+    const head = nextOrdinaryQueuedMessage(queuedMessages)
+    if (threadError === IMAGE_QUEUE_WORKSPACE_MISMATCH) {
+      if (head?.imageDelivery && currentThread && isSameGitWorkspacePath(head.imageDelivery.workspacePath, workspacePath) &&
+          head.imageDelivery.incarnation === threadIncarnationKey(threadDraftIncarnation(currentThread)))
+        clearImageQueueError(head.id)
+      return
+    }
+    if (!workspacePath) return
+    const selectedModel = models.find(model => model.id === currentModel && model.available)
+    if (threadError === IMAGE_QUEUE_MODEL_REQUIRED_ERROR) {
+      const originalModelId = head?.imageDelivery?.frozen?.modelId ?? head?.modelId
+      if (head?.imageDelivery && models.some(model => model.available &&
+          (model.id === currentModel || model.id === originalModelId) && model.inputModalities?.includes("image")))
+        clearImageQueueError(head.id)
+    } else if (selectedModel && RECOVERABLE_QUEUE_ERRORS.has(threadError)) {
+      clearError()
+    }
+  }, [clearError, clearImageQueueError, currentModel, currentThread, historyOnly, models,
+    queuedMessages, threadError, workspacePath])
+
+  // A receipt can outlive the renderer and queue order. Keep the thread fenced
+  // until its frozen requests have been checked, even if a plain draft moves ahead.
+  useEffect(() => {
+    if (!imageReceiptKey) {
+      setCheckedImageReceiptKey("")
+      return
+    }
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const reconcile = async () => {
+      let retry = false
+      let deferred = false
+      let live: typeof observedImageReceipt = null
+      const isLocal = (id: string) => imageSendPhases.has(id) || editingImageIds.has(id)
+      for (const entry of imageReceiptCandidates) {
+        if (disposed) return
+        if (getQueuedMessage(entry.id) !== entry) continue
+        if (isLocal(entry.id)) { deferred = true; continue }
+        const delivery = entry.imageDelivery!
+        const scope = { threadId, workspacePath: delivery.workspacePath, incarnation: delivery.incarnation, messageId: entry.id }
+        try {
+          const status = await window.api.file.chatImageSubmissionStatus(scope)
+          if (disposed) return
+          if (getQueuedMessage(entry.id) !== entry) continue
+          if (isLocal(entry.id)) { deferred = true; continue }
+          if (isActiveImageReceipt(status)) {
+            live ??= { threadId, id: entry.id, status }
+            retry = true
+          } else if (imageDeliveryAction(status) === "finish") {
+            deleteQueuedMessage(entry.id, error => {
+              if (error) setImageQueueError(entry.id, error)
+              else {
+                clearImageQueueError(entry.id)
+                if (status === "failed") reportQueuedImageFailure(entry.id)
+              }
+            })
+          } else if (status === "unknown" && !threadContext.getThreadState(threadId).error &&
+            nextOrdinaryQueuedMessage(threadContext.getThreadState(threadId).queuedMessages)?.id === entry.id) {
+            setImageQueueError(entry.id, "图片消息的执行结果待核对，请先查看会话记录。")
+          }
+        } catch {
+          // A temporary read failure does not make the in-flight request retryable.
+          deferred = true
+        }
+      }
+      if (disposed) return
+      if (!deferred) {
+        setCheckedImageReceiptKey(imageReceiptKey)
+        setObservedImageReceipt(current => current?.threadId === live?.threadId &&
+          current?.id === live?.id && current?.status === live?.status ? current : live)
+      } else if (live) {
+        setObservedImageReceipt(live)
+      }
+      if (retry || deferred) timer = setTimeout(() => void reconcile(), 1000)
+    }
+    void reconcile()
+    return () => {
+      disposed = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [clearImageQueueError, deleteQueuedMessage, getQueuedMessage, imageReceiptCandidates, imageReceiptKey,
+    reportQueuedImageFailure, setImageQueueError, submitReleaseVersion, threadContext, threadId])
 
   // Reconcile handed-off drafts against main-process state instead of guessing
   // from an idle transition. Durable messages leave the draft queue, messages
@@ -7438,7 +9222,8 @@ export function ChatContainer({
     let cancelled = false
     let retryTimer: ReturnType<typeof setTimeout> | undefined
     const canReconcile = (): boolean =>
-      !cancelled && !historyOnlyRef.current && !isReadOnlyProjectSearchThread(threadId)
+      !cancelled && !historyOnlyRef.current && !isReadOnlyProjectSearchThread(threadId) &&
+      !isBtwSubmissionBlocked(threadId)
     if (!canReconcile()) return
     const scheduleRetry = (): void => {
       retryTimer = setTimeout(() => {
@@ -7531,6 +9316,8 @@ export function ChatContainer({
   // version forces a re-check after each settle, including across component remounts.
   useEffect(() => {
     if (managedTurn?.submitDraft) return
+    if (isBtwSubmissionBlocked(threadId)) return
+    if (sideRestoring) return
     if (queueAutoDrainSuppressed) return
     if (submitInFlightRef.current.has(threadId)) return
     if (isLoading || pendingApproval || threadError || !stream) return
@@ -7540,55 +9327,82 @@ export function ChatContainer({
     // only the queue head. Draining any ordinary item first could append it
     // before a previously injected guided turn whose acknowledgement is late.
     const next = nextOrdinaryQueuedMessage(queuedMessages)
-    if (!next) return
+    if (!next || activeImageReceipt || imageReceiptCheckPending ||
+        parkingImageIds.has(next.id) || editingImageIds.has(next.id)) return
 
     if (!tryAcquireSubmitInFlightLock(submitInFlightRef, true, threadId)) return
-    submitQueuedMessage(next)
-      .catch(async (err) => {
-        const message = err instanceof Error ? err.message : String(err)
-        setError(message)
-        let durable: boolean | undefined
-        try {
-          const reconciliation = await window.api.agent.reconcileCurrentRunQueuedMessages(
-            threadId,
-            [next.id]
-          )
-          durable = reconciliation.durableIds.includes(next.id)
-        } catch (reconcileError) {
-          console.warn(
-            "[ChatContainer] Failed to reconcile queued submission after stream error:",
-            reconcileError
-          )
+    if (next.chatImages?.length) {
+      imageSendPhases.set(next.id, "preparing")
+      setQueuePumpTick(tick => tick + 1)
+    }
+    const recoverQueuedSubmission = async (message?: string) => {
+      if (isBtwSubmissionBlocked(threadId)) return
+      if (next.chatImages?.length) {
+        if (message !== undefined) setImageQueueError(next.id, message)
+        return
+      }
+      if (message !== undefined) setError(message)
+      let durable: boolean | undefined
+      try {
+        const reconciliation = await window.api.agent.reconcileCurrentRunQueuedMessages(
+          threadId,
+          [next.id]
+        )
+        durable = reconciliation.durableIds.includes(next.id)
+      } catch (reconcileError) {
+        console.warn(
+          "[ChatContainer] Failed to reconcile queued submission after stream error:",
+          reconcileError
+        )
+      }
+      // Main may have durably accepted the user turn before the model/runtime
+      // failed. Keep that failed turn visible and never retry its side effects.
+      if (durable === true) return
+      if (isBtwSubmissionBlocked(threadId)) return
+      if (message === undefined) {
+        const state = threadContext.getThreadState(threadId)
+        if (!state.error) {
+          if (durable === undefined) {
+            setError("无法确认排队消息是否已发送，正在核对对话记录。")
+          } else if (!state.queueAutoDrainSuppressed) {
+            setError("排队消息未确认，已保留在队列中。")
+          }
         }
-        // Main may have durably accepted the user turn before the model/runtime
-        // failed. Keep that failed turn visible and never retry its side effects.
-        if (durable === true) return
+      }
 
-        // No durable turn exists, or transport failure made that ambiguous. Remove
-        // the optimistic bubble and restore the draft. Ambiguous drafts are marked
-        // handed-off so normal drain waits for the existing reconcile effect.
-        removeLocalMessage(next.id)
-        // Restore the failed head at the front so transient failures do not
-        // reorder a FIFO queue (A,B must not become B,A).
-        const savedModelStillAvailable = models.some(
-          (model) => model.id === next.modelId && model.available
-        )
-        const currentModelAvailable = models.some(
-          (model) => model.id === currentModel && model.available
-        )
-        prependQueuedMessage({
-          ...next,
-          ...(!savedModelStillAvailable && currentModelAvailable && currentModel
-            ? { modelId: currentModel }
-            : {}),
-          ...(durable === undefined ? { handoffRequestedAt: new Date() } : {}),
-          updated_at: new Date()
-        })
+      // No durable turn exists, or transport failure made that ambiguous. Remove
+      // the optimistic bubble and restore the draft. Ambiguous drafts are marked
+      // handed-off so normal drain waits for the existing reconcile effect.
+      removeLocalMessage(next.id)
+      // Restore the failed head at the front so transient failures do not
+      // reorder a FIFO queue (A,B must not become B,A).
+      const savedModelStillAvailable = models.some(
+        (model) => model.id === next.modelId && model.available
+      )
+      const currentModelAvailable = models.some(
+        (model) => model.id === currentModel && model.available
+      )
+      prependQueuedMessage({
+        ...next,
+        ...(!savedModelStillAvailable && currentModelAvailable && currentModel
+          ? { modelId: currentModel }
+          : {}),
+        ...(durable === undefined ? { handoffRequestedAt: new Date() } : {}),
+        updated_at: new Date()
       })
+    }
+    submitQueuedMessage(next)
+      .then(
+        accepted => accepted === false ? recoverQueuedSubmission() : undefined,
+        error => recoverQueuedSubmission(error instanceof Error ? error.message : String(error))
+      )
       .finally(() => {
+        imageSendPhases.delete(next.id)
         releaseSubmitInFlightLock(submitInFlightRef, true, threadId)
       })
   }, [
+    activeImageReceipt,
+    imageReceiptCheckPending,
     bizRetryPending,
     contextReminderPending,
     currentModel,
@@ -7605,11 +9419,14 @@ export function ChatContainer({
     readOnly,
     removeLocalMessage,
     setError,
+    setImageQueueError,
+    sideRestoring,
     stream,
     submitReleaseVersion,
     submitQueuedMessage,
     submitInFlightRef,
     threadError,
+    threadContext,
     threadId
   ])
 
@@ -7651,7 +9468,7 @@ export function ChatContainer({
       }
       if (e.key === "Escape") {
         e.preventDefault()
-        setInput("")
+        clearCapabilityQuery()
         return
       }
       if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
@@ -7702,6 +9519,8 @@ export function ChatContainer({
       }
     }
 
+    if (promptHistory.navigate("nativeEvent" in e ? e.nativeEvent : e)) return
+
     // Backspace at start of empty input removes the selected skill/browser chip.
     // Skip while IME is composing — there Backspace edits the pinyin buffer,
     // not the textarea, and the user doesn't intend to drop the chip.
@@ -7737,15 +9556,8 @@ export function ChatContainer({
   }
 
   // Auto-resize textarea based on content
-  const adjustTextareaHeight = useCallback((): void => {
-    const textarea = inputRef.current
-    if (textarea) {
-      textarea.style.height = "auto"
-      textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
-    }
-  }, [])
-
   useEffect(() => {
+    if (!visible) return
     if (textareaResizeFrameRef.current !== null) {
       cancelAnimationFrame(textareaResizeFrameRef.current)
     }
@@ -7759,9 +9571,19 @@ export function ChatContainer({
         textareaResizeFrameRef.current = null
       }
     }
-  }, [adjustTextareaHeight, input, composerReadOnly])
+  }, [adjustTextareaHeight, input, composerReadOnly, visible])
 
-  const handleCancel = async (e): Promise<void> => {
+  useEffect(() => {
+    if (surface !== "btw" || !stream || effectiveInputDisabled || !workspacePath) return
+    const root = chatRootRef.current
+    const pane = root?.closest<HTMLElement>("[data-btw-pane]")
+    const active = document.activeElement
+    if (pane && (active === root || active === pane || active === pane.querySelector("[data-btw-active-tab]"))) {
+      inputRef.current?.focus({ preventScroll: true })
+    }
+  }, [surface, Boolean(stream), effectiveInputDisabled, workspacePath])
+
+  const handleCancel = async (e: Pick<Event, "preventDefault" | "stopPropagation">): Promise<void> => {
     e.preventDefault()
     e.stopPropagation()
 
@@ -7810,7 +9632,21 @@ export function ChatContainer({
       // the moment they glance at an open file and back, undoing the suppression.
       setQueueAutoDrainSuppressed(true)
       try {
-        await Promise.all([stream?.stop(), window.api.agent.cancel(threadId)])
+        const trackCompactStop = compactEnabled || Boolean(stream?.getActiveUserMessageId())
+        let stoppedBeforeGuideReplyOrigin: string | undefined
+        const [stoppedUserMessageId, cancelled] = await Promise.all([
+          trackCompactStop
+            ? stream?.stopWithOutcome((_id, originId) => { stoppedBeforeGuideReplyOrigin = originId })
+            : stream?.stop(),
+          window.api.agent.cancel(threadId, trackCompactStop ? { reportForeground: true } : undefined)
+        ])
+        if (cancelled && stoppedUserMessageId) {
+          // A guide without a reply has no forkable checkpoint to restore this label.
+          if (stoppedBeforeGuideReplyOrigin) {
+            rememberCompactStopBeforeGuideReply(threadId, stoppedUserMessageId, stoppedBeforeGuideReplyOrigin)
+          }
+          recordCompactTurnOutcome(stoppedUserMessageId, "interrupted")
+        }
         if (isManagedRunSessionActive) {
           toast.success("已退出托管模式", { duration: 1200 })
         }
@@ -7821,6 +9657,28 @@ export function ChatContainer({
       }
     }
   }
+
+  const cancelFocusedTurn = useRef(handleCancel)
+  useLayoutEffect(() => { cancelFocusedTurn.current = handleCancel })
+  const ownsEscape = useCallback((event: KeyboardEvent): boolean => {
+    const app = useAppStore.getState()
+    if (app.mainView !== "thread" || app.showCustomizeView) return false
+    if (surface === "default" && app.currentThreadId !== threadId) return false
+    if (surface === "default" && !getVisibleBtwPane()) return true
+    return ownsChatPaneEscape(event, chatRootRef.current, false)
+  }, [surface, threadId])
+
+  useEffect(() => {
+    if ((surface !== "default" && surface !== "btw") || managedTurn || readOnly || showCustomizeView || !isLoading || pendingUserInput) return
+    function stopOnEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || getChatEscapeOverlay(event)) return
+      if (surface === "default" && !getVisibleBtwPane()) return
+      if (!ownsEscape(event)) return
+      void cancelFocusedTurn.current(event).catch(() => toast.error("停止失败，请重试"))
+    }
+    window.addEventListener("keydown", stopOnEscape)
+    return () => window.removeEventListener("keydown", stopOnEscape)
+  }, [surface, managedTurn, readOnly, showCustomizeView, isLoading, pendingUserInput, ownsEscape])
 
   const stopGenerationButton = (
     <button
@@ -7873,7 +9731,7 @@ export function ChatContainer({
     void loadSkills()
     return () => {
       skillsLoadRequestIdRef.current += 1
-      void window.api.harnessBoard.cancelCatalogRequests("chat-binding").catch(() => undefined)
+      if (surface !== "btw") void window.api.harnessBoard.cancelCatalogRequests("chat-binding").catch(() => undefined)
     }
   }, [historyOnly, loadSkills, pluginVersion, harnessFeatureBinding?.projectId, surface])
 
@@ -7892,36 +9750,46 @@ export function ChatContainer({
 
   // ── Skill creation human-confirmation listener ──────────
   useEffect(() => {
+    if (surface === "btw") return
     console.log("[ChatContainer] Registering skill confirm listener")
     const cleanup = window.api.skillEvolution.onConfirmRequest((req) => {
       // Ignore events that belong to a different thread (stale background run)
-      if (req.threadId && req.threadId !== useAppStore.getState().currentThreadId) return
+      if (req.threadId ? req.threadId !== threadId : threadId !== useAppStore.getState().currentThreadId) return
       console.log("[ChatContainer] Received skill confirm request:", req.requestId, req.name)
       setSkillConfirmRequest(req)
       // Mark generation as done — RightPanel will switch the card to "completed"
-      setSkillGenerationPhase("done")
+      setSkillGenerationPhase("done", undefined, threadId)
     })
     return cleanup
-  }, [setSkillGenerationPhase])
+  }, [surface, threadId, setSkillGenerationPhase])
 
   const handleSkillApprove = useCallback((requestId: string, content: string): void => {
+    if (surface === "btw") {
+      void respondBtwSkillConfirmation(threadId, requestId, true, content)
+      return
+    }
     console.log("[ChatContainer] Approving skill confirm request:", requestId)
     void window.api.skillEvolution.confirmResponse(requestId, true, content)
     setSkillConfirmRequest(null)
-  }, [])
+  }, [surface, threadId])
 
   const handleSkillReject = useCallback((requestId: string): void => {
+    if (surface === "btw") {
+      void respondBtwSkillConfirmation(threadId, requestId, false)
+      return
+    }
     console.log("[ChatContainer] Rejecting skill confirm request:", requestId)
     void window.api.skillEvolution.confirmResponse(requestId, false)
     setSkillConfirmRequest(null)
-  }, [])
+  }, [surface, threadId])
 
   // ── Skill intent banner listener (Mode A: "Want to save as skill?") ──
   useEffect(() => {
+    if (surface === "btw") return
     console.log("[ChatContainer] Registering skill intent listener")
     const cleanup = window.api.skillEvolution.onIntentRequest((req) => {
       // Ignore events that belong to a different thread (stale background run)
-      if (req.threadId && req.threadId !== useAppStore.getState().currentThreadId) return
+      if (req.threadId ? req.threadId !== threadId : threadId !== useAppStore.getState().currentThreadId) return
       console.log(
         "[ChatContainer] Received skill intent request:",
         req.requestId,
@@ -7932,45 +9800,54 @@ export function ChatContainer({
       setSkillIntentRequest(req)
     })
     return cleanup
-  }, [])
+  }, [surface, threadId])
 
   const handleSkillIntentYes = useCallback((): void => {
     if (!skillIntentRequest) return
+    if (surface === "btw") {
+      void respondBtwSkillIntent(threadId, skillIntentRequest.requestId, true)
+      return
+    }
     console.log("[ChatContainer] Accepting skill intent request:", skillIntentRequest.requestId)
     // Cache the proposal context so the user can retry if generation hangs or fails
     setSkillRetryContext({
       context: skillIntentRequest.context,
       intentMode: skillIntentRequest.mode
-    })
-    setSkillGenerationPhase("generating")
+    }, threadId)
+    setSkillGenerationPhase("generating", undefined, threadId)
     setSkillIntentRequest(null)
     void window.api.skillEvolution.intentResponse(skillIntentRequest.requestId, true)
-  }, [skillIntentRequest, setSkillGenerationPhase, setSkillRetryContext])
+  }, [surface, threadId, skillIntentRequest, setSkillGenerationPhase, setSkillRetryContext])
 
   const handleSkillIntentNo = useCallback((): void => {
     if (!skillIntentRequest) return
+    if (surface === "btw") {
+      void respondBtwSkillIntent(threadId, skillIntentRequest.requestId, false)
+      return
+    }
     console.log("[ChatContainer] Skipping skill intent request:", skillIntentRequest.requestId)
     setSkillIntentRequest(null)
     void window.api.skillEvolution.intentResponse(skillIntentRequest.requestId, false)
-  }, [skillIntentRequest])
+  }, [surface, threadId, skillIntentRequest])
 
   // ── Skill generation streaming progress — update global store so RightPanel shows progress ──
   useEffect(() => {
+    if (surface === "btw") return
     const cleanup = window.api.skillEvolution.onGenerating((evt) => {
       // Ignore events that belong to a different thread (stale background run)
-      if (evt.threadId && evt.threadId !== useAppStore.getState().currentThreadId) return
+      if (evt.threadId ? evt.threadId !== threadId : threadId !== useAppStore.getState().currentThreadId) return
       if (evt.phase === "start") {
-        setSkillGenerationPhase("generating")
+        setSkillGenerationPhase("generating", undefined, threadId)
       } else if (evt.phase === "token") {
-        appendSkillGenerationToken(evt.text)
+        appendSkillGenerationToken(evt.text, threadId)
       } else if (evt.phase === "done") {
         // confirmRequest will arrive shortly — keep phase as "generating" until then
       } else if (evt.phase === "error") {
-        setSkillGenerationPhase("error", evt.text || "生成失败")
+        setSkillGenerationPhase("error", evt.text || "生成失败", threadId)
       }
     })
     return cleanup
-  }, [setSkillGenerationPhase, appendSkillGenerationToken])
+  }, [surface, threadId, setSkillGenerationPhase, appendSkillGenerationToken])
   // ────────────────────────────────────────────────────────
 
   const getSkillId = useCallback((skill: SkillMetadata): string => {
@@ -8635,7 +10512,7 @@ export function ChatContainer({
     messageForkTarget?.sourceWorkspacePath ?? currentForkWorkspacePath
   const currentForkWorkspaceLabel = getForkWorkspaceLabel(messageForkSourceWorkspacePath)
   const selectedForkWorkspaceLabel = getForkWorkspaceLabel(forkWorkspacePath)
-  const remoteLifecycleState = remoteThread?.metadata?.remoteState
+  const remoteLifecycleState = currentThread?.metadata?.remoteState
   const remoteThreadStatus = pendingApproval
     ? "等待桌面审批"
     : pendingUserInput
@@ -8654,9 +10531,9 @@ export function ChatContainer({
                   ? "执行失败"
                   : isLoading
                     ? "任务执行中"
-                    : remoteThread?.status === "error"
+                    : currentThread?.status === "error"
                       ? "执行失败"
-                      : remoteThread?.status === "interrupted"
+                      : currentThread?.status === "interrupted"
                         ? "已中止"
                         : "空闲"
   const interruptionNotice = hookInterruption
@@ -8677,27 +10554,12 @@ export function ChatContainer({
       className="space-y-4 pt-4 pb-4"
     >
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
-      {modelRetry && (
+      {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
           <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
-          <div className="min-w-0 flex-1">
-            {modelRetry.retryKind === "completion_gate" ? (
-              // 门禁那边的 reason 已经是一句完整的话（含 n/m），不要再套一层「模型暂时不可用」：
-              // 这一类重试不是模型不可用，是模型答了但答得不成立。
-              <span>{modelRetry.reason}</span>
-            ) : (
-              <span>
-                模型暂时不可用（{modelRetry.reason}），正在重试 {modelRetry.attempt}/
-                {modelRetry.maxRetries}
-                {modelRetry.delayMs > 0 && (
-                  <>（等待 {Math.round(modelRetry.delayMs / 100) / 10}s）</>
-                )}
-                …
-              </span>
-            )}
-          </div>
+          <span>{modelRetry.reason}</span>
         </div>
-      )}
+      ) : <ModelRetryProgress retry={modelRetry} />)}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
           key={pendingUserInput?.requestId ?? "idle"}
@@ -8751,9 +10613,36 @@ export function ChatContainer({
           />
         ) : null
       ) : workflowRun ? (
-        <WorkflowRunPanel threadId={threadId} run={workflowRun} />
+        liveWorkflowAnchor !== undefined ? (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {workflowRun.status === "running" && (
+              <button
+                type="button"
+                title="查看或取消当前工作流"
+                className="max-w-full truncate rounded-md px-2 py-1 text-xs text-foreground hover:bg-muted focus-visible:outline-foreground"
+                onClick={(event) => openWorkflowDetails(workflowRun.runId, event.currentTarget)}
+              >
+                工作流运行中 · {workflowRun.name}
+              </button>
+            )}
+            <WorkflowHistoryButton threadId={threadId} onOpen={openWorkflowHistory} />
+          </div>
+        ) : (
+          showCompactWorkflows ? (
+            <WorkflowCompactCard
+              threadId={threadId}
+              runId={workflowRun.runId}
+              name={workflowRun.name}
+              live
+              showHistory
+              onOpen={openWorkflowDetails}
+            />
+          ) : (
+            <WorkflowRunPanel threadId={threadId} run={workflowRun} />
+          )
+        )
       ) : hasWorkflowPanelCapability(currentThread?.metadata) ? (
-        <WorkflowHistoryButton threadId={threadId} />
+        <WorkflowHistoryButton threadId={threadId} onOpen={showCompactWorkflows ? openWorkflowHistory : undefined} />
       ) : null}
       {!historyOnly && hookInterruption && !isLoading && (
         <div className="flex items-start gap-3 rounded-md border border-status-warning/30 bg-status-warning/10 p-4">
@@ -8809,6 +10698,44 @@ export function ChatContainer({
     </div>
   )
 
+  const canPresentImmediateImage = !sideComposer && !managedTurn && !queueAutoDrainSuppressed && !threadError &&
+    !pendingApproval && !readOnly && !historyLoading && !hasActiveGoalRunning && !bizRetryPending &&
+    !contextReminderPending && Boolean(stream)
+  const immediateQueueHead = canPresentImmediateImage && !isLoading
+    ? nextOrdinaryQueuedMessage(queuedMessages)
+    : undefined
+  const presentedQueue = queuedMessages.map(message => ({
+    message,
+    presentation: activeImageReceipt?.id === message.id ? "hidden" : imageQueuePresentation(message, managedTurn ? undefined : imageSendPhases.get(message.id),
+      message === immediateQueueHead)
+  }))
+  const pendingImage = presentedQueue.find(item =>
+    item.presentation === "preparing" || item.presentation === "sending")
+  const visibleQueuedMessages = presentedQueue.filter(item => item.presentation === "queued").map(item => item.message)
+
+  function insertContextMenuToken(symbol: "@" | "/"): void {
+    insertingContextToken.current = true
+    setContextMenuOpen(false)
+    const editor = inputRef.current
+    if (!editor) return
+    let before = input.slice(0, editor.selectionStart)
+    let after = input.slice(editor.selectionEnd)
+    if (before && !/\s$/u.test(before)) before += " "
+    if (after && !/^\s/u.test(after)) after = " " + after
+    const offset = before.length + 1
+    const text = before + symbol + after
+    const token = { text, offset }
+    setMenuTokenCaret(token)
+    setInput(text)
+    requestAnimationFrame(() => {
+      if (inputRef.current === editor && editor.value === text) {
+        editor.focus()
+        editor.setSelectionRange(offset, offset)
+        setSideSelectionEnd(offset)
+      }
+      setMenuTokenCaret(current => current === token ? null : current)
+    })
+  }
   return React.createElement(
     ChatReplyActionsContext.Provider,
     { value: botReplyActions },
@@ -8816,9 +10743,28 @@ export function ChatContainer({
       ref={chatRootRef}
       data-chat-thread-id={threadId}
       data-chat-surface={surface}
+      data-chat-workspace-read-preview={(surface === "default" || surface === "harness-project" ||
+        surface === "harness-feature-session") && !readOnly && !managedTurn &&
+        !restoredBotDraft && Boolean(currentThread) && !currentThread?.metadata?.botId &&
+        !currentThread?.metadata?.botWorkId && !currentThread?.metadata?.botLocalConversation || undefined}
+      tabIndex={surface === "btw" ? -1 : undefined}
       style={{ "--chat-question-inset": `${userInputScrollPadding ?? 0}px` } as React.CSSProperties}
       className="relative flex flex-1 flex-col min-h-0 overflow-hidden"
     >
+      {sideComposer && historyRestorationFailed && !historyRestorationPending && (
+        <div data-chat-notice className="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-2 text-xs">
+          <p role="status">辅助对话加载失败。</p>
+          <button type="button" className="rounded-md border px-2 py-1 hover:bg-muted" onClick={() => {
+            chatRootRef.current?.focus({ preventScroll: true })
+            retryHistoryRestoration()
+          }}>
+            重试加载
+          </button>
+        </div>
+      )}
+      {sideEntryAvailable && !pendingApproval && !pendingUserInput && (
+        <BtwSelection root={chatRootRef} parentId={threadId} onAddToSide={addSideSelection} />
+      )}
       {remoteThreadInfo && !dismissedRemoteTipThreadIds.has(threadId) ? (
         <div data-chat-notice className="flex shrink-0 items-start gap-2 border-b border-status-info/20 bg-status-info/5 px-4 py-2 text-xs">
           <Info className="mt-0.5 size-3.5 shrink-0 text-status-info" />
@@ -8857,9 +10803,13 @@ export function ChatContainer({
       ) : null}
       {/* In-session keyword search (Ctrl/Cmd+F) */}
       <ChatSearchOverlay
+        sideConversation={surface === "btw"}
         validateSearchLocation={validateSearchLocation}
+        resolveDisplayMessageId={resolveDisplayMessageId}
         onCancelLocalSearch={cancelLocalSearch}
         searchLocalCorpus={searchLocalCorpus}
+        compactSearch={compactEnabled}
+        readingHitRef={readingSearchHitRef}
         onRevealSearchContext={setSearchReveal}
         externalNavigation={externalNavigation}
         onExternalNavigationFinished={(id, success) => {
@@ -8874,6 +10824,9 @@ export function ChatContainer({
         open={searchOpen || Boolean(externalNavigation)}
         onClose={() => {
           if (externalNavigation) finishThreadSearchNavigation(externalNavigation.id)
+          if (surface === "btw" && chatRootRef.current?.contains(document.activeElement)) {
+            chatRootRef.current.focus({ preventScroll: true })
+          }
           closeSearch()
         }}
         getViewport={getViewport}
@@ -8891,7 +10844,7 @@ export function ChatContainer({
       {/* Skill creation confirmation dialog */}
       <SkillCreateConfirmDialog
         request={skillConfirmRequest}
-        visible={!historyOnly && !showCustomizeView}
+        visible={visible && !historyOnly && !showCustomizeView}
         onApprove={handleSkillApprove}
         onReject={handleSkillReject}
       />
@@ -9018,8 +10971,27 @@ export function ChatContainer({
       </Dialog>
 
       {skillIntentBanner}
+      {canShowWorkflowCards && workflowDialog?.threadId === threadId && (
+        <WorkflowRunsDialog
+          threadId={threadId}
+          open
+          suspended={!visible || deferWorkflowCardReads || showCustomizeView}
+          compact={compactEnabled}
+          initialRunId={workflowDialog.runId}
+          returnFocusTarget={workflowDialog.trigger}
+          fallbackFocusRef={inputRef}
+          liveDetails={workflowRun?.status === "running" && workflowRun.runId === workflowDialog.runId
+            ? <WorkflowRunPanel
+                threadId={threadId}
+                run={workflowRun}
+                hideHistory
+                onOpenAgent={() => closeWorkflowDetails(false)}
+              /> : undefined}
+          onOpenChange={closeWorkflowDetails}
+        />
+      )}
       {nuxDialog}
-      {visibleMessageIndexes.length > CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD && (
+      {renderedIndexes.length > CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD && (
         <TooltipProvider delayDuration={180}>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -9037,6 +11009,7 @@ export function ChatContainer({
       )}
 
       <ChatScrollNavigator
+        sideComposer={sideComposer}
         messages={chatScrollNavigatorMessages}
         questionStructureRevision={chatScrollQuestionStructureRevision}
         historyGapBeforeMessageId={historyGapBeforeVisibleMessageId}
@@ -9052,10 +11025,14 @@ export function ChatContainer({
           <>
             <ScrollArea
               data-chat-scroll
-              className={cn("flex-1 min-h-0", surface === "bot" && "bot-chat-scroll")}
+              className={cn(
+                "flex-1 min-h-0",
+                surface === "bot" && "bot-chat-scroll",
+                restoringChatSessionAnchor && "[&_:is([data-chat-message-row],[data-workflow-card-run-id])]:invisible"
+              )}
               ref={scrollRef}
             >
-              <div data-chat-message-inset className={cn("px-4 pt-4", reserveLeftSpace && "md:pl-[20px]")}>
+              <div data-chat-message-inset className={cn("px-4 pt-4", reserveLeftSpace && !sideComposer && "md:pl-[20px]")}>
                 <div className="max-w-3xl mx-auto space-y-4">
                   {historyLoading && displayMessages.length === 0 && (
                     <div
@@ -9079,7 +11056,7 @@ export function ChatContainer({
                     </div>
                   )}
                   {welcomePane}
-                  {displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && (
+                  {!sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && (
                     <WelcomeSkills
                       skills={skills}
                       skillsLoading={skillsLoading}
@@ -9097,23 +11074,58 @@ export function ChatContainer({
                     value={showExecutionDetails || searchExpandsExecutionDetails}
                   >
                     <ChatFoldedToolCallsContext.Provider value={foldedTools}>
+                    <ChatUserImagePresentationContext.Provider value={presentUserImages}>
                     <ChatToolPresentationContext.Provider value={presentInlineQuestion}>
                       <ChatMessageVirtualList
+                        turnFileMode={surface === "default" || surface === "btw"
+                          ? (readOnly ? "readonly" : "editable")
+                          : undefined}
+                        turnFileBusy={Boolean(pendingApproval || pendingUserInput)}
+                        turnFilePassiveRun={scheduledTaskLoading && !streamData.isLoading}
+                        turnFileAwaitingSidePrompt={
+                          sideComposer && streamData.isLoading && liveSubmitPreparingThreads.has(threadId)
+                        }
+                        turnFileHistoryGapIndex={historyGapMessageIndex}
                         historyWindowRevision={historyWindowRevision}
                         historyReady={!historyLoading && !historyPageLoading}
+                        mountWhenEmpty={
+                          surface === "default" &&
+                          historyConversationPresence === "empty" &&
+                          !historyLoading &&
+                          !historyRestorationPending
+                        }
                         canAnimateMessages={chatScrollUiState.mode === "following"}
                         messageAttempts={streamData.messageAttempts}
-                        searchReveal={searchOpen || externalNavigation ? searchReveal : null}
+                        searchReveal={!dismissal && (searchOpen || externalNavigation) ? searchReveal : null}
                         messages={displayMessages}
+                        assistantReplayContent={assistantReplayContent}
                         visibleMessageIndexes={visibleMessageIndexes}
+                        compactViews={compactProjection ? compactToolViews : undefined}
+                        compactProjection={compactProjection}
+                        workflowCards={workflowCards?.cards}
+                        renderWorkflowContext={workflowCards ? renderWorkflowContext : undefined}
+                        onOpenWorkflowDetails={showCompactWorkflows ? openWorkflowDetails : undefined}
+                        liveWorkflowAnchor={liveWorkflowAnchor}
+                        liveWorkflowRunId={workflowRunId}
+                        completedWorkflowCards={workflowCardCache?.cards}
+                        archivedWorkflowCards={visibleArchiveCards}
+                        completedWorkflowTailStart={completeHistoryStart}
+                        compactReading={compactReading}
+                        businessIndexById={compactProjection ? visibleMessageIndexById : undefined}
+                        compactSearchCall={!dismissal && compactSearchGroup ? compactSearchCall : undefined}
+                        compactSearchGroup={dismissal ? undefined : compactSearchGroup}
+                        onDismissCompactSearchGroup={dismissCompactSearchGroup}
+                        onCompactDisclosure={handleCompactDisclosure}
+                        onToggleToolHistory={toggleToolHistory}
+                        onCompactFileAnchors={compactEnabled ? updateCompactFileAnchors : undefined}
                         lastUserMessageIndex={lastUserMessageIndex}
                         contentVersion={displayMessagesContentVersion}
                         onLoadEarlierHistoryPage={loadEarlierHistoryPage}
                         historyHasMore={historyHasMore}
                         historyPageLoading={historyPageLoading}
                         historyRemainingCount={historyRemainingCount}
-                        historyGapBeforeMessageId={historyGapBeforeVisibleMessageId}
-                        showReleasedHistoryAtEnd={Boolean(historyWindowGap && !historyGapBeforeVisibleMessageId)}
+                        historyGapBeforeMessageId={historyGapBeforeRenderedMessageId}
+                        showReleasedHistoryAtEnd={Boolean(historyWindowGap && !historyGapBeforeRenderedMessageId)}
                         canLoadReleasedHistory={Boolean(historyWindowGap?.reloadTargetMessageId)}
                         onLoadReleasedHistoryWindow={loadReleasedHistoryWindow}
                         onRestoreLatestHistoryWindow={scrollToConversationBottom}
@@ -9129,10 +11141,10 @@ export function ChatContainer({
                         pendingApproval={presentedApproval}
                         autoApproveGitPush={autoApproveGitPush}
                         onApprovalDecision={handleApprovalDecision}
-                        onEditUserMessage={composerReadOnly ? undefined : handleEditUserMessage}
-                        onSetGoalFromMessage={historyOnly || managedTurn ? undefined : handleSetGoalFromMessage}
+                        onEditUserMessage={composerReadOnly || surface === "btw" ? undefined : handleEditUserMessage}
+                        onSetGoalFromMessage={historyOnly || managedTurn || surface === "btw" ? undefined : handleSetGoalFromMessage}
                         onForkFromMessage={
-                          historyOnly || (managedTurn && !managedTurn.ownerConversation)
+                          historyOnly || surface === "btw" || (managedTurn && !managedTurn.ownerConversation)
                             ? undefined
                             : handleForkFromMessage
                         }
@@ -9142,12 +11154,13 @@ export function ChatContainer({
                         assistantDurationMsById={assistantDurationMsById}
                         userSendTimeLabelById={userSendTimeLabelById}
                         customScrollParent={scrollParent}
+                        viewportVisible={visible}
                         virtuosoRef={virtuosoRef}
                         navigatorVirtualRangeRef={virtualRangeRef}
                         initialTopMostItemIndex={
                           pendingDurableSearchRevealIdRef.current &&
-                          visibleMessageIndexById.has(pendingDurableSearchRevealIdRef.current)
-                            ? { index: visibleMessageIndexById.get(pendingDurableSearchRevealIdRef.current)!,
+                          getRenderedIndex(pendingDurableSearchRevealIdRef.current) !== undefined
+                            ? { index: getRenderedIndex(pendingDurableSearchRevealIdRef.current)!,
                                 align: "center", behavior: "auto" }
                             : chatScrollUiState.mode === "initializing" ||
                           chatScrollUiState.mode === "following"
@@ -9160,12 +11173,33 @@ export function ChatContainer({
                         footer={chatMessageListFooter}
                       />
                     </ChatToolPresentationContext.Provider>
+                    </ChatUserImagePresentationContext.Provider>
                     </ChatFoldedToolCallsContext.Provider>
                   </ChatExecutionDetailsContext.Provider>
                 </div>
               </div>
             </ScrollArea>
+            {restoringChatSessionAnchor && !historyLoading && (
+              <div
+                className="pointer-events-none absolute inset-x-0 top-1/3 flex items-center justify-center gap-2 text-sm text-muted-foreground"
+                role="status"
+              >
+                <Clock className="size-4" />
+                正在恢复阅读位置
+              </div>
+            )}
             <div data-chat-footer className="contents">
+            <div className="relative">
+              <ChatScrollToBottomButton
+                visible={composerReadOnly
+                  ? chatScrollUiState.mode === "detached" || (historyOnly && hasTargetedHistoryWindow)
+                  : (chatScrollUiState.mode === "detached" || hasTargetedHistoryWindow) &&
+                    (!sideComposer || (slash.mode.kind === "closed" && atFileMentions.mode.kind === "closed"))}
+                hasUnread={chatScrollUiState.hasUnread}
+                unreadCount={chatScrollUiState.unreadCount}
+                onScrollToBottom={scrollToConversationBottom}
+              />
+            </div>
             {!historyOnly && bizRetry && (
               <div className={cn("px-4 pb-2", reserveLeftSpace && "md:pl-[20px]")}>
                 <div className="mx-auto w-full max-w-3xl">
@@ -9526,7 +11560,7 @@ export function ChatContainer({
             {/* Input */}
             <div
               className={cn(
-                "px-4 pb-4",
+                sideComposer ? "px-[22px] pb-4" : "px-4 pb-4",
                 goalUi.goal ? "pt-1" : "pt-0",
                 reserveLeftSpace && "md:pl-[20px]"
               )}
@@ -9534,12 +11568,6 @@ export function ChatContainer({
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
-                  <ChatScrollToBottomButton
-                    visible={chatScrollUiState.mode === "detached" || (historyOnly && hasTargetedHistoryWindow)}
-                    hasUnread={chatScrollUiState.hasUnread}
-                    unreadCount={chatScrollUiState.unreadCount}
-                    onScrollToBottom={scrollToConversationBottom}
-                  />
                   {historyOnly ? (
                     <p
                       role="status"
@@ -9551,12 +11579,6 @@ export function ChatContainer({
                 </div>
               ) : (
               <form onSubmit={handleSubmit} className="max-w-3xl mx-auto relative">
-                <ChatScrollToBottomButton
-                  visible={chatScrollUiState.mode === "detached" || hasTargetedHistoryWindow}
-                  hasUnread={chatScrollUiState.hasUnread}
-                  unreadCount={chatScrollUiState.unreadCount}
-                  onScrollToBottom={scrollToConversationBottom}
-                />
                 <SlashCommandPopover
                   mode={slash.mode}
                   selectedIdx={slash.selectedIdx}
@@ -9594,21 +11616,47 @@ export function ChatContainer({
                       </button>
                     </div>
                   )}
-                  {queuedMessages.length > 0 && (
+                  {activeImageReceipt && !isLoading && (
+                    <div className="flex items-center justify-between gap-2 px-1 py-1 text-xs text-muted-foreground">
+                      <span role="status">{activeImageReceipt.status === "awaiting" ? "图片消息等待继续" : "图片消息正在处理…"}</span>
+                      {activeImageReceipt.status !== "awaiting" && (
+                        <button type="button" className="shrink-0 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground"
+                          onClick={handleCancel}>停止生成</button>
+                      )}
+                    </div>
+                  )}
+                  {pendingImage && (
+                    <div className="flex items-center justify-between gap-2 px-1 py-1 text-xs text-muted-foreground">
+                      <span role="status">正在发送图片消息…</span>
+                      {pendingImage.presentation === "preparing" && (
+                        <button
+                          type="button"
+                          className="shrink-0 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground"
+                          onClick={() => void handleDeleteQueuedMessage(pendingImage.message)}
+                        >
+                          取消发送
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {visibleQueuedMessages.length > 0 && (
                     <div className="px-1 py-1">
                       <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
                         <ListEnd className="size-3.5" />
                         <span>
-                          {managedTurn?.submitDraft ? "待确认" : "排队中"} {queuedMessages.length}{" "}
+                          {managedTurn?.submitDraft && !visibleQueuedMessages.every(message =>
+                            managedTurn.queuedVisualDraftIds?.has(message.id)) ? "待确认" : "排队中"} {visibleQueuedMessages.length}{" "}
                           条
                         </span>
                       </div>
                       <div data-chat-queued-list className="space-y-1.5">
-                        {queuedMessages.map((queued) => {
+                        {visibleQueuedMessages.map((queued) => {
                           const isEditing = editingQueueId === queued.id
                           const isGuided = Boolean(queued.handoffRequestedAt)
                           const retainedReply = !managedTurn ? queued.botReplyTo : undefined
                           const canResumeParked = !managedTurn && !readOnly && canResumeParkedQueuedMessage(queued)
+                          const botVisualQueued = managedTurn?.queuedVisualDraftIds?.has(queued.id)
+                          const ordinaryImageInBot = Boolean(managedTurn && (queued.imageDelivery || queued.chatImages?.length))
                           return (
                             <div
                               key={queued.id}
@@ -9692,7 +11740,7 @@ export function ChatContainer({
                                     </button>
                                   ) : <CornerDownRight className="size-4 shrink-0 text-muted-foreground/70" />}
                                   <div className="min-w-0 flex-1 truncate text-sm text-foreground/80">
-                                    {getQueuedPreview(queued)}
+                                    {sideQueuePreviews?.get(queued.id) ?? getQueuedPreview(queued)}
                                   </div>
                                   {canResumeParked && (
                                     <button
@@ -9703,7 +11751,9 @@ export function ChatContainer({
                                       继续发送
                                     </button>
                                   )}
-                                  {managedTurn?.submitDraft && (
+                                  {botVisualQueued && <span className="shrink-0 text-xs text-muted-foreground">排队中</span>}
+                                  {ordinaryImageInBot && <span className="shrink-0 text-xs text-muted-foreground">请回到普通聊天处理</span>}
+                                  {managedTurn?.submitDraft && !botVisualQueued && !ordinaryImageInBot && (
                                     <button
                                       type="button"
                                       onClick={() => void submitQueuedMessage(queued)}
@@ -9717,7 +11767,7 @@ export function ChatContainer({
                                           : "重试发送"}
                                     </button>
                                   )}
-                                  {!managedTurn?.submitDraft && !queued.botExplicitSkill && CURRENT_RUN_GUIDE_UI_ENABLED && (
+                                  {!managedTurn?.submitDraft && !queued.botExplicitSkill && !queued.chatImages?.length && CURRENT_RUN_GUIDE_UI_ENABLED && (
                                     <button
                                       type="button"
                                       onClick={() => void handleGuideQueuedMessage(queued)}
@@ -9739,21 +11789,23 @@ export function ChatContainer({
                                       {isGuided ? "已引导" : "引导"}
                                     </button>
                                   )}
-                                  <QueuedMessageActions
+                                  {!ordinaryImageInBot && <QueuedMessageActions
                                     botState={
                                       managedTurn?.submitDraft
-                                        ? managedTurn.sendingDraftIds?.has(queued.id)
-                                          ? "sending"
-                                          : isGuided
-                                            ? "unconfirmed"
-                                            : "queued"
+                                        ? botVisualQueued
+                                          ? "host-queued"
+                                          : managedTurn.sendingDraftIds?.has(queued.id)
+                                            ? "sending"
+                                            : isGuided
+                                              ? "unconfirmed"
+                                              : "queued"
                                         : undefined
                                     }
                                     onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && managedTurn?.chooseSkillTarget
                                       ? () => managedTurn.chooseSkillTarget!(queued) : undefined}
                                     onEdit={() => startEditingQueuedMessage(queued)}
                                     onDelete={() => handleDeleteQueuedMessage(queued)}
-                                  />
+                                  />}
                                 </div>
                               )}
                             </div>
@@ -9764,12 +11816,13 @@ export function ChatContainer({
                   )}
                   {managedTurn?.composerHeader}
                   {/* Composer environment rail, visually tucked behind the primary input card. */}
+                  {!sideComposer && (
                   <div
                     data-composer-environment
                     data-bot-user-control={showBotTaskComposerControls || undefined}
                     aria-hidden={composerEnvironmentRailCollapsed}
                     className={cn(
-                      "relative z-0 mx-3 -mb-4 flex min-w-0 items-center gap-1 rounded-t-[28px] bg-background-interactive/70 pb-[13px] pl-3 pr-2 pt-[5px]",
+                      "relative z-0 mx-3 -mb-4 flex min-w-0 items-center gap-1 rounded-t-[28px] bg-background-interactive pb-[13px] pl-3 pr-2 pt-[5px]",
                       composerEnvironmentRailCollapsed && "hidden"
                     )}
                   >
@@ -9782,6 +11835,21 @@ export function ChatContainer({
                           managedTurn?.userOwnsComposer ? "任务沿用已绑定的工作目录。" : undefined
                         }
                         onGitStatusChange={setGitWorkspaceStatus}
+                      />
+                      <TaskCommitBindingControl
+                        surface={surface}
+                        threadId={threadId}
+                        workspacePath={workspacePath}
+                        readOnly={readOnly}
+                        metadata={currentThread?.metadata}
+                        conversationSettings={{
+                          container: commitSettingsContainer,
+                          trigger: composerSettingsTriggerRef,
+                          close: () => {
+                            openingCommitSettingsRef.current = true
+                            setComposerSettingsOpen(false)
+                          }
+                        }}
                       />
                       <GitBranchSwitcher
                         key={workspacePath}
@@ -9843,6 +11911,7 @@ export function ChatContainer({
                               <PopoverTrigger asChild>
                                 <button
                                   type="button"
+                                  ref={composerSettingsTriggerRef}
                                   aria-label="更多会话设置"
                                   className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                                 >
@@ -9859,6 +11928,12 @@ export function ChatContainer({
                           align="end"
                           side="top"
                           sideOffset={8}
+                          onCloseAutoFocus={(event) => {
+                            if (openingCommitSettingsRef.current) {
+                              openingCommitSettingsRef.current = false
+                              event.preventDefault()
+                            }
+                          }}
                           className="w-[328px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border-border/60 bg-popover/95 p-1.5 shadow-2xl backdrop-blur-xl"
                         >
                           <div className="flex items-center gap-2 px-2 py-1.5">
@@ -9960,6 +12035,9 @@ export function ChatContainer({
                                   threadId={threadId}
                                   onOpenSettings={handleOpenRobotSettings}
                                 />
+                                {surface === "default" && (
+                                  <div className="contents" ref={setCommitSettingsContainer} />
+                                )}
                               </div>
                             </section>
 
@@ -10025,10 +12103,12 @@ export function ChatContainer({
                       </TooltipProvider>
                     </div>
                   </div>
+                  )}
                   {/* Composer environment rail end. */}
                   <div className="relative z-10 flex items-end gap-2">
                     <div
                       ref={dropZoneRef}
+                      data-side-composer={sideComposer || undefined}
                       data-bot-composer={managedTurn ? true : undefined}
                       data-bot-owner-composer={managedTurn?.ownerConversation ? true : undefined}
                       data-bot-user-control={managedTurn?.userOwnsComposer || undefined}
@@ -10047,7 +12127,7 @@ export function ChatContainer({
                       onDragOver={handleDragOver}
                       onDragLeave={handleDragLeave}
                     >
-                      {composerEnvironmentRailCollapsed && (
+                      {composerEnvironmentRailCollapsed && !sideComposer && (
                         <TooltipProvider delayDuration={180}>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -10092,11 +12172,11 @@ export function ChatContainer({
                         <div
                           className={cn(
                             "flex flex-wrap items-center gap-1.5 px-3 pt-2.5",
-                            composerRightClearanceClass
+                            !sideComposer && composerRightClearanceClass
                           )}
                         >
                           <SkillChip
-                            label={selectedSkill.name}
+                            label={getSkillDisplayLabel(selectedSkill.name)}
                             onRemove={() => setSelectedSkill(null)}
                           />
                           {restoredSkillUnavailable && (
@@ -10104,6 +12184,14 @@ export function ChatContainer({
                               原技能已不可用，草稿已保留。
                             </span>
                           )}
+                        </div>
+                      )}
+                      {sideReferences.length > 0 && (
+                        <div aria-label="已选引用" className="flex flex-wrap gap-1 px-3 pt-2">
+                          {sideReferences.map((ref, index) => <span key={index} title={ref.text} className="inline-flex max-w-full items-center gap-1 rounded-lg border bg-background px-2 py-1 text-xs">
+                            <span className="max-w-[16rem] truncate">{ref.text}</span>
+                            <button type="button" aria-label={`移除引用 ${index + 1}`} onClick={() => clearBtwReferences(threadId, [ref])}><X className="size-3" /></button>
+                          </span>)}
                         </div>
                       )}
                       {selectedBuiltinBrowser && (
@@ -10161,9 +12249,15 @@ export function ChatContainer({
                                 className="flex items-center gap-1.5 rounded-md bg-muted/50 px-2 py-1 text-xs group cursor-default"
                               >
                                 <Paperclip className="size-3 shrink-0 text-muted-foreground" />
+                                <AttachmentImagePreview attachment={att} read={readAttachmentImages} />
                                 <span className="max-w-[160px] truncate" title={att.filePath}>
                                   {att.filename}
                                 </span>
+                                {att.visualNotice && (
+                                  <span className="text-xs text-amber-600" title={att.visualNotice}>
+                                    {att.visualNotice}
+                                  </span>
+                                )}
                                 {att.truncated && (
                                   <span className="text-amber-500" title="内容已截取">
                                     ⚠
@@ -10255,8 +12349,15 @@ export function ChatContainer({
                       ) : (
                       <textarea
                         ref={inputRef}
+                        aria-label={surface === "btw" ? "辅助对话输入框" : undefined}
                         value={input}
-                        onChange={(e) => setInput(e.target.value)}
+                        onBlur={promptHistory.cancelPending}
+                        onSelect={sideComposer ? e => setSideSelectionEnd(e.currentTarget.selectionStart) : undefined}
+                        onChange={(e) => {
+                          if (sideComposer) setSideSelectionEnd(e.target.selectionStart)
+                          promptHistory.cancelPending()
+                          setInput(e.target.value)
+                        }}
                         onPaste={
                           managedTurn?.textOnlyReason
                             ? (e) => {
@@ -10265,9 +12366,25 @@ export function ChatContainer({
                                   setError(managedTurn.textOnlyReason!)
                                 }
                               }
-                            : undefined
+                            : (event) => {
+                                if (managedTurn || !event.clipboardData.files.length) return
+                                const files = Array.from(event.clipboardData.files)
+                                event.preventDefault()
+                                const pasted = event.clipboardData.getData("text/plain")
+                                if (pasted) {
+                                  const { selectionStart, selectionEnd } = event.currentTarget
+                                  setInput(input.slice(0, selectionStart) + pasted + input.slice(selectionEnd))
+                                }
+                                if (files.some(file => file.size > MAX_ATTACHMENT_FILE_BYTES)) {
+                                  setError("单文件不超过 5MB")
+                                  return
+                                }
+                                void handleAttachmentInputs(files.slice(0, MAX_ATTACHMENTS)
+                                  .map(file => ({ kind: "file" as const, file })))
+                              }
                         }
                         onCompositionStart={() => {
+                          promptHistory.cancelPending()
                           isComposingRef.current = true
                         }}
                         onCompositionEnd={() => {
@@ -10289,52 +12406,73 @@ export function ChatContainer({
                       )}
                       {/* Bottom bar: primary execution controls left, send button right */}
                       <div
+                        ref={mainComposerActionsRef}
                         data-composer-actions
                         className="flex items-center justify-between px-3 pb-2 w-full"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                          {sideComposer ? (
+                            <Popover open={contextMenuOpen} onOpenChange={setContextMenuOpen}>
+                              <PopoverTrigger asChild>
+                                <button type="button" aria-label="添加上下文" disabled={effectiveInputDisabled}
+                                  className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-muted">
+                                  <Plus className="size-4" />
+                                </button>
+                              </PopoverTrigger>
+                              <PopoverContent side="top" align="start"
+                                className="w-48 p-1"
+                                onCloseAutoFocus={event => {
+                                  if (insertingContextToken.current) event.preventDefault()
+                                  insertingContextToken.current = false
+                                }}>
+                                <button type="button" disabled={attachDisabled} className="block w-full rounded px-2 py-1.5 text-left text-sm hover:bg-muted disabled:opacity-40"
+                                  onClick={() => { setContextMenuOpen(false); void handleAttachClick() }}>添加文件</button>
+                                {(["@", "/"] as const).map(symbol => <button key={symbol} type="button" className="block w-full rounded px-2 py-1.5 text-left text-sm hover:bg-muted"
+                                  onClick={() => insertContextMenuToken(symbol)}>{symbol === "@" ? "使用 @ 添加上下文" : "使用 / 选择能力"}</button>)}
+                              </PopoverContent>
+                            </Popover>
+                          ) : (
                           <IconPopoverButton
                             icon={<Plus className="size-4" />}
                             popoverContent={ATTACH_FILE_POPOVER_CONTENT}
                             popoverClassName="max-w-64 leading-relaxed"
-                            disabled={
-                              Boolean(managedTurn?.textOnlyReason) ||
-                              (managedTurn?.attachFiles
-                                ? effectiveInputDisabled
-                                : effectiveComposerControlsDisabled) ||
-                              attachmentLoading ||
-                              totalPendingFileCount >= MAX_ATTACHMENTS ||
-                              totalPendingFileChars >= MAX_TOTAL_CHARS
-                            }
+                            disabled={attachDisabled}
                             aria-label="添加文件"
                             className="size-7 rounded-md p-0 text-muted-foreground hover:bg-muted/50 disabled:opacity-40 disabled:cursor-not-allowed"
                             onClick={() => void handleAttachClick()}
                           />
-                          {(surface !== "bot" || showBotTaskComposerControls) && !managedTurn?.textOnlyReason && (
+                          )}
+                          {sideComposer && (
+                            <span title="沿用现有全局审批设置" className="inline-flex h-7 items-center gap-1.5 px-1.5 text-xs text-muted-foreground">
+                              <Hand className="size-4" />{yoloModeLoaded ? (yoloMode ? "自动批准" : "变更前确认") : "审批设置"}
+                            </span>
+                          )}
+                          {!sideComposer && (surface !== "bot" || showBotTaskComposerControls) && !managedTurn?.textOnlyReason && (
                             <SandboxModeSwitcher onOpenSettings={handleOpenSandboxSettings} />
                           )}
-                          {!managedTurn && modelAndModeControls}
+                          {!sideComposer && !managedTurn && modelAndModeControls}
                         </div>
-                        <div className="ml-auto flex shrink-0 items-center justify-end gap-1.5">
+                        <div className={cn("ml-auto flex items-center justify-end gap-1.5", sideComposer ? "min-w-0 max-w-[65%]" : "shrink-0")}>
+                          {sideComposer && <ModelSwitcher threadId={threadId} />}
                           <BackgroundShellStopButton key={threadId} threadId={threadId} />
                           {isLoading ? (
                             <>
                               {((managedTurn &&
                                 (surface !== "bot" || input.trim() || totalPendingFileCount > 0)) ||
-                                canSubmitGoalCommandWhileLoading) && (
+                                canSubmitGoalCommandWhileLoading || isBtwInput) && (
                                 <button
                                   type="submit"
                                   disabled={
                                     !stream ||
                                     (managedTurn
                                       ? !input.trim() && totalPendingFileCount === 0
-                                      : goalSendButtonDisabledWhileLoading)
+                                      : !isBtwInput && goalSendButtonDisabledWhileLoading)
                                   }
                                   title={!stream ? "会话准备中，请稍后发送" : undefined}
                                   aria-label={
                                     managedTurn
                                       ? (managedTurn.busySubmitLabel ?? "加入待办")
-                                      : "发送 goal 命令"
+                                      : isBtwInput ? "发送辅助问题" : "发送 goal 命令"
                                   }
                                   className="flex size-8 shrink-0 items-center justify-center rounded-full bg-button text-button-foreground transition-colors hover:bg-button/90 disabled:cursor-not-allowed disabled:opacity-40"
                                 >
@@ -10382,10 +12520,10 @@ export function ChatContainer({
                                   !stream ||
                                   effectiveInputDisabled ||
                                   (!input.trim() &&
-                                    !hasPendingFilePayload &&
+                                    !hasPendingFilePayload && !sideReferences.length &&
                                     !selectedSkill &&
                                     !selectedBuiltinBrowser) ||
-                                  (slash.mode.kind === "slash" &&
+                                  (slash.mode.kind === "slash" && !isBtwInput &&
                                     !isBareGoalSlashCommandInput(input))
                                 }
                                 title={!stream ? "会话准备中，请稍后发送" : undefined}
@@ -10401,27 +12539,40 @@ export function ChatContainer({
                     </div>
                     {/* Keep the upward-opening request panel outside the composer's clipped shell. */}
                     {surface !== "bot" && <>
-                      <AgentGitCommitDialog
-                        key={agentCommitApproval?.id ?? "agent-commit-idle"}
-                        // Portal 不受工作区 inert 限制；设置期间只隐藏，保留待审批请求。
-                        open={Boolean(agentCommitApproval) && !showCustomizeView}
+                      {agentCommitApproval && <AgentGitCommitDialog
+                        key={agentCommitApproval.id}
+                        // 提交审批通过 Portal 显示，跟随会话可见性，切回后继续处理。
+                        open={visible && !showCustomizeView}
                         threadId={threadId}
                         workspacePath={workspacePath}
-                        suggestedMessage={agentCommitApproval?.suggestedCommitMessage}
-                        suggestedFilePaths={agentCommitApproval?.suggestedCommitFilePaths}
-                        suggestedFileBasePath={agentCommitApproval?.suggestedCommitFileBasePath}
-                        suggestedGitWorktreePath={agentCommitApproval?.suggestedGitWorktreePath}
-                        suggestedGitRepositories={agentCommitApproval?.suggestedGitRepositories}
+                        suggestedMessage={agentCommitApproval.suggestedCommitMessage}
+                        suggestedFilePaths={agentCommitApproval.suggestedCommitFilePaths}
+                        suggestedFileBasePath={agentCommitApproval.suggestedCommitFileBasePath}
+                        suggestedGitWorktreePath={agentCommitApproval.suggestedGitWorktreePath}
+                        commitBindingVersion={agentCommitApproval.commitBindingVersion}
+                        reviewReason={
+                          typeof agentCommitApproval.reason === "string"
+                            ? agentCommitApproval.reason
+                            : undefined
+                        }
+                        suggestedGitRepositories={agentCommitApproval.suggestedGitRepositories}
                         suggestedFileSelectionSource={
-                          agentCommitApproval?.suggestedCommitFileSelectionSource
+                          agentCommitApproval.suggestedCommitFileSelectionSource
                         }
                         onCommitted={handleAgentCommitCommitted}
                         onCancel={handleAgentCommitCancel}
-                      />
+                      />}
                       <UserInputRequestDialog
                         request={pendingUserInput}
+                        draft={userInputDraft}
+                        onDraftChange={
+                          pendingUserInput
+                            ? (update) => setUserInputDraft(pendingUserInput.requestId, update)
+                            : undefined
+                        }
                         onSubmit={handleUserInputSubmit}
                         onLayoutChange={handleUserInputDialogLayoutChange}
+                        ownsEscape={surface === "default" || surface === "btw" ? ownsEscape : undefined}
                       />
                     </>}
                   </div>

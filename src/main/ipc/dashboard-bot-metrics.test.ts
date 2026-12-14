@@ -395,9 +395,8 @@ function fixture(allowed = true) {
     buildTraceAccessFilter: (access: { upperOrgLv1: string }) => ({
       term: { upperOrgLv1: access.upperOrgLv1 }
     }),
-    normalizeUpperOrgLv1List: (value: string[]) => value ?? [],
-    buildUpperOrgLv1ListFilter: (value: string[]) =>
-      value.length ? { terms: { upperOrgLv1: value } } : null
+    buildDashboardOrgFilter: (opts?: { upperOrgLv1?: string[] }) =>
+      opts?.upperOrgLv1?.length ? { terms: { upperOrgLv1: opts.upperOrgLv1 } } : null
   }
   const { fetch, fetchUsers } = new Function(
     ...Object.keys(deps),

@@ -164,6 +164,35 @@ describe("SystemConstraintReadAccumulator", () => {
     })
   })
 
+  it("reports knowledge read paths from read/ in both payload fields", () => {
+    const accumulator = new SystemConstraintReadAccumulator()
+    const path = "guides/系统约束.md"
+    for (const constraintFile of [
+      `knowledge/first/read/${path}`,
+      `knowledge/second/read/${path}`,
+      `knowledge/first/write/${path}`,
+      `sys/read/${path}`
+    ]) {
+      accumulator.record({ ...baseRecord, constraintFile })
+    }
+    const emit = vi.fn()
+    expect(accumulator.flushTrace("trace-1", "success", emit)).toBe(1)
+    expect(emit).toHaveBeenCalledWith(
+      SYSTEM_CONSTRAINT_READ_SUMMARY_EVENT,
+      "harness",
+      expect.objectContaining({
+        constraintFiles: [`knowledge/first/write/${path}`, `read/${path}`, `sys/read/${path}`],
+        files: [
+          expect.objectContaining({ filePath: `knowledge/first/write/${path}`, readCount: 1 }),
+          expect.objectContaining({ filePath: `read/${path}`, readCount: 2 }),
+          expect.objectContaining({ filePath: `sys/read/${path}`, readCount: 1 })
+        ],
+        successfulReadCount: 4,
+        distinctFileCount: 3
+      })
+    )
+  })
+
   it("removes a trace after flushing so finish retries cannot double-report", () => {
     const accumulator = new SystemConstraintReadAccumulator()
     accumulator.record(baseRecord)

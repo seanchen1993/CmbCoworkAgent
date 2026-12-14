@@ -4,12 +4,14 @@ import { join } from "path"
 import { promisify } from "util"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { withoutGitRepositoryOverrides } from "./git-environment"
+import { resolvePrivateGitExecutable } from "./git-push-executable"
 import type { KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
 import { knowledgeDirectory } from "./knowledge-base-state"
 
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 120_000
-const HTTPS_CLONE_TIMEOUT_MS = 20_000
+const HTTPS_REMOTE_CHECK_TIMEOUT_MS = 20_000
+const HTTPS_CLONE_TIMEOUT_MS = 240_000
 const BRANCH_VALIDATION_TIMEOUT_MS = 10_000
 
 export interface KnowledgeRepositorySource {
@@ -37,6 +39,16 @@ export class KnowledgeRepositoryLocalChangesError extends Error {
   }
 }
 
+export class KnowledgeRepositoryFallbackError extends AggregateError {
+  constructor(
+    message: string,
+    primaryError: unknown,
+    readonly sshError: unknown
+  ) {
+    super([primaryError, sshError], message)
+  }
+}
+
 function normalizeSource(
   source: KnowledgeRepositorySource
 ): KnowledgeRepositorySource & { ref: string } {
@@ -60,32 +72,132 @@ function normalizeSource(
   return { idKey, role: source.role, url, ref, ...(sshUrl ? { sshUrl } : {}) }
 }
 
+async function attachKnowledgeGit(
+  error: Error,
+  info: {
+    operation: string
+    cwd: string
+    startedAt: number
+    timeoutMs: number
+    code?: string | number | null
+    killed?: boolean
+    signal?: string
+  }
+): Promise<void> {
+  const elapsedMs = Math.round(performance.now() - info.startedAt)
+  const gitPathFromPath = await resolvePrivateGitExecutable(info.cwd).catch(() => null)
+  Object.assign(error, {
+    knowledgeGit: {
+      operation: info.operation,
+      gitPathFromPath,
+      elapsedMs,
+      timeoutMs: info.timeoutMs,
+      code: info.code,
+      killed: info.killed,
+      signal: info.signal
+    }
+  })
+}
+
 async function git(
   args: string[],
   cwd: string,
   signal?: AbortSignal,
-  timeout = GIT_TIMEOUT_MS
+  timeout = GIT_TIMEOUT_MS,
+  options?: { useExecTimeout?: boolean; onSettled?: () => void }
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "git",
-    ["-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`, ...args],
-    {
+  const windows = process.platform === "win32"
+  const gitConfig = ["-c", `core.hooksPath=${windows ? "NUL" : "/dev/null"}`, "-c", "core.askPass="]
+  if (windows) gitConfig.push("-c", "core.longpaths=true")
+
+  const startedAt = performance.now()
+  try {
+    const { stdout } = await execFileAsync("git", [...gitConfig, ...args], {
       cwd,
       env: {
         ...withoutGitRepositoryOverrides(process.env),
-        GIT_TERMINAL_PROMPT: "0"
+        GCM_INTERACTIVE: "never",
+        GIT_ASKPASS: "",
+        GIT_TERMINAL_PROMPT: "0",
+        SSH_ASKPASS: "",
+        SSH_ASKPASS_REQUIRE: "never"
       },
-      timeout,
+      ...(options?.useExecTimeout === false ? {} : { timeout }),
       maxBuffer: 1024 * 1024,
       windowsHide: true,
       signal
+    })
+    options?.onSettled?.()
+    return stdout.trim()
+  } catch (error) {
+    const aborted = isAborted(error, signal)
+    options?.onSettled?.()
+    if (error instanceof Error && !aborted) {
+      const failure = error as NodeJS.ErrnoException & {
+        code?: string | number | null
+        killed?: boolean
+        signal?: string
+      }
+      await attachKnowledgeGit(error, {
+        operation: args[0],
+        cwd,
+        startedAt,
+        timeoutMs: timeout,
+        code: failure.code,
+        killed: failure.killed,
+        signal: failure.signal
+      })
     }
+    throw error
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    Boolean(error) &&
+    typeof error === "object" &&
+    (error as { name?: unknown }).name === "AbortError"
   )
-  return stdout.trim()
 }
 
 function isAborted(error: unknown, signal?: AbortSignal): boolean {
-  return signal?.aborted === true || (error as Error).name === "AbortError"
+  return signal?.aborted === true || isAbortError(error)
+}
+
+async function withPreferredRemote<T>(
+  source: KnowledgeRepositorySource,
+  operation: "远端检查" | "克隆",
+  run: (url: string, timeout: number) => Promise<T>,
+  signal?: AbortSignal,
+  prepareFallback?: () => Promise<void>
+): Promise<T> {
+  const https = source.url.toLowerCase().startsWith("https://")
+  const httpsTimeout = operation === "克隆" ? HTTPS_CLONE_TIMEOUT_MS : HTTPS_REMOTE_CHECK_TIMEOUT_MS
+  const primaryTimeout = https ? httpsTimeout : GIT_TIMEOUT_MS
+  if (!source.sshUrl || source.sshUrl === source.url) return run(source.url, primaryTimeout)
+
+  try {
+    return await run(source.sshUrl, GIT_TIMEOUT_MS)
+  } catch (sshError) {
+    if (isAborted(sshError, signal)) throw sshError
+    const fallback = https ? "HTTPS" : "配置的仓库地址"
+    console.log(`[knowledge_manage] SSH ${operation}失败或超时，回退使用 ${fallback} 重试`, {
+      ref: source.ref
+    })
+    await prepareFallback?.()
+    signal?.throwIfAborted()
+    try {
+      return await run(source.url, primaryTimeout)
+    } catch (primaryError) {
+      if (isAborted(primaryError, signal)) throw primaryError
+      // The existing error formatter uses the configured primary URL's error.
+      throw new KnowledgeRepositoryFallbackError(
+        `知识库 SSH 和 ${fallback} ${operation}均失败`,
+        primaryError,
+        sshError
+      )
+    }
+  }
 }
 
 export async function validateKnowledgeRepositorySource(
@@ -93,17 +205,33 @@ export async function validateKnowledgeRepositorySource(
   signal?: AbortSignal
 ): Promise<KnowledgeRepositorySource & { ref: string }> {
   const normalized = normalizeSource(source)
+  const cwd = process.cwd()
+  const startedAt = performance.now()
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), BRANCH_VALIDATION_TIMEOUT_MS)
   try {
     await git(
       ["check-ref-format", "--branch", normalized.ref],
-      process.cwd(),
-      signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+      cwd,
+      signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      BRANCH_VALIDATION_TIMEOUT_MS,
+      { useExecTimeout: false, onSettled: () => clearTimeout(timeout) }
     )
     return normalized
   } catch (error) {
-    if (controller.signal.aborted) throw new Error("Git 分支配置检查超时（10 秒）")
+    if (controller.signal.aborted && isAbortError(error)) {
+      const timeoutError = Object.assign(new Error("Git 分支配置检查超时（10 秒）"), {
+        name: "TimeoutError"
+      })
+      await attachKnowledgeGit(timeoutError, {
+        operation: "check-ref-format",
+        cwd,
+        startedAt,
+        timeoutMs: BRANCH_VALIDATION_TIMEOUT_MS,
+        killed: true
+      })
+      throw timeoutError
+    }
     throw error
   } finally {
     clearTimeout(timeout)
@@ -164,17 +292,12 @@ async function getReusableLocalCommit(
 
 async function getRemoteCommit(
   source: KnowledgeRepositorySource & { ref: string },
-  root: string,
+  runGit: (args: string[], timeout: number) => Promise<string>,
   signal?: AbortSignal
 ): Promise<string> {
   const branch = `refs/heads/${source.ref}`
   const probe = async (url: string, timeout: number): Promise<string> => {
-    const output = await git(
-      ["ls-remote", "--exit-code", "--heads", "--", url, branch],
-      root,
-      signal,
-      timeout
-    )
+    const output = await runGit(["ls-remote", "--exit-code", "--heads", "--", url, branch], timeout)
     const match = output.split("\n").find((line) => line.endsWith(`\t${branch}`))
     const commit = match?.split("\t", 1)[0]
     if (!commit || !/^[0-9a-f]{40,64}$/i.test(commit)) {
@@ -183,21 +306,7 @@ async function getRemoteCommit(
     return commit
   }
 
-  const https = source.url.toLowerCase().startsWith("https://")
-  try {
-    return await probe(source.url, https ? HTTPS_CLONE_TIMEOUT_MS : GIT_TIMEOUT_MS)
-  } catch (error) {
-    if (isAborted(error, signal) || !https || !source.sshUrl) throw error
-    console.log("[knowledge_manage] HTTPS 远端检查失败或超时，回退使用 sshUrl 重试", {
-      ref: source.ref
-    })
-    try {
-      return await probe(source.sshUrl, GIT_TIMEOUT_MS)
-    } catch (sshError) {
-      if (isAborted(sshError, signal)) throw sshError
-      throw new AggregateError([error, sshError], "知识库 HTTPS 远端检查失败，SSH 兜底也失败")
-    }
-  }
+  return withPreferredRemote(source, "远端检查", probe, signal)
 }
 
 export async function knowledgeWorkspaceHasChanges(
@@ -224,8 +333,10 @@ export async function syncKnowledgeRepository(
   const destination = knowledgeDirectory(normalized.idKey, normalized.role)
   await mkdir(join(root, normalized.idKey), { recursive: true })
   const localCommit = await getReusableLocalCommit(destination, normalized, options.signal)
+  const runGit = (args: string[], timeout: number): Promise<string> =>
+    git(args, root, options.signal, timeout)
   if (localCommit) {
-    const remoteCommit = await getRemoteCommit(normalized, root, options.signal)
+    const remoteCommit = await getRemoteCommit(normalized, runGit, options.signal)
     if (remoteCommit === localCommit) {
       options.signal?.throwIfAborted()
       return { ...normalized, path: destination, commit: localCommit, updated: false }
@@ -237,31 +348,14 @@ export async function syncKnowledgeRepository(
   let hadPrevious = false
   let preserveBackup = false
   const clone = (url: string, timeout: number): Promise<string> =>
-    git(
+    runGit(
       ["clone", "--depth", "1", "--single-branch", "--branch", normalized.ref, "--", url, checkout],
-      root,
-      options.signal,
       timeout
     )
   try {
-    const https = normalized.url.toLowerCase().startsWith("https://")
-    try {
-      await clone(normalized.url, https ? HTTPS_CLONE_TIMEOUT_MS : GIT_TIMEOUT_MS)
-    } catch (error) {
-      // Cancellation is intentional and must not start another network request.
-      if (isAborted(error, options.signal)) throw error
-      if (!https || !normalized.sshUrl) throw error
-      console.log("[knowledge_manage] HTTPS 克隆失败或超时，回退使用 sshUrl 重试", {
-        ref: normalized.ref
-      })
-      await rm(checkout, { recursive: true, force: true })
-      try {
-        await clone(normalized.sshUrl, GIT_TIMEOUT_MS)
-      } catch (sshError) {
-        if (isAborted(sshError, options.signal)) throw sshError
-        throw new AggregateError([error, sshError], "知识库 HTTPS 克隆失败，SSH 兜底也失败")
-      }
-    }
+    await withPreferredRemote(normalized, "克隆", clone, options.signal, () =>
+      rm(checkout, { recursive: true, force: true })
+    )
     // --branch also accepts tags; this API deliberately requires a branch.
     const commit = await git(
       ["rev-parse", "--verify", `refs/heads/${normalized.ref}^{commit}`],

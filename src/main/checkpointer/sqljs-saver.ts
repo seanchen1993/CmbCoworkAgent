@@ -16,11 +16,13 @@ import {
   isUserInterruptedForkBoundary,
   readForkBoundaryMarker,
   readForkDurableTail,
-  readInterruptedTurnUserId
+  readInterruptedTurnUserId,
+  type ForkBoundaryMarker
 } from "../../shared/checkpoint-forkability"
 import { getCheckpointGraphInputUserId } from "../../shared/checkpoint-transcript"
 import { readGraphInputForkReplay } from "./fork-replay-proof"
 import { ensureCheckpointRuntimeProjectionInWorker } from "./runtime-projection-client"
+import { LEGACY_TOOL_REPLAY_SOURCE_BYTE_BUDGET } from "./runtime-projection-protocol"
 import {
   buildCheckpointRuntimeProjection,
   CHECKPOINT_RUNTIME_PROJECTION_VERSION
@@ -381,6 +383,8 @@ export interface SqlJsSaverOptions {
   maxNonRootCheckpoints?: number
   /** Size threshold used by explicit/background runMaintenance() calls. */
   maxDatabaseBytes?: number
+  /** Historical import checkpoints still needed to prove exact tool replays. */
+  readLegacyToolReplaySources?: (threadId: string) => ReadonlySet<string>
   /** @deprecated Native SQLite no longer loads the whole file into memory. */
   maxOversizedRecoveryBytes?: number
   /**
@@ -466,6 +470,7 @@ export class SqlJsSaver extends BaseCheckpointSaver {
   private maxNonRootCheckpoints = 1
   private maxDatabaseBytes = DEFAULT_MAX_DB_SIZE_BYTES
   private recoverMissingCheckpointMessages?: SqlJsSaverOptions["recoverMissingCheckpointMessages"]
+  private readonly readLegacyToolReplaySources?: SqlJsSaverOptions["readLegacyToolReplaySources"]
   private readonly checkpointDatabaseKey: string
 
   constructor(dbPath: string, serde?: SerializerProtocol, options: SqlJsSaverOptions = {}) {
@@ -494,6 +499,7 @@ export class SqlJsSaver extends BaseCheckpointSaver {
       DEFAULT_MAX_DB_SIZE_BYTES
     )
     this.recoverMissingCheckpointMessages = options.recoverMissingCheckpointMessages
+    this.readLegacyToolReplaySources = options.readLegacyToolReplaySources
   }
 
   private async acquireCheckpointNamespace(
@@ -1867,6 +1873,29 @@ export class SqlJsSaver extends BaseCheckpointSaver {
     return this.readForkTurnUserId(this.db, threadId, checkpointId)
   }
 
+  /** Read the archive marker without hydrating the preceding checkpoint's messages. */
+  async getPreviousForkBoundary(threadId: string, checkpointId: string): Promise<ForkBoundaryMarker | null> {
+    await this.initialize()
+    if (!this.db) throw new Error("Database not initialized")
+    const row = this.db.exec(
+      `SELECT prior.type, CASE WHEN LENGTH(prior.metadata) <= 65536 THEN prior.metadata END,
+              EXISTS (SELECT 1 FROM writes WHERE thread_id=prior.thread_id
+                      AND checkpoint_ns='' AND checkpoint_id=prior.checkpoint_id)
+       FROM checkpoints AS held JOIN checkpoints AS prior USING (thread_id, checkpoint_ns)
+       WHERE held.thread_id=? AND held.checkpoint_ns='' AND held.checkpoint_id=?
+         AND prior.fork_boundary_marker=1
+         AND (COALESCE(prior.checkpoint_ts,prior.checkpoint_id),prior.checkpoint_id) <
+             (COALESCE(held.checkpoint_ts,held.checkpoint_id),held.checkpoint_id)
+       ORDER BY COALESCE(prior.checkpoint_ts,prior.checkpoint_id) DESC,prior.checkpoint_id DESC
+       LIMIT 1`,
+      [threadId, checkpointId]
+    )[0]?.values[0]
+    const [type, metadata, hasPendingWrites] = row ?? []
+    if (hasPendingWrites || !(typeof metadata === "string" || metadata instanceof Uint8Array)) return null
+    const saved = await this.serde.loadsTyped(typeof type === "string" ? type : "json", metadata) as CheckpointMetadata
+    return saved?.source === "input" ? null : readForkBoundaryMarker(saved)
+  }
+
   private async readForkTurnUserId(
     database: NativeSqliteAdapter,
     threadId: string,
@@ -2179,6 +2208,18 @@ export class SqlJsSaver extends BaseCheckpointSaver {
       const keepIds = new Set<string>()
       for (const row of rows.slice(0, this.maxRootCheckpoints)) {
         if (row.checkpoint_id) keepIds.add(row.checkpoint_id)
+      }
+      const legacySources = this.readLegacyToolReplaySources?.(threadId)
+      if (legacySources?.size) {
+        let retainedSources = 0
+        let sourceBytes = 0
+        for (const row of rows.slice(this.maxRootCheckpoints)) {
+          if (!legacySources.has(row.checkpoint_id)) continue
+          if (sourceBytes + row.payload_bytes > LEGACY_TOOL_REPLAY_SOURCE_BYTE_BUDGET) continue
+          keepIds.add(row.checkpoint_id)
+          sourceBytes += row.payload_bytes
+          if (++retainedSources === 4) break
+        }
       }
 
       // Use the same boundary as the fork picker, including markers in the live window.

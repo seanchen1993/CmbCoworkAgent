@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
+import { appendBtwReferences } from "../src/shared/btw-references.ts"
 import {
   getQueuedModelContent,
   getQueuedDisplayContent,
@@ -124,6 +125,8 @@ async function executeQueuedEdit(
   }
   const bindings = {
     managedTurn: undefined,
+    sideComposer: false,
+    appendBtwReferences,
     useCallback: (fn: () => Promise<void>) => fn,
     MAX_INPUT_CHARS: 24_000,
     threadId: "thread-id",
@@ -136,6 +139,11 @@ async function executeQueuedEdit(
     updateQueuedMessage: (_id: string, patch: Partial<QueuedMessage>) => {
       draft = { ...draft, ...patch }
     },
+    clearImageQueueError: unexpected,
+    clearError: unexpected,
+    setError: unexpected,
+    setQueueAutoDrainSuppressed: unexpected,
+    threadContext: {},
     appendMessage: unexpected,
     deleteQueuedMessage: unexpected,
     toast: { message: unexpected, error: unexpected },
@@ -198,6 +206,8 @@ async function testGuidedEditFallbackKeepsRawInput(): Promise<void> {
 }
 
 async function testUnchangedQueuedEditPreservesRawInput(): Promise<void> {
+  const whitespace = await executeQueuedEdit(qm({ text: "original", rawUserInput: "original" }), " original ")
+  assertEqual(whitespace.draft.rawUserInput, " original ", "whitespace-only edits update raw input")
   const messages = [
     qm({ text: "original", rawUserInput: "  original\n " }),
     qm({ text: "请分析以下文件内容。", attachmentModelBlocks: ATT, rawUserInput: "" }),
@@ -245,6 +255,11 @@ function testBotBrowserPayloadRetainsAttachmentsAndSkill(): void {
   const payload = getQueuedModelContent(draft, "bot")
   assertEqual(payload.includes("browser_*"), false, "Bot must not request workbench browser tools")
   assertEqual(
+    payload.includes("<builtin-browser-instructions>"),
+    false,
+    "Bot must not request workbench browser instructions"
+  )
+  assertEqual(
     payload.startsWith("使用 Bot 浏览器 bot_browser 工具："),
     true,
     "Bot browser selection must bind its own tool"
@@ -260,10 +275,16 @@ function testBotBrowserPayloadRetainsAttachmentsAndSkill(): void {
     `检查网页${ATT}`,
     "reload keeps the user text and attached file"
   )
+  const workbenchPayload = getQueuedModelContent(draft)
   assertEqual(
-    getQueuedModelContent(draft).includes("browser_*"),
+    workbenchPayload.includes("<builtin-browser-instructions>"),
     true,
-    "original workbench keeps its own browser payload"
+    "original workbench keeps its own browser instructions"
+  )
+  assertEqual(
+    workbenchPayload.includes("devclaw-in-app-browser"),
+    true,
+    "original workbench keeps its own browser skill routing"
   )
 }
 
@@ -378,6 +399,23 @@ function testDisplayAttachmentAndSkill(): void {
   )
 }
 
+function testRequirementWorkbenchSkillTagIsModelOnly(): void {
+  const skillBlock = formatSkillUseBlock({
+    name: "requirement-workbench",
+    path: "/skills/requirement-workbench/SKILL.md"
+  })
+  const draft = qm({
+    text: "需求名称：示例",
+    contextLabel: "requirement-workbench",
+    skillBlock,
+    skillName: "requirement-workbench"
+  })
+  assertEqual(getQueuedModelContent(draft), `需求名称：示例\n\n${skillBlock}`,
+    "requirement workbench skill tag reaches the model")
+  assertEqual(getQueuedDisplayContent(draft), "需求名称：示例",
+    "requirement workbench skill tag stays hidden from the user bubble")
+}
+
 // ── getQueuedPreview (single-line list preview) ─────────────────────────────────
 
 function testPreviewCollapsesWhitespace(): void {
@@ -431,6 +469,7 @@ async function main(): Promise<void> {
     testDisplayWithAttachmentPrefix,
     testDisplaySkillOnly,
     testDisplayAttachmentAndSkill,
+    testRequirementWorkbenchSkillTagIsModelOnly,
     testPreviewCollapsesWhitespace,
     testPreviewStripsSkillBlock,
     testPreviewEmptyFallback,

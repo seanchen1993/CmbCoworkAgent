@@ -5,12 +5,18 @@ import type { SupportedIde } from "../types"
 const testState = vi.hoisted(() => ({
   mockExecFileSync: vi.fn(),
   mockSpawn: vi.fn(),
+  mockExistsSync: vi.fn(),
   configuredPaths: {} as Partial<Record<SupportedIde, string>>
 }))
 
 vi.mock("child_process", () => ({
   execFileSync: testState.mockExecFileSync,
   spawn: testState.mockSpawn
+}))
+
+vi.mock("fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("fs")>()),
+  existsSync: testState.mockExistsSync
 }))
 
 vi.mock("../storage", () => ({
@@ -21,7 +27,7 @@ vi.mock("../storage", () => ({
 
 import { openIde } from "./open-in-ide"
 
-const { mockExecFileSync, mockSpawn } = testState
+const { mockExecFileSync, mockSpawn, mockExistsSync } = testState
 
 type MockChildProcess = EventEmitter & {
   unref: ReturnType<typeof vi.fn>
@@ -47,11 +53,72 @@ describe("openIde", () => {
     testState.configuredPaths = {}
     mockSpawn.mockReset()
     mockExecFileSync.mockReset()
+    mockExistsSync.mockReset().mockImplementation((file: string) =>
+      file === "/Applications/WebStorm.app" ||
+      file === "/Applications/WebStorm.app/Contents/MacOS/webstorm"
+    )
   })
 
   afterEach(() => {
     setPlatform(originalPlatform)
   })
+
+  it("uses an explicit executable and preserves file paths as arguments for no-shell Windows opens", async () => {
+    setPlatform("win32")
+    const executable = "C:\\Program Files\\WebStorm\\bin\\webstorm64.exe"
+    const workspacePath = "D:\\Work Notes"
+    const filePath = "D:\\Work Notes\\monthly (draft).ts"
+    testState.configuredPaths.webstorm = executable
+    mockSpawn.mockImplementationOnce(() => {
+      const child = createMockChildProcess()
+      queueMicrotask(() => child.emit("exit", 0))
+      return child
+    })
+
+    await expect(openIde({ ide: "webstorm", workspacePath, filePath }, { noShell: true }))
+      .resolves.toEqual({ editor: executable, mode: "workspace+file" })
+    expect(mockSpawn).toHaveBeenCalledExactlyOnceWith(
+      executable, [workspacePath, filePath], expect.objectContaining({ shell: false })
+    )
+  })
+
+  it("uses the Code.exe installed alongside a recognized VS Code command launcher", async () => {
+    setPlatform("win32")
+    const installation = "C:\\Program Files\\Microsoft VS Code"
+    const script = installation + "\\bin\\code.cmd"
+    const executable = installation + "\\Code.exe"
+    testState.configuredPaths.vscode = script
+    mockExistsSync.mockImplementation((file: string) =>
+      [script, executable, installation + "\\resources\\app\\out\\cli.js"].includes(file)
+    )
+    mockSpawn.mockImplementation(() => {
+      const child = createMockChildProcess()
+      queueMicrotask(() => child.emit("exit", 0))
+      return child
+    })
+    const workspacePath = "D:\\Work Notes"
+    const filePath = "D:\\Work Notes\\monthly (draft).ts"
+
+    await expect(openIde({ ide: "vscode", workspacePath, filePath }, { noShell: true }))
+      .resolves.toEqual({ editor: executable, mode: "workspace+file" })
+    expect(mockSpawn).toHaveBeenCalledTimes(2)
+    for (const [index, argument] of [workspacePath, filePath].entries()) {
+      expect(mockSpawn).toHaveBeenNthCalledWith(
+        index + 1, executable, [argument], expect.objectContaining({ shell: false })
+      )
+    }
+  })
+
+  it.each(["C:\\Tools\\launch.bat", "C:\\Tools\\bin\\code.cmd", "C:Code.exe"])(
+    "requires a full executable path for an unsupported configured launcher %s",
+    async (launcher) => {
+      setPlatform("win32")
+      testState.configuredPaths.vscode = launcher
+      await expect(openIde({ ide: "vscode", workspacePath: "D:\\Work Notes" }, { noShell: true }))
+        .resolves.toMatchObject({ status: "needs-executable-path", message: expect.stringContaining(".exe") })
+      expect(mockSpawn).not.toHaveBeenCalled()
+    }
+  )
 
   it("treats spawned Windows IDE executables with exit code 1 as success", async () => {
     setPlatform("win32")
@@ -276,7 +343,9 @@ describe("openIde", () => {
       })
     ).rejects.toThrow(/exited with code 1/)
 
-    expect(mockSpawn).toHaveBeenCalledTimes(1)
+    expect(mockSpawn).toHaveBeenCalledExactlyOnceWith(
+      testState.configuredPaths.vscode, ["D:\\repo"], expect.objectContaining({ shell: true })
+    )
   })
 
   it("still rejects real spawn errors for Windows IDE executables", async () => {

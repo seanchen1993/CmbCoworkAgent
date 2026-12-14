@@ -50,10 +50,14 @@ import {
   HarnessAgentContextUnavailableError,
   getHarnessAgentContext,
   getHarnessHookContext,
+  getStandardTurnFailoverAttempt,
   resolveStandardTurnRouting,
   prepareStandardThreadRuntimeFactory
 } from "./standard-thread-turn"
 import { prepareStandardUserPrompt, resolveNamedBotSkill, validateExplicitSkillReference } from "./standard-thread-turn"
+import { IdleModelServiceHoursError } from "../../shared/idle-model-service-window"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import * as registry from "../models/registry"
 import { createHookScope } from "../hooks/scope"
 import { createSkillUseTracker } from "./skill-lifecycle/tracker"
 import { extractErrorDetail } from "./failover"
@@ -65,7 +69,7 @@ import {
   HarnessSessionContextLimitError
 } from "../harness-board/context-integrity"
 
-describe("managed model routing", () => {
+describe("model routing", () => {
   beforeEach(() => {
     routingMocks.managedModel.mockReset()
     routingMocks.resolveModel.mockReset()
@@ -107,6 +111,27 @@ describe("managed model routing", () => {
     )
   })
 
+  it.each([undefined, "resume", "interrupt"] as const)(
+    "uses the auxiliary conversation's selected model under global auto routing for continuation %s",
+    async (continuation) => {
+      const threadId = "btw-00000000-0000-4000-8000-000000000001-00000000-0000-4000-8000-000000000002"
+      routingMocks.resolveModel.mockResolvedValue({
+        resolvedModelId: "custom:side-model",
+        resolvedTier: "premium",
+        layer: "pinned"
+      })
+      const request = { taskSource: "chat", requestedModelId: "custom:side-model", continuation } as const
+
+      await resolveStandardTurnRouting({ ...request, threadId, routingMode: "auto" })
+      expect(routingMocks.resolveModel).toHaveBeenLastCalledWith({ ...request, threadId, routingMode: "pinned", message: undefined })
+
+      await resolveStandardTurnRouting({ ...request, threadId: "ordinary", routingMode: "auto" })
+      expect(routingMocks.resolveModel).toHaveBeenLastCalledWith({
+        ...request, threadId: "ordinary", routingMode: "auto", message: undefined
+      })
+    }
+  )
+
   it("surfaces an unavailable Pro error without falling back to ordinary routing", async () => {
     routingMocks.managedModel.mockImplementation(() => {
       throw new Error("码豆模型PRO不可用")
@@ -115,6 +140,91 @@ describe("managed model routing", () => {
       resolveStandardTurnRouting({ taskSource: "chat", threadId: "managed" })
     ).rejects.toThrow("码豆模型PRO不可用")
     expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+  })
+
+  it("preserves the service-hours denial when resolving an ordinary pinned turn", async () => {
+    const error = new IdleModelServiceHoursError()
+    routingMocks.resolveModel.mockRejectedValue(error)
+    await expect(
+      resolveStandardTurnRouting({ taskSource: "chat", threadId: "ordinary", routingMode: "pinned" })
+    ).rejects.toBe(error)
+  })
+})
+
+describe("automatic Maodou selection for ordinary conversations", () => {
+  const pro: registry.ResolvedModelConfig = {
+    id: "idle-ultra", ref: MAODOU_PRO_MODEL_REF, source: "builtin", name: "码豆模型PRO",
+    model: "pro", baseUrl: "https://maodou.test/v1", apiKey: "test",
+    transport: "idle-gateway", tier: "premium"
+  }
+  const savedDefault: registry.ResolvedModelConfig = {
+    id: "default", ref: "custom:default", source: "custom", name: "Saved default",
+    model: "ordinary", baseUrl: "https://ordinary.test/v1", apiKey: "test", tier: "economy"
+  }
+  const request = {
+    taskSource: "chat", threadId: "new-thread", requestedModelId: pro.ref,
+    threadMetadata: { model: pro.ref, preferMaodou: true }
+  } as const
+
+  beforeEach(() => {
+    routingMocks.managedModel.mockReset()
+    routingMocks.resolveModel.mockReset()
+    vi.spyOn(registry, "getModelConfigByRef").mockImplementation((ref) =>
+      [pro, savedDefault].find((model) => model.ref === ref) ?? null
+    )
+    vi.spyOn(registry, "getDefaultModelConfig").mockReturnValue(savedDefault)
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each(["pinned", "auto"] as const)("tries Pro and only the saved default under %s routing", async (routingMode) => {
+    const route = await resolveStandardTurnRouting({ ...request, routingMode })
+    expect(route.orderedModelIds).toEqual([pro.ref, savedDefault.ref])
+    expect(route.result?.routeReason).toBe("maodou-first")
+    expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+    for (const status of [434, 435]) {
+      const code = `XCDZB${status}`
+      const error = new Error("Provider failure", { cause: { status, code } })
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, error)?.maodouQuotaStatus).toBe(status)
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, { status }, {
+        status, rawBody: JSON.stringify({ returnCode: code })
+      })?.maodouQuotaStatus).toBe(status)
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, { status, code: "OTHER" })).toBeUndefined()
+    }
+    expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 503 })).toBeUndefined()
+    expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 429, code: "XCDZB435" })).toBeUndefined()
+  })
+
+  it("keeps using the saved downgrade for later turns and already queued requests", async () => {
+    const route = await resolveStandardTurnRouting({
+      ...request,
+      threadMetadata: { model: savedDefault.ref, preferMaodou: true },
+      continuation: "resume",
+      routingMode: "auto"
+    })
+    expect(route.orderedModelIds).toEqual([savedDefault.ref])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+
+  it("keeps Pro as the only candidate when the default uses the same quota", async () => {
+    vi.mocked(registry.getDefaultModelConfig).mockReturnValue({
+      ...pro, id: "maodou-ultra", ref: "builtin:maodou-ultra", model: "ultra"
+    })
+    const route = await resolveStandardTurnRouting(request)
+    expect(route.orderedModelIds).toEqual([pro.ref])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+
+  it("keeps a manual model selection on the normal routing path", async () => {
+    routingMocks.resolveModel.mockResolvedValue({
+      resolvedModelId: "custom:manual",
+      resolvedTier: "premium",
+      layer: "pinned"
+    })
+    const route = await resolveStandardTurnRouting({
+      ...request, requestedModelId: "custom:manual", routingMode: "pinned"
+    })
+    expect(route.orderedModelIds).toEqual(["custom:manual"])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
   })
 })
 
@@ -267,6 +377,28 @@ describe("desktop-selected Bot skill in the original submit chain", () => {
 })
 
 describe("prepareStandardThreadRuntimeFactory shell policy", () => {
+  it("grants image access only to the matching foreground transport", () => {
+    const mediaScope = (
+      source: "desktop" | "bot" | "im" | "scheduler" | "heartbeat",
+      scope?: "desktop" | { source?: "desktop"; messageId: string }
+    ) => prepareStandardThreadRuntimeFactory({
+      source, runLease: { owner: "desktop", runId: "test-run" },
+      baseOptions: { threadId: "test-thread", workspacePath: process.cwd(), chatImageMessageScope: scope }
+    }).optionsForModel().chatImageMessageScope
+
+    expect(mediaScope("desktop")).toBeUndefined()
+    expect(mediaScope("desktop", "desktop")).toBe("desktop")
+    expect(mediaScope("bot", "desktop")).toBeUndefined()
+    const desktop = { source: "desktop" as const, messageId: "turn" }
+    expect(mediaScope("desktop", desktop)).toEqual(desktop)
+    expect(mediaScope("bot", desktop)).toBeUndefined()
+    expect(mediaScope("bot", { messageId: "task" })).toEqual({ messageId: "task" })
+    for (const source of ["im", "scheduler", "heartbeat"] as const) {
+      expect(mediaScope(source, "desktop")).toBeUndefined()
+      expect(mediaScope(source, { messageId: "task" })).toBeUndefined()
+    }
+  })
+
   it.each(["desktop", "im", "scheduler"] as const)(
     "applies the confirmed %s lease policy to the initial runtime and model fallback",
     async (owner) => {

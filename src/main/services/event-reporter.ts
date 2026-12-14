@@ -15,12 +15,14 @@
  *   userName / userIp / properties (dynamic)
  */
 
+import { BoundedConcurrencyLimiter, type ReleaseSlot } from "../util/bounded-concurrency-limiter"
 import { randomUUID } from "crypto"
 import { types as nodeUtilTypes } from "node:util"
 import { getUserInfo } from "../storage"
 import { getLocalIP } from "../net-utils"
 import { nowIsoLocal } from "../util/local-time"
 import { deriveUpperOrgLevelsFromPath } from "../org-levels"
+import { chatProjectEventSnapshot } from "../db/chat-project"
 
 // ─────────────────────────────────────────────────────────
 // Constants
@@ -42,61 +44,6 @@ const ERROR_SUMMARY_LIMIT = 512
 
 const FETCH_TIMEOUT = { kind: "fetch-timeout" } as const
 type FetchTimeout = typeof FETCH_TIMEOUT
-type ReleaseSlot = () => void
-
-interface SlotWaiter {
-  resolve: (release: ReleaseSlot | undefined) => void
-  timeoutId: ReturnType<typeof setTimeout>
-}
-
-class BoundedConcurrencyLimiter {
-  private active = 0
-  private readonly waiters: SlotWaiter[] = []
-
-  constructor(
-    private readonly maxActive: number,
-    private readonly maxWaiters: number,
-    private readonly waitMs: number
-  ) {}
-
-  acquire(): Promise<ReleaseSlot | undefined> {
-    if (this.active < this.maxActive) {
-      this.active += 1
-      return Promise.resolve(this.createRelease())
-    }
-    if (this.waiters.length >= this.maxWaiters) return Promise.resolve(undefined)
-
-    return new Promise((resolve) => {
-      const waiter: SlotWaiter = {
-        resolve,
-        timeoutId: setTimeout(() => {
-          const index = this.waiters.indexOf(waiter)
-          if (index < 0) return
-          this.waiters.splice(index, 1)
-          resolve(undefined)
-        }, this.waitMs)
-      }
-      unrefTimer(waiter.timeoutId)
-      this.waiters.push(waiter)
-    })
-  }
-
-  private createRelease(): ReleaseSlot {
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      const waiter = this.waiters.shift()
-      if (waiter) {
-        clearTimeout(waiter.timeoutId)
-        waiter.resolve(this.createRelease())
-        return
-      }
-      this.active = Math.max(0, this.active - 1)
-    }
-  }
-}
-
 interface ErrorLogEntry {
   lastLoggedAt: number
   suppressed: number
@@ -149,6 +96,7 @@ export type EventCategory =
   | "hook"
   | "im"
   | "workspace"
+  | "product"
 
 /**
  * Wire format expected by the server.
@@ -513,13 +461,32 @@ export function buildEvent(
   eventCategory: EventCategory,
   properties?: Record<string, unknown>
 ): CoworkEvent {
-  const userInfo = getUserInfo()
-  const upperOrgLevels = deriveUpperOrgLevelsFromPath(userInfo?.pathName)
+  const context = buildEventContext()
+  if (
+    properties &&
+    !properties.harnessProjectId &&
+    (eventName === "code_gen" || eventName === "code_adopt")
+  ) {
+    const snapshot = chatProjectEventSnapshot(
+      properties.rootThreadId ?? properties.threadId,
+      context.sapId
+    )
+    if (snapshot) properties = { ...properties, ...snapshot }
+  }
   return {
     eventId: randomUUID(),
     eventName,
     eventCategory,
     eventTime: nowIsoLocal(),
+    ...context,
+    properties
+  }
+}
+
+export function buildEventContext() {
+  const userInfo = getUserInfo()
+  const upperOrgLevels = deriveUpperOrgLevelsFromPath(userInfo?.pathName)
+  return {
     userName: userInfo?.userName || "unknown",
     userIp: getLocalIP(),
     sapId: userInfo?.sapId,
@@ -531,8 +498,7 @@ export function buildEvent(
     upperOrgLv0: upperOrgLevels.upperOrgLv0,
     upperOrgLv1: upperOrgLevels.upperOrgLv1,
     upperOrgLv2: upperOrgLevels.upperOrgLv2,
-    upperOrgLv3: upperOrgLevels.upperOrgLv3,
-    properties
+    upperOrgLv3: upperOrgLevels.upperOrgLv3
   }
 }
 

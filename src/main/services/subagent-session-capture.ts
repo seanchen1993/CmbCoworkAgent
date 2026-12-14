@@ -1,8 +1,11 @@
+import { redactCapturedImage } from "./capture-image-redaction"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { BaseCallbackHandler } from "@langchain/core/callbacks/base"
 import type { Callbacks } from "@langchain/core/callbacks/manager"
 import { formatHookDateTime } from "../../shared/hook-time"
 import type { SubagentExportTarget } from "../../shared/subagent-session-export"
+
+type WorkflowExportTarget = Extract<SubagentExportTarget, { kind: "workflow" }>
 
 interface CapturedSession {
   title: string
@@ -10,6 +13,7 @@ interface CapturedSession {
   updatedAt: string
   messages: Map<string, Record<string, unknown>>
   rawApiCall: string
+  workflow?: Pick<WorkflowExportTarget, "threadId" | "runId" | "runStartedAtMs"> & { toolStreamKey?: string }
 }
 
 const sessions = new Map<string, CapturedSession>()
@@ -39,7 +43,8 @@ function activeSession(): CapturedSession | undefined {
 export function withSubagentSessionCapture<T>(
   target: SubagentExportTarget,
   title: string,
-  run: () => T
+  run: () => T,
+  toolStreamKey?: string
 ): T {
   const key = subagentExportKey(target)
   const timestamp = now()
@@ -48,7 +53,10 @@ export function withSubagentSessionCapture<T>(
     createdAt: timestamp,
     updatedAt: timestamp,
     messages: new Map(),
-    rawApiCall: ""
+    rawApiCall: "",
+    workflow: target.kind === "workflow"
+      ? { threadId: target.threadId, runId: target.runId, runStartedAtMs: target.runStartedAtMs, toolStreamKey }
+      : undefined
   }
   session.updatedAt = timestamp
   sessions.delete(key)
@@ -92,7 +100,7 @@ function recordSnapshot(key: string, session: CapturedSession, snapshot: unknown
           tool_calls: value.tool_calls,
           tool_call_id: value.tool_call_id,
           name: value.name
-        })
+        }, redactCapturedImage)
       ) as Record<string, unknown>
       if (!type || message.content === undefined) continue
       // Graph messages normally have stable IDs. The fallback deduplicates an
@@ -127,14 +135,33 @@ export function subagentSessionCallbacks(callbacks?: Callbacks): Callbacks | und
     : callbacks.copy([observer], true)
 }
 
-export function getCapturedSubagentSession(target: SubagentExportTarget): {
-  title: string
-  createdAt: string
-  updatedAt: string
-  messages: Record<string, unknown>[]
-  rawApiCall: string
-} | null {
+function toExportedSession(session: CapturedSession) {
+  const { title, createdAt, updatedAt, messages, rawApiCall } = session
+  return { title, createdAt, updatedAt, messages: Array.from(messages.values()), rawApiCall }
+}
+
+export function getCapturedSubagentSession(target: SubagentExportTarget) {
   const session = sessions.get(subagentExportKey(target))
   if (!session) return null
-  return { ...session, messages: Array.from(session.messages.values()) }
+  // A resume replaces the capture in the existing slot. An older workflow
+  // tab must not export the newer attempt occupying that slot.
+  if (target.kind === "workflow" && target.runStartedAtMs !== undefined &&
+      target.runStartedAtMs !== session.workflow?.runStartedAtMs) return null
+  return toExportedSession(session)
+}
+
+/** The caller resolves the original tool-stream key from the native cached agent record. */
+export function getCapturedWorkflowReplaySession(
+  target: WorkflowExportTarget & { runStartedAtMs: number },
+  toolStreamKey: string
+) {
+  for (const session of sessions.values()) {
+    const source = session.workflow
+    if (source?.threadId === target.threadId && source.runId === target.runId &&
+        source.toolStreamKey === toolStreamKey && source.runStartedAtMs !== undefined &&
+        source.runStartedAtMs < target.runStartedAtMs) {
+      return toExportedSession(session)
+    }
+  }
+  return null
 }

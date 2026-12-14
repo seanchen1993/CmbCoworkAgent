@@ -1,7 +1,7 @@
 import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { addMessages } from "@langchain/langgraph"
-import type { BrowserWindow } from "electron"
+import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -10,7 +10,12 @@ import {
   TURN_COMPLETION_GATE_MARKER_PREFIX,
   WORKFLOW_NOTIFICATION_MARKER_PREFIX
 } from "../../shared/checkpoint-transcript"
-import { NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY } from "../../shared/graph-transcript-boundary"
+import {
+  INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY,
+  NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY
+} from "../../shared/graph-transcript-boundary"
+import type { TurnFileSummary } from "../../shared/turn-file-changes"
+import { resolveTurnFileAnchors } from "../../renderer/src/lib/turn-file-anchor"
 import {
   buildMessageRoleCollisionId,
   buildMessageSameRoleDuplicateId,
@@ -37,6 +42,7 @@ import { SqlJsSaver } from "../checkpointer/sqljs-saver"
 import * as db from "../db"
 import {
   createPhysicalRunHiddenUserMessage,
+  getCheckpointInitialNotificationUserMessageId,
   persistAndForwardPhysicalRunStreamChunk
 } from "./agent"
 import { STOP_HOOK_REVISION_PROMPT_PREFIX } from "./stop-hook-context"
@@ -44,6 +50,7 @@ import {
   createSerializedValuesMessageAccumulator,
   createStreamDataSerializer
 } from "./stream-data-serialization"
+import { registerTurnFileHandlers } from "./turn-files"
 
 const storage = vi.hoisted(() => ({ path: "" }))
 vi.mock("electron", async (importOriginal) => ({
@@ -61,23 +68,126 @@ const window = {
   webContents: { isDestroyed: () => false, send: vi.fn() }
 } as unknown as BrowserWindow
 
+async function readUserFileSummary(threadId: string): Promise<TurnFileSummary> {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent, thread: string, ids: string[]) => unknown>()
+  registerTurnFileHandlers({ handle: handlers.set.bind(handlers) } as unknown as IpcMain,
+    (_event, candidate) => candidate === threadId, () => false)
+  const result = await handlers.get("turnFiles:summaries")!({} as IpcMainInvokeEvent, threadId, ["user"])
+  const summaries = result as TurnFileSummary[]
+  expect(summaries).toHaveLength(1)
+  return summaries[0]
+}
+
 it("routes physical hidden inputs through the durable boundary helper", () => {
   const agentSource = readFileSync(join(__dirname, "agent.ts"), "utf8")
   expect(agentSource).toMatch(
-    /: isWorkflowNotificationTurn\s+\? createPhysicalRunHiddenUserMessage\(/
+    /: isWorkflowNotificationTurn\s+\? createPhysicalRunHiddenUserMessage\([^)]*"notification",\s*\{ turn: turnState, initial: true \}/
   )
   expect(agentSource).toMatch(
-    /const coordinatorNotificationInput = coordinatorNotificationFields\s+\? isCoordinatorNotificationTurn\s+\? createPhysicalRunHiddenUserMessage\(/
+    /const coordinatorNotificationInput = coordinatorNotificationFields\s+\? isCoordinatorNotificationTurn\s+\? createPhysicalRunHiddenUserMessage\([^)]*"notification",\s*\{ turn: turnState, initial: true \}/
   )
   expect(agentSource).toContain("const goalInput = createPhysicalRunHiddenUserMessage(")
   expect(
-    agentSource.match(/const revisionInput = createPhysicalRunHiddenUserMessage\(/g)
+    agentSource.match(/const revisionInput = createPhysicalRunHiddenUserMessage\([^)]*\{ turn: turnState \}/g)
   ).toHaveLength(3)
   const runtimeSource = readFileSync(join(__dirname, "../agent/runtime.ts"), "utf8")
   expect(runtimeSource).toMatch(
     /createRecoveryMessage: \(threadId, messages, prompt\) =>\s+createPhysicalScopedGateRecoveryMessage\(/
   )
   expect(agentSource).toMatch(/adoptGraphTranscriptBoundaryFromValues\(\s*threadId,/)
+})
+
+it("keeps the initial notification as the side context cutoff during a revision", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "cmb-notification-side-context-"))
+  storage.path = join(directory, "threads.sqlite")
+  const threadId = "notification-side-context"
+  const runToken = "notification-run"
+  const signal = new AbortController().signal
+  const turn = { runToken, userMessageId: "scheduler-request" }
+  await db.initializeDatabase()
+  try {
+    db.createThread(threadId)
+    setCurrentRunMessageQueueOwner(threadId, runToken)
+    db.upsertThreadMessages(threadId, [
+      { id: "user", role: "user", content: "Previous request", created_at: new Date() },
+      { id: "reply", role: "assistant", content: "Completed reply", created_at: new Date() }
+    ])
+    const initial = createPhysicalRunHiddenUserMessage(threadId, runToken, signal, null, {
+      content: `${COORDINATOR_NOTIFICATION_PROMPT_PREFIX} Worker finished`
+    }, "notification", { turn, initial: true })
+    db.upsertThreadMessages(threadId, [
+      { id: "draft", role: "assistant", content: "Rejected notification draft", created_at: new Date() }
+    ])
+    const revision = createPhysicalRunHiddenUserMessage(threadId, runToken, signal, null, {
+      content: `${STOP_HOOK_REVISION_PROMPT_PREFIX} Revise`
+    }, "notification", { turn })
+
+    expect(turn.userMessageId).toBe(initial.id)
+    expect(db.getThreadTranscriptBoundaryOrdinal(threadId, turn.userMessageId)).toBe(2)
+    expect(db.getThreadTranscriptBoundaryOrdinal(threadId, revision.id!)).toBe(4)
+    expect(revision.additional_kwargs[NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY]).toBe(true)
+    const gate = createPhysicalScopedGateRecoveryMessage(threadId, runToken, [revision], "Finish the revision")
+    expect(gate.additional_kwargs[INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY]).toBe(initial.id)
+
+    const checkpointPath = join(directory, "checkpoint.sqlite")
+    const config = { configurable: { thread_id: threadId, checkpoint_ns: "" } }
+    const saver = new SqlJsSaver(checkpointPath)
+    try {
+      await saver.put(config, {
+        v: 1,
+        id: "held-notification",
+        ts: new Date().toISOString(),
+        channel_values: { messages: [initial, new AIMessage("Rejected notification draft"), revision] },
+        channel_versions: { messages: 1 },
+        versions_seen: {}
+      }, { source: "loop", step: 1, parents: {} })
+    } finally {
+      await saver.close()
+    }
+    await db.closeDatabase()
+    await db.initializeDatabase()
+    const reopened = new SqlJsSaver(checkpointPath)
+    try {
+      const held = await reopened.getTuple(config)
+      const userMessageId = getCheckpointInitialNotificationUserMessageId(threadId, held?.checkpoint)
+      expect(userMessageId).toBe(initial.id)
+      const resumedRunToken = "resumed-notification-run"
+      setCurrentRunMessageQueueOwner(threadId, resumedRunToken)
+      const resumedTurn = { runToken: resumedRunToken, userMessageId }
+      const resumedRevision = createPhysicalRunHiddenUserMessage(threadId, resumedRunToken, signal, null, {
+        content: `${STOP_HOOK_REVISION_PROMPT_PREFIX} Revise after approval`
+      }, "notification", { turn: resumedTurn })
+      expect(resumedTurn.userMessageId).toBe(initial.id)
+      expect(getCheckpointInitialNotificationUserMessageId(threadId, {
+        channel_values: { messages: [initial, revision, resumedRevision] }
+      })).toBe(initial.id)
+      expect(getCheckpointInitialNotificationUserMessageId("another-thread", held?.checkpoint)).toBeUndefined()
+      expect(getCheckpointInitialNotificationUserMessageId(threadId, {
+        channel_values: { messages: [revision] }
+      })).toBeUndefined()
+      expect(getCheckpointInitialNotificationUserMessageId(threadId, {
+        channel_values: { messages: [initial, revision, new HumanMessage("Unrelated new request")] }
+      })).toBeUndefined()
+    } finally {
+      await reopened.close()
+    }
+
+    const nextRunToken = "replacement-notification-run"
+    setCurrentRunMessageQueueOwner(threadId, nextRunToken)
+    const nextTurn = { runToken: nextRunToken, userMessageId: "replacement-scheduler-request" }
+    const nextInitial = createPhysicalRunHiddenUserMessage(threadId, nextRunToken, signal, null, {
+      content: `${COORDINATOR_NOTIFICATION_PROMPT_PREFIX} Another worker finished`
+    }, "notification", { turn: nextTurn, initial: true })
+    expect(nextTurn.userMessageId).toBe(nextInitial.id)
+    expect(nextInitial.id).not.toBe(initial.id)
+    expect(getCheckpointInitialNotificationUserMessageId(threadId, {
+      channel_values: { messages: [initial, revision, nextInitial] }
+    })).toBe(nextInitial.id)
+  } finally {
+    clearCurrentRunMessageQueue(threadId)
+    await db.closeDatabase()
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 it.each([
@@ -196,6 +306,12 @@ it.each([
       })
       const history = [user, previousCall, previousResult, previousReply]
       forwardValues(history)
+      db.getDb().run(
+        `INSERT INTO turn_file_changes(thread,turn,root,path,note,shell,added,removed,bytes)
+         VALUES (?,'user',?,'fixture.txt','',0,1,1,0)`,
+        [threadId, directory]
+      )
+      expect((await readUserFileSummary(threadId)).notificationBoundary).toBeUndefined()
 
       const gateInput = kind === "completion gate"
       const hidden = gateInput
@@ -206,7 +322,8 @@ it.each([
             signal,
             goal,
             fields,
-            notification ? "notification" : "goal"
+            notification ? "notification" : "goal",
+            notification ? { turn: { runToken }, initial: true } : undefined
           )
       expect(hidden.id).toBeDefined()
       expect(hidden.id).not.toBe(fields.id)
@@ -310,6 +427,12 @@ it.each([
         provider_source_id: notification ? executionId : providerId,
         provider_occurrence: notification ? 1 : 3
       })
+      const summary = await readUserFileSummary(threadId)
+      expect(summary.notificationBoundary).toEqual(notification
+        ? { ordinal: 4, lastOwnedMessageId: persisted[3].id }
+        : undefined)
+      expect([...resolveTurnFileAnchors(persisted, [0, 1, 2, 3, 4], undefined, false, new Map([["user", summary]]))])
+        .toEqual([[notification ? 3 : 4, "user"]])
       serialize = createStreamDataSerializer({ projectMessageChunks: true })
       values = createSerializedValuesMessageAccumulator()
       forwardValues(updated)
@@ -357,6 +480,9 @@ it.each([
       ])
 
       if (notification) {
+        const reloaded = db.getThreadMessages(threadId)
+        expect((await readUserFileSummary(threadId)).notificationBoundary)
+          .toEqual({ ordinal: 5, lastOwnedMessageId: reloaded.at(-2)?.id })
         const resumedRun = "resumed-approval"
         setCurrentRunMessageQueueOwner(threadId, resumedRun)
         try {

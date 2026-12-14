@@ -90,6 +90,20 @@ async function testEmptyGarbageZip(): Promise<void> {
   assert(detail.mcpServers.length === 0, "garbage: expected 0 mcp")
   assert(detail.hookCount === 0, "garbage: expected hookCount 0")
   assert(detail.manifest === null, "garbage: expected null manifest")
+  assert(detail.inspectionWarnings?.some((warning) => warning.includes("没有找到 plugin.json")), "garbage: missing manifest guidance")
+}
+
+async function testInvalidManifestAndMissingSkills(): Promise<void> {
+  const invalid = new AdmZip()
+  invalid.addFile("plugin.json", Buffer.from('{"version":"1.0.0"}'))
+  const invalidDetail = await inspectPluginZip(toArrayBuffer(invalid.toBuffer()))
+  assert(invalidDetail.inspectionWarnings?.some((warning) => warning.includes("顶层 name")), "invalid manifest: missing name guidance")
+
+  const missingSkills = new AdmZip()
+  missingSkills.addFile("plugin.json", Buffer.from(JSON.stringify({ name: "demo", skills: ["missing/skill"] })))
+  const missingDetail = await inspectPluginZip(toArrayBuffer(missingSkills.toBuffer()))
+  assert(missingDetail.inspectionWarnings?.some((warning) => warning.includes("version")), "missing version: missing guidance")
+  assert(missingDetail.inspectionWarnings?.some((warning) => warning.includes("missing/skill")), "missing skills: path not identified")
 }
 
 async function testPathTraversalRejected(): Promise<void> {
@@ -109,6 +123,7 @@ async function testPathTraversalRejected(): Promise<void> {
   assert(detail.skills.length === 0, "traversal: expected empty skills on rejection")
   assert(detail.hookCount === 0, "traversal: expected empty hookCount on rejection")
   assert(detail.manifest === null, "traversal: expected null manifest on rejection")
+  assert(detail.inspectionError?.includes("路径穿越"), "traversal: missing actual failure reason")
   assert(!existsSync(escapeTarget), "traversal: file escaped temp dir — security regression")
 }
 
@@ -124,6 +139,7 @@ async function main(): Promise<void> {
   await testFlatLayout()
   await testSingleRootDirPrefixStripping()
   await testEmptyGarbageZip()
+  await testInvalidManifestAndMissingSkills()
   await testPathTraversalRejected()
   await testNullBuffer()
 

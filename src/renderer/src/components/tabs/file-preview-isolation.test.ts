@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
+import { isSameGitWorkspacePath, normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
+import { CodeViewer } from "./CodeViewer"
 
 const fileViewer = readFileSync(new URL("./FileViewer.tsx", import.meta.url), "utf8")
 const tabbedPanel = readFileSync(new URL("./TabbedPanel.tsx", import.meta.url), "utf8")
@@ -107,6 +111,32 @@ describe("persisted active file preview isolation", () => {
     expect(fileViewer).toContain("{ botDeliveryImage }")
   })
 
+  it("rejects a renewed tool grant for a different literal POSIX filename", () => {
+    const condition = rightPanel.match(
+      /if \(\s*(current\.toolCallId &&[\s\S]+?)\s*\) \{\s*throw new Error\("工具文件预览来源已变化，已拒绝复用授权"\)/
+    )?.[1]
+    expect(condition).toBeDefined()
+    vi.stubGlobal("window", { electron: { process: { platform: "linux" } } })
+    try {
+      const rejects = (previousPath: string, renewedPath: string) => runInNewContext(condition!, {
+        current: { toolCallId: "read-file" },
+        latest: { filePath: previousPath },
+        refreshed: { filePath: renewedPath },
+        isSameGitWorkspacePath,
+        normalizeWorkspaceFileKey: normalizeWorkspacePathKey
+      })
+
+      const literalBackslash = "/outside/reports\\notes.txt"
+      const trailingSpace = "/outside/notes.txt "
+      expect(rejects(literalBackslash, literalBackslash)).toBe(false)
+      expect(rejects(trailingSpace, trailingSpace)).toBe(false)
+      expect(rejects(literalBackslash, "/outside/reports/notes.txt")).toBe(true)
+      expect(rejects(trailingSpace, "/outside/notes.txt")).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("saves formal snapshots by their exact receipt without exposing their storage folder", async () => {
     const revealCondition = rightPanel.match(/const canRevealInFolder = ([^\n]+)/)?.[1]
     expect(revealCondition).toBeDefined()
@@ -148,6 +178,22 @@ describe("persisted active file preview isolation", () => {
     expect(highlightWorker).toContain("MAX_HIGHLIGHT_HTML_CHARS")
   })
 
+  it("shows line numbers for opted-in short source and starts from the page's first line", () => {
+    const input = { filePath: "C:\\workspace\\notes.txt", content: "first\r\nsecond\r\n" }
+    const preview = renderToStaticMarkup(createElement(CodeViewer, input))
+    expect(preview).not.toContain("data-source-line-number")
+    expect(preview).toContain(input.filePath)
+
+    const source = renderToStaticMarkup(createElement(CodeViewer, {
+      ...input, showLineNumbers: true, firstLineNumber: 19
+    }))
+    expect(source).toContain('data-source-line-number="19"')
+    expect(source).toContain('data-source-line-number="20"')
+    expect(source).not.toContain('data-source-line-number="21"')
+    expect(source).not.toContain(input.filePath)
+    expect(source).not.toContain("first\r")
+  })
+
   it("assembles bounded web-source pages and soft-wraps compact minified source", () => {
     expect(fileViewer).toContain("assembleBoundedTextPreview")
     expect(fileViewer).toContain("WEB_SOURCE_PREVIEW_MAX_BYTES")
@@ -173,11 +219,15 @@ describe("persisted active file preview isolation", () => {
     expect(rightPanel).not.toContain("htmlPreviewPolicy=")
     expect(rightPanel).not.toContain("onRequestBrowserMode")
     expect(rightPanel).not.toContain("browserPreviewUrl")
-    expect(resourcePanelOverlay).not.toContain('setMode("browser")')
+    const filePreviewRequest = resourcePanelOverlay.match(
+      /const handlePreviewRequest = useCallback\(([\s\S]*?)\n  \}, \[[^\]]*\]\)/
+    )?.[1]
+    expect(filePreviewRequest).toContain('setMode("preview")')
+    expect(filePreviewRequest).not.toContain('setMode("browser")')
     expect(htmlPreview).toContain("buildHtmlPreviewDocument")
-    expect(htmlPreview).toContain('sandbox="allow-scripts"')
+    expect(htmlPreview).toContain('visualEditEnabled ? "allow-same-origin" : "allow-scripts"')
     expect(htmlPreview).not.toContain("setSrcDocContent(content)")
-    expect(htmlPreview).not.toContain("allow-same-origin")
+    expect(htmlPreview).not.toContain("allow-modals")
     expect(htmlSrcDoc).toContain("\"default-src 'none'\"")
     expect(htmlSrcDoc).toContain("iframe, frame, fencedframe, object, embed")
     expect(htmlSrcDoc).toContain('content.replace(/<\\/style/gi, "\\\\3C /style")')
@@ -197,6 +247,29 @@ describe("persisted active file preview isolation", () => {
       "overflow-y-auto overflow-x-hidden right-panel-scroll bg-background flex-1 min-h-0"
     )
     expect(rightPanel).toContain("{onFullscreenChange ? (")
+  })
+
+  it("keeps an explicit overlay file request until the drawer closes", () => {
+    const handledRequest = resourcePanelOverlay.match(
+      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[preview\.clear\]\)/
+    )?.[1]
+    const closeOverlay = resourcePanelOverlay.match(
+      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[detachBrowser, parentPreview\.clear, sidePreview\.clear\]\)/
+    )?.[1]
+
+    expect(handledRequest).toBeDefined()
+    expect(handledRequest).not.toContain("setFilePreview(null)")
+    expect(handledRequest).toContain("preview.clear()")
+    expect(closeOverlay).toBeDefined()
+    expect(closeOverlay).toContain("setFilePreview(null)")
+    expect(closeOverlay).toContain("setFilePreviewThreadId(null)")
+    expect(resourcePanelOverlay).toContain('if (mode === "preview") return')
+    expect(resourcePanelOverlay).toContain(
+      "onRequestPreviewMode={handlePreviewModeRequest}"
+    )
+    expect(resourcePanelOverlay).not.toContain(
+      'onRequestPreviewMode={() => selectMode("preview")}'
+    )
   })
 
   it("requires a trusted-source grant instead of exposing renderer path-to-token minting", () => {
@@ -221,13 +294,14 @@ describe("persisted active file preview isolation", () => {
     expect(trustedToolPreview).toContain("recordTrustedToolFilePreviewSource")
     expect(trustedToolPreview).toContain("threadGeneration !== currentThreadGeneration")
     expect(trustedToolPreview).toContain("external: false")
-    expect(messageBubble).toContain("authorizeToolFilePreview")
-    expect(messageBubble).toContain("beginOpenResourcePreviewIntent(threadId)")
-    expect(messageBubble).toContain("toolCallId: resolvedToolCall.id")
+    const previewEvents = readFileSync(new URL("../../lib/resource-preview-events.ts", import.meta.url), "utf8")
+    expect(messageBubble).toContain("openToolFilePreview(threadId, resolvedToolCall.id, previewPath)")
+    expect(previewEvents).toContain("authorizeToolFilePreview({ threadId, toolCallId })")
+    expect(previewEvents).toContain("const intentId = beginOpenResourcePreviewIntent(threadId)")
     expect(rightPanel).toContain("toolCallId: latestResourceEvent.toolCallId")
     expect(rightPanel).toContain("isCurrentOpenResourcePreviewIntent(")
     expect(resourcePreviewRequestHook).toContain("isCurrentOpenResourcePreviewIntent(")
-    expect(resourcePreviewRequestHook).toContain("beginOpenResourcePreviewIntent(previousThreadId)")
+    expect(resourcePreviewRequestHook).toContain("invalidateOpenResourcePreviewIntent(previousThreadId)")
     expect(resourcePanelOverlay).toContain('setMode("preview")')
     expect(rightPanel).toContain("const canRevealInFolder = !botDeliveryMarkdown")
     expect(rightPanel).toContain("if (!resolved.inWorkspace)")
@@ -249,11 +323,17 @@ describe("persisted active file preview isolation", () => {
   })
 
   it("keeps collapsed resource drawers from inheriting standard right-panel state", () => {
-    expect(resourcePanelOverlay).toContain("if (!standardRightPanelMounted) return")
+    expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer) return null")
+    expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer || !drawerInScope) close()")
+    const directModeSelection = resourcePanelOverlay.match(
+      /if \(standardRightPanelMounted[^\n]*\{([\s\S]*?)\n      \}/
+    )?.[1]
+    expect(directModeSelection).toContain("close()")
+    expect(directModeSelection).toContain("setRightModule(nextMode)")
     expect(resourcePanelOverlay).toContain("setOpen(false)")
-    expect(resourcePanelOverlay).toContain("clearPreviewRequest()")
+    expect(resourcePanelOverlay).toContain("parentPreview.clear()")
     expect(resourcePanelOverlay).toMatch(
-      /if \(standardRightPanelMounted\) \{\s*setOpen\(false\)\s*setRightModule\(nextMode\)/
+      /const close = useCallback\(\(\) => \{[\s\S]*?setOpen\(false\)[\s\S]*?detachBrowser\(\)/
     )
   })
 
@@ -261,9 +341,8 @@ describe("persisted active file preview isolation", () => {
     expect(overlayDrawer).toContain('role="separator"')
     expect(overlayDrawer).toContain('aria-orientation="vertical"')
     expect(overlayDrawer).toContain('document.body.style.cursor = "col-resize"')
-    expect(overlayDrawer).toContain(
-      "setWidth(clampWidth(start.width - (latestClientX - start.clientX)))"
-    )
+    expect(overlayDrawer).toContain("setWidth(clampWidth(nextWidth))")
+    expect(overlayDrawer).toContain("clampThreadPreviewRatio(nextWidth, available)")
     expect(overlayDrawer).toContain('className="pointer-events-none absolute inset-0')
     expect(overlayDrawer).toContain("onClick={onClose}")
     expect(overlayDrawer).not.toContain("handleBackdropClick")

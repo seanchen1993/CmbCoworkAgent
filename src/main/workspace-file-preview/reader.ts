@@ -33,6 +33,7 @@ function throwIfCancelled(cancellation: Int32Array): void {
 }
 
 export interface WorkspacePreviewPathResolver {
+  sep: string
   resolve(...paths: string[]): string
   relative(from: string, to: string): string
   isAbsolute(filePath: string): boolean
@@ -44,7 +45,11 @@ function isPathInside(
   pathResolver: WorkspacePreviewPathResolver = path
 ): boolean {
   const relative = pathResolver.relative(parent, child)
-  return relative === "" || (!relative.startsWith("..") && !pathResolver.isAbsolute(relative))
+  return (
+    relative !== ".." &&
+    !relative.startsWith(`..${pathResolver.sep}`) &&
+    !pathResolver.isAbsolute(relative)
+  )
 }
 
 /**
@@ -257,6 +262,12 @@ export async function readPreviewTextPage(
   try {
     ensurePreviewOffset(offset, file.size)
     throwIfCancelled(cancellation)
+    const workspaceIdentity = "threadId" in source
+      ? {
+          canonicalWorkspacePath: path.relative(file.rootPath, file.filePath),
+          canonicalWorkspaceRoot: file.rootPath
+        }
+      : {}
     if (officePreview) {
       if (offset !== 0 || !/\.(docx|xlsx)$/i.test(file.filePath)) {
         throw new Error("Office 预览仅支持从文件起始读取 DOCX、XLSX")
@@ -278,6 +289,7 @@ export async function readPreviewTextPage(
         resolvedPath: file.filePath,
         result: {
           success: true,
+          ...workspaceIdentity,
           content: "",
           contentBytes: 0,
           size: file.size,
@@ -309,6 +321,7 @@ export async function readPreviewTextPage(
       resolvedPath: file.filePath,
       result: {
         success: true,
+        ...workspaceIdentity,
         content,
         contentBytes,
         size: file.size,

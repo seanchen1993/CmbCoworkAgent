@@ -1,8 +1,32 @@
 import type { Message } from "../types"
 import {
   mergePaginatedSubagentTranscript,
-  mergeTranscriptMessage
+  mergeTranscriptMessage,
+  reconcileTranscriptToolCallsWithResults
 } from "./subagent-transcripts"
+
+export function createSubagentWindowReconciler(): (messages: Message[]) => Message[] {
+  let previous: { raw: Message[]; reconciled: Message[] } | undefined
+  return (messages) => {
+    const cached = previous
+    const last = messages.length - 1
+    // Only a tool receipt can change the IDs of preceding calls. A new reply
+    // frame can reuse the repaired prefix of this window and supply its own tail.
+    if (
+      cached && last >= 0 && cached.raw.length === messages.length &&
+      cached.raw[last].role !== "tool" && messages[last].role !== "tool" &&
+      messages.every((row, index) => index === last || cached.raw[index] === row)
+    ) {
+      if (cached.reconciled === cached.raw) return messages
+      const next = cached.reconciled.slice()
+      next[last] = messages[last]
+      return next
+    }
+    const reconciled = reconcileTranscriptToolCallsWithResults(messages)
+    previous = { raw: messages, reconciled }
+    return reconciled
+  }
+}
 
 export interface SubagentPanelTranscriptProjection {
   messages: Message[]

@@ -1,3 +1,4 @@
+import { buildGitCommitUrl, type GitRemoteInfo } from "../utils/git-remote"
 /**
  * Adoption Index
  *
@@ -20,6 +21,7 @@
 
 import initSqlJs, { Database as SqlJsDatabase } from "sql.js"
 import { randomUUID } from "crypto"
+import { deserialize, serialize } from "node:v8"
 import {
   closeSync,
   existsSync,
@@ -402,7 +404,144 @@ export interface AdoptLineDetailsRow {
   measured_at: number
 }
 
-export type AdoptLineDetailsInput = Omit<AdoptLineDetailsRow, "gen_event_id">
+export type AdoptLineDetailsInput = Omit<AdoptLineDetailsRow, "gen_event_id"> & {
+  origin?: { commonDir: string; root: string; adoptId: string; fileId: string; time: number }
+}
+
+export interface TransferCandidate {
+  commit_sha: string
+  gen_event_id: string
+  adopt_id: string
+  file_id: string
+}
+
+export interface OwnershipChanges {
+  transferProbe: boolean
+  detailsLimits: AdoptLineDetailsLimits
+  revisions: { original: string; event: EventOutboxInput }[]
+  events: EventOutboxInput[]
+  details: { genId: string; previous?: Uint8Array; row: AdoptLineDetailsInput }[]
+}
+
+export function hasTransferSources(common: string): boolean {
+  return !!db?.exec("SELECT 1 FROM adopt_line_details WHERE common_dir=? LIMIT 1", [common]).length
+}
+
+// Probe using only the indexed metadata before reading any code or running Git.
+export function findTransferFiles(
+  common: string,
+  root: string,
+  paths: string[],
+  since: number,
+  through: number
+): Set<string> {
+  const found = new Set<string>()
+  if (!db) return found
+  for (let start = 0; start < paths.length; start += 128) {
+    const batch = paths.slice(start, start + 128)
+    const rows = db.exec(
+      `SELECT DISTINCT rel_path FROM adopt_line_details
+      WHERE common_dir=? AND source_root<>? AND commit_ms BETWEEN ? AND ?
+      AND rel_path IN (${batch.map(() => "?").join(",")})`,
+      [common, root, since, through, ...batch]
+    )[0]
+    for (const [path] of rows?.values ?? []) {
+      found.add(String(path))
+      if (found.size >= 256) return found
+    }
+  }
+  return found
+}
+
+export function hasMeasuredCommitFile(sha: string, path: string): boolean {
+  return !!db?.exec("SELECT 1 FROM adopt_line_details WHERE commit_sha=? AND rel_path=? LIMIT 1", [
+    sha,
+    path
+  ]).length
+}
+
+export function getTransferCandidates(
+  common: string,
+  root: string,
+  path: string,
+  since: number,
+  through: number
+): TransferCandidate[] {
+  if (!db) return []
+  const args = [common, path, root, since, through]
+  const where = "common_dir=? AND rel_path=? AND source_root<>? AND commit_ms BETWEEN ? AND ?"
+  // Over-budget/ambiguous paths must never be matched against a truncated set.
+  const stmt = db.prepare(
+    `SELECT commit_sha,gen_event_id,adopt_id,file_id,length(details_blob) AS size
+       FROM adopt_line_details WHERE ${where} LIMIT 33`,
+    args
+  )
+  const result: TransferCandidate[] = []
+  let bytes = 0
+  try {
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      bytes += Number(row.size)
+      if (result.length >= 32 || bytes > 1024 * 1024) return []
+      result.push(row as unknown as TransferCandidate)
+    }
+  } finally {
+    stmt.free()
+  }
+  return result
+}
+
+export interface AdoptionPushReceipt extends GitRemoteInfo {
+  pushedAt: string
+  pushOperationId: string
+}
+
+export function rememberAdoptionPush(shas: string[], receipt: AdoptionPushReceipt): void {
+  if (!db || !shas.length) return
+  const {
+    remoteUrl,
+    repositoryName,
+    repositoryFullName,
+    repositoryHost,
+    repositoryWebUrl,
+    commitUrlTemplate,
+    pushedAt,
+    pushOperationId
+  } = receipt
+  db.run("INSERT OR REPLACE INTO adoption_push_operations VALUES (?,?,?)", [
+    pushOperationId,
+    JSON.stringify({
+      remoteUrl,
+      repositoryName,
+      repositoryFullName,
+      repositoryHost,
+      repositoryWebUrl,
+      commitUrlTemplate,
+      pushedAt,
+      pushOperationId
+    }),
+    Date.now()
+  ])
+  const stmt = db.prepare("INSERT OR REPLACE INTO adoption_push_receipts VALUES (?,?)")
+  try {
+    for (const sha of shas) stmt.run([sha, pushOperationId])
+  } finally {
+    stmt.free()
+  }
+  scheduleSave()
+}
+
+export function getAdoptionPush(sha: string): Record<string, unknown> | undefined {
+  const value = db?.exec(
+    `SELECT properties FROM adoption_push_receipts r
+    JOIN adoption_push_operations o ON o.id=r.operation WHERE r.sha=?`,
+    [sha]
+  )[0]?.values[0]?.[0]
+  if (typeof value !== "string") return undefined
+  const receipt: AdoptionPushReceipt = JSON.parse(value)
+  const commitUrl = buildGitCommitUrl(receipt, sha)
+  return { ...receipt, pushed: true, ...(commitUrl ? { commitUrl } : {}) }
+}
 
 export interface AdoptLineDetailsLimits {
   maxRows: number
@@ -480,6 +619,7 @@ export interface CommitJobRow {
   created_at: number
   updated_at: number
   completed_at: number | null
+  empty_transfer_probe: number | null
 }
 
 export interface AdoptionMeasurementWrite {
@@ -619,6 +759,37 @@ function openAdoptionDatabase(
       )
     `)
 
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_adopt_commit_file ON adopt_line_details(commit_sha,rel_path)"
+    )
+
+    // Only linked-worktree measurements with provable added lines opt in.
+    const detailColumns = new Set(
+      db.exec("PRAGMA table_info(adopt_line_details)")[0].values.map((row) => row[1])
+    )
+    for (const column of [
+      "common_dir TEXT",
+      "source_root TEXT",
+      "adopt_id TEXT",
+      "file_id TEXT",
+      "commit_ms INTEGER"
+    ]) {
+      if (!detailColumns.has(column.split(" ")[0]))
+        db.run(`ALTER TABLE adopt_line_details ADD COLUMN ${column}`)
+    }
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_transfer_candidates ON adopt_line_details(common_dir, rel_path, commit_ms) WHERE common_dir IS NOT NULL"
+    )
+    db.run(
+      "CREATE TABLE IF NOT EXISTS adoption_push_operations (id TEXT PRIMARY KEY, properties TEXT NOT NULL, created_at INTEGER NOT NULL)"
+    )
+    db.run(
+      "CREATE TABLE IF NOT EXISTS adoption_push_receipts (sha TEXT PRIMARY KEY, operation TEXT NOT NULL)"
+    )
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_push_receipt_operation ON adoption_push_receipts(operation)"
+    )
+
     // Migrate older DBs that pre-date the attribution columns. sql.js does not
     // support "ADD COLUMN IF NOT EXISTS", so we swallow the "duplicate column"
     // error each ALTER may throw on an already-migrated DB.
@@ -726,6 +897,43 @@ function openAdoptionDatabase(
          ON event_outbox(status, next_attempt_at, created_at)`
     )
 
+    // Only unresolved Git checks use this table. Store the original bounded
+    // baseline and immutable envelope(s), without exporting a second DB image.
+    db.run(`CREATE TABLE IF NOT EXISTS pending_gen_repos (
+      id TEXT PRIMARY KEY, file_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+      next_check_at INTEGER NOT NULL, generation BLOB NOT NULL, generated_lines_blob BLOB
+    )`)
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_pending_gen_repo_due ON pending_gen_repos(next_check_at)"
+    )
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_pending_gen_repo_file ON pending_gen_repos(file_path, created_at)"
+    )
+
+    // Keep enforcement on every write independent of the size of a Git outage
+    // backlog. SQLite also rolls back the byte counter if promotion fails.
+    db.run(`CREATE TABLE IF NOT EXISTS pending_gen_source_budget (
+              id INTEGER PRIMARY KEY CHECK (id = 1), bytes INTEGER NOT NULL);
+            INSERT INTO pending_gen_source_budget
+              SELECT 1, (SELECT COALESCE(SUM(length(generated_lines_blob)),0) FROM pending_gen_repos)
+              WHERE NOT EXISTS (SELECT 1 FROM pending_gen_source_budget);
+            CREATE TRIGGER IF NOT EXISTS pending_source_insert AFTER INSERT ON pending_gen_repos
+              WHEN NEW.generated_lines_blob IS NOT NULL BEGIN
+                UPDATE pending_gen_source_budget SET bytes = bytes + length(NEW.generated_lines_blob);
+              END;
+            CREATE TRIGGER IF NOT EXISTS pending_source_delete AFTER DELETE ON pending_gen_repos
+              WHEN OLD.generated_lines_blob IS NOT NULL BEGIN
+                UPDATE pending_gen_source_budget SET bytes = bytes - length(OLD.generated_lines_blob);
+              END;
+            CREATE TRIGGER IF NOT EXISTS pending_source_update AFTER UPDATE OF generated_lines_blob ON pending_gen_repos
+              BEGIN
+                UPDATE pending_gen_source_budget SET bytes = bytes - COALESCE(length(OLD.generated_lines_blob),0)
+                                                           + COALESCE(length(NEW.generated_lines_blob),0);
+              END;`)
+    db.run(
+      "CREATE INDEX IF NOT EXISTS idx_pending_gen_source_age ON pending_gen_repos(created_at,id) WHERE generated_lines_blob IS NOT NULL"
+    )
+
     // Durable commit measurement queue. repo_path + commit_sha is enough to
     // reconstruct the committed blobs after restart, so large snapshots never
     // need to be copied into this sqlite file.
@@ -745,6 +953,13 @@ function openAdoptionDatabase(
         UNIQUE(repo_path, commit_sha)
       )
     `)
+    if (
+      !db
+        .exec("PRAGMA table_info(commit_jobs)")[0]
+        .values.some((row) => row[1] === "empty_transfer_probe")
+    ) {
+      db.run("ALTER TABLE commit_jobs ADD COLUMN empty_transfer_probe INTEGER")
+    }
     db.run(
       `CREATE INDEX IF NOT EXISTS idx_commit_jobs_due
          ON commit_jobs(status, next_attempt_at, created_at)`
@@ -1137,7 +1352,8 @@ export function listPendingGenPaths(
 ): { event_id: string; file_path: string }[] {
   if (!db) return []
   const stmt = db.prepare(
-    `SELECT event_id, file_path FROM gen_events WHERE measured = 0 AND created_at >= ?`
+    `SELECT event_id, file_path FROM gen_events WHERE measured = 0 AND created_at >= ?1
+      UNION ALL SELECT id AS event_id, file_path FROM pending_gen_repos WHERE created_at >= ?1`
   )
   stmt.bind([minCreatedAt])
   try {
@@ -1160,6 +1376,7 @@ export function updateGenFilePath(eventId: string, newFilePath: string): void {
   if (!db) return
   try {
     db.run(`UPDATE gen_events SET file_path = ? WHERE event_id = ?`, [newFilePath, eventId])
+    db.run("UPDATE pending_gen_repos SET file_path=? WHERE id=?", [newFilePath, eventId])
     scheduleSave()
   } catch (e) {
     console.warn("[AdoptionIndex] updateGenFilePath failed:", e)
@@ -1170,9 +1387,21 @@ function insertAdoptLineDetailsRow(eventId: string, row: AdoptLineDetailsInput):
   if (!db) throw new Error("adoption index is not initialized")
   db.run(
     `INSERT OR REPLACE INTO adopt_line_details
-     (commit_sha, gen_event_id, file_path, rel_path, details_blob, measured_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [row.commit_sha, eventId, row.file_path, row.rel_path, row.details_blob, row.measured_at]
+     (commit_sha, gen_event_id, file_path, rel_path, details_blob, measured_at, common_dir, source_root, adopt_id, file_id, commit_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      row.commit_sha,
+      eventId,
+      row.file_path,
+      row.rel_path,
+      row.details_blob,
+      row.measured_at,
+      row.origin?.commonDir ?? null,
+      row.origin?.root ?? null,
+      row.origin?.adoptId ?? null,
+      row.origin?.fileId ?? null,
+      row.origin?.time ?? null
+    ]
   )
 }
 
@@ -1240,13 +1469,140 @@ function insertOutboxEventUnsafe(event: EventOutboxInput): boolean {
   }
 }
 
+interface DeferredGeneration {
+  baseline?: GenIndexRow
+  events: EventOutboxInput[]
+}
+
+export function deferRepoGeneration(
+  file: string,
+  events: EventOutboxInput[],
+  baseline?: GenIndexRow
+): boolean {
+  if (!db) return false
+  db.run("INSERT INTO pending_gen_repos VALUES (?, ?, ?, ?, ?, ?)", [
+    baseline?.event_id ?? events[0].eventId,
+    file,
+    events[0].createdAt,
+    Date.now() + 1000,
+    serialize({ baseline: baseline && { ...baseline, generated_lines_blob: null }, events }),
+    baseline?.generated_lines_blob ?? null
+  ])
+  scheduleSave()
+  return true
+}
+
+export function listDueGenerationRepoChecks(
+  now: number,
+  limit: number
+): { id: string; file: string }[] {
+  if (!db) return []
+  return (
+    db.exec(
+      "SELECT id,file_path FROM pending_gen_repos WHERE next_check_at <= ? ORDER BY next_check_at LIMIT ?",
+      [now, limit]
+    )[0]?.values ?? []
+  ).map(([id, file]) => ({ id: String(id), file: String(file) }))
+}
+
+export const GENERATION_REPO_BATCH_SIZE = 8
+
+export function settleGenerationRepoCheck(
+  file: string,
+  state: "inside" | "outside" | "unknown",
+  through: number,
+  id?: string
+): number {
+  if (!db) return 0
+  // The periodic worker touches a bounded number of individual envelopes.
+  // A known commit can confirm all eligible generations of its exact file.
+  const where = id ? "file_path=? AND created_at<=? AND id=?" : "file_path=? AND created_at<=?"
+  const args = id ? [file, through, id] : [file, through]
+  // Disappearance after the write cannot disprove membership at generation time.
+  // Keep the original evidence available to a later commit during normal retention.
+  if (state !== "inside") {
+    db.run(`UPDATE pending_gen_repos SET next_check_at=? WHERE ${where}`, [
+      Date.now() + 60_000,
+      ...args
+    ])
+    // Only the retry clock changed. A restart may retry earlier. Avoid a full
+    // sql.js export on every backoff during a prolonged Git outage.
+    return 0
+  }
+  db.run("BEGIN")
+  try {
+    const restored: string[] = []
+    const stmt = db.prepare(
+      `SELECT id, generation, generated_lines_blob FROM pending_gen_repos WHERE ${where} ORDER BY created_at, rowid LIMIT ${GENERATION_REPO_BATCH_SIZE}`
+    )
+    try {
+      stmt.bind(args)
+      while (stmt.step()) {
+        const [rowId, payload, source] = stmt.get()
+        const { baseline, events } = deserialize(payload as Uint8Array) as DeferredGeneration
+        if (
+          baseline &&
+          !insertGenEvent({
+            ...baseline,
+            file_path: file,
+            generated_lines_blob: source as Uint8Array | null
+          })
+        )
+          throw new Error("Could not restore generation baseline")
+        restored.push(String(rowId))
+        // The envelope retains the write time. Its delivery retry window starts at confirmation.
+        for (const event of events) insertOutboxEventUnsafe({ ...event, createdAt: Date.now() })
+      }
+    } finally {
+      stmt.free()
+    }
+    if (restored.length) {
+      const marks = restored.map(() => "?").join(",")
+      db.run(`DELETE FROM pending_gen_repos WHERE id IN (${marks})`, restored)
+    }
+    db.run("COMMIT")
+    if (restored.length) scheduleSave()
+    return restored.length
+  } catch (error) {
+    db.run("ROLLBACK")
+    throw error
+  }
+}
+
+// Normal commits have no uncertain generations; defer path normalization and
+// allocation until the indexed queue actually contains something to match.
+export function pendingGenerationRepoPaths(
+  paths: () => Iterable<string>,
+  since: number,
+  through: number
+): string[] {
+  if (!db || !db.exec("SELECT 1 FROM pending_gen_repos LIMIT 1").length) return []
+  const files = Array.from(paths())
+  const found: string[] = []
+  for (let start = 0; start < files.length; start += 200) {
+    const chunk = files.slice(start, start + 200)
+    const marks = chunk.map(() => "?").join(",")
+    const rows = db.exec(
+      `SELECT DISTINCT file_path FROM pending_gen_repos WHERE file_path IN (${marks}) AND created_at BETWEEN ? AND ?`,
+      [...chunk, since, through]
+    )
+    for (const [file] of rows[0]?.values ?? []) found.push(String(file))
+  }
+  return found
+}
+
 /**
  * Atomically persist a measurable generation baseline and its immutable
  * `code_gen` envelope. Disk export remains debounced: the outbox worker flushes
  * the shared sql.js image before it sends any queued event, so rapid edits are
  * coalesced without ever publishing an unpersisted baseline.
  */
-export function insertGenEventWithOutbox(row: GenIndexRow, event: EventOutboxInput): boolean {
+export function insertGenEventWithOutbox(
+  row: GenIndexRow,
+  event: EventOutboxInput,
+  pendingRepoPath?: string
+): boolean {
+  if (pendingRepoPath) return deferRepoGeneration(pendingRepoPath, [event], row)
   if (!db) return false
   try {
     db.run("BEGIN TRANSACTION")
@@ -1299,7 +1655,8 @@ export function enqueueEventOutbox(event: EventOutboxInput, flushNow = true): bo
 export function commitAdoptionMeasurements(
   writes: AdoptionMeasurementWrite[],
   commitJobId?: string,
-  fileEvents: AdoptionFileEventWrite[] = []
+  fileEvents: AdoptionFileEventWrite[] = [],
+  changes?: OwnershipChanges
 ): AdoptionMeasurementCommitResult {
   if (!db) return { success: false, measuredCount: 0, enqueuedCount: 0 }
   let measuredCount = 0
@@ -1307,6 +1664,15 @@ export function commitAdoptionMeasurements(
   let detailsLimits: AdoptLineDetailsLimits | undefined
   try {
     db.run("BEGIN TRANSACTION")
+    // The same SHA can be observed concurrently from two different checkouts.
+    // Only the first receiver can create its file rollup and credit these lines.
+    const checkedFiles = new Set<string>()
+    for (const { row, previous } of changes?.details ?? []) {
+      if (previous || !row.rel_path || checkedFiles.has(row.rel_path)) continue
+      if (hasMeasuredCommitFile(row.commit_sha, row.rel_path))
+        throw new Error("Receiver already measured in another checkout")
+      checkedFiles.add(row.rel_path)
+    }
     const closedGenEventIds = new Set<string>()
     for (const write of writes) {
       db.run(
@@ -1332,13 +1698,46 @@ export function commitAdoptionMeasurements(
       }
       if (insertOutboxEventUnsafe(fileEvent.outboxEvent)) enqueuedCount += 1
     }
+    if (changes) {
+      for (const { original, event } of changes.revisions) {
+        // A published adoption is replaced under its original server document ID.
+        // Never race an in-flight upload or a competing transfer of the same lines.
+        db.run(
+          `UPDATE event_outbox SET payload_json=?,status='pending',attempts=0,next_attempt_at=0,
+          created_at=?,updated_at=?,delivered_at=NULL,last_error=NULL
+          WHERE event_id=? AND payload_json=? AND status<>'sending'`,
+          [event.payloadJson, event.createdAt, event.createdAt, event.eventId, original]
+        )
+        if (!db.getRowsModified())
+          throw new Error("Ownership changed during transfer; retry commit")
+        enqueuedCount++
+      }
+      for (const event of changes.events) if (insertOutboxEventUnsafe(event)) enqueuedCount++
+      if (changes.details.length) detailsLimits = changes.detailsLimits
+      for (const { genId, row, previous } of changes.details) {
+        if (previous) {
+          db.run(
+            "UPDATE adopt_line_details SET details_blob=? WHERE commit_sha=? AND gen_event_id=? AND details_blob=?",
+            [row.details_blob, row.commit_sha, genId, previous]
+          )
+          if (!db.getRowsModified())
+            throw new Error("Source line ownership changed during transfer")
+        } else insertAdoptLineDetailsRow(genId, row)
+      }
+    }
     if (commitJobId) {
       const now = Date.now()
       db.run(
         `UPDATE commit_jobs
-            SET status = 'completed', completed_at = ?, updated_at = ?, last_error = NULL
+            SET status = 'completed', completed_at = ?, updated_at = ?, last_error = NULL,
+              empty_transfer_probe = COALESCE(empty_transfer_probe, ?)
           WHERE job_id = ?`,
-        [now, now, commitJobId]
+        [
+          now,
+          now,
+          Number((changes?.transferProbe && !writes.length && !changes.events.length) || false),
+          commitJobId
+        ]
       )
       if (db.getRowsModified() <= 0) {
         throw new Error(`commit job not found: ${commitJobId}`)
@@ -1493,18 +1892,18 @@ export function resetInterruptedCommitJobs(): void {
   }
 }
 
-export function listDueOutboxEvents(now: number, limit: number): EventOutboxRow[] {
+export function listDueOutboxIds(now: number, limit: number): string[] {
   if (!db) return []
   const stmt = db.prepare(
-    `SELECT * FROM event_outbox
+    `SELECT event_id FROM event_outbox
       WHERE status IN ('pending', 'retry') AND next_attempt_at <= ?
       ORDER BY created_at ASC
       LIMIT ?`
   )
   stmt.bind([now, Math.max(1, limit)])
   try {
-    const rows: EventOutboxRow[] = []
-    while (stmt.step()) rows.push(stmt.getAsObject() as unknown as EventOutboxRow)
+    const rows: string[] = []
+    while (stmt.step()) rows.push(String(stmt.get()[0]))
     return rows
   } finally {
     stmt.free()
@@ -1663,6 +2062,11 @@ export function cleanupAdoptionDeliveryRecords(cutoff: number): void {
     // The outbox has one total retention window measured from event creation.
     // This applies to unresolved rows too, so a permanently offline endpoint
     // cannot grow the database forever.
+    db.run(
+      "DELETE FROM adoption_push_receipts WHERE operation IN (SELECT id FROM adoption_push_operations WHERE created_at < ?)",
+      [cutoff]
+    )
+    db.run("DELETE FROM adoption_push_operations WHERE created_at < ?", [cutoff])
     db.run(`DELETE FROM event_outbox WHERE created_at < ?`, [cutoff])
     const outboxDeleted = db.getRowsModified()
     db.run(
@@ -1682,6 +2086,7 @@ export function cleanupAdoptionDeliveryRecords(cutoff: number): void {
 export function deleteOlderThan(cutoff: number): number {
   if (!db) return 0
   try {
+    db.run("DELETE FROM pending_gen_repos WHERE created_at < ?", [cutoff])
     db.run(`DELETE FROM gen_events WHERE created_at < ?`, [cutoff])
     scheduleSave()
     // sql.js doesn't expose rowsAffected on run(); return 0 — callers use this for logging only.
@@ -1723,50 +2128,46 @@ export function deleteAdoptLineDetailsOlderThan(cutoff: number): void {
  */
 export function trimGeneratedSourceTextToByteCap(maxBytes: number): void {
   if (!db || !Number.isFinite(maxBytes) || maxBytes < 0) return
+  // Keep a single source-text budget while Git is unavailable. Lengths and
+  // timestamps suffice; never read the source BLOBs to enforce this limit.
   const stats = readBlobStats(
-    `SELECT COUNT(*) AS count,
-            COALESCE(SUM(length(generated_lines_blob)), 0) AS bytes
-       FROM gen_events
-      WHERE generated_lines_blob IS NOT NULL`
+    `SELECT (SELECT COALESCE(SUM(length(generated_lines_blob)), 0) FROM gen_events)
+          + (SELECT bytes FROM pending_gen_source_budget WHERE id = 1) AS bytes`
   )
-  if (!stats) return
-  if (stats.bytes <= maxBytes) return
+  if (!stats || stats.bytes <= maxBytes) return
+  const sources = `SELECT event_id AS id, created_at, length(generated_lines_blob) AS bytes, 0 AS deferred
+                     FROM gen_events WHERE generated_lines_blob IS NOT NULL
+                   UNION ALL
+                   SELECT id, created_at, length(generated_lines_blob) AS bytes, 1 AS deferred
+                     FROM pending_gen_repos WHERE generated_lines_blob IS NOT NULL`
   let stmt: ReturnType<SqlJsDatabase["prepare"]> | null = null
   try {
-    stmt = db.prepare(
-      `SELECT length(generated_lines_blob) AS bytes
-         FROM gen_events
-        WHERE generated_lines_blob IS NOT NULL
-        ORDER BY created_at ASC, event_id ASC`
-    )
-    const sizes: number[] = []
-    let totalBytes = 0
-    while (stmt.step()) {
-      const row = stmt.getAsObject() as unknown as { bytes: number }
-      const bytes = Number(row.bytes) || 0
-      sizes.push(bytes)
-      totalBytes += bytes
+    stmt = db.prepare(`SELECT bytes, deferred FROM (${sources}) ORDER BY created_at, id`)
+    let total = stats.bytes
+    let confirmedCount = 0
+    let deferredCount = 0
+    while (total > maxBytes && stmt.step()) {
+      const [bytes, deferred] = stmt.get()
+      total -= Number(bytes)
+      if (deferred) deferredCount++
+      else confirmedCount++
     }
-    if (totalBytes <= maxBytes) return
-
-    let trimCount = 0
-    while (trimCount < sizes.length && totalBytes > maxBytes) {
-      totalBytes -= sizes[trimCount]
-      trimCount++
-    }
-    if (trimCount === 0) return
-    db.run(
-      `UPDATE gen_events
-          SET generated_lines_blob = NULL
-        WHERE event_id IN (
-          SELECT event_id
-            FROM gen_events
-           WHERE generated_lines_blob IS NOT NULL
-           ORDER BY created_at ASC, event_id ASC
-           LIMIT ?
-        )`,
-      [trimCount]
-    )
+    stmt.free()
+    stmt = null
+    if (confirmedCount)
+      db.run(
+        `UPDATE gen_events SET generated_lines_blob = NULL WHERE event_id IN
+          (SELECT event_id FROM gen_events WHERE generated_lines_blob IS NOT NULL
+            ORDER BY created_at, event_id LIMIT ?)`,
+        [confirmedCount]
+      )
+    if (deferredCount)
+      db.run(
+        `UPDATE pending_gen_repos SET generated_lines_blob = NULL WHERE id IN
+          (SELECT id FROM pending_gen_repos WHERE generated_lines_blob IS NOT NULL
+            ORDER BY created_at, id LIMIT ?)`,
+        [deferredCount]
+      )
     scheduleSave()
   } catch (e) {
     console.warn("[AdoptionIndex] trimGeneratedSourceTextToByteCap failed:", e)

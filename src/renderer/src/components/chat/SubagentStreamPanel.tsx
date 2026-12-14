@@ -1,6 +1,8 @@
 import { SubagentSessionExportButton } from "./SubagentSessionExportButton"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowLeft, Sparkles } from "lucide-react"
+import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
+import { useAgentStreamPresentation } from "./useAgentStreamPresentation"
 import { MessageBubble } from "./MessageBubble"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
@@ -8,21 +10,22 @@ import { useThreadStateSelector, useThreadStream } from "@/lib/thread-context"
 import { useAppStore } from "@/lib/store"
 import { buildMessageBubbleTimingMeta } from "@/lib/message-bubble-timing"
 import {
-  buildVisibleMessageLayout,
   messageRendersNothing,
   messageVisibleReasoningLength
 } from "@/lib/message-display-visibility"
-import { buildToolResultAssociations } from "@/lib/worker-tool-result-key"
 import {
   applySubagentTranscriptStartTime,
   getSubagentTranscriptsFromThreadValues,
   mergeSubagentTranscriptPages,
-  reconcileTranscriptToolCallsWithResults,
   SUBAGENT_TRANSCRIPTS_THREAD_VALUE_KEY
 } from "@/lib/subagent-transcripts"
-import { createSubagentPanelTranscriptProjector } from "@/lib/subagent-panel-transcript"
+import {
+  createSubagentPanelTranscriptProjector,
+  createSubagentWindowReconciler
+} from "@/lib/subagent-panel-transcript"
 import {
   buildStreamPanelMessageWindow,
+  extendWindowForToolResults,
   shiftStreamPanelMessageWindowEnd
 } from "@/lib/stream-panel-message-window"
 import type { Message } from "@/types"
@@ -48,7 +51,11 @@ function messageContentLength(content: Message["content"] | undefined): number {
   }, 0)
 }
 
-export function SubagentStreamPanel(): React.JSX.Element {
+export function SubagentStreamPanel({
+  showCloseButton = true
+}: {
+  showCloseButton?: boolean
+}): React.JSX.Element {
   const subagentFocusView = useAppStore((state) => state.subagentFocusView)
   const closeSubagentFocusView = useAppStore((state) => state.closeSubagentFocusView)
   const requestOpenRightPanelAgents = useAppStore((state) => state.requestOpenRightPanelAgents)
@@ -170,18 +177,34 @@ export function SubagentStreamPanel(): React.JSX.Element {
     }
     return Math.max(0, (hydratedTranscript.nextBefore ?? 0) - pinnedPromptCount)
   }, [focusedSubagentKey, hydratedTranscript, transcriptProjection.structureVersion])
+  const compact = useCompactToolDisplay()
+  // A token for the detached last assistant cannot change an earlier call's receipt.
+  // A persisted overlay can put the live row inside the window, so check its identity.
+  const liveTail = baselineMessages.at(-1)
+  const detachedAssistantTail = messageWindowEnd !== null && messageWindowEnd < fullMessages.length &&
+    liveTail?.role === "assistant" && liveTail.id === fullMessages.at(-1)?.id
+  const windowContentVersion = compact && detachedAssistantTail ? 0 : transcriptProjection.contentVersion
   const messageWindow = useMemo(
     () => buildStreamPanelMessageWindow(fullMessages, messageWindowEnd),
-    [fullMessages, messageWindowEnd, transcriptProjection.contentVersion]
+    [fullMessages, messageWindowEnd, transcriptProjection.structureVersion, windowContentVersion]
   )
   const isTailWindow = messageWindow.end >= fullMessages.length
-  const messages = useMemo(() => {
-    const reconciled = reconcileTranscriptToolCallsWithResults(messageWindow.messages)
-    return applySubagentTranscriptStartTime(
-      reconciled,
-      currentSubagent?.startedAt ?? subagentFocusView?.startedAt
-    )
-  }, [currentSubagent?.startedAt, messageWindow.messages, subagentFocusView?.startedAt])
+  const resultWindow = useMemo(
+    () => compact ? extendWindowForToolResults(fullMessages, messageWindow) : messageWindow,
+    [compact, fullMessages, messageWindow]
+  )
+  const [reconcileWindow] = useState(createSubagentWindowReconciler)
+  const resultMessages = useMemo(() => reconcileWindow(resultWindow.messages), [reconcileWindow, resultWindow])
+  const reconciledMessages = useMemo(
+    () => resultWindow === messageWindow ? resultMessages
+      : resultMessages.slice(messageWindow.start - resultWindow.start, messageWindow.end - resultWindow.start),
+    [messageWindow, resultMessages, resultWindow]
+  )
+  const startedAt = currentSubagent?.startedAt ?? subagentFocusView?.startedAt
+  const messages = useMemo(
+    () => applySubagentTranscriptStartTime(reconciledMessages, startedAt),
+    [reconciledMessages, startedAt]
+  )
   const loadEarlier = useCallback(async (): Promise<void> => {
     if (
       loadingEarlier ||
@@ -233,13 +256,7 @@ export function SubagentStreamPanel(): React.JSX.Element {
     } finally {
       setLoadingEarlier(false)
     }
-  }, [
-    focusedSubagentId,
-    focusedSubagentKey,
-    focusedThreadId,
-    hydratedTranscript,
-    loadingEarlier
-  ])
+  }, [focusedSubagentId, focusedSubagentKey, focusedThreadId, hydratedTranscript, loadingEarlier])
   const exportDeferredField = useCallback(
     async (
       deferred: {
@@ -273,7 +290,12 @@ export function SubagentStreamPanel(): React.JSX.Element {
     },
     [focusedSubagentId, focusedThreadId]
   )
-  const toolResults = useMemo(() => buildToolResultAssociations(messages), [messages])
+  const workspacePath = useThreadStateSelector(focusedParentThreadId, state => state.workspacePath)
+  const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
+    compact, messages: reconciledMessages, threadId: focusedThreadId, scope: focusedSubagentKey, workspacePath, isRunning, isTailWindow,
+    transcriptFilePreview: "tool", useRecordedDuration: hiddenMessageCount === 0, nextMessageRole: fullMessages[messageWindow.end]?.role,
+    toolResultMessages: resultWindow === messageWindow ? undefined : resultMessages
+  })
   const { assistantDurationMsById, userSendTimeLabelById } = useMemo(
     () => buildMessageBubbleTimingMeta(messages),
     [messages]
@@ -308,11 +330,6 @@ export function SubagentStreamPanel(): React.JSX.Element {
     }
     return result
   }, [fullMessages.length, messageWindow.end, messages])
-  const visibleMessageLayout = useMemo(
-    () => buildVisibleMessageLayout(messages, (message) => !messageRendersNothing(message)),
-    [messages]
-  )
-
   const getScrollViewport = useCallback((): HTMLDivElement | null => {
     const root = scrollRef.current
     if (!root) return null
@@ -363,13 +380,15 @@ export function SubagentStreamPanel(): React.JSX.Element {
     if (!pendingAnchor) return
     const viewport = getScrollViewport()
     if (!viewport) return
+    const owner = compactProjection?.ownerByMessageId.get(pendingAnchor.messageId)
+    const anchorId = owner === undefined ? pendingAnchor.messageId : messages[owner]?.id
     const target = Array.from(
       viewport.querySelectorAll<HTMLElement>("[data-subagent-stream-message-id]")
-    ).find((row) => row.dataset.subagentStreamMessageId === pendingAnchor.messageId)
+    ).find((row) => row.dataset.subagentStreamMessageId === anchorId)
     pendingWindowAnchorRef.current = null
     if (!target) return
     viewport.scrollTop += target.getBoundingClientRect().top - pendingAnchor.viewportTop
-  }, [getScrollViewport, messageWindow.end, messageWindow.start])
+  }, [compactProjection, getScrollViewport, messageWindow.end, messageWindow.start, messages])
 
   const scrollToBottom = useCallback(() => {
     const scroll = () => {
@@ -471,20 +490,22 @@ export function SubagentStreamPanel(): React.JSX.Element {
     <div className="flex h-full min-w-0 flex-col overflow-hidden bg-grid-subtle">
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/85 px-2.5 backdrop-blur">
         <div className="flex min-w-0 items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            type="button"
-            onClick={() => {
-              requestOpenRightPanelAgents(subagentFocusView.threadId)
-              closeSubagentFocusView()
-            }}
-            className="h-7 w-9 p-0"
-            title="返回"
-            aria-label="返回"
-          >
-            <ArrowLeft className="size-6" strokeWidth={1} />
-          </Button>
+          {showCloseButton ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              onClick={() => {
+                requestOpenRightPanelAgents(subagentFocusView.threadId)
+                closeSubagentFocusView()
+              }}
+              className="h-7 w-9 p-0"
+              title="返回"
+              aria-label="返回"
+            >
+              <ArrowLeft className="size-6" strokeWidth={1} />
+            </Button>
+          ) : null}
           <Sparkles className="size-3.5 shrink-0 text-sky-500" />
           <div className="min-w-0 truncate text-sm font-semibold text-foreground">
             子代理完整记录
@@ -562,7 +583,9 @@ export function SubagentStreamPanel(): React.JSX.Element {
                       })}
                     </div>
                   ))}
-                  {deferredExportStatus && <div className="mt-2 break-all">{deferredExportStatus}</div>}
+                  {deferredExportStatus && (
+                    <div className="mt-2 break-all">{deferredExportStatus}</div>
+                  )}
                 </div>
               )}
             {(messageWindow.start > 0 || messageWindow.end < fullMessages.length) && (
@@ -608,14 +631,15 @@ export function SubagentStreamPanel(): React.JSX.Element {
                 暂无可展示的子代理消息。新的子代理运行过程会实时显示在这里。
               </div>
             )}
-            {messages.map((message, index) => {
-              if (messageRendersNothing(message)) return null
+            {(compactProjection?.visibleMessageIndexes ?? visibleIndexes).map(index => {
+              const message = messages[index]
               const previousMessage = visibleMessageLayout.previousVisibleMessageByIndex[index]
               const isLastMessage = index === visibleMessageLayout.lastVisibleMessageIndex
 
               return (
                 <div key={message.id} data-subagent-stream-message-id={message.id}>
                   <MessageBubble
+                    compact={compactBubbles?.get(index)}
                     message={message}
                     previousMessage={previousMessage}
                     isStreaming={
@@ -627,7 +651,7 @@ export function SubagentStreamPanel(): React.JSX.Element {
                     isLoading={isRunning}
                     hasUserAfterHead={hasUserAfterHeadByIndex[index] ?? false}
                     assistantDurationMs={assistantDurationMsById.get(message.id)}
-                    userSendTimeLabel={userSendTimeLabelById.get(message.id) ?? null}
+                    userSendTimeLabel={compact ? null : userSendTimeLabelById.get(message.id) ?? null}
                   />
                 </div>
               )

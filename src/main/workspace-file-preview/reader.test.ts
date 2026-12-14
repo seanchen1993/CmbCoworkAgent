@@ -1,5 +1,5 @@
 import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
-import { dirname, join, posix } from "node:path"
+import { dirname, join, posix, win32 } from "node:path"
 import { tmpdir } from "node:os"
 import { afterEach, describe, expect, it } from "vitest"
 import AdmZip from "adm-zip"
@@ -10,6 +10,11 @@ import {
   WORKSPACE_FILE_PREVIEW_MAX_TEXT_BYTES,
   WORKSPACE_FILE_PREVIEW_MAX_TEXT_LINES
 } from "../../shared/workspace-file-preview"
+import {
+  canPreviewRecordedWorkspacePath,
+  resolveResourcePreviewPaths,
+  selectResourcePreviewFileSource
+} from "../../renderer/src/lib/resource-preview-paths"
 import { readPreviewTextPage, resolveWorkspacePreviewCandidate } from "./reader"
 
 const tempDirectories: string[] = []
@@ -172,6 +177,22 @@ describe("workspace file preview reader", () => {
     expect(page.resolvedPath).toBe(await realpath(filePath))
   })
 
+  it.skipIf(process.platform === "win32")("opens literal recorded file names through the absolute preview source", async () => {
+    for (const name of ["folder\\report.txt", " report.txt", "report.txt "]) {
+      const filePath = await tempFile(name, name)
+      const root = dirname(filePath)
+      if (name !== name.trimEnd()) await writeFile(join(root, name.trimEnd()), "another file")
+      expect(canPreviewRecordedWorkspacePath(filePath, process.platform)).toBe(true)
+      const resolved = resolveResourcePreviewPaths(filePath, root, process.platform, "absolute")
+      const source = selectResourcePreviewFileSource(resolved, false)
+      expect(source).toEqual({ filePath, workspacePathKind: "absolute" })
+      const page = await readPreviewTextPage(workspaceSource(source.filePath, "absolute"), root, 0, cancellation())
+      expect(page.result.content).toBe(name)
+      expect(page.result.canonicalWorkspacePath).toBe(name)
+    }
+
+  })
+
   it("reads a historical absolute directory alias only when it resolves inside the same workspace", async () => {
     const filePath = await tempFile("report.txt", "original artifact")
     const alias = join(dirname(await tempFile("placeholder.txt", "")), "old-workspace")
@@ -183,7 +204,12 @@ describe("workspace file preview reader", () => {
       cancellation()
     )
     expect(page.result.content).toBe("original artifact")
+    expect(page.result.canonicalWorkspacePath).toBe("report.txt")
+    expect(page.result.canonicalWorkspaceRoot).toBe(await realpath(dirname(filePath)))
     expect(page.resolvedPath).toBe(await realpath(filePath))
+    const external = await readPreviewTextPage(externalSource(filePath), undefined, 0, cancellation())
+    expect(external.result).not.toHaveProperty("canonicalWorkspacePath")
+    expect(external.result).not.toHaveProperty("canonicalWorkspaceRoot")
     const outside = await tempFile("private.txt", "unrelated data")
     await symlink(outside, join(dirname(filePath), "escape.txt"))
     await expect(
@@ -232,6 +258,19 @@ describe("workspace file preview reader", () => {
     expect(page.result.content).toBe("legacy")
   })
 
+  it("reads a workspace file whose basename begins with two dots", async () => {
+    const filePath = await tempFile("..notes.txt", "notes")
+    const page = await readPreviewTextPage(
+      workspaceSource("..notes.txt", "relative"),
+      dirname(filePath),
+      0,
+      cancellation()
+    )
+
+    expect(page.result.content).toBe("notes")
+    expect(page.resolvedPath).toBe(await realpath(filePath))
+  })
+
   it("resolves the POSIX file-tree /src convention relative to the authoritative root", () => {
     expect(
       resolveWorkspacePreviewCandidate("/src/file.ts", "/workspace", "relative", posix)
@@ -254,6 +293,18 @@ describe("workspace file preview reader", () => {
     expect(() =>
       resolveWorkspacePreviewCandidate("/../../etc/passwd", "/workspace", "auto", posix)
     ).toThrow("Access denied: path outside workspace")
+  })
+
+  it("rejects parent traversal and other drives in Windows workspace paths", () => {
+    const root = "C:\\workspace"
+    expect(
+      resolveWorkspacePreviewCandidate("..notes.txt", root, "relative", win32)
+    ).toEqual({ root, candidate: "C:\\workspace\\..notes.txt" })
+    for (const outside of ["..", "..\\notes.txt", "D:\\notes.txt"]) {
+      expect(() =>
+        resolveWorkspacePreviewCandidate(outside, root, "relative", win32)
+      ).toThrow("Access denied: path outside workspace")
+    }
   })
 
   it("does not reinterpret an absolute POSIX tool path as workspace-relative", () => {

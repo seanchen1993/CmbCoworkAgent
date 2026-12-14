@@ -19,6 +19,7 @@ CREATE TABLE devclaw_knowledge_config (
                                         repo_url VARCHAR(2048) NOT NULL COMMENT 'Git地址',
                                         ssh_url VARCHAR(2048) NULL COMMENT 'SSH地址',
                                         git_ref VARCHAR(255) NOT NULL DEFAULT 'main' COMMENT '指定分支',
+                                        knowledge_type TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '0 代码知识库，1 产物归档知识库',
                                         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'GMT+8',
                                         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'GMT+8',
                                         owner_name varchar(64) NOT NULL COMMENT '发布人姓名',

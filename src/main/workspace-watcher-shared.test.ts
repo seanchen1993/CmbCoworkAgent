@@ -377,6 +377,59 @@ describe("shared workspace watcher", () => {
     watcher.stopAllWatching()
   })
 
+  it("never sends a POSIX backslash filename as an incremental update for its slash alias", async () => {
+    const watcher = await import("./services/workspace-watcher")
+    const workspacePath = path.resolve("backslash-watch-workspace")
+    await watcher.startWatching("thread-1", workspacePath)
+
+    watcherMocks.watchers[0].callback("change", "nested\\path.txt")
+    await vi.advanceTimersByTimeAsync(500)
+    expect(watcherMocks.send).toHaveBeenLastCalledWith("workspace:files-changed", {
+      threadIds: ["thread-1"],
+      workspacePath: normalizeWorkspacePathKey(workspacePath),
+      changeType: "file",
+      update: process.platform === "win32"
+        ? {
+            kind: "patch",
+            upserts: [{
+              path: "/nested/path.txt", is_dir: false, size: 42,
+              modified_at: "2026-08-21T00:00:00.000Z"
+            }],
+            deletes: []
+          }
+        : { kind: "rescan" }
+    })
+    watcher.stopAllWatching()
+  })
+
+  it.skipIf(process.platform === "win32")("filters ignored POSIX backslash names before requesting a rescan", async () => {
+    const watcher = await import("./services/workspace-watcher")
+    const workspacePath = path.resolve("backslash-ignored-workspace")
+    watcherMocks.gitignore.content = "*.log\nbuild\\\\cache/\n"
+    await watcher.startWatching("thread-1", workspacePath)
+
+    const emit = watcherMocks.watchers[0].callback
+    emit("change", ".cache/build\\record.log")
+    emit("change", ".git/private\\record.log")
+    emit("change", "node_modules/pkg/bundle\\dev.js")
+    await vi.advanceTimersByTimeAsync(500)
+    expect(watcherMocks.send).not.toHaveBeenCalled()
+
+    emit("change", "visible\\debug.log")
+    emit("change", "build\\cache/artifact.ts")
+    emit("change", "ordinary.ts")
+    await vi.advanceTimersByTimeAsync(500)
+    expect(watcherMocks.stat).toHaveBeenCalledTimes(1)
+    expect(watcherMocks.stat).toHaveBeenCalledWith(path.join(workspacePath, "ordinary.ts"))
+    expect(watcherMocks.send).toHaveBeenLastCalledWith(
+      "workspace:files-changed",
+      expect.objectContaining({
+        update: expect.objectContaining({ kind: "patch", deletes: [] })
+      })
+    )
+    watcher.stopAllWatching()
+  })
+
   it("coalesces Git metadata bursts for all threads sharing the workspace", async () => {
     const watcher = await import("./services/workspace-watcher")
     const workspacePath = path.resolve("git-workspace")

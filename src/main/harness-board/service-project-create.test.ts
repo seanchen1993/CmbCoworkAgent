@@ -1,15 +1,18 @@
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HarnessProjectMetadata } from "../../shared/harness-board-types"
 
 const state = vi.hoisted(() => ({
-  root: `/tmp/harness-project-create-${process.pid}-${Date.now()}`
+  root: `/tmp/harness-project-create-${process.pid}-${Date.now()}`,
+  pluginFields: {} as Record<string, unknown>
 }))
 vi.mock("../storage", () => ({
   getOpenworkDir: () => state.root,
   getUserInfo: () => null,
-  getPlugins: () => [{ id: "plugin", name: "plugin", path: join(state.root, "plugin") }]
+  getPlugins: () => [
+    { id: "plugin", name: "plugin", path: join(state.root, "plugin"), ...state.pluginFields }
+  ]
 }))
 vi.mock("./notifications", () => ({ harnessNotifications: {} }))
 vi.mock("./managed-run-store", () => ({ managedRunStore: {} }))
@@ -19,7 +22,12 @@ vi.mock("./catalog-client", () => ({
     const store = JSON.parse(await readFile(storePath(), "utf8")) as {
       projects: HarnessProjectMetadata[]
     }
-    const plugin = { id: "plugin", name: "plugin", path: join(state.root, "plugin") }
+    const plugin = {
+      id: "plugin",
+      name: "plugin",
+      path: join(state.root, "plugin"),
+      ...state.pluginFields
+    }
     const value = JSON.parse(
       await readFile(join(plugin.path, "board_core", "board_config.json"), "utf8")
     )
@@ -54,13 +62,14 @@ import {
   archiveHarnessProject,
   createHarnessProject,
   deleteHarnessProject,
+  readActiveTaskCommitProjectDirectories,
   getDefaultHarnessProjectDirectoryPreview,
   getHarnessProjectDetails,
   refreshFollowedHarnessProjects,
   updateHarnessProjectMetadata
 } from "./service"
 import { initializeHarnessConfigV2 } from "./config-v2"
-import { onHarnessFeatureCatalogChange } from "./feature-catalog-lifecycle"
+import { onHarnessFeatureCatalogChange, onHarnessProjectInactive } from "./feature-catalog-lifecycle"
 
 const automaticInput = () => ({
   adapterId: "plugin",
@@ -274,11 +283,18 @@ describe("create project in a selected directory", () => {
     const created = await createHarnessProject(input())
     const changed = vi.fn()
     const unsubscribe = onHarnessFeatureCatalogChange(changed)
+    const inactive = vi.fn()
+    const stop = onHarnessProjectInactive(inactive)
     try {
+      expect((await readActiveTaskCommitProjectDirectories()).get(created.projectId)).toBe(resolve(projectPath()))
       await archiveHarnessProject(created.projectId)
+      expect((await readActiveTaskCommitProjectDirectories()).has(created.projectId)).toBe(false)
+      expect(inactive.mock.calls).toEqual([[created.projectId]])
       await expect(deleteHarnessProject("unknown")).rejects.toThrow("not found")
       expect(changed).not.toHaveBeenCalled()
       await deleteHarnessProject(created.projectId)
+      expect((await readActiveTaskCommitProjectDirectories()).has(created.projectId)).toBe(false)
+      expect(inactive.mock.calls).toEqual([[created.projectId], [created.projectId]])
       expect(changed.mock.calls).toEqual([[created.projectId, new Set()]])
       changed.mockClear()
       await refreshFollowedHarnessProjects([created.projectId])
@@ -290,6 +306,7 @@ describe("create project in a selected directory", () => {
       await refreshFollowedHarnessProjects([created.projectId])
       expect(changed).not.toHaveBeenCalled()
     } finally {
+      stop()
       unsubscribe()
     }
   })
@@ -391,6 +408,49 @@ describe("create project in a selected directory", () => {
       expect(logs).toHaveBeenCalledWith(expect.stringContaining("exit 1: spawn python ENOENT"))
       await expect(readFile(storePath())).rejects.toMatchObject({ code: "ENOENT" })
     } finally {
+      logs.mockRestore()
+    }
+  })
+
+  it.each([
+    [
+      {
+        origin: "market",
+        marketplace: { name: "plugin", developerName: "郭滕", developerSapId: "80306415" }
+      },
+      "插件「plugin」执行「create_project」失败，请联系插件开发者 郭滕（80306415）"
+    ],
+    [
+      {
+        origin: "market",
+        marketplace: { name: "plugin", developerName: "郭滕" }
+      },
+      "插件「plugin」执行「create_project」失败，请联系插件开发者 郭滕"
+    ],
+    [
+      {
+        origin: "market",
+        marketplace: { name: "plugin", developerSapId: "80306415" }
+      },
+      "插件「plugin」执行「create_project」失败，请联系插件开发者（80306415）"
+    ],
+    [
+      {
+        origin: "local",
+        author: "本地作者",
+        marketplace: { name: "plugin", developerName: "郭滕", developerSapId: "80306415" }
+      },
+      "插件「plugin」执行「create_project」失败，请联系插件开发者"
+    ]
+  ])("formats developer contact in failure messages for %j", async (pluginFields, expected) => {
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      state.pluginFields = pluginFields
+      await writeFile(join(state.root, "plugin", "init.cjs"), 'console.error("boom"); process.exit(1)')
+
+      await expect(createHarnessProject(input())).rejects.toMatchObject({ message: expected })
+    } finally {
+      state.pluginFields = {}
       logs.mockRestore()
     }
   })

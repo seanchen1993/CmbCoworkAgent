@@ -212,6 +212,25 @@ export class SkillUsageDetector {
     return skillIdentifier
   }
 
+  getSkillNameForReadFilePath(rawPath: string): string {
+    const normalized = normalizePath(rawPath.trim())
+    if (!normalized) return ""
+
+    const localSkillIdentifier = this.resolveLocalSkillIdentifier(normalized)
+    if (localSkillIdentifier) return localSkillIdentifier
+
+    const exactMatch = this.loadedSkillsByDocPath.get(normalized)
+    if (exactMatch) return exactMatch
+
+    for (const [rootDir, skillName] of this.loadedSkillsByRootDir.entries()) {
+      if (normalized === rootDir || normalized.startsWith(`${rootDir}/`)) {
+        return skillName
+      }
+    }
+
+    return this.resolveDirectPluginSkillIdentifier(normalized) ?? ""
+  }
+
   private markSkillUsed(skillIdentifier: string): void {
     this.usedSkillNames.add(skillIdentifier)
     if (this.evolvedSkillIdentifiers.has(skillIdentifier)) {
@@ -269,32 +288,11 @@ export class SkillUsageDetector {
    * events in the same turn carry the skill attribution).
    */
   onReadFilePath(rawPath: string): boolean {
-    const normalized = normalizePath(rawPath.trim())
-    if (!normalized) return false
-
     const priorSize = this.usedSkillNames.size
+    const skillName = this.getSkillNameForReadFilePath(rawPath)
+    if (!skillName) return false
 
-    const localSkillIdentifier = this.resolveLocalSkillIdentifier(normalized)
-    if (localSkillIdentifier) {
-      this.markSkillUsed(localSkillIdentifier)
-      return this.usedSkillNames.size > priorSize
-    }
-
-    const exactMatch = this.loadedSkillsByDocPath.get(normalized)
-    if (exactMatch) {
-      this.markSkillUsed(exactMatch)
-      return this.usedSkillNames.size > priorSize
-    }
-
-    for (const [rootDir, skillName] of this.loadedSkillsByRootDir.entries()) {
-      if (normalized === rootDir || normalized.startsWith(`${rootDir}/`)) {
-        this.markSkillUsed(skillName)
-      }
-    }
-    if (this.usedSkillNames.size > priorSize) return true
-
-    const directPluginSkill = this.resolveDirectPluginSkillIdentifier(normalized)
-    if (directPluginSkill) this.markSkillUsed(directPluginSkill)
+    this.markSkillUsed(skillName)
     return this.usedSkillNames.size > priorSize
   }
 

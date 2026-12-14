@@ -132,6 +132,9 @@ export interface WorkspaceFilePreviewTextResult {
   contentBytes: number
   size: number
   modified_at: string
+  /** Canonical file path relative to the authorized workspace root. */
+  canonicalWorkspacePath?: string
+  canonicalWorkspaceRoot?: string
   offset: number
   nextOffset: number | null
   hasMore: boolean
@@ -150,6 +153,8 @@ export interface WorkspaceFilePreviewMediaResult {
   size: number
   modified_at: string
   mimeType: string
+  canonicalWorkspacePath?: string
+  canonicalWorkspaceRoot?: string
 }
 
 export interface WorkspaceFilePreviewFailure {

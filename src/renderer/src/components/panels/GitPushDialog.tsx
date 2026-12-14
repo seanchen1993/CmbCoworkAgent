@@ -13,8 +13,10 @@ interface GitPushDialogProps {
   loading?: boolean
   branch: string
   pendingCommits?: Array<{ hash: string; message: string; date: string }>
+  container?: HTMLElement | null
   onOpenChange: (open: boolean) => void
-  onSubmit: () => void
+  onCancelPush: () => void
+  onSubmit: (mode?: "terminal") => void
 }
 
 export function GitPushDialog({
@@ -24,7 +26,9 @@ export function GitPushDialog({
   loading = false,
   branch,
   pendingCommits,
+  container,
   onOpenChange,
+  onCancelPush,
   onSubmit
 }: GitPushDialogProps): React.JSX.Element | null {
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -45,7 +49,7 @@ export function GitPushDialog({
     // A workbench approval can arrive while push metadata or the push itself is pending.
     // Its portal must take focus above this native top-layer dialog.
     const syncModal = (): void => {
-      if (getOpenWorkbenchDialog()) {
+      if (getOpenWorkbenchDialog(container)) {
         if (dialog.matches(":popover-open")) {
           dialog.hidePopover()
           restoreBackground?.()
@@ -71,7 +75,7 @@ export function GitPushDialog({
       if (dialog.matches(":popover-open")) dialog.hidePopover()
       restoreBackground?.()
     }
-  }, [open])
+  }, [open, container])
 
   useLayoutEffect(() => {
     if (!open) return
@@ -123,7 +127,11 @@ export function GitPushDialog({
         onMountAutoFocus={(event) => event.preventDefault()}
         onUnmountAutoFocus={(event) => {
           event.preventDefault()
-          if (!dialogRef.current && document.activeElement === document.body && !getOpenWorkbenchDialog()) {
+          if (
+            !dialogRef.current &&
+            document.activeElement === document.body &&
+            !getOpenWorkbenchDialog(container)
+          ) {
             invokerRef.current?.focus({ preventScroll: true })
           }
         }}
@@ -220,7 +228,7 @@ export function GitPushDialog({
                 type="button"
                 className="w-full h-9"
                 disabled={running || submitDisabled || loading || noPushableCommits}
-                onClick={onSubmit}
+                onClick={() => onSubmit()}
               >
                 {running ? (
                   <>
@@ -242,8 +250,20 @@ export function GitPushDialog({
                 className="w-full h-9"
                 onClick={() => onOpenChange(false)}
               >
-                取消
+                {running ? "收起" : "取消"}
               </Button>
+              {running ? (
+                <Button type="button" variant="outline" onClick={onCancelPush}>取消推送</Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={submitDisabled || loading || noPushableCommits}
+                  onClick={() => onSubmit("terminal")}
+                >
+                  在交互终端推送
+                </Button>
+              )}
             </div>
           </div>
           <button
@@ -257,6 +277,6 @@ export function GitPushDialog({
         </div>
       </FocusScope>
     </div>,
-    document.body
+    container ?? document.body
   )
 }

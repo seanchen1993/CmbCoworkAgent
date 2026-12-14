@@ -8,6 +8,7 @@ import { BotGroupAvatar } from "./BotGroupAvatar"
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import {
   Archive,
+  ArrowLeft,
   Brain,
   CircleAlert,
   ChevronRight,
@@ -1795,6 +1796,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       .map((item) => (item.kind === "bot" ? renderBotRow(item.value) : renderGroupRow(item.value)))
   }
   const sidebarCollapsed = clampBotPanelWidth("sidebar", view.sidebarWidth) < 180
+  const returnToWorkbench = () => useAppStore.getState().setMainView("thread")
   const footerActions = [
     <BotWorkspaceMenu
       key="account"
@@ -1817,7 +1819,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         setSelectedId(null)
         setGroupId(null)
       }}
-      onWorkbench={() => useAppStore.getState().setMainView("thread")}
+      onWorkbench={returnToWorkbench}
     />,
     <Tooltip key="apps">
       <TooltipTrigger asChild>
@@ -1892,8 +1894,28 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         >
           <div className="bot-sidebar-safe-area" aria-hidden="true" />
           <div className="bots-sidebar-toolbar">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className="bot-icon-button bot-toolbar-action bot-toolbar-back"
+                  aria-label="返回工作台"
+                  onClick={returnToWorkbench}
+                >
+                  <ArrowLeft size={19} aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent
+                data-bot-popup
+                side="bottom"
+                hideWhenDetached
+                className="bot-control-tooltip rounded-xl"
+              >
+                返回工作台
+              </TooltipContent>
+            </Tooltip>
             <button
-              className="bot-icon-button bot-toolbar-action"
+              className="bot-icon-button bot-toolbar-action bot-toolbar-search"
               aria-label="搜索 Bot"
               onClick={() => {
                 if (view.sidebarWidth < 180) updateView({ sidebarWidth: 264 })

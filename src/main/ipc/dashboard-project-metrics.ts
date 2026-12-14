@@ -1,88 +1,137 @@
-import type {
-  ProjectMetricFilters,
-  ProjectMetricIssueCategoryCount,
-  ProjectMetricListOptions,
-  ProjectMetricProjectItem,
-  ProjectMetricProjectsData,
-  ProjectMetricSummaryData,
-  ProjectMetricSummaryGroup,
-  ProjectMetricTrendData,
-  ProjectMetricTrendDateField,
-  ProjectMetricTrendFilters
+import {
+  PROJECT_METRIC_TEAM,
+  PROJECT_METRIC_DEVELOPMENT_LABELS,
+  matchesProjectMetricGroups,
+  projectMetricGroupKey,
+  type ProjectMetricGroup,
+  type ProjectMetricGroupOptions,
+  type ProjectMetricFilters,
+  type ProjectMetricListOptions,
+  type ProjectMetricDevClawSource,
+  type ProjectMetricProjectItem,
+  type ProjectMetricProjectsData,
+  type ProjectMetricSummaryData,
+  type ProjectMetricTrendData,
+  type ProjectMetricTrendFilters,
+  type ProjectMetricOverviewData,
+  type ProjectMetricMonthlyCode,
+  type ProjectMetricIndicatorExportData,
+  type ProjectMetricCodeOverview,
+  type ProjectMetricPeriodCode
 } from "../../shared/project-metrics"
+import {
+  formatProjectDate,
+  projectCompleteMonths,
+  projectDateMillis,
+  projectMonthlyPeriodLabel,
+  projectRangeBounds,
+  projectWorkingDays,
+  PROJECT_CALENDAR_NOTE
+} from "../../shared/project-metric-calendar"
+import { fetchTestProjectIds } from "./project-mode-test-projects"
+import { assertProjectModeResultComplete } from "./project-mode-query-scope"
+import { DASHBOARD_UNCLASSIFIED_ORG, readOrgText } from "./dashboard-org-fields"
+import { projectMetricGroupFilter, validateProjectMetricGroups } from "./project-metric-group-scope"
+import {
+  advancedProjectReason,
+  projectCandidateReason,
+  projectMetricSampleReasons,
+  PROJECT_METRIC_SAMPLE_KEYS
+} from "../../shared/project-metric-samples"
+import { projectInPeriod, projectMetricGroups } from "./dashboard-project-metric-calculations"
+import {
+  PROJECT_METRIC_BY_KEY,
+  readProjectMetricPercentileSample
+} from "../../shared/project-metric-indicators"
+import {
+  PROJECT_METRIC_MOCK_ROOMS,
+  PROJECT_METRIC_MOCK_PROJECTS,
+  PROJECT_METRIC_MOCK_FEATURES,
+  PROJECT_METRIC_MOCK_TELEMETRY,
+  PROJECT_METRIC_MOCK_CODE,
+  projectMetricMockMonthlyRecords
+} from "./project-metric-mock-data"
+import {
+  chunkProjectMetricChatRoots,
+  fetchProjectMetricChatBindings,
+  projectMetricChatRootFilter,
+  projectMetricChatRootKey,
+  projectMetricChatRootSources,
+  type ProjectMetricChatBinding
+} from "./project-metric-chat-bindings"
+import {
+  SharedDashboardCache,
+  peekCachedProjectMetricFacts,
+  readCachedProjectMetricFacts
+} from "./project-metric-fact-cache"
+import { DEFAULT_FEATURE_IMPL_INDEX } from "../../shared/feature-delivery"
 
-type EsQuery = (
+type RecordValue = Record<string, unknown>
+type Query = (
   index: string,
-  body: Record<string, unknown>,
+  body: RecordValue,
   options?: { timeoutMs?: number }
 ) => Promise<unknown>
-
-interface ProjectMetricDependencies {
-  query: EsQuery
+export interface ProjectMetricDependencies {
+  query: Query
   eventIndex: string
   traceIndex: string
   factIndex: string
-  /** null 表示管理员不限室；空数组表示当前用户无可访问室。 */
+  featureIndex?: string
+  monthlyIndex?: string
+  /** null 表示管理员不限室；空数组表示无可访问室。 */
   allowedRoomNames: string[] | null
+  validateFactFields?: () => Promise<void>
+  factGroupField?: () => Promise<string>
+  codeEvidence?: (
+    range: ProjectMetricFilters["range"],
+    harnessIds: string[],
+    rooms: string[] | null,
+    groups?: ProjectMetricGroup[],
+    chatBindings?: ProjectMetricChatBinding[]
+  ) => Promise<ProjectMetricPeriodCode[]>
+  codeStats?: (
+    range: ProjectMetricFilters["range"],
+    rooms: string[] | null,
+    harnessIds: string[],
+    groups?: ProjectMetricGroup[],
+    chatBindings?: ProjectMetricChatBinding[]
+  ) => Promise<ProjectMetricCodeOverview>
 }
-
-interface LeanSnapshotProject {
+interface SnapshotProject {
   harnessProjectId: string
   prjCode: string
   adapterName: string
 }
-
-interface LeanSnapshotState {
-  projects: LeanSnapshotProject[]
-  harnessProjectIdsByPrjCode: Map<string, string[]>
-  pluginsByPrjCode: Map<string, string[]>
-  prjCodes: string[]
+interface Snapshot {
+  projects: SnapshotProject[]
+  byCode: Map<string, SnapshotProject[]>
   pluginOptions: string[]
-  truncated: boolean
+  chatByCode: Map<string, ProjectMetricChatBinding[]>
+  chatBindings: ProjectMetricChatBinding[]
 }
-
-interface FactProject {
-  prjCode: string
-  prjName: string
-  phaseStatus: string
-  roomName: string
-  groupName: string
-  bugNum: number | null
-  kenanIssueCount: number | null
-  kenanIssueCategories: ProjectMetricIssueCategoryCount[]
-  notAdjustFuns: number | null
-  createDate: string | null
-  firstStStartDate: string | null
-  firstStEndDate: string | null
-  firstUatStartDate: string | null
-  firstOnlineDate: string | null
-  approvedDate: string | null
+interface Hit {
+  _source?: RecordValue
+  sort?: unknown[]
 }
-
-interface FactSummaryGroups {
-  devclaw: ProjectMetricSummaryGroup
-  nonDevclaw: ProjectMetricSummaryGroup
+interface Response {
+  hits?: { hits?: Hit[]; total?: number | { value: number; relation?: string } }
+  aggregations?: RecordValue
 }
-
-interface EsHit {
-  _source?: Record<string, unknown>
-}
-
-interface EsResponse {
-  hits?: {
-    total?: number | { value?: number }
-    hits?: EsHit[]
-  }
-  aggregations?: Record<string, unknown>
-}
-
-const HARNESS_PROJECT_SNAPSHOT_EVENT = "harness.project.snapshot"
-const PROJECT_METRIC_JOIN_KEY_LIMIT = 10_000
+export const FEATURE_IMPL_SORT_FIELDS = ["featureCode", "featureDevGroupCode", "prjCode"]
+const PAGE_SIZE = 500
+const TERMS_BATCH_SIZE = 1000
 const SNAPSHOT_CACHE_TTL_MS = 5 * 60 * 1000
-const DAY_MS = 86_400_000
-const FACT_SOURCE_INCLUDES = [
+const snapshotCache = new WeakMap<Query, SharedDashboardCache<SnapshotProject[]>>()
+// In-flight deduplication only (ttlMs = 0): concurrent panels share one query while
+// sequential requests still observe newly added/removed test project flags.
+const testProjectInflight = new WeakMap<Query, SharedDashboardCache<string[]>>()
+const telemetryCache = new WeakMap<Query, SharedDashboardCache<Map<string, CumulativeTelemetry>>>()
+const FACT_FIELDS = [
+  "pm",
   "prjCode",
   "prjName",
+  "teamName",
   "phaseStatus",
   "roomName",
   "groupName",
@@ -95,1312 +144,1684 @@ const FACT_SOURCE_INCLUDES = [
   "firstStEndDate",
   "firstUatStartDate",
   "firstOnlineDate",
-  "approvedDate"
+  "approvedDate",
+  "featureCodes",
+  "devWorkHours",
+  "syncBatchNo",
+  "syncedAt"
 ]
-
-let snapshotCache: { expiresAt: number; value: LeanSnapshotState } | null = null
-
-async function queryProjectMetricEs(
-  deps: ProjectMetricDependencies,
-  queryName: string,
-  index: string,
-  body: Record<string, unknown>
-): Promise<unknown> {
-  console.log(
-    `[Dashboard][ProjectMetrics][ES] ${queryName}\nindex: ${index}\ndsl: ${JSON.stringify(body, null, 2)}`
-  )
-  return deps.query(index, body)
+function record(value: unknown): RecordValue {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as RecordValue) : {}
 }
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
-}
-
-function asString(value: unknown): string {
+function string(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
 }
-
-function asNullableString(value: unknown): string | null {
-  const normalized = asString(value)
-  return normalized || null
-}
-
-function asNumber(value: unknown, fallback = 0): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value)
-    if (Number.isFinite(parsed)) return parsed
-  }
-  return fallback
-}
-
-function asNullableNumber(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null
-  const parsed = asNumber(value, Number.NaN)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-function getTotalHits(raw: EsResponse, fallback: number): number {
-  const total = raw.hits?.total
-  if (typeof total === "number") return total
-  return asNumber(asRecord(total).value, fallback)
-}
-
-function uniqueSorted(values: string[]): string[] {
-  return Array.from(new Set(values.filter(Boolean))).sort((left, right) =>
-    left.localeCompare(right, "zh-CN")
+function number(value: unknown): number | null {
+  if (
+    value === null ||
+    value === undefined ||
+    (typeof value === "string" && !value.trim()) ||
+    typeof value === "boolean"
   )
+    return null
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : null
 }
-
-function matchNoneOrTerms(field: string, values: string[]): Record<string, unknown> {
-  return values.length > 0 ? { terms: { [field]: values } } : { match_none: {} }
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? [...new Set(value.map(string).filter(Boolean))].sort() : []
 }
-
-function notTerms(field: string, values: string[]): Record<string, unknown> {
-  return values.length > 0
-    ? { bool: { must_not: [{ terms: { [field]: values } }] } }
-    : { match_all: {} }
+function chunks<T>(values: T[]): T[][] {
+  const result: T[][] = []
+  for (let i = 0; i < values.length; i += TERMS_BATCH_SIZE)
+    result.push(values.slice(i, i + TERMS_BATCH_SIZE))
+  return result
 }
-
-function shanghaiDateParts(value: string): { year: number; month: number; day: number } {
-  const date = new Date(value)
-  if (!Number.isFinite(date.getTime())) throw new Error("项目度量日期范围无效")
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).formatToParts(date)
-  const read = (type: Intl.DateTimeFormatPartTypes): number =>
-    Number(parts.find((part) => part.type === type)?.value ?? 0)
-  return { year: read("year"), month: read("month"), day: read("day") }
+function terms(field: string, values: string[]): RecordValue {
+  return values.length
+    ? {
+        bool: {
+          should: chunks(values).map((batch) => ({ terms: { [field]: batch } })),
+          minimum_should_match: 1
+        }
+      }
+    : { match_none: {} }
 }
-
-function formatShanghaiBoundary(parts: { year: number; month: number; day: number }): string {
-  return `${String(parts.year).padStart(4, "0")}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")} 00:00:00`
+function failure(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason)
 }
-
-function nextShanghaiDay(parts: { year: number; month: number; day: number }): {
-  year: number
-  month: number
-  day: number
-} {
-  const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1))
-  return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() }
+async function query(
+  deps: Pick<ProjectMetricDependencies, "query">,
+  name: string,
+  index: string,
+  body: RecordValue
+): Promise<Response> {
+  console.log(
+    `[Dashboard][ProjectMetrics][ES] ${name}\nindex: ${index}\ndsl: ${JSON.stringify(body)}`
+  )
+  const raw = (await deps.query(index, body)) as Response
+  assertProjectModeResultComplete(raw)
+  return raw
 }
-
-function projectDateRange(range: ProjectMetricFilters["range"]): {
-  gte: string
-  lt: string
-} {
-  return {
-    gte: formatShanghaiBoundary(shanghaiDateParts(range.from)),
-    lt: formatShanghaiBoundary(nextShanghaiDay(shanghaiDateParts(range.to)))
-  }
-}
-
-function effectiveRoomNames(
-  requestedRoomNames: string[],
-  allowedRoomNames: string[] | null
-): string[] | null {
-  if (allowedRoomNames === null) return requestedRoomNames.length > 0 ? requestedRoomNames : null
-  const allowed = uniqueSorted(allowedRoomNames)
-  if (requestedRoomNames.length === 0) return allowed
-  const allowedSet = new Set(allowed)
-  return requestedRoomNames.filter((roomName) => allowedSet.has(roomName))
-}
-
-function buildFactBaseFilters(
-  filters: ProjectMetricFilters,
-  allowedRoomNames: string[] | null,
-  dateField: ProjectMetricTrendDateField = "createDate"
-): Record<string, unknown>[] {
-  const result: Record<string, unknown>[] = [
-    { range: { [dateField]: projectDateRange(filters.range) } }
-  ]
-  const rooms = effectiveRoomNames(uniqueSorted(filters.upperOrgLv1 ?? []), allowedRoomNames)
-  const groups = uniqueSorted(filters.groupNames ?? [])
-  const phases = uniqueSorted(filters.phaseStatuses ?? [])
-  if (rooms !== null) result.push(matchNoneOrTerms("roomName", rooms))
-  if (groups.length > 0) result.push({ terms: { groupName: groups } })
-  if (phases.length > 0) result.push({ terms: { phaseStatus: phases } })
-
-  const minimum = filters.functionPointMin
-  const maximum = filters.functionPointMax
-  if (minimum !== null && minimum !== undefined) {
-    result.push({ range: { notAdjustFuns: { gte: minimum } } })
-  }
-  if (maximum !== null && maximum !== undefined) {
-    result.push({ range: { notAdjustFuns: { lte: maximum } } })
+/** 项目编号是事实文档的唯一业务主键；完整分页，不受 ES from/size 窗口限制。 */
+export async function facts(
+  deps: Pick<ProjectMetricDependencies, "query" | "factIndex">,
+  filters: RecordValue[],
+  fields = FACT_FIELDS,
+  index = deps.factIndex,
+  key: string | string[] = "prjCode"
+): Promise<RecordValue[]> {
+  const result: RecordValue[] = []
+  let after: unknown[] | undefined
+  const cursors = new Set<string>()
+  let total: number | undefined
+  for (;;) {
+    const raw = await query(deps, "事实完整分页", index, {
+      size: PAGE_SIZE,
+      track_total_hits: true,
+      query: { bool: { filter: filters } },
+      sort: (Array.isArray(key) ? key : [key]).map((field) => ({ [field]: "asc" })),
+      _source: { includes: fields },
+      ...(after ? { search_after: after } : {})
+    })
+    const page = raw.hits?.hits
+    if (!Array.isArray(page)) throw new Error("项目事实未完整返回，请重试")
+    const count = raw.hits?.total
+    const countValue = typeof count === "number" ? count : count?.value
+    if (
+      countValue === undefined ||
+      !Number.isSafeInteger(countValue) ||
+      countValue < 0 ||
+      (typeof count === "object" && count.relation === "gte")
+    )
+      throw new Error("项目事实缺少精确总数，请重试")
+    if (total !== undefined && total !== countValue)
+      throw new Error("项目事实正在同步，分页总数发生变化，请稍后重试")
+    total = countValue
+    for (const hit of page) result.push(record(hit._source))
+    if (total !== undefined && result.length === total) break
+    if (page.length < PAGE_SIZE) {
+      if (total !== undefined && result.length !== total)
+        throw new Error("项目事实分页不完整，请重试")
+      break
+    }
+    const last = page[page.length - 1]
+    after = last.sort
+    if (!after?.length) throw new Error("项目事实分页缺少游标，请重试")
+    const cursor = JSON.stringify(after)
+    if (cursors.has(cursor)) throw new Error("项目事实分页游标重复，请重试")
+    cursors.add(cursor)
   }
   return result
 }
 
-export async function fetchProjectMetricGroupOptions(
-  filters: Pick<ProjectMetricFilters, "range" | "upperOrgLv1">,
-  deps: ProjectMetricDependencies
-): Promise<string[]> {
-  if (!filters.upperOrgLv1?.length) return []
-  const raw = (await queryProjectMetricEs(deps, "项目组可选项", deps.factIndex, {
-    size: 0,
-    query: {
-      bool: {
-        filter: buildFactBaseFilters(
-          { range: filters.range, upperOrgLv1: filters.upperOrgLv1 },
-          deps.allowedRoomNames
-        )
-      }
-    },
-    aggs: { groups: { terms: { field: "groupName", size: 1000 } } }
-  })) as EsResponse
-  const aggregation = nestedRecord(asRecord(raw.aggregations), "groups")
-  if (asNumber(aggregation.sum_other_doc_count) > 0) {
-    throw new Error("项目组数量超过筛选上限，组列表不完整")
-  }
-  const buckets = Array.isArray(aggregation.buckets) ? aggregation.buckets : []
-  return uniqueSorted(buckets.map((bucket) => asString(asRecord(bucket).key)).filter(Boolean))
-}
-
-async function fetchLeanSnapshotState(deps: ProjectMetricDependencies): Promise<LeanSnapshotState> {
-  if (snapshotCache && snapshotCache.expiresAt > Date.now()) return snapshotCache.value
-
-  const raw = (await queryProjectMetricEs(deps, "精益项目快照", deps.eventIndex, {
-    size: PROJECT_METRIC_JOIN_KEY_LIMIT,
-    track_total_hits: true,
-    query: {
-      bool: {
-        filter: [
-          { term: { eventName: HARNESS_PROJECT_SNAPSHOT_EVENT } },
-          { term: { "properties.projectFromLean": true } },
-          { exists: { field: "properties.projectCode" } }
-        ]
-      }
-    },
-    sort: [{ "properties.projectId": { order: "asc" } }],
-    _source: {
-      includes: ["properties.projectId", "properties.projectCode", "properties.adapterName"]
-    }
-  })) as EsResponse
-
-  const hits = raw.hits?.hits ?? []
-  const projects = hits
-    .map((hit): LeanSnapshotProject | null => {
-      const properties = asRecord(asRecord(hit._source).properties)
-      const harnessProjectId = asString(properties.projectId)
-      const prjCode = asString(properties.projectCode)
-      if (!harnessProjectId || !prjCode) return null
-      return {
-        harnessProjectId,
-        prjCode,
-        adapterName: asString(properties.adapterName)
-      }
+async function readSnapshotProjects(
+  deps: ProjectMetricDependencies,
+  refreshKey?: number
+): Promise<SnapshotProject[]> {
+  let shared = snapshotCache.get(deps.query)
+  if (!shared) {
+    shared = new SharedDashboardCache<SnapshotProject[]>({
+      maxEntries: 4,
+      maxEntryBytes: 16 * 1024 * 1024,
+      maxTotalBytes: 32 * 1024 * 1024,
+      ttlMs: SNAPSHOT_CACHE_TTL_MS,
+      measureBytes: (rows) => rows.length * 192 + 64
     })
-    .filter((project): project is LeanSnapshotProject => project !== null)
-
-  const harnessProjectIdsByPrjCode = new Map<string, string[]>()
-  const pluginsByPrjCode = new Map<string, string[]>()
-  for (const project of projects) {
-    harnessProjectIdsByPrjCode.set(
-      project.prjCode,
-      uniqueSorted([
-        ...(harnessProjectIdsByPrjCode.get(project.prjCode) ?? []),
-        project.harnessProjectId
-      ])
-    )
-    if (project.adapterName) {
-      pluginsByPrjCode.set(
-        project.prjCode,
-        uniqueSorted([...(pluginsByPrjCode.get(project.prjCode) ?? []), project.adapterName])
-      )
-    }
+    snapshotCache.set(deps.query, shared)
   }
-
-  const value: LeanSnapshotState = {
-    projects,
-    harnessProjectIdsByPrjCode,
-    pluginsByPrjCode,
-    prjCodes: uniqueSorted(projects.map((project) => project.prjCode)),
-    pluginOptions: uniqueSorted(projects.map((project) => project.adapterName)),
-    truncated: getTotalHits(raw, hits.length) > hits.length
-  }
-  snapshotCache = { expiresAt: Date.now() + SNAPSHOT_CACHE_TTL_MS, value }
-  return value
-}
-
-function selectedDevclawPrjCodes(
-  snapshot: LeanSnapshotState,
-  adapterName?: string | null
-): string[] {
-  const normalizedAdapter = asString(adapterName)
-  if (!normalizedAdapter) return snapshot.prjCodes
-  return uniqueSorted(
-    snapshot.projects
-      .filter((project) => project.adapterName === normalizedAdapter)
-      .map((project) => project.prjCode)
-  )
-}
-
-function summaryAggs(): Record<string, unknown> {
-  return {
-    avg_bug_count: { avg: { field: "bugNum" } },
-    bug_sample_count: { value_count: { field: "bugNum" } },
-    sum_kenan_issue_count: { sum: { field: "kenanIssueCount" } },
-    kenan_issue_categories: {
-      nested: { path: "kenanIssueCategoryCount" },
-      aggs: {
-        by_category: {
-          terms: {
-            field: "kenanIssueCategoryCount.category",
-            size: 1000,
-            order: { _key: "asc" }
-          },
-          aggs: { issue_count: { sum: { field: "kenanIssueCategoryCount.count" } } }
-        }
-      }
-    },
-    avg_function_points: { avg: { field: "notAdjustFuns" } },
-    function_point_sample_count: { value_count: { field: "notAdjustFuns" } },
-    defect_density_valid: {
-      filter: {
-        bool: {
-          filter: [{ exists: { field: "bugNum" } }, { range: { notAdjustFuns: { gt: 0 } } }]
-        }
-      },
-      aggs: {
-        sum_bug_count: { sum: { field: "bugNum" } },
-        sum_function_points: { sum: { field: "notAdjustFuns" } }
-      }
-    },
-    test_lead_valid: durationAgg("createDate", "firstStStartDate"),
-    uat_lead_valid: durationAgg("createDate", "firstUatStartDate"),
-    delivery_valid: durationAgg("approvedDate", "firstOnlineDate")
-  }
-}
-
-function durationAgg(startField: string, endField: string): Record<string, unknown> {
-  return {
-    filter: {
-      bool: {
-        filter: [
-          { exists: { field: startField } },
-          { exists: { field: endField } },
-          {
-            script: {
-              script: {
-                lang: "painless",
-                source: `return !doc['${endField}'].value.isBefore(doc['${startField}'].value);`
+  const key = JSON.stringify([deps.eventIndex, refreshKey ?? 0])
+  return shared.read(key, async () => {
+    const snapshotProjects: SnapshotProject[] = []
+    let after: RecordValue | undefined
+    const cursors = new Set<string>()
+    for (;;) {
+      const raw = await query(deps, "精益非测试项目快照", deps.eventIndex, {
+        size: 0,
+        track_total_hits: false,
+        query: {
+          bool: {
+            filter: [
+              { term: { eventName: "harness.project.snapshot" } },
+              { term: { "properties.projectFromLean": true } },
+              { exists: { field: "properties.projectCode" } }
+            ]
+          }
+        },
+        aggs: {
+          projects: {
+            composite: {
+              size: PAGE_SIZE,
+              sources: [{ projectId: { terms: { field: "properties.projectId" } } }],
+              ...(after ? { after } : {})
+            },
+            aggs: {
+              snapshot: {
+                top_hits: {
+                  size: 1,
+                  _source: {
+                    includes: [
+                      "properties.projectId",
+                      "properties.projectCode",
+                      "properties.adapterName"
+                    ]
+                  }
+                }
               }
             }
           }
-        ]
-      }
-    },
-    aggs: {
-      avg_seconds: {
-        avg: {
-          script: {
-            lang: "painless",
-            source: `return ChronoUnit.MILLIS.between(doc['${startField}'].value, doc['${endField}'].value) / 1000.0;`
-          }
         }
+      })
+      const aggregation = record(raw.aggregations?.projects)
+      if (!Array.isArray(aggregation.buckets)) throw new Error("精益项目快照未完整返回，请重试")
+      for (const value of aggregation.buckets) {
+        const bucket = record(value)
+        const hits = record(record(bucket.snapshot).hits).hits
+        if (!Array.isArray(hits) || hits.length !== 1) throw new Error("精益项目快照缺少项目事实")
+        const p = record(record(record(hits[0])._source).properties)
+        const harnessProjectId = string(p.projectId)
+        const prjCode = string(p.projectCode)
+        if (harnessProjectId && prjCode)
+          snapshotProjects.push({ harnessProjectId, prjCode, adapterName: string(p.adapterName) })
       }
+      if (!aggregation.buckets.length || aggregation.buckets.length < PAGE_SIZE || !aggregation.after_key)
+        break
+      after = record(aggregation.after_key)
+      const cursor = JSON.stringify(after)
+      if (!string(after.projectId) || cursors.has(cursor)) throw new Error("精益项目快照分页游标无效")
+      cursors.add(cursor)
     }
+    return snapshotProjects
+  })
+}
+
+async function readExcludedTestProjectIds(deps: ProjectMetricDependencies): Promise<string[]> {
+  let shared = testProjectInflight.get(deps.query)
+  if (!shared) {
+    shared = new SharedDashboardCache<string[]>({ ttlMs: 0 })
+    testProjectInflight.set(deps.query, shared)
+  }
+  return shared.read(deps.eventIndex, () => fetchTestProjectIds(deps.eventIndex, [], deps.query))
+}
+
+/** 不限制周期或当前室，否则跨室关联会误判。分类只返回主进程内部使用。 */
+async function snapshot(deps: ProjectMetricDependencies, refreshKey?: number): Promise<Snapshot> {
+  // 测试标记不缓存结果，仅并发去重；项目及对话绑定在 5 分钟内复用，手动刷新按 refreshKey 立即更新。
+  const [excludedIds, chatBindings, snapshotProjects] = await Promise.all([
+    readExcludedTestProjectIds(deps),
+    fetchProjectMetricChatBindings(deps.query, deps.eventIndex, refreshKey),
+    readSnapshotProjects(deps, refreshKey)
+  ])
+  const excluded = new Set(excludedIds)
+  const projects = snapshotProjects.filter((p) => !excluded.has(p.harnessProjectId))
+  const byCode = new Map<string, SnapshotProject[]>()
+  for (const p of projects) byCode.set(p.prjCode, [...(byCode.get(p.prjCode) ?? []), p])
+  const chatByCode = new Map<string, ProjectMetricChatBinding[]>()
+  for (const binding of chatBindings) {
+    const list = chatByCode.get(binding.prjCode) ?? []
+    list.push(binding)
+    chatByCode.set(binding.prjCode, list)
+  }
+  return {
+    projects,
+    byCode,
+    chatBindings,
+    chatByCode,
+    pluginOptions: strings(projects.map((p) => p.adapterName))
   }
 }
 
-function parseFactProject(hit: EsHit): FactProject | null {
-  const source = asRecord(hit._source)
-  const prjCode = asString(source.prjCode)
-  if (!prjCode) return null
+export async function fetchProjectMetricTelemetryScope(
+  deps: ProjectMetricDependencies,
+  refreshKey?: number
+) {
+  const state = await snapshot(deps, refreshKey)
+  return {
+    harnessIds: strings(state.projects.map((p) => p.harnessProjectId)),
+    chatBindings: state.chatBindings
+  }
+}
+
+function bindingCount(state: Snapshot, code: string): number {
+  return (state.byCode.get(code)?.length ?? 0) + (state.chatByCode.get(code)?.length ?? 0)
+}
+
+function validateFilters(filters: ProjectMetricFilters): void {
+  projectRangeBounds(filters.range)
+  if (
+    filters.dateBasis !== undefined &&
+    !["created", "developmentCompleted"].includes(filters.dateBasis)
+  )
+    throw new Error("项目日期口径无效")
+  for (const [min, max] of [
+    [filters.functionPointMin, filters.functionPointMax],
+    [filters.tokenConsumptionMin, filters.tokenConsumptionMax]
+  ]) {
+    if (
+      [min, max].some(
+        (v) => v != null && (typeof v !== "number" || !Number.isFinite(v) || v < 0)
+      ) ||
+      (min != null && max != null && min > max)
+    )
+      throw new Error("项目数值筛选区间无效")
+  }
+  if (
+    filters.upperOrgLv1 !== undefined &&
+    (!Array.isArray(filters.upperOrgLv1) || filters.upperOrgLv1.some((v) => typeof v !== "string"))
+  )
+    throw new Error("室筛选无效")
+  validateProjectMetricGroups(filters.selectedGroups)
+}
+function roomsFor(filters: ProjectMetricFilters, deps: ProjectMetricDependencies): string[] | null {
+  const requested = strings(filters.upperOrgLv1)
+  if (deps.allowedRoomNames === null) return requested.length ? requested : null
+  const allowed = new Set(deps.allowedRoomNames)
+  return requested.length ? requested.filter((room) => allowed.has(room)) : [...allowed]
+}
+const PROJECT_RETENTION_FILTER = { range: { createDate: { gte: "2026-06-01 00:00:00" } } }
+
+function organizationFilters(rooms: string[] | null): RecordValue[] {
+  return [
+    { term: { teamName: PROJECT_METRIC_TEAM } },
+    PROJECT_RETENTION_FILTER,
+    ...(rooms === null ? [] : [terms("roomName", rooms)])
+  ]
+}
+async function projectScopeFilters(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies
+): Promise<RecordValue[]> {
+  const clauses = organizationFilters(roomsFor(filters, deps))
+  if (filters.selectedGroups?.length) {
+    const field = (await deps.factGroupField?.()) ?? "groupName"
+    const groups = projectMetricGroupFilter(filters.selectedGroups, "roomName", field)
+    if (groups) clauses.push(groups)
+  }
+  return clauses
+}
+
+function periodFilter(filters: ProjectMetricFilters, online = false): RecordValue {
+  const range = projectRangeBounds(filters.range)
+  if (online) return { range: { firstOnlineDate: range } }
+  if (filters.dateBasis === "created") return { range: { createDate: range } }
+  return {
+    bool: {
+      should: [
+        { range: { firstStStartDate: range } },
+        {
+          bool: {
+            must_not: [{ exists: { field: "firstStStartDate" } }],
+            filter: [{ range: { firstUatStartDate: range } }]
+          }
+        }
+      ],
+      minimum_should_match: 1
+    }
+  }
+}
+async function scopedProjectFacts(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies,
+  includeOnline = false
+): Promise<RecordValue[]> {
+  const scope = await projectScopeFilters(filters, deps)
+  const period = periodFilter(filters)
+  const onlineClause = {
+    bool: { should: [period, periodFilter(filters, true)], minimum_should_match: 1 }
+  }
+  const cacheKey = (clauses: RecordValue[]) =>
+    JSON.stringify([deps.factIndex, deps.allowedRoomNames, clauses, filters.factRefreshKey ?? 0])
+  if (!includeOnline) {
+    const superset = peekCachedProjectMetricFacts(deps.query, cacheKey([...scope, onlineClause]))
+    if (superset) {
+      return superset.filter((row) =>
+        projectInPeriod(
+          filters.dateBasis === "created"
+            ? string(row.createDate) || null
+            : string(row.firstStStartDate) || string(row.firstUatStartDate) || null,
+          filters.range
+        )
+      )
+    }
+  }
+  const clauses = [...scope, includeOnline ? onlineClause : period]
+  const key = cacheKey(clauses)
+  return readCachedProjectMetricFacts(deps.query, key, async () => {
+    const rows = await facts(deps, clauses)
+    const codes = rows.map((row) => string(row.prjCode))
+    if (codes.some((code) => !code) || new Set(codes).size !== rows.length)
+      throw new Error("项目事实编号缺失或重复")
+    return rows
+  })
+}
+
+function inAdvancedScope(item: ProjectMetricProjectItem, filters: ProjectMetricFilters): boolean {
+  return advancedProjectReason(item, filters) === null
+}
+
+function parseFact(source: RecordValue, state: Snapshot): ProjectMetricProjectItem {
+  const prjCode = string(source.prjCode)
+  const harness = state.byCode.get(prjCode)
+  const devclawSources: ProjectMetricDevClawSource[] = []
+  if (harness?.length) devclawSources.push("devclaw_project")
+  if (state.chatByCode.get(prjCode)?.length) devclawSources.push("devclaw_chat")
+  const smart = devclawSources.length > 0
+  const date = (key: string): string | null => string(source[key]) || null
+  const approvedDate = date("approvedDate")
+  const createDate = date("createDate")
+  const st = date("firstStStartDate")
+  const uat = date("firstUatStartDate")
+  const fp = number(source.notAdjustFuns)
+  const bug = number(source.bugNum)
+  const featureCodes = strings(source.featureCodes)
   return {
     prjCode,
-    prjName: asString(source.prjName),
-    phaseStatus: asString(source.phaseStatus),
-    roomName: asString(source.roomName),
-    groupName: asString(source.groupName),
-    bugNum: asNullableNumber(source.bugNum),
-    kenanIssueCount: asNullableNumber(source.kenanIssueCount),
+    pm: string(source.pm) || null,
+    prjName: string(source.prjName),
+    teamName: string(source.teamName),
+    roomName: string(source.roomName),
+    groupName:
+      typeof source.groupName === "string" && readOrgText(source.groupName) ? source.groupName : "",
+    phaseStatus: string(source.phaseStatus),
+    developmentMode: smart ? "devclaw" : "non_devclaw",
+    devclawSources,
+    plugins: strings(harness?.map((p) => p.adapterName)),
+    bugNum: bug,
+    notAdjustFuns: fp,
+    kenanIssueCount: number(source.kenanIssueCount),
     kenanIssueCategories: (Array.isArray(source.kenanIssueCategoryCount)
       ? source.kenanIssueCategoryCount
       : []
     )
-      .map((item) => {
-        const category = asRecord(item)
-        return { category: asString(category.category), count: asNumber(category.count) }
+      .map((v) => {
+        const c = record(v)
+        return { category: string(c.category), count: number(c.count) ?? 0 }
       })
-      .filter((item) => item.category && item.count > 0),
-    notAdjustFuns: asNullableNumber(source.notAdjustFuns),
-    createDate: asNullableString(source.createDate),
-    firstStStartDate: asNullableString(source.firstStStartDate),
-    firstStEndDate: asNullableString(source.firstStEndDate),
-    firstUatStartDate: asNullableString(source.firstUatStartDate),
-    firstOnlineDate: asNullableString(source.firstOnlineDate),
-    approvedDate: asNullableString(source.approvedDate)
+      .filter((c) => c.category && c.count > 0),
+    syncBatchNo: date("syncBatchNo"),
+    syncedAt: date("syncedAt"),
+    devWorkHours: number(source.devWorkHours),
+    featureCodes,
+    features: featureCodes.map((featureCode) => ({ featureCode, featureName: null })),
+    createDate,
+    approvedDate,
+    firstStStartDate: st,
+    firstStEndDate: date("firstStEndDate"),
+    firstUatStartDate: uat,
+    firstOnlineDate: date("firstOnlineDate"),
+    testLeadDays: projectWorkingDays(createDate, st),
+    uatLeadDays: projectWorkingDays(createDate, uat),
+    deliveryDays: projectWorkingDays(approvedDate, date("firstOnlineDate")),
+    approvalDevelopmentDays: projectWorkingDays(approvedDate, st || uat),
+    approvalCreationDays: projectWorkingDays(approvedDate, createDate),
+    defectDensityPer100Fp: bug !== null && fp !== null && fp > 0 ? (bug * 100) / fp : null,
+    pushedAdoptedLines: smart ? 0 : null,
+    totalInputTokens: smart ? 0 : null,
+    totalOutputTokens: smart ? 0 : null,
+    inputTokensPerAdoptedLine: null,
+    outputTokensPerAdoptedLine: null,
+    tokensPerAdoptedLine: null
   }
 }
-
-function nestedRecord(record: Record<string, unknown>, key: string): Record<string, unknown> {
-  return asRecord(record[key])
-}
-
-function nullableAggValue(record: Record<string, unknown>, key: string): number | null {
-  const value = nestedRecord(record, key).value
-  return value === null || value === undefined ? null : asNullableNumber(value)
-}
-
-function ratio(numerator: number, denominator: number, multiplier: number): number | null {
-  return denominator > 0 ? (numerator * multiplier) / denominator : null
-}
-
-function hasTokenConsumptionFilter(filters: ProjectMetricFilters): boolean {
-  return (
-    (filters.tokenConsumptionMin !== null && filters.tokenConsumptionMin !== undefined) ||
-    (filters.tokenConsumptionMax !== null && filters.tokenConsumptionMax !== undefined)
-  )
-}
-
-function matchesTokenConsumptionFilter(
-  tokens: HarnessTokenTotals,
-  filters: ProjectMetricFilters
-): boolean {
-  const total = tokens.input + tokens.output
-  const minimum = filters.tokenConsumptionMin
-  const maximum = filters.tokenConsumptionMax
-  return (
-    (minimum === null || minimum === undefined || total >= minimum) &&
-    (maximum === null || maximum === undefined || total <= maximum)
-  )
-}
-
-function parseSummaryGroup(
-  developmentMode: ProjectMetricSummaryGroup["developmentMode"],
-  bucket: Record<string, unknown>
-): ProjectMetricSummaryGroup {
-  const density = nestedRecord(bucket, "defect_density_valid")
-  const densityBug = asNumber(nestedRecord(density, "sum_bug_count").value)
-  const densityFp = asNumber(nestedRecord(density, "sum_function_points").value)
-  const testLead = nestedRecord(bucket, "test_lead_valid")
-  const uatLead = nestedRecord(bucket, "uat_lead_valid")
-  const delivery = nestedRecord(bucket, "delivery_valid")
-  const testLeadSeconds = nullableAggValue(testLead, "avg_seconds")
-  const uatLeadSeconds = nullableAggValue(uatLead, "avg_seconds")
-  const deliverySeconds = nullableAggValue(delivery, "avg_seconds")
-  const projectCount = asNumber(bucket.doc_count)
-  const categories = nestedRecord(nestedRecord(bucket, "kenan_issue_categories"), "by_category")
-  if (asNumber(categories.sum_other_doc_count) > 0) {
-    throw new Error("非功能问题类别过多，类别汇总不完整")
-  }
-  const categoryBuckets = Array.isArray(categories.buckets) ? categories.buckets : []
-  return {
-    developmentMode,
-    projectCount,
-    avgBugCount: nullableAggValue(bucket, "avg_bug_count"),
-    avgKenanIssueCount: ratio(
-      asNumber(nestedRecord(bucket, "sum_kenan_issue_count").value),
-      projectCount,
-      1
-    ),
-    kenanIssueCategories: categoryBuckets
-      .map((item) => {
-        const record = asRecord(item)
-        return {
-          category: asString(record.key),
-          count: asNumber(nestedRecord(record, "issue_count").value)
-        }
-      })
-      .filter((item) => item.category && item.count > 0),
-    avgFuncPointCount: nullableAggValue(bucket, "avg_function_points"),
-    defectDensityPer100Fp: ratio(densityBug, densityFp, 100),
-    avgTestLeadDays: testLeadSeconds === null ? null : testLeadSeconds / 86_400,
-    avgUatLeadDays: uatLeadSeconds === null ? null : uatLeadSeconds / 86_400,
-    avgDeliveryDays: deliverySeconds === null ? null : deliverySeconds / 86_400,
-    avgInputTokens: developmentMode === "devclaw" ? 0 : null,
-    avgOutputTokens: developmentMode === "devclaw" ? 0 : null,
-    avgPushedAdoptedLines: developmentMode === "devclaw" ? 0 : null,
-    inputTokensPerAdoptedLine: developmentMode === "devclaw" ? 0 : null,
-    outputTokensPerAdoptedLine: developmentMode === "devclaw" ? 0 : null,
-    samples: {
-      bug: asNumber(nestedRecord(bucket, "bug_sample_count").value),
-      kenanIssue: projectCount,
-      functionPoint: asNumber(nestedRecord(bucket, "function_point_sample_count").value),
-      defectDensity: asNumber(density.doc_count),
-      testLead: asNumber(testLead.doc_count),
-      uatLead: asNumber(uatLead.doc_count),
-      delivery: asNumber(delivery.doc_count),
-      token: 0,
-      codeLines: 0,
-      tokensPerLine: 0
-    }
-  }
-}
-
-async function fetchFactSummary(
-  deps: ProjectMetricDependencies,
-  filters: ProjectMetricFilters,
-  allDevclawCodes: string[],
-  selectedDevclawCodes: string[],
-  dateField: ProjectMetricTrendDateField = "createDate"
-): Promise<FactSummaryGroups> {
-  const raw = (await queryProjectMetricEs(deps, "总体事实聚合", deps.factIndex, {
-    size: 0,
-    track_total_hits: false,
-    query: { bool: { filter: buildFactBaseFilters(filters, deps.allowedRoomNames, dateField) } },
-    aggs: {
-      by_project_type: {
-        filters: {
-          filters: {
-            devclaw: matchNoneOrTerms("prjCode", selectedDevclawCodes),
-            non_devclaw: notTerms("prjCode", allDevclawCodes)
-          }
-        },
-        aggs: summaryAggs()
-      }
-    }
-  })) as EsResponse
-  const buckets = nestedRecord(asRecord(raw.aggregations), "by_project_type").buckets
-  const byType = asRecord(buckets)
-  return {
-    devclaw: parseSummaryGroup("devclaw", asRecord(byType.devclaw)),
-    nonDevclaw: parseSummaryGroup("non_devclaw", asRecord(byType.non_devclaw))
-  }
-}
-
-async function fetchSelectedDevclawFacts(
-  deps: ProjectMetricDependencies,
-  filters: ProjectMetricFilters,
-  selectedDevclawCodes: string[],
-  dateField: ProjectMetricTrendDateField = "createDate"
-): Promise<FactProject[]> {
-  if (selectedDevclawCodes.length === 0) return []
-  const raw = (await queryProjectMetricEs(deps, "DevClaw 项目事实", deps.factIndex, {
-    size: PROJECT_METRIC_JOIN_KEY_LIMIT,
-    track_total_hits: false,
-    query: {
-      bool: {
-        filter: [
-          ...buildFactBaseFilters(filters, deps.allowedRoomNames, dateField),
-          { terms: { prjCode: selectedDevclawCodes } }
-        ]
-      }
-    },
-    _source: { includes: FACT_SOURCE_INCLUDES }
-  })) as EsResponse
-  return (raw.hits?.hits ?? [])
-    .map(parseFactProject)
-    .filter((project): project is FactProject => project !== null)
-}
-
-function harnessIdsForProjects(snapshot: LeanSnapshotState, prjCodes: string[]): string[] {
-  return uniqueSorted(
-    prjCodes.flatMap((prjCode) => snapshot.harnessProjectIdsByPrjCode.get(prjCode) ?? [])
-  )
-}
-
-async function fetchPushedAdoptedLinesByHarnessProject(
-  deps: ProjectMetricDependencies,
-  harnessProjectIds: string[]
-): Promise<Map<string, number>> {
-  const result = new Map<string, number>()
-  if (harnessProjectIds.length === 0) return result
-  const raw = (await queryProjectMetricEs(deps, "项目已 Push 采纳行数", deps.eventIndex, {
-    size: 0,
-    track_total_hits: false,
-    query: {
-      bool: {
-        filter: [
-          { term: { eventName: "code_adopt" } },
-          { exists: { field: "properties.adoptedLineCount" } },
-          { exists: { field: "properties.generatedLineCount" } },
-          { exists: { field: "properties.effectiveGeneratedLineCount" } },
-          { term: { "properties.pushed": true } },
-          { terms: { "properties.harnessProjectId": harnessProjectIds } }
-        ]
-      }
-    },
-    aggs: {
-      by_harness_project: {
-        terms: {
-          field: "properties.harnessProjectId",
-          size: Math.max(1, harnessProjectIds.length)
-        },
-        aggs: {
-          pushed_adopted_lines: { sum: { field: "properties.adoptedLineCount" } }
-        }
-      }
-    }
-  })) as EsResponse
-  const buckets = nestedRecord(asRecord(raw.aggregations), "by_harness_project").buckets
-  if (!Array.isArray(buckets)) return result
-  for (const bucket of buckets) {
-    const record = asRecord(bucket)
-    const id = asString(record.key)
-    if (id) result.set(id, asNumber(nestedRecord(record, "pushed_adopted_lines").value))
-  }
-  return result
-}
-
-interface HarnessTokenTotals {
-  input: number
-  output: number
-}
-
-async function fetchTokensByHarnessProject(
-  deps: ProjectMetricDependencies,
-  harnessProjectIds: string[]
-): Promise<Map<string, HarnessTokenTotals>> {
-  const result = new Map<string, HarnessTokenTotals>()
-  if (harnessProjectIds.length === 0) return result
-  const raw = (await queryProjectMetricEs(deps, "项目 Token", deps.traceIndex, {
-    size: 0,
-    track_total_hits: false,
-    query: {
-      bool: {
-        filter: [
-          { exists: { field: "harnessProjectId" } },
-          { terms: { harnessProjectId: harnessProjectIds } }
-        ]
-      }
-    },
-    aggs: {
-      by_harness_project: {
-        terms: { field: "harnessProjectId", size: Math.max(1, harnessProjectIds.length) },
-        aggs: {
-          total_input_tokens: { sum: { field: "totalInputTokens" } },
-          total_output_tokens: { sum: { field: "totalOutputTokens" } }
-        }
-      }
-    }
-  })) as EsResponse
-  const buckets = nestedRecord(asRecord(raw.aggregations), "by_harness_project").buckets
-  if (!Array.isArray(buckets)) return result
-  for (const bucket of buckets) {
-    const record = asRecord(bucket)
-    const id = asString(record.key)
-    if (!id) continue
-    result.set(id, {
-      input: asNumber(nestedRecord(record, "total_input_tokens").value),
-      output: asNumber(nestedRecord(record, "total_output_tokens").value)
-    })
-  }
-  return result
-}
-
-function sumPushedAdoptedLines(
-  snapshot: LeanSnapshotState,
-  byHarness: Map<string, number>,
-  prjCode: string
-): number {
-  return (snapshot.harnessProjectIdsByPrjCode.get(prjCode) ?? []).reduce(
-    (sum, harnessProjectId) => sum + (byHarness.get(harnessProjectId) ?? 0),
-    0
-  )
-}
-
-function sumTokens(
-  snapshot: LeanSnapshotState,
-  byHarness: Map<string, HarnessTokenTotals>,
-  prjCode: string
-): HarnessTokenTotals {
-  return (snapshot.harnessProjectIdsByPrjCode.get(prjCode) ?? []).reduce(
-    (sum, harnessProjectId) => {
-      const value = byHarness.get(harnessProjectId)
-      return {
-        input: sum.input + (value?.input ?? 0),
-        output: sum.output + (value?.output ?? 0)
-      }
-    },
-    { input: 0, output: 0 }
-  )
-}
-
-function millisBetween(start: string | null, end: string | null): number | null {
-  if (!start || !end) return null
-  const startMs = Date.parse(start.replace(" ", "T"))
-  const endMs = Date.parse(end.replace(" ", "T"))
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return null
-  return endMs - startMs
-}
-
-function buildProjectItem(
-  fact: FactProject,
-  snapshot: LeanSnapshotState,
-  pushedAdoptedLinesByHarness: Map<string, number> | null,
-  tokensByHarness: Map<string, HarnessTokenTotals> | null
-): ProjectMetricProjectItem {
-  const devclaw = snapshot.harnessProjectIdsByPrjCode.has(fact.prjCode)
-  const pushedAdoptedLines =
-    devclaw && pushedAdoptedLinesByHarness
-      ? sumPushedAdoptedLines(snapshot, pushedAdoptedLinesByHarness, fact.prjCode)
-      : null
-  const tokens =
-    devclaw && tokensByHarness ? sumTokens(snapshot, tokensByHarness, fact.prjCode) : null
-  const testLeadMs = millisBetween(fact.createDate, fact.firstStStartDate)
-  const uatLeadMs = millisBetween(fact.createDate, fact.firstUatStartDate)
-  const deliveryMs = millisBetween(fact.approvedDate, fact.firstOnlineDate)
-  return {
-    ...fact,
-    developmentMode: devclaw ? "devclaw" : "non_devclaw",
-    plugins: devclaw ? (snapshot.pluginsByPrjCode.get(fact.prjCode) ?? []) : [],
-    defectDensityPer100Fp:
-      fact.bugNum !== null && fact.notAdjustFuns !== null && fact.notAdjustFuns > 0
-        ? (fact.bugNum * 100) / fact.notAdjustFuns
-        : null,
-    pushedAdoptedLines,
-    testLeadDays: testLeadMs === null ? null : testLeadMs / DAY_MS,
-    uatLeadDays: uatLeadMs === null ? null : uatLeadMs / DAY_MS,
-    deliveryDays: deliveryMs === null ? null : deliveryMs / DAY_MS,
-    totalInputTokens: tokens?.input ?? null,
-    totalOutputTokens: tokens?.output ?? null,
-    inputTokensPerAdoptedLine:
-      tokens && pushedAdoptedLines && pushedAdoptedLines > 0
-        ? tokens.input / pushedAdoptedLines
-        : null,
-    outputTokensPerAdoptedLine:
-      tokens && pushedAdoptedLines && pushedAdoptedLines > 0
-        ? tokens.output / pushedAdoptedLines
-        : null,
-    tokensPerAdoptedLine:
-      tokens && pushedAdoptedLines && pushedAdoptedLines > 0
-        ? (tokens.input + tokens.output) / pushedAdoptedLines
-        : null
-  }
-}
-
-function buildKeywordFilter(keyword?: string): Record<string, unknown> | null {
-  const normalized = asString(keyword)
-  if (!normalized) return null
-  const wildcard = `*${escapeWildcard(normalized)}*`
-  return {
-    bool: {
-      should: [{ wildcard: { prjCode: wildcard } }, { match_phrase: { prjName: normalized } }],
-      minimum_should_match: 1
-    }
-  }
-}
-
-function escapeWildcard(value: string): string {
-  return value.replace(/[\\*?]/g, "\\$&")
-}
-
-function buildDepartmentKeywordFilter(keyword?: string): Record<string, unknown> | null {
-  const normalized = asString(keyword)
-  if (!normalized) return null
-  const wildcard = `*${escapeWildcard(normalized)}*`
-  return {
-    bool: {
-      should: [{ wildcard: { roomName: wildcard } }, { wildcard: { groupName: wildcard } }],
-      minimum_should_match: 1
-    }
-  }
-}
-
-function normalizePageSize(value?: number): 20 | 50 | 100 {
-  return value === 50 || value === 100 ? value : 20
-}
-
-function normalizePage(value: number | undefined, pageSize: number): number {
-  const maxPage = Math.max(1, Math.floor(PROJECT_METRIC_JOIN_KEY_LIMIT / pageSize))
-  return Math.min(maxPage, Math.max(1, Math.floor(value ?? 1)))
-}
-
-function factSort(options: ProjectMetricListOptions): Record<string, unknown>[] {
-  const order = options.sortOrder === "asc" ? "asc" : "desc"
-  if (!options.sortBy || options.sortBy === "deliveryDays") {
-    return [
-      {
-        _script: {
-          type: "number",
-          order,
-          script: {
-            lang: "painless",
-            source:
-              "if (doc['approvedDate'].size() == 0 || doc['firstOnlineDate'].size() == 0) return params.missing; def approved = doc['approvedDate'].value; def online = doc['firstOnlineDate'].value; if (online.isBefore(approved)) return params.missing; return ChronoUnit.MILLIS.between(approved, online);",
-            params: { missing: order === "asc" ? 9e18 : -1 }
-          }
-        }
-      },
-      { prjCode: { order: "asc" } }
-    ]
-  }
-  const field =
-    options.sortBy === "bugNum" || options.sortBy === "kenanIssueCount"
-      ? options.sortBy
-      : "notAdjustFuns"
-  return [{ [field]: { order, missing: "_last" } }, { prjCode: { order: "asc" } }]
-}
-
-function isDerivedMetricSort(
-  sortBy: ProjectMetricListOptions["sortBy"]
-): sortBy is "pushedAdoptedLines" | "tokensPerAdoptedLine" {
-  return sortBy === "pushedAdoptedLines" || sortBy === "tokensPerAdoptedLine"
-}
-
-function derivedMetricSortValue(
-  item: ProjectMetricProjectItem,
-  sortBy: "pushedAdoptedLines" | "tokensPerAdoptedLine"
-): number | null {
-  return sortBy === "pushedAdoptedLines" ? item.pushedAdoptedLines : item.tokensPerAdoptedLine
-}
-
-function sortByDerivedMetric(
-  items: ProjectMetricProjectItem[],
-  sortBy: "pushedAdoptedLines" | "tokensPerAdoptedLine",
-  sortOrder: ProjectMetricListOptions["sortOrder"]
-): ProjectMetricProjectItem[] {
-  const direction = sortOrder === "asc" ? 1 : -1
-  return [...items].sort((left, right) => {
-    const leftValue = derivedMetricSortValue(left, sortBy)
-    const rightValue = derivedMetricSortValue(right, sortBy)
-    if (leftValue === null && rightValue !== null) return 1
-    if (leftValue !== null && rightValue === null) return -1
-    if (leftValue !== null && rightValue !== null && leftValue !== rightValue) {
-      return (leftValue - rightValue) * direction
-    }
-    return left.prjCode.localeCompare(right.prjCode)
-  })
-}
-
-async function enrichProjectFacts(
-  facts: FactProject[],
-  snapshot: LeanSnapshotState,
-  deps: ProjectMetricDependencies,
-  requireTokens = false
-): Promise<ProjectMetricProjectItem[]> {
-  const devclawCodes = facts
-    .filter((project) => snapshot.harnessProjectIdsByPrjCode.has(project.prjCode))
-    .map((project) => project.prjCode)
-  const harnessProjectIds = harnessIdsForProjects(snapshot, devclawCodes)
-  const [codeResult, tokenResult] = await Promise.allSettled([
-    fetchPushedAdoptedLinesByHarnessProject(deps, harnessProjectIds),
-    fetchTokensByHarnessProject(deps, harnessProjectIds)
-  ] as const)
-  if (requireTokens && tokenResult.status === "rejected") throw tokenResult.reason
-  return facts.map((fact) =>
-    buildProjectItem(
-      fact,
-      snapshot,
-      codeResult.status === "fulfilled" ? codeResult.value : null,
-      tokenResult.status === "fulfilled" ? tokenResult.value : null
+async function readFeatureMetadata(
+  codes: string[],
+  deps: ProjectMetricDependencies
+): Promise<Map<string, RecordValue>> {
+  const result = new Map<string, RecordValue>()
+  for (const batch of chunks(codes)) {
+    const rows = await facts(
+      deps,
+      [{ terms: { featureCode: batch } }],
+      ["featureCode", "featureName", "approvedDate", "syncBatchNo", "syncedAt"],
+      deps.featureIndex ?? DEFAULT_FEATURE_IMPL_INDEX,
+      FEATURE_IMPL_SORT_FIELDS
     )
-  )
+    for (const row of rows) {
+      const code = string(row.featureCode)
+      if (!code) continue
+      const previous = result.get(code)
+      const latest = !previous || string(row.syncedAt) > string(previous.syncedAt) ? row : previous
+      const other = latest === row ? previous : row
+      result.set(code, {
+        ...latest,
+        featureName: string(latest.featureName) || string(other?.featureName),
+        approvedDate: string(latest.approvedDate) || string(other?.approvedDate)
+      })
+    }
+  }
+  return result
 }
 
+async function fillProjectFeatureNames(
+  selected: ProjectMetricProjectItem[],
+  deps: ProjectMetricDependencies,
+  warnings: string[]
+): Promise<void> {
+  if (selected.some((p) => p.featureCodes.length)) {
+    try {
+      const names = await readFeatureMetadata(
+        strings(selected.flatMap((p) => p.featureCodes)),
+        deps
+      )
+      for (const p of selected)
+        p.features = p.featureCodes.map((featureCode) => ({
+          featureCode,
+          featureName: string(names.get(featureCode)?.featureName) || null
+        }))
+    } catch (error) {
+      warnings.push(`特性名称暂不可用：${failure(error)}`)
+    }
+  }
+}
+
+/** 个人看板只读取项目事实，不额外查询项目累计 Token 或累计代码。 */
+export async function fetchPersonalEfficiencyProjectContext(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies,
+  detailSapId?: string,
+  includeAllProjectNames = false
+): Promise<{
+  projects: ProjectMetricProjectItem[]
+  bindings: SnapshotProject[]
+  chatBindings: ProjectMetricChatBinding[]
+  warnings: string[]
+}> {
+  validateFilters(filters)
+  await deps.validateFactFields?.()
+  const state = await snapshot(deps, filters.factRefreshKey)
+  const raw = await scopedProjectFacts(filters, deps)
+  const parsed = raw.map((source) => parseFact(source, state))
+  const projects = detailSapId
+    ? parsed.filter((project) => project.pm?.split("/")[1]?.trim() === detailSapId)
+    : parsed
+  const warnings: string[] = []
+  if (detailSapId || includeAllProjectNames) await fillProjectFeatureNames(projects, deps, warnings)
+  return { projects, bindings: state.projects, chatBindings: state.chatBindings, warnings }
+}
+
+type CumulativeTelemetry = { input: number; output: number; lines: number }
+type CumulativeKind = "code" | "token"
+
+function cumulativeFilters(kind: CumulativeKind): RecordValue[] {
+  return kind === "token"
+    ? []
+    : [
+        { term: { eventName: "code_adopt" } },
+        { term: { "properties.pushed": true } },
+        ...["adoptedLineCount", "generatedLineCount", "effectiveGeneratedLineCount"].map(
+          (field) => ({
+            exists: { field: `properties.${field}` }
+          })
+        )
+      ]
+}
+
+function cumulativeAggs(kind: CumulativeKind) {
+  return kind === "code"
+    ? { lines: { sum: { field: "properties.adoptedLineCount" } } }
+    : {
+        input: { sum: { field: "totalInputTokens" } },
+        output: { sum: { field: "totalOutputTokens" } }
+      }
+}
+
+function readCumulative(bucket: RecordValue): CumulativeTelemetry {
+  return {
+    lines: number(record(bucket.lines).value) ?? 0,
+    input: number(record(bucket.input).value) ?? 0,
+    output: number(record(bucket.output).value) ?? 0
+  }
+}
+
+async function cumulative(
+  deps: ProjectMetricDependencies,
+  ids: string[],
+  kind: "code" | "token"
+): Promise<Map<string, CumulativeTelemetry>> {
+  const result = new Map<string, CumulativeTelemetry>()
+  for (const batch of chunks(ids)) {
+    const code = kind === "code"
+    const raw = await query(
+      deps,
+      code ? "累计已Push采纳行数" : "累计Token",
+      code ? deps.eventIndex : deps.traceIndex,
+      {
+        size: 0,
+        query: {
+          bool: {
+            filter: [
+              { terms: { [code ? "properties.harnessProjectId" : "harnessProjectId"]: batch } },
+              ...cumulativeFilters(kind)
+            ]
+          }
+        },
+        aggs: {
+          projects: {
+            terms: {
+              field: code ? "properties.harnessProjectId" : "harnessProjectId",
+              size: batch.length
+            },
+            aggs: cumulativeAggs(kind)
+          }
+        }
+      }
+    )
+    const aggregation = record(raw.aggregations?.projects)
+    if (!Array.isArray(aggregation.buckets) || Number(aggregation.sum_other_doc_count ?? 0) > 0)
+      throw new Error("项目累计遥测未完整返回")
+    for (const value of aggregation.buckets) {
+      const b = record(value)
+      result.set(string(b.key), readCumulative(b))
+    }
+  }
+  return result
+}
+async function cumulativeChat(
+  deps: ProjectMetricDependencies,
+  bindings: ProjectMetricChatBinding[],
+  kind: CumulativeKind
+): Promise<Map<string, CumulativeTelemetry>> {
+  const result = new Map<string, CumulativeTelemetry>()
+  const code = kind === "code"
+  const prefix = code ? "properties." : ""
+  const rootField = prefix + "rootThreadId"
+  // Each batch has at most CHAT_ROOT_MAX_SHOULD_CLAUSES owners and PAGE_SIZE distinct (owner, root) keys.
+  for (const batch of chunkProjectMetricChatRoots(bindings, undefined, PAGE_SIZE)) {
+    const projects = new Map(
+      batch.map((binding) => [
+        projectMetricChatRootKey(binding.sapId, binding.rootThreadId),
+        binding.prjCode
+      ])
+    )
+    const raw = await query(
+      deps,
+      code ? "对话累计已Push采纳行数" : "对话累计Token",
+      code ? deps.eventIndex : deps.traceIndex,
+      {
+        size: 0,
+        track_total_hits: false,
+        query: {
+          bool: {
+            filter: [projectMetricChatRootFilter(batch, rootField), ...cumulativeFilters(kind)],
+            must_not: [{ exists: { field: prefix + "harnessProjectId" } }]
+          }
+        },
+        aggs: {
+          sessions: {
+            composite: { size: batch.length, sources: projectMetricChatRootSources(rootField) },
+            aggs: cumulativeAggs(kind)
+          }
+        }
+      }
+    )
+    const buckets = record(raw.aggregations?.sessions).buckets
+    if (!Array.isArray(buckets)) throw new Error("对话项目累计遥测未完整返回")
+    for (const value of buckets) {
+      const bucket = record(value)
+      const key = record(bucket.key)
+      const project = projects.get(
+        projectMetricChatRootKey(string(key.sapId), string(key.rootThreadId))
+      )
+      if (!project) throw new Error("对话项目累计遥测缺少有效绑定")
+      const totals = result.get(project) ?? { lines: 0, input: 0, output: 0 }
+      const entry = readCumulative(bucket)
+      totals.lines += entry.lines
+      totals.input += entry.input
+      totals.output += entry.output
+      result.set(project, totals)
+    }
+  }
+  return result
+}
+
+function readCachedTelemetry(
+  deps: ProjectMetricDependencies,
+  key: string,
+  load: () => Promise<Map<string, CumulativeTelemetry>>
+): Promise<Map<string, CumulativeTelemetry>> {
+  let shared = telemetryCache.get(deps.query)
+  if (!shared) {
+    shared = new SharedDashboardCache<Map<string, CumulativeTelemetry>>({
+      maxEntries: 16,
+      maxEntryBytes: 8 * 1024 * 1024,
+      maxTotalBytes: 24 * 1024 * 1024,
+      ttlMs: 30_000,
+      measureBytes: (map) => map.size * 96 + 64
+    })
+    telemetryCache.set(deps.query, shared)
+  }
+  return shared.read(key, load)
+}
+
+interface Context {
+  snapshot: Snapshot
+  items: ProjectMetricProjectItem[]
+  warnings: string[]
+}
+async function context(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies,
+  state?: Snapshot
+): Promise<Context> {
+  validateFilters(filters)
+  await deps.validateFactFields?.()
+  const s = state ?? (await snapshot(deps, filters.factRefreshKey))
+  const raw = await scopedProjectFacts(filters, deps, true)
+  const items = raw.map((source) => parseFact(source, s))
+  const ids = strings(
+    items.flatMap((p) => s.byCode.get(p.prjCode)?.map((h) => h.harnessProjectId) ?? [])
+  )
+  const chatBindings = items.flatMap((item) => s.chatByCode.get(item.prjCode) ?? [])
+  const refreshKey = filters.factRefreshKey ?? 0
+  const telemetry = (kind: CumulativeKind) => {
+    const index = kind === "code" ? deps.eventIndex : deps.traceIndex
+    return Promise.all([
+      ids.length
+        ? readCachedTelemetry(
+            deps,
+            JSON.stringify(["harness", kind, index, ids, refreshKey]),
+            () => cumulative(deps, ids, kind)
+          )
+        : Promise.resolve(new Map<string, CumulativeTelemetry>()),
+      chatBindings.length
+        ? readCachedTelemetry(
+            deps,
+            JSON.stringify(["chat", kind, index, chatBindings, refreshKey]),
+            () => cumulativeChat(deps, chatBindings, kind)
+          )
+        : Promise.resolve(new Map<string, CumulativeTelemetry>())
+    ])
+  }
+  const [code, token] = await Promise.allSettled([telemetry("code"), telemetry("token")])
+  const warnings = [PROJECT_CALENDAR_NOTE]
+  if (code.status === "rejected") warnings.push(`代码数据不可用：${failure(code.reason)}`)
+  if (token.status === "rejected") {
+    if (filters.tokenConsumptionMin != null || filters.tokenConsumptionMax != null)
+      throw token.reason
+    warnings.push(`Token 数据不可用：${failure(token.reason)}`)
+  }
+  for (const item of items) {
+    if (item.developmentMode !== "devclaw") continue
+    const harness = s.byCode.get(item.prjCode) ?? []
+    const total = (
+      [byHarness, byChatProject]: [
+        Map<string, CumulativeTelemetry>,
+        Map<string, CumulativeTelemetry>
+      ],
+      field: keyof CumulativeTelemetry
+    ) =>
+      harness.reduce(
+        (sum, binding) => sum + (byHarness.get(binding.harnessProjectId)?.[field] ?? 0),
+        byChatProject.get(item.prjCode)?.[field] ?? 0
+      )
+    item.pushedAdoptedLines = code.status === "fulfilled" ? total(code.value, "lines") : null
+    item.totalInputTokens = token.status === "fulfilled" ? total(token.value, "input") : null
+    item.totalOutputTokens = token.status === "fulfilled" ? total(token.value, "output") : null
+    const lines = item.pushedAdoptedLines
+    if (
+      lines !== null &&
+      lines > 0 &&
+      item.totalInputTokens !== null &&
+      item.totalOutputTokens !== null
+    ) {
+      item.inputTokensPerAdoptedLine = item.totalInputTokens / lines
+      item.outputTokensPerAdoptedLine = item.totalOutputTokens / lines
+      item.tokensPerAdoptedLine = (item.totalInputTokens + item.totalOutputTokens) / lines
+    }
+  }
+  return { snapshot: s, items, warnings }
+}
+function summarize(ctx: Context, filters: ProjectMetricFilters): ProjectMetricSummaryData {
+  return {
+    groups: projectMetricGroups(ctx.items, filters),
+    pluginOptions: ctx.snapshot.pluginOptions,
+    truncated: false,
+    warnings: ctx.warnings
+  }
+}
 export async function fetchProjectMetricSummary(
   filters: ProjectMetricFilters,
   deps: ProjectMetricDependencies
 ): Promise<ProjectMetricSummaryData> {
-  const snapshot = await fetchLeanSnapshotState(deps)
-  return fetchProjectMetricSummaryWithSnapshot(filters, deps, snapshot)
+  return summarize(await context(filters, deps), filters)
 }
-
-async function fetchProjectMetricSummaryWithSnapshot(
-  filters: ProjectMetricFilters,
-  deps: ProjectMetricDependencies,
-  snapshot: LeanSnapshotState,
-  dateField: ProjectMetricTrendDateField = "createDate"
-): Promise<ProjectMetricSummaryData> {
-  const selectedCodes = selectedDevclawPrjCodes(snapshot, filters.adapterName)
-  const tokenConsumptionFiltered = hasTokenConsumptionFilter(filters)
-  let factSummary!: FactSummaryGroups
-  let devclawFacts!: FactProject[]
-  await Promise.all([
-    fetchFactSummary(deps, filters, snapshot.prjCodes, selectedCodes, dateField).then((value) => {
-      factSummary = value
-    }),
-    fetchSelectedDevclawFacts(deps, filters, selectedCodes, dateField).then((value) => {
-      devclawFacts = value
-    })
-  ])
-  const harnessProjectIds = harnessIdsForProjects(
-    snapshot,
-    devclawFacts.map((project) => project.prjCode)
-  )
-  const [codeResult, tokenResult] = await Promise.allSettled([
-    fetchPushedAdoptedLinesByHarnessProject(deps, harnessProjectIds),
-    fetchTokensByHarnessProject(deps, harnessProjectIds)
-  ] as const)
-
-  if (tokenConsumptionFiltered) {
-    if (tokenResult.status === "rejected") throw tokenResult.reason
-    devclawFacts = devclawFacts.filter((project) =>
-      matchesTokenConsumptionFilter(
-        sumTokens(snapshot, tokenResult.value, project.prjCode),
-        filters
-      )
-    )
-    const filteredSummary = await fetchFactSummary(
-      deps,
-      filters,
-      snapshot.prjCodes,
-      devclawFacts.map((project) => project.prjCode),
-      dateField
-    )
-    factSummary.devclaw = filteredSummary.devclaw
-  }
-
-  const devclaw = factSummary.devclaw
-  const devclawProjectCount = devclawFacts.length
-  if (codeResult.status === "fulfilled") {
-    let allProjectLineTotal = 0
-    for (const project of devclawFacts) {
-      const pushedAdoptedLines = sumPushedAdoptedLines(snapshot, codeResult.value, project.prjCode)
-      allProjectLineTotal += pushedAdoptedLines
-    }
-    devclaw.avgPushedAdoptedLines =
-      devclawProjectCount > 0 ? allProjectLineTotal / devclawProjectCount : null
-    devclaw.samples.codeLines = devclawProjectCount
-  } else {
-    devclaw.avgPushedAdoptedLines = null
-  }
-
-  if (tokenResult.status === "fulfilled") {
-    const total = devclawFacts.reduce(
-      (sum, project) => {
-        const tokens = sumTokens(snapshot, tokenResult.value, project.prjCode)
-        return { input: sum.input + tokens.input, output: sum.output + tokens.output }
-      },
-      { input: 0, output: 0 }
-    )
-    devclaw.avgInputTokens = devclawProjectCount > 0 ? total.input / devclawProjectCount : null
-    devclaw.avgOutputTokens = devclawProjectCount > 0 ? total.output / devclawProjectCount : null
-    devclaw.samples.token = devclawProjectCount
-  } else {
-    devclaw.avgInputTokens = null
-    devclaw.avgOutputTokens = null
-  }
-
-  if (codeResult.status === "fulfilled" && tokenResult.status === "fulfilled") {
-    let lineTotal = 0
-    let inputTokenTotal = 0
-    let outputTokenTotal = 0
-    let sampleCount = 0
-    for (const project of devclawFacts) {
-      const pushedAdoptedLines = sumPushedAdoptedLines(snapshot, codeResult.value, project.prjCode)
-      if (pushedAdoptedLines <= 0) continue
-      const tokens = sumTokens(snapshot, tokenResult.value, project.prjCode)
-      lineTotal += pushedAdoptedLines
-      inputTokenTotal += tokens.input
-      outputTokenTotal += tokens.output
-      sampleCount += 1
-    }
-    devclaw.inputTokensPerAdoptedLine = ratio(inputTokenTotal, lineTotal, 1)
-    devclaw.outputTokensPerAdoptedLine = ratio(outputTokenTotal, lineTotal, 1)
-    devclaw.samples.tokensPerLine = sampleCount
-  } else {
-    devclaw.inputTokensPerAdoptedLine = null
-    devclaw.outputTokensPerAdoptedLine = null
-  }
-
-  return {
-    groups: [devclaw, factSummary.nonDevclaw],
-    pluginOptions: snapshot.pluginOptions,
-    truncated: snapshot.truncated
-  }
-}
-
-function recentProjectMetricMonths(): Array<{
-  month: string
-  range: ProjectMetricFilters["range"]
-}> {
-  const current = shanghaiDateParts(new Date().toString())
-  return Array.from({ length: 6 }, (_, index) => {
-    const first = new Date(Date.UTC(current.year, current.month - 7 + index, 1))
-    const last = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0))
-    const month = `${first.getUTCFullYear()}-${String(first.getUTCMonth() + 1).padStart(2, "0")}`
-    return {
-      month,
-      range: { from: `${month}-01`, to: `${month}-${last.getUTCDate()}` }
-    }
+function recentMonths(): Array<{ month: string; range: ProjectMetricFilters["range"] }> {
+  const now = formatProjectDate(Date.now()).slice(0, 7)
+  return Array.from({ length: 6 }, (_, i) => {
+    const date = new Date(Date.UTC(+now.slice(0, 4), +now.slice(5, 7) - 7 + i, 1))
+    const month = date.toISOString().slice(0, 7)
+    const last = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate()
+    return { month, range: { from: `${month}-01`, to: `${month}-${last}` } }
   })
 }
-
 export async function fetchProjectMetricTrend(
   filters: ProjectMetricTrendFilters,
   deps: ProjectMetricDependencies
 ): Promise<ProjectMetricTrendData> {
-  const snapshot = await fetchLeanSnapshotState(deps)
-  // endDate 的月份范围查询本身排除无结项日期的项目，不叠加立项日期条件。
-  const dateField = filters.dateField === "endDate" ? "endDate" : "createDate"
-  // 共用一次项目快照；每月复用总体指标的完整筛选和计算口径。
-  const results = await Promise.all(
-    recentProjectMetricMonths().map(async ({ month, range }) => ({
-      month,
-      summary: await fetchProjectMetricSummaryWithSnapshot(
-        { ...filters, range },
-        deps,
-        snapshot,
-        dateField
-      )
-    }))
+  const months = recentMonths()
+  const ctx = await context(
+    { ...filters, range: { from: months[0].range.from, to: months[5].range.to } },
+    deps
   )
   return {
-    months: results.map(({ month, summary }) => ({ month, groups: summary.groups })),
-    truncated: results.some(({ summary }) => summary.truncated)
+    months: months.map(({ month, range }) => ({
+      month,
+      groups: projectMetricGroups(ctx.items, { ...filters, range }, false)
+    })),
+    truncated: false,
+    warnings: ctx.warnings
   }
 }
-
-export function makeMockProjectMetricTrend(
-  filters: ProjectMetricTrendFilters
-): ProjectMetricTrendData {
-  return {
-    months: recentProjectMetricMonths().map(({ month, range }, index) => {
-      const summary = makeMockProjectMetricSummary({ ...filters, range })
-      return {
-        month,
-        groups: summary.groups.map((group) => {
-          const factor =
-            (group.developmentMode === "devclaw" ? 1.25 - index * 0.05 : 1.1 - index * 0.02) +
-            (filters.dateField === "endDate" ? 0.08 : 0)
-          return {
-            ...group,
-            avgBugCount: group.avgBugCount === null ? null : group.avgBugCount * factor,
-            avgFuncPointCount:
-              group.avgFuncPointCount === null ? null : group.avgFuncPointCount / factor,
-            defectDensityPer100Fp:
-              group.defectDensityPer100Fp === null
-                ? null
-                : group.defectDensityPer100Fp * factor * factor,
-            avgTestLeadDays: group.avgTestLeadDays === null ? null : group.avgTestLeadDays * factor,
-            avgUatLeadDays: group.avgUatLeadDays === null ? null : group.avgUatLeadDays * factor,
-            avgDeliveryDays: group.avgDeliveryDays === null ? null : group.avgDeliveryDays * factor,
-            avgInputTokens: group.avgInputTokens === null ? null : group.avgInputTokens * factor,
-            avgOutputTokens: group.avgOutputTokens === null ? null : group.avgOutputTokens * factor,
-            avgPushedAdoptedLines:
-              group.avgPushedAdoptedLines === null ? null : group.avgPushedAdoptedLines / factor,
-            inputTokensPerAdoptedLine:
-              group.inputTokensPerAdoptedLine === null
-                ? null
-                : group.inputTokensPerAdoptedLine * factor * factor,
-            outputTokensPerAdoptedLine:
-              group.outputTokensPerAdoptedLine === null
-                ? null
-                : group.outputTokensPerAdoptedLine * factor * factor
-          }
-        })
-      }
-    }),
-    truncated: false
-  }
-}
-
 export async function fetchProjectMetricProjects(
   filters: ProjectMetricFilters,
   options: ProjectMetricListOptions,
   deps: ProjectMetricDependencies
 ): Promise<ProjectMetricProjectsData> {
-  const snapshot = await fetchLeanSnapshotState(deps)
-  const selectedCodes = selectedDevclawPrjCodes(snapshot, filters.adapterName)
-  const factFilters = buildFactBaseFilters(filters, deps.allowedRoomNames)
-  const developmentMode = options.developmentMode ?? "all"
-  const tokenConsumptionFiltered = hasTokenConsumptionFilter(filters)
-  if (developmentMode === "non_devclaw") {
-    factFilters.push(
-      filters.adapterName || tokenConsumptionFiltered
-        ? { match_none: {} }
-        : notTerms("prjCode", snapshot.prjCodes)
-    )
-  } else if (filters.adapterName || tokenConsumptionFiltered || developmentMode === "devclaw") {
-    factFilters.push(matchNoneOrTerms("prjCode", selectedCodes))
-  }
-  const keywordFilter = buildKeywordFilter(options.keyword)
-  if (keywordFilter) factFilters.push(keywordFilter)
-  const departmentKeywordFilter = buildDepartmentKeywordFilter(options.departmentKeyword)
-  if (departmentKeywordFilter) factFilters.push(departmentKeywordFilter)
-
-  const pageSize = options.exportAll
-    ? PROJECT_METRIC_JOIN_KEY_LIMIT
-    : normalizePageSize(options.pageSize)
-  const page = options.exportAll ? 1 : normalizePage(options.page, pageSize)
-  const derivedSortBy = isDerivedMetricSort(options.sortBy) ? options.sortBy : null
-  const derivedSort = derivedSortBy !== null
-  const applicationFiltered = derivedSort || tokenConsumptionFiltered
-  const raw = (await queryProjectMetricEs(
-    deps,
-    applicationFiltered ? "项目明细派生筛选排序候选事实集" : "项目明细",
-    deps.factIndex,
-    {
-      ...(applicationFiltered ? {} : { from: (page - 1) * pageSize }),
-      size: applicationFiltered ? PROJECT_METRIC_JOIN_KEY_LIMIT : pageSize,
-      track_total_hits: true,
-      query: { bool: { filter: factFilters } },
-      sort: derivedSort ? [{ prjCode: { order: "asc" } }] : factSort(options),
-      _source: { includes: FACT_SOURCE_INCLUDES }
-    }
-  )) as EsResponse
-  const facts = (raw.hits?.hits ?? [])
-    .map(parseFactProject)
-    .filter((project): project is FactProject => project !== null)
-  const enriched = await enrichProjectFacts(facts, snapshot, deps, tokenConsumptionFiltered)
-  const tokenFiltered = tokenConsumptionFiltered
-    ? enriched.filter((item) =>
-        matchesTokenConsumptionFilter(
-          { input: item.totalInputTokens ?? 0, output: item.totalOutputTokens ?? 0 },
-          filters
-        )
-      )
-    : enriched
-  const ordered = derivedSortBy
-    ? sortByDerivedMetric(tokenFiltered, derivedSortBy, options.sortOrder)
-    : tokenFiltered
-  const items = applicationFiltered
-    ? ordered.slice((page - 1) * pageSize, page * pageSize)
-    : ordered
-  const actualTotal = getTotalHits(raw, facts.length)
-
-  return {
-    items,
-    total: applicationFiltered ? ordered.length : actualTotal,
-    page,
-    pageSize,
-    truncated:
-      snapshot.truncated ||
-      ((applicationFiltered || Boolean(options.exportAll)) && actualTotal > facts.length)
+  validateMetricSample(options)
+  if (
+    options.developmentMode === "non_devclaw" &&
+    !options.metricSample &&
+    (filters.adapterName ||
+      filters.tokenConsumptionMin != null ||
+      filters.tokenConsumptionMax != null)
+  )
+    throw new Error("常规项目不支持插件或Token筛选")
+  if (options.pageSize !== undefined && ![20, 50, 100].includes(options.pageSize))
+    throw new Error("项目页大小无效")
+  if (options.page !== undefined && (!Number.isSafeInteger(options.page) || options.page < 1))
+    throw new Error("项目页码无效")
+  const sortKeys = [
+    "deliveryDays",
+    "bugNum",
+    "kenanIssueCount",
+    "notAdjustFuns",
+    "pushedAdoptedLines",
+    "tokensPerAdoptedLine"
+  ] as const
+  if (options.sortBy && !sortKeys.includes(options.sortBy)) throw new Error("项目排序字段无效")
+  if (options.sortOrder && !["asc", "desc"].includes(options.sortOrder))
+    throw new Error("项目排序方向无效")
+  const mode = options.developmentMode
+  if (
+    mode &&
+    mode !== "all" &&
+    mode !== "devclaw" &&
+    !Object.hasOwn(PROJECT_METRIC_DEVELOPMENT_LABELS, mode)
+  )
+    throw new Error("项目开发方式无效")
+  const ctx = await context(filters, deps)
+  const selected = selectProjectMetricProjects(ctx.items, filters, options)
+  await fillProjectFeatureNames(selected.items, deps, ctx.warnings)
+  return { ...selected, truncated: false, warnings: ctx.warnings }
+}
+function validateMetricSample(options: ProjectMetricListOptions): void {
+  if (
+    options.metricSample !== undefined &&
+    !PROJECT_METRIC_SAMPLE_KEYS.includes(options.metricSample)
+  )
+    throw new Error("项目指标样本筛选无效")
+  if (options.percentileMetric !== undefined) {
+    const indicator = PROJECT_METRIC_BY_KEY.get(options.percentileMetric)
+    if (!indicator?.percentile || indicator.sample !== options.metricSample)
+      throw new Error("项目分位数样本筛选无效")
   }
 }
+function matchesDevelopmentMode(
+  project: ProjectMetricProjectItem,
+  mode: ProjectMetricListOptions["developmentMode"]
+): boolean {
+  if (!mode || mode === "all") return true
+  if (mode === "devclaw" || mode === "non_devclaw") return project.developmentMode === mode
+  return project.devclawSources.includes(mode)
+}
 
-export function makeMockProjectMetricSummary(
-  filters: ProjectMetricFilters
-): ProjectMetricSummaryData {
-  const pluginSelected = Boolean(asString(filters.adapterName))
+function selectProjectMetricProjects(
+  items: ProjectMetricProjectItem[],
+  filters: ProjectMetricFilters,
+  options: ProjectMetricListOptions
+): Pick<ProjectMetricProjectsData, "items" | "total" | "page" | "pageSize"> {
+  const keyword = string(options.keyword).toLowerCase()
+  const department = string(options.departmentKeyword).toLowerCase()
+  const percentileMetric = options.percentileMetric
+    ? PROJECT_METRIC_BY_KEY.get(options.percentileMetric)
+    : undefined
+  const selectedItems = items.filter(
+    (p) =>
+      (!filters.upperOrgLv1?.length || filters.upperOrgLv1.includes(p.roomName)) &&
+      matchesProjectMetricGroups(p, filters.selectedGroups) &&
+      (!percentileMetric || readProjectMetricPercentileSample(percentileMetric, p) !== null) &&
+      (options.metricSample
+        ? projectMetricSampleReasons(p, filters)[options.metricSample] === null
+        : projectInPeriod(
+            filters.dateBasis === "created"
+              ? p.createDate
+              : p.firstStStartDate || p.firstUatStartDate,
+            filters.range
+          ) && inAdvancedScope(p, filters)) &&
+      matchesDevelopmentMode(p, options.developmentMode) &&
+      (!keyword || `${p.prjCode} ${p.prjName}`.toLowerCase().includes(keyword)) &&
+      (!department || `${p.roomName} ${p.groupName}`.toLowerCase().includes(department))
+  )
+  const key = options.sortBy ?? "deliveryDays"
+  selectedItems.sort((a, b) => {
+    const x = a[key],
+      y = b[key]
+    if (x === null && y !== null) return 1
+    if (x !== null && y === null) return -1
+    const difference = (x ?? 0) - (y ?? 0)
+    return difference
+      ? difference * (options.sortOrder === "asc" ? 1 : -1)
+      : a.prjCode.localeCompare(b.prjCode)
+  })
+  const pageSize = options.exportAll ? Math.max(1, selectedItems.length) : (options.pageSize ?? 20)
+  const page = options.exportAll ? 1 : (options.page ?? 1)
+  const selected = selectedItems.slice((page - 1) * pageSize, page * pageSize)
+  return { items: selected, total: selectedItems.length, page, pageSize }
+}
+
+async function featureCoverage(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies,
+  s: Snapshot
+) {
+  await deps.validateFactFields?.()
+  const raw = await scopedProjectFacts(filters, deps, false)
+  const candidates = new Set(raw.flatMap((p) => strings(p.featureCodes)))
+  const smart = new Set<string>()
+  for (const batch of chunks([...candidates])) {
+    // 只返回分类结果，不泄露其他室的事实；反查不按组织、周期收窄。
+    const associated = await facts(
+      deps,
+      [PROJECT_RETENTION_FILTER, { terms: { featureCodes: batch } }],
+      ["prjCode", "featureCodes"]
+    )
+    for (const p of associated)
+      if (bindingCount(s, string(p.prjCode)))
+        for (const code of strings(p.featureCodes)) if (candidates.has(code)) smart.add(code)
+  }
   return {
-    groups: [
-      {
-        developmentMode: "devclaw",
-        projectCount: pluginSelected ? 18 : 42,
-        avgBugCount: 6.4,
-        avgKenanIssueCount: 1.5,
-        kenanIssueCategories: pluginSelected
-          ? [
-              { category: "安全", count: 18 },
-              { category: "性能", count: 9 }
-            ]
-          : [
-              { category: "安全", count: 42 },
-              { category: "性能", count: 21 }
-            ],
-        avgFuncPointCount: 112.8,
-        defectDensityPer100Fp: 5.67,
-        avgTestLeadDays: 24.6,
-        avgUatLeadDays: 28.4,
-        avgDeliveryDays: 18.2,
-        avgInputTokens: 678_571,
-        avgOutputTokens: 56_190,
-        avgPushedAdoptedLines: 5120,
-        inputTokensPerAdoptedLine: 132.53,
-        outputTokensPerAdoptedLine: 10.97,
-        samples: {
-          bug: pluginSelected ? 18 : 42,
-          kenanIssue: pluginSelected ? 18 : 42,
-          functionPoint: pluginSelected ? 17 : 40,
-          defectDensity: pluginSelected ? 17 : 39,
-          testLead: pluginSelected ? 16 : 38,
-          uatLead: pluginSelected ? 15 : 36,
-          delivery: pluginSelected ? 16 : 37,
-          token: pluginSelected ? 18 : 42,
-          codeLines: pluginSelected ? 18 : 42,
-          tokensPerLine: pluginSelected ? 15 : 36
+    total: candidates.size,
+    intelligent: smart.size,
+    rate: candidates.size ? smart.size / candidates.size : null
+  }
+}
+async function monthlyRecords(
+  months: string[],
+  deps: ProjectMetricDependencies,
+  rooms: string[] | null
+): Promise<RecordValue[]> {
+  const raw = await query(
+    deps,
+    "组织月度入库数据",
+    deps.monthlyIndex ?? "devclaw_gitee_push_info",
+    {
+      size: 1000,
+      track_total_hits: true,
+      query: {
+        bool: {
+          filter: [
+            { term: { teamName: PROJECT_METRIC_TEAM } },
+            { terms: { timeRange: months } },
+            ...(rooms === null
+              ? [{ terms: { orgLevel: ["team", "room"] } }]
+              : [{ term: { orgLevel: "room" } }, terms("roomName", rooms)])
+          ]
         }
       },
-      {
-        developmentMode: "non_devclaw",
-        projectCount: 136,
-        avgBugCount: 8.9,
-        avgKenanIssueCount: 2,
-        kenanIssueCategories: [
-          { category: "安全", count: 180 },
-          { category: "性能", count: 92 }
-        ],
-        avgFuncPointCount: 105.2,
-        defectDensityPer100Fp: 8.46,
-        avgTestLeadDays: 31.4,
-        avgUatLeadDays: 35.2,
-        avgDeliveryDays: 22.8,
-        avgInputTokens: null,
-        avgOutputTokens: null,
-        avgPushedAdoptedLines: null,
-        inputTokensPerAdoptedLine: null,
-        outputTokensPerAdoptedLine: null,
-        samples: {
-          bug: 136,
-          kenanIssue: 136,
-          functionPoint: 129,
-          defectDensity: 126,
-          testLead: 121,
-          uatLead: 118,
-          delivery: 124,
-          token: 0,
-          codeLines: 0,
-          tokensPerLine: 0
+      _source: {
+        includes: [
+          "orgLevel",
+          "teamName",
+          "roomName",
+          "timeRange",
+          "totalPushedLines",
+          "devagentIdePushedLines",
+          "devagentCloudPushedLines",
+          "devagentCliPushedLines",
+          "updatedAt",
+          "updatedBy"
+        ]
+      }
+    }
+  )
+  const hits = raw.hits?.hits
+  const total = raw.hits?.total
+  const count = typeof total === "number" ? total : total?.value
+  if (
+    !hits ||
+    count === undefined ||
+    (typeof total === "object" && total.relation === "gte") ||
+    count !== hits.length
+  )
+    throw new Error("月度组织数据未完整返回")
+  return hits.map((hit) => record(hit._source))
+}
+
+/** 补齐仅出现在既有组织选项来源中的室，不把其他团队或未归类桶带入导出。 */
+async function traceRooms(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies
+): Promise<string[]> {
+  const rooms = new Set<string>()
+  const cursors = new Set<string>()
+  let after: RecordValue | undefined
+  for (;;) {
+    const raw = await query(deps, "团队室选项", deps.traceIndex, {
+      size: 0,
+      query: {
+        bool: {
+          filter: [
+            { term: { upperOrgLv2: PROJECT_METRIC_TEAM } },
+            { range: { startedAt: { gte: filters.range.from, lte: filters.range.to } } }
+          ]
+        }
+      },
+      aggs: {
+        rooms: {
+          composite: {
+            size: PAGE_SIZE,
+            sources: [{ room: { terms: { field: "upperOrgLv1" } } }],
+            ...(after ? { after } : {})
+          }
         }
       }
-    ],
-    pluginOptions: ["AutoBizDevOps", "CmbCowork Compose Delivery"],
-    truncated: false
+    })
+    const aggregation = record(raw.aggregations?.rooms)
+    if (!Array.isArray(aggregation.buckets)) throw new Error("团队室选项未完整返回")
+    for (const value of aggregation.buckets) {
+      const room = readOrgText(record(record(value).key).room)
+      if (room) rooms.add(room)
+    }
+    if (!aggregation.buckets.length || !aggregation.after_key) break
+    after = record(aggregation.after_key)
+    const cursor = JSON.stringify(after)
+    if (!string(after.room) || cursors.has(cursor)) throw new Error("团队室选项分页游标无效")
+    cursors.add(cursor)
+  }
+  return [...rooms]
+}
+function monthlyOverview(
+  months: string[],
+  raw: RecordValue[],
+  rooms: string[] | null,
+  code: ProjectMetricCodeOverview | null
+): ProjectMetricMonthlyCode {
+  const scopes = rooms === null ? [null] : rooms
+  const selected = months.flatMap((month) =>
+    scopes.map((room) => {
+      const records = raw.filter(
+        (p) =>
+          p.timeRange === month &&
+          p.orgLevel === (room === null ? "team" : "room") &&
+          (room === null || p.roomName === room)
+      )
+      if (records.length > 1) throw new Error("同组织同月存在重复填报记录")
+      return records[0]
+    })
+  )
+  const sum = (field: string): number | null =>
+    selected.length && selected.every((p) => p && number(p[field]) !== null)
+      ? selected.reduce((sum, p) => sum + number(p[field])!, 0)
+      : null
+  const total = sum("totalPushedLines")
+  const dates = selected
+    .map((p) => string(p?.updatedAt))
+    .filter(Boolean)
+    .sort()
+  const sources: ProjectMetricMonthlyCode["sources"] = [
+    ["devagent-ide", sum("devagentIdePushedLines")],
+    ["devagent-cloud", sum("devagentCloudPushedLines")],
+    ["devagent-cli", sum("devagentCliPushedLines")],
+    ["devclaw", code?.pushedAdoptedLines ?? null]
+  ].map(([source, lines]) => ({
+    source: source as ProjectMetricMonthlyCode["sources"][number]["source"],
+    pushedLines: lines as number | null,
+    rate: total !== null && total > 0 && lines !== null ? Number(lines) / total : null,
+    missing: total === null || lines === null
+  }))
+  const complete = sources.every((source) => !source.missing)
+  const cumulativeLines = complete
+    ? sources.reduce((sum, source) => sum + source.pushedLines!, 0)
+    : null
+  return {
+    month: projectMonthlyPeriodLabel(months),
+    totalPushedLines: total,
+    updatedAt: dates[0] || null,
+    cumulative: {
+      pushedLines: cumulativeLines,
+      rate:
+        total !== null && total > 0 && cumulativeLines !== null ? cumulativeLines / total : null,
+      missing: !complete
+    },
+    sources
   }
 }
 
-const MOCK_PROJECTS: ProjectMetricProjectItem[] = [
-  {
-    prjCode: "T26HRZ51",
-    prjName: "高风险反洗钱尽调消费逻辑改造",
-    developmentMode: "devclaw",
-    plugins: ["AutoBizDevOps"],
-    phaseStatus: "结项完成",
-    roomName: "零售基础客群经营开发室(成都)",
-    groupName: "经营分析一组",
-    bugNum: 6,
-    kenanIssueCount: 3,
-    kenanIssueCategories: [
-      { category: "安全", count: 2 },
-      { category: "性能", count: 1 }
-    ],
-    notAdjustFuns: 348.12,
-    defectDensityPer100Fp: 1.72,
-    pushedAdoptedLines: 6000,
-    createDate: "2026-07-06 00:00:00",
-    firstStStartDate: "2026-07-27 09:44:49",
-    firstStEndDate: "2026-07-27 10:20:07",
-    firstUatStartDate: "2026-07-31 00:00:00",
-    firstOnlineDate: "2026-08-03 00:00:00",
-    approvedDate: "2026-07-06 00:00:00",
-    testLeadDays: 21.41,
-    uatLeadDays: 25,
-    deliveryDays: 28,
-    totalInputTokens: 2_400_000,
-    totalOutputTokens: 180_000,
-    inputTokensPerAdoptedLine: 400,
-    outputTokensPerAdoptedLine: 30,
-    tokensPerAdoptedLine: 430
-  },
-  {
-    prjCode: "T26HTL91",
-    prjName: "客户经营平台交付优化",
-    developmentMode: "devclaw",
-    plugins: ["CmbCowork Compose Delivery"],
-    phaseStatus: "上线完成",
-    roomName: "零售客户经营开发室",
-    groupName: "经营分析二组",
-    bugNum: 3,
-    kenanIssueCount: 1,
-    kenanIssueCategories: [{ category: "性能", count: 1 }],
-    notAdjustFuns: 126.5,
-    defectDensityPer100Fp: 2.37,
-    pushedAdoptedLines: 3000,
-    createDate: "2026-07-12 00:00:00",
-    firstStStartDate: "2026-07-30 10:00:00",
-    firstStEndDate: "2026-07-31 17:00:00",
-    firstUatStartDate: "2026-08-04 00:00:00",
-    firstOnlineDate: "2026-08-08 00:00:00",
-    approvedDate: "2026-07-15 00:00:00",
-    testLeadDays: 18.42,
-    uatLeadDays: 23,
-    deliveryDays: 24,
-    totalInputTokens: 1_860_000,
-    totalOutputTokens: 142_000,
-    inputTokensPerAdoptedLine: 620,
-    outputTokensPerAdoptedLine: 47.33,
-    tokensPerAdoptedLine: 667.33
-  },
-  {
-    prjCode: "T26NON01",
-    prjName: "渠道业务流程改造",
-    developmentMode: "non_devclaw",
-    plugins: [],
-    phaseStatus: "ST完成",
-    roomName: "渠道应用研发室",
-    groupName: "渠道研发一组",
-    bugNum: 9,
-    kenanIssueCount: 0,
-    kenanIssueCategories: [],
-    notAdjustFuns: null,
-    defectDensityPer100Fp: null,
-    pushedAdoptedLines: null,
-    createDate: "2026-07-18 00:00:00",
-    firstStStartDate: "2026-08-02 09:30:00",
-    firstStEndDate: "2026-08-03 17:00:00",
-    firstUatStartDate: null,
-    firstOnlineDate: null,
-    approvedDate: "2026-07-20 00:00:00",
-    testLeadDays: 15.4,
-    uatLeadDays: null,
-    deliveryDays: null,
-    totalInputTokens: null,
-    totalOutputTokens: null,
-    inputTokensPerAdoptedLine: null,
-    outputTokensPerAdoptedLine: null,
-    tokensPerAdoptedLine: null
+async function overview(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies,
+  s: Snapshot,
+  monthly?: RecordValue[]
+): Promise<ProjectMetricOverviewData> {
+  const rooms = roomsFor(filters, deps)
+  const months = filters.selectedGroups?.length ? [] : projectCompleteMonths(filters.range)
+  const [features, code, records] = await Promise.allSettled([
+    featureCoverage(filters, deps, s),
+    deps.codeStats
+      ? deps.codeStats(
+          filters.range,
+          rooms,
+          strings(s.projects.map((p) => p.harnessProjectId)),
+          filters.selectedGroups,
+          ...(s.chatBindings.length ? ([s.chatBindings] as const) : [])
+        )
+      : Promise.reject(new Error("代码查询未配置")),
+    months.length
+      ? monthly
+        ? Promise.resolve(monthly)
+        : monthlyRecords(months, deps, rooms)
+      : Promise.resolve([])
+  ])
+  const data: ProjectMetricOverviewData = {
+    features: features.status === "fulfilled" ? features.value : null,
+    code: code.status === "fulfilled" ? code.value : null,
+    monthly: null,
+    featureError: features.status === "rejected" ? failure(features.reason) : null,
+    codeError: code.status === "rejected" ? failure(code.reason) : null,
+    monthlyError: records.status === "rejected" ? failure(records.reason) : null
   }
-]
+  if (months.length && records.status === "fulfilled") {
+    try {
+      data.monthly = monthlyOverview(months, records.value, rooms, data.code)
+    } catch (error) {
+      data.monthlyError = failure(error)
+    }
+  }
+  return data
+}
 
-export function makeMockProjectMetricGroupOptions(
-  filters: Pick<ProjectMetricFilters, "upperOrgLv1">
-): string[] {
-  if (!filters.upperOrgLv1?.length) return []
-  const rooms = new Set(filters.upperOrgLv1)
-  return uniqueSorted(
-    MOCK_PROJECTS.filter((project) => rooms.has(project.roomName)).map(
-      (project) => project.groupName
+export async function fetchProjectMetricOverview(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies
+): Promise<ProjectMetricOverviewData> {
+  validateFilters(filters)
+  return overview(filters, deps, await snapshot(deps, filters.factRefreshKey))
+}
+export async function fetchProjectMetricIndicatorExport(
+  filters: ProjectMetricFilters,
+  deps: ProjectMetricDependencies
+): Promise<ProjectMetricIndicatorExportData> {
+  validateFilters(filters)
+  const effectiveRooms = roomsFor(filters, deps)
+  const selectedGroups =
+    filters.selectedGroups?.filter(
+      (group) => effectiveRooms === null || effectiveRooms.includes(group.roomName)
+    ) ?? []
+  const groupScoped = Boolean(filters.selectedGroups?.length)
+  if (effectiveRooms?.length === 0 || (groupScoped && !selectedGroups.length))
+    throw new Error("当前没有可导出的室或组")
+  const wholeTeam = effectiveRooms === null && !groupScoped
+  const rooms =
+    effectiveRooms ?? (groupScoped ? strings(selectedGroups.map((g) => g.roomName)) : null)
+  const scopedFilters = { ...filters, upperOrgLv1: rooms ?? [], selectedGroups }
+  if (!deps.codeEvidence) throw new Error("周期代码项目依据查询未配置")
+  const ctx = await context(scopedFilters, deps)
+  if (ctx.warnings.some((w) => w.includes("不可用")))
+    throw new Error("项目累计代码或Token查询失败，请重试后导出")
+  const months = groupScoped ? [] : projectCompleteMonths(filters.range)
+  const [monthly, roomFacts, options, periodCode] = await Promise.all([
+    months.length ? monthlyRecords(months, deps, rooms) : Promise.resolve([]),
+    wholeTeam
+      ? facts(deps, organizationFilters(null), ["prjCode", "roomName"])
+      : Promise.resolve([]),
+    wholeTeam ? traceRooms(filters, deps) : Promise.resolve([]),
+    deps.codeEvidence(
+      filters.range,
+      strings(ctx.snapshot.projects.map((p) => p.harnessProjectId)),
+      rooms,
+      selectedGroups,
+      ...(ctx.snapshot.chatBindings.length ? ([ctx.snapshot.chatBindings] as const) : [])
     )
+  ] as const)
+  const projects = new Map(
+    ctx.items.map((project) => [
+      project.prjCode,
+      {
+        project,
+        factAvailable: true,
+        eligibleBindingCount: bindingCount(ctx.snapshot, project.prjCode)
+      }
+    ])
+  )
+  const fullRelationFeatures = strings(ctx.items.flatMap((p) => p.featureCodes))
+  const addReference = (raw: RecordValue): void => {
+    const code = string(raw.prjCode)
+    if (!code) throw new Error("项目依据缺少企业项目编号")
+    if (projects.has(code)) return
+    const project = parseFact(raw, ctx.snapshot)
+    project.pushedAdoptedLines = null
+    project.totalInputTokens = null
+    project.totalOutputTokens = null
+    projects.set(code, {
+      project,
+      factAvailable: true,
+      eligibleBindingCount: bindingCount(ctx.snapshot, code)
+    })
+  }
+  const intelligentFeatures = new Set<string>()
+  for (const batch of chunks(fullRelationFeatures)) {
+    const associated = await facts(
+      deps,
+      [PROJECT_RETENTION_FILTER, { terms: { featureCodes: batch } }],
+      wholeTeam ? FACT_FIELDS : ["prjCode", "featureCodes"]
+    )
+    for (const raw of associated) {
+      if (wholeTeam) addReference(raw)
+      if (bindingCount(ctx.snapshot, string(raw.prjCode)))
+        for (const feature of strings(raw.featureCodes)) intelligentFeatures.add(feature)
+    }
+  }
+  const byHarness = new Map(ctx.snapshot.projects.map((p) => [p.harnessProjectId, p.prjCode]))
+  const groupsWithCode: ProjectMetricGroup[] = []
+  const codeByProject = new Map<
+    string,
+    {
+      roomName: string
+      groupName?: string
+      prjCode: string
+      pushedAdoptedLines: number
+      pushedEffectiveGeneratedLines: number
+    }
+  >()
+  for (const code of periodCode) {
+    const prjCode = code.prjCode ?? byHarness.get(code.harnessProjectId)
+    if (!prjCode) throw new Error("周期代码依据存在无有效精益关联的项目")
+    if (
+      ![code.pushedAdoptedLines, code.pushedEffectiveGeneratedLines].every(
+        (value) => Number.isFinite(value) && value >= 0
+      )
+    )
+      throw new Error("周期代码项目依据行数无效")
+    const roomName = readOrgText(code.roomName) ?? (wholeTeam ? "" : DASHBOARD_UNCLASSIFIED_ORG)
+    const groupName =
+      !wholeTeam && typeof code.groupName === "string" && readOrgText(code.groupName)
+        ? code.groupName
+        : undefined
+    if (rooms !== null && !rooms.includes(roomName)) continue
+    if (!matchesProjectMetricGroups({ roomName, groupName }, selectedGroups)) continue
+    if (groupName) groupsWithCode.push({ roomName, groupName })
+    if (code.hasPushedCode === false) continue
+    const key = JSON.stringify([roomName, groupName, prjCode])
+    const entry = codeByProject.get(key) ?? {
+      roomName,
+      ...(groupName === undefined ? {} : { groupName }),
+      prjCode,
+      pushedAdoptedLines: 0,
+      pushedEffectiveGeneratedLines: 0
+    }
+    entry.pushedAdoptedLines += code.pushedAdoptedLines
+    entry.pushedEffectiveGeneratedLines += code.pushedEffectiveGeneratedLines
+    codeByProject.set(key, entry)
+  }
+  const missing = strings([...codeByProject.values()].map((c) => c.prjCode)).filter(
+    (code) => !projects.has(code)
+  )
+  const referenceScope = wholeTeam
+    ? [PROJECT_RETENTION_FILTER]
+    : await projectScopeFilters(scopedFilters, deps)
+  for (const batch of chunks(missing)) {
+    const related = await facts(deps, [{ terms: { prjCode: batch } }, ...referenceScope])
+    for (const raw of related) addReference(raw)
+  }
+  for (const code of missing)
+    if (!projects.has(code))
+      projects.set(code, {
+        project: {
+          ...parseFact({ prjCode: code }, ctx.snapshot),
+          pushedAdoptedLines: null,
+          totalInputTokens: null,
+          totalOutputTokens: null
+        },
+        factAvailable: false,
+        eligibleBindingCount: bindingCount(ctx.snapshot, code)
+      })
+  const featureProjects = new Map<string, string[]>()
+  for (const { project } of projects.values())
+    for (const featureCode of project.featureCodes) {
+      const codes = featureProjects.get(featureCode) ?? []
+      codes.push(project.prjCode)
+      featureProjects.set(featureCode, codes)
+    }
+  const completeRelations = new Set(fullRelationFeatures)
+  const projectList = [...projects.values()].sort((a, b) =>
+    a.project.prjCode.localeCompare(b.project.prjCode)
+  )
+  const visibleProjects = wholeTeam
+    ? projectList
+    : projectList.filter(
+        ({ project }) =>
+          project.teamName === PROJECT_METRIC_TEAM &&
+          rooms?.includes(project.roomName) &&
+          matchesProjectMetricGroups(project, selectedGroups)
+      )
+  const visibleByCode = new Map(visibleProjects.map(({ project }) => [project.prjCode, project]))
+  const featureCodes = strings(visibleProjects.flatMap(({ project }) => project.featureCodes))
+  const featureRecords = await readFeatureMetadata(featureCodes, deps)
+  for (const { project } of visibleProjects)
+    project.features = project.featureCodes.map((featureCode) => ({
+      featureCode,
+      featureName: string(featureRecords.get(featureCode)?.featureName) || null
+    }))
+  const evidence: ProjectMetricIndicatorExportData["evidence"] = {
+    projects: visibleProjects,
+    features: featureCodes.map((featureCode) => {
+      const raw = featureRecords.get(featureCode)
+      const associated = featureProjects.get(featureCode) ?? []
+      return {
+        featureCode,
+        featureName: string(raw?.featureName) || null,
+        approvedDate: string(raw?.approvedDate) || null,
+        syncedAt: string(raw?.syncedAt) || null,
+        syncBatchNo: string(raw?.syncBatchNo) || null,
+        classificationComplete: completeRelations.has(featureCode),
+        intelligent: intelligentFeatures.has(featureCode),
+        projectCodes: associated.filter((code) => visibleByCode.has(code)).sort()
+      }
+    }),
+    code: [...codeByProject.values()]
+      .sort(
+        (a, b) =>
+          a.roomName.localeCompare(b.roomName, "zh-CN") ||
+          (a.groupName ?? "").localeCompare(b.groupName ?? "", "zh-CN") ||
+          a.prjCode.localeCompare(b.prjCode)
+      )
+      .map((code) => ({
+        ...code,
+        prjName: visibleByCode.get(code.prjCode)?.prjName || null,
+        projectRoomName: visibleByCode.get(code.prjCode)?.roomName || null
+      })),
+    monthly: monthly.map((raw) => ({
+      orgLevel: raw.orgLevel as "team" | "room",
+      teamName: string(raw.teamName),
+      roomName: string(raw.roomName) || null,
+      month: string(raw.timeRange),
+      totalPushedLines: number(raw.totalPushedLines),
+      devagentIdePushedLines: number(raw.devagentIdePushedLines),
+      devagentCloudPushedLines: number(raw.devagentCloudPushedLines),
+      devagentCliPushedLines: number(raw.devagentCliPushedLines),
+      updatedAt: string(raw.updatedAt) || null,
+      updatedBy: string(raw.updatedBy) || null
+    }))
+  }
+  const exportRooms = rooms
+    ? [...rooms].sort((a, b) => a.localeCompare(b, "zh-CN"))
+    : strings([
+        ...options,
+        ...roomFacts.map((p) => p.roomName),
+        ...monthly.filter((p) => p.orgLevel === "room").map((p) => p.roomName),
+        ...evidence.code.map((p) => readOrgText(p.roomName))
+      ])
+  const completeContext = {
+    ...ctx,
+    items: visibleProjects.filter((p) => p.factAvailable).map((p) => p.project)
+  }
+  const forScope = (roomName: string | null, group?: ProjectMetricGroup) => {
+    const scopeFilters = {
+      ...scopedFilters,
+      upperOrgLv1: roomName === null ? [] : [roomName],
+      selectedGroups: group ? [group] : []
+    }
+    const candidates = new Set(
+      completeContext.items
+        .filter((p) => !projectCandidateReason(p, scopeFilters))
+        .flatMap((p) => p.featureCodes)
+    )
+    const intelligent = [...candidates].filter((feature) => intelligentFeatures.has(feature)).length
+    const lines = evidence.code.filter(
+      (p) =>
+        (roomName === null || p.roomName === roomName) &&
+        (!group || p.groupName === group.groupName)
+    )
+    const pushedAdoptedLines = lines.reduce((sum, p) => sum + p.pushedAdoptedLines, 0)
+    const pushedEffectiveGeneratedLines = lines.reduce(
+      (sum, p) => sum + p.pushedEffectiveGeneratedLines,
+      0
+    )
+    const code = {
+      pushedAdoptedLines,
+      pushedEffectiveGeneratedLines,
+      pushedAdoptionRate:
+        pushedEffectiveGeneratedLines > 0
+          ? pushedAdoptedLines / pushedEffectiveGeneratedLines
+          : null
+    }
+    return {
+      summary: summarize(completeContext, scopeFilters),
+      overview: {
+        features: {
+          total: candidates.size,
+          intelligent,
+          rate: candidates.size ? intelligent / candidates.size : null
+        },
+        code,
+        monthly:
+          months.length && !group
+            ? monthlyOverview(months, monthly, roomName === null ? null : [roomName], code)
+            : null,
+        featureError: null,
+        codeError: null,
+        monthlyError: null
+      }
+    }
+  }
+  const groups = wholeTeam
+    ? undefined
+    : uniqueGroups(groupScoped ? selectedGroups : [...ctx.items, ...groupsWithCode])
+  return {
+    team: wholeTeam ? forScope(null) : null,
+    rooms: groupScoped ? [] : exportRooms.map((roomName) => ({ roomName, ...forScope(roomName) })),
+    groups: groups?.map((group) => ({ ...group, ...forScope(group.roomName, group) })),
+    evidence,
+    exportedAt: formatProjectDate(Date.now())
+  }
+}
+
+function groupOptionProjectFilters(options: ProjectMetricGroupOptions): ProjectMetricFilters {
+  validateFilters(options)
+  if (!["month", "week", "day", "custom"].includes(options.granularity))
+    throw new Error("组候选日期类型无效")
+  if (options.granularity === "month") return options
+  const day = 86_400_000
+  return {
+    ...options,
+    range: {
+      from: formatProjectDate(projectDateMillis(options.range.from)! - 15 * day),
+      to: formatProjectDate(projectDateMillis(options.range.to)! + 15 * day)
+    }
+  }
+}
+
+function uniqueGroups(records: Array<{ roomName: string; groupName?: string }>): ProjectMetricGroup[] {
+  const groups = new Map<string, ProjectMetricGroup>()
+  for (const record of records) {
+    const roomName = readOrgText(record.roomName)
+    if (
+      roomName &&
+      roomName !== DASHBOARD_UNCLASSIFIED_ORG &&
+      typeof record.groupName === "string" &&
+      readOrgText(record.groupName)
+    ) {
+      const group = { roomName, groupName: record.groupName }
+      groups.set(projectMetricGroupKey(group), group)
+    }
+  }
+  return [...groups.values()].sort(
+    (a, b) =>
+      a.roomName.localeCompare(b.roomName, "zh-CN") ||
+      a.groupName.trim().localeCompare(b.groupName.trim(), "zh-CN") ||
+      a.groupName.localeCompare(b.groupName)
   )
 }
 
+export async function fetchProjectMetricGroupOptions(
+  options: ProjectMetricGroupOptions,
+  deps: ProjectMetricDependencies
+): Promise<ProjectMetricGroup[]> {
+  const filters = groupOptionProjectFilters(options)
+  const rooms = roomsFor(filters, deps)
+  if (!rooms?.length) return []
+  const field = (await deps.factGroupField?.()) ?? "groupName"
+  const groups: ProjectMetricGroup[] = []
+  const cursors = new Set<string>()
+  let after: RecordValue | undefined
+  for (;;) {
+    const raw = await query(deps, "项目室组候选", deps.factIndex, {
+      size: 0,
+      track_total_hits: false,
+      query: { bool: { filter: [...organizationFilters(rooms), periodFilter(filters)] } },
+      aggs: {
+        groups: {
+          composite: {
+            size: PAGE_SIZE,
+            sources: [{ room: { terms: { field: "roomName" } } }, { group: { terms: { field } } }],
+            ...(after ? { after } : {})
+          }
+        }
+      }
+    })
+    const page = record(raw.aggregations?.groups)
+    if (!Array.isArray(page.buckets)) throw new Error("项目室组候选未完整返回")
+    for (const bucket of page.buckets) {
+      const key = record(record(bucket).key)
+      if (typeof key.room === "string" && typeof key.group === "string")
+        groups.push({ roomName: key.room, groupName: key.group })
+    }
+    if (!page.buckets.length || !page.after_key) return uniqueGroups(groups)
+    after = record(page.after_key)
+    const cursor = JSON.stringify(after)
+    if (typeof after.room !== "string" || typeof after.group !== "string" || cursors.has(cursor))
+      throw new Error("项目室组候选分页游标无效")
+    cursors.add(cursor)
+  }
+}
+
+export function makeMockProjectMetricGroupOptions(
+  options: ProjectMetricGroupOptions
+): ProjectMetricGroup[] {
+  const filters = groupOptionProjectFilters(options)
+  if (!filters.upperOrgLv1?.length) return []
+  return uniqueGroups(mockItems().filter((project) => !projectCandidateReason(project, filters)))
+}
+function mockItems(): ProjectMetricProjectItem[] {
+  const snapshot: Snapshot = {
+    projects: [],
+    byCode: new Map(),
+    pluginOptions: ["CMBDevClaw"],
+    chatBindings: [],
+    chatByCode: new Map()
+  }
+  for (const row of PROJECT_METRIC_MOCK_TELEMETRY)
+    snapshot.byCode.set(row.prjCode, [
+      { harnessProjectId: `mock-${row.prjCode}`, prjCode: row.prjCode, adapterName: "CMBDevClaw" }
+    ])
+  return PROJECT_METRIC_MOCK_PROJECTS.map((fact) => {
+    const project = parseFact(fact, snapshot)
+    project.features = project.featureCodes.map((featureCode) => ({
+      featureCode,
+      featureName: PROJECT_METRIC_MOCK_FEATURES.find(
+        (feature) => feature.featureCode === featureCode
+      )!.featureName
+    }))
+    const telemetry = PROJECT_METRIC_MOCK_TELEMETRY.find((row) => row.prjCode === project.prjCode)
+    if (telemetry) {
+      project.totalInputTokens = telemetry.input
+      project.totalOutputTokens = telemetry.output
+      project.pushedAdoptedLines = telemetry.lines
+      project.inputTokensPerAdoptedLine = telemetry.input / telemetry.lines
+      project.outputTokensPerAdoptedLine = telemetry.output / telemetry.lines
+      project.tokensPerAdoptedLine = (telemetry.input + telemetry.output) / telemetry.lines
+    }
+    return project
+  })
+}
+function mockSummary(
+  items: ProjectMetricProjectItem[],
+  filters: ProjectMetricFilters
+): ProjectMetricSummaryData {
+  return {
+    groups: projectMetricGroups(items, filters),
+    pluginOptions: ["CMBDevClaw"],
+    truncated: false,
+    warnings: [PROJECT_CALENDAR_NOTE]
+  }
+}
+function mockCodeEvidence(
+  range: ProjectMetricFilters["range"]
+): ProjectMetricIndicatorExportData["evidence"]["code"] {
+  return PROJECT_METRIC_MOCK_CODE.filter((event) => projectInPeriod(event.generatedAt, range)).map(
+    (event) => {
+      const project = PROJECT_METRIC_MOCK_PROJECTS.find((item) => item.prjCode === event.prjCode)!
+      return {
+        roomName: PROJECT_METRIC_MOCK_ROOMS[event.room],
+        groupName: `示例开发组${event.room + 1}`,
+        prjCode: event.prjCode,
+        prjName: project.prjName,
+        projectRoomName: project.roomName,
+        pushedAdoptedLines: event.adopted,
+        pushedEffectiveGeneratedLines: event.effective
+      }
+    }
+  )
+}
+function mockOverview(
+  filters: ProjectMetricFilters,
+  items: ProjectMetricProjectItem[],
+  codeEvidence: ProjectMetricIndicatorExportData["evidence"]["code"],
+  monthlyRecords: ReturnType<typeof projectMetricMockMonthlyRecords>
+): ProjectMetricOverviewData {
+  const candidates = new Set(
+    items
+      .filter((project) => !projectCandidateReason(project, filters))
+      .flatMap((project) => project.featureCodes)
+  )
+  const intelligent = new Set(
+    items
+      .filter((project) => project.developmentMode === "devclaw")
+      .flatMap((project) => project.featureCodes)
+  )
+  const intelligentCount = [...candidates].filter((code) => intelligent.has(code)).length
+  const selectedCode = codeEvidence.filter(
+    (row) => (!filters.upperOrgLv1?.length || filters.upperOrgLv1.includes(row.roomName)) &&
+      matchesProjectMetricGroups(row, filters.selectedGroups)
+  )
+  const pushedAdoptedLines = selectedCode.reduce((sum, row) => sum + row.pushedAdoptedLines, 0)
+  const pushedEffectiveGeneratedLines = selectedCode.reduce(
+    (sum, row) => sum + row.pushedEffectiveGeneratedLines,
+    0
+  )
+  const code = {
+    pushedAdoptedLines,
+    pushedEffectiveGeneratedLines,
+    pushedAdoptionRate: pushedEffectiveGeneratedLines
+      ? pushedAdoptedLines / pushedEffectiveGeneratedLines
+      : null
+  }
+  const months = projectCompleteMonths(filters.range)
+  return {
+    features: {
+      total: candidates.size,
+      intelligent: intelligentCount,
+      rate: candidates.size ? intelligentCount / candidates.size : null
+    },
+    code,
+    monthly: months.length && !filters.selectedGroups?.length
+      ? monthlyOverview(
+          months,
+          monthlyRecords,
+          filters.upperOrgLv1?.length ? filters.upperOrgLv1 : null,
+          code
+        )
+      : null,
+    featureError: null,
+    codeError: null,
+    monthlyError: null
+  }
+}
+export function makeMockProjectMetricSummary(
+  filters: ProjectMetricFilters
+): ProjectMetricSummaryData {
+  return mockSummary(mockItems(), filters)
+}
 export function makeMockProjectMetricProjects(
   filters: ProjectMetricFilters,
   options: ProjectMetricListOptions = {}
 ): ProjectMetricProjectsData {
-  const mode = options.developmentMode ?? "all"
-  const keyword = asString(options.keyword).toLocaleLowerCase("zh-CN")
-  const departmentKeyword = asString(options.departmentKeyword).toLocaleLowerCase("zh-CN")
-  const adapterName = asString(filters.adapterName)
-  const tokenConsumptionFiltered = hasTokenConsumptionFilter(filters)
-  const filtered = MOCK_PROJECTS.filter((item) => mode === "all" || item.developmentMode === mode)
-    .filter((item) => !filters.upperOrgLv1?.length || filters.upperOrgLv1.includes(item.roomName))
-    .filter((item) => !filters.groupNames?.length || filters.groupNames.includes(item.groupName))
-    .filter((item) => !adapterName || item.plugins.includes(adapterName))
-    .filter(
-      (item) =>
-        !tokenConsumptionFiltered ||
-        (item.developmentMode === "devclaw" &&
-          matchesTokenConsumptionFilter(
-            { input: item.totalInputTokens ?? 0, output: item.totalOutputTokens ?? 0 },
-            filters
-          ))
-    )
-    .filter(
-      (item) =>
-        !keyword ||
-        item.prjCode.toLocaleLowerCase("zh-CN").includes(keyword) ||
-        item.prjName.toLocaleLowerCase("zh-CN").includes(keyword)
-    )
-    .filter(
-      (item) =>
-        !departmentKeyword ||
-        item.roomName.toLocaleLowerCase("zh-CN").includes(departmentKeyword) ||
-        item.groupName.toLocaleLowerCase("zh-CN").includes(departmentKeyword)
-    )
-  const sortBy = options.sortBy ?? "deliveryDays"
-  const direction = options.sortOrder === "asc" ? 1 : -1
-  const sorted = [...filtered].sort((left, right) => {
-    const leftValue = left[sortBy]
-    const rightValue = right[sortBy]
-    if (leftValue === null && rightValue !== null) return 1
-    if (leftValue !== null && rightValue === null) return -1
-    if (leftValue !== null && rightValue !== null && leftValue !== rightValue) {
-      return (leftValue - rightValue) * direction
-    }
-    return left.prjCode.localeCompare(right.prjCode)
-  })
-  const pageSize = options.exportAll
-    ? PROJECT_METRIC_JOIN_KEY_LIMIT
-    : normalizePageSize(options.pageSize)
-  const page = options.exportAll ? 1 : normalizePage(options.page, pageSize)
+  validateMetricSample(options)
   return {
-    items: sorted.slice((page - 1) * pageSize, page * pageSize),
-    total: sorted.length,
-    page,
-    pageSize,
-    truncated: false
+    ...selectProjectMetricProjects(mockItems(), filters, options),
+    truncated: false,
+    warnings: [PROJECT_CALENDAR_NOTE]
+  }
+}
+export function makeMockProjectMetricTrend(
+  filters: ProjectMetricTrendFilters
+): ProjectMetricTrendData {
+  const items = mockItems()
+  return {
+    months: recentMonths().map(({ month, range }) => ({
+      month,
+      groups: projectMetricGroups(items, { ...filters, range }, false)
+    })),
+    truncated: false,
+    warnings: [PROJECT_CALENDAR_NOTE]
+  }
+}
+export function makeMockProjectMetricOverview(
+  filters: ProjectMetricFilters
+): ProjectMetricOverviewData {
+  return mockOverview(
+    filters,
+    mockItems(),
+    mockCodeEvidence(filters.range),
+    projectMetricMockMonthlyRecords(projectCompleteMonths(filters.range))
+  )
+}
+export function makeMockProjectMetricIndicatorExport(
+  filters: ProjectMetricFilters
+): ProjectMetricIndicatorExportData {
+  const allProjects = mockItems()
+  const groups = filters.selectedGroups ?? []
+  const roomNames = groups.length
+    ? strings(groups.map((group) => group.roomName)).filter(
+        (room) => !filters.upperOrgLv1?.length || filters.upperOrgLv1.includes(room)
+      )
+    : filters.upperOrgLv1?.length ? filters.upperOrgLv1 : PROJECT_METRIC_MOCK_ROOMS
+  const wholeTeam = !filters.upperOrgLv1?.length && !groups.length
+  const projects = allProjects.filter(
+    (p) => roomNames.includes(p.roomName) && matchesProjectMetricGroups(p, groups)
+  )
+  const code = mockCodeEvidence(filters.range).filter(
+    (row) => roomNames.includes(row.roomName) && matchesProjectMetricGroups(row, groups)
+  )
+  const records = groups.length ? [] : projectMetricMockMonthlyRecords(projectCompleteMonths(filters.range))
+    .filter((row) => wholeTeam || (row.orgLevel === "room" && roomNames.includes(row.roomName)))
+  const forScope = (rooms: string[], scopeGroups: ProjectMetricGroup[] = []) => {
+    const scope = { ...filters, upperOrgLv1: rooms, selectedGroups: scopeGroups }
+    return {
+      summary: mockSummary(projects, scope),
+      overview: mockOverview(scope, allProjects, code, records)
+    }
+  }
+  const exportGroups = wholeTeam ? undefined : uniqueGroups(groups.length
+    ? groups.filter((group) => roomNames.includes(group.roomName))
+    : [
+        ...projects.filter((p) => !projectCandidateReason(p, filters) || !projectCandidateReason(p, filters, true)),
+        ...code.map(({ roomName, groupName }) => ({ roomName, groupName: groupName ?? "" }))
+      ])
+  return {
+    team: wholeTeam ? forScope([]) : null,
+    rooms: groups.length ? [] : roomNames.map((roomName) => ({ roomName, ...forScope([roomName]) })),
+    groups: exportGroups?.map((group) => ({ ...group, ...forScope([group.roomName], [group]) })),
+    evidence: {
+      projects: projects.map((project) => ({
+        project,
+        factAvailable: true,
+        eligibleBindingCount: project.developmentMode === "devclaw" ? 1 : 0
+      })),
+      features: PROJECT_METRIC_MOCK_FEATURES.map((feature) => ({
+        ...feature,
+        syncedAt: "2026-11-16 16:46:28",
+        syncBatchNo: "mock-20261116",
+        projectCodes: projects
+          .filter((project) => project.featureCodes.includes(feature.featureCode))
+          .map((project) => project.prjCode),
+        intelligent: allProjects.some((p) =>
+          p.developmentMode === "devclaw" && p.featureCodes.includes(feature.featureCode)
+        ),
+        classificationComplete: true
+      })),
+      code,
+      monthly: records.map((row) => ({ ...row, month: row.timeRange }))
+    },
+    exportedAt: formatProjectDate(Date.now())
   }
 }

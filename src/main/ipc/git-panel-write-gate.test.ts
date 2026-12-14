@@ -1,9 +1,11 @@
+import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+import { prepareGitPanelWrite } from "../services/git-worktree-write-gate"
 
 type Handler = (_event: unknown, payload: unknown) => Promise<unknown>
 const { handlers, thread } = vi.hoisted(() => ({
@@ -34,6 +36,33 @@ const panelBusy = /当前工作树正在切换或创建分支/
 const checkoutBusy = /当前工作树正在执行 Git 面板写入/
 const branchChanged = /当前工作树已切换分支/
 
+it("excludes overlapping panel writes to the same authorized checkout", async () => {
+  const root = mkdtempSync(join(tmpdir(), "authorized-gate-"))
+  const first = prepareGitPanelWrite("exclusive-panel")
+  const other = prepareGitPanelWrite("exclusive-panel")
+  const workspace = prepareGitPanelWrite()
+  try {
+    const release = await first.reserve(root, Promise.resolve(root))
+    try {
+      await expect(other.reserve(root, Promise.resolve(root))).rejects.toThrow()
+      await expect(workspace.reserve(root, Promise.resolve(root))).rejects.toThrow()
+    } finally {
+      release()
+    }
+    const releaseWorkspace = await workspace.reserve(root, Promise.resolve(root))
+    try {
+      await expect(other.reserve(root, Promise.resolve(root))).rejects.toThrow()
+    } finally {
+      releaseWorkspace()
+    }
+  } finally {
+    first.dispose()
+    other.dispose()
+    workspace.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 describe.skipIf(process.platform === "win32")("Git panel and checkout write exclusion", () => {
   let harness: string
   let realGit: string
@@ -61,10 +90,14 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
       }
     }).replace(/\r?\n$/, "")
 
-  const invoke = (channel: string, payload: unknown): Promise<unknown> => {
+  const invoke = (
+    channel: string,
+    payload: unknown,
+    event: unknown = { sender: Object.assign(new EventEmitter(), { id: 5 }) }
+  ): Promise<unknown> => {
     const handler = handlers.get(channel)
     if (!handler) throw new Error(`Missing IPC handler ${channel}`)
-    return handler(null, payload)
+    return handler(event, payload)
   }
   const panel = (action: string, path?: string, fields: Record<string, unknown> = {}) =>
     invoke(`workspace:${action}`, {
@@ -123,7 +156,7 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     const { registerGitHandlers } = await import("./git")
     const { registerModelHandlers, invalidateGitPanelHeadCaches } = await import("./models")
     registerGitHandlers(invalidateGitPanelHeadCaches)
-    registerModelHandlers(ipcMain)
+    registerModelHandlers(ipcMain, () => null, (event) => event.sender.id === 211)
   })
 
   beforeEach(() => {
@@ -195,6 +228,113 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     return pending
   }
 
+  it("reviews, commits, pushes and reverts selected knowledge files in the write workspace", async () => {
+    const { knowledgeDirectory, mergeCloudKnowledgeState, writeKnowledgeState } =
+      await import("../services/knowledge-base-state")
+    const idKey = "knowledge-git-test"
+    await writeKnowledgeState(
+      mergeCloudKnowledgeState(null, [
+        {
+          idKey,
+          knowledgeType: 1,
+          name: "Knowledge",
+          description: "",
+          ownerId: "",
+          ownerName: "",
+          repoUrl: "https://example.test/knowledge.git",
+          sshUrl: null,
+          gitRef: "main"
+        }
+      ])
+    )
+    const write = knowledgeDirectory(idKey, "write")
+    mkdirSync(write, { recursive: true })
+    const remote = join(harness, "knowledge-remote.git")
+    git(harness, "clone", "-q", "--bare", source, remote)
+    git(harness, "clone", "-q", remote, write)
+    git(write, "config", "user.email", "audit@example.test")
+    git(write, "config", "user.name", "Audit")
+    git(write, "config", "core.hooksPath", join(harness, "no-hooks"))
+    git(write, "config", "commit.gpgSign", "false")
+    writeFileSync(join(write, "tracked.txt"), "knowledge change\n")
+    writeFileSync(join(write, "keep.txt"), "leave pending\n")
+    const event = { sender: Object.assign(new EventEmitter(), { id: 211 }) }
+    const payload = {
+      threadId: "knowledge:test",
+      options: { knowledgeBaseId: idKey, worktreePath: repoA }
+    }
+    const metadataBefore = thread.metadata
+    await expect(invoke("workspace:getGitPanelMeta", payload, event)).resolves.toMatchObject({
+      success: true,
+      worktreeBranch: "main"
+    })
+    await expect(invoke("workspace:getGitPanelDiffs", payload, event)).resolves.toMatchObject({
+      success: true,
+      files: expect.arrayContaining(
+        [{ path: "tracked.txt" }, { path: "keep.txt" }].map((file) => expect.objectContaining(file))
+      )
+    })
+    await expect(
+      invoke(
+        "workspace:getGitPanelFileDiff",
+        {
+          ...payload,
+          filePath: "tracked.txt"
+        },
+        event
+      )
+    ).resolves.toMatchObject({
+      success: true,
+      file: { diff: expect.stringContaining("+knowledge change") }
+    })
+    await expect(
+      invoke("workspace:commitWorktree", {
+        ...payload,
+        message: "缺少任务卡片",
+        filePaths: ["tracked.txt"]
+      })
+    ).resolves.toMatchObject({ success: false, error: "请选择任务卡片并填写提交说明" })
+    const message = "TASK-123 #comment 更新知识库 #CMBDevClaw"
+    await expect(
+      invoke("workspace:commitWorktree", {
+        ...payload,
+        message,
+        filePaths: ["tracked.txt"]
+      })
+    ).resolves.toEqual({ success: true })
+    expect(git(write, "log", "-1", "--format=%s")).toBe(message)
+    expect(git(write, "show", "HEAD:tracked.txt")).toBe("knowledge change")
+    expect(git(write, "status", "--porcelain")).toBe("?? keep.txt")
+    await expect(invoke("workspace:getGitPanelMeta", payload, event)).resolves.toMatchObject({
+      success: true,
+      pendingCommits: [expect.objectContaining({ message })]
+    })
+    await expect(
+      invoke("workspace:pushWorktree", {
+        ...payload,
+        options: {
+          ...payload.options,
+          pushRequest: { operationId: "549847bb-fb9e-4613-862b-8b10c5167d0a" }
+        }
+      }, event)
+    ).resolves.toMatchObject({ success: true, autoCommitted: false })
+    expect(git(remote, "show", "main:tracked.txt")).toBe("knowledge change")
+    expect(git(write, "status", "--porcelain")).toBe("?? keep.txt")
+    writeFileSync(join(write, "tracked.txt"), "change to discard\n")
+    writeFileSync(join(write, "discard.txt"), "untracked to discard\n")
+    await expect(invoke("workspace:rejectWorktreeChanges", payload)).resolves.toMatchObject({
+      success: false,
+      error: "请选择要回退的文件"
+    })
+    await expect(
+      invoke("workspace:rejectWorktreeChanges", { ...payload, filePaths: ["tracked.txt", "discard.txt"] })
+    ).resolves.toMatchObject({ success: true, revertedFileCount: 2 })
+    expect(readFileSync(join(write, "tracked.txt"), "utf8")).toBe("knowledge change\n")
+    expect(git(write, "status", "--porcelain")).toBe("?? keep.txt")
+    expect(git(repoA, "show", "HEAD:tracked.txt")).toBe("before")
+    expect(thread.metadata).toBe(metadataBefore)
+  })
+
   it("keeps Pull on its original branch while alias checkouts fail busy and another repo can switch", async () => {
     const result = await whileGitRuns(nested, "pull", () => panel("pullWorktree", nested), async () => {
       await expect(checkout("switchBranch", alias, "topic")).resolves.toMatchObject({
@@ -263,12 +403,14 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     expect(git(repoA, "rev-parse", "main")).toBe(expectedTip)
 
     git(repoA, "checkout", "-q", "topic")
+    const selectedTip = git(repoA, "rev-parse", "HEAD")
     thread.metadata = JSON.stringify({ workspacePath: repoA, worktreeBranch: "main" })
     const result = await whileGitRuns(repoA, "push", () => panel("pushWorktree"), async () => {
       const args = readFileSync(join(harness, "args"), "utf8").trimEnd().split("\n")
-      expect(args.slice(2)).toEqual(["push", "-u", "origin", "refs/heads/topic"])
+      expect(args.slice(2)).toEqual(["push", "--recurse-submodules=no", "origin", selectedTip + ":refs/heads/topic"])
     }, true)
-    expect(result).toMatchObject({ success: false, error: expect.stringContaining("deliberate Git error") })
+    expect(result).toMatchObject({ success: false, kind: "failed" })
+    expect(JSON.stringify(result)).not.toContain("deliberate Git error")
   }, 15_000)
 
   it("pulls the branch tip when origin has an older tag with the same name", async () => {
@@ -308,7 +450,8 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
 
     const result = await whileGitRuns(repoA, "symbolic-ref", () => panel(action, repoA), async () => {}, true)
 
-    expect(result).toMatchObject({ success: false, error: expect.stringContaining("deliberate Git error") })
+    expect(result).toMatchObject({ success: false, kind: "failed" })
+    expect(JSON.stringify(result)).not.toContain("deliberate Git error")
     expect(existsSync(join(harness, "writes"))).toBe(false)
     expect(git(repoA, "symbolic-ref", "HEAD")).toBe("refs/heads/topic")
     expect(git(repoA, "rev-parse", "refs/heads/topic")).toBe(topicBefore)

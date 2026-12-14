@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
-  beginOpenResourcePreviewIntent,
+  invalidateOpenResourcePreviewIntent,
   isCurrentOpenResourcePreviewIntent,
   onOpenResourcePreview,
   type OpenResourcePreviewDetail
@@ -9,7 +9,7 @@ import {
 export function useResourcePreviewRequest(
   threadId: string | null,
   enabled = true,
-  onRequest?: (request: OpenResourcePreviewDetail) => void
+  onRequest?: (request: OpenResourcePreviewDetail) => boolean | void
 ): {
   request: OpenResourcePreviewDetail | null
   clear: () => void
@@ -21,7 +21,7 @@ export function useResourcePreviewRequest(
   useEffect(() => {
     const previousThreadId = previousThreadIdRef.current
     if (previousThreadId && previousThreadId !== threadId) {
-      beginOpenResourcePreviewIntent(previousThreadId)
+      invalidateOpenResourcePreviewIntent(previousThreadId)
     }
     previousThreadIdRef.current = threadId
   }, [threadId])
@@ -40,8 +40,8 @@ export function useResourcePreviewRequest(
         return
       }
       latestAcceptedIntentIdRef.current = detail.intentId
-      onRequest?.(detail)
-      setRequest(detail)
+      const routedElsewhere = onRequest?.(detail) === true
+      setRequest(routedElsewhere ? null : detail)
     })
   }, [enabled, onRequest, threadId])
 

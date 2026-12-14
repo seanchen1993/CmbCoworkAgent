@@ -23,6 +23,12 @@ import {
   type UpdateMarker
 } from "./update-marker"
 import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
+import {
+  checkMacAppUpdateStartup,
+  hasMacAppBackup,
+  markMacAppUpdateReady,
+  rollbackMacAppUpdate
+} from "./macos-app-update"
 
 const ROLLBACK_ATTEMPT_MARKER_TTL_MS = 30 * 60 * 1000
 const FULL_BACKUP_CLEANUP_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -139,6 +145,7 @@ export interface StartupCheckResult {
 }
 
 export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
+  if (process.platform === "darwin") return checkMacAppUpdateStartup()
   const markerPath = getMarkerPath()
   updaterLog.log("[Updater] Startup self-check:", {
     currentVersion: app.getVersion(),
@@ -373,6 +380,10 @@ function holdFullBackupCleanup(marker: UpdateMarker): void {
 }
 
 export function markFullBackupCleanupReady(startupResult: StartupCheckResult): void {
+  if (process.platform === "darwin") {
+    void markMacAppUpdateReady()
+    return
+  }
   const state = readFullBackupCleanupState()
   if (!state || state.state !== "hold") {
     return
@@ -1089,6 +1100,7 @@ function executeRollback(backupAsarPath: string): void {
  * Tries local backup first, then downloads from server if needed.
  */
 export async function rollbackToPrevious(baseUrl: string): Promise<void> {
+  if (process.platform === "darwin") return rollbackMacAppUpdate()
   clearPendingUpdateChain()
   const backupPath = getBackupPath()
   const fullBackupDir = getFullBackupDir()
@@ -1134,5 +1146,6 @@ export async function rollbackToPrevious(baseUrl: string): Promise<void> {
  * Check if a rollback is available (local backup or server rollback info).
  */
 export function isRollbackAvailable(): boolean {
+  if (process.platform === "darwin") return hasMacAppBackup()
   return existsSync(getBackupPath()) || hasFullBackup()
 }

@@ -1,8 +1,10 @@
 import { isRemoteInboxMetadata, REMOTE_INBOX_WORKSPACE_NAME } from "./remote-inbox-workspace"
+import { isBtwThreadId } from "./btw-chat"
 
 import type { ThreadSearchRoute } from "./thread-search-types"
 
 interface ThreadClassification {
+  thread_id?: string
   metadata?: Record<string, unknown> | null
 }
 
@@ -10,6 +12,16 @@ function readMetadataObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+/** An unlinked local desktop conversation, independent of the selected agent mode. */
+export function hasOrdinaryLocalConversationShape(metadata: Record<string, unknown>): boolean {
+  if (metadata.threadType || metadata.heartbeat || metadata.heartbeatSession) return false
+  return ![
+    "botId", "botHostId", "botWorkId", "botGroupId", "botMockBindingId", "botLocalConversation",
+    "harnessFeature", "harnessProjectSession", "imDeliveryContext", "remoteImContext", "targetKind",
+    "remoteState", "remoteReadOnly", "remoteThread", "isHeartbeat", "scheduledTaskId", "partnerInputOnly"
+  ].some(key => metadata[key] != null)
 }
 
 export function isHarnessFeatureThread(thread: ThreadClassification | null | undefined): boolean {
@@ -52,7 +64,7 @@ export function isBotThread(thread: ThreadClassification | null | undefined): bo
 
 export function isRegularChatThread(thread: ThreadClassification | null | undefined): boolean {
   return (
-    Boolean(thread) &&
+    Boolean(thread) && !isBtwThreadId(thread?.thread_id) &&
     !isHarnessProjectModeThread(thread) &&
     (!isBotThread(thread) || isLocalWorkConversation(thread))
   )

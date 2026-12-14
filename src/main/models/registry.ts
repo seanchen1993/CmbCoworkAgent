@@ -1,24 +1,31 @@
-import { BrowserWindow } from "electron"
-import type { RemoteModelCatalog, RemoteModelCatalogItem } from "../../shared/model-catalog"
+import { BrowserWindow, powerMonitor } from "electron"
 import {
-  IDLE_MODEL_ID,
-  IDLE_MODEL_NAME,
-  IDLE_MODEL_MODE,
-  IDLE_MODEL_MAX_TOKENS,
-  IDLE_MODEL_UAT_DEFAULT_MAX_TOKENS,
+  assertIdleModelServiceHours,
+  getIdleModelServiceWindow,
+  IDLE_MODEL_OUTSIDE_HOURS_MESSAGE,
+  isIdleModelOutsideServiceHours
+} from "../../shared/idle-model-service-window"
+import {
+  MAODOU_PRO_MODEL_ID,
+  MAODOU_PRO_MODEL_NAME,
+  IDLE_ULTRA_MODEL_ID,
+  IDLE_ULTRA_MODEL_NAME,
+  MAODOU_PRO_MODEL_DEFAULT_MAX_TOKENS,
+  IDLE_ULTRA_MODEL_MAX_TOKENS,
+  IDLE_MODEL_NOTICE,
   IDLE_MODEL_UAT_NOTICE,
   IDLE_MODEL_SAP_REQUIRED_MESSAGE,
   isModelAvailable,
+  isModelSelectable,
   isValidSapId,
-  type BuiltinModelLockedField
+  modelInputModalities,
+  type BuiltinModelLockedField,
+  type RemoteModelCatalogItem
 } from "../../shared/model-catalog"
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_MAX_TOKENS,
-  DEFAULT_TEMPERATURE,
   DEFAULT_THINKING_EFFORT,
-  DEFAULT_TOP_K,
-  DEFAULT_TOP_P,
   MAX_MAX_OUTPUT_TOKENS,
   MAX_MAX_TOKENS,
   MAX_TEMPERATURE,
@@ -27,7 +34,6 @@ import {
   MIN_MAX_OUTPUT_TOKENS,
   MIN_MAX_TOKENS,
   MIN_TOP_K,
-  getBuiltinModelApiKey,
   getBuiltinModelOverrides,
   getCustomModelConfigs,
   getStoredDefaultModelId,
@@ -37,12 +43,10 @@ import {
   setStoredDefaultModelId,
   setBuiltinModelOverride as setStoredBuiltinModelOverride,
   type BuiltinModelOverride,
+  type StoredBuiltinModelOverride,
   type CustomModelConfig
 } from "../storage"
-import { fetchLatestJson } from "../updater/checker"
-import { resolveUpdateSource } from "../updater/channel-config"
 import { calculateSummarizationTriggerTokens } from "../../shared/model-token-budget"
-import { getHiddenEndpoint } from "../security/hidden-endpoints"
 
 export type ModelSource = "builtin" | "custom"
 export type BuiltinModelOrigin = "remote" | "fallback" | "local"
@@ -65,23 +69,43 @@ interface BuiltinModelDefinition extends CustomModelConfig {
   origin: BuiltinModelOrigin
 }
 
-const BUNDLED_CREDENTIAL_MODEL = "minimax-m2p5-229b-w8a8"
-
-const FALLBACK_CATALOG: RemoteModelCatalogItem[] = [
+const MAODOU_GATEWAY_MODELS = [
   {
-    id: "minimax-m2p5-229b-w8a8",
-    name: "MiniMax M2.5",
-    baseUrl: getHiddenEndpoint("modelMinimax"),
-    model: "minimax-m2p5-229b-w8a8",
-    tier: "premium"
+    id: MAODOU_PRO_MODEL_ID,
+    name: MAODOU_PRO_MODEL_NAME,
+    model: "pro",
+    maxTokens: MAODOU_PRO_MODEL_DEFAULT_MAX_TOKENS
+  },
+  {
+    id: IDLE_ULTRA_MODEL_ID,
+    name: IDLE_ULTRA_MODEL_NAME,
+    model: "ultra",
+    maxTokens: IDLE_ULTRA_MODEL_MAX_TOKENS
   }
-]
+] as const
 
-const MODEL_CATALOG_REFRESH_MS = 30 * 60 * 1000
-let remoteDefinitions: BuiltinModelDefinition[] | null = null
-let catalogLoaded = false
-let catalogRequest: Promise<void> | null = null
-let refreshTimer: ReturnType<typeof setInterval> | null = null
+let serviceWindowTimer: ReturnType<typeof setTimeout> | null = null
+let lastServiceWindowOpen: boolean | undefined
+
+function refreshServiceWindow(): void {
+  if (serviceWindowTimer) clearTimeout(serviceWindowTimer)
+  const now = Date.now()
+  const { available, nextChangeAt } = getIdleModelServiceWindow(now)
+  if (
+    lastServiceWindowOpen !== undefined &&
+    lastServiceWindowOpen !== available &&
+    !getStoredIdleModelUseUat()
+  ) {
+    notifyModelChanges()
+  }
+  lastServiceWindowOpen = available
+  // Check sooner if the system clock moves. Requests check their own admission.
+  serviceWindowTimer = setTimeout(
+    refreshServiceWindow,
+    Math.max(1, Math.min(nextChangeAt - now, 60_000))
+  )
+  serviceWindowTimer.unref?.()
+}
 
 function notifyModelChanges(): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -109,14 +133,14 @@ function requireUrl(value: unknown): string {
   return normalized
 }
 
-function optionalNumber(
+function optionalNumber<T extends number | undefined>(
   value: unknown,
-  fallback: number,
+  fallback: T,
   min: number,
   max: number,
   integer = false,
   exclusiveMin = false
-): number {
+): number | T {
   if (value === undefined || value === null) return fallback
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error("模型数值参数必须是有限数字")
@@ -141,9 +165,6 @@ function modelPreset(
     CustomModelConfig,
     | "maxTokens"
     | "maxOutputTokens"
-    | "temperature"
-    | "topP"
-    | "topK"
     | "interleavedThinking"
     | "enableThinking"
     | "enableThinkingEffort"
@@ -156,9 +177,6 @@ function modelPreset(
   return {
     maxTokens: DEFAULT_MAX_TOKENS,
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-    temperature: isMiniMax ? 1 : DEFAULT_TEMPERATURE,
-    topP: DEFAULT_TOP_P,
-    topK: DEFAULT_TOP_K,
     enableThinking: isMiniMax,
     enableThinkingEffort: false,
     interleavedThinking: isMiniMax,
@@ -191,6 +209,7 @@ function normalizeDefinition(
     id,
     name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : model,
     baseUrl: requireUrl(item.baseUrl),
+    inputModalities: modelInputModalities(item.inputModalities),
     model,
     apiKey,
     maxTokens: optionalNumber(
@@ -207,16 +226,6 @@ function normalizeDefinition(
       MAX_MAX_OUTPUT_TOKENS,
       true
     ),
-    temperature: optionalNumber(
-      item.temperature,
-      preset.temperature,
-      0,
-      MAX_TEMPERATURE,
-      false,
-      true
-    ),
-    topP: optionalNumber(item.topP, preset.topP, 0, MAX_TOP_P, false, true),
-    topK: optionalNumber(item.topK, preset.topK, MIN_TOP_K, MAX_TOP_K, true),
     enableThinking,
     enableThinkingEffort,
     interleavedThinking,
@@ -234,32 +243,7 @@ function normalizeDefinition(
   return definition
 }
 
-function normalizeCatalog(catalog: unknown): BuiltinModelDefinition[] | null {
-  if (!catalog || typeof catalog !== "object") return null
-  const raw = catalog as Partial<RemoteModelCatalog>
-  if (raw.schemaVersion !== 1 || !Array.isArray(raw.models) || raw.models.length === 0) {
-    return null
-  }
-  for (const item of raw.models) {
-    if (item?.enabled !== undefined && typeof item.enabled !== "boolean") {
-      throw new Error("模型 enabled 参数必须是 true 或 false")
-    }
-  }
-  const enabled = raw.models.filter((item) => item?.enabled !== false)
-  if (enabled.length === 0) return null
-  const definitions = enabled.map((item) => normalizeDefinition(item, "remote"))
-  const ids = new Set<string>()
-  for (const item of definitions) {
-    if (ids.has(item.id)) throw new Error(`内置模型 ID 重复: ${item.id}`)
-    ids.add(item.id)
-  }
-  return definitions
-}
-
 function getBaseDefinitions(): BuiltinModelDefinition[] {
-  const definitions = remoteDefinitions?.length
-    ? remoteDefinitions
-    : FALLBACK_CATALOG.map((item) => normalizeDefinition(item, "fallback"))
   const environment = getStoredIdleModelUseUat()
     ? {
         idleModelEnvironment: "uat" as const,
@@ -272,18 +256,12 @@ function getBaseDefinitions(): BuiltinModelDefinition[] {
         apiKey: import.meta.env.MAIN_VITE_IDLE_MODEL_PROD_API_KEY
       }
   const baseUrl = (environment.baseUrl ?? "").trim()
-  if (!baseUrl) return definitions
-  const idleModel: BuiltinModelDefinition = {
+  if (!baseUrl) return []
+  return MAODOU_GATEWAY_MODELS.map((preset) => ({
     ...normalizeDefinition(
       {
-        id: IDLE_MODEL_ID,
-        name: IDLE_MODEL_NAME,
+        ...preset,
         baseUrl,
-        model: IDLE_MODEL_MODE,
-        maxTokens:
-          environment.idleModelEnvironment === "uat"
-            ? IDLE_MODEL_UAT_DEFAULT_MAX_TOKENS
-            : IDLE_MODEL_MAX_TOKENS,
         apiKey: environment.apiKey,
         enableThinking: true,
         enableThinkingEffort: true,
@@ -294,9 +272,20 @@ function getBaseDefinitions(): BuiltinModelDefinition[] {
     ),
     transport: "idle-gateway",
     idleModelEnvironment: environment.idleModelEnvironment,
-    notice: environment.idleModelEnvironment === "uat" ? IDLE_MODEL_UAT_NOTICE : undefined
-  }
-  return [idleModel, ...definitions.filter((item) => item.id !== IDLE_MODEL_ID)]
+    notice:
+      environment.idleModelEnvironment === "uat"
+        ? IDLE_MODEL_UAT_NOTICE
+        : preset.model === "ultra" ? IDLE_MODEL_NOTICE : undefined
+  }))
+}
+
+function getLockedContextWindow(config: CustomModelConfig): number | undefined {
+  return config.transport === "idle-gateway" && config.model === "ultra" ? config.maxTokens : undefined
+}
+
+function getProContextOverrideField(config: CustomModelConfig): "maxTokens" | "productionMaxTokens" | undefined {
+  if (config.transport !== "idle-gateway" || config.model !== "pro") return undefined
+  return config.idleModelEnvironment === "uat" ? "maxTokens" : "productionMaxTokens"
 }
 
 function normalizeOverride(
@@ -306,7 +295,7 @@ function normalizeOverride(
   if (!override) return {}
   const enableThinking = optionalBoolean(override.enableThinking, base.enableThinking ?? false)
   const normalized: BuiltinModelOverride = {
-    ...(typeof override.name === "string" && override.name.trim()
+    ...(base.transport !== "idle-gateway" && typeof override.name === "string" && override.name.trim()
       ? { name: override.name.trim() }
       : {}),
     maxTokens: optionalNumber(
@@ -323,16 +312,9 @@ function normalizeOverride(
       MAX_MAX_OUTPUT_TOKENS,
       true
     ),
-    temperature: optionalNumber(
-      override.temperature,
-      base.temperature!,
-      0,
-      MAX_TEMPERATURE,
-      false,
-      true
-    ),
-    topP: optionalNumber(override.topP, base.topP!, 0, MAX_TOP_P, false, true),
-    topK: optionalNumber(override.topK, base.topK!, MIN_TOP_K, MAX_TOP_K, true),
+    temperature: optionalNumber(override.temperature, undefined, 0, MAX_TEMPERATURE, false, true),
+    topP: optionalNumber(override.topP, undefined, 0, MAX_TOP_P, false, true),
+    topK: optionalNumber(override.topK, undefined, MIN_TOP_K, MAX_TOP_K, true),
     enableThinking,
     enableThinkingEffort:
       enableThinking &&
@@ -357,14 +339,13 @@ function normalizeOverride(
 export function getBuiltinModelConfigs(): ResolvedModelConfig[] {
   const overrides = getBuiltinModelOverrides()
   return getBaseDefinitions().map((base) => {
-    const isIdle = base.transport === "idle-gateway"
     let override: BuiltinModelOverride = {}
     try {
       const stored = overrides[base.id]
+      const lockedMaxTokens = getLockedContextWindow(base)
+      const contextField = getProContextOverrideField(base) ?? "maxTokens"
       override = normalizeOverride(
-        base.idleModelEnvironment === "production" && stored
-          ? { ...stored, maxTokens: IDLE_MODEL_MAX_TOKENS }
-          : stored,
+        stored ? { ...stored, maxTokens: lockedMaxTokens ?? stored[contextField] } : undefined,
         base
       )
     } catch (error) {
@@ -373,13 +354,11 @@ export function getBuiltinModelConfigs(): ResolvedModelConfig[] {
     return {
       ...base,
       ...override,
-      apiKey: isIdle
-        ? base.apiKey
-        : base.apiKey?.trim() ||
-          getBuiltinModelApiKey({ allowBundledFallback: base.model === BUNDLED_CREDENTIAL_MODEL }),
-      ...(isIdle && !isValidSapId(getUserInfo()?.sapId)
+      ...(!isValidSapId(getUserInfo()?.sapId)
         ? { unavailableReason: IDLE_MODEL_SAP_REQUIRED_MESSAGE }
-        : {}),
+        : isIdleModelOutsideServiceHours(base)
+          ? { unavailableReason: IDLE_MODEL_OUTSIDE_HOURS_MESSAGE }
+          : {}),
       ref: `builtin:${base.id}`,
       source: "builtin",
       origin: base.origin
@@ -396,7 +375,8 @@ export function getBuiltinModelPublicConfigs(): BuiltinModelPublicConfig[] {
       "baseUrl",
       "model",
       "apiKey",
-      ...(config.idleModelEnvironment === "production" ? ["maxTokens" as const] : [])
+      ...(config.transport === "idle-gateway" ? ["name" as const] : []),
+      ...(getLockedContextWindow(config) !== undefined ? ["maxTokens" as const] : [])
     ]
   }))
 }
@@ -434,8 +414,6 @@ function resolveModelConfigFromList(
     configs.find((config) => config.source === "custom" && config.id === raw) ??
     configs.find((config) => config.source === "custom" && config.model === raw) ??
     configs.find((config) => config.id === raw || config.model === raw) ??
-    // Older callers could select the built-in by its previous wire model name.
-    (raw === "ultra" ? configs.find((config) => config.transport === "idle-gateway") : null) ??
     null
   )
 }
@@ -488,7 +466,19 @@ export function getAvailableModelConfigOrDefault(
   value?: string | null
 ): ResolvedModelConfig | null {
   const requested = getModelConfigByRef(value)
+  assertIdleModelServiceHours(requested)
   if (isModelAvailable(requested)) return requested
+  return getAvailableDefaultModelConfig()
+}
+
+/** Resolve a model for a conversation before it sends a request. */
+export function getSelectableModelConfigOrDefault(value?: string | null): ResolvedModelConfig | null {
+  const requested = getModelConfigByRef(value)
+  if (requested && isModelSelectable(requested)) return requested
+  return getAvailableDefaultModelConfig()
+}
+
+function getAvailableDefaultModelConfig(): ResolvedModelConfig | null {
   const selectedDefault = getDefaultModelConfig()
   if (isModelAvailable(selectedDefault)) return selectedDefault
   return getModelConfigs().find(isModelAvailable) ?? null
@@ -502,12 +492,16 @@ export function getModelByTier(tier: "premium" | "economy"): ResolvedModelConfig
 export function updateBuiltinModelOverride(id: string, input: BuiltinModelOverride): void {
   const base = getBaseDefinitions().find((item) => item.id === id)
   if (!base) throw new Error("未找到内置模型")
+  if (base.transport === "idle-gateway" && input.name !== undefined && input.name !== base.name) {
+    throw new Error(`${base.name}的显示名称由系统管理`)
+  }
+  const lockedMaxTokens = getLockedContextWindow(base)
   if (
-    base.idleModelEnvironment === "production" &&
+    lockedMaxTokens !== undefined &&
     input.maxTokens !== undefined &&
-    input.maxTokens !== IDLE_MODEL_MAX_TOKENS
+    input.maxTokens !== lockedMaxTokens
   ) {
-    throw new Error(`${IDLE_MODEL_NAME}在生产环境的上下文窗口固定为 128k，不能修改`)
+    throw new Error(`${base.name}的上下文窗口固定为 ${lockedMaxTokens / 1_000}k，不能修改`)
   }
   const normalized = normalizeOverride(input, base)
   const diff: BuiltinModelOverride = {}
@@ -536,15 +530,19 @@ function persistBuiltinModelOverride(
   base: BuiltinModelDefinition,
   override: BuiltinModelOverride
 ): void {
-  if (base.idleModelEnvironment === "production") {
-    // Keep the UAT context override when saving or resetting production settings.
-    const uatMaxTokens = getBuiltinModelOverrides()[base.id]?.maxTokens
-    if (uatMaxTokens !== undefined) override.maxTokens = uatMaxTokens
+  const stored: StoredBuiltinModelOverride = { ...override }
+  const contextField = getProContextOverrideField(base)
+  if (contextField) {
+    const otherContextField = contextField === "maxTokens" ? "productionMaxTokens" : "maxTokens"
+    const otherContextWindow = getBuiltinModelOverrides()[base.id]?.[otherContextField]
+    delete stored.maxTokens
+    if (override.maxTokens !== undefined) stored[contextField] = override.maxTokens
+    if (otherContextWindow !== undefined) stored[otherContextField] = otherContextWindow
   }
-  if (Object.keys(override).length === 0) {
+  if (Object.keys(stored).length === 0) {
     resetStoredBuiltinModelOverride(base.id)
   } else {
-    setStoredBuiltinModelOverride(base.id, override)
+    setStoredBuiltinModelOverride(base.id, stored)
   }
   notifyModelChanges()
 }
@@ -555,60 +553,15 @@ export function resetBuiltinModelOverride(id: string): void {
   persistBuiltinModelOverride(base, {})
 }
 
-function catalogSignature(): string {
-  return JSON.stringify(
-    getBaseDefinitions().map((item) => ({ ...item, apiKey: item.apiKey ? "<configured>" : "" }))
-  )
+export function startBuiltinModelAvailabilityRefresh(): void {
+  if (serviceWindowTimer) return
+  refreshServiceWindow()
+  powerMonitor.on("resume", refreshServiceWindow)
 }
 
-export async function refreshBuiltinModelCatalog(force = false): Promise<void> {
-  if (!force && catalogLoaded) return
-  if (catalogRequest) return catalogRequest
-  const request = (async () => {
-    const previous = catalogSignature()
-    const defaultBaseUrl = (import.meta.env.VITE_UPDATE_SERVER_URL as string | undefined) || ""
-    const source = resolveUpdateSource(defaultBaseUrl)
-    if (!source.baseUrl) {
-      catalogLoaded = true
-      remoteDefinitions = null
-      if (previous !== catalogSignature()) notifyModelChanges()
-      return
-    }
-    try {
-      const manifest = await fetchLatestJson(source.baseUrl, source.manifestFile)
-      remoteDefinitions = normalizeCatalog(manifest.modelCatalog)
-      catalogLoaded = true
-      const next = catalogSignature()
-      if (previous !== next) {
-        notifyModelChanges()
-      }
-      console.log(
-        `[Models] Catalog loaded: source=${remoteDefinitions ? "remote" : "fallback"} models=${getBaseDefinitions().length}`
-      )
-    } catch (error) {
-      catalogLoaded = true
-      console.warn(
-        "[Models] Failed to refresh remote model catalog; keeping current catalog:",
-        error
-      )
-    }
-  })()
-  catalogRequest = request
-  try {
-    await request
-  } finally {
-    if (catalogRequest === request) catalogRequest = null
-  }
-}
-
-export function startBuiltinModelCatalogRefresh(): Promise<void> {
-  const initialRefresh = refreshBuiltinModelCatalog()
-  if (refreshTimer) return initialRefresh
-  refreshTimer = setInterval(() => void refreshBuiltinModelCatalog(true), MODEL_CATALOG_REFRESH_MS)
-  return initialRefresh
-}
-
-export function stopBuiltinModelCatalogRefresh(): void {
-  if (refreshTimer) clearInterval(refreshTimer)
-  refreshTimer = null
+export function stopBuiltinModelAvailabilityRefresh(): void {
+  if (serviceWindowTimer) clearTimeout(serviceWindowTimer)
+  serviceWindowTimer = null
+  if (lastServiceWindowOpen !== undefined) powerMonitor.removeListener("resume", refreshServiceWindow)
+  lastServiceWindowOpen = undefined
 }

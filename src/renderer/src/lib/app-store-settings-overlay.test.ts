@@ -106,4 +106,46 @@ describe("settings overlay navigation", () => {
       previousThreadId: null
     })
   })
+
+  it("clears showDesignView when exiting harness board or entering sidebar non-thread views", () => {
+    const thread = { thread_id: "chat-thread-1" } as (typeof initialState.threads)[number]
+    useAppStore.setState({
+      threads: [thread],
+      mainView: "harness",
+      showHarnessBoardView: true,
+      showDesignView: true,
+      currentThreadId: null,
+      previousThreadId: thread.thread_id
+    })
+    useAppStore.getState().setShowHarnessBoardView(false)
+    expect(useAppStore.getState()).toMatchObject({
+      mainView: "thread",
+      showHarnessBoardView: false,
+      showDesignView: false,
+      currentThreadId: thread.thread_id,
+      previousThreadId: null
+    })
+
+    for (const targetView of ["scheduled", "market", "design-market", "bots"] as const) {
+      useAppStore.setState({
+        mainView: "design",
+        showDesignView: true,
+        showCustomizeView: true,
+        showKanbanView: true,
+        showHarnessBoardView: true,
+        showClaudeCodeView: true,
+        showDashboardView: true
+      })
+      useAppStore.getState().setMainView(targetView)
+      expect(useAppStore.getState()).toMatchObject({
+        mainView: targetView,
+        showDesignView: false,
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false
+      })
+    }
+  })
 })

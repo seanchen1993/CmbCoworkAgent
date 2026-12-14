@@ -3,19 +3,27 @@ import { flushSync } from "react-dom"
 import { AppErrorBoundary } from "../../src/renderer/src/components/app/AppErrorBoundary"
 import { ModelSwitcher } from "../../src/renderer/src/components/chat/ModelSwitcher"
 import { CustomModelDialog } from "../../src/renderer/src/components/chat/CustomModelDialog"
+import { IDLE_MODEL_OUTSIDE_HOURS_MESSAGE } from "../../src/shared/idle-model-service-window"
 import {
+  IDLE_MODEL_NOTICE,
   IDLE_MODEL_SAP_REQUIRED_MESSAGE,
-  IDLE_MODEL_UAT_DEFAULT_MAX_TOKENS,
-  IDLE_MODEL_UAT_NOTICE
+  IDLE_MODEL_UAT_NOTICE,
+  IDLE_ULTRA_MODEL_MAX_TOKENS,
+  MAODOU_PRO_MODEL_DEFAULT_MAX_TOKENS,
+  isModelAvailable,
+  isModelSelectable
 } from "../../src/shared/model-catalog"
 import * as store from "./model-switcher-store"
 
 const root = createRoot(document.getElementById("root")!)
-let idleAvailable = true
+let gatewayStatus: "open" | "closed" | "missing-sap" = "open"
 let useUat = false
 const modelChangeListeners = new Set<() => void>()
 const settingsWrites = { names: [] as string[], defaults: [] as string[], maxTokens: [] as number[] }
-const idle = {
+type Sampling = { temperature?: number; topP?: number; topK?: number }
+let testedSampling: Sampling = {}
+let savedSampling: Sampling = {}
+const pro = {
   id: "idle-ultra",
   ref: "builtin:idle-ultra" as const,
   source: "builtin" as const,
@@ -24,49 +32,77 @@ const idle = {
   model: "pro",
   baseUrl: "http://idle.example.test/pattern/llm/v1",
   hasApiKey: true,
-  maxTokens: 128_000,
-  maxOutputTokens: 8192,
-  temperature: 0.1,
-  topP: 0.95,
-  topK: 40
+  maxTokens: MAODOU_PRO_MODEL_DEFAULT_MAX_TOKENS,
+  maxOutputTokens: 8192
 }
+const ultra = {
+  ...pro,
+  id: "maodou-ultra",
+  ref: "builtin:maodou-ultra" as const,
+  name: "闲时模型 Ultra",
+  model: "ultra",
+  maxTokens: IDLE_ULTRA_MODEL_MAX_TOKENS
+}
+const gatewayModels = [pro, ultra]
+
+function gatewayUnavailableReason(model: string): string | undefined {
+  if (gatewayStatus === "missing-sap") return IDLE_MODEL_SAP_REQUIRED_MESSAGE
+  if (model === "ultra" && gatewayStatus === "closed" && !useUat) return IDLE_MODEL_OUTSIDE_HOURS_MESSAGE
+}
+
+function gatewayNotice(model: string): string | undefined {
+  if (useUat) return IDLE_MODEL_UAT_NOTICE
+  if (model === "ultra") return IDLE_MODEL_NOTICE
+}
+
 const fixture = {
-  idleCatalog(available = true) {
-    idleAvailable = available
+  idleCatalog(status: "open" | "closed" | "missing-sap" = "open") {
+    gatewayStatus = status
     store.setModels([
       ...store.localModels,
-      {
-        ...idle,
-        id: idle.ref,
-        provider: "builtin",
-        available,
-        selectable: available,
-        unavailableReason: available ? undefined : IDLE_MODEL_SAP_REQUIRED_MESSAGE
-      }
+      ...gatewayModels.map((item) => {
+        const config = {
+          apiKey: "test-key",
+          transport: "idle-gateway" as const,
+          unavailableReason: gatewayUnavailableReason(item.model)
+        }
+        return {
+          ...item,
+          id: item.ref,
+          provider: "builtin",
+          available: isModelAvailable(config),
+          selectable: isModelSelectable(config),
+          notice: gatewayNotice(item.model),
+          unavailableReason: config.unavailableReason
+        }
+      })
     ])
     for (const listener of modelChangeListeners) listener()
   },
-  showIdleSettings(uat = false) {
+  showGatewaySettings(model: "pro" | "ultra", uat = false) {
     useUat = uat
     flushSync(() => root.render(null))
-    root.render(<CustomModelDialog open selectedModelId={idle.ref} onOpenChange={() => {}} />)
+    const selectedModelId = model === "ultra" ? ultra.ref : pro.ref
+    root.render(<CustomModelDialog open selectedModelId={selectedModelId} onOpenChange={() => {}} />)
   },
   mount(
     metadata: Record<string, unknown>,
     ready = true,
     initialModel = "",
-    routingMode: "auto" | "pinned" = "pinned"
+    routingMode: "auto" | "pinned" = "pinned",
+    threadId = "imported"
   ) {
     flushSync(() => root.render(null))
-    store.reset(metadata, ready, initialModel, routingMode)
+    store.reset(metadata, ready, initialModel, routingMode, threadId)
     root.render(
       <AppErrorBoundary>
-        <ModelSwitcher threadId="imported" />
+        <ModelSwitcher threadId={threadId} />
       </AppErrorBoundary>
     )
   },
   read: store.readSelection,
   readSettingsWrites: () => settingsWrites,
+  readSampling: () => ({ testedSampling, savedSampling }),
   routingWrites: store.readRoutingWrites,
   metadata: store.setMetadata,
   catalog: (ready: boolean, empty = false) => store.setModels(empty ? [] : store.localModels, ready)
@@ -81,19 +117,22 @@ Object.assign(window, {
         modelChangeListeners.add(listener)
         return () => { modelChangeListeners.delete(listener) }
       },
-      getBuiltinConfigs: async () => [
-        {
-          ...idle,
-          maxTokens: useUat ? IDLE_MODEL_UAT_DEFAULT_MAX_TOKENS : idle.maxTokens,
-          lockedFields: ["baseUrl", "model", "apiKey", ...(useUat ? [] : ["maxTokens"])],
-          notice: useUat ? IDLE_MODEL_UAT_NOTICE : undefined,
-          unavailableReason: idleAvailable ? undefined : IDLE_MODEL_SAP_REQUIRED_MESSAGE
-        }
-      ],
+      getBuiltinConfigs: async () =>
+        gatewayModels.map((item) => ({
+          ...item,
+          lockedFields: ["baseUrl", "model", "apiKey", "name", ...(item.model === "ultra" ? ["maxTokens"] : [])],
+          notice: gatewayNotice(item.model),
+          unavailableReason: gatewayUnavailableReason(item.model)
+        })),
       getCustomConfigs: async () => [],
-      getDefault: async () => idle.ref,
-      updateBuiltinConfig: async (_id: string, config: { name: string; maxTokens: number }) => {
-        settingsWrites.names.push(config.name)
+      getDefault: async () => pro.ref,
+      testConnection: async ({ temperature, topP, topK }: Sampling) => {
+        testedSampling = { temperature, topP, topK }
+        return { success: true, latencyMs: 1 }
+      },
+      updateBuiltinConfig: async (_id: string, config: Sampling & { name?: string; maxTokens: number }) => {
+        savedSampling = { temperature: config.temperature, topP: config.topP, topK: config.topK }
+        if (config.name !== undefined) settingsWrites.names.push(config.name)
         settingsWrites.maxTokens.push(config.maxTokens)
       },
       setDefault: async (id: string) => {
@@ -106,11 +145,8 @@ Object.assign(window, {
         defaultMaxOutputTokens: 8192,
         minMaxOutputTokens: 1,
         maxMaxOutputTokens: 100_000,
-        defaultTemperature: 0.1,
         maxTemperature: 2,
-        defaultTopP: 0.95,
         maxTopP: 1,
-        defaultTopK: 40,
         minTopK: 0,
         maxTopK: 1000
       })

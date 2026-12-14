@@ -21,11 +21,14 @@ function getTaskCardUpdateTimestamp(value?: string): number {
   return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY
 }
 
-export function orderTaskCardsByUpdateTime(cards: readonly TaskCardItem[]): TaskCardItem[] {
+export function orderTaskCardsForPicker(cards: readonly TaskCardItem[]): TaskCardItem[] {
   return cards
     .map((card) => ({ card, timestamp: getTaskCardUpdateTimestamp(card.updatedTime) }))
-    .sort((left, right) =>
-      left.timestamp === right.timestamp ? 0 : right.timestamp - left.timestamp
-    )
+    .sort((left, right) => {
+      const leftLighted = left.card.taskAssigneeLighted === true
+      const rightLighted = right.card.taskAssigneeLighted === true
+      if (leftLighted !== rightLighted) return leftLighted ? -1 : 1
+      return left.timestamp === right.timestamp ? 0 : right.timestamp - left.timestamp
+    })
     .map(({ card }) => card)
 }

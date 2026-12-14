@@ -63,6 +63,31 @@ async function main(): Promise<void> {
       "utf8"
     )
   ).replace(/\r\n/g, "\n")
+  const requirementConversationSource = (
+    await readFile(
+      resolve(
+        __dirname,
+        "../src/renderer/src/components/requirement/RequirementConversationView.tsx"
+      ),
+      "utf8"
+    )
+  ).replace(/\r\n/g, "\n")
+
+  assert.match(
+    source,
+    /export function useThreadStreamLoading[\s\S]*getStreamData\(threadId\)\.isLoading/,
+    "loading-only consumers need a scalar stream subscription"
+  )
+  assert.match(
+    requirementConversationSource,
+    /const streamLoading = useThreadStreamLoading\(threadId \?\? ""\)/,
+    "the requirement workbench must not re-render its three-column layout for every stream token"
+  )
+  assert.doesNotMatch(
+    requirementConversationSource,
+    /useThreadStream\(threadId \?\? ""\)\.isLoading/,
+    "the requirement workbench must stay off complete StreamData snapshots"
+  )
 
   for (const [name, consumerSource] of [
     ["model switcher", modelSwitcherSource],
@@ -112,7 +137,7 @@ async function main(): Promise<void> {
   )
   assert.match(
     rightPanelSource,
-    /\{lspOpen && \([\s\S]{0,500}<LspPanel/,
+    /\{workPanelVisible && lspOpen && \([\s\S]{0,500}<LspPanel/,
     "the runtime-probing LSP panel must remain unmounted while its section is closed"
   )
   assert.match(lspPanelSource, /window\.api\.lsp\.getStatus\(/)
@@ -148,7 +173,7 @@ async function main(): Promise<void> {
 
   assert.match(
     sidebarSource,
-    /useThreadStateSummaries\(\)/,
+    /useSyncExternalStore\(subscribeToThreadStateSummaries, getSnapshot, getSnapshot\)/,
     "the permanently mounted sidebar must subscribe to lightweight summaries"
   )
   assert.doesNotMatch(
@@ -185,7 +210,7 @@ async function main(): Promise<void> {
   )
   assert.match(
     holderSource,
-    /\}, \[stream\.messages, stream\.isLoading, threadId\]\)/,
+    /\}, \[stream\.messages, stream\.messageOrderRevision, stream\.isLoading, threadId\]\)/,
     "snapshot forwarding must depend on observable fields, not the unstable stream wrapper"
   )
   assert.match(
@@ -511,7 +536,7 @@ async function main(): Promise<void> {
   const firstPagePublishSource = loadHistorySource.slice(firstPageAwait, metadataAwait)
   assert.match(
     firstPagePublishSource,
-    /actions\.setMessages\(visiblePersistedThreadMessages\)/,
+    /actions\.setMessages\((?:preserveBotNotices\()?visiblePersistedThreadMessages\)?\)/,
     "a non-empty durable page must be published on its first continuation"
   )
   assert.match(
@@ -867,8 +892,8 @@ async function main(): Promise<void> {
   )
   assert.match(
     cleanupSource,
-    /threadHistoryLoadGenerationRef\.current\[threadId\][\s\S]*\+ 1/,
-    "permanent deletion must invalidate queued transcript persistence continuations"
+    /const historyGenerations = threadHistoryLoadGenerationRef\.current[\s\S]*?isBtwThreadId\(threadId\) && isThreadRetired\(threadId\)[\s\S]*?delete historyGenerations\[threadId\][\s\S]*?else \{\s*historyGenerations\[threadId\] = \(historyGenerations\[threadId\] \?\? 0\) \+ 1/,
+    "retired side conversations release their history generation, while reusable thread IDs invalidate pending history work"
   )
 
   const persistStart = source.indexOf("const saveSubagentTranscripts = useCallback")

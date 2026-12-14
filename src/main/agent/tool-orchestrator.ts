@@ -10,7 +10,7 @@
  */
 
 import { randomUUID } from "crypto"
-import { realpath } from "fs/promises"
+import { lstat, realpath } from "fs/promises"
 import path from "path"
 import { ApprovalStore } from "./approval-store"
 import {
@@ -19,6 +19,7 @@ import {
   derivePermanentApprovalPattern,
   extractGitCommitPathspecs,
   extractGitCommitMessage,
+  extractApprovedGitPushArgs,
   hasUnsupportedGitCommitScope,
   isAmendOrFixupCommit,
   isChainedShellCommand,
@@ -47,7 +48,7 @@ export type RawExecuteFn = (
   command: string,
   sandboxMode?: string,
   cwd?: string
-) => Promise<ExecuteResponse & { capReached?: boolean }>
+) => Promise<ExecuteResponse & { capReached?: boolean; notExecuted?: true }>
 
 export interface OrchestratedExecuteOptions {
   rawExecute: RawExecuteFn
@@ -124,6 +125,38 @@ function isUnsupportedProjectedPathspec(filePath: string): boolean {
   if (!normalized.startsWith(":/") && normalized.startsWith(":")) return true
   if (normalized.startsWith(":/") && /^[/!^:]/.test(withoutTopMagic)) return true
   return ["*", "?", "["].some((marker) => withoutTopMagic.includes(marker))
+}
+
+/** Keep a path that names a child checkout rooted in the session, even when the
+ * user later chooses an external repository with the same relative file name. */
+async function anchorSessionRepositoryPaths(workspace: string, paths: string[]): Promise<string[]> {
+  const directories = new Map<string, boolean>()
+  const anchored: string[] = []
+  for (const name of paths) {
+    if (path.isAbsolute(name) || name.startsWith(":") || isUnsupportedProjectedPathspec(name)) {
+      anchored.push(name)
+      continue
+    }
+    const absolute = path.resolve(workspace, name)
+    let directory = absolute
+    let local = false
+    while (directory !== workspace && isPathInsideOrSame(directory, workspace)) {
+      let marker = directories.get(directory)
+      if (marker === undefined) {
+        marker = await lstat(path.join(directory, ".git")).then(() => true, () => false)
+        directories.set(directory, marker)
+      }
+      if (marker) {
+        local = true
+        break
+      }
+      const parent = path.dirname(directory)
+      if (parent === directory) break
+      directory = parent
+    }
+    anchored.push(local ? absolute : name)
+  }
+  return anchored
 }
 
 async function projectExplicitPathsToTarget(
@@ -256,7 +289,8 @@ export class ToolOrchestrator {
     /** Isolated worktree runtimes must never retry a denied command on the host. */
     private sandboxEscapeAllowed: boolean = true,
     /** Thread workspace boundary; execute() cwd may be a nested shell directory. */
-    private workspacePath?: string
+    private workspacePath?: string,
+    private taskCommit?: { threadId: string; canReview: () => boolean }
   ) {}
 
   /**
@@ -396,15 +430,8 @@ export class ToolOrchestrator {
         return rawExecute(command, sandboxMode, cwd)
       }
 
-      // 2.6 git push → route a plain (non-force) push through workspace:pushWorktree — the
-      // same robust, unsandboxed mechanism the Git Panel uses. Running push inside the
-      // sandbox often hangs on Git Credential Manager prompts and times out. This branch is
-      // intentionally before the YOLO shortcut so YOLO pushes can still use the Git Panel
-      // path; the renderer auto-accepts git_push requests in YOLO mode. Force pushes and
-      // chained pushes keep the raw path (pushWorktree only performs a plain
-      // `push -u origin <current branch>`), and we only route when the push actually targets
-      // the current cwd — a `git -C <other>` push to a different repo would otherwise be
-      // silently redirected to the thread's worktree.
+      // Route literal pushes before the YOLO shortcut so unattended pushes can use
+      // cached credentials. Bind the approved Git arguments to the repository selected by -C.
       if (
         this.sandboxEscapeAllowed &&
         isGitPushCommand(command, shellSyntax) &&
@@ -413,7 +440,11 @@ export class ToolOrchestrator {
       ) {
         const gitCommandCwd = resolveGitPushCommandCwd(command, cwd, shellSyntax)
         if (isPathInsideOrSame(gitCommandCwd, cwd)) {
-          return this.requestWorktreePush(command, cwd, gitCommandCwd, execution?.signal)
+          const args = extractApprovedGitPushArgs(command, shellSyntax)
+          if (!args) {
+            return { output: "此推送命令无法在 Git 面板按原样执行。请在终端确认后运行原命令。", exitCode: 1, truncated: false }
+          }
+          return this.requestWorktreePush(command, cwd, gitCommandCwd, args, execution?.signal)
         }
       }
 
@@ -541,7 +572,17 @@ export class ToolOrchestrator {
       gitCommandCwd,
       "commit"
     )
-    if (gitCommandCwdError) {
+    const binding = this.taskCommit
+      ? await (await import("../services/task-commit-binding")).readTaskCommitBinding(this.taskCommit.threadId)
+      : null
+    let commitBoundary = workspaceBoundary
+    if (gitCommandCwdError && binding && this.taskCommit) {
+      const { resolveTaskCommitTarget } = await import("../services/task-commit-target")
+      const target = await resolveTaskCommitTarget(this.taskCommit.threadId, workspaceBoundary,
+        gitCommandCwd, binding.version)
+      if (!("error" in target) && target.external) commitBoundary = target.gitRoot
+    }
+    if (gitCommandCwdError && commitBoundary === workspaceBoundary) {
       return {
         output: gitCommandCwdError,
         exitCode: 1,
@@ -563,10 +604,20 @@ export class ToolOrchestrator {
     let operationTarget: string | undefined
     let suggestedGitRepositories: ApprovalRequest["suggestedGitRepositories"]
     let suggestedCommitFilePaths: string[]
-    let suggestedCommitFileBasePath: string
+    let suggestedCommitFileBasePath: string | undefined
 
     if (!gitRoot) {
-      const repositories = await discoverWorkspaceGitRepositories(gitCommandCwd)
+      const fromSessionRoot = !path.relative(workspaceBoundary, gitCommandCwd)
+      const useRegistered = Boolean(binding && fromSessionRoot)
+      const repositories = binding
+        ? binding.repositoryPaths
+            .filter(scope => fromSessionRoot || isPathInsideOrSame(scope, gitCommandCwd))
+            .map(scope => ({
+              repoPath: scope,
+              gitRoot: binding.checkoutRoots?.[scope] ?? scope,
+              displayPath: scope
+            }))
+        : await discoverWorkspaceGitRepositories(gitCommandCwd)
       if (repositories.length === 0) {
         return {
           output: "当前目录不是 Git 仓库，且未发现可提交的子仓库。",
@@ -574,23 +625,26 @@ export class ToolOrchestrator {
           truncated: false
         }
       }
+      const selection = useRegistered
+        ? await anchorSessionRepositoryPaths(gitCommandCwd, extractedPathspecs)
+        : extractedPathspecs
       if (repositories.length > 1) {
         suggestedGitRepositories = repositories.map((repository) => ({
           path: repository.repoPath,
           displayPath: repository.displayPath,
           gitRoot: repository.gitRoot
         }))
-        suggestedCommitFilePaths = extractedPathspecs
-        suggestedCommitFileBasePath = gitCommandCwd
+        suggestedCommitFilePaths = selection
+        suggestedCommitFileBasePath = useRegistered ? undefined : gitCommandCwd
       } else {
         gitRoot = repositories[0].gitRoot
         operationTarget = repositories[0].repoPath
         suggestedCommitFileBasePath = operationTarget
         const projectedPaths = await projectExplicitPathsToTarget(
           gitRoot,
-          gitCommandCwd,
+          useRegistered ? operationTarget : gitCommandCwd,
           operationTarget,
-          extractedPathspecs,
+          selection,
           shellSyntax
         )
         if (!projectedPaths) {
@@ -604,8 +658,8 @@ export class ToolOrchestrator {
       }
     } else {
       const [representedGitRoot, realWorkspace, realGitRoot] = await Promise.all([
-        representExistingPathWithinWorkspace(workspaceBoundary, gitRoot),
-        resolveExistingDirForBoundary(workspaceBoundary),
+        representExistingPathWithinWorkspace(commitBoundary, gitRoot),
+        resolveExistingDirForBoundary(commitBoundary),
         resolveExistingDirForBoundary(gitRoot)
       ])
       operationTarget =
@@ -613,7 +667,7 @@ export class ToolOrchestrator {
         realGitRoot.exists &&
         isPathInsideOrSame(realGitRoot.path, realWorkspace.path)
           ? representedGitRoot
-          : path.resolve(workspaceBoundary)
+          : path.resolve(commitBoundary)
       suggestedCommitFileBasePath = operationTarget
       const projectedPaths = await projectExplicitPathsToTarget(
         gitRoot,
@@ -631,6 +685,31 @@ export class ToolOrchestrator {
       }
       suggestedCommitFilePaths = projectedPaths
     }
+    if (binding && operationTarget && !binding.repositoryPaths.some(scope =>
+      isPathInsideOrSame(operationTarget!, scope) &&
+      !path.relative(binding.checkoutRoots?.[scope] ?? scope, gitRoot!)
+    )) {
+      return { output: "目标 Git 工作树未登记到当前任务", exitCode: 1, truncated: false }
+    }
+    let reviewReason: string | undefined
+    if (binding && this.taskCommit && operationTarget && suggestedCommitMessage?.trim()) {
+      const { tryTaskBoundCommit } = await import("../services/task-commit-request")
+      const outcome = await tryTaskBoundCommit({
+        threadId: this.taskCommit.threadId,
+        binding,
+        target: operationTarget,
+        files: suggestedCommitFilePaths,
+        suggestion: suggestedCommitMessage,
+        signal
+      })
+      if (outcome.status !== "review") {
+        return { output: outcome.message, exitCode: outcome.status === "committed" ? 0 : 1, truncated: false }
+      }
+      reviewReason = outcome.message
+    }
+    if (this.taskCommit && !this.taskCommit.canReview()) {
+      return { output: reviewReason || "需要在桌面确认此提交，改动已保留。", exitCode: 1, truncated: false }
+    }
     console.log(
       `[Orchestrator] git commit → task-card dialog (cwd=${cwd}, gitCwd=${gitCommandCwd})`
     )
@@ -645,9 +724,10 @@ export class ToolOrchestrator {
       suggestedCommitFilePaths,
       suggestedCommitFileBasePath,
       suggestedGitWorktreePath: operationTarget,
+      commitBindingVersion: binding?.version,
       suggestedGitRepositories,
       suggestedCommitFileSelectionSource: "pathspec",
-      reason: "Git 提交需要选择任务卡片并确认",
+      reason: reviewReason || "Git 提交需要选择任务卡片并确认",
       allowed_decisions: ["approve", "reject"],
       allowed_approval_types: ["approve", "reject"]
     }
@@ -681,16 +761,14 @@ export class ToolOrchestrator {
   }
 
   /**
-   * Handle a plain `git push` by routing it through the renderer's workspace:pushWorktree —
-   * the same path the Git Panel push button uses (unsandboxed `push -u origin <branch>` in
-   * the main process, with LFS compat + adoption push-marking). This avoids the sandbox
-   * credential-prompt hang/timeout. We never run the raw `git push` ourselves; the renderer
-   * performs the push and reports the outcome back via decision.pushResult.
+   * The renderer acknowledges the approval and asks the main process to run the
+   * exact approved arguments. Its reply carries the outcome back to the agent.
    */
   private async requestWorktreePush(
     command: string,
     cwd: string,
     gitCommandCwd: string,
+    gitPushArgs: string[],
     signal?: AbortSignal
   ): Promise<ExecuteResponse> {
     const gitCommandCwdError = await validateGitOperationCwd(cwd, gitCommandCwd, "push")
@@ -709,10 +787,11 @@ export class ToolOrchestrator {
       tool_call: { id: randomUUID(), name: "execute", args: { command } },
       safety_level: "needs_approval",
       operation: "git_push",
+      gitPushArgs,
       command,
       cwd,
       suggestedGitWorktreePath: gitCommandCwd,
-      reason: "Git 推送将通过 Git 面板的推送机制执行（push -u origin <当前分支>）",
+      reason: "确认按所示命令推送 Git 提交",
       allowed_decisions: ["approve", "reject"],
       allowed_approval_types: ["approve", "reject"]
     }
@@ -731,7 +810,7 @@ export class ToolOrchestrator {
     }
 
     if (result?.success) {
-      return { output: "推送成功（push -u origin 当前分支）。", exitCode: 0, truncated: false }
+      return { output: "推送成功。", exitCode: 0, truncated: false }
     }
     return {
       output: `推送失败：${result?.error || "未知错误"}`,
@@ -751,12 +830,12 @@ export class ToolOrchestrator {
     command: string,
     cwd: string,
     sandboxMode: string,
-    result: ExecuteResponse & { capReached?: boolean },
+    result: ExecuteResponse & { capReached?: boolean; notExecuted?: true },
     outsideShellSyntax: CommandShellSyntax = process.platform === "win32" ? "powershell" : "posix",
     execution?: OrchestratedExecuteOptions
   ): Promise<ExecuteResponse> {
     if (sandboxMode === "none" || !this.sandboxEscapeAllowed) return result
-    if (result.capReached || result.exitCode === 130 || execution?.signal.aborted) return result
+    if (result.notExecuted || result.capReached || result.exitCode === 130 || execution?.signal.aborted) return result
     // Single Codex-style bypass check — covers piped-spawn EPERM, git .git writes,
     // dubious ownership, ssh auth, generic EACCES/Access-is-denied/拒绝访问, etc.
     return this.maybeRequestSandboxBypass(

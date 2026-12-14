@@ -1,6 +1,6 @@
 import type { Plugin } from "vite"
 
-// react-virtuoso 4.18.12 has no override for its upward resize compensation.
+// The pinned react-virtuoso build needs chat-specific viewport measurement and resize compensation.
 // Patch the renderer's ESM during bundling, including installs with --ignore-scripts.
 export function virtuosoResizeAnchor(): Plugin {
   const packageModule = /\/react-virtuoso\/dist\/index\.mjs(?:\?.*)?$/
@@ -18,6 +18,75 @@ export function virtuosoResizeAnchor(): Plugin {
         }
         source = source.replace(original, () => replacement)
       }
+
+      replaceOnce(
+        "function $e(t, e, n) {",
+        `function $e(t, e, n, chatContext) {
+  const measureChatViewport = chatContext?.anchorUpwardResize === true;
+  const chatVisible = chatContext?.viewportVisible !== false;`
+      )
+      replaceOnce(
+        "        const I = e.getBoundingClientRect(), w = d.top - I.top;",
+        `        const I = e.getBoundingClientRect();
+        // Keep the initial scroll pending until the chat viewport can display it.
+        if (measureChatViewport && I.height === 0) return;
+        const w = d.top - I.top;`
+      )
+      replaceOnce(
+        `    [t, e]
+  ), { callbackRef: s, ref: i } = De(r, !0, n), l = E.useCallback(() => {
+    r(i.current);
+  }, [r, i]);
+  return E.useEffect(() => {
+    if (e) {
+      e.addEventListener("scroll", l);`,
+        `    [t, e, measureChatViewport]
+  ), { callbackRef: s, ref: i } = De(r, !0, n), l = E.useCallback(() => {
+    r(i.current);
+  }, [r, i]);
+  so(() => {
+    if (!measureChatViewport || !chatVisible || !e) return;
+    // Prime on mount or when the chat tab is shown. Chromium can defer
+    // its first ResizeObserver delivery while the application is in the background.
+    l();
+    if (o.current?.visibleHeight > 0) return;
+
+    const owner = e.ownerDocument, view = owner.defaultView;
+    if (!view) return;
+    const events = new view.AbortController();
+    let frame = null;
+    function measureOnReturn() {
+      if (o.current?.visibleHeight > 0) {
+        events.abort();
+        return;
+      }
+      if (owner.hidden || frame !== null) return;
+      frame = view.requestAnimationFrame(() => {
+        frame = null;
+        if (!(o.current?.visibleHeight > 0)) l();
+        if (o.current?.visibleHeight > 0) events.abort();
+      });
+    }
+    view.addEventListener("focus", measureOnReturn, { signal: events.signal });
+    owner.addEventListener("visibilitychange", measureOnReturn, { signal: events.signal });
+    return () => {
+      events.abort();
+      if (frame !== null) view.cancelAnimationFrame(frame);
+    };
+  }, [e, l, measureChatViewport, chatVisible]);
+  return E.useEffect(() => {
+    if (e) {
+      e.addEventListener("scroll", l);`
+      )
+      replaceOnce(
+        `    r,
+    A("skipAnimationFrameInResizeObserver")
+  ), c = A("alignToBottom");`,
+        `    r,
+    A("skipAnimationFrameInResizeObserver"),
+    A("context")
+  ), c = A("alignToBottom");`
+      )
 
       replaceOnce(
         "{ deviation: t, scrollBy: e, scrollingInProgress: n, scrollTop: o },\n    { isAtBottom:",

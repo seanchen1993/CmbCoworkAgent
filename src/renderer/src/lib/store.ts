@@ -1,3 +1,4 @@
+import type { ChatProject, ChatProjectChange } from "../../../shared/chat-project"
 import {
   compatibleWorkerProviderIdentity,
   createWorkerSignatureMatches,
@@ -16,6 +17,9 @@ import { THREAD_LIST_PRIORITY_KEYS } from "../../../shared/thread-directory-meta
 import { THREAD_INCARNATION_METADATA_KEY, matchesThreadIncarnationSnapshot, type ThreadIncarnationSnapshot } from "../../../shared/thread-incarnation"
 import { create } from "zustand"
 import type { EvolutionCandidate } from "@/api/evolution"
+// Relative, not "@/": store.ts is loaded by tsx-run specs (via electron-transport)
+// where the "@/" alias isn't resolvable, and this is a runtime (non-type) import.
+import { clearVisualEditAnnotationsForThread } from "../components/visual-edit/visual-edit-store"
 import type {
   Thread,
   ModelConfig,
@@ -33,7 +37,7 @@ import {
   mergeThreadDirectoryFirstPage
 } from "./thread-directory-pagination"
 import { queueStorageKey } from "./queued-message-content"
-import { botConversationDraftKey, botThreadDraftKey } from "./bot-draft-storage"
+import { botConversationDraftKey, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
 import {
@@ -47,11 +51,18 @@ import {
 } from "../../../shared/message-role-collision"
 import { revalidateModelCatalog } from "./model-catalog-cache"
 import type { ThreadDeleteOptions, ThreadMetadataPatch } from "../../../main/types"
-import { chatScrollSessionStore } from "@/components/chat/chat-scroll-session-store"
+import { getChatScrollSessionStore } from "@/components/chat/chat-scroll-session-store"
+import { clearThreadPreview } from "@/components/panels/thread-preview-memory"
+import { clearLegacyEditReplacements, invalidateOpenResourcePreviewIntent, type OpenResourcePreviewDetail } from "./resource-preview-events"
 import { clearChatThreadProjectionRuntime } from "./chat-thread-projection-cache"
 import { runBestEffortCommittedDeletionCleanups } from "./thread-group-deletion"
 import { DEFAULT_STARTUP_VIEW, type StartupView } from "../../../shared/startup-view"
 import { useChatSourceNavigation } from "./chat-source-navigation"
+import { isBtwThreadId } from "../../../shared/btw-chat"
+import type { WorkflowAgentView, WorkflowRunView } from "./workflow-run-view"
+import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
+import type { OrdinaryPreviewSession } from "../components/panels/RightPanel"
+import { compactWorkspaceRequestPath } from "./resource-preview-paths"
 
 const MAX_WORKER_FOCUS_MESSAGES = 2_000
 const MAX_WORKER_SIGNATURE_CHARS = 512
@@ -60,11 +71,12 @@ const rendererRetiredThreadIds = new Set<string>()
 
 /** Prevent delayed renderer work from touching a Thread once deletion starts. */
 export function isThreadDeletionPending(threadId: string): boolean {
-  return rendererDeletingThreadIds.has(threadId) || rendererRetiredThreadIds.has(threadId)
+  return rendererDeletingThreadIds.has(threadId) || isThreadRetired(threadId)
 }
 
 /** A successful backend delete permanently retires this renderer incarnation. */
 export function isThreadRetired(threadId: string): boolean {
+  if (isBtwThreadId(threadId)) return !useAppStore.getState().sideThreads.has(threadId)
   return rendererRetiredThreadIds.has(threadId)
 }
 
@@ -78,13 +90,11 @@ export function applyCommittedBotWorkDeletion(work: NonNullable<BotConversationD
   ])
 }
 
-/** Apply the renderer side of an acknowledged native thread deletion. */
-export function applyCommittedThreadDeletion(threadId: string, deferDirectoryUpdate = false): void {
+/** Release renderer resources when an execution surface has been retired. */
+export function retireRendererThread(threadId: string, deferDirectoryUpdate = false): void {
   rendererDeletingThreadIds.delete(threadId)
-  rendererRetiredThreadIds.add(threadId)
-  // Advance the epoch again at commit so a stale page cannot resurrect the row.
-  markThreadDirectoryMutation(threadId)
-  // The durable queue, projection and scroll caches outlive the database row.
+  if (!isBtwThreadId(threadId)) rendererRetiredThreadIds.add(threadId)
+  // The durable queue, projection, scroll and preview caches outlive the database row.
   runBestEffortCommittedDeletionCleanups([
     {
       label: "Failed to remove deleted thread queue",
@@ -92,7 +102,10 @@ export function applyCommittedThreadDeletion(threadId: string, deferDirectoryUpd
     },
     {
       label: "Failed to remove deleted thread draft",
-      run: () => window.localStorage.removeItem(botThreadDraftKey(threadId))
+      run: () => {
+        window.localStorage.removeItem(botThreadDraftKey(threadId))
+        clearOrdinaryImageDrafts(threadId)
+      }
     },
     {
       label: "Failed to clear deleted thread projection",
@@ -100,7 +113,23 @@ export function applyCommittedThreadDeletion(threadId: string, deferDirectoryUpd
     },
     {
       label: "Failed to clear deleted thread scroll state",
-      run: () => chatScrollSessionStore.delete(threadId)
+      run: () => getChatScrollSessionStore(threadId).delete(threadId)
+    },
+    {
+      label: "Failed to clear deleted thread preview state",
+      run: () => {
+        invalidateOpenResourcePreviewIntent(threadId)
+        clearLegacyEditReplacements(threadId)
+        clearThreadPreview(threadId)
+      }
+    },
+    {
+      label: "Failed to clear deleted thread skill generation",
+      run: () => useAppStore.getState().setSkillGenerationPhase(null, undefined, threadId)
+    },
+    {
+      label: "Failed to clear deleted thread visual edit annotations",
+      run: () => clearVisualEditAnnotationsForThread(threadId)
     },
     ...(deferDirectoryUpdate
       ? []
@@ -111,6 +140,22 @@ export function applyCommittedThreadDeletion(threadId: string, deferDirectoryUpd
           }
         ])
   ])
+}
+
+/** Apply the renderer side of an acknowledged native thread deletion. */
+export function applyCommittedThreadDeletion(
+  threadId: string,
+  deferDirectoryUpdate = false,
+  deletedSideThreadIds: readonly string[] = []
+): void {
+  // Advance the epoch again at commit so a stale page cannot resurrect the row.
+  if (!isBtwThreadId(threadId)) markThreadDirectoryMutation(threadId)
+  const retiredChildren = new Set(deletedSideThreadIds)
+  for (const child of useAppStore.getState().sideThreads.values()) {
+    if (child.metadata?.btwParentId === threadId) retiredChildren.add(child.thread_id)
+  }
+  for (const id of retiredChildren) retireRendererThread(id)
+  retireRendererThread(threadId, deferDirectoryUpdate)
 }
 const THREAD_DIRECTORY_PAGE_LIMIT = 128
 const THREAD_DIRECTORY_PAGE_BYTE_BUDGET = 512 * 1024
@@ -935,7 +980,9 @@ type MainView =
   | "evolution"
   | "scheduled"
   | "market"
+  | "design-market"
   | "kanban"
+  | "design"
   | "harness"
   | "claudecode"
   | "dashboard"
@@ -945,6 +992,7 @@ interface ThreadNavigationOptions {
 }
 
 interface ThreadCreationOptions extends ThreadNavigationOptions {
+  newWorkspaceProject?: ChatProject
   selectIf?: () => boolean
 }
 
@@ -993,20 +1041,192 @@ export interface SubagentFocusView {
 
 export interface RightPanelWorkRequest {
   id: number
-  target: "systemConstraints" | "agents"
+  target: "files" | "systemConstraints" | "agents"
   threadId: string
 }
 
-export type RightModule = "work" | "preview" | "git" | "browser"
+export type RightModule = "work" | "preview" | "git" | "browser" | "btw"
 
 /** Focus on one dynamic-workflow subagent's live tool stream. Keyed by the PARENT
  * threadId (the live panel's thread) + the run's agentIndex. Display-only. */
 export interface WorkflowAgentFocusView {
+  runStartedAtMs?: number
+  /** An inspector tab stays on the selected attempt when switching display modes. */
+  pinnedAttempt?: true
+  kind?: never
   threadId: string
   runId: string
   agentIndex: number
   label: string
   status?: "running" | "completed" | "error" | "cached"
+  durationMs?: number
+  error?: string
+  returnTo?: WorkflowAgentFocusReturn
+  trigger?: WeakRef<HTMLButtonElement>
+}
+
+export interface WorkflowPhaseDisclosure {
+  open?: boolean
+  roster?: boolean
+  autoOpenedAt?: number
+}
+
+interface WorkflowPhaseRosterPosition {
+  runStartedAtMs?: number
+  scrollTop?: number
+  agentIndex?: number
+  disclosures?: ReadonlyMap<string | null, WorkflowPhaseDisclosure>
+}
+
+export interface WorkflowAgentFocusReturn extends WorkflowPhaseRosterPosition {
+  phase: WorkflowPhaseFocusView
+  phaseSelection?: string | null
+}
+
+export interface WorkflowPhaseFocusView {
+  kind: "phase"
+  threadId: string
+  runId: string
+  runName?: string
+  runStartedAtMs?: number
+  getPhaseHistory?: () => WorkflowRunView["phaseHistory"]
+  overview?: boolean
+  openDetails?: (trigger?: HTMLButtonElement) => void
+  phase: string | null
+  agents: readonly WorkflowAgentView[]
+  trigger: WeakRef<HTMLButtonElement>
+  cardTitle?: WeakRef<HTMLButtonElement>
+  rosterReturn?: WorkflowPhaseRosterPosition & { phase?: string | null }
+}
+
+export type WorkflowInspectorResource = "browser" | "git" | "files"
+
+type WorkflowSourceRequest = Pick<OpenResourcePreviewDetail, "threadId" | "filePath" | "workspacePathKind" | "intentId"> & {
+  turnFileSource: NonNullable<OpenResourcePreviewDetail["turnFileSource"]>
+}
+
+interface WorkflowInspectorFileEntry {
+  workspacePath: string
+  path: string
+  reading: OrdinaryPreviewSession["reading"]
+  sourceRequest?: WorkflowSourceRequest
+}
+
+type WorkflowFileNavigation = { workspacePath: string | null; query: string; open?: boolean }
+
+interface WorkflowInspectorNewTabFocus {
+  navigation?: WorkflowFileNavigation
+  resource?: WorkflowInspectorResource
+  url?: string
+  browserThreadId?: string
+  browserPanelWidth?: number | "default"
+  file?: WorkflowInspectorFileEntry
+  kind: "new-tab"
+  threadId: string
+  tabId: string
+}
+
+export interface WorkflowInspectorFileFocus extends WorkflowInspectorFileEntry {
+  navigation: WorkflowFileNavigation
+  kind: "file"
+  slotId: string
+  threadId: string
+  name: string
+  agent: WorkflowAgentFocusView
+}
+
+type WorkflowReviewRequest = Pick<OpenResourcePreviewDetail, "threadId" | "filePath" | "workspacePathKind" | "intentId"> & {
+  turnFile: NonNullable<OpenResourcePreviewDetail["turnFile"]>
+}
+
+interface WorkflowInspectorReviewFocus {
+  kind: "turn-review"
+  threadId: string
+  request: WorkflowReviewRequest
+  previewOwner: object
+}
+
+type WorkflowInspectorFocus = WorkflowPhaseFocusView | WorkflowAgentFocusView | WorkflowInspectorNewTabFocus |
+  WorkflowInspectorFileFocus | WorkflowInspectorReviewFocus
+
+export interface WorkflowInspectorTab {
+  id: string
+  focus: WorkflowInspectorFocus
+  openedAt: number
+}
+
+function inspectorFile(focus: WorkflowInspectorFocus) {
+  return focus.kind === "file" ? focus : focus.kind === "new-tab" && focus.resource === "files" ? focus.file : undefined
+}
+
+function inspectorFileAt({ focus }: WorkflowInspectorTab, workspacePath: string, path: string) {
+  const file = inspectorFile(focus)
+  return file?.workspacePath === workspacePath && file.path === path
+}
+
+interface WorkflowInspectorTabs {
+  // Navigation history shares the lifetime of the open inspector, including when collapsed.
+  recentContent: { ids: string[] }
+  threadId: string
+  open: readonly WorkflowInspectorTab[]
+  closed: readonly (WorkflowInspectorTab & { closedAt: number })[]
+  collapsedWorkspacePath?: string | null
+}
+
+function inspectorAfterThreadSelection(tabs: WorkflowInspectorTabs | null, threadId: string) {
+  return tabs?.collapsedWorkspacePath !== undefined && tabs.threadId !== threadId ? null : tabs
+}
+
+export function workflowInspectorTabId(focus: WorkflowInspectorFocus): string {
+  if (focus.kind === "new-tab") return focus.tabId
+  if (focus.kind === "file") {
+    // The resolved path already uses native separators. Windows directories may be case-sensitive.
+    return JSON.stringify(["file", focus.workspacePath, focus.path])
+  }
+  if (focus.kind === "turn-review") {
+    const { turn, id, edit } = focus.request.turnFile
+    return JSON.stringify(["turn-review", turn, id, edit?.messageId, edit?.callId])
+  }
+  if (focus.kind === undefined && focus.runStartedAtMs !== undefined) {
+    return JSON.stringify([focus.runId, focus.agentIndex, focus.runStartedAtMs])
+  }
+  return JSON.stringify([focus.runId, focus.kind === "phase" ? null : focus.agentIndex])
+}
+
+function addWorkflowInspectorTab(
+  saved: WorkflowInspectorTabs | null | undefined,
+  focus: WorkflowInspectorFocus,
+  openedAt = Date.now()
+): WorkflowInspectorTabs {
+  const scoped = saved?.threadId === focus.threadId ? saved : undefined
+  const open = scoped?.open ?? []
+  const id = workflowInspectorTabId(focus)
+  const tab = open.find((entry) => entry.id === id)
+  const file = inspectorFile(focus)
+  return {
+    threadId: focus.threadId,
+    recentContent: scoped?.recentContent ?? { ids: focus.kind === undefined || focus.kind === "phase" ? [id] : [] },
+    open: tab ? open.map((entry) => entry === tab ? { ...tab, focus } : entry)
+      : [...open, { id, focus, openedAt }],
+    closed: scoped?.closed.filter((entry) => entry.id !== id && !(file && inspectorFileAt(entry, file.workspacePath, file.path))) ?? []
+  }
+}
+
+function nextWorkflowInspectorFocus(
+  previous: readonly WorkflowInspectorTab[],
+  remaining: readonly WorkflowInspectorTab[],
+  focus: WorkflowInspectorFocus
+): WorkflowInspectorFocus {
+  const activeIndex = previous.findIndex((tab) => tab.id === workflowInspectorTabId(focus))
+  const remainingIds = new Set(remaining.map((tab) => tab.id))
+  const remainingBeforeActive = activeIndex < 0 ? 0 :
+    previous.slice(0, activeIndex).filter((tab) => remainingIds.has(tab.id)).length
+  return remaining[Math.min(remainingBeforeActive, remaining.length - 1)]?.focus ??
+    { kind: "new-tab", threadId: focus.threadId, tabId: crypto.randomUUID() }
+}
+
+function phaseWithRosterPosition({ phase, phaseSelection, runStartedAtMs, scrollTop, agentIndex, disclosures }: WorkflowAgentFocusReturn): WorkflowPhaseFocusView {
+  return { ...phase, rosterReturn: { phase: phaseSelection, runStartedAtMs, scrollTop, agentIndex, disclosures } }
 }
 
 interface AppState {
@@ -1016,6 +1236,7 @@ interface AppState {
 
   // Threads
   threads: Thread[]
+  sideThreads: ReadonlyMap<string, Thread>
   currentThreadId: string | null
   // HTTP gateway requests are submitted through the same renderer input path.
   pendingApiSubmit: { threadId: string; message: string; nonce: number } | null
@@ -1060,16 +1281,35 @@ interface AppState {
   openSubagentFocusView: (view: SubagentFocusView) => void
   closeSubagentFocusView: () => void
 
-  // Split view for inspecting one dynamic-workflow subagent's live tool stream
-  // (display-only; fed by the best-effort main-process values tap).
-  workflowAgentFocusView: WorkflowAgentFocusView | null
+  // Shared split view for a workflow phase or one subagent's live tool stream.
+  workflowAgentFocusView: WorkflowInspectorFocus | null
+  mountedWorkflowGitReviewThreadId: string | null
+  workflowInspectorTabs: WorkflowInspectorTabs | null
   /** The CURRENTLY-FOCUSED agent's raw `snapshotMessages` (a single agent, on demand).
    * Loaded by the panel — live frames while the agent runs, or its persisted sidecar
    * when finished — and released (null) on switch/close, so only the agent you are
    * actually viewing costs any memory. */
   workflowAgentFocusSnapshot: unknown
-  openWorkflowAgentFocusView: (view: WorkflowAgentFocusView) => void
+  openWorkflowAgentFocusView: (view: WorkflowAgentFocusView, returnTo?: WorkflowAgentFocusReturn) => void
+  openWorkflowPhaseFocusView: (view: Omit<WorkflowPhaseFocusView, "kind">) => void
+  openWorkflowInspectorFile: (agent: WorkflowAgentFocusView, workspacePath: string, path: string, replaceFile?: WorkflowInspectorFileFocus) => void
+  openWorkflowInspectorReview: (request: OpenResourcePreviewDetail) => boolean
+  openWorkflowInspectorSource: (request: OpenResourcePreviewDetail, workspacePath: string | null) => boolean
+  discardWorkflowInspectorFiles: (workspacePath: string | null) => void
   closeWorkflowAgentFocusView: () => void
+  collapseWorkflowInspector: (workspacePath: string | null) => void
+  discardCollapsedWorkflowInspector: (threadId: string, workspacePath: string | null) => void
+  backToWorkflowInspectorPhase: () => void
+  setWorkflowInspectorResource: (threadId: string, resource?: WorkflowInspectorResource, target?: string, workspacePath?: string | null, browserThreadId?: string, browserPanelWidth?: number | "default") => void
+  clearWorkflowInspectorBrowserUrl: (threadId: string, url: string) => void
+  clearWorkflowInspectorBrowserWidth: (threadId: string) => void
+  openWorkflowInspectorNewTab: () => void
+  selectWorkflowInspectorTab: (id: string) => void
+  reorderWorkflowInspectorTabs: (threadId: string, fromId: string, toId: string) => void
+  closeWorkflowInspectorTab: (id: string, workspacePath?: string | null) => void
+  closeWorkflowInspectorTabs: (ids: readonly string[], workspacePath?: string | null) => void
+  reopenWorkflowInspectorTab: (id: string) => void
+  saveWorkflowInspectorPhasePosition: (focus: WorkflowPhaseFocusView, position: NonNullable<WorkflowPhaseFocusView["rosterReturn"]>) => void
   /** Set/replace the focused agent's raw snapshot (latest-wins), or null to release. */
   setWorkflowAgentFocusSnapshot: (snapshot: unknown) => void
 
@@ -1153,6 +1393,7 @@ interface AppState {
   setSidebarCollapsed: (collapsed: boolean) => void
   toggleRightPanel: () => void
   setRightPanelCollapsed: (collapsed: boolean) => void
+  requestOpenRightPanelSection: (threadId: string, target: RightPanelWorkRequest["target"]) => void
   requestOpenRightPanelSystemConstraints: (threadId: string) => void
   requestOpenRightPanelAgents: (threadId: string) => void
   consumeRightPanelWorkRequest: (requestId: number) => void
@@ -1160,6 +1401,13 @@ interface AppState {
   // Kanban actions
   setShowKanbanView: (show: boolean) => void
   setShowSubagentsInKanban: (show: boolean) => void
+  //design actions
+  showDesignView: boolean
+  setShowDesignView: (show: boolean) => void
+  designMarketCreateNonce: number
+  designMarketPendingCreate: { systemLocalId?: string | null } | null
+  openNewDesignFromMarket: (systemLocalId?: string | null) => void
+  consumeDesignMarketPendingCreate: () => { systemLocalId?: string | null } | null
 
   // Harness board actions
   setShowHarnessBoardView: (show: boolean) => void
@@ -1193,13 +1441,13 @@ interface AppState {
       errorText: string
     }
   >
-  setSkillGenerationPhase: (phase: "generating" | "done" | "error" | null, text?: string) => void
-  appendSkillGenerationToken: (token: string) => void
+  setSkillGenerationPhase: (phase: "generating" | "done" | "error" | null, text?: string, owner?: string) => void
+  appendSkillGenerationToken: (token: string, owner?: string) => void
 
   // Per-thread retry context — cached when the user accepts the intent banner so that
   // the retry button can replay the generation without re-running the full proposal flow.
   skillRetryContextByThread: Map<string, { context: unknown; intentMode: string }>
-  setSkillRetryContext: (retryContext: { context: unknown; intentMode: string } | null) => void
+  setSkillRetryContext: (retryContext: { context: unknown; intentMode: string } | null, owner?: string) => void
 
   // Evolution UI state — persists while switching customize submenus
   evolutionTab: EvolutionTab
@@ -1241,6 +1489,7 @@ interface AppState {
 export const useAppStore = create<AppState>((set, get) => ({
   // Initial state
   threads: [],
+  sideThreads: new Map(),
   currentThreadId: null,
   pendingApiSubmit: null,
   pendingApiCancel: null,
@@ -1265,10 +1514,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   workerFocusMessagesContentVersion: 0,
   subagentFocusView: null,
   workflowAgentFocusView: null,
+  mountedWorkflowGitReviewThreadId: null,
+  workflowInspectorTabs: null,
   workflowAgentFocusSnapshot: null,
   mainView: "thread",
   showKanbanView: false,
   showSubagentsInKanban: true,
+  showDesignView: false,
+  designMarketCreateNonce: 0,
+  designMarketPendingCreate: null,
   showHarnessBoardView: false,
   showClaudeCodeView: false,
   showDashboardView: false,
@@ -1415,15 +1669,19 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   touchThreadSummaries: (threadIds, updatedAt) => {
-    const uniqueIds = new Set(threadIds)
+    const uniqueIds = new Set<string>()
+    // A side run has no directory row and never needs a pagination fence.
+    for (const threadId of threadIds) {
+      if (!isBtwThreadId(threadId)) uniqueIds.add(threadId)
+    }
     if (uniqueIds.size === 0) return
-    for (const threadId of uniqueIds) markThreadDirectoryMutation(threadId)
     set((state) => {
       const indexById = getThreadDirectoryIndex(state.threads)
       let threads: Thread[] | null = null
       for (const threadId of uniqueIds) {
         const index = indexById.get(threadId)
         if (index === undefined) continue
+        markThreadDirectoryMutation(threadId)
         threads ??= [...state.threads]
         threads[index] = { ...threads[index], updated_at: updatedAt }
       }
@@ -1432,6 +1690,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   addThreadSummary: (thread) => {
+    if (isBtwThreadId(thread.thread_id)) {
+      if (isThreadDeletionPending(thread.thread_id)) return
+      registerSideThreadSummary(thread)
+      return
+    }
     markThreadDirectoryMutation(thread.thread_id)
     set((state) => ({
       threads: adoptThreadDirectorySnapshot([
@@ -1442,7 +1705,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   createThread: async (metadata?: Record<string, unknown>, options?: ThreadCreationOptions) => {
-    const thread = await window.api.threads.create(metadata)
+    const thread = await window.api.threads.create(metadata, options?.newWorkspaceProject)
     const directoryThread = { ...thread } as Thread & { warnings?: string[] }
     delete directoryThread.warnings
     if (options?.selectIf?.() === false) {
@@ -1457,9 +1720,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       ]),
       currentThreadId: thread.thread_id,
       ...(options?.preserveView
-        ? {}
+        ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
             showKanbanView: false,
+            showDesignView: false,
             showHarnessBoardView: false,
             showCustomizeView: false,
             showClaudeCodeView: false,
@@ -1470,7 +1734,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             workerFocusMessagesThreadId: null,
             workerFocusMessages: [],
             subagentFocusView: null,
-            workflowAgentFocusView: null
+            workflowAgentFocusView: null,
+            workflowInspectorTabs: null
           })
       // skillGenerationByThread is NOT reset here: new threads start with no entry
       // in the map, so the card is naturally absent without discarding other threads' state.
@@ -1489,7 +1754,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ]),
       currentThreadId: thread.thread_id,
       ...(options?.preserveView
-        ? {}
+        ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
             showKanbanView: false,
             showHarnessBoardView: false,
@@ -1502,7 +1767,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             workerFocusMessagesThreadId: null,
             workerFocusMessages: [],
             subagentFocusView: null,
-            workflowAgentFocusView: null
+            workflowAgentFocusView: null,
+            workflowInspectorTabs: null
           })
     }))
     return thread
@@ -1513,24 +1779,30 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectThread: async (threadId: string, options?: ThreadNavigationOptions) => {
+    if (options?.preserveView) {
+      set((state) => ({
+        currentThreadId: threadId,
+        workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, threadId)
+      }))
+      return
+    }
+    const tabs = get().workflowInspectorTabs
     set({
       currentThreadId: threadId,
-      ...(options?.preserveView
-        ? {}
-        : {
-            showKanbanView: false,
-            showHarnessBoardView: false,
-            showCustomizeView: false,
-            showClaudeCodeView: false,
-            showDashboardView: false,
-            previousThreadId: null,
-            mainView: "thread" as const,
-            workerFocusView: null,
-            workerFocusMessagesThreadId: null,
-            workerFocusMessages: [],
-            subagentFocusView: null,
-            workflowAgentFocusView: null
-          })
+      showKanbanView: false,
+      showDesignView: false,
+      showHarnessBoardView: false,
+      showCustomizeView: false,
+      showClaudeCodeView: false,
+      showDashboardView: false,
+      previousThreadId: null,
+      mainView: "thread",
+      workerFocusView: null,
+      workerFocusMessagesThreadId: null,
+      workerFocusMessages: [],
+      subagentFocusView: null,
+      workflowAgentFocusView: null,
+      workflowInspectorTabs: tabs?.threadId === threadId && tabs.collapsedWorkspacePath !== undefined ? tabs : null
       // skillGenerationByThread is NOT cleared here: each thread retains its own card
       // state so switching back to a thread shows the card exactly as it was left.
     })
@@ -1551,8 +1823,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? undefined
           : { requireIdle: options?.requireIdle, groupGuard: options?.groupGuard }
       )
+      if (result?.deletionError !== undefined) {
+        for (const id of result.deletedSideThreadIds ?? []) retireRendererThread(id)
+        throw new Error(result.deletionError)
+      }
       console.log("[Store] Thread deleted from backend")
-      applyCommittedThreadDeletion(threadId, options?.deferDirectoryUpdate)
+      applyCommittedThreadDeletion(threadId, options?.deferDirectoryUpdate, result?.deletedSideThreadIds)
       if (result?.deletedWork) applyCommittedBotWorkDeletion(result.deletedWork)
     } catch (error) {
       rendererDeletingThreadIds.delete(threadId)
@@ -1565,8 +1841,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     const deletedIds = new Set(threadIds)
     if (deletedIds.size === 0) return
     set((state) => {
-      const threads = state.threads.filter((thread) => !deletedIds.has(thread.thread_id))
+      const touchesDirectory = [...deletedIds].some(id => !isBtwThreadId(id))
+      const threads = touchesDirectory ? state.threads.filter(thread => !deletedIds.has(thread.thread_id)) : state.threads
       const directoryChanged = threads.length !== state.threads.length
+      let sideThreads: Map<string, Thread> | undefined
+      for (const id of deletedIds) {
+        if (!state.sideThreads.has(id)) continue
+        sideThreads ??= new Map(state.sideThreads)
+        sideThreads.delete(id)
+      }
       const currentThreadDeleted =
         state.currentThreadId !== null && deletedIds.has(state.currentThreadId)
       const previousThreadDeleted =
@@ -1580,13 +1863,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       const workflowAgentFocusDeleted = Boolean(
         state.workflowAgentFocusView && deletedIds.has(state.workflowAgentFocusView.threadId)
       )
+      const workflowInspectorTabsDeleted = Boolean(
+        state.workflowInspectorTabs && deletedIds.has(state.workflowInspectorTabs.threadId)
+      )
       if (
-        !directoryChanged &&
+        !directoryChanged && !sideThreads &&
         !currentThreadDeleted &&
         !previousThreadDeleted &&
         !workerFocusDeleted &&
         !subagentFocusDeleted &&
-        !workflowAgentFocusDeleted
+        !workflowAgentFocusDeleted &&
+        !workflowInspectorTabsDeleted
       ) {
         // Most ids in a large group are intentionally absent from the bounded
         // directory. Returning the same state prevents a no-op full-app render.
@@ -1595,6 +1882,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       return {
         ...(directoryChanged ? { threads: adoptThreadDirectorySnapshot(threads) } : {}),
+        ...(sideThreads ? { sideThreads } : {}),
         currentThreadId: currentThreadDeleted
           ? state.mainView === "harness"
             ? null
@@ -1609,13 +1897,19 @@ export const useAppStore = create<AppState>((set, get) => ({
             }
           : {}),
         ...(subagentFocusDeleted ? { subagentFocusView: null } : {}),
-        ...(workflowAgentFocusDeleted ? { workflowAgentFocusView: null } : {})
+        ...(workflowAgentFocusDeleted ? { workflowAgentFocusView: null } : {}),
+        ...(workflowInspectorTabsDeleted ? { workflowInspectorTabs: null } : {})
       }
     })
   },
 
   updateThread: async (threadId: string, updates: Partial<Thread>) => {
     if (isThreadDeletionPending(threadId)) return
+    if (isBtwThreadId(threadId)) {
+      const updated = await window.api.threads.update(threadId, updates)
+      if (get().sideThreads.has(threadId)) get().addThreadSummary(updated)
+      return
+    }
     markThreadDirectoryMutation(threadId)
     const updated = await window.api.threads.update(threadId, updates)
     if (isThreadDeletionPending(threadId)) return
@@ -1629,6 +1923,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   patchThreadMetadata: async (threadId: string, patch: ThreadMetadataPatch) => {
+    if (isBtwThreadId(threadId)) {
+      if (isThreadDeletionPending(threadId)) return
+      const updated = await window.api.threads.patchMetadata(threadId, patch)
+      if (get().sideThreads.has(threadId)) get().addThreadSummary(updated)
+      return
+    }
     markThreadDirectoryMutation(threadId)
     const updated = await window.api.threads.patchMetadata(threadId, patch)
     set((state) => {
@@ -1751,35 +2051,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ rightPanelCollapsed: collapsed })
   },
 
-  requestOpenRightPanelSystemConstraints: (threadId: string) => {
+  requestOpenRightPanelSection: (threadId, target) => {
     set((state) => {
       const requestId = state.rightPanelWorkRequestSequence + 1
       return {
         rightPanelCollapsed: false,
         rightPanelWorkRequestSequence: requestId,
-        rightPanelWorkRequest: {
-          id: requestId,
-          target: "systemConstraints",
-          threadId
-        }
+        rightPanelWorkRequest: { id: requestId, target, threadId }
       }
     })
   },
 
-  requestOpenRightPanelAgents: (threadId: string) => {
-    set((state) => {
-      const requestId = state.rightPanelWorkRequestSequence + 1
-      return {
-        rightPanelCollapsed: false,
-        rightPanelWorkRequestSequence: requestId,
-        rightPanelWorkRequest: {
-          id: requestId,
-          target: "agents",
-          threadId
-        }
-      }
-    })
-  },
+  requestOpenRightPanelSystemConstraints: (threadId) => get().requestOpenRightPanelSection(threadId, "systemConstraints"),
+  requestOpenRightPanelAgents: (threadId) => get().requestOpenRightPanelSection(threadId, "agents"),
 
   consumeRightPanelWorkRequest: (requestId: number) => {
     set((state) =>
@@ -1794,7 +2078,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       workerFocusMessages: [],
       workerFocusMessagesContentVersion: 0,
       subagentFocusView: null,
-      workflowAgentFocusView: null
+      workflowAgentFocusView: null,
+      workflowInspectorTabs: null
     })
   },
 
@@ -1813,7 +2098,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
       workerFocusMessages: [],
-      workflowAgentFocusView: null
+      workflowAgentFocusView: null,
+      workflowInspectorTabs: null
     })
   },
 
@@ -1821,20 +2107,36 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ subagentFocusView: null })
   },
 
-  openWorkflowAgentFocusView: (view) => {
+  openWorkflowAgentFocusView: (view, returnTo) => {
     // Mutually exclusive with the worker/subagent foci so only one stream panel shows.
     // The panel loads THIS agent on demand (live frames if running, the persisted sidecar
     // if finished) and releases it on switch/close, so only the agent you're viewing holds
     // memory.
     set((state) => {
       const prev = state.workflowAgentFocusView
+      const source = returnTo && prev === returnTo.phase ? returnTo : undefined
+      const compact = isCompactToolDisplayEnabled()
+      const tabs = state.workflowInspectorTabs
+      const remembered = compact && tabs?.threadId === view.threadId && tabs.collapsedWorkspacePath !== undefined ? tabs : null
+      const savedAgent = remembered?.open.find((tab) => tab.id === workflowInspectorTabId(view))?.focus
+      const origin = source ?? (savedAgent && savedAgent.kind === undefined ? savedAgent.returnTo : undefined)
+      const focus = compact && view.runStartedAtMs !== undefined
+        ? { ...view, pinnedAttempt: true as const, returnTo: origin ?? view.returnTo }
+        : origin ? { ...view, returnTo: origin } : view
+      const inspector = compact ? addWorkflowInspectorTab(tabs, focus) : null
+      const sourceTabId = source ? workflowInspectorTabId(source.phase) : undefined
       const sameAgent =
         !!prev &&
+        prev.kind === undefined &&
         prev.threadId === view.threadId &&
         prev.runId === view.runId &&
-        prev.agentIndex === view.agentIndex
+        prev.agentIndex === view.agentIndex && prev.runStartedAtMs === view.runStartedAtMs
       return {
-        workflowAgentFocusView: view,
+        workflowAgentFocusView: focus,
+        workflowInspectorTabs: inspector && source ? {
+          ...inspector,
+          open: inspector.open.map((tab) => tab.id === sourceTabId ? { ...tab, focus: phaseWithRosterPosition(source) } : tab)
+        } : inspector,
         // Reset to the loading state (`undefined`) only when switching to a DIFFERENT
         // agent. Re-clicking the SAME open agent keeps its loaded snapshot so it can't get
         // stuck on a stale "loading" note (the effect won't re-run for an unchanged key).
@@ -1847,8 +2149,345 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
+  openWorkflowPhaseFocusView: (view) => {
+    set((state) => {
+      let focus: WorkflowPhaseFocusView = { ...view, kind: "phase" }
+      const compact = isCompactToolDisplayEnabled()
+      const tabs = state.workflowInspectorTabs
+      const remembered = compact && tabs?.threadId === view.threadId && tabs.collapsedWorkspacePath !== undefined ? tabs : null
+      const phase = remembered?.open.find((tab) => tab.id === workflowInspectorTabId(focus))?.focus
+      if (phase?.kind === "phase" && phase.rosterReturn &&
+          (view.overview ? phase.overview : !phase.overview && phase.phase === view.phase)) {
+        focus = { ...focus, rosterReturn: phase.rosterReturn }
+      }
+      return {
+        workflowAgentFocusView: focus,
+        workflowInspectorTabs: compact ? addWorkflowInspectorTab(tabs, focus) : null,
+        workflowAgentFocusSnapshot: undefined,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerFocusMessages: [],
+        subagentFocusView: null
+      }
+    })
+  },
+
+  openWorkflowInspectorFile: (agent, workspacePath, path, replaceFile) => {
+    set((state) => {
+      const active = state.workflowAgentFocusView
+      if (!active || !path || !isCompactToolDisplayEnabled()) return state
+      if (replaceFile && (active !== replaceFile || replaceFile.workspacePath !== workspacePath)) return state
+      const origin = replaceFile ? replaceFile.agent : active
+      if (origin.kind !== undefined || origin.threadId !== agent.threadId ||
+          workflowInspectorTabId(origin) !== workflowInspectorTabId(agent)) return state
+      const platform = window.electron?.process?.platform ?? "linux"
+      const resolved = compactWorkspaceRequestPath(path, workspacePath, platform)
+      if (!resolved) return state
+
+      const focus: WorkflowInspectorFileFocus = {
+        kind: "file",
+        slotId: replaceFile?.slotId ?? crypto.randomUUID(),
+        navigation: replaceFile?.navigation ?? { workspacePath, query: "" },
+        threadId: active.threadId,
+        workspacePath,
+        path: resolved.fullPath,
+        name: resolved.fullPath.split("/").at(-1) || resolved.fullPath,
+        agent: origin,
+        reading: { mode: "preview", position: { scroll: { top: 0, left: 0 } } }
+      }
+      const saved = state.workflowInspectorTabs
+      const tabs = saved?.threadId === active.threadId && saved.open.some((tab) => tab.id === workflowInspectorTabId(active))
+        ? saved : addWorkflowInspectorTab(saved, active)
+      const id = workflowInspectorTabId(focus)
+      const open = tabs.open.find(tab => tab.id === id) ??
+        tabs.open.find(tab => inspectorFileAt(tab, workspacePath, resolved.fullPath))
+      if (replaceFile && open) {
+        return { workflowAgentFocusView: open.focus, workflowAgentFocusSnapshot: undefined, workflowInspectorTabs: tabs }
+      }
+      const existing = open ?? tabs.closed.find((tab) => tab.id === id)
+      // A file chosen from the launcher occupies a UUID-keyed slot. Adopt that
+      // slot so Escape and the return action still lead back to this agent.
+      if (open?.focus.kind === "new-tab" && open.focus.file) {
+        focus.navigation = open.focus.navigation ?? focus.navigation
+        focus.reading = open.focus.file.reading
+        focus.slotId = open.id
+      }
+      if (existing?.focus.kind === "file") {
+        focus.navigation = existing.focus.navigation
+        focus.reading = existing.focus.reading
+        if (!replaceFile || tabs.open.includes(existing)) focus.slotId = existing.focus.slotId
+      }
+      let next = addWorkflowInspectorTab(tabs, focus, existing?.openedAt)
+      if (open && open.id !== id) {
+        next = { ...next, open: tabs.open.map(tab => tab === open ? { ...open, id, focus } : tab) }
+      } else if (replaceFile && !open) {
+        const previousId = workflowInspectorTabId(replaceFile)
+        next = { ...next, open: tabs.open.map((tab) => tab.id === previousId ? { ...tab, id, focus } : tab) }
+      }
+      return { workflowAgentFocusView: focus, workflowAgentFocusSnapshot: undefined, workflowInspectorTabs: next }
+    })
+  },
+
+  openWorkflowInspectorReview: ({ threadId, filePath, workspacePathKind, intentId, turnFile }) => {
+    const { workflowAgentFocusView: active, workflowInspectorTabs: tabs } = get()
+    if (!turnFile || active?.threadId !== threadId || tabs?.threadId !== threadId || !isCompactToolDisplayEnabled()) return false
+
+    const focus: WorkflowInspectorReviewFocus = {
+      kind: "turn-review", threadId, request: { threadId, filePath, workspacePathKind, intentId, turnFile }, previewOwner: {}
+    }
+    const id = workflowInspectorTabId(focus)
+    const previous = tabs.open.find((tab) => tab.id === id) ?? tabs.closed.find((tab) => tab.id === id)
+    if (previous?.focus.kind === "turn-review") {
+      focus.previewOwner = previous.focus.previewOwner
+      if (!turnFile.choices && previous.focus.request.turnFile.choices) {
+        focus.request.turnFile = { ...turnFile, choices: previous.focus.request.turnFile.choices }
+      }
+    }
+    set({
+      workflowAgentFocusView: focus,
+      workflowAgentFocusSnapshot: undefined,
+      workflowInspectorTabs: addWorkflowInspectorTab(tabs, focus, previous?.openedAt)
+    })
+    return true
+  },
+
+  openWorkflowInspectorSource: (request, workspacePath) => {
+    const { threadId, filePath, workspacePathKind, intentId, turnFileSource } = request
+    const { workflowAgentFocusView: active, workflowInspectorTabs: tabs } = get()
+    if (!turnFileSource || request.turnFile || request.externalPreviewGrant || workspacePathKind !== "absolute" ||
+        !workspacePath || active?.threadId !== threadId || tabs?.threadId !== threadId || !isCompactToolDisplayEnabled()) return false
+    const platform = window.electron.process.platform
+    const resolved = compactWorkspaceRequestPath(filePath, workspacePath, platform, "absolute")
+    if (!resolved) return false
+
+    const matchesFile = (tab: WorkflowInspectorTab) => inspectorFileAt(tab, workspacePath, resolved.fullPath)
+    const previous = tabs.open.find(matchesFile) ?? tabs.closed.find(matchesFile)
+    const sourceRequest = { threadId, filePath, workspacePathKind, intentId, turnFileSource }
+    let focus: WorkflowInspectorFocus
+    if (previous?.focus.kind === "file") {
+      focus = { ...previous.focus, sourceRequest }
+    } else if (previous?.focus.kind === "new-tab" && previous.focus.file) {
+      focus = { ...previous.focus, file: { ...previous.focus.file, sourceRequest } }
+    } else {
+      focus = {
+        kind: "new-tab", threadId, tabId: crypto.randomUUID(), resource: "files", navigation: { workspacePath, query: "" },
+        file: { workspacePath, path: resolved.fullPath, sourceRequest, reading: { mode: "preview", position: { scroll: { top: 0, left: 0 } } } }
+      }
+    }
+    set({
+      workflowAgentFocusView: focus,
+      workflowAgentFocusSnapshot: undefined,
+      workflowInspectorTabs: addWorkflowInspectorTab(tabs, focus, previous?.openedAt)
+    })
+    return true
+  },
+
+  discardWorkflowInspectorFiles: (workspacePath) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (!tabs) return state
+      const keep = ({ focus }: WorkflowInspectorTab) => {
+        const file = focus.kind === "file" ? focus : focus.kind === "new-tab" ? focus.file : undefined
+        return !file || file.workspacePath === workspacePath
+      }
+      const open = tabs.open.filter(keep)
+      const closed = tabs.closed.filter(keep)
+      if (open.length === tabs.open.length && closed.length === tabs.closed.length) return state
+
+      const remaining = { ...tabs, open, closed }
+      const focus = state.workflowAgentFocusView
+      if (!focus || focus.threadId !== tabs.threadId || open.some(tab => tab.id === workflowInspectorTabId(focus))) {
+        return { workflowInspectorTabs: remaining }
+      }
+      const next = nextWorkflowInspectorFocus(tabs.open, open, focus)
+      return {
+        workflowAgentFocusView: next,
+        workflowAgentFocusSnapshot: undefined,
+        workflowInspectorTabs: open.length ? remaining : addWorkflowInspectorTab(remaining, next)
+      }
+    })
+  },
+
   closeWorkflowAgentFocusView: () => {
-    set({ workflowAgentFocusView: null, workflowAgentFocusSnapshot: null })
+    set({ workflowAgentFocusView: null, workflowAgentFocusSnapshot: null, workflowInspectorTabs: null })
+  },
+
+  collapseWorkflowInspector: (workspacePath) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (!tabs || state.workflowAgentFocusView?.threadId !== tabs.threadId) return state
+      return {
+        workflowAgentFocusView: null,
+        workflowAgentFocusSnapshot: null,
+        workflowInspectorTabs: { ...tabs, collapsedWorkspacePath: workspacePath }
+      }
+    })
+  },
+
+  discardCollapsedWorkflowInspector: (threadId, workspacePath) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (tabs?.threadId !== threadId || tabs.collapsedWorkspacePath === undefined ||
+          tabs.collapsedWorkspacePath === workspacePath) return state
+      return { workflowInspectorTabs: null }
+    })
+  },
+
+  backToWorkflowInspectorPhase: () => {
+    const focus = get().workflowAgentFocusView
+    if (focus?.kind === undefined && focus?.returnTo) {
+      get().openWorkflowPhaseFocusView(phaseWithRosterPosition(focus.returnTo))
+    } else {
+      get().closeWorkflowAgentFocusView()
+    }
+  },
+
+  setWorkflowInspectorResource: (threadId, resource, target, workspacePath, browserThreadId, browserPanelWidth) => {
+    set((state) => {
+      const active = state.workflowAgentFocusView
+      const saved = state.workflowInspectorTabs
+      if (active?.threadId !== threadId || saved?.threadId !== threadId || !isCompactToolDisplayEnabled()) return state
+      const launcher = active.kind === "new-tab" ? active : undefined
+      if (!resource && !launcher) return state
+      const matchesResource = ({ focus }: WorkflowInspectorTab) => focus.kind === "new-tab" && focus.resource === resource
+      const singleton = resource === "browser" || resource === "git"
+      const existing = singleton ? saved.open.find(matchesResource)?.focus : undefined
+      const previous = singleton ? saved.closed.find(matchesResource)?.focus : undefined
+      const reusable = !launcher?.resource || !resource || launcher.resource === resource ? launcher : undefined
+      const slot = existing?.kind === "new-tab" ? existing : previous?.kind === "new-tab" ? previous : reusable
+      const focus: WorkflowInspectorNewTabFocus = { kind: "new-tab", threadId, tabId: slot?.tabId ?? crypto.randomUUID(), resource }
+      if (resource === "browser") {
+        focus.url = target ?? (existing?.kind === "new-tab" ? existing.url : undefined)
+        focus.browserThreadId = browserThreadId ?? threadId
+        focus.browserPanelWidth = browserPanelWidth ?? (launcher?.resource === "browser" &&
+          launcher.browserThreadId === focus.browserThreadId ? launcher.browserPanelWidth : undefined)
+      }
+      if (resource === "files") {
+        focus.navigation = slot?.navigation && slot.navigation.workspacePath === workspacePath
+          ? slot.navigation : { workspacePath: workspacePath ?? null, query: "" }
+      }
+      if (resource === "files" && target) {
+        if (!workspacePath) return state
+        const platform = window.electron?.process?.platform ?? "linux"
+        const resolved = compactWorkspaceRequestPath(target, workspacePath, platform)
+        if (!resolved) return state
+        const open = saved.open.find(tab => inspectorFileAt(tab, workspacePath, resolved.fullPath))
+        if (open) {
+          const tabs = launcher && !launcher.resource
+            ? { ...saved, open: saved.open.filter(tab => tab.id !== launcher.tabId) } : saved
+          return { workflowAgentFocusView: open.focus, workflowInspectorTabs: tabs, workflowAgentFocusSnapshot: undefined }
+        }
+        focus.file = { workspacePath, path: resolved.fullPath, reading: { mode: "preview", position: { scroll: { top: 0, left: 0 } } } }
+      }
+      const tabs = launcher && !launcher.resource && launcher.tabId !== focus.tabId
+        ? { ...saved, open: saved.open.filter(tab => tab.id !== launcher.tabId) } : saved
+      return { workflowAgentFocusView: focus, workflowInspectorTabs: addWorkflowInspectorTab(tabs, focus), workflowAgentFocusSnapshot: undefined }
+    })
+  },
+
+  clearWorkflowInspectorBrowserUrl: (threadId, url) => {
+    set((state) => {
+      const current = state.workflowAgentFocusView
+      if (current?.kind !== "new-tab" || current.threadId !== threadId || current.resource !== "browser" || current.url !== url) return state
+      const focus = { ...current, url: undefined }
+      return { workflowAgentFocusView: focus, workflowInspectorTabs: addWorkflowInspectorTab(state.workflowInspectorTabs, focus) }
+    })
+  },
+
+  clearWorkflowInspectorBrowserWidth: (threadId) => {
+    set((state) => {
+      const current = state.workflowAgentFocusView
+      if (current?.kind !== "new-tab" || current.threadId !== threadId || current.browserPanelWidth === undefined) return state
+      const focus = { ...current, browserPanelWidth: undefined }
+      return { workflowAgentFocusView: focus, workflowInspectorTabs: addWorkflowInspectorTab(state.workflowInspectorTabs, focus) }
+    })
+  },
+
+  openWorkflowInspectorNewTab: () => {
+    set((state) => {
+      const threadId = state.workflowAgentFocusView?.threadId
+      if (!threadId || !isCompactToolDisplayEnabled()) return state
+      const focus: WorkflowInspectorNewTabFocus = { kind: "new-tab", threadId, tabId: crypto.randomUUID() }
+      return { workflowAgentFocusView: focus, workflowAgentFocusSnapshot: undefined,
+        workflowInspectorTabs: addWorkflowInspectorTab(state.workflowInspectorTabs, focus) }
+    })
+  },
+
+  selectWorkflowInspectorTab: (id) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (!tabs || state.workflowAgentFocusView?.threadId !== tabs.threadId) return state
+      const tab = tabs.open.find((entry) => entry.id === id)
+      if (!tab || workflowInspectorTabId(state.workflowAgentFocusView) === id) return state
+      return { workflowAgentFocusView: tab.focus, workflowAgentFocusSnapshot: undefined }
+    })
+  },
+
+  reorderWorkflowInspectorTabs: (threadId, fromId, toId) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (tabs?.threadId !== threadId || state.workflowAgentFocusView?.threadId !== threadId) return state
+      const from = tabs.open.findIndex((tab) => tab.id === fromId)
+      const to = tabs.open.findIndex((tab) => tab.id === toId)
+      if (from < 0 || to < 0 || from === to) return state
+      const open = [...tabs.open]
+      const [moved] = open.splice(from, 1)
+      open.splice(to, 0, moved)
+      return { workflowInspectorTabs: { ...tabs, open } }
+    })
+  },
+
+  closeWorkflowInspectorTab: (id, workspacePath) => get().closeWorkflowInspectorTabs([id], workspacePath),
+
+  closeWorkflowInspectorTabs: (ids, workspacePath = null) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      const focus = state.workflowAgentFocusView
+      if (!tabs || (focus ? focus.threadId !== tabs.threadId : tabs.collapsedWorkspacePath === undefined)) return state
+      const closing = new Set(ids)
+      const removed = tabs.open.filter((tab) => closing.has(tab.id))
+      if (!removed.length) return state
+      const open = tabs.open.filter((tab) => !closing.has(tab.id))
+      const closedAt = Date.now()
+      const closed = [...removed.filter((tab) => tab.focus.kind !== "new-tab" || tab.focus.resource)
+        .map((tab) => ({ ...tab, closedAt })), ...tabs.closed].slice(0, 20)
+      const remaining = { ...tabs, open, closed }
+      if (!focus || !closing.has(workflowInspectorTabId(focus))) return { workflowInspectorTabs: remaining }
+      if (!open.length) {
+        return {
+          workflowInspectorTabs: { ...remaining, collapsedWorkspacePath: workspacePath },
+          workflowAgentFocusView: null,
+          workflowAgentFocusSnapshot: null
+        }
+      }
+      return {
+        workflowInspectorTabs: remaining,
+        workflowAgentFocusView: nextWorkflowInspectorFocus(tabs.open, open, focus),
+        workflowAgentFocusSnapshot: undefined
+      }
+    })
+  },
+
+  reopenWorkflowInspectorTab: (id) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (!tabs || state.workflowAgentFocusView?.threadId !== tabs.threadId) return state
+      const tab = tabs.closed.find((entry) => entry.id === id)
+      if (!tab) return state
+      return { workflowAgentFocusView: tab.focus, workflowAgentFocusSnapshot: undefined,
+        workflowInspectorTabs: addWorkflowInspectorTab(tabs, tab.focus, tab.openedAt) }
+    })
+  },
+
+  saveWorkflowInspectorPhasePosition: (focus, position) => {
+    set((state) => {
+      const tabs = state.workflowInspectorTabs
+      if (tabs?.threadId !== focus.threadId) return state
+      const updatePosition = <T extends WorkflowInspectorTab>(tab: T): T =>
+        tab.focus === focus ? { ...tab, focus: { ...focus, rosterReturn: position } } : tab
+      if (!tabs.open.some((tab) => tab.focus === focus) && !tabs.closed.some((tab) => tab.focus === focus)) return state
+      return { workflowInspectorTabs: { ...tabs, open: tabs.open.map(updatePosition), closed: tabs.closed.map(updatePosition) } }
+    })
   },
 
   setWorkflowAgentFocusSnapshot: (snapshot) => {
@@ -2255,6 +2894,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         showClaudeCodeView: true,
         showKanbanView: false,
+        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showDashboardView: false,
@@ -2265,7 +2905,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
     } else {
       const restored = get().previousThreadId
@@ -2310,6 +2951,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         showDashboardView: true,
         showClaudeCodeView: false,
         showKanbanView: false,
+        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         mainView: "dashboard",
@@ -2319,7 +2961,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
     } else {
       const restored = get().previousThreadId
@@ -2340,6 +2983,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const prev = get().previousThreadId || get().currentThreadId
       set({
         showKanbanView: true,
+        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -2351,7 +2995,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
     } else {
       const restored = get().previousThreadId
@@ -2369,12 +3014,46 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ showSubagentsInKanban: show })
   },
 
+  setShowDesignView: (show) => {
+    if (show) {
+      const prev = get().previousThreadId || get().currentThreadId
+      set({
+        mainView: "design",
+        showDesignView: true,
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false,
+        rightPanelCollapsed: true,
+        previousThreadId: prev,
+        currentThreadId: null,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerFocusMessages: [],
+        subagentFocusView: null,
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
+      })
+    } else {
+      const restored = get().previousThreadId
+      const chatThreadId = resolveChatThreadId(get().threads, restored)
+      set({
+        mainView: "thread",
+        showDesignView: false,
+        currentThreadId: chatThreadId,
+        previousThreadId: null
+      })
+    }
+  },
+
   // Harness board actions
   setShowHarnessBoardView: (show: boolean) => {
     if (show) {
       const prev = get().previousThreadId || get().currentThreadId
       set({
         showHarnessBoardView: true,
+        showDesignView: false,
         showKanbanView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -2386,13 +3065,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
     } else {
       const restored = get().previousThreadId
       const chatThreadId = resolveChatThreadId(get().threads, restored)
       set({
         showHarnessBoardView: false,
+        showDesignView: false,
         mainView: "thread",
         currentThreadId: chatThreadId,
         previousThreadId: null
@@ -2434,10 +3115,40 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ marketInitialTab: tab })
   },
 
+  openNewDesignFromMarket: (systemLocalId = null) => {
+    const prev = get().previousThreadId || get().currentThreadId
+    set((state) => ({
+      mainView: "design",
+      showDesignView: true,
+      showCustomizeView: false,
+      showKanbanView: false,
+      showHarnessBoardView: false,
+      showClaudeCodeView: false,
+      showDashboardView: false,
+      previousThreadId: prev,
+      currentThreadId: null,
+      workerFocusView: null,
+      workerFocusMessagesThreadId: null,
+      workerFocusMessages: [],
+      subagentFocusView: null,
+      workflowAgentFocusView: null,
+      workflowInspectorTabs: null,
+      designMarketCreateNonce: state.designMarketCreateNonce + 1,
+      designMarketPendingCreate: { systemLocalId }
+    }))
+  },
+
+  consumeDesignMarketPendingCreate: () => {
+    const pending = get().designMarketPendingCreate
+    if (pending) set({ designMarketPendingCreate: null })
+    return pending
+  },
+
   setMainView: (view) => {
-    if (view === "scheduled" || view === "market" || view === "bots") {
+    if (view === "scheduled" || view === "market" || view === "design-market" || view === "bots") {
       set({
         mainView: view,
+        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -2449,7 +3160,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
       return
     }
@@ -2458,6 +3170,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "kanban",
         showKanbanView: true,
+        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -2467,7 +3180,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
       return
     }
@@ -2482,12 +3196,34 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
 
+    if (view === "design") {
+      const prev = get().previousThreadId || get().currentThreadId
+      set({
+        mainView: "design",
+        showDesignView: true,
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false,
+        previousThreadId: prev,
+        currentThreadId: null,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerFocusMessages: [],
+        subagentFocusView: null,
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
+      })
+      return
+    }
     if (view === "dashboard") {
       if (get().dashboardAllowed !== true) return
       const prev = get().previousThreadId || get().currentThreadId
       set({
         mainView: "dashboard",
         showDashboardView: true,
+        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -2498,7 +3234,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
       return
     }
@@ -2508,6 +3245,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "claudecode",
         showClaudeCodeView: true,
+        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -2518,7 +3256,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
       return
     }
@@ -2528,6 +3267,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "harness",
         showHarnessBoardView: true,
+        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showClaudeCodeView: false,
@@ -2538,17 +3278,25 @@ export const useAppStore = create<AppState>((set, get) => ({
         workerFocusMessagesThreadId: null,
         workerFocusMessages: [],
         subagentFocusView: null,
-        workflowAgentFocusView: null
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
       })
       return
     }
 
-    const restored = get().previousThreadId
-    const chatThreadId = resolveChatThreadId(get().threads, restored)
+    const { mainView, previousThreadId, currentThreadId, threads } = get()
+    // Preserve the active chat when already on thread or returning from Bots
+    // (Bots leaves the active chat selected while its workspace is open).
+    const restored =
+      mainView === "thread"
+        ? (currentThreadId ?? previousThreadId)
+        : (previousThreadId ?? (mainView === "bots" ? currentThreadId : null))
+    const chatThreadId = resolveChatThreadId(threads, restored)
     set({
       mainView: "thread",
       showCustomizeView: false,
       showKanbanView: false,
+      showDesignView: false,
       showHarnessBoardView: false,
       showClaudeCodeView: false,
       showDashboardView: false,
@@ -2569,32 +3317,31 @@ export const useAppStore = create<AppState>((set, get) => ({
   // Per-thread skill generation state — keyed by threadId.
   skillGenerationByThread: new Map(),
 
-  setSkillGenerationPhase: (phase, text = "") =>
+  setSkillGenerationPhase: (phase, text = "", owner) =>
     set((state) => {
-      const threadId = state.currentThreadId
-      if (!threadId) return {}
-      const next = new Map(state.skillGenerationByThread)
+      const threadId = owner ?? state.currentThreadId
+      if (!threadId || (phase !== null && isThreadRetired(threadId))) return state
       if (phase === null) {
+        if (!state.skillGenerationByThread.has(threadId) && !state.skillRetryContextByThread.has(threadId)) return state
+        const next = new Map(state.skillGenerationByThread)
         next.delete(threadId)
         // Also clear the retry context when the card is dismissed
         const retryNext = new Map(state.skillRetryContextByThread)
         retryNext.delete(threadId)
         return { skillGenerationByThread: next, skillRetryContextByThread: retryNext }
-      } else if (phase === "error") {
-        next.set(threadId, { phase: "error", streamedText: "", errorText: text })
-      } else {
-        next.set(threadId, { phase, streamedText: "", errorText: "" })
       }
+      const next = new Map(state.skillGenerationByThread)
+      next.set(threadId, { phase, streamedText: "", errorText: phase === "error" ? text : "" })
       return { skillGenerationByThread: next }
     }),
 
   // Per-thread retry context — cached on intent accept, cleared on dismiss.
   skillRetryContextByThread: new Map(),
 
-  setSkillRetryContext: (retryContext) =>
+  setSkillRetryContext: (retryContext, owner) =>
     set((state) => {
-      const threadId = state.currentThreadId
-      if (!threadId) return {}
+      const threadId = owner ?? state.currentThreadId
+      if (!threadId || isThreadRetired(threadId)) return state
       const next = new Map(state.skillRetryContextByThread)
       if (retryContext) {
         next.set(threadId, retryContext)
@@ -2604,10 +3351,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { skillRetryContextByThread: next }
     }),
 
-  appendSkillGenerationToken: (token) =>
+  appendSkillGenerationToken: (token, owner) =>
     set((state) => {
-      const threadId = state.currentThreadId
-      if (!threadId) return {}
+      const threadId = owner ?? state.currentThreadId
+      if (!threadId || isThreadRetired(threadId)) return state
       const current = state.skillGenerationByThread.get(threadId) ?? {
         phase: "generating" as const,
         streamedText: "",
@@ -2703,6 +3450,35 @@ export function selectSkillRetryContext(
 ): { context: unknown; intentMode: string } | null {
   if (!threadId) return null
   return state.skillRetryContextByThread.get(threadId) ?? null
+}
+
+/** Only an acknowledged side-tab creation or a still-open tab may admit a new ID. */
+export function registerSideThreadSummary(thread: Thread): void {
+  useAppStore.setState(state => ({ sideThreads: new Map(state.sideThreads).set(thread.thread_id, thread) }))
+}
+
+export function applyThreadProjectChange(
+  change: Extract<ChatProjectChange, { kind: "thread" }>
+): void {
+  const threads = useAppStore.getState().threads
+  const index = getThreadDirectoryIndex(threads).get(change.id)
+  if (index === undefined || isThreadDeletionPending(change.id)) return
+  const row = threads[index]
+  if (+new Date(row.created_at) !== change.createdAt) return
+  markThreadDirectoryMutation(change.id)
+  const next = [...threads]
+  next[index] = {
+    ...row,
+    updated_at: new Date(Math.max(+new Date(row.updated_at), change.updatedAt)),
+    metadata: { ...row.metadata, chatProject: change.project }
+  }
+  useAppStore.setState({ threads: adoptThreadDirectorySnapshot(next) })
+}
+
+export function selectThreadSummary(state: Pick<AppState, "threads" | "sideThreads">, threadId: string): Thread | undefined {
+  if (isBtwThreadId(threadId)) return state.sideThreads.get(threadId)
+  const index = getThreadDirectoryIndex(state.threads).get(threadId)
+  return index === undefined ? undefined : state.threads[index]
 }
 
 export function adoptThreadSearchSummary(thread: Thread, identity: ThreadIncarnationSnapshot): boolean {

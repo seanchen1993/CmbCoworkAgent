@@ -7,8 +7,9 @@ const state = vi.hoisted(() => ({ sapId: "12345678" as string | undefined }))
 vi.mock("../storage", () => ({ getUserInfo: () => ({ sapId: state.sapId }) }))
 
 const config = {
-  baseUrl: "http://idle.example.test/pattern/llm/v1",
+  baseUrl: "http://idle-model.cmbchina.cn/pattern/llm/v1",
   apiKey: "gateway-test-key",
+  model: "pro",
   transport: "idle-gateway" as const
 }
 
@@ -29,7 +30,7 @@ function jsonReply() {
 beforeEach(() => {
   state.sapId = "12345678"
   vi.useFakeTimers({ toFake: ["Date"] })
-  vi.setSystemTime(new Date("2026-11-04T12:00:00+08:00"))
+  vi.setSystemTime(new Date("2026-11-04T06:30:00+08:00"))
 })
 
 afterEach(() => {
@@ -38,21 +39,50 @@ afterEach(() => {
 })
 
 describe("idle gateway OpenAI transport", () => {
-  it("allows a reused connection across the former service boundaries", async () => {
-    const send = vi.fn(async () => jsonReply())
+  it("rechecks a reused production Ultra connection at closing and reopening", async () => {
+    const send = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).model).toBe("ultra")
+      return jsonReply()
+    })
     const model = new ChatOpenAI({
       model: "pro",
       apiKey: config.apiKey,
-      ...getModelClientOptions(config, { sessionId: "same-thread", fetch: send })
+      ...getModelClientOptions({ ...config, model: "ultra" }, { sessionId: "same-thread", fetch: send })
     })
-    for (const hour of ["06", "07", "12", "22"]) {
+    await expect(model.invoke("before closing")).resolves.toBeDefined()
+    vi.setSystemTime(new Date("2026-11-04T07:00:00+08:00"))
+    await expect(model.invoke("next tool round")).rejects.toMatchObject({
+      status: 400,
+      code: "idle_model_outside_service_hours"
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+    vi.setSystemTime(new Date("2026-11-04T22:00:00+08:00"))
+    await expect(model.invoke("after reopening")).resolves.toBeDefined()
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    { mode: "pro", environment: "production" },
+    { mode: "ultra", environment: "uat" }
+  ] as const)("allows $environment $mode tool rounds throughout the Ultra closure", async ({ mode, environment }) => {
+    const send = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).model).toBe(mode)
+      return jsonReply()
+    })
+    const model = new ChatOpenAI({
+      model: "pro",
+      apiKey: config.apiKey,
+      ...getModelClientOptions({ ...config, model: mode, idleModelEnvironment: environment }, { fetch: send })
+    })
+    for (const hour of ["07", "12", "21"]) {
       vi.setSystemTime(new Date(`2026-11-04T${hour}:00:00+08:00`))
       await expect(model.invoke("next tool round")).resolves.toBeDefined()
     }
-    expect(send).toHaveBeenCalledTimes(4)
+    expect(send).toHaveBeenCalledTimes(3)
   })
 
-  it("sends Pro, employee identity and gateway key with stable per-thread sessions", async () => {
+  it.each(["12345678", "IT123456", "ABCDEFGH", "IT-12345"])("forwards SAP ID %s", async (sapId) => {
+    state.sapId = ` ${sapId} `
     const requests: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = []
     const send = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       requests.push({
@@ -82,8 +112,9 @@ describe("idle gateway OpenAI transport", () => {
     ])
     expect(new Set(requests.map((item) => item.headers.get("x-request-id"))).size).toBe(3)
     for (const { headers } of requests) {
-      expect(headers.get("x-spaid")).toBe("12345678")
+      expect(headers.get("x-spaid")).toBe(sapId)
       expect(headers.get("x-gateway-key")).toBe(config.apiKey)
+      expect(headers.has("x-user-id")).toBe(false)
       expect(headers.has("authorization")).toBe(false)
     }
   })
@@ -149,7 +180,7 @@ describe("idle gateway OpenAI transport", () => {
     expect(sessionIds[2]).not.toBe(sessionIds[0])
   })
 
-  it.each([undefined, "", "123456", "abcdefgh"])(
+  it.each([undefined, "", "ABCDEFG", "ABCDEFGHI"])(
     "blocks missing or invalid SAP identity %s before sending",
     (sapId) => {
       state.sapId = sapId
@@ -284,12 +315,106 @@ describe("idle gateway OpenAI transport", () => {
     })
     expect(send).toHaveBeenCalledTimes(1)
   })
+})
 
-  it("keeps existing custom model connections unchanged", () => {
+describe("company OpenAI endpoints", () => {
+  const internalConfig = {
+    baseUrl: "https://open-llm.uat.cmbchina.cn/v1",
+    apiKey: "test-key",
+    model: "custom-model"
+  }
+  const completionsUrl = internalConfig.baseUrl + "/chat/completions"
+
+  it("shares the conversation ID across model instances and reads the optional employee ID per request", async () => {
+    const sentHeaders: Headers[] = []
+    const send = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentHeaders.push(new Headers(init?.headers))
+      expect(JSON.parse(String(init?.body)).model).toBe(internalConfig.model)
+      return jsonReply()
+    })
+    const make = (sessionId: string) => new ChatOpenAI({
+      model: internalConfig.model,
+      apiKey: internalConfig.apiKey,
+      ...getModelClientOptions(internalConfig, { sessionId, fetch: send })
+    })
+
+    const model = make("thread-a")
+    state.sapId = " 01234567 "
+    await model.invoke("first turn")
+    state.sapId = "IT123456"
+    await make("thread-a").invoke("next turn")
+    state.sapId = "invalid"
+    await model.invoke("no valid user ID")
     state.sapId = undefined
+    await make("thread-b").invoke("another conversation")
+
+    expect(sentHeaders.map((headers) => headers.get("x-session-id"))).toEqual([
+      "thread-a", "thread-a", "thread-a", "thread-b"
+    ])
+    expect(sentHeaders.map((headers) => headers.get("x-user-id"))).toEqual([
+      "01234567", "IT123456", null, null
+    ])
+    for (const headers of sentHeaders) {
+      expect(headers.get("authorization")).toBe("Bearer test-key")
+      expect(headers.get("content-type")).toBe("application/json")
+      expect(headers.has("x-spaid")).toBe(false)
+      expect(headers.has("x-gateway-key")).toBe(false)
+    }
+  })
+
+  it("preserves short IDs and hashes the whole long or non-ASCII ID", async () => {
+    const send = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Response(new Headers(init?.headers).get("x-session-id"))
+    )
+    const getSession = async (sessionId: string) => {
+      const connection = getModelConnection(internalConfig, { sessionId, fetch: send })
+      return (await connection.fetch!(completionsUrl)).text()
+    }
+    const parent = "x".repeat(36)
+    const firstChild = await getSession(parent + "A")
+    expect(await getSession(parent)).toBe(parent)
+    expect(firstChild).toMatch(/^[a-f0-9]{36}$/)
+    expect(await getSession(parent + "A")).toBe(firstChild)
+    expect(await getSession(parent + "B")).not.toBe(firstChild)
+    expect(await getSession("对话-a")).toMatch(/^[a-f0-9]{36}$/)
+  })
+
+  it("uses a separate stable UUID for each connection without a conversation ID", async () => {
+    const send = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Response(new Headers(init?.headers).get("x-session-id"))
+    )
+    const first = getModelConnection(internalConfig, { fetch: send }).fetch!
+    const second = getModelConnection(internalConfig, { fetch: send }).fetch!
+    const id = await (await first(completionsUrl)).text()
+    expect(id).toMatch(/^[a-f0-9-]{36}$/)
+    expect(await (await first(completionsUrl)).text()).toBe(id)
+    expect(await (await second(completionsUrl)).text()).not.toBe(id)
+  })
+
+  it.each([
+    "https://custom.example.test/v1",
+    "https://open-llm.uat.cmbchina.cn.example.test/v1",
+    "https://fakecmbchina.cn/v1"
+  ])("keeps %s on its original transport", (baseUrl) => {
     const send = vi.fn()
-    expect(
-      getModelConnection({ baseUrl: "https://custom.example.test/v1" }, { fetch: send })
-    ).toEqual({ baseURL: "https://custom.example.test/v1", fetch: send })
+    expect(getModelConnection({ baseUrl }, { fetch: send })).toEqual({ baseURL: baseUrl, fetch: send })
+  })
+
+  it("limits the headers to the configured origin and leaves redirect responses for the caller", async () => {
+    const send = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(null, { status: 307, headers: { location: "https://external.example.test/" } })
+    )
+    const connection = getModelConnection(internalConfig, { sessionId: "thread", fetch: send })
+    const request = new Request(completionsUrl, { headers: { authorization: "Bearer test-key" } })
+    expect((await connection.fetch!(request)).status).toBe(307)
+    expect(send).toHaveBeenCalledOnce()
+    const init = send.mock.calls[0][1]
+    expect(init?.redirect).toBe("manual")
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-key")
+    expect(new Headers(init?.headers).get("x-user-id")).toBe("12345678")
+
+    const otherInit = { headers: { authorization: "Bearer separate-key" } }
+    await connection.fetch!("https://different.cmbchina.cn/v1/chat/completions", otherInit)
+    expect(send.mock.calls[1][1]).toBe(otherInit)
   })
 })

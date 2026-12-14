@@ -78,7 +78,8 @@ describe("retained Bot handoff editing after unlink", () => {
   it("keeps editing an unsent ordinary draft available", async () => {
     const updateQueuedMessage = vi.fn()
     const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
-      editingQueueId: "draft", editingQueueText: "updated",
+      editingQueueId: "draft", editingQueueText: "updated", sideComposer: false,
+      appendBtwReferences: (text: string) => text,
       getQueuedMessage: () => ({ id: "draft", text: "original" }), managedTurn: undefined,
       guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000,
       setEditingQueueId: vi.fn(), setEditingQueueText: vi.fn(), updateQueuedMessage
@@ -181,6 +182,7 @@ describe("Bot and Harness chat surface boundaries", () => {
       const preferredPlugin = bound ? { id: "bound", name: "Bound" } : null
       const bindings = {
         historyOnly: false,
+        selectThreadSummary: () => undefined,
         useAppStore: { getState: () => ({ threads: [], pluginVersion: 1 }) },
         getHarnessFeatureBinding: () => binding,
         getCachedHarnessPreferredPlugin: () => preferredPlugin,
@@ -247,6 +249,7 @@ describe("Bot and Harness chat surface boundaries", () => {
         {
           window: { api: { threads: { fork: forkApi } } },
           markThreadDirectoryMutation: vi.fn(),
+          inspectorAfterThreadSelection: () => null,
           adoptThreadDirectorySnapshot: (threads: unknown) => threads,
           set: (update: (previous: typeof state) => Partial<typeof state>) => {
             state = { ...state, ...update(state) }

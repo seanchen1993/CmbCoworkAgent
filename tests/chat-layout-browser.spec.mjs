@@ -70,6 +70,14 @@ const bundle = await build({
           { filter: /^\.\/(ToolCallRenderer|MessageFeedbackDialog|HookLogViews)$/ },
           (args) => ({ path: args.path, namespace: "fixture" })
         )
+        // esbuild resolves lazy imports in this single bundle even though the fixture is classic.
+        builder.onResolve({ filter: /^\.\/CompactToolGroup$/ }, () => ({
+          path: "compact-tools",
+          namespace: "fixture-compact-tools"
+        }))
+        builder.onLoad({ filter: /.*/, namespace: "fixture-compact-tools" }, () => ({
+          contents: "export const CompactWorkflowToolRow = () => null"
+        }))
         builder.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => ({
           contents: args.path.includes("HookLog")
             ? "export const HookLogChip=()=>null"
@@ -408,6 +416,45 @@ try {
     await button.waitFor()
     assert.equal(await button.getAttribute("aria-expanded"), "true")
   })
+  if (!baseline) {
+    await check("workflow cards follow their transcript row through history restoration", async () => {
+      const container = readFileSync(join(renderer, "components/chat/ChatContainer.tsx"), "utf8")
+      const restorationClass = container.match(/restoringChatSessionAnchor && "([^"\n]+)"/)?.[1]
+      assert.ok(restorationClass)
+      const renderWorkflowCard = (compact, className = "") => page.evaluate(
+        ([compact, className]) => window.chatLayoutFixture.workflowCard(compact, className),
+        [compact, className]
+      )
+      const answer = page.locator('[data-chat-message-id="workflow-answer"]')
+      const card = page.locator('[data-chat-message-id="workflow-answer"] + [data-workflow-card-run-id="layout-run"]')
+      const followup = page.locator('[data-chat-message-id="workflow-followup"]')
+      const visibility = (locator) => locator.evaluate((node) => getComputedStyle(node).visibility)
+
+      await renderWorkflowCard(false, restorationClass)
+      await answer.waitFor()
+      assert.equal(await visibility(answer), "visible")
+      assert.equal(await page.locator("[data-workflow-card-run-id]").count(), 0)
+
+      await renderWorkflowCard(true, restorationClass)
+      await card.waitFor({ state: "attached" })
+      assert.equal(await visibility(card), "hidden")
+      assert.equal(await visibility(answer), "hidden")
+      assert.equal(await visibility(followup), "hidden")
+      const mountedCard = await card.elementHandle()
+      assert.ok(mountedCard)
+
+      await renderWorkflowCard(true)
+      await card.waitFor()
+      assert.equal(await visibility(answer), "visible")
+      assert.equal(await visibility(followup), "visible")
+      assert.equal(await card.evaluate((node, initial) => node === initial, mountedCard), true)
+      assert.equal(await card.getAttribute("aria-label"), "布局工作流")
+
+      await renderWorkflowCard(false)
+      await card.waitFor({ state: "detached" })
+      assert.equal(await visibility(answer), "visible")
+    })
+  }
   await check("no uncaught render errors", async () => assert.deepEqual(errors, []))
   writeFileSync(join(output, "results.json"), JSON.stringify(results, null, 2))
   assert.ok(

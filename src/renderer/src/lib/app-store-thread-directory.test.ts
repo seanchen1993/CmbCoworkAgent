@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ThreadSummaryPage } from "../../../main/types"
 import type { Thread } from "../types"
-import { adoptThreadSearchSummary, initializeStartupWorkspace, useAppStore } from "./store"
+import {
+  adoptThreadSearchSummary,
+  applyThreadProjectChange,
+  initializeStartupWorkspace,
+  registerSideThreadSummary,
+  retireRendererThread,
+  useAppStore
+} from "./store"
 import { useChatSourceNavigation } from "./chat-source-navigation"
+import * as threadDirectoryPagination from "./thread-directory-pagination"
+import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
+import { getThreadPreview, updateThreadPreview } from "@/components/panels/thread-preview-memory"
+import { beginOpenResourcePreviewIntent, isCurrentOpenResourcePreviewIntent } from "./resource-preview-events"
 
 function createThread(threadId: string): Thread {
   return {
@@ -29,6 +40,7 @@ function resetRoute(): void {
     currentThreadId: null,
     previousThreadId: null,
     mainView: "thread",
+    showDesignView: false,
     showHarnessBoardView: false,
     showKanbanView: false,
     showCustomizeView: false,
@@ -45,6 +57,332 @@ describe("app store thread-directory loading", () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+  })
+
+  it.each(["select", "create", "fork"] as const)("discards a collapsed workflow inspector on project session %s", async (action) => {
+    const thread = createThread("project-session-b")
+    vi.stubGlobal("window", { localStorage: { getItem: () => "true" }, api: { threads: {
+      create: vi.fn().mockResolvedValue(thread), fork: vi.fn().mockResolvedValue({ thread })
+    } } })
+    const { setMainView, selectThread, openWorkflowAgentFocusView, collapseWorkflowInspector } = useAppStore.getState()
+    const firstAgent = { threadId: "project-session-a", runId: "run-a", agentIndex: 1, label: "Agent 1" }
+    const secondAgent = { ...firstAgent, agentIndex: 2, label: "Agent 2" }
+
+    setMainView("harness")
+    await selectThread(firstAgent.threadId, { preserveView: true })
+    openWorkflowAgentFocusView(firstAgent)
+    openWorkflowAgentFocusView(secondAgent)
+    collapseWorkflowInspector("/project")
+
+    await selectThread(firstAgent.threadId, { preserveView: true })
+    expect(useAppStore.getState().workflowInspectorTabs?.open.map((tab) => tab.focus)).toEqual([firstAgent, secondAgent])
+
+    const options = { preserveView: true }
+    if (action === "select") await selectThread(thread.thread_id, options)
+    if (action === "create") await useAppStore.getState().createThread(undefined, options)
+    if (action === "fork") await useAppStore.getState().forkThread({ sourceThreadId: firstAgent.threadId }, options)
+    expect(useAppStore.getState()).toMatchObject({ mainView: "harness", workflowInspectorTabs: null })
+    await selectThread(firstAgent.threadId, { preserveView: true })
+    openWorkflowAgentFocusView(firstAgent)
+    expect(useAppStore.getState().workflowInspectorTabs?.open.map((tab) => tab.focus)).toEqual([firstAgent])
+  })
+
+  it("keeps recently closed tabs when reselecting the same conversation", async () => {
+    vi.stubGlobal("window", { localStorage: { getItem: () => "true" } })
+    const store = useAppStore.getState()
+    const agent = { threadId: "tab-owner", runId: "run", agentIndex: 1, label: "Reader" }
+    await store.selectThread(agent.threadId)
+    store.openWorkflowAgentFocusView(agent)
+    const tab = useAppStore.getState().workflowInspectorTabs!.open[0]
+    store.collapseWorkflowInspector("/project")
+    await store.selectThread(agent.threadId)
+    expect(useAppStore.getState().workflowInspectorTabs?.open.map(entry => entry.id)).toEqual([tab.id])
+    store.openWorkflowAgentFocusView(agent)
+    store.closeWorkflowInspectorTab(tab.id, "/project")
+    await store.selectThread(agent.threadId)
+    expect(useAppStore.getState().workflowInspectorTabs?.closed.map(entry => entry.id)).toEqual([tab.id])
+    await store.selectThread("another-owner")
+    expect(useAppStore.getState().workflowInspectorTabs).toBeNull()
+  })
+
+  it("keeps browser, review and file selection in the current inspector's tabs", () => {
+    vi.stubGlobal("window", { electron: { process: { platform: "linux" } }, localStorage: { getItem: () => "true" } })
+    const store = useAppStore.getState()
+    const agent = { threadId: "tab-owner", runId: "run", agentIndex: 1, label: "Reader" }
+    const tabs = () => useAppStore.getState().workflowInspectorTabs!
+    const active = () => useAppStore.getState().workflowAgentFocusView
+    store.openWorkflowAgentFocusView(agent)
+    store.openWorkflowInspectorNewTab()
+    const browserId = tabs().open.at(-1)!.id
+    store.setWorkflowInspectorResource(agent.threadId, "browser", "http://localhost:5173", undefined, agent.threadId, 480)
+    expect(tabs().open).toHaveLength(2)
+    expect(active()).toMatchObject({ resource: "browser", tabId: browserId })
+    store.clearWorkflowInspectorBrowserUrl(agent.threadId, "http://localhost:5173")
+    expect(active()).toMatchObject({ url: undefined })
+    store.setWorkflowInspectorResource(agent.threadId, "browser")
+    expect(active()).toMatchObject({ tabId: browserId, browserPanelWidth: 480 })
+    store.openWorkflowInspectorNewTab()
+    store.setWorkflowInspectorResource(agent.threadId, "browser")
+    expect(tabs().open).toHaveLength(2)
+    expect(active()).toMatchObject({ tabId: browserId, browserPanelWidth: undefined })
+    store.openWorkflowInspectorNewTab()
+    store.setWorkflowInspectorResource(agent.threadId, "git")
+    expect(tabs().open).toHaveLength(3)
+    const review = active()
+    store.closeWorkflowInspectorTab(browserId)
+    store.setWorkflowInspectorResource(agent.threadId, "browser")
+    expect(tabs().open.some(tab => tab.focus === review)).toBe(true)
+    expect(active()).toMatchObject({ resource: "browser", tabId: browserId })
+    expect(tabs().closed.some(tab => tab.id === browserId)).toBe(false)
+    store.openWorkflowInspectorNewTab()
+    const filesId = tabs().open.at(-1)!.id
+    store.setWorkflowInspectorResource(agent.threadId, "files", "sub/beta.txt", "/project")
+    expect(active()).toMatchObject({ tabId: filesId, file: { path: "/project/sub/beta.txt" } })
+    const file = active()
+    store.setWorkflowInspectorResource(agent.threadId, "files", "../outside", "/project")
+    store.setWorkflowInspectorResource("another-thread", "git")
+    expect(active()).toBe(file)
+    store.discardWorkflowInspectorFiles("/other")
+    expect(tabs().open).toHaveLength(3)
+    expect(tabs().open.some(tab => tab.id === filesId)).toBe(false)
+    store.closeWorkflowAgentFocusView()
+  })
+
+  it("reuses the same working file from the picker and the agent while preserving the agent return", () => {
+    vi.stubGlobal("window", { electron: { process: { platform: "linux" } }, localStorage: { getItem: () => "true" } })
+    const store = useAppStore.getState()
+    const agent = { threadId: "shared-preview", runId: "run", agentIndex: 7, label: "Reader" }
+    const active = () => useAppStore.getState().workflowAgentFocusView
+    const tabs = () => useAppStore.getState().workflowInspectorTabs!
+    store.openWorkflowAgentFocusView(agent)
+    const agentId = tabs().open[0].id
+    store.openWorkflowInspectorNewTab()
+    store.setWorkflowInspectorResource(agent.threadId, "files", "sub/beta.txt", "/project")
+    const picker = active()
+    if (picker?.kind !== "new-tab" || !picker.file) throw new Error("expected an open file")
+    const { reading } = picker.file
+    store.selectWorkflowInspectorTab(agentId)
+    store.openWorkflowInspectorFile(agent, "/project", "/project/sub/beta.txt")
+    expect(active()).toMatchObject({ kind: "file", agent, slotId: picker.tabId })
+    expect(tabs().open).toHaveLength(2)
+    const preview = active()
+    if (preview?.kind !== "file") throw new Error("expected the agent's file")
+    expect(preview.reading).toBe(reading)
+    store.openWorkflowInspectorNewTab()
+    store.setWorkflowInspectorResource(agent.threadId, "files", "sub/beta.txt", "/project")
+    expect(active()).toBe(preview)
+    expect(tabs().open).toHaveLength(2)
+    store.openWorkflowInspectorNewTab()
+    store.setWorkflowInspectorResource(agent.threadId, "files", "other/beta.txt", "/project")
+    expect(tabs().open).toHaveLength(3)
+    expect(active()).toMatchObject({ file: { path: "/project/other/beta.txt" } })
+    store.closeWorkflowAgentFocusView()
+  })
+
+  it("selects an open file across file trees and retires its closed entry when reopened from another source", () => {
+    vi.stubGlobal("window", { electron: { process: { platform: "linux" } }, localStorage: { getItem: () => "true" } })
+    const store = useAppStore.getState()
+    const agent = { threadId: "file-trees", runId: "run", agentIndex: 1, label: "Reader" }
+    const active = () => useAppStore.getState().workflowAgentFocusView
+    const tabs = () => useAppStore.getState().workflowInspectorTabs!
+    store.openWorkflowAgentFocusView(agent)
+    const agentId = tabs().open[0].id
+    store.openWorkflowInspectorNewTab()
+    store.setWorkflowInspectorResource(agent.threadId, "files", "A.txt", "/project")
+    const picker = active()
+    if (picker?.kind !== "new-tab") throw new Error("expected picker tab")
+    store.selectWorkflowInspectorTab(agentId)
+    store.openWorkflowInspectorFile(agent, "/project", "/project/B.txt")
+    const file = active()
+    if (file?.kind !== "file") throw new Error("expected agent file tab")
+    store.openWorkflowInspectorFile(agent, "/project", "A.txt", file)
+    expect(active()).toBe(picker)
+    store.setWorkflowInspectorResource(agent.threadId, "files", "B.txt", "/project")
+    expect(active()).toBe(file)
+    expect(tabs().open).toHaveLength(3)
+    store.closeWorkflowInspectorTab(picker.tabId)
+    store.selectWorkflowInspectorTab(agentId)
+    store.openWorkflowInspectorFile(agent, "/project", "A.txt")
+    expect(tabs().closed.some(tab => tab.id === picker.tabId)).toBe(false)
+    store.reopenWorkflowInspectorTab(picker.tabId)
+    expect(tabs().open).toHaveLength(3)
+    store.closeWorkflowAgentFocusView()
+  })
+
+  it("keeps file names distinct in a case-sensitive Windows workflow workspace", () => {
+    vi.stubGlobal("window", { electron: { process: { platform: "win32" } }, localStorage: { getItem: () => "true" } })
+    const { openWorkflowAgentFocusView, openWorkflowInspectorFile, discardWorkflowInspectorFiles, closeWorkflowAgentFocusView } = useAppStore.getState()
+    const agent = { threadId: "case-sensitive-test", runId: "run", agentIndex: 1, label: "Reader" }
+    const workspace = "C:/Repo"
+    for (const path of ["C:/Repo/Note.md", "C:/Repo/note.md", String.raw`C:\Repo\note.md`]) {
+      openWorkflowAgentFocusView(agent)
+      openWorkflowInspectorFile(agent, workspace, path)
+    }
+    const paths = () => useAppStore.getState().workflowInspectorTabs?.open.flatMap(({ focus }) => focus.kind === "file" ? [focus.path] : [])
+    expect(paths()).toEqual(["C:/Repo/Note.md", "C:/Repo/note.md"])
+    discardWorkflowInspectorFiles("C:/repo")
+    expect(paths()).toEqual([])
+    expect(useAppStore.getState().workflowAgentFocusView).toEqual(agent)
+    closeWorkflowAgentFocusView()
+  })
+
+  it("returns from Bots to the selected ordinary conversation", async () => {
+    const first = createThread("first-chat")
+    const selected = createThread("selected-chat")
+    useAppStore.setState({ threads: [first, selected] })
+    await useAppStore.getState().selectThread(selected.thread_id)
+    useAppStore.getState().setMainView("bots")
+    useAppStore.getState().setMainView("thread")
+    expect(useAppStore.getState().currentThreadId).toBe(selected.thread_id)
+
+    useAppStore.getState().setMainView("bots")
+    useAppStore.setState({ threads: [first] })
+    useAppStore.getState().setMainView("thread")
+    expect(useAppStore.getState().currentThreadId).toBe(first.thread_id)
+  })
+
+  it("preserves active chat when re-entering thread or returning through design and bots", async () => {
+    const first = createThread("first-chat")
+    const selected = createThread("selected-chat")
+    useAppStore.setState({ threads: [first, selected] })
+    await useAppStore.getState().selectThread(selected.thread_id)
+
+    useAppStore.getState().setMainView("thread")
+    expect(useAppStore.getState()).toMatchObject({
+      mainView: "thread",
+      currentThreadId: selected.thread_id,
+      previousThreadId: null,
+      showDesignView: false
+    })
+
+    useAppStore.getState().setMainView("design")
+    expect(useAppStore.getState()).toMatchObject({
+      mainView: "design",
+      showDesignView: true,
+      currentThreadId: null,
+      previousThreadId: selected.thread_id
+    })
+
+    useAppStore.getState().setMainView("bots")
+    expect(useAppStore.getState()).toMatchObject({
+      mainView: "bots",
+      showDesignView: false,
+      previousThreadId: selected.thread_id
+    })
+
+    useAppStore.getState().setMainView("thread")
+    expect(useAppStore.getState()).toMatchObject({
+      mainView: "thread",
+      showDesignView: false,
+      currentThreadId: selected.thread_id,
+      previousThreadId: null
+    })
+  })
+
+  it("keeps a project rebind received while the directory reloads and rejects an older incarnation", async () => {
+    const thread = { ...createThread("rebind"), metadata: { remoteReadOnly: false } }
+    let resolvePage!: (page: ThreadSummaryPage) => void
+    const page = new Promise<ThreadSummaryPage>((resolve) => { resolvePage = resolve })
+    vi.stubGlobal("window", { api: { threads: { listPage: () => page } } })
+    useAppStore.setState({ threads: [thread] })
+    const loading = useAppStore.getState().loadThreads()
+    const change = {
+      kind: "thread" as const, id: "rebind", createdAt: 1, updatedAt: 10,
+      project: { code: "P001", fromLean: true }
+    }
+    applyThreadProjectChange(change)
+    applyThreadProjectChange({ ...change, createdAt: 0, project: null })
+    resolvePage(createPage([thread]))
+    await loading
+    expect(useAppStore.getState().threads[0].metadata).toEqual({ ...thread.metadata, chatProject: change.project })
+  })
+
+  it("keeps an incoming directory row when its stream starts before the first page arrives", async () => {
+    const thread = createThread("loading-outside-directory")
+    let resolvePage!: (page: ThreadSummaryPage) => void
+    const page = new Promise<ThreadSummaryPage>((resolve) => { resolvePage = resolve })
+    vi.stubGlobal("window", { api: { threads: { listPage: () => page } } })
+
+    const loading = useAppStore.getState().loadThreads()
+    useAppStore.getState().touchThreadSummaries([thread.thread_id], new Date(10))
+    resolvePage(createPage([thread]))
+    await loading
+
+    expect(useAppStore.getState().threads).toEqual([thread])
+  })
+
+  it("does not record side-tab stream activity as an ordinary directory mutation", async () => {
+    const parentId = "10000000-0000-4000-8000-000000000001"
+    const sideId = `btw-${parentId}-10000000-0000-4000-8000-000000000002`
+    const parent = createThread(parentId)
+    const listPage = vi.fn().mockResolvedValue(createPage([parent]))
+    vi.stubGlobal("window", { api: { threads: { listPage } }, localStorage: { removeItem: vi.fn() } })
+    await useAppStore.getState().loadThreads()
+    registerSideThreadSummary({ ...createThread(sideId), metadata: { btwParentId: parentId } })
+
+    let previous: Record<string, boolean> = {}
+    const publishLoading = (loading: Record<string, boolean>, timestamp: number) => {
+      const changed = collectChangedStreamingThreadIds(previous, loading)
+      useAppStore.getState().touchThreadSummaries(changed, new Date(timestamp))
+      previous = loading
+    }
+    publishLoading({ [parentId]: true, [sideId]: true }, 10)
+    publishLoading({ [parentId]: true, [sideId]: false }, 20)
+    expect(useAppStore.getState().threads[0].updated_at).toEqual(new Date(10))
+    retireRendererThread(sideId)
+    publishLoading({ [parentId]: false }, 30)
+    expect(useAppStore.getState().sideThreads.has(sideId)).toBe(false)
+    expect(useAppStore.getState().threads[0].updated_at).toEqual(new Date(30))
+
+    let recordedIds: string[] | undefined
+    const mergeFirstPage = threadDirectoryPagination.mergeThreadDirectoryFirstPage
+    vi.spyOn(threadDirectoryPagination, "mergeThreadDirectoryFirstPage")
+      .mockImplementation((current, incoming, options) => {
+        recordedIds = [...options.mutationEpochById.keys()]
+        return mergeFirstPage(current, incoming, options)
+      })
+    await useAppStore.getState().loadThreads()
+    expect(recordedIds).toEqual([parentId])
+  })
+
+  it("releases remembered previews when their ordinary or side conversation is retired", () => {
+    const parentId = "10000000-0000-4000-8000-000000000010"
+    const sideId = `btw-${parentId}-10000000-0000-4000-8000-000000000011`
+    const siblingId = `btw-${parentId}-10000000-0000-4000-8000-000000000012`
+    const otherId = "preview-in-another-conversation"
+    const sideFile = (threadId: string) => ({
+      id: threadId,
+      request: {
+        threadId,
+        filePath: "file.txt",
+        workspacePathKind: "relative" as const,
+        intentId: 1,
+        turnFile: {
+          turn: "turn", id: 1, edit: {
+            messageId: "message", callId: "edit",
+            replacement: { before: "old text", after: "new text", occurrences: 1 }
+          }
+        }
+      },
+      reading: { mode: "preview" as const }
+    })
+    vi.stubGlobal("window", { localStorage: { removeItem: vi.fn() } })
+    updateThreadPreview(parentId, { panelOpen: true, sideFiles: {
+      tabs: [sideFile(sideId), sideFile(siblingId)], selected: { id: sideId, from: sideId }
+    } })
+    updateThreadPreview(otherId, { panelOpen: true })
+
+    retireRendererThread(sideId)
+    expect(getThreadPreview(parentId)?.sideFiles).toEqual({ tabs: [sideFile(siblingId)] })
+    expect(getThreadPreview(parentId)?.panelOpen).toBe(true)
+
+    const pendingIntent = beginOpenResourcePreviewIntent(parentId)
+    expect(isCurrentOpenResourcePreviewIntent(parentId, pendingIntent, 0)).toBe(true)
+    retireRendererThread(parentId, true)
+    expect(getThreadPreview(parentId)).toBeUndefined()
+    expect(isCurrentOpenResourcePreviewIntent(parentId, pendingIntent, 0)).toBe(false)
+    expect(getThreadPreview(otherId)?.panelOpen).toBe(true)
+    updateThreadPreview(otherId, { panelOpen: false })
   })
 
   it("adopts an updated search summary without discarding local file history", () => {

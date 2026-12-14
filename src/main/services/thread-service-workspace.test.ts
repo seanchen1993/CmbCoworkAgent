@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   validate: vi.fn(async (workspace: string) => workspace),
   stage: vi.fn(),
   context: vi.fn(),
+  initialModel: vi.fn(),
   create: vi.fn((threadId: string, metadata: Record<string, unknown>) => ({
     thread_id: threadId,
     metadata: JSON.stringify(metadata),
@@ -24,6 +25,7 @@ vi.mock("./workspace-validation", () => ({ validateWorkspaceDirectory: mocks.val
 vi.mock("../db", () => ({ createThread: mocks.create }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => "/unused" }))
 vi.mock("../ipc/models", () => ({ getDefaultModel: () => null }))
+vi.mock("../models/registry", () => ({ getSelectableModelConfigOrDefault: mocks.initialModel }))
 vi.mock("../ipc/recent-workspace", () => ({ resolveRecentWorkspacePath: async () => "/recent" }))
 vi.mock("../harness-board/service", () => ({
   requireHarnessFeatureWorkspace: mocks.resolve,
@@ -32,12 +34,14 @@ vi.mock("../harness-board/service", () => ({
   DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG: {}
 }))
 import { createThreadService } from "./thread-service"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.resolve.mockResolvedValue("/feature")
   mocks.stage.mockResolvedValue({ name: "Dev-代码实现", status: "进行中" })
   mocks.context.mockResolvedValue(null)
+  mocks.initialModel.mockReset().mockReturnValue(null)
 })
 describe("new thread workspace policy", () => {
   it("preserves explicit multi mode while ordinary creation follows the plugin mode", async () => {
@@ -47,13 +51,13 @@ describe("new thread workspace policy", () => {
     expect(mocks.create).toHaveBeenLastCalledWith(
       expect.any(String),
       expect.objectContaining({ agentMode: "normal", subagentsEnabled: true }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
     await createThreadService(metadata)
     expect(mocks.create).toHaveBeenLastCalledWith(
       expect.any(String),
       expect.objectContaining({ agentMode: "workflow" }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
 
@@ -69,7 +73,7 @@ describe("new thread workspace policy", () => {
         workspacePath: "/feature",
         harnessFeature: expect.objectContaining({ launchStageName: "Dev-代码实现" })
       }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
   it("rejects missing feature configuration before inserting any thread", async () => {
@@ -98,7 +102,7 @@ describe("new thread workspace policy", () => {
     expect(mocks.create).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ workspacePath: "/confirmed" }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
   it("leaves ordinary non-feature session defaults intact", async () => {
@@ -107,7 +111,29 @@ describe("new thread workspace policy", () => {
     expect(mocks.create).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ workspacePath: "/recent" }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
+  })
+
+  it("starts a new desktop conversation with the available Maodou preference", async () => {
+    mocks.initialModel.mockReturnValue({ ref: MAODOU_PRO_MODEL_REF })
+    const thread = await createThreadService(undefined, { preferMaodou: true })
+    expect(mocks.initialModel).toHaveBeenCalledExactlyOnceWith(MAODOU_PRO_MODEL_REF)
+    expect(thread.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF, preferMaodou: true })
+  })
+
+  it("only marks the thread when Maodou was selected automatically", async () => {
+    mocks.initialModel.mockReturnValue({ ref: "custom:default" })
+    const fallback = await createThreadService(undefined, { preferMaodou: true })
+    expect(fallback.metadata).toMatchObject({ model: "custom:default" })
+    expect(fallback.metadata).not.toHaveProperty("preferMaodou")
+
+    const explicit = await createThreadService(
+      { model: MAODOU_PRO_MODEL_REF, preferMaodou: true },
+      { preferMaodou: true }
+    )
+    expect(explicit.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF })
+    expect(explicit.metadata).not.toHaveProperty("preferMaodou")
+    expect(mocks.initialModel).toHaveBeenCalledOnce()
   })
 })

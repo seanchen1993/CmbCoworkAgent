@@ -1,3 +1,4 @@
+import { startChatProjectReporter, stopChatProjectReporter } from "./services/chat-project-reporter"
 import { registerThreadSearchHandlers, closeThreadSearchWorker } from "./ipc/thread-search"
 import { closeDurableMessageSearchWorker } from "./thread-search/durable-message-search-client"
 import { cleanupMarketRuntimeContent } from "./services/market-content"
@@ -16,8 +17,9 @@ import {
   Menu,
   nativeImage,
   powerSaveBlocker,
-  shell,
-  type IpcMainEvent
+  protocol,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent
 } from "electron"
 import {
   isBrowserNativeMessagingHostLaunch,
@@ -84,6 +86,10 @@ import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
 import {
+  MODEL_RETRY_SETTINGS_GET_CHANNEL,
+  MODEL_RETRY_SETTINGS_SET_CHANNEL
+} from "../shared/model-retry-settings"
+import {
   closePromptActionToBehavior,
   isCloseToTrayPromptResponse,
   isWindowCloseBehavior,
@@ -142,7 +148,8 @@ const EVENT_CATEGORIES = new Set<EventCategory>([
   "memory",
   "hook",
   "im",
-  "workspace"
+  "workspace",
+  "product"
 ])
 
 function isTrackEventPayload(payload: unknown): payload is {
@@ -334,23 +341,38 @@ if (!browserNativeMessagingHostLaunch) {
 }
 import {
   disposeAllAgentThreadStates,
+  getActiveAgentRunSettlement,
   hasAnyActiveAgentTasks,
+  hasActiveAgentRun,
+  hasPendingApprovalForThread,
+  isActiveAgentRunAborting,
   registerAgentHandlers,
-  shutdownAllAgentTasks
+  shutdownAllAgentTasks,
+  waitForLiveToolResultForPreview
 } from "./ipc/agent"
 import { registerWorkflowHandlers } from "./ipc/workflows"
 import { registerThreadHandlers } from "./ipc/threads"
 import { startApiGateway, stopApiGateway } from "./api/http-gateway"
 import { disposeApiCarrierWindow } from "./api/agent-bridge"
 import { invalidateGitPanelHeadCaches, registerModelHandlers } from "./ipc/models"
+import { registerTurnFileHandlers } from "./ipc/turn-files"
+import { onTurnFileCapturesRecovered } from "./services/turn-file-sidecars"
+import { ownsSideHistory } from "./ipc/btw-chat"
 import { registerWorkspaceFilePreviewHandlers } from "./ipc/file-preview"
+import { trackChatDocumentNavigation, trustedChatDocumentWindow } from "./ipc/chat-attachment-window"
 import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client"
 import { closeFileAttachmentParserWorker } from "./file-attachment-parser/client"
 import {
   closeWorkspaceFilePreviewProtocol,
-  registerWorkspaceFilePreviewProtocol,
-  registerWorkspaceFilePreviewScheme
+  registerWorkspaceFilePreviewProtocol
 } from "./workspace-file-preview/media-protocol"
+import {
+  closeDesignAssetProtocol,
+  designAssetRegistry,
+  registerDesignAssetProtocol
+} from "./services/design/asset-protocol"
+import { WORKSPACE_FILE_PREVIEW_SCHEME } from "./workspace-file-preview/media-registry"
+import { DESIGN_ASSET_SCHEME } from "../shared/design-package"
 import { registerSkillsHandlers } from "./ipc/skills"
 import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
@@ -373,6 +395,8 @@ import { registerTerminalHandlers, disposeAllTerminals } from "./ipc/terminal"
 import { registerCodeExecToolsHandlers } from "./ipc/code-exec-tools"
 import { registerRoutingHandlers } from "./ipc/routing"
 import { registerDashboardHandlers } from "./ipc/dashboard"
+import { registerDesignHandlers } from "./ipc/design"
+import { registerRequirementHandlers } from "./ipc/requirements"
 import { closeDashboardEsWorker } from "./services/dashboard-es-client"
 import { registerAdoptionTraceHandlers } from "./ipc/adoption-trace"
 import { registerFeatureGateHandlers } from "./ipc/feature-gates"
@@ -390,6 +414,7 @@ import {
 } from "./harness-board/service"
 import { registerLspHandlers } from "./ipc/lsp"
 import { registerAutoCommitHandlers } from "./ipc/auto-commit"
+import { isTaskCommitRendererUrl, registerTaskCommitBindingHandlers } from "./ipc/task-commit-binding"
 import { registerExpertAgentsHandlers } from "./ipc/expert-agents"
 import { registerTaskCardHandlers } from "./ipc/task-cards"
 import { registerManagedLinkHandlers } from "./ipc/managed-links"
@@ -424,12 +449,15 @@ import {
   startKnowledgeBaseManager,
   stopKnowledgeBaseManager
 } from "./services/knowledge-base-manager"
-import { initializeAdoptionTracker, shutdownAdoptionTracker } from "./services/adoption-tracker"
+import {
+  initializeAdoptionTracker,
+  shutdownAdoptionTrackerAfterWrites
+} from "./services/adoption-tracker"
 import {
   startRegisteredGitHookEventSync,
   stopRegisteredGitHookEventSync
 } from "./services/git-hook-service"
-import { getAllThreadSummaries, initializeDatabase, flush, getDb } from "./db"
+import { getRecentThreadWorkspacePathsForSandbox, initializeDatabase, flush, getDb } from "./db"
 import { closeThreadMessageHydrationWorker } from "./thread-message-hydration/client"
 import { closeCheckpointRuntimeProjectionWorker } from "./checkpointer/runtime-projection-client"
 import { closeThreadMetadataHydrationWorker } from "./thread-metadata-hydration/client"
@@ -454,8 +482,9 @@ import { LocalSandbox } from "./agent/local-sandbox"
 import { closeRuntime } from "./agent/runtime"
 import { makeBroadcastHookResultCallback } from "./hooks/result-callback"
 import { fireSessionEndAll, hasActiveSessions } from "./hooks/session-lifecycle"
+import { hasRunningSideHooks, waitForSideHooksOnQuit } from "./side-thread-registry"
 import { registerUpdaterHandlers, startUpdateChecker, stopUpdateChecker } from "./updater"
-import { startBuiltinModelCatalogRefresh, stopBuiltinModelCatalogRefresh } from "./models/registry"
+import { startBuiltinModelAvailabilityRefresh, stopBuiltinModelAvailabilityRefresh } from "./models/registry"
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
   getGitChangeNoticeEnabled,
@@ -463,6 +492,7 @@ import {
   getStartupView,
   getStoredAgentGraphRecursionLimit,
   getStoredAgentToolStrategy,
+  getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
   getWindowCloseBehavior,
@@ -471,6 +501,7 @@ import {
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
+  setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
   setKeepAwakeEnabled,
@@ -491,7 +522,12 @@ import {
 
 // Custom schemes must be declared before app readiness. The handler itself is
 // installed after readiness, together with the IPC endpoints below.
-registerWorkspaceFilePreviewScheme()
+protocol.registerSchemesAsPrivileged(
+  [WORKSPACE_FILE_PREVIEW_SCHEME, DESIGN_ASSET_SCHEME].map((scheme) => ({
+    scheme,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+  }))
+)
 
 let loginWindow: BrowserWindow | null = null
 let browserService: ReturnType<typeof registerBuiltinBrowserIpc> | null = null
@@ -740,7 +776,7 @@ function createWindow(): void {
       sandbox: false
     },
     ...(devWindowIcon ? { icon: devWindowIcon } : {}),
-    autoHideMenuBar: ![".166", ".147", ".216", ".215", ".225", "201.99"].some((ip) =>
+    autoHideMenuBar: ![".166", ".147", ".216", ".215", ".225", "201.99", ".163"].some((ip) =>
       getLocalIP().includes(ip)
     ) // 自动隐藏菜单栏
   })
@@ -767,20 +803,37 @@ function createWindow(): void {
     console.info("[Main] BrowserWindow recovered responsiveness")
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
-    return { action: "deny" }
-  })
+  // The main renderer opens external links explicitly. A popup has no reliable sender frame.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
 
   // CSP blocks subresources, but does not block a scripted iframe's own location changes.
   // Only the trusted app frame may initiate a new embedded document. The built-in browser
   // has separate webContents and keeps its own navigation policy.
   const previewWebContents = mainWindow.webContents
+  trackChatDocumentNavigation(previewWebContents)
   previewWebContents.on("will-frame-navigate", (event) => {
-    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) event.preventDefault()
+    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) {
+      event.preventDefault()
+      return
+    }
+    if (
+      event.url.startsWith(`${DESIGN_ASSET_SCHEME}://`) &&
+      !designAssetRegistry.isAuthorizedEntryNavigation(event.url, previewWebContents.id)
+    ) {
+      event.preventDefault()
+    }
   })
   previewWebContents.on("will-redirect", (event) => {
-    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) event.preventDefault()
+    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) {
+      event.preventDefault()
+      return
+    }
+    if (
+      event.url.startsWith(`${DESIGN_ASSET_SCHEME}://`) &&
+      !designAssetRegistry.isAuthorizedEntryNavigation(event.url, previewWebContents.id)
+    ) {
+      event.preventDefault()
+    }
   })
 
   // Every new top-level document must opt in again from its trusted main frame.
@@ -988,20 +1041,13 @@ function collectRecentWorkspacePathsForSandboxPrewarm(): string[] {
   const workspaces: string[] = []
   const seen = new Set<string>()
 
-  for (const thread of getAllThreadSummaries().slice(0, STARTUP_SANDBOX_PREWARM_WORKSPACE_LIMIT)) {
-    if (!thread.metadata) continue
-    try {
-      const metadata = JSON.parse(thread.metadata)
-      const workspacePath =
-        typeof metadata.workspacePath === "string" ? metadata.workspacePath.trim() : ""
-      if (!workspacePath) continue
-      const key = workspacePath.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      workspaces.push(workspacePath)
-    } catch {
-      // Ignore malformed metadata and keep scanning recent threads.
-    }
+  for (const path of getRecentThreadWorkspacePathsForSandbox(STARTUP_SANDBOX_PREWARM_WORKSPACE_LIMIT)) {
+    const workspacePath = path.trim()
+    if (!workspacePath) continue
+    const key = workspacePath.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    workspaces.push(workspacePath)
   }
 
   return workspaces
@@ -1149,6 +1195,9 @@ if (browserNativeMessagingHostLaunch) {
 
     // Initialize database
     await initializeDatabase()
+    void import("./chat-images").then(images => images.sweepChatImageStorage())
+      .catch(error => console.warn("[Main] 图片缓存清理失败", error))
+    startChatProjectReporter()
     initializeNotificationRuntime()
     await notificationService.recover()
     // 回填「托管运行」标签：磁盘上已有托管记录的项目，在本次升级之前跑过但没有标记。
@@ -1170,14 +1219,43 @@ if (browserNativeMessagingHostLaunch) {
     startRegisteredGitHookEventSync()
 
     // Register IPC handlers
-    registerAgentHandlers(ipcMain)
-    registerWorkflowHandlers(ipcMain)
-    const deleteThread = registerThreadHandlers(ipcMain)
-    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow)
+    const chatDocumentUrl = resolveTrustedRendererUrl(
+      (!app.isPackaged && process.env["ELECTRON_RENDERER_URL"]) || import.meta.env.VITE_RENDER_URL ||
+        pathToFileURL(join(__dirname, "../renderer/index.html")).href
+    )
+    const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
+    registerAgentHandlers(ipcMain, getChatWindow)
+    // A locally built desktop can load the bundled file without a dev server.
+    const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
+    const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
+      ? trustedMainRendererUrl
+      : import.meta.env.VITE_RENDER_URL
+    const trustedTaskRenderer = (event: IpcMainInvokeEvent): boolean => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false
+      const contents = mainWindow.webContents
+      return event.sender === contents && event.senderFrame === contents.mainFrame &&
+        isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
+        isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
+    }
+    const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
+      trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
+    registerWorkflowHandlers(ipcMain, canReadThreadHistory)
+    const deleteThread = registerThreadHandlers(ipcMain, canReadThreadHistory)
+    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
-    registerModelHandlers(ipcMain)
-    registerWorkspaceFilePreviewHandlers(ipcMain)
+    registerTurnFileHandlers(
+      ipcMain,
+      canReadThreadHistory,
+      thread => hasActiveAgentRun(thread) || hasPendingApprovalForThread(thread),
+      thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined,
+      waitForLiveToolResultForPreview,
+      trustedTaskRenderer
+    )
+    onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
+    registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
+    registerDesignAssetProtocol()
     registerSkillsHandlers(ipcMain)
     registerMcpHandlers(ipcMain)
     registerScheduledTaskHandlers(ipcMain)
@@ -1196,6 +1274,8 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain)
+    registerDesignHandlers()
+    registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
     registerNotificationHandlers(ipcMain)
@@ -1215,6 +1295,14 @@ if (browserNativeMessagingHostLaunch) {
     registerPathOpenersHandlers(ipcMain)
     prewarmRecentSandboxWorkspaces()
     registerAutoCommitHandlers(ipcMain)
+    registerTaskCommitBindingHandlers(ipcMain, trustedTaskRenderer, (threadId) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      const contents = mainWindow.webContents
+      if (!contents.isDestroyed() &&
+          isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer)) {
+        contents.send("taskCommitBinding:changed", threadId)
+      }
+    })
     registerExpertAgentsHandlers(ipcMain)
     registerTaskCardHandlers(ipcMain)
     registerManagedLinkHandlers(ipcMain)
@@ -1296,6 +1384,20 @@ if (browserNativeMessagingHostLaunch) {
       }
       if (typeof enabled !== "boolean") throw new Error("Invalid Git change notice setting")
       return setGitChangeNoticeEnabled(enabled)
+    })
+
+    ipcMain.handle(MODEL_RETRY_SETTINGS_GET_CHANNEL, (event) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("Model retry settings are only available to the main window")
+      }
+      return getStoredModelRetrySettings(true)
+    })
+
+    ipcMain.handle(MODEL_RETRY_SETTINGS_SET_CHANNEL, (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("Model retry settings are only available to the main window")
+      }
+      return setStoredModelRetrySettings(value)
     })
 
     ipcMain.handle(AGENT_RUNTIME_SETTINGS_GET_CHANNEL, (event): AgentRuntimeSettings => {
@@ -1594,7 +1696,7 @@ if (browserNativeMessagingHostLaunch) {
     // Expose result to renderer — renderer polls this on mount to show update toast
     ipcMain.handle("update:get-startup-result", () => selfCheckResult)
 
-    const initialModelCatalogLoad = startBuiltinModelCatalogRefresh()
+    startBuiltinModelAvailabilityRefresh()
     createWindow()
     mainWindowStartupReady = true
     if (harnessConfigAvailable) {
@@ -1642,11 +1744,6 @@ if (browserNativeMessagingHostLaunch) {
         applyMacDockIcon()
       }
     })
-    // Background services can execute immediately on startup. Wait for the
-    // initial catalog request so due work never runs against a temporary
-    // fallback merely because the remote manifest was still loading.
-    await initialModelCatalogLoad
-
     // Start scheduled task scheduler and heartbeat service
     await builtinRobotManager.start(app.getVersion())
     startScheduler(harnessConfigAvailable ? (now) => managedRunScheduler.tick(now) : undefined)
@@ -1690,7 +1787,7 @@ if (browserNativeMessagingHostLaunch) {
   let sessionEndInProgress = false
   app.on("before-quit", (event) => {
     const activeSessions = hasActiveSessions()
-    const activeTasks = hasActiveForegroundRuns()
+    const activeTasks = hasActiveForegroundRuns() || hasRunningSideHooks()
     const pendingTraceReports = hasPendingTraceReports()
     console.warn("[Main] before-quit", {
       sessionEndDone,
@@ -1722,6 +1819,7 @@ if (browserNativeMessagingHostLaunch) {
         const shutdownResults = await Promise.allSettled([
           waitBestEffort(stopLocalBotHost(), 5_000),
           shutdownAllAgentTasks(5_000),
+          waitBestEffort(waitForSideHooksOnQuit(), 5_000),
           stopSchedulerAndWait(5_000),
           stopHeartbeatAndWait(5_000),
           builtinRobotManager.stop()
@@ -1785,17 +1883,15 @@ if (browserNativeMessagingHostLaunch) {
     stopAllHarnessWatchRefs()
     stopHookConfigWatcher()
     stopAllWatching()
+    stopChatProjectReporter()
     stopRegisteredGitHookEventSync()
     stopKnowledgeBaseManager()
-    stopBuiltinModelCatalogRefresh()
+    stopBuiltinModelAvailabilityRefresh()
     stopUpdateChecker()
-    try {
-      shutdownAdoptionTracker()
-    } catch (err) {
-      console.warn("[Main] shutdownAdoptionTracker error:", err)
-    }
-
     const cleanup = Promise.all([
+      shutdownAdoptionTrackerAfterWrites().catch((err) =>
+        console.warn("[Main] shutdownAdoptionTracker error:", err)
+      ),
       stopLocalBotHost().catch((error) => console.warn("[Bots] Shutdown failed", error)),
       builtinRobotManager
         .stop()
@@ -1865,9 +1961,10 @@ if (browserNativeMessagingHostLaunch) {
         console.warn("[Main] flushTraceWriteQueue error:", err)
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
+      Promise.resolve().then(() => closeDesignAssetProtocol()),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
-    ]).finally(() => {
-      disposeBuiltinBrowserAfterAppCleanup()
+    ]).finally(async () => {
+      await disposeBuiltinBrowserAfterAppCleanup()
     })
 
     const CLEANUP_TIMEOUT_MS = 10_000

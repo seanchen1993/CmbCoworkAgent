@@ -86,13 +86,13 @@ function getIdeSettingsSnapshot(): IdeSettings {
   return ideSettingsSnapshot
 }
 
-function useIdeSettings(): { settings: IdeSettings; loading: boolean } {
+function useIdeSettings(waitForRead = false): { settings: IdeSettings; loading: boolean } {
   const settings = React.useSyncExternalStore(
     subscribeIdeSettings,
     getIdeSettingsSnapshot,
     getIdeSettingsSnapshot
   )
-  const [loading, setLoading] = React.useState(ideSettingsSnapshot === DEFAULT_IDE_SETTINGS)
+  const [loading, setLoading] = React.useState(waitForRead || ideSettingsSnapshot === DEFAULT_IDE_SETTINGS)
 
   React.useEffect(() => {
     let cancelled = false
@@ -119,6 +119,12 @@ function useIdeSettings(): { settings: IdeSettings; loading: boolean } {
   return { settings, loading }
 }
 
+type IdeOpenRequest = {
+  launch: (ide: SupportedIde) => Promise<string | undefined>
+  onDismiss: () => void
+  onCloseAutoFocus?: (event: Event) => void
+}
+
 type OpenInIdeButtonProps = {
   filePath: string
   workspacePath: string | null
@@ -134,6 +140,7 @@ type OpenInIdeButtonProps = {
     mode: "workspace+file+line" | "workspace+file" | "workspace"
   }) => void
   onOpenError?: (message: string) => void
+  request?: IdeOpenRequest
 }
 
 function OpenInIdeButton({
@@ -146,9 +153,11 @@ function OpenInIdeButton({
   onOpenStart,
   onOpenEnd,
   onOpenSuccess,
-  onOpenError
+  onOpenError,
+  request
 }: OpenInIdeButtonProps): React.JSX.Element {
-  const { settings, loading } = useIdeSettings()
+  const { settings, loading } = useIdeSettings(Boolean(request))
+  const requestStarted = React.useRef(false)
   const [opening, setOpening] = React.useState(false)
   const [dialogOpen, setDialogOpen] = React.useState(false)
   const [selectedIde, setSelectedIde] = React.useState<SupportedIde>("vscode")
@@ -157,7 +166,7 @@ function OpenInIdeButton({
   const [dialogMessage, setDialogMessage] = React.useState<string | null>(null)
   const preferredIde = settings.preferredIde
 
-  const canOpen = !fileMissing && (Boolean(workspacePath) || isAbsolutePath(filePath))
+  const canOpen = Boolean(request) || (!fileMissing && (Boolean(workspacePath) || isAbsolutePath(filePath)))
   const hint = fileMissing ? "删除的文件无法打开" : opening ? "正在打开..." : "在本地 IDE 打开"
   const popoverContent =
     fileMissing || opening ? (
@@ -183,6 +192,20 @@ function OpenInIdeButton({
 
   const openWithIde = React.useCallback(
     async (ide: SupportedIde): Promise<void> => {
+      if (request) {
+        const executablePathMessage = await request.launch(ide)
+        if (executablePathMessage) {
+          setSelectedIde(ide)
+          setManualExecutablePath("")
+          setPathInputVisible(true)
+          setDialogMessage(executablePathMessage)
+          setDialogOpen(true)
+        } else {
+          request.onDismiss()
+        }
+        return
+      }
+
       const resolvedWorkspacePath =
         workspacePath ||
         (isAbsolutePath(filePath) ? resolveWorkspaceFilePath(filePath, workspacePath) : null)
@@ -210,7 +233,7 @@ function OpenInIdeButton({
         onOpenEnd?.()
       }
     },
-    [filePath, line, onOpenEnd, onOpenError, onOpenStart, onOpenSuccess, workspacePath]
+    [filePath, line, onOpenEnd, onOpenError, onOpenStart, onOpenSuccess, request, workspacePath]
   )
 
   const resetDialogState = React.useCallback((): void => {
@@ -250,6 +273,12 @@ function OpenInIdeButton({
     settings.executablePaths
   ])
 
+  React.useEffect(() => {
+    if (!request || loading || requestStarted.current) return
+    requestStarted.current = true
+    void handleOpen()
+  }, [handleOpen, loading, request])
+
   const applyConfigureResult = React.useCallback(
     (result: ConfigurePreferredIdeResult): void => {
       publishIdeSettings(result.settings)
@@ -268,13 +297,15 @@ function OpenInIdeButton({
   )
 
   const handleConfirmPreferredIde = React.useCallback(async (): Promise<void> => {
-    const request = {
-      preferredIde: selectedIde,
-      executablePath: pathInputVisible ? manualExecutablePath.trim() : undefined
+    const executablePath = pathInputVisible ? manualExecutablePath.trim() : undefined
+    if (request && executablePath !== undefined && window.electron.process.platform === "win32" &&
+        !/^(?:[a-z]:[/\\]|[/\\]{2}).*\.exe$/i.test(executablePath)) {
+      setDialogMessage("请选择 IDE 的 .exe 文件完整路径。")
+      return
     }
 
     try {
-      const result = await window.api.ide.configurePreferred(request)
+      const result = await window.api.ide.configurePreferred({ preferredIde: selectedIde, executablePath })
       applyConfigureResult(result)
       if (result.status === "configured") {
         await openWithIde(selectedIde)
@@ -283,11 +314,11 @@ function OpenInIdeButton({
       setDialogMessage(error instanceof Error ? error.message : "保存 IDE 配置失败")
       setPathInputVisible(true)
     }
-  }, [applyConfigureResult, manualExecutablePath, openWithIde, pathInputVisible, selectedIde])
+  }, [applyConfigureResult, manualExecutablePath, openWithIde, pathInputVisible, request, selectedIde])
 
   return (
     <>
-      <IconPopoverButton
+      {!request && <IconPopoverButton
         icon={
           opening ? (
             <Loader2 className="size-3 animate-spin" />
@@ -304,16 +335,19 @@ function OpenInIdeButton({
         onClick={() => {
           void handleOpen()
         }}
-      />
+      />}
 
       <Dialog
         open={dialogOpen}
         onOpenChange={(nextOpen) => {
           setDialogOpen(nextOpen)
-          if (!nextOpen) resetDialogState()
+          if (!nextOpen) {
+            resetDialogState()
+            request?.onDismiss()
+          }
         }}
       >
-        <DialogContent className="sm:max-w-sm">
+        <DialogContent className="sm:max-w-sm" onCloseAutoFocus={request?.onCloseAutoFocus}>
           <DialogHeader>
             <DialogTitle>选择默认 IDE</DialogTitle>
             <DialogDescription>
@@ -361,7 +395,10 @@ function OpenInIdeButton({
           {dialogMessage ? <p className="text-sm text-muted-foreground">{dialogMessage}</p> : null}
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDialogOpen(false)} disabled={opening}>
+            <Button variant="outline" onClick={() => {
+              setDialogOpen(false)
+              request?.onDismiss()
+            }} disabled={opening}>
               取消
             </Button>
             <Button
@@ -375,6 +412,10 @@ function OpenInIdeButton({
       </Dialog>
     </>
   )
+}
+
+export function OpenInIdeRequest({ filePath, ...request }: IdeOpenRequest & { filePath: string }): React.JSX.Element {
+  return <OpenInIdeButton filePath={filePath} workspacePath={null} request={request} />
 }
 
 export { OpenInIdeButton }

@@ -22,6 +22,7 @@ interface ExternalFileReadGrantEntry {
   allowedRelativePaths: Set<string>
   senderId: number
   scopeKey: string
+  ownerThreadId?: string
   createdAt: number
   marketKnowledge: boolean
 }
@@ -68,7 +69,7 @@ function isPathInside(parent: string, child: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
 }
 
-function isProtectedPath(filePath: string): boolean {
+export function isProtectedPath(filePath: string): boolean {
   return SENSITIVE_DENY_PATTERNS.some((pattern) => pattern.test(filePath))
 }
 
@@ -83,10 +84,12 @@ function buildAllowedRelativePaths(
   marketKnowledge: boolean
 ): Set<string> | null {
   if (trustedRelativePaths.length === 0 || trustedRelativePaths.length > 2_000) return null
+  // A leading backslash can be part of a POSIX filename.
+  const leadingSeparators = path.sep === "\\" ? /^[/\\]+/ : /^\/+/
   const allowed = new Set<string>()
   for (const rawPath of trustedRelativePaths) {
     if (typeof rawPath !== "string" || !rawPath || rawPath.length > 32_768) return null
-    const candidate = path.resolve(rootPath, rawPath.replace(/^[/\\]+/, ""))
+    const candidate = path.resolve(rootPath, rawPath.replace(leadingSeparators, ""))
     if (
       !isPathInside(rootPath, candidate) ||
       isProtectedPath(candidate) ||
@@ -104,7 +107,7 @@ export function issueExternalFileReadGrant(
   senderId: number,
   trustedRelativePaths: readonly string[],
   scopeKey: string,
-  policy?: "market-knowledge"
+  policy?: "market-knowledge" | { ownerThreadId: string }
 ): { grant: string } | { error: string } {
   if (
     typeof trustedRootPath !== "string" ||
@@ -120,6 +123,7 @@ export function issueExternalFileReadGrant(
   }
 
   const marketKnowledge = policy === "market-knowledge"
+  const ownerThreadId = typeof policy === "object" ? policy.ownerThreadId : undefined
   const marketRoot = findProtectedMarketRoot(trustedRootPath)
   if (
     marketRoot &&
@@ -146,6 +150,7 @@ export function issueExternalFileReadGrant(
       entry.senderId === senderId &&
       entry.rootPath === rootPath &&
       entry.scopeKey === scopeKey &&
+      entry.ownerThreadId === ownerThreadId &&
       entry.marketKnowledge === marketKnowledge
     ) {
       entry.allowedRelativePaths = allowedRelativePaths
@@ -163,6 +168,7 @@ export function issueExternalFileReadGrant(
     allowedRelativePaths,
     senderId,
     scopeKey,
+    ownerThreadId,
     createdAt: Date.now(),
     marketKnowledge
   })
@@ -176,7 +182,8 @@ export function issueExternalFileReadGrant(
 export async function resolveExternalFileReadGrant(
   grant: unknown,
   senderId: number,
-  requestedPath: unknown
+  requestedPath: unknown,
+  options?: { requiredScopePrefix?: string }
 ): Promise<{ filePath: string; rootPath: string } | { error: string }> {
   if (!grant || typeof grant !== "string") return { error: "Missing or invalid grant" }
   if (typeof requestedPath !== "string" || !requestedPath || requestedPath.length > 32_768) {
@@ -189,6 +196,9 @@ export async function resolveExternalFileReadGrant(
   if (Date.now() - entry.createdAt > EXTERNAL_FILE_READ_GRANT_TTL_MS) {
     externalFileGrants.delete(grant)
     return { error: "Grant expired" }
+  }
+  if (options?.requiredScopePrefix && !entry.scopeKey.startsWith(options.requiredScopePrefix)) {
+    return { error: "Access denied: grant scope mismatch" }
   }
 
   const candidate = path.isAbsolute(requestedPath)
@@ -241,16 +251,11 @@ export function revokeExternalFileReadGrantsForOwner(senderId: number): number {
   return removed
 }
 
-/** Main-process lifecycle cleanup for capabilities issued by deleted trusted sources. */
-export function revokeExternalFileReadGrantsForScopes(scopeKeys: ReadonlySet<string>): number {
-  if (scopeKeys.size === 0) return 0
-  let removed = 0
+/** A preview grant retains its thread owner after its source receipt is removed. */
+export function revokeExternalFileReadGrantsForThread(threadId: string): void {
   for (const [grant, entry] of externalFileGrants) {
-    if (!scopeKeys.has(entry.scopeKey)) continue
-    externalFileGrants.delete(grant)
-    removed += 1
+    if (entry.ownerThreadId === threadId) externalFileGrants.delete(grant)
   }
-  return removed
 }
 
 export function externalFileReadGrantCountForTests(): number {

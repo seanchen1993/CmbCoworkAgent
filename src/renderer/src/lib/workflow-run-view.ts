@@ -3,6 +3,9 @@
  * `workflow_progress` custom stream events emitted by the main process.
  */
 
+import { WORKFLOW_CARD_LIMIT, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../../shared/workflow-card"
+import { workflowDraftDiagnostic } from "./tool-call-display-state"
+
 export interface WorkflowAgentView {
   agentIndex: number
   label: string
@@ -70,6 +73,8 @@ export interface WorkflowRunView {
   /** Declared phases first, then phases discovered at runtime, in order. */
   phases: string[]
   currentPhase: string | null
+  /** Observed phase markers. Older saved runs only contain the final marker. */
+  phaseHistory?: { startedAtMs?: number; fromStart: boolean; entered: readonly string[] }
   agents: WorkflowAgentView[]
   worktrees: WorkflowWorktreeView[]
   logs: string[]
@@ -80,6 +85,195 @@ export interface WorkflowRunView {
   worktreeReadError?: string
   stats: WorkflowRunStatsView | null
   startedAtMs: number
+}
+
+export type CompletedWorkflowCard = Omit<ArchivedWorkflowCard, "runId"> & {
+  callKey: string
+  phaseHistory?: WorkflowRunView["phaseHistory"]
+  worktreeReadError?: string
+}
+
+// The UI can keep the last few observed receipts after the execution state is cleared.
+// Keep only what the card draws. The detail panel still reads the authoritative run.
+export function rememberCompletedWorkflowCard(
+  cards: Map<string, CompletedWorkflowCard>, callKey: string, run: WorkflowRunView
+): void {
+  if (run.status === "running") return
+  cards.delete(run.runId)
+  cards.set(run.runId, {
+    callKey, startedAtMs: run.startedAtMs, status: run.status, phases: run.phases, currentPhase: run.currentPhase,
+    phaseHistory: run.phaseHistory,
+    agents: run.agents.map(({ agentIndex, label, phase, status, durationMs, outputTokens, error }) =>
+      ({ agentIndex, label, phase, status, durationMs, outputTokens, error })),
+    error: run.error, warning: run.warning, worktreeReadError: run.worktreeReadError, worktreeCount: run.worktrees.length
+  })
+  if (cards.size > WORKFLOW_CARD_LIMIT) cards.delete(cards.keys().next().value!)
+}
+
+export interface WorkflowLaunchView {
+  callKey?: string
+  runId: string
+  name: string
+  ownerThreadId?: string
+  superseded?: boolean
+  ended?: true
+  archiveAttempt?: WorkflowCardAttempt
+  keepReceipt?: true
+}
+
+function workflowLaunchFromResult(content: string): WorkflowLaunchView | undefined {
+  if (!content.startsWith("{")) return undefined
+  try {
+    // PostToolUse may append feedback to a successful JSON receipt.
+    const feedback = content.indexOf("\n\n[Hook ")
+    const launch = JSON.parse(feedback < 0 ? content : content.slice(0, feedback))
+    if (
+      launch?.status === "launched" &&
+      typeof launch.runId === "string" &&
+      /^[\w-]{1,128}$/.test(launch.runId) &&
+      typeof launch.name === "string" &&
+      launch.name.trim()
+    ) {
+      const segments = typeof launch.scriptPath === "string" ? launch.scriptPath.split(/[/\\]/) : []
+      // The native tool saves scripts under the owning conversation's workflow directory.
+      const ownerThreadId = segments.at(-1) !== `${launch.runId}.workflow.js` ? undefined
+        : segments.at(-2) === "workflows" ? segments.at(-3)
+        : segments.at(-3) === "workflows" && segments.at(-4) === ".cmbdevclaw" ? segments.at(-2)
+        : undefined
+      return {
+        runId: launch.runId,
+        name: launch.name,
+        ...(ownerThreadId && { ownerThreadId }),
+        ...(launch.warning || launch.resumeNote || feedback >= 0 ? { keepReceipt: true as const } : {})
+      }
+    }
+  } catch {
+    // Unrecognized results remain available on the original tool row.
+  }
+  return undefined
+}
+
+function isDurableOrdinal(ordinal?: number): ordinal is number {
+  return ordinal !== undefined && Number.isSafeInteger(ordinal) && ordinal >= 0
+}
+
+export function projectWorkflowCards(
+  sites: ReadonlyMap<string, { anchor: number; turnId?: string; ordinal?: number; pendingResumeRunId?: string }> | undefined,
+  results: ReadonlyMap<string, { content: unknown; is_error?: boolean; workflowReceiptTime?: number | null; workflowReceiptOrdinal?: number }>,
+  liveRunId?: string,
+  forkBoundary?: number,
+  threadId?: string,
+  attempt?: { running: boolean; resumedAt?: number },
+  readLaunch = workflowLaunchFromResult
+) {
+  const byCall = new Map<string, WorkflowLaunchView>()
+  const latest = new Map<string, number>()
+  const launches = new Map<number, Map<string, WorkflowLaunchView>>()
+  const drafts = new Map<string, { ordinal?: number; superseded: boolean }>()
+  const lastDraft = new Map<string, { key: string; turnId?: string }>()
+  let liveCallKey: string | undefined
+  let liveAnchor: number | undefined
+  let lastOwnedLaunch: { runId: string; ordinal: number } | undefined
+  for (const [key, site] of sites ?? []) {
+    const result = results.get(key)
+    const launch = !result?.is_error && typeof result?.content === "string"
+      ? readLaunch(result.content)
+      : undefined
+    // ZCode counts compilation attempts within a turn and dims a replaced draft.
+    // A resumed workflow has its own lineage. A partial turn has no reliable ordinal.
+    const lineage = site.pendingResumeRunId ?? ""
+    const previous = lastDraft.get(lineage)
+    const previousDraft = previous && drafts.get(previous.key)
+    if (previousDraft) previousDraft.superseded = true
+    if (workflowDraftDiagnostic(result?.content)) {
+      const previousOrdinal = previous?.turnId === site.turnId ? previousDraft?.ordinal : undefined
+      drafts.set(key, { ordinal: site.turnId ? (previousOrdinal ?? 0) + 1 : undefined, superseded: false })
+      lastDraft.set(lineage, { key, turnId: site.turnId })
+    } else if (launch) lastDraft.delete(lineage)
+    if (!launch) {
+      // A resumed run can finish before its launch receipt arrives. Keep it off the old card.
+      if (attempt?.running && attempt.resumedAt === undefined && liveRunId && site.pendingResumeRunId === liveRunId && !result)
+        liveAnchor = undefined
+      continue
+    }
+    if (forkBoundary !== undefined &&
+        (site.ordinal === undefined || site.ordinal < forkBoundary) && launch.runId !== liveRunId &&
+        (!threadId || launch.ownerThreadId !== threadId)) continue
+    if (!launch.keepReceipt) byCall.set(key, launch)
+    const receiptOrdinal = result?.workflowReceiptOrdinal
+    if (threadId && launch.ownerThreadId === threadId && isDurableOrdinal(site.ordinal) &&
+        isDurableOrdinal(receiptOrdinal) && site.ordinal < receiptOrdinal &&
+        (!lastOwnedLaunch || site.ordinal > lastOwnedLaunch.ordinal)) {
+      lastOwnedLaunch = { runId: launch.runId, ordinal: site.ordinal }
+    }
+    latest.set(launch.runId, site.anchor)
+    if (launch.runId === liveRunId && (attempt?.resumedAt === undefined ||
+        (result?.workflowReceiptTime ?? -Infinity) >= attempt.resumedAt)) {
+      liveAnchor = site.anchor
+      liveCallKey = key
+    }
+    let receipts = launches.get(site.anchor)
+    if (!receipts) launches.set(site.anchor, receipts = new Map())
+    receipts.set(launch.runId, { ...launch, callKey: key })
+  }
+  const cards = new Map<number, WorkflowLaunchView[]>()
+  for (const [anchor, receipts] of launches) {
+    cards.set(anchor, Array.from(receipts.values(), (launch) => {
+      if (latest.get(launch.runId) !== anchor) return { ...launch, superseded: true }
+      if (!threadId || !launch.callKey || launch.ownerThreadId !== threadId) return launch
+      const site = sites?.get(launch.callKey)
+      const callOrdinal = site?.ordinal
+      const receiptOrdinal = results.get(launch.callKey)?.workflowReceiptOrdinal
+      if (!isDurableOrdinal(callOrdinal) || !isDurableOrdinal(receiptOrdinal) || callOrdinal >= receiptOrdinal) {
+        return launch
+      }
+      const archiveAttempt = { callOrdinal, receiptOrdinal, resumed: site?.pendingResumeRunId === launch.runId }
+      // A thread can launch its next run only after the preceding run has ended.
+      const ended = lastOwnedLaunch && launch.runId !== lastOwnedLaunch.runId && receiptOrdinal < lastOwnedLaunch.ordinal
+      return { ...launch, archiveAttempt, ...(ended ? { ended: true as const } : {}) }
+    }))
+  }
+  return { cards, liveAnchor, liveCallKey, byCall, drafts }
+}
+
+export function archivedWorkflowCardRequests(
+  cards: ReadonlyMap<number, WorkflowLaunchView[]> | undefined,
+  sites: ReadonlyMap<string, { pendingResumeRunId?: string }> | undefined,
+  tailStart: number,
+  currentRunId: string | undefined,
+  retained?: ReadonlyMap<string, CompletedWorkflowCard>
+): Map<string, string> {
+  const requests = new Map<string, string>()
+  if (!cards || !sites) return requests
+  const recent: [runId: string, callKey: string, attempt: WorkflowCardAttempt][] = []
+  for (const [anchor, launches] of cards) {
+    if (anchor < tailStart) continue
+    for (const launch of launches) {
+      const { runId, callKey, superseded, archiveAttempt } = launch
+      if (!superseded && callKey && archiveAttempt && runId !== currentRunId && sites.has(callKey)) {
+        recent.push([runId, callKey, archiveAttempt])
+      }
+    }
+  }
+  for (const request of recent.slice(-WORKFLOW_CARD_LIMIT).reverse()) {
+    const [runId, callKey] = request
+    if (retained?.get(runId)?.callKey !== callKey) requests.set(runId, JSON.stringify(request))
+  }
+  return requests
+}
+
+export function createWorkflowCardProjector() {
+  let receipts = new Map<string, WorkflowLaunchView | undefined>()
+  return (sites: Parameters<typeof projectWorkflowCards>[0], results: Parameters<typeof projectWorkflowCards>[1], liveRunId?: string, forkBoundary?: number, threadId?: string, attempt?: Parameters<typeof projectWorkflowCards>[5]) => {
+    const nextReceipts = new Map<string, WorkflowLaunchView | undefined>()
+    const projection = projectWorkflowCards(sites, results, liveRunId, forkBoundary, threadId, attempt, (content) => {
+      const launch = receipts.has(content) ? receipts.get(content) : workflowLaunchFromResult(content)
+      nextReceipts.set(content, launch)
+      return launch
+    })
+    receipts = nextReceipts
+    return projection
+  }
 }
 
 const MAX_VIEW_LOGS = 200
@@ -100,6 +294,7 @@ export function applyWorkflowProgressEvent(
   if (!runId) return previous
 
   if (event.kind === "started") {
+    const startedAt = typeof event.startedAt === "string" ? Date.parse(event.startedAt) : NaN
     return {
       runId,
       name: typeof event.name === "string" ? event.name : "workflow",
@@ -110,6 +305,7 @@ export function applyWorkflowProgressEvent(
         ? event.phases.filter((phase): phase is string => typeof phase === "string")
         : [],
       currentPhase: null,
+      phaseHistory: { startedAtMs: Number.isFinite(startedAt) ? startedAt : undefined, fromStart: true, entered: [] },
       agents: [],
       worktrees: Array.isArray(event.worktrees)
         ? event.worktrees
@@ -118,7 +314,7 @@ export function applyWorkflowProgressEvent(
         : [],
       logs: [],
       stats: null,
-      startedAtMs: Date.now()
+      startedAtMs: Number.isFinite(startedAt) ? startedAt : Date.now()
     }
   }
 
@@ -129,9 +325,11 @@ export function applyWorkflowProgressEvent(
     case "phase": {
       const title = typeof event.title === "string" ? event.title : null
       if (!title) return previous
+      const history = previous.phaseHistory ?? { startedAtMs: previous.startedAtMs, fromStart: false, entered: [] }
       return {
         ...previous,
         currentPhase: title,
+        phaseHistory: history.entered.includes(title) ? history : { ...history, entered: [...history.entered, title] },
         phases: previous.phases.includes(title) ? previous.phases : [...previous.phases, title]
       }
     }
@@ -285,7 +483,7 @@ function toStatsView(stats: unknown): WorkflowRunStatsView | null {
 
 /** Groups agents under their phase for display; phaseless agents go last. */
 export function groupWorkflowAgentsByPhase(
-  view: WorkflowRunView
+  view: Pick<WorkflowRunView, "phases" | "agents">
 ): Array<{ phase: string | null; agents: WorkflowAgentView[] }> {
   const order: Array<string | null> = [...view.phases]
   const groups = new Map<string | null, WorkflowAgentView[]>()
@@ -301,6 +499,55 @@ export function groupWorkflowAgentsByPhase(
   return order
     .map((phase) => ({ phase, agents: groups.get(phase) ?? [] }))
     .filter((group) => group.agents.length > 0 || group.phase !== null)
+}
+
+export const COMPACT_ROSTER_THRESHOLD = 6
+
+/** In a busy phase keep active and failed agents in view. */
+export function compactWorkflowAgentRoster(agents: readonly WorkflowAgentView[]) {
+  const rest: WorkflowAgentView[] = []
+  const deck: WorkflowAgentView[] = []
+  const counts = { completed: 0, running: 0, error: 0, cached: 0 }
+  if (agents.length <= COMPACT_ROSTER_THRESHOLD) return { pinned: agents, rest, deck, counts, hiddenFailures: 0 }
+  const pinned: WorkflowAgentView[] = []
+  for (const status of ["running", "error", "settled"] as const) {
+    for (const agent of agents) {
+      if (pinned.length === 5) break
+      if (status === "settled"
+        ? agent.status === "completed" || agent.status === "cached"
+        : agent.status === status) pinned.push(agent)
+    }
+  }
+  // Keep each status in participant order. The overflow faces draw attention to hidden failures first.
+  const failures: WorkflowAgentView[] = []
+  const running: WorkflowAgentView[] = []
+  const settled: WorkflowAgentView[] = []
+  for (const agent of agents) {
+    if (pinned.includes(agent)) continue
+    rest.push(agent)
+    counts[agent.status]++
+    const faces = agent.status === "error" ? failures : agent.status === "running" ? running : settled
+    if (faces.length < 3) faces.push(agent)
+  }
+  for (const group of [failures, running, settled]) deck.push(...group.slice(0, 3 - deck.length))
+  return { pinned, rest, deck, counts, hiddenFailures: counts.error }
+}
+
+export function previewWorkflowPhases(view: Pick<WorkflowRunView, "phases" | "agents" | "currentPhase">) {
+  const groups = groupWorkflowAgentsByPhase({ phases: [...new Set(view.phases)], agents: view.agents })
+  const preview = groups.map((group, position) => {
+    let settled = 0
+    let failed = false
+    for (const agent of group.agents) {
+      if (agent.status !== "running") settled++
+      if (agent.status === "error") failed = true
+    }
+    return { ...group, position, settled, failed }
+  })
+  const phaseCount = groups.reduce((count, group) => count + Number(group.phase !== null), 0)
+  const currentPosition = view.currentPhase === null ? -1 : preview.findIndex(group => group.phase === view.currentPhase)
+  const agentRows = groups.reduce((max, group) => Math.max(max, Math.min(6, group.agents.length)), 0)
+  return { groups: preview, phaseCount, currentPosition, agentRows }
 }
 
 /** Renderer-side mirror of the persisted run file (main process schema). */
@@ -334,6 +581,7 @@ export interface PersistedWorkflowRunDTO {
   completedAt?: string
   script?: string
   resumed?: boolean
+  notificationDelivered?: boolean
 }
 
 export interface WorkflowRunSummaryDTO {
@@ -348,6 +596,21 @@ export interface WorkflowRunSummaryDTO {
   notificationDelivered?: boolean
 }
 
+export function indexWorkflowDetailPhases(
+  phases: readonly string[],
+  agents: ReadonlyArray<Pick<WorkflowAgentView, "phase">>
+) {
+  const assigned = new Set(agents.map((agent) => agent.phase))
+  const positions = new Map<string, number>()
+  const plainRows: Array<{ phase: string; position: number }> = []
+  phases.forEach((phase, position) => {
+    if (positions.has(phase)) return
+    positions.set(phase, position)
+    if (!assigned.has(phase)) plainRows.push({ phase, position })
+  })
+  return { positions, plainRows }
+}
+
 /** Rebuilds the live panel view from a persisted run (renderer reload / app restart). */
 /**
  * Merge a hydrated (persisted) run into the live panel state on reload/reconnect.
@@ -360,6 +623,12 @@ export function reconcileHydratedWorkflowRun(
   prev: WorkflowRunView | null | undefined,
   restored: WorkflowRunView
 ): WorkflowRunView {
+  if (prev?.runId === restored.runId && prev.phaseHistory?.startedAtMs !== undefined) {
+    // A resume reuses the run id. A late disk read can describe the previous attempt.
+    if (restored.startedAtMs < prev.phaseHistory.startedAtMs) return prev
+    if (restored.startedAtMs > prev.phaseHistory.startedAtMs) return restored
+    if (restored.status !== "running") return { ...restored, phaseHistory: prev.phaseHistory }
+  }
   if (prev?.status === "running" && restored.status === "running") return prev
   return restored
 }

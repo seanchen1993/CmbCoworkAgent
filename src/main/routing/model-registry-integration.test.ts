@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const idle = vi.hoisted(() => ({
-  id: "idle-ultra",
-  ref: "builtin:idle-ultra",
+  id: "maodou-ultra",
+  ref: "builtin:maodou-ultra",
   source: "builtin",
   tier: "premium",
-  model: "pro",
+  model: "ultra",
   baseUrl: "http://idle.example.test/v1",
   apiKey: "idle-key",
   transport: "idle-gateway" as const,
@@ -57,8 +57,6 @@ const configs = vi.hoisted(() => [
 
 vi.mock("../storage", () => ({
   DEFAULT_MAX_TOKENS: 128_000,
-  DEFAULT_TOP_P: 0.95,
-  DEFAULT_TOP_K: 40,
   getGlobalRoutingMode: () => "pinned"
 }))
 
@@ -83,11 +81,14 @@ vi.mock("../db", () => ({
   updateThread: vi.fn()
 }))
 
-import { resolveModel } from "./index"
+import { rememberRoutingDecision, resolveModel } from "./index"
+import { updateThread } from "../db"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 
 beforeEach(() => {
   state.metadata = null
   state.defaultLookup.mockClear()
+  vi.mocked(updateThread).mockClear()
 })
 
 describe("routing with managed model refs", () => {
@@ -133,25 +134,20 @@ describe("routing with managed model refs", () => {
     expect(state.defaultLookup).toHaveBeenCalledTimes(3)
   })
 
-  it.each(["production", "uat"] as const)(
-    "keeps a pinned %s Pro model during the day",
-    async (environment) => {
-      vi.useFakeTimers({ toFake: ["Date"] })
-      vi.setSystemTime(new Date("2026-11-03T12:00:00+08:00"))
-      idle.idleModelEnvironment = environment
-      try {
-        const result = await resolveModel({
-          taskSource: "chat",
-          routingMode: "pinned",
-          requestedModelId: idle.ref
-        })
-        expect(result.resolvedModelId).toBe(idle.ref)
-        expect(result.fallbackChain).toContain(idle.ref)
-      } finally {
-        vi.useRealTimers()
-      }
+  it("blocks a pinned production Ultra during the day and allows UAT", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(new Date("2026-11-03T12:00:00+08:00"))
+    const request = { taskSource: "chat", routingMode: "pinned", requestedModelId: idle.ref } as const
+    try {
+      await expect(resolveModel(request)).rejects.toMatchObject({ code: "idle_model_outside_service_hours" })
+      expect(state.defaultLookup).not.toHaveBeenCalled()
+      idle.idleModelEnvironment = "uat"
+      expect((await resolveModel(request)).resolvedModelId).toBe(idle.ref)
+    } finally {
+      idle.idleModelEnvironment = "production"
+      vi.useRealTimers()
     }
-  )
+  })
 
   it("reroutes a continuation when its previous managed model no longer exists", async () => {
     state.metadata = JSON.stringify({
@@ -185,5 +181,29 @@ describe("routing with managed model refs", () => {
 
     expect(result.resolvedModelId).toBe("custom:shared")
     expect(result.routeReason).toContain("context-guard:switch-economy")
+  })
+
+  it.each([
+    [{ model: MAODOU_PRO_MODEL_REF, preferMaodou: true }, "custom:shared"],
+    [{ model: MAODOU_PRO_MODEL_REF }, MAODOU_PRO_MODEL_REF],
+    [{ model: "custom:manual" }, "custom:manual"]
+  ] as const)("persists a quota downgrade without replacing a manual selection", (metadata, expected) => {
+    state.metadata = JSON.stringify(metadata)
+    rememberRoutingDecision("thread-1", {
+      resolvedModelId: "custom:shared",
+      resolvedTier: "economy",
+      routeReason: "maodou-quota-fallback",
+      fallbackChain: [],
+      layer: "pinned"
+    }, "custom:shared", true)
+    expect(vi.mocked(updateThread)).toHaveBeenCalledOnce()
+    expect(JSON.parse(vi.mocked(updateThread).mock.lastCall?.[1].metadata ?? "{}")).toMatchObject({
+      model: expected,
+      routingState: {
+        lastResolvedModelId: "custom:shared",
+        lastResolvedTier: "economy",
+        failoverStickyModelId: "custom:shared"
+      }
+    })
   })
 })

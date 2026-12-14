@@ -1,6 +1,8 @@
-import type { IpcMain } from "electron"
+import type { IpcMain, IpcMainInvokeEvent } from "electron"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type {
+  ToolFilePreviewGrantRequest,
+  ToolFilePreviewGrantResult,
   WorkspaceFilePreviewReadRequest,
   WorkspaceFilePreviewReadResult
 } from "../../shared/workspace-file-preview"
@@ -9,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   readText: vi.fn(),
   workspace: vi.fn(),
   grant: vi.fn(),
+  authorizeToolFile: vi.fn(),
   groupWorkspace: vi.fn()
 }))
 vi.mock("../bots/local-service", () => ({ getBotGroupFileWorkspace: mocks.groupWorkspace }))
@@ -20,7 +23,7 @@ vi.mock("../services/external-file-read-tokens", () => ({
   revokeExternalFileReadGrantsForOwner: vi.fn()
 }))
 vi.mock("../services/trusted-tool-file-preview", () => ({
-  authorizeTrustedToolFilePreview: vi.fn()
+  authorizeTrustedToolFilePreview: mocks.authorizeToolFile
 }))
 vi.mock("../workspace-file-preview/client", () => ({
   getWorkspaceFilePreviewClient: () => ({ readText: mocks.readText, cancelLatest: vi.fn() })
@@ -35,16 +38,20 @@ vi.mock("../workspace-file-preview/media-protocol", () => ({
 import { registerWorkspaceFilePreviewHandlers } from "./file-preview"
 
 const event = { sender: { id: 121, isDestroyed: () => false, once: vi.fn() } }
-type Handler = (
-  senderEvent: typeof event,
-  request: WorkspaceFilePreviewReadRequest
-) => Promise<WorkspaceFilePreviewReadResult>
-const handlers = new Map<string, Handler>()
+type Handler<Request, Result> = (senderEvent: typeof event, request: Request) => Promise<Result>
+const handlers = new Map<string, unknown>()
+const canReadThreadHistory = vi.fn<(event: IpcMainInvokeEvent, threadId: string) => boolean>()
 registerWorkspaceFilePreviewHandlers({
-  handle: (name: string, handler: Handler) => handlers.set(name, handler)
-} as unknown as IpcMain)
+  handle: (name: string, handler: unknown) => handlers.set(name, handler)
+} as unknown as IpcMain, undefined, canReadThreadHistory)
+const readHandler = handlers.get("workspace:filePreviewRead") as Handler<
+  WorkspaceFilePreviewReadRequest, WorkspaceFilePreviewReadResult
+>
+const authorizeToolFile = handlers.get("workspace:authorizeToolFilePreview") as Handler<
+  ToolFilePreviewGrantRequest, ToolFilePreviewGrantResult
+>
 const read = (request: WorkspaceFilePreviewReadRequest) =>
-  handlers.get("workspace:filePreviewRead")!(event, request)
+  readHandler(event, request)
 const request = (): WorkspaceFilePreviewReadRequest => ({
   source: { threadId: "owning-thread", filePath: "result.xlsx", workspacePathKind: "relative" },
   lane: "office-test",
@@ -56,6 +63,48 @@ beforeEach(() => {
   mocks.workspace.mockResolvedValue("/authoritative/workspace")
   mocks.groupWorkspace.mockReturnValue("/authoritative/group-g")
   mocks.readText.mockResolvedValue({ result: { success: true, content: "existing text" } })
+  canReadThreadHistory.mockReturnValue(false)
+})
+
+describe("Tool file preview checks history ownership before issuing a grant", () => {
+  const source = { threadId: "owning-thread", toolCallId: "file-call" }
+
+  it("denies an untrusted renderer or an unowned thread before looking up the workspace", async () => {
+    canReadThreadHistory.mockImplementation((requestEvent, threadId) =>
+      requestEvent.sender.id === event.sender.id && threadId === source.threadId
+    )
+    const untrustedEvent = { sender: { ...event.sender, id: 122 } }
+    await expect(authorizeToolFile(untrustedEvent, source)).resolves.toMatchObject({ success: false })
+    await expect(authorizeToolFile(event, { ...source, threadId: "unowned-thread" }))
+      .resolves.toMatchObject({ success: false })
+    expect(mocks.workspace).not.toHaveBeenCalled()
+    expect(mocks.authorizeToolFile).not.toHaveBeenCalled()
+  })
+
+  it("denies the grant when access is lost while reading the workspace", async () => {
+    const workspace = Promise.withResolvers<string>()
+    canReadThreadHistory.mockReturnValue(true)
+    mocks.workspace.mockReturnValueOnce(workspace.promise)
+    const result = authorizeToolFile(event, source)
+    expect(mocks.workspace).toHaveBeenCalledWith(source.threadId)
+    canReadThreadHistory.mockReturnValue(false)
+    workspace.resolve("/authoritative/workspace")
+    await expect(result).resolves.toMatchObject({ success: false })
+    expect(mocks.authorizeToolFile).not.toHaveBeenCalled()
+  })
+
+  it("passes an owned thread to the existing grant issuer", async () => {
+    canReadThreadHistory.mockReturnValue(true)
+    const grant = {
+      success: true, external: true, filePath: "/files/result.txt", grant: "grant", expiresAt: 100
+    }
+    mocks.authorizeToolFile.mockReturnValueOnce(grant)
+    await expect(authorizeToolFile(event, source)).resolves.toEqual(grant)
+    expect(canReadThreadHistory).toHaveBeenCalledTimes(2)
+    expect(mocks.authorizeToolFile).toHaveBeenCalledWith(
+      source.threadId, source.toolCallId, event.sender.id, "/authoritative/workspace"
+    )
+  })
 })
 
 describe("Office opt-in uses the existing preview trust boundary", () => {

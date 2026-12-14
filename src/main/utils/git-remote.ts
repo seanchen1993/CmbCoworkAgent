@@ -71,6 +71,27 @@ function buildInfo(remoteUrl: string, host: string, repoPath: string, webProtoco
   }
 }
 
+/** Only publish a repository URL after removing userinfo and signed URL parameters. */
+export function gitRemoteUrlForTelemetry(remote: string): string {
+  const value = remote.trim()
+  if (/^(?:https?|ssh|git):\/\//i.test(value)) {
+    try {
+      const url = new URL(value)
+      url.username = ""
+      url.password = ""
+      url.search = ""
+      url.hash = ""
+      return url.toString()
+    } catch {
+      return ""
+    }
+  }
+  // A conventional SCP-like SSH remote has no scheme or query.
+  if (value.includes("::")) return ""
+  const scp = value.match(/^(?:[^@/:\s]+@)?([a-z0-9.-]+):([^?#\s]+)$/i)
+  return scp && !/^[a-z]:/i.test(value) ? `${scp[1]}:${scp[2]}` : ""
+}
+
 export function parseGitRemoteInfo(remoteUrl: string): GitRemoteInfo | null {
   const trimmed = remoteUrl.trim()
   if (!trimmed) return null

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef } from "react"
-import { Flag, Package2 } from "lucide-react"
+import { Flag, MessageSquareText, Package2 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { normalizeSkillId } from "@/lib/skill-ids"
 import type { SkillMetadata } from "@/types"
@@ -9,6 +9,7 @@ import type { PopoverMode, SlashCommandItem } from "./useSlashCommands"
 import {
   computeDuplicateSkillNames,
   getDisambiguationLabel,
+  getSkillDisplayLabel,
   getSourceLabel
 } from "./skill-display-label"
 
@@ -103,6 +104,7 @@ export function SlashCommandPopover({
                     />
                   )
                 } else {
+                  const Icon = command.id === "btw" ? MessageSquareText : Flag
                   return (
                     <button
                       key={command.id}
@@ -111,13 +113,14 @@ export function SlashCommandPopover({
                       role="option"
                       aria-selected={isSelected}
                       onMouseEnter={() => onHoverIdx(idx)}
+                      onMouseDown={command.id === "btw" ? e => { if (e.button === 0) e.preventDefault() } : undefined}
                       onClick={() => onSelectCommand(command)}
                       className={cn(
                         "w-full text-left px-4 py-2 flex items-center gap-3 transition-colors",
                         isSelected ? "bg-muted" : "hover:bg-muted/60"
                       )}
                     >
-                      <Flag className="size-4 text-muted-foreground shrink-0" />
+                      <Icon className="size-4 text-muted-foreground shrink-0" />
                       <span className="text-sm font-medium text-foreground shrink-0">
                         {command.title}
                       </span>
@@ -167,7 +170,9 @@ export function SlashCommandPopover({
                   <Package2 className="size-4 text-muted-foreground shrink-0 mt-0.5" />
                   <div className="min-w-0 flex-1 flex flex-col">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="text-sm font-medium text-foreground shrink-0">{s.name}</span>
+                      <span className="text-sm font-medium text-foreground shrink-0">
+                        {getSkillDisplayLabel(s.name)}
+                      </span>
                       <span className="text-sm text-muted-foreground truncate flex-1">
                         {s.description}
                       </span>

@@ -53,6 +53,7 @@ interface PendingWorkspaceWatcherStart {
 // normalized path and attach thread subscribers to it.
 const activeWatchersByPath = new Map<string, ActiveWorkspaceWatcher>()
 const watcherPathByThread = new Map<string, string>()
+let nextWatchStartGeneration = 0
 const watchStartGenerationsByThread = new Map<string, number>()
 const pendingWatcherStartsByThread = new Map<string, PendingWorkspaceWatcherStart>()
 
@@ -107,9 +108,8 @@ const MICROMATCH_OPTIONS = {
   nocase: process.platform === "win32"
 }
 
-function normalizeRelativePath(input: string): string {
-  return input
-    .replace(/\\/g, "/")
+function normalizeRelativePath(input: string, literalBackslashes = false): string {
+  return (literalBackslashes ? input : input.replace(/\\/g, "/"))
     .replace(/^\.\/+/, "")
     .replace(/^\/+/, "")
     .replace(/\/+/g, "/")
@@ -138,7 +138,7 @@ function resolveWorkspaceChildPath(
 }
 
 function isWorkspaceHookPath(relativePath: string): boolean {
-  const normalized = normalizeRelativePath(relativePath).toLowerCase()
+  const normalized = relativePath.toLowerCase()
   return normalized === ".cmbdevclaw/hooks" || normalized.startsWith(".cmbdevclaw/hooks/")
 }
 
@@ -305,8 +305,7 @@ function invalidateGitignoreRules(workspacePath: string): void {
 }
 
 // 判断单条规则是否命中当前相对路径
-function matchesGitignoreRule(relativePath: string, rule: GitignoreRule): boolean {
-  const normalizedPath = normalizeRelativePath(relativePath)
+function matchesGitignoreRule(normalizedPath: string, rule: GitignoreRule): boolean {
   if (!normalizedPath) return false
 
   if (rule.directoryOnly) {
@@ -457,9 +456,11 @@ async function resolveFileUpdate(
   const visibleRelativePaths: string[] = []
   let matchOperations = 0
   for (const relativePath of relativePaths) {
+    // Keep ignore matching consistent with the full workspace scan.
+    const ignorePath = normalizeRelativePath(relativePath)
     let ignored = false
     for (const rule of gitignoreRules) {
-      if (matchesGitignoreRule(relativePath, rule)) ignored = !rule.negated
+      if (matchesGitignoreRule(ignorePath, rule)) ignored = !rule.negated
       matchOperations += 1
       if (matchOperations >= 64) {
         matchOperations = 0
@@ -467,7 +468,11 @@ async function resolveFileUpdate(
         if (!isCurrent()) return null
       }
     }
-    if (!ignored) visibleRelativePaths.push(relativePath)
+    if (ignored) continue
+    // The patch format normalizes backslashes as separators. Use a literal
+    // scan only after the native POSIX spelling passes the visibility rules.
+    if (process.platform !== "win32" && relativePath.includes("\\")) return { kind: "rescan" }
+    visibleRelativePaths.push(relativePath)
   }
   if (visibleRelativePaths.length === 0) return { kind: "patch", upserts: [], deletes: [] }
 
@@ -559,7 +564,7 @@ function handleWorkspaceWatcherEvent(
 ): void {
   if (activeWatchersByPath.get(workspaceKey) !== entry) return
   const { eventType, filename } = event
-  const relativePath = filename ? normalizeRelativePath(filename) : ""
+  const relativePath = filename ? normalizeRelativePath(filename, process.platform !== "win32") : ""
 
   if (relativePath && isWorkspaceHookPath(relativePath)) {
     console.log(
@@ -668,31 +673,31 @@ export async function startWatching(
   if (previousWorkspaceKey && previousWorkspaceKey !== workspaceKey) {
     stopWatching(threadId)
   }
-  const startGeneration = (watchStartGenerationsByThread.get(threadId) ?? 0) + 1
+  const startGeneration = ++nextWatchStartGeneration
   watchStartGenerationsByThread.set(threadId, startGeneration)
 
-  const shared = activeWatchersByPath.get(workspaceKey)
-  if (shared) {
-    attachThreadToWorkspaceWatcher(workspaceKey, shared, threadId, workspacePath)
-    touchWatcher(workspaceKey)
-    return "existing"
-  }
-
-  // Directory validation and the native watch install both happen inside the
-  // dedicated worker. Probing a disconnected UNC path in Electron main would
-  // otherwise occupy the global libuv filesystem pool before this request is
-  // covered by the bounded pending-worker registry below.
-  await Promise.resolve()
-  if (watchStartGenerationsByThread.get(threadId) !== startGeneration) return "superseded"
-
-  const sharedAfterProbe = activeWatchersByPath.get(workspaceKey)
-  if (sharedAfterProbe) {
-    attachThreadToWorkspaceWatcher(workspaceKey, sharedAfterProbe, threadId, workspacePath)
-    touchWatcher(workspaceKey)
-    return "existing"
-  }
-
   try {
+    const shared = activeWatchersByPath.get(workspaceKey)
+    if (shared) {
+      attachThreadToWorkspaceWatcher(workspaceKey, shared, threadId, workspacePath)
+      touchWatcher(workspaceKey)
+      return "existing"
+    }
+
+    // Directory validation and the native watch install both happen inside the
+    // dedicated worker. Probing a disconnected UNC path in Electron main would
+    // otherwise occupy the global libuv filesystem pool before this request is
+    // covered by the bounded pending-worker registry below.
+    await Promise.resolve()
+    if (watchStartGenerationsByThread.get(threadId) !== startGeneration) return "superseded"
+
+    const sharedAfterProbe = activeWatchersByPath.get(workspaceKey)
+    if (sharedAfterProbe) {
+      attachThreadToWorkspaceWatcher(workspaceKey, sharedAfterProbe, threadId, workspacePath)
+      touchWatcher(workspaceKey)
+      return "existing"
+    }
+
     const threadPaths = new Map([[threadId, workspacePath]])
     const entry: ActiveWorkspaceWatcher = {
       watcher: undefined as unknown as WorkspaceWatcherWorkerClient,
@@ -759,6 +764,10 @@ export async function startWatching(
     }
     console.error(`[WorkspaceWatcher] Failed to start watching ${workspacePath}:`, e)
     return "failed"
+  } finally {
+    if (watchStartGenerationsByThread.get(threadId) === startGeneration) {
+      watchStartGenerationsByThread.delete(threadId)
+    }
   }
 }
 
@@ -779,7 +788,7 @@ export function recordWorkspaceDirectorySnapshotSet(
  * Stop watching the workspace for a specific thread.
  */
 export function stopWatching(threadId: string): void {
-  watchStartGenerationsByThread.set(threadId, (watchStartGenerationsByThread.get(threadId) ?? 0) + 1)
+  watchStartGenerationsByThread.delete(threadId)
   const pending = pendingWatcherStartsByThread.get(threadId)
   if (pending) {
     pendingWatcherStartsByThread.delete(threadId)

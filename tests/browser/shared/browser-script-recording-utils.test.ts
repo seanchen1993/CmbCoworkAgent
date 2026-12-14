@@ -2,13 +2,40 @@ import { describe, expect, it } from "vitest"
 import {
   applyScriptRecordingVariableValues,
   buildScriptExecutableScript,
+  extractScriptRecordingDeviceViewport,
   extractScriptRecordingVariables,
   generateScriptRecording,
   parseScriptRecordingScript,
-  stabilizeDynamicElementUiOverlayLocators
+  stabilizeDynamicElementUiOverlayLocators,
+  withScriptRecordingDeviceViewport
 } from "../../../src/shared/browser-script-recording"
 
 describe("browser script recording", () => {
+  it("stores and reads only the recorded device viewport size", () => {
+    const script = generateScriptRecording([], {
+      source: "script",
+      deviceViewport: { width: 1920, height: 1080 }
+    })
+
+    expect(script).toContain("// cmb-browser-device-viewport: 1920x1080")
+    expect(script).not.toContain("cmb-browser-panel-width")
+    expect(extractScriptRecordingDeviceViewport(script)).toEqual({
+      width: 1920,
+      height: 1080
+    })
+    expect(
+      extractScriptRecordingDeviceViewport("// cmb-browser-device-viewport: 1920x1080@0.625")
+    ).toBeUndefined()
+  })
+
+  it("adds device viewport metadata without creating panel width metadata", () => {
+    const initial = generateScriptRecording([], { source: "script" })
+    const updated = withScriptRecordingDeviceViewport(initial, { width: 390, height: 844 })
+
+    expect(updated).toContain("// cmb-browser-device-viewport: 390x844")
+    expect(updated).not.toContain("cmb-browser-panel-width")
+  })
+
   it("preserves a contentFrame locator when its text target becomes a variable", () => {
     const script = `import { test } from "@playwright/test";
 

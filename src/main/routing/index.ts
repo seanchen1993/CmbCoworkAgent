@@ -1,10 +1,11 @@
 import { getModelClientOptions } from "../models/connection"
-import { isModelAvailable } from "../../shared/model-catalog"
+import { isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import { assertIdleModelServiceHours } from "../../shared/idle-model-service-window"
 import { createHash } from "crypto"
 import { SelectedModelUnavailableError } from "../models/selection-error"
 import { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage } from "@langchain/core/messages"
-import { getGlobalRoutingMode, DEFAULT_MAX_TOKENS, DEFAULT_TOP_P, DEFAULT_TOP_K } from "../storage"
+import { getGlobalRoutingMode, DEFAULT_MAX_TOKENS } from "../storage"
 import {
   getAvailableModelConfigOrDefault,
   getModelByTier,
@@ -89,7 +90,24 @@ function readThreadRoutingState(threadId: string | undefined): ThreadRoutingStat
   }
 }
 
-function writeThreadRoutingState(threadId: string, patch: Partial<ThreadRoutingState>): void {
+/** Reuse only an eligible model. Previous-model continuity precedes unexpired failover preference. */
+export function resolveImageRoutingContinuity(threadId: string, continuation: RoutingContext["continuation"],
+  eligibleRefs: ReadonlySet<string>) {
+  const state = readThreadRoutingState(threadId)
+  if (!state) return
+  const previous = continuation && state.lastResolvedModelId
+  if (previous && eligibleRefs.has(previous)) return { modelId: previous, reason: `${continuation}→reuse-last-model` }
+  const sticky = state.failoverStickyModelId
+  if (sticky && (state.failoverStickyUntil ?? 0) > Date.now() && eligibleRefs.has(sticky))
+    return { modelId: sticky, reason: "failover-sticky" }
+  return undefined
+}
+
+function writeThreadRoutingState(
+  threadId: string,
+  patch: Partial<ThreadRoutingState>,
+  maodouQuotaFallbackModelId?: string
+): void {
   const row = getThreadCore(threadId)
   if (!row) return
   let meta: Record<string, unknown> = {}
@@ -100,6 +118,9 @@ function writeThreadRoutingState(threadId: string, patch: Partial<ThreadRoutingS
   }
   const prev = (meta.routingState as ThreadRoutingState | undefined) ?? {}
   meta.routingState = { ...prev, ...patch }
+  if (maodouQuotaFallbackModelId && meta.preferMaodou === true && meta.model === MAODOU_PRO_MODEL_REF) {
+    meta.model = maodouQuotaFallbackModelId
+  }
   updateThread(threadId, { metadata: JSON.stringify(meta) })
 }
 
@@ -125,7 +146,8 @@ export function setFailoverSticky(threadId: string | undefined, modelId: string)
 export function rememberRoutingDecision(
   threadId: string | undefined,
   result: RoutingResult,
-  failoverStickyModelId?: string
+  failoverStickyModelId?: string,
+  maodouQuotaFallback = false
 ): void {
   if (!threadId) return
   try {
@@ -141,7 +163,7 @@ export function rememberRoutingDecision(
         `[ROUTING] Failover sticky set for thread ${threadId}: ${failoverStickyModelId} (${FAILOVER_STICKY_TTL_MS / 60_000}min)`
       )
     }
-    writeThreadRoutingState(threadId, patch)
+    writeThreadRoutingState(threadId, patch, maodouQuotaFallback ? result.resolvedModelId : undefined)
   } catch (err) {
     console.warn(`[ROUTING] Failed to persist routing decision for thread ${threadId}:`, err)
   }
@@ -444,8 +466,9 @@ function getInternalClassifierModel(): {
   model: string
   apiKey: string
   baseUrl: string
-  topP: number
-  topK: number
+  temperature?: number
+  topP?: number
+  topK?: number
 } | null {
   const model = import.meta.env.VITE_ROUTING_CLASSIFIER_MODEL ?? ""
   const apiKey = import.meta.env.VITE_ROUTING_CLASSIFIER_API_KEY ?? ""
@@ -456,9 +479,7 @@ function getInternalClassifierModel(): {
     name: "Internal Classifier",
     model,
     apiKey,
-    baseUrl,
-    topP: DEFAULT_TOP_P,
-    topK: DEFAULT_TOP_K
+    baseUrl
   }
 }
 
@@ -598,10 +619,8 @@ async function classifyWithLlm(message: string): Promise<Layer3Result> {
       ...getModelClientOptions(classifierModel),
       // 1000 tokens: reasoning models emit a <think> block (~200-500 tok) before the final word
       maxTokens: 1000,
-      ...samplingFields(classifierModel.model, { temperature: 0, topP: classifierModel.topP }),
-      modelKwargs: {
-        ...topKModelKwargs(classifierModel.model, classifierModel.topK)
-      },
+      ...samplingFields(classifierModel),
+      modelKwargs: topKModelKwargs(classifierModel.topK),
       ...noThinkParams
     })
 
@@ -994,6 +1013,7 @@ export async function resolveModel(ctx: RoutingContext): Promise<RoutingResult> 
       if (!requestedConfig.apiKey?.trim())
         throw new SelectedModelUnavailableError(requestedId, "missing_credentials")
     }
+    assertIdleModelServiceHours(requestedConfig)
     const selectedConfig = requestedConfig ?? getAvailableModelConfigOrDefault()
     const modelId = selectedConfig ? toModelRef(selectedConfig) : ""
     const tier = selectedConfig?.tier ?? "premium"

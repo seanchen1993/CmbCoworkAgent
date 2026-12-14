@@ -85,18 +85,20 @@ async function main(): Promise<void> {
       metadata: Record<string, unknown>,
       ready = true,
       initialModel = "",
-      routingMode: "auto" | "pinned" = "pinned"
+      routingMode: "auto" | "pinned" = "pinned",
+      threadId = "imported"
     ) => {
       await page.evaluate(
-        ({ metadata, ready, initialModel, routingMode }) => {
+        ({ metadata, ready, initialModel, routingMode, threadId }) => {
           ;(window as unknown as FixtureWindow).modelSwitcherFixture.mount(
             metadata,
             ready,
             initialModel,
-            routingMode
+            routingMode,
+            threadId
           )
         },
-        { metadata, ready, initialModel, routingMode }
+        { metadata, ready, initialModel, routingMode, threadId }
       )
       return settle()
     }
@@ -198,6 +200,23 @@ async function main(): Promise<void> {
       "new persisted selection is restored"
     )
 
+    const sideThreadId = "btw-00000000-0000-4000-8000-000000000001-00000000-0000-4000-8000-000000000002"
+    assert.deepEqual(
+      await mount({
+        model: "custom:local-b",
+        routingState: { lastResolvedModelId: "custom:local-a", lastResolvedTier: "economy" }
+      }, true, "", "auto", sideThreadId),
+      { currentModel: "custom:local-b", writes: [] },
+      "the auxiliary conversation restores its selected model with global auto routing enabled"
+    )
+    await page.getByRole("button", { name: "Local B", exact: true }).click()
+    assert.equal(await page.getByRole("switch", { name: "智能路由（全局）" }).count(), 0)
+    await page.getByRole("button", { name: /Local A/ }).click()
+    assert.deepEqual(await settle(), { currentModel: "custom:local-a", writes: ["custom:local-a"] })
+    assert.deepEqual(await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.routingWrites()
+    ), [])
+
     assert.deepEqual(
       await mount({ model: "custom:other-machine" }, false),
       {
@@ -256,22 +275,39 @@ async function main(): Promise<void> {
     console.log(
       "PASS model switcher: smart routing toggles/reopen, imported/legacy IDs, pending writes, manual selection and catalog loading"
     )
+    await page.evaluate(() => {
+      const fixture = (window as unknown as FixtureWindow).modelSwitcherFixture
+      const model = "builtin:maodou-ultra"
+      fixture.mount({ model, routingState: { lastResolvedModelId: model } }, true, model, "auto")
+      fixture.idleCatalog()
+    })
+    assert.deepEqual(await settle(), { currentModel: "builtin:maodou-ultra", writes: [] })
+    await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog("closed")
+    )
+    assert.deepEqual(
+      await settle(),
+      { currentModel: "custom:local-a", writes: [] },
+      "automatic routing keeps sending after closing without updating the saved pin"
+    )
+
     await mount({ model: "custom:local-a" })
     await page.evaluate(() =>
-      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog()
+      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog("closed")
     )
     await page.getByRole("button", { name: "Local A", exact: true }).click()
-    const idleOption = page.getByRole("button", { name: /码豆模型PRO/ })
+    const idleOption = page.getByRole("button", { name: /闲时模型 Ultra.*非服务时段/ })
     assert.equal(await idleOption.isEnabled(), true)
+    assert.equal(await page.getByRole("button", { name: /码豆模型PRO/ }).isEnabled(), true)
     await idleOption.click()
-    assert.equal((await settle()).currentModel, "builtin:idle-ultra")
-    await page.getByRole("button", { name: "码豆模型PRO", exact: true }).click()
-    assert.equal(await page.getByText(/全天可用/).count(), 0)
+    assert.equal((await settle()).currentModel, "builtin:maodou-ultra")
+    await page.getByRole("button", { name: "闲时模型 Ultra", exact: true }).click()
+    await page.getByText(/生产环境服务时间为北京时间 22:00 至次日 07:00/).waitFor()
     await page.evaluate(() =>
-      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog(false)
+      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog("missing-sap")
     )
     const unavailableIdleOption = page.getByRole("button", {
-      name: /码豆模型PRO.*用户信息不完整/
+      name: /闲时模型 Ultra.*用户信息不完整/
     })
     await unavailableIdleOption.waitFor()
     assert.equal(
@@ -279,44 +315,79 @@ async function main(): Promise<void> {
       true,
       "missing identity still prevents selection"
     )
-    assert.equal((await settle()).currentModel, "builtin:idle-ultra")
-    assert.equal((await settle()).writes.at(-1), "builtin:idle-ultra")
-    await page.evaluate(() =>
-      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog(true)
-    )
+    assert.equal((await settle()).currentModel, "builtin:maodou-ultra")
+    assert.equal((await settle()).writes.at(-1), "builtin:maodou-ultra")
     await page.keyboard.press("Escape")
-    await page.evaluate(() =>
-      (window as unknown as FixtureWindow).modelSwitcherFixture.showIdleSettings()
-    )
+    await page.evaluate(() => {
+      const fixture = (window as unknown as FixtureWindow).modelSwitcherFixture
+      fixture.idleCatalog("closed")
+      fixture.showGatewaySettings("pro")
+    })
     await page.locator('input[value="pro"]').waitFor()
     assert.equal(await page.locator('input[value="pro"]').isDisabled(), true)
-    assert.equal(await page.locator('input[value="128000"]').isDisabled(), true)
-    assert.equal(await page.getByRole("button", { name: "码豆模型PRO", exact: true }).count(), 1)
-    assert.equal(await page.getByText(/全天可用/).count(), 0)
+    assert.equal(await page.locator('input[value="码豆模型PRO"]').isDisabled(), true)
+    const productionContext = page.locator('input[value="200000"]')
+    assert.equal(await productionContext.isEnabled(), true)
+    assert.equal(await page.getByText(/非服务时段/).count(), 0)
     assert.equal(await page.getByRole("button", { name: /测试连接/ }).isEnabled(), true)
-    const nameInput = page.locator('input[value="码豆模型PRO"]')
-    await nameInput.fill("未保存的模型名称")
-    await page.evaluate(() =>
-      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog(false)
+    const sampling = page.locator("details").filter({ hasText: "高级配置（采样参数）" })
+    const topP = sampling.getByRole("spinbutton", { name: "top_p" })
+    assert.equal(await topP.isVisible(), false)
+    await sampling.locator("summary").click()
+    assert.equal(await topP.inputValue(), "")
+    await topP.fill("0.8")
+    await page.getByRole("button", { name: /测试连接/ }).click()
+    await page.waitForFunction(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readSampling().testedSampling.topP === 0.8
     )
-    await page.getByText(/请先完善当前用户的八位 SAP 员工编号/).waitFor()
+    await topP.fill("")
+    await sampling.getByRole("spinbutton", { name: "top_k" }).fill("0")
+    await productionContext.fill("240000")
+    await page.getByRole("button", { name: "保存", exact: true }).click()
+    await settle()
+    const saved = await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readSampling().savedSampling
+    )
+    assert.equal(saved.topP, undefined)
+    assert.equal(saved.temperature, undefined)
+    assert.equal(saved.topK, 0)
+
+
+    await page.evaluate(() => {
+      const fixture = (window as unknown as FixtureWindow).modelSwitcherFixture
+      fixture.idleCatalog()
+      fixture.showGatewaySettings("ultra")
+    })
+    await page.locator('input[value="ultra"]').waitFor()
+    assert.equal(await page.locator('input[value="ultra"]').isDisabled(), true)
+    await page.getByText(/128k 上下文窗口由系统管理/).waitFor()
+    assert.equal(await page.locator('input[value="128000"]').isDisabled(), true)
+    await page.getByText(/生产环境服务时间为北京时间 22:00 至次日 07:00/).waitFor()
+    assert.equal(await page.getByRole("button", { name: /测试连接/ }).isEnabled(), true)
+    assert.equal(await page.locator('input[value="闲时模型 Ultra"]').isDisabled(), true)
+    const outputTokens = page.getByPlaceholder("8192", { exact: true })
+    await outputTokens.fill("6144")
+    await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.idleCatalog("closed")
+    )
+    await page.getByText(/当前为非服务时段/).waitFor()
     assert.equal(await page.getByRole("button", { name: /测试连接/ }).isDisabled(), true)
-    assert.equal(await page.locator('input[value="未保存的模型名称"]').count(), 1)
-    assert.equal((await settle()).currentModel, "builtin:idle-ultra")
+    assert.equal(await outputTokens.inputValue(), "6144")
+    assert.equal((await settle()).currentModel, "builtin:maodou-ultra")
     await page.getByRole("button", { name: "保存", exact: true }).click()
     await settle()
     assert.deepEqual(
       await page.evaluate(() =>
         (window as unknown as FixtureWindow).modelSwitcherFixture.readSettingsWrites()
       ),
-      { names: ["未保存的模型名称"], defaults: [], maxTokens: [128_000] }
+      { names: [], defaults: [], maxTokens: [240_000, 128_000] }
     )
-    console.log("PASS Pro model: selection, identity checks, locked context, and settings save")
+    console.log("PASS Maodou models: daytime Pro, restricted Ultra, preselection, identity checks, and settings save")
 
     await page.evaluate(() => {
       const fixture = (window as unknown as FixtureWindow).modelSwitcherFixture
-      fixture.idleCatalog(true)
-      fixture.showIdleSettings(true)
+      fixture.idleCatalog()
+      fixture.showGatewaySettings("pro", true)
     })
     await page.getByText("当前使用 UAT 测试环境。").waitFor()
     const contextWindow = page.locator('input[value="200000"]')
@@ -328,9 +399,14 @@ async function main(): Promise<void> {
       await page.evaluate(() =>
         (window as unknown as FixtureWindow).modelSwitcherFixture.readSettingsWrites().maxTokens
       ),
-      [128_000, 256_000]
+      [240_000, 128_000, 256_000]
     )
-    console.log("PASS Pro model: editable UAT context")
+    await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.showGatewaySettings("ultra", true)
+    )
+    await page.getByText(/128k 上下文窗口由系统管理/).waitFor()
+    assert.equal(await page.locator('input[value="128000"]').isDisabled(), true)
+    console.log("PASS Maodou models: editable Pro context, locked Ultra context, fixed names")
   } finally {
     await app.close()
   }

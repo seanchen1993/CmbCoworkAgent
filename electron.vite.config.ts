@@ -5,6 +5,7 @@ import { defineConfig } from "electron-vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { mirrorRequiredDirectorySync } from "./src/main/build/directory-mirror"
+import { collectMarkdownHighlightGrammars } from "./src/renderer/src/lib/markdown-highlight"
 import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
 // import {app} from "electron"
 
@@ -104,7 +105,7 @@ export default defineConfig({
         exclude: [
           "decode-named-character-reference", "micromark-util-decode-numeric-character-reference",
           "micromark", "micromark-extension-gfm",
-          "remark-gfm", "remark-parse", "remark-rehype", "unified"
+          "remark-gfm", "remark-parse", "remark-rehype", "unified", "unbash"
         ]
       },
       lib: {
@@ -113,6 +114,8 @@ export default defineConfig({
           application: "src/main/index.ts",
           "bot-browser-host": "src/main/bots/browser-host-entry.ts",
           "bot-browser-toolbar-preload": "src/main/bots/browser-toolbar-preload.ts",
+          "git-push-terminal-preload": "src/main/services/git-push-terminal-preload.ts",
+          "git-push-terminal-host": "src/main/services/git-push-terminal-host.ts",
           "browser-native-host": "src/main/browser/chrome/browser-native-host-entry.ts",
           "pty-host": "src/main/pty-host.ts",
           "code-exec-helper": "src/main/code-exec/helper-entry.ts",
@@ -133,7 +136,8 @@ export default defineConfig({
     // Run the same Virtuoso transform in dev instead of pre-bundling past it.
     optimizeDeps: { exclude: ["react-virtuoso"] },
     define: {
-      __APP_VERSION__: JSON.stringify(pkg.version)
+      __APP_VERSION__: JSON.stringify(pkg.version),
+      __CHAT_HIGHLIGHT_GRAMMARS__: JSON.stringify(collectMarkdownHighlightGrammars())
       // __APP_VERSION__: app.getVersion(),
     },
     resolve: {
@@ -146,6 +150,7 @@ export default defineConfig({
     },
     plugins: [optionalMmjModule(), virtuosoResizeAnchor(), react(), tailwindcss()],
     server: {
+      host: "127.0.0.1",
       fs: {
         // Worktrees may share node_modules through a symlink; allow its static assets too.
         allow: [resolve("."), realpathSync(resolve("node_modules"))]

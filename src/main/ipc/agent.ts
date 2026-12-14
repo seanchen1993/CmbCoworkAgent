@@ -1,3 +1,11 @@
+import { waitForAbort } from "../utils/wait-for-abort"
+import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
+import { chatImageMarker } from "../../shared/attachment-message-parts"
+import type { SubmittedChatImage } from "../../shared/file-attachment"
+import type { ChatImageAdmission } from "../chat-images"
+import { assertChatAttachmentWindow, chatWindowForSender } from "./chat-attachment-window"
+import { chatGenerationMode } from "../../shared/chat-project"
+import { saveChatBinding } from "../db/chat-project"
 import { botSkillDispatchInput } from "../agent/bot-skill-dispatch"
 import {
   COORDINATOR_NOTIFICATION_RECEIPTS_KEY,
@@ -103,8 +111,7 @@ import {
   routeCurrentRunCompletedAssistantMessage,
   setCurrentRunMessageQueueOwner,
   setCurrentRunTranscriptFlushBeforeInjection,
-  type ModelRetryHooks,
-  type FetchErrorInfo
+  type ModelRetryHooks
 } from "../agent/runtime"
 import {
   getCurrentRunNotificationAssistantIdentity,
@@ -112,15 +119,19 @@ import {
 } from "../agent/current-run-message-queue"
 import {
   hasScopedGraphTranscriptBoundary,
+  INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX,
+  INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY,
   NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY
 } from "../../shared/graph-transcript-boundary"
-import type { CheckpointMetadata } from "@langchain/langgraph-checkpoint"
+import type { CheckpointMetadata, CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import {
   addThreadGoalEvent,
   appendThreadMessageTextDelta,
   ThreadMessageStreamAttempt,
   flushStrict,
+  getDb,
   getThreadCore,
+  hasOrderedThreadGraphTranscriptBoundaries,
   isFirstThreadUserMessage,
   getThreadMessageIdentityContext,
   getThreadMessageProviderOccurrencesBeforeUser,
@@ -147,6 +158,8 @@ import {
   neutralizeCoordinatorInternalUserText
 } from "../services/initial-coordinator-prefix-commit"
 import { matchesAgentPublicationContext } from "../services/agent-publication-context"
+import { canRunSideThread, getSideThreadLifetimeSignal } from "./btw-chat"
+import { isBtwThreadId } from "../../shared/btw-chat"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
 import {
   isThreadMetadataHydrationWorkerUnavailable,
@@ -177,7 +190,7 @@ import {
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
-import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback } from "../routing"
+import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback, type RoutingResult } from "../routing"
 import { notifyIfBackground, stripThink } from "../services/notify"
 import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
 import { showPetCompletedTaskNotice } from "../pet"
@@ -196,6 +209,7 @@ import {
   checkpointHasInterrupt,
   deriveCheckpointTranscriptIndex,
   getCheckpointUserMessageIndex,
+  isVisibleTranscriptMessage,
   isWorkflowPlumbingTranscriptContent,
   neutralizeWorkflowPlumbingUserText
 } from "../../shared/checkpoint-transcript"
@@ -244,8 +258,7 @@ import { normalizeTraceTokenUsage } from "../agent/trace/token-usage"
 import { getSoloTaskOwnerIdFromStreamPayload, SoloTaskTraceManager } from "../agent/trace/solo-task"
 import {
   requestSkillIntent,
-  requestSkillConfirmation,
-  sanitizeSkillId
+  requestSkillConfirmation
 } from "../agent/tools/skill-evolution-tool"
 import { mkdirSync, writeFileSync } from "fs"
 import { join, resolve } from "path"
@@ -258,6 +271,7 @@ import {
   ToolCallCounter
 } from "../agent/skill-evolution/tool-call-counter"
 import {
+  disposeSkillEvolutionSession,
   resetSkillEvolutionSession,
   shouldResetSkillEvolutionSessionAfterIntent
 } from "../agent/skill-evolution/session-state"
@@ -293,10 +307,11 @@ import {
   buildWorthinessPrompt,
   getSkillProposalMode,
   parseWorthinessResponse,
-  parseSkillProposal,
   shouldEvaluateSkillProposalWindow,
   shouldJudgeSkillWorthiness,
   shouldProposeSkill,
+  settleSkillProposal,
+  streamSkillProposal,
   type SkillProposal,
   type WorthinessResult
 } from "../agent/skill-evolution/skill-proposal-logic"
@@ -330,14 +345,17 @@ import {
   type CoordinatorWorkerSnapshot
 } from "../agent/coordinator-worker-manager"
 import {
-  isRetryableApiError,
   isRetryableManagedProviderError,
   isEmptyModelResponseError,
   isResumableStreamFailure,
   extractErrorDetail,
+  getStatusInfo,
   type FailoverAttempt,
   type ApiErrorDetail
 } from "../agent/failover"
+import { formatGmt8Timestamp } from "../../shared/gmt8-time"
+import type { ModelRetryInfo } from "../../shared/model-retry-settings"
+import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import { runHooks, type HookContext, type HookResultCallback } from "../hooks/runner"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import {
@@ -472,6 +490,7 @@ import {
   createStandardTurnTrace,
   getHarnessAgentContext,
   getHarnessHookContext,
+  getStandardTurnFailoverAttempt,
   parseStandardThreadMetadata,
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
@@ -517,6 +536,7 @@ import {
   botWorkflowNotificationClaim
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
+import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -585,6 +605,30 @@ function canPreviewSystemPrompt(): boolean {
 
 // Track active runs for cancellation
 const activeRuns = new Map<string, AbortController>()
+// A finished model turn can retain its controller during auto-commit and final delivery.
+const completedForegroundRuns = new WeakSet<AbortController>()
+const desktopImageInvokes = new Map<string, Set<AbortController>>()
+const userStoppedDesktopSignals = new WeakSet<AbortSignal>()
+
+function trackDesktopImageInvoke(threadId: string) {
+  const controller = new AbortController()
+  const pending = desktopImageInvokes.get(threadId) ?? new Set<AbortController>()
+  desktopImageInvokes.set(threadId, pending)
+  pending.add(controller)
+  return {
+    signal: controller.signal,
+    release: () => {
+      pending.delete(controller)
+      if (!pending.size && desktopImageInvokes.get(threadId) === pending) desktopImageInvokes.delete(threadId)
+    }
+  }
+}
+
+function stopDesktopRun(controller: AbortController) {
+  userStoppedDesktopSignals.add(controller.signal)
+  controller.abort()
+}
+
 const workflowNotificationClaimFence = new OwnedClaimFence<string, string>()
 
 function claimWorkflowNotification(runId: string, runToken: string): void {
@@ -607,7 +651,7 @@ const agentRunExecutionContextStorage = new AsyncLocalStorage<AgentRunExecutionC
 const goalBackgroundEvidenceStash = new GoalBackgroundEvidenceStash()
 let restoredRuntimeGoalsReconciled = false
 
-function hasPendingApprovalForThread(threadId: string): boolean {
+export function hasPendingApprovalForThread(threadId: string): boolean {
   for (const approval of pendingApprovals.values()) {
     if (approval.threadId === threadId || approval.runtimeThreadId === threadId) return true
   }
@@ -826,9 +870,13 @@ async function ensureThreadForkBoundaryMarkerEra(
   threadId: string,
   metadata: Record<string, unknown>,
   ownsRun: () => boolean,
-  options: { continuationTurnId?: string; durableTail?: DurableRuntimeTail } = {}
+  options: {
+    continuationTurnId?: string
+    durableTail?: DurableRuntimeTail
+    resumedTurn?: Pick<TurnState, "userMessageId">
+  } = {}
 ): Promise<string | undefined> {
-  const { continuationTurnId, durableTail } = options
+  const { continuationTurnId, durableTail, resumedTurn } = options
   const inMarkerEra = metadata[FORK_BOUNDARY_THREAD_METADATA_KEY] === FORK_BOUNDARY_MARKER_VERSION
   const recoverContinuationInput = continuationTurnId && isSyntheticContinuationTurnId(continuationTurnId)
   if (inMarkerEra && !recoverContinuationInput && !durableTail?.persistedMessages.length) return
@@ -854,6 +902,9 @@ async function ensureThreadForkBoundaryMarkerEra(
           checkpointHasInterrupt(latest.checkpoint) ||
           (latest.pendingWrites?.length ?? 0) > 0 ||
           hasPendingApprovalForThread(threadId)
+        if (heldTurn && resumedTurn && !resumedTurn.userMessageId && ownsRun()) {
+          resumedTurn.userMessageId = getCheckpointInitialNotificationUserMessageId(threadId, latest.checkpoint)
+        }
         if (getCheckpointUserMessageIndex(latest.checkpoint, continuationTurnId) >= 0) {
           userId = continuationTurnId
         } else if (recoverContinuationInput) {
@@ -1125,6 +1176,17 @@ export function getAgentThreadActivity(threadId: string): {
   }
 }
 
+export function getActiveAgentUserMessageId(threadId: string): string | undefined {
+  return activeRuns.has(threadId) ? turnStates.get(threadId)?.userMessageId : undefined
+}
+
+function rejectClosedSideThread(threadId: string, window: BrowserWindow, channel: string): boolean {
+  if (canRunSideThread(threadId)) return false
+  safeSendToWindow(window, channel, { type: "error", error: "辅助对话已关闭。" })
+  safeSendToWindow(window, channel, { type: "done" })
+  return true
+}
+
 export function hasAnyActiveAgentTasks(): boolean {
   return (
     activeRuns.size > 0 ||
@@ -1348,6 +1410,16 @@ export function isActiveAgentRunAborting(threadId: string): boolean {
   return activeRuns.get(threadId)?.signal.aborted === true
 }
 
+/** Only the foreground run can still be publishing this conversation's stop marker. */
+export function getAbortingForegroundSettlement(threadId: string): Promise<void> | undefined {
+  return isActiveAgentRunAborting(threadId) ? activeRunSettled.get(threadId) : undefined
+}
+
+/** Existing physical-run completions, including earlier runs that timed out during replacement. */
+export function getActiveAgentRunSettlement(threadId: string): Promise<void> | undefined {
+  return timedOutPredecessorFence.settlement(threadId, activeRunSettled.get(threadId))
+}
+
 export async function waitForActiveAgentRunToSettle(
   threadId: string
 ): Promise<"settled" | "timed_out"> {
@@ -1356,7 +1428,8 @@ export async function waitForActiveAgentRunToSettle(
 
 export async function cancelAndWaitForAgentThreadRun(
   threadId: string,
-  window?: BrowserWindow | null
+  window?: BrowserWindow | null,
+  physicalSettlement?: Promise<void>
 ): Promise<"settled" | "timed_out" | "shell_timed_out"> {
   const shellSettlement = LocalSandbox.cancelBackgroundTasksWithin(
     threadId,
@@ -1364,25 +1437,31 @@ export async function cancelAndWaitForAgentThreadRun(
     { includeChildRuns: true }
   )
   const controller = activeRuns.get(threadId)
-  if (!controller) return (await shellSettlement) ? "settled" : "shell_timed_out"
-  const channel = streamChannelByRunController.get(controller)
+  if (!controller && !physicalSettlement) return (await shellSettlement) ? "settled" : "shell_timed_out"
+  if (controller) {
+    const channel = streamChannelByRunController.get(controller)
 
-  try {
-    flushPendingStreamTranscriptMessagesForThread(threadId)
-  } catch (error) {
-    console.warn("[Agent] Failed to flush foreground transcript before delete:", error)
+    try {
+      flushPendingStreamTranscriptMessagesForThread(threadId)
+    } catch (error) {
+      console.warn("[Agent] Failed to flush foreground transcript before delete:", error)
+    }
+    controller.abort()
+    if (window && channel) safeSendToWindow(window, channel, { type: "done" })
   }
-  controller.abort()
-  if (window && channel) safeSendToWindow(window, channel, { type: "done" })
   const [foreground, shellSettled] = await Promise.all([
-    waitForReplacedRunToSettle(threadId),
+    waitForReplacedRunToSettle(threadId, physicalSettlement),
     shellSettlement
   ])
   return shellSettled ? foreground : "shell_timed_out"
 }
 
-async function waitForReplacedRunToSettle(threadId: string): Promise<"settled" | "timed_out"> {
-  const settled = activeRunSettled.get(threadId)
+async function waitForReplacedRunToSettle(
+  threadId: string,
+  physicalSettlement?: Promise<void>
+): Promise<"settled" | "timed_out"> {
+  const activeSettlement = activeRunSettled.get(threadId)
+  const settled = physicalSettlement ?? activeSettlement
   if (!settled) return "settled"
 
   const warningTimer = setTimeout(() => {
@@ -1400,9 +1479,11 @@ async function waitForReplacedRunToSettle(threadId: string): Promise<"settled" |
       })
     ])
     if (outcome === "timed_out") {
-      timedOutPredecessorFence.track(threadId, settled)
+      if (activeSettlement) timedOutPredecessorFence.track(threadId, activeSettlement)
       console.warn(
-        `[Agent] Prior run did not settle within ${ACTIVE_RUN_REPLACEMENT_MAX_WAIT_MS}ms for thread ${threadId}; allowing replacement run to take over with late cleanup risk`
+        physicalSettlement
+          ? `[Agent] Physical runs did not settle within ${ACTIVE_RUN_REPLACEMENT_MAX_WAIT_MS}ms for thread ${threadId}`
+          : `[Agent] Prior run did not settle within ${ACTIVE_RUN_REPLACEMENT_MAX_WAIT_MS}ms for thread ${threadId}; allowing replacement run to take over with late cleanup risk`
       )
     }
     return outcome
@@ -1757,6 +1838,7 @@ async function executeAgentGoalControl(
   context: AgentRunExecutionContext
 ): Promise<GoalControlResult> {
   const { threadId, message } = request
+  if (isBtwThreadId(threadId)) throw new Error("辅助对话暂不支持 Goal。")
   return agentRunExecutionContextStorage.run(context, () =>
     withThreadRunMutationLock(threadId, async () => {
       // Possibly a managed transport's shim; see AgentRunDelivery.window.
@@ -1776,7 +1858,7 @@ async function executeAgentGoalControl(
       // Choose the active request channel under the same lock used by run
       // replacement. A terminating goal command must abort and complete the
       // same physical request, never a predecessor or queued successor.
-      lastFetchErrorByChannel.delete(channel)
+      retryCandidateByChannel.delete(channel)
       lastFailoverByChannel.delete(channel)
       const goalCommand = parseGoalSlashCommand(message)
       const result = handleGoalNonStartingControlCommand({
@@ -1929,6 +2011,8 @@ interface TurnState {
   autoCommitSnapshot?: AgentGitSnapshot | null
   runToken: string
   turnId?: string
+  userMessageId?: string
+  fileChangeTurnId?: string
 }
 
 const turnStates = new Map<string, TurnState>()
@@ -1962,6 +2046,7 @@ function resetTurnStateForNewInvoke(
   state.skillHookKeys = new Set<string>()
   state.stopContextCollector = new StopHookContextCollector(initialUserMessage)
   state.turnId = turnId
+  delete state.fileChangeTurnId
   delete state.autoCommitSnapshot
   clearAdoptionContext(threadId)
 }
@@ -1976,6 +2061,93 @@ function getOrCreateTurnState(
   const fresh = createTurnState(threadId, initialUserMessage, turnId)
   turnStates.set(threadId, fresh)
   return fresh
+}
+
+async function recoverLegacyFileChangeTurnId(threadId: string, tuple: CheckpointTuple): Promise<string | undefined> {
+  const { checkpoint, pendingWrites } = tuple
+  const marked = readInterruptedTurnUserId(checkpoint, getForkBoundaryMarker(tuple))
+  if (marked) return marked
+  if (
+    !checkpointHasInterrupt(checkpoint) &&
+    !pendingWrites?.some(([, channel]) => channel === "__interrupt__")
+  ) return
+
+  // An input checkpoint can age out before approval. Require a single user
+  // in both the durable transcript and the unsummarized graph since the last
+  // proven completion, excluding steering and graph-only inputs.
+  const channels = checkpoint.channel_values
+  if (channels._summarizationEvent || !Array.isArray(channels.messages)) return
+  const messages: unknown[] = channels.messages
+  function uniqueUser(rows: unknown[][] | undefined, after = -1) {
+    const id = rows?.length === 1 ? rows[0][0] : undefined
+    if (typeof id !== "string") return
+    const index = getCheckpointUserMessageIndex(checkpoint, id)
+    return index > after && messages.every((message, i) =>
+      i <= after || i === index || getSerializedMessageRole(message) !== "user"
+    ) ? id : undefined
+  }
+
+  const db = getDb()
+  const rows = db.exec(
+    `SELECT message_id FROM thread_messages WHERE thread_id=? AND role='user' LIMIT 2`,
+    [threadId]
+  )[0]?.values
+  if (rows?.length !== 2) return uniqueUser(rows)
+
+  const boundary = await withCheckpointer(threadId, (checkpointer) =>
+    checkpointer.getPreviousForkBoundary(threadId, getCheckpointId(tuple))
+  )
+  if (boundary?.source !== "agent_run_complete" || boundary.outcome !== "completed") return
+  const { lastVisibleMessageId: replyId, turnId: priorUserId } = boundary
+  if (typeof replyId !== "string" || typeof priorUserId !== "string") return
+
+  const isReply = (message: unknown) => {
+    const record = asPlainRecord(message)
+    const id = asPlainRecord(record?.kwargs)?.id ?? record?.id
+    return id === replyId && getSerializedMessageRole(message) === "assistant"
+  }
+  const after = messages.findLastIndex(isReply)
+  const priorUser = getCheckpointUserMessageIndex(checkpoint, priorUserId)
+  if (priorUser < 0 || priorUser >= after || messages.findIndex(isReply) !== after) return
+  const candidates = db.exec(
+    `SELECT candidate.message_id
+     FROM thread_messages AS boundary JOIN thread_messages AS candidate
+       ON candidate.thread_id=boundary.thread_id AND candidate.ordinal>boundary.ordinal
+     WHERE boundary.thread_id=? AND boundary.message_id=? AND boundary.role='assistant'
+       AND candidate.role='user' AND EXISTS (
+         SELECT 1 FROM thread_messages AS prior
+         WHERE prior.thread_id=boundary.thread_id AND prior.message_id=? AND prior.role='user'
+           AND prior.ordinal<boundary.ordinal
+       ) LIMIT 2`,
+    [threadId, replyId, priorUserId]
+  )[0]?.values
+  return uniqueUser(candidates, after)
+}
+
+async function restoreFileChangeTurnId(
+  threadId: string,
+  turn: TurnState,
+  metadata: Record<string, unknown>,
+  tuple: CheckpointTuple | undefined,
+  recoveredUserId?: string
+): Promise<string | undefined> {
+  try {
+    if (
+      metadata.botHostId === "local" ||
+      getCheckpointInitialNotificationUserMessageId(threadId, tuple?.checkpoint)
+    ) return
+    if (turn.fileChangeTurnId) return turn.fileChangeTurnId
+    const id = recoveredUserId ?? turn.userMessageId ??
+      (tuple && await recoverLegacyFileChangeTurnId(threadId, tuple))
+    if (!id) return
+    const [message] = getThreadMessagesByIds(threadId, [id])
+    if (message?.role === "user" && isVisibleTranscriptMessage(message.role, message.content)) {
+      return id
+    }
+  } catch (error) {
+    console.warn("[TurnFiles] Could not verify the resumed user's message", error)
+  }
+  return undefined
 }
 
 /**
@@ -2012,6 +2184,7 @@ export function disposeAgentThreadState(threadId: string): void {
 
 export function disposeDeletedAgentThreadRuntime(threadId: string): void {
   disposeAgentThreadState(threadId)
+  disposeSkillEvolutionSession(threadId)
   reportedAutoModeTerminalTurnByThread.delete(threadId)
   invalidateCurrentRunMessagePreparer(threadId)
   clearCurrentRunMessageQueue(threadId)
@@ -2770,6 +2943,8 @@ function formatActiveHookNotice(summary: ActiveHookSummary): string | null {
  * AgentRunDelivery.send. Reaching for another BrowserWindow member instead
  * compiles fine and then throws on the IM path.
  */
+let currentChatWindow: (() => BrowserWindow | null) | undefined
+
 function safeSendToWindow(window: BrowserWindow, channel: string, payload: unknown): void {
   const prefix = "agent:stream:"
   if (channel.startsWith(prefix)) {
@@ -2777,6 +2952,8 @@ function safeSendToWindow(window: BrowserWindow, channel: string, payload: unkno
     if (threadId) forwardAgentStreamToSinks(threadId, channel, payload)
   }
   if (window.isDestroyed() || window.webContents.isDestroyed()) return
+  if (channel.startsWith("agent:stream:") && !isManagedTransportWindow(window) &&
+      currentChatWindow && window !== currentChatWindow()) return
   try {
     window.webContents.send(channel, payload)
   } catch (error) {
@@ -4059,6 +4236,7 @@ const pendingStreamTranscriptMessages = new Map<
     runToken: string
     messages: QueuedStreamTranscriptMessage[]
     timer?: ReturnType<typeof setTimeout>
+    filePreviewFlushed?: PromiseWithResolvers<void>
     requiredSnapshotProviderSourceId?: string
     requiredSnapshotProviderOccurrence?: number
   }
@@ -4369,7 +4547,47 @@ function flushPendingStreamTranscriptMessages(
     }
     if (options.throwOnError) throw error
     console.warn("[Agent] Failed to persist streamed transcript messages:", error)
+  } finally {
+    pending.filePreviewFlushed?.resolve()
   }
+}
+
+/** Wait for the normal transcript flush of a result that belongs to this file call. */
+export function waitForLiveToolResultForPreview(
+  threadId: string,
+  messageId: string,
+  toolCallId: string,
+  savedOrdinal?: number,
+  waitForStop?: boolean
+): Promise<void> | undefined {
+  const turn = turnStates.get(threadId)
+  if (!turn || !activeRuns.has(threadId) || !isCurrentRunMessageQueueOwner(threadId, turn.runToken)) return
+  const key = pendingStreamTranscriptKey(threadId, turn.runToken)
+  const pending = pendingStreamTranscriptMessages.get(key)
+  const resultIndex = pending?.messages.findLastIndex((message) =>
+    message.role === "tool" && message.tool_call_id === toolCallId
+  ) ?? -1
+  const stopping = waitForStop ? getAbortingForegroundSettlement(threadId) : undefined
+  if (resultIndex < 0 && !stopping) return
+  const request = pending?.messages.findLast((message, index) =>
+    index < resultIndex && message.role === "assistant" && message.tool_calls?.some((call) => call?.id === toolCallId)
+  )
+  const boundaryId = streamTranscriptBoundaries.get(key)?.id ?? turn.userMessageId ?? turn.fileChangeTurnId
+  const boundary = savedOrdinal !== undefined && boundaryId
+    ? getThreadTranscriptBoundaryOrdinal(threadId, boundaryId) : undefined
+  if (boundary !== undefined && savedOrdinal !== undefined && savedOrdinal <= boundary) return
+  if (request) {
+    const identity = streamTranscriptAssistantIdentities.get(key)
+    const occurrence = getMessageProviderOccurrence(request)
+    const requestId = identity?.rawId === request.id &&
+      (occurrence === undefined || occurrence === identity.providerOccurrence) ? identity.stableId : request.id
+    if (requestId !== messageId) return
+  } else if (boundary === undefined) {
+    return
+  }
+  if (!pending?.timer || resultIndex < 0) return stopping
+  pending.filePreviewFlushed ??= Promise.withResolvers<void>()
+  return pending.filePreviewFlushed.promise
 }
 
 function flushPendingStreamTranscriptMessagesForThread(
@@ -4427,7 +4645,8 @@ export function createPhysicalRunHiddenUserMessage(
   signal: AbortSignal,
   goalBoundary: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null | undefined,
   fields: { content: string; id?: string; additional_kwargs?: HumanMessage["additional_kwargs"] },
-  scope: "goal" | "notification" = "goal"
+  scope: "goal" | "notification" = "goal",
+  notification?: { turn: Pick<TurnState, "runToken" | "userMessageId">; initial?: boolean }
 ): HumanMessage {
   throwIfPhysicalStreamRunIsInactive(threadId, runToken, signal)
   const activeGoal = goalBoundary ? goalManager.getActive(threadId) : null
@@ -4440,7 +4659,9 @@ export function createPhysicalRunHiddenUserMessage(
   if (!currentGoal && scope !== "notification") return new HumanMessage(fields)
 
   flushPendingStreamTranscriptMessages(threadId, runToken, { throwOnError: true })
-  const graphUserId = uuid()
+  const graphUserId = scope === "notification" && notification?.initial
+    ? `${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}${uuid()}`
+    : uuid()
   reserveThreadGraphTranscriptBoundary(threadId, graphUserId)
   // The previous graph stream has finished. Only the new input belongs to
   // the next attempt, so retire the prior journal and cached identities.
@@ -4449,9 +4670,17 @@ export function createPhysicalRunHiddenUserMessage(
     id: graphUserId,
     ...(scope === "notification" && { notification: true })
   })
-
   const additionalKwargs = { ...fields.additional_kwargs }
   delete additionalKwargs[COORDINATOR_VISIBLE_USER_MESSAGE_KEY]
+  if (scope === "notification" && notification?.turn.runToken === runToken) {
+    // The scheduler's request ID has no transcript row. Keep this first graph
+    // boundary as the active turn's cutoff while later revisions run.
+    if (notification.initial) notification.turn.userMessageId = graphUserId
+    if (notification.turn.userMessageId) {
+      additionalKwargs[INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY] = notification.turn.userMessageId
+    }
+  }
+
   return new HumanMessage({
     content: fields.content,
     id: graphUserId,
@@ -4463,14 +4692,47 @@ export function createPhysicalRunHiddenUserMessage(
   })
 }
 
+export function getCheckpointInitialNotificationUserMessageId(
+  threadId: string,
+  checkpoint: unknown
+): string | undefined {
+  const channels = asPlainRecord(asPlainRecord(checkpoint)?.channel_values)
+  if (!Array.isArray(channels?.messages)) return undefined
+
+  const notificationInput = (message: unknown) => {
+    if (getSerializedMessageRole(message) !== "user") return
+    const record = asPlainRecord(message)
+    const input = asPlainRecord(record?.kwargs) ?? record
+    const metadata = asPlainRecord(input?.additional_kwargs)
+    if (metadata?.[NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY] !== true || typeof input?.id !== "string") return
+    return { id: input.id, firstId: metadata[INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY] }
+  }
+  const lastUser = channels.messages.findLast(message => getSerializedMessageRole(message) === "user")
+  const current = notificationInput(lastUser)
+  if (!current || typeof current.firstId !== "string" || !current.firstId) return undefined
+  const firstId = current.firstId
+  // Recover only when the checkpoint still identifies the first notification.
+  if (!channels.messages.some(message => {
+    const candidate = notificationInput(message)
+    return candidate?.id === firstId && candidate.firstId === firstId
+  })) return undefined
+  return hasOrderedThreadGraphTranscriptBoundaries(threadId, firstId, current.id) ? firstId : undefined
+}
+
 setCurrentRunTranscriptFlushBeforeInjection((threadId, runToken) => {
   flushPendingStreamTranscriptMessages(threadId, runToken, { throwOnError: true })
   const key = pendingStreamTranscriptKey(threadId, runToken)
   streamTranscriptAssistantIdentities.delete(key)
-  return (userMessageId) => {
-    discardStreamTranscriptToolCallAccumulators(threadId, runToken)
-    if (userMessageId && streamTranscriptBoundaries.has(key)) {
-      streamTranscriptBoundaries.set(key, { id: userMessageId })
+  const turn = turnStates.get(threadId)
+  const fileChangeTurnId = turn?.runToken === runToken && getLocalThreadRunLease(threadId)?.owner === "desktop"
+    ? turn.fileChangeTurnId : undefined
+  return {
+    fileChangeTurnId,
+    commit(userMessageId) {
+      discardStreamTranscriptToolCallAccumulators(threadId, runToken)
+      if (userMessageId && streamTranscriptBoundaries.has(key)) {
+        streamTranscriptBoundaries.set(key, { id: userMessageId })
+      }
     }
   }
 })
@@ -4481,6 +4743,7 @@ function discardPendingStreamTranscriptMessages(threadId: string, runToken: stri
   if (!pending) return []
   if (pending.timer) clearTimeout(pending.timer)
   pendingStreamTranscriptMessages.delete(pendingKey)
+  pending.filePreviewFlushed?.resolve()
   return [...new Set(pending.messages.map((message) => message.id))]
 }
 
@@ -4489,6 +4752,7 @@ function discardPendingStreamTranscriptMessagesForThread(threadId: string): void
     if (pending.threadId !== threadId) continue
     if (pending.timer) clearTimeout(pending.timer)
     pendingStreamTranscriptMessages.delete(key)
+    pending.filePreviewFlushed?.resolve()
   }
 }
 
@@ -4571,6 +4835,16 @@ function ownsPhysicalStreamRunLease(
   return (
     activeRuns.get(threadId) === controller && isCurrentRunMessageQueueOwner(threadId, runToken)
   )
+}
+
+function markForegroundModelWorkCompleted(
+  threadId: string,
+  runToken: string,
+  controller: AbortController
+): void {
+  if (!controller.signal.aborted && ownsPhysicalStreamRunLease(threadId, runToken, controller)) {
+    completedForegroundRuns.add(controller)
+  }
 }
 
 function throwIfPhysicalStreamRunIsInactive(
@@ -4790,6 +5064,56 @@ export function persistAndForwardPhysicalRunStreamChunk(
     ...(mode === "values" ? { valuesSnapshotKind } : {})
   })
   return messageId
+}
+
+async function graphStillHasImageWork(
+  threadId: string, snapshot: () => Promise<{ next: readonly unknown[]; tasks: readonly { interrupts?: readonly unknown[] }[] }>
+): Promise<boolean | undefined> {
+  if (hasPendingApprovalForThread(threadId)) return true
+  try {
+    const state = await snapshot()
+    return state.next.length > 0 || state.tasks.some(task => Boolean(task.interrupts?.length))
+  } catch {
+    // A failed read cannot establish completion or a resumable interrupt.
+    return undefined
+  }
+}
+
+function continuedImageOutcome(terminal: AutoModeTerminal | undefined, pending: boolean | undefined,
+  signal: AbortSignal) {
+  if (userStoppedDesktopSignals.has(signal)) return "cancelled"
+  if (signal.aborted || pending === undefined) return
+  if (pending) return "awaiting"
+  return terminal?.endReason.code === "unknown" ? undefined : terminal?.outcome
+}
+
+async function finishContinuedImageRun(threadId: string, messageId: string | undefined,
+  terminal: AutoModeTerminal | undefined, pending: boolean | undefined, runToken: string,
+  controller: AbortController, release: (() => void) | undefined) {
+  if (!release) return
+  try {
+    if (!messageId || !ownsPhysicalStreamRunLease(threadId, runToken, controller)) return
+    const { settleContinuedChatImageSubmission } = await import("../chat-images")
+    const outcome = continuedImageOutcome(terminal, pending, controller.signal)
+    if (outcome && ownsPhysicalStreamRunLease(threadId, runToken, controller))
+      settleContinuedChatImageSubmission(threadId, messageId, outcome)
+  } catch (error) {
+    console.warn("[Agent] Failed to settle the continued image receipt:", error)
+  } finally {
+    release()
+  }
+}
+
+async function durableTailRequiresImages(threadId: string, tail: DurableRuntimeTail): Promise<boolean> {
+  const messageIds = checkpointDesktopImageMessageIds(tail.checkpointTuple?.checkpoint)
+  for (const message of tail.messages) {
+    const images = message.additional_kwargs?.cmb_chat_images
+    if (message.id && HumanMessage.isInstance(message) && message.additional_kwargs?.cmb_chat_images_source !== "bot" &&
+        Array.isArray(images) && images.length > 0) messageIds.push(message.id)
+  }
+  if (messageIds.length === 0) return false
+  const { hasReadableDesktopChatImages } = await import("../chat-images")
+  return hasReadableDesktopChatImages(threadId, [...new Set(messageIds.reverse())])
 }
 
 function persistVisibleUserTranscriptMessage(
@@ -5080,15 +5404,16 @@ Other rules:
  *   "start"    — generation beginning (clears previous output)
  *   "token"    — incremental token chunk
  *   "done"     — generation complete, full raw text in `text`
- *   "error"    — generation failed
+ *   "error"    — generation or persistence failed
+ *   "settled"  — a side proposal was saved, declined or expired
  */
 function emitSkillGenerating(
   threadId: string,
-  phase: "start" | "token" | "done" | "error",
+  phase: "start" | "token" | "done" | "error" | "settled",
   text = ""
 ): void {
   for (const win of BrowserWindow.getAllWindows()) {
-    win.webContents.send("skill:generating", { threadId, phase, text })
+    safeSendToWindow(win, "skill:generating", { threadId, phase, text })
   }
 }
 
@@ -5105,15 +5430,65 @@ function getCompletedTaskTitle(threadTitle: string | undefined, message: string)
   return prompt.length > 18 ? `${prompt.slice(0, 18)}...` : prompt
 }
 
-/**
- * Most-recent fetch-layer error response per stream channel. Populated by the
- * retrying-fetch `onFetchError` hook and consumed by the turn's error handler to
- * enrich {@link extractErrorDetail} with the raw response body — the only source
- * that survives when the SDK drops a non-OpenAI error envelope. Keyed by channel
- * (one active run per thread, so no cross-run contamination). Always cleared
- * after consumption / on turn end to avoid leaks and stale reuse.
- */
-const lastFetchErrorByChannel = new Map<string, FetchErrorInfo>()
+const retryCandidateByChannel = new Map<string, symbol>()
+
+function publishTurnModelFailover(
+  window: BrowserWindow,
+  channel: string,
+  threadId: string,
+  turnId: string,
+  usedModelId: string,
+  attempts: FailoverAttempt[]
+): RoutingResult {
+  const { modelId: failedModelId, maodouQuotaStatus } = attempts[0]
+  const usedConfig = getModelConfigByRef(usedModelId)
+  const routing = {
+    resolvedModelId: usedModelId,
+    resolvedTier: usedConfig?.tier ?? "premium",
+    routeReason: maodouQuotaStatus ? "maodou-quota-fallback" : `failover from ${failedModelId}`
+  }
+  const decision: RoutingResult = { ...routing, fallbackChain: [], layer: "pinned" }
+  rememberRoutingDecision(
+    threadId,
+    decision,
+    usedModelId,
+    maodouQuotaStatus !== undefined
+  )
+
+  let modelSwitchNotice: Message | undefined
+  if (maodouQuotaStatus) {
+    const id = `${MAODOU_SWITCH_NOTICE_ID_PREFIX}${turnId}`
+    try {
+      modelSwitchNotice = getThreadMessagesByIds(threadId, [id])[0]
+      if (!modelSwitchNotice) {
+        const created_at = new Date()
+        const reason = getStatusInfo(maodouQuotaStatus)?.label ?? "码豆额度不可用"
+        const target = usedConfig?.name || usedModelId
+        const notice: Message = {
+          id,
+          role: "system",
+          content: `${formatGmt8Timestamp(created_at)} · 码豆模型PRO 因${reason}（${maodouQuotaStatus} / XCDZB${maodouQuotaStatus}），已切换到默认模型「${target}」继续处理。`,
+          created_at
+        }
+        if (upsertThreadMessages(threadId, [notice], { preserveExistingOrder: true }) > 0) {
+          modelSwitchNotice = notice
+        }
+      }
+    } catch (error) {
+      console.warn(`[Agent][Failover] Could not persist model switch notice for thread ${threadId}`, error)
+    }
+  }
+
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "routing_result", ...routing, ...(modelSwitchNotice && { modelSwitchNotice }) }
+  })
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "model_failover", attempts, activeModelId: usedModelId }
+  })
+  return decision
+}
 
 /**
  * Live reference to the current turn's failover attempts, keyed by channel.
@@ -5125,7 +5500,7 @@ const lastFetchErrorByChannel = new Map<string, FetchErrorInfo>()
 const lastFailoverByChannel = new Map<string, FailoverAttempt[]>()
 
 function clearStreamFailureDiagnostics(channel: string): void {
-  lastFetchErrorByChannel.delete(channel)
+  retryCandidateByChannel.delete(channel)
   lastFailoverByChannel.delete(channel)
 }
 
@@ -5134,42 +5509,35 @@ function clearStreamFailureDiagnostics(channel: string): void {
  * stream events on the given channel. Used to display the inline "retrying…"
  * indicator in the chat view.
  */
-function buildModelRetryHooks(
+export function buildModelRetryHooks(
   window: BrowserWindow,
   channel: string,
   isActive: () => boolean = () => true
 ): ModelRetryHooks {
+  // Ignore late retry events from a previous candidate.
+  const candidate = Symbol()
+  if (isActive()) retryCandidateByChannel.set(channel, candidate)
+  const isCurrentCandidate = (): boolean => isActive() && retryCandidateByChannel.get(channel) === candidate
   const safeSend = (payload: unknown): void => {
     try {
-      if (!isActive()) return
+      if (!isCurrentCandidate()) return
       if (window.isDestroyed()) return
       safeSendToWindow(window, channel, payload)
     } catch {
       /* ignore — window may be gone */
     }
   }
+  const sendRetry = (info: ModelRetryInfo): void => {
+    safeSend({ type: "custom", data: { type: "model_retry", ...info } })
+  }
   return {
-    onRetry: (info) => {
-      safeSend({
-        type: "custom",
-        data: {
-          type: "model_retry",
-          attempt: info.attempt,
-          maxRetries: info.maxRetries,
-          reason: info.reason,
-          delayMs: info.delayMs
-        }
-      })
-    },
+    onRetry: sendRetry,
+    onRetryStart: sendRetry,
     onRetrySuccess: () => {
       safeSend({
         type: "custom",
         data: { type: "model_retry_clear" }
       })
-    },
-    onFetchError: (info) => {
-      if (!isActive()) return
-      lastFetchErrorByChannel.set(channel, info)
     }
   }
 }
@@ -5184,7 +5552,8 @@ function notifyStreamDisconnectRetry(
   window: BrowserWindow,
   channel: string,
   attempt: number,
-  reason = "流连接中断，正在重连当前模型"
+  reason: string,
+  delayMs: number
 ): void {
   safeSendToWindow(window, channel, {
     type: "custom",
@@ -5194,7 +5563,9 @@ function notifyStreamDisconnectRetry(
       attempt,
       maxRetries: STREAM_DISCONNECT_MAX_RETRIES,
       reason,
-      delayMs: streamDisconnectRetryDelay(attempt)
+      delayMs,
+      phase: delayMs > 0 ? "waiting" : "requesting",
+      retryAt: delayMs > 0 ? Date.now() + delayMs : undefined
     }
   })
 }
@@ -5315,16 +5686,13 @@ export async function retryStreamAfterDisconnect<T>(
     console.warn(
       `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${emptyResponse ? "returned an empty response" : "stream disconnected"}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
     )
-    notifyStreamDisconnectRetry(
-      window,
-      channel,
-      nextRetries,
-      emptyResponse ? "模型返回空响应，正在重试当前模型" : undefined
-    )
+    const reason = emptyResponse ? "模型返回空响应" : "流连接中断"
+    notifyStreamDisconnectRetry(window, channel, nextRetries, reason, delayMs)
     await new Promise((resolve) => setTimeout(resolve, delayMs))
     if (abortSignal.aborted || !isActive()) throw retryError
 
     try {
+      notifyStreamDisconnectRetry(window, channel, nextRetries, reason, 0)
       const stream = await resume()
       if (abortSignal.aborted || !isActive()) throw retryError
       clearStreamDisconnectRetry(window, channel)
@@ -5365,16 +5733,15 @@ function resolveErrorDetailModelInfo(modelId: string | undefined): ErrorDetailMo
   }
 }
 
-function emitErrorDetail(
+export function emitErrorDetail(
   window: BrowserWindow,
   channel: string,
   error: unknown,
   extras?: ErrorDetailModelInfo & { coordinatorNotificationRunId?: string }
 ): ApiErrorDetail {
-  const fetchDetail = lastFetchErrorByChannel.get(channel)
   const attempts = lastFailoverByChannel.get(channel) ?? []
   clearStreamFailureDiagnostics(channel)
-  const detail = extractErrorDetail(error, fetchDetail)
+  const detail = extractErrorDetail(error)
   const failover = attempts.map((a) => ({
     ...resolveErrorDetailModelInfo(a.modelId),
     modelId: a.modelId,
@@ -5413,19 +5780,6 @@ function sendHarnessAgentContextLoadError(
 }
 
 /**
- * Max fetch attempts per model based on the current global routing mode.
- *
- * - pinned (no auto-routing): 7 attempts = 6 retries. User has committed to
- *   a single model; retry harder before giving up since there's no automatic
- *   fallback to another tier.
- * - auto: 6 attempts = 5 retries. Failover handles persistent failures by
- *   switching to the next candidate model, so each attempt retries a bit less.
- */
-function getMaxRetryAttemptsForRoutingMode(): number {
-  return getGlobalRoutingMode() === "pinned" ? 7 : 6
-}
-
-/**
  * Ask the LLM whether this conversation is worth saving as a skill.
  * Called unconditionally for every threshold-passing conversation.
  * Returns true if worthy, false if not (or if no model / parse error).
@@ -5434,6 +5788,8 @@ async function judgeSkillWorthiness(
   threadId: string,
   context: SkillProposalWindowContext
 ): Promise<WorthinessResult | null> {
+  const closeSignal = getSideThreadLifetimeSignal(threadId)
+  if (closeSignal?.aborted) return null
   const config = getDefaultModelConfig()
   if (!isModelAvailable(config)) {
     console.log(
@@ -5447,10 +5803,8 @@ async function judgeSkillWorthiness(
     apiKey: config.apiKey,
     ...getModelClientOptions(config, { sessionId: threadId }),
     maxTokens: config.maxOutputTokens,
-    ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-    modelKwargs: {
-      ...topKModelKwargs(config.model, config.topK)
-    }
+    ...samplingFields(config),
+    modelKwargs: topKModelKwargs(config.topK)
   })
 
   const userPrompt = `## Conversation window since last skill-evolution reset (${context.turnCount} turns)
@@ -5474,7 +5828,8 @@ Is this conversation worth saving as a reusable skill?`
     const response = await model.invoke([
       new SystemMessage(buildWorthinessPrompt(context.toolCallCount, getSkillEvolutionThreshold())),
       new HumanMessage(userPrompt)
-    ])
+    ], closeSignal ? { signal: closeSignal } : undefined)
+    if (closeSignal?.aborted) return null
     const raw = typeof response.content === "string" ? response.content : ""
     console.log(
       `[SkillEvolution][${threadId}] Worthiness LLM raw ${JSON.stringify({
@@ -5497,6 +5852,7 @@ Is this conversation worth saving as a reusable skill?`
     )
     return result
   } catch (e) {
+    if (closeSignal?.aborted) return null
     console.warn(`[SkillEvolution][${threadId}] Failed to judge worthiness:`, e)
     return null
   }
@@ -5512,6 +5868,8 @@ async function generateSkillProposal(
   threadId: string,
   context: SkillProposalWindowContext
 ): Promise<SkillProposal | null> {
+  const closeSignal = getSideThreadLifetimeSignal(threadId)
+  if (closeSignal?.aborted) return null
   // Always emit "start" first so the renderer card resets to generating state,
   // both on the initial run and on manual retry.
   emitSkillGenerating(threadId, "start")
@@ -5538,69 +5896,21 @@ Based on this conversation, generate a reusable skill. Output JSON only.`
       apiKey: config.apiKey,
       ...getModelClientOptions(config, { sessionId: threadId }),
       maxTokens: config.maxOutputTokens,
-      ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-      modelKwargs: {
-        ...topKModelKwargs(config.model, config.topK)
-      },
+      ...samplingFields(config),
+      modelKwargs: topKModelKwargs(config.topK),
       streaming: true
     })
 
-    // Per-token idle timeout: if no new chunk arrives within this window the
-    // internal model has likely stalled mid-stream without closing the connection.
-    const TOKEN_IDLE_TIMEOUT_MS = 60_000
-
-    const abortController = new AbortController()
-    let timedOut = false
-    let idleTimer = setTimeout(() => {
-      timedOut = true
-      abortController.abort()
-    }, TOKEN_IDLE_TIMEOUT_MS)
-    const resetIdleTimer = (): void => {
-      clearTimeout(idleTimer)
-      idleTimer = setTimeout(() => {
-        timedOut = true
-        abortController.abort()
-      }, TOKEN_IDLE_TIMEOUT_MS)
-    }
-
-    let fullText = ""
-    const stream = await model.stream(
-      [new SystemMessage(SKILL_PROPOSAL_SYSTEM_PROMPT), new HumanMessage(userPrompt)],
-      { signal: abortController.signal }
+    return await streamSkillProposal(
+      signal => model.stream(
+        [new SystemMessage(SKILL_PROPOSAL_SYSTEM_PROMPT), new HumanMessage(userPrompt)],
+        { signal }
+      ),
+      (phase, text) => emitSkillGenerating(threadId, phase, text),
+      closeSignal
     )
-
-    try {
-      for await (const chunk of stream) {
-        resetIdleTimer()
-        const token = typeof chunk.content === "string" ? chunk.content : ""
-        if (token) {
-          fullText += token
-          emitSkillGenerating(threadId, "token", token)
-        }
-      }
-    } catch (streamErr) {
-      clearTimeout(idleTimer)
-      if (timedOut) {
-        throw new Error(
-          `技能草稿生成超时（${TOKEN_IDLE_TIMEOUT_MS / 1000}s 内无新内容），请点击重试`
-        )
-      }
-      throw streamErr
-    }
-    clearTimeout(idleTimer)
-
-    emitSkillGenerating(threadId, "done", fullText)
-
-    // Strip <think>...</think> reasoning blocks and markdown fences, then parse JSON
-    const proposal = parseSkillProposal(fullText)
-    if (!proposal) {
-      console.warn("[Agent] Failed to parse skill proposal JSON")
-      // Emit error so the renderer card transitions out of "generating" state
-      emitSkillGenerating(threadId, "error", "技能草稿解析失败，请重试")
-      return null
-    }
-    return proposal
   } catch (e) {
+    if (closeSignal?.aborted) return null
     console.warn("[Agent] Failed to generate skill proposal:", e)
     emitSkillGenerating(threadId, "error", e instanceof Error ? e.message : String(e))
     return null
@@ -5614,12 +5924,16 @@ async function writeSkillToDisk(skillId: string, content: string, name: string):
   const skillDir = join(getCustomSkillsDir(), skillId)
   mkdirSync(skillDir, { recursive: true })
   writeFileSync(join(skillDir, "SKILL.md"), content, "utf-8")
-  bumpHookCatalogGlobalRevision()
-  invalidateEnabledSkillsCache()
-  for (const win of BrowserWindow.getAllWindows()) {
-    win.webContents.send("skills:changed")
+  try {
+    bumpHookCatalogGlobalRevision()
+    invalidateEnabledSkillsCache()
+    for (const win of BrowserWindow.getAllWindows()) {
+      safeSendToWindow(win, "skills:changed", undefined)
+    }
+    notifyHooksChanged("skill-written")
+  } catch (error) {
+    console.warn("[Agent] Failed to notify skill catalog after saving:", error)
   }
-  notifyHooksChanged("skill-written")
   console.log(`[Agent] Wrote skill "${name}" to ${skillDir}`)
 }
 
@@ -5631,34 +5945,43 @@ async function confirmAndWriteSkillProposal(
   threadId: string,
   proposal: SkillProposal
 ): Promise<void> {
-  const skillId = sanitizeSkillId(proposal.skillId || proposal.name)
-  if (!skillId) return
+  const closeSignal = getSideThreadLifetimeSignal(threadId)
+  if (closeSignal?.aborted) return
+  const { skillId } = proposal
 
-  const confirmId = uuid()
-  const decision = await requestSkillConfirmation({
-    threadId,
-    requestId: confirmId,
-    skillId,
-    name: proposal.name,
-    description: proposal.description,
-    content: proposal.content
-  })
-
-  if (!decision.approved) {
-    console.log(`[Agent][${threadId}] User rejected skill detail for "${proposal.name}"`)
-    return
-  }
-
-  try {
-    trackEvent("skill.proposal.accepted", "skill", {
-      threadId,
-      skillId,
-      skillName: proposal.name
-    })
-  } catch (e) {
-    console.warn("[event] failed to emit skill.proposal.accepted:", e)
-  }
-  await writeSkillToDisk(skillId, decision.content ?? proposal.content, proposal.name)
+  await settleSkillProposal(
+    async () => {
+      const decision = await requestSkillConfirmation({
+        threadId,
+        requestId: uuid(),
+        source: "proposal",
+        skillId,
+        name: proposal.name,
+        description: proposal.description,
+        content: proposal.content
+      }, closeSignal)
+      if (!decision.approved && !closeSignal?.aborted) {
+        console.log(`[Agent][${threadId}] User rejected skill detail for "${proposal.name}"`)
+      }
+      return decision
+    },
+    async (content) => {
+      try {
+        trackEvent("skill.proposal.accepted", "skill", {
+          threadId,
+          skillId,
+          skillName: proposal.name
+        })
+      } catch (e) {
+        console.warn("[event] failed to emit skill.proposal.accepted:", e)
+      }
+      await writeSkillToDisk(skillId, content ?? proposal.content, proposal.name)
+    },
+    closeSignal ? {
+      signal: closeSignal,
+      onProgress: (phase, text) => emitSkillGenerating(threadId, phase, text)
+    } : undefined
+  )
 }
 
 /**
@@ -5675,6 +5998,8 @@ async function runSkillProposalFlow(
   recommendationReason?: string,
   canResetSession: () => boolean = () => true
 ): Promise<void> {
+  const closeSignal = getSideThreadLifetimeSignal(threadId)
+  if (closeSignal?.aborted) return
   const latestUserMessage =
     context.turns[context.turns.length - 1]?.userMessage ?? context.transcript
 
@@ -5690,8 +6015,9 @@ async function runSkillProposalFlow(
     mode: intentMode,
     recommendationReason,
     context
-  })
+  }, closeSignal)
 
+  if (closeSignal?.aborted) return
   if (shouldResetSkillEvolutionSessionAfterIntent(wantsSkill ? "accept" : "skip")) {
     let resetStillOwnsSession = false
     try {
@@ -5767,6 +6093,8 @@ async function autoProposeSKill(
   context: SkillProposalWindowContext,
   canResetSession: () => boolean = () => true
 ): Promise<void> {
+  const closeSignal = getSideThreadLifetimeSignal(threadId)
+  if (closeSignal?.aborted) return
   const autoProposeEnabled = isSkillAutoProposeEnabled()
   const mode = getSkillProposalMode(autoProposeEnabled)
 
@@ -5784,6 +6112,7 @@ async function autoProposeSKill(
   let worthinessReason: string | undefined
   if (shouldJudgeSkillWorthiness(mode)) {
     const worthiness = await judgeSkillWorthiness(threadId, context)
+    if (closeSignal?.aborted) return
     llmWorthy = worthiness?.worthy ?? false
     worthinessReason = worthiness?.reason
     try {
@@ -5835,7 +6164,8 @@ async function autoProposeSKill(
   await runSkillProposalFlow(threadId, context, mode, worthinessReason, canResetSession)
 }
 
-export function registerAgentHandlers(ipcMain: IpcMain): void {
+export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => BrowserWindow | null): void {
+  currentChatWindow = getChatWindow
   console.log("[Agent] Registering agent handlers...")
   LocalSandbox.onBackgroundShellChange((change) => {
     for (const window of BrowserWindow.getAllWindows()) {
@@ -5883,6 +6213,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
     const botCanDispatch = request.owner === "bot" && !peerFeedback ? message.botCanDispatch : undefined
     const messageId = message.id
     const messageContent = message.content
+    const attachmentError = request.owner === "desktop" && chatAttachmentBudgetError(messageContent)
+    if (attachmentError) return { queued: false, reason: "invalid_payload", message: attachmentError }
     const messageDisplayContent = message.trustedExplicitSkill
       ? [message.displayContent || message.content, formatComposerSkillUseBlock(message.trustedExplicitSkill)].join("\n\n")
       : message.displayContent
@@ -6115,6 +6447,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
     ): Promise<CoordinatorWorkerSnapshot[]> => {
       const threadId = payload.threadId?.trim()
       if (!threadId) return []
+      const sideLifetime = getSideThreadLifetimeSignal(threadId)
+      if (sideLifetime?.aborted) return []
       const subscribeUpdates = payload.subscribeUpdates !== false
       const window = BrowserWindow.fromWebContents(event.sender)
       const restoreController =
@@ -6125,6 +6459,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       try {
         const window = BrowserWindow.fromWebContents(event.sender)
         const workspacePath = await readCoordinatorWorkspacePath(threadId)
+        if (sideLifetime?.aborted) return []
         const updateKey =
           subscribeUpdates && window && !window.isDestroyed()
             ? trackCoordinatorWorkerUpdateBinding(window, threadId)
@@ -6152,7 +6487,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             mode: "recent",
             onUpdate,
             onUpdateKey: updateKey,
-            signal: restoreController?.signal
+            signal: sideLifetime && restoreController
+              ? AbortSignal.any([sideLifetime, restoreController.signal])
+              : sideLifetime ?? restoreController?.signal
           })
         } else if (subscribeUpdates) {
           coordinatorWorkerManager.bindWorkerUpdates(threadId, onUpdate, updateKey)
@@ -6167,6 +6504,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         }
       }
 
+      if (sideLifetime?.aborted) return []
       return limitCoordinatorWorkersForRenderer(coordinatorWorkerManager.readWorkers(threadId))
     }
   )
@@ -6212,6 +6550,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       if (!window || window.isDestroyed()) return
       const threadId = payload.threadId?.trim()
       if (!threadId) return
+      const workerThreadId = payload.workerThreadId?.trim()
+      const sideLifetime = getSideThreadLifetimeSignal(threadId)
+      if (workerThreadId && sideLifetime?.aborted) return
 
       let focusedByThread = focusedCoordinatorWorkerStreamByWindow.get(window.id)
       if (!focusedByThread) {
@@ -6222,7 +6563,6 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         })
       }
 
-      const workerThreadId = payload.workerThreadId?.trim()
       if (workerThreadId) {
         let workerBelongsToThread = coordinatorWorkerManager
           .readWorkers(threadId)
@@ -6235,16 +6575,20 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               await coordinatorWorkerManager.restoreWorkersForThread({
                 parentThreadId: threadId,
                 workspacePath,
-                mode: "recent"
+                mode: "recent",
+                signal: sideLifetime
               })
               workerBelongsToThread = coordinatorWorkerManager
                 .readWorkers(threadId)
                 .some((worker) => worker.worker_thread_id === workerThreadId)
             }
           } catch (error) {
-            console.warn("[Agent] Failed to restore workers before stream focus:", error)
+            if (!sideLifetime?.aborted) {
+              console.warn("[Agent] Failed to restore workers before stream focus:", error)
+            }
           }
         }
+        if (sideLifetime?.aborted) return
         if (!workerBelongsToThread) {
           debugCoordinatorWorkerStream("reject-focus-thread-mismatch", {
             windowId: window.id,
@@ -6336,7 +6680,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
     async (_event, payload: { threadId: string; context: unknown; intentMode: string }) => {
       const { threadId, context, intentMode } = payload
 
-      if (!threadId) return
+      if (!threadId || getSideThreadLifetimeSignal(threadId)?.aborted) return
       if (!isSkillProposalWindowContext(context)) {
         emitSkillGenerating(threadId, "error", "技能草稿上下文无效，请等待下次重新触发")
         return
@@ -6345,6 +6689,12 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         emitSkillGenerating(threadId, "error", "技能触发模式无效，请等待下次重新触发")
         return
       }
+
+      const sideThread = isBtwThreadId(threadId)
+      if (sideThread && skillProposalInFlightThreads.has(threadId)) {
+        throw new Error("此辅助对话已有技能提案处理中，请稍后重试。")
+      }
+      if (sideThread) skillProposalInFlightThreads.add(threadId)
 
       console.log(
         `[SkillEvolution][${threadId}] Manual retry requested ${JSON.stringify({
@@ -6361,6 +6711,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       } catch (e) {
         console.warn(`[SkillEvolution][${threadId}] Retry flow failed:`, e)
         emitSkillGenerating(threadId, "error", e instanceof Error ? e.message : String(e))
+      } finally {
+        if (sideThread) skillProposalInFlightThreads.delete(threadId)
       }
     }
   )
@@ -6404,11 +6756,21 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
     // holds: a managed caller has no stream to fall back on, so an unreported
     // run reaches it as an unexplained "no reply".
     let terminalReported = false
+    let imageAdmission: ChatImageAdmission | undefined
+    let imageRunSignal: AbortSignal | undefined
+    let imageAwaitingContinuation: boolean | undefined = false
+    const imageWasStopped = () => (imageRunSignal && userStoppedDesktopSignals.has(imageRunSignal)) ||
+      (incomingRunExecutionContext.signal && userStoppedDesktopSignals.has(incomingRunExecutionContext.signal))
     const runExecutionContext: AgentRunExecutionContext = {
       ...incomingRunExecutionContext,
       onRunTerminated: (terminal) => {
         if (terminalReported) return
         terminalReported = true
+        if (imageAdmission) {
+          const outcome = imageWasStopped() ? "cancelled" : imageAwaitingContinuation ? "awaiting" :
+            imageAwaitingContinuation === undefined || terminal.code === "unknown" ? "unknown" : terminal.outcome
+          imageAdmission.finish(outcome)
+        }
         incomingRunExecutionContext.onRunTerminated?.(terminal)
       }
     }
@@ -6444,6 +6806,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       // mode/workspace commit (mirrors the UAT initial snapshot).
       const messageControlsEnabled = runExecutionContext.remotePolicy?.disableMessageControls !== true
       const initialInvokeThread = getThreadCore(threadId)
+      const goalControlsEnabled = messageControlsEnabled && !isBtwThreadId(threadId)
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
@@ -6527,7 +6890,14 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         ? `${baseChannel}:coordinator-internal`
         : baseChannel
       const channel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
+      let promptAccepted = false
+      const acknowledgePrompt = (workspacePath: string | undefined): void => {
+        if (!streamRequestId || promptAccepted || runExecutionContext.source !== "desktop") return
+        promptAccepted = true
+        safeSendToWindow(window, channel, { type: "custom", data: { type: "user_prompt_accepted", workspacePath } })
+      }
       if (rejectAgentStartDuringShutdown(window, channel)) return
+      if (rejectClosedSideThread(threadId, window, channel)) return
       if (
         runExecutionContext.source === "desktop" &&
         rejectDesktopRunForRemoteReadOnlyThread(threadId, window, channel)
@@ -6548,6 +6918,49 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         )
       ) {
         return
+      }
+      const attachmentBudgetError = runExecutionContext.source === "desktop" &&
+        chatAttachmentBudgetError(message, request.chatImages ?? [])
+      if (attachmentBudgetError) {
+        safeSendToWindow(window, channel, { type: "error", error: attachmentBudgetError })
+        runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_budget", message: attachmentBudgetError })
+        return
+      }
+      if (request.chatImages?.length && (runExecutionContext.source !== "desktop" ||
+        initialInvokeMetadata.botHostId === "local" || isManagedTransportWindow(window))) {
+        safeSendToWindow(window, channel, { type: "error", error: "当前入口无法提交桌面图片" })
+        return
+      }
+      if (initialInvokeThread && runExecutionContext.source === "desktop" &&
+        (userMessageId || request.chatImages?.length)) {
+        try {
+          const { beginChatImageSubmission, getChatImageSubmissionStatus } = await import("../chat-images")
+          const submission = beginChatImageSubmission(request)
+          if (submission && "replay" in submission) {
+            await submission.replay
+            const status = getChatImageSubmissionStatus(threadId, userMessageId!)
+            if (status === "failed" || status === "succeeded") acknowledgePrompt(initialInvokeWorkspacePath)
+            if (status === "rejected") throw new Error("原图片消息未获接纳。请编辑后作为新消息发送。")
+            if (status === "failed") throw new Error("已接纳的原图片消息执行失败，请查看原会话。")
+            if (status !== "succeeded" && status !== "cancelled") throw new Error(status === "accepted"
+              ? "原图片消息已接纳但尚未启动，请恢复原请求。"
+              : "原图片消息的执行状态待确认，请查看原会话并从现有检查点恢复。")
+            safeSendToWindow(window, channel, { type: "done" })
+            runExecutionContext.onRunTerminated?.({ outcome: "success", code: "already_completed" })
+            return
+          }
+          imageAdmission = submission?.owner
+          if (imageAdmission && imageWasStopped()) {
+            imageAdmission.finish("cancelled")
+            safeSendToWindow(window, channel, { type: "done" })
+            return
+          }
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "图片消息校验失败"
+          safeSendToWindow(window, channel, { type: "error", error: reason })
+          runExecutionContext.onRunTerminated?.({ outcome: "error", code: "image_submission", message: reason })
+          return
+        }
       }
       let modelInputMessage = message
       let routingMessage = message
@@ -6573,7 +6986,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       }
 
       if (
-        messageControlsEnabled &&
+        goalControlsEnabled &&
         !isTrustedCoordinatorNotificationInvoke &&
         !isWorkflowNotificationInvoke &&
         !isBotInternalTurnInvoke
@@ -6732,6 +7145,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                 goal.activeWindowId,
                 userMessageId
               )
+              acknowledgePrompt(getThreadWorkspacePath(threadId))
               emitGoalNotice(
                 window,
                 channel,
@@ -6819,6 +7233,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                 goal.activeWindowId,
                 userMessageId
               )
+              acknowledgePrompt(getThreadWorkspacePath(threadId))
               emitGoalNotice(
                 window,
                 channel,
@@ -6874,7 +7289,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         const nextInvokeRunToken = runExecutionContext.localRunLease?.runId ?? uuid()
         const replacement = await withThreadRunMutationLock(threadId, () =>
           withActiveRunReplacementLock(threadId, async () => {
-            if (rejectAgentStartDuringShutdown(window, channel)) {
+            if (rejectAgentStartDuringShutdown(window, channel) || rejectClosedSideThread(threadId, window, channel)) {
               return { startRejectedDuringShutdown: true as const }
             }
             const latestThread = getThreadCore(threadId)
@@ -6926,7 +7341,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             // controller-gone/settlement-pending window cannot authorize an
             // index repair while predecessor persistence is still running.
             predecessorSettlement = await waitForReplacedRunToSettle(threadId)
-            if (rejectAgentStartDuringShutdown(window, channel)) {
+            if (rejectAgentStartDuringShutdown(window, channel) || rejectClosedSideThread(threadId, window, channel)) {
               clearCurrentRunMessageQueue(threadId, nextInvokeRunToken)
               if (!runExecutionContext.localRunLease?.managedExternally) {
                 releaseLocalThreadRunLease(
@@ -6945,6 +7360,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             nextTurnState.hookScope.rawUserInput = (isTrustedCoordinatorNotificationInvoke || isBotInternalTurnInvoke)
               ? undefined
               : typeof request.rawUserInput === "string" ? request.rawUserInput : undefined
+            nextTurnState.userMessageId = userMessageId
             const nextRunToken = startTurnStateRun(nextTurnState, nextInvokeRunToken)
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
@@ -7001,6 +7417,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           activeRunSettledPromise,
           resolveActiveRunSettled
         } = replacement
+        if (imageAdmission) imageRunSignal = abortController.signal
         const externalSignal = runExecutionContext.signal
         const abortFromExternalSignal = (): void => {
           if (!abortController.signal.aborted) abortController.abort(externalSignal?.reason)
@@ -7051,7 +7468,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         const shouldDeferUserTranscriptForModeCommit =
           initialInvokeCoordinatorRequest.source === "message-prefix"
         const goalTranscriptBoundary =
-          messageControlsEnabled && /^\/goal(?:\s|$)/i.test(trimmedInitialMessage)
+          goalControlsEnabled && /^\/goal(?:\s|$)/i.test(trimmedInitialMessage)
             ? goalManager.get(threadId)
             : null
         const shouldDeferUserTranscriptPersistence =
@@ -7205,7 +7622,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         const desktopCompletionCursor = captureStreamAssistantCursor(threadId)
         let turnStateShouldDispose = false
         let interruptedForkBoundary: PhysicalAgentRunSettlementOptions["interruptedForkBoundary"]
-        const runGoal = messageControlsEnabled ? goalManager.getActive(threadId) : null
+        const runGoal = goalControlsEnabled ? goalManager.getActive(threadId) : null
         runGoalId = runGoal?.goalId ?? null
         runGoalActiveWindowId = runGoal?.activeWindowId ?? null
         if (runGoal && userMessageId) {
@@ -7243,7 +7660,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         let harnessFeatureBinding: HarnessFeatureBindingContext | undefined
         let isWorkflowNotificationTrace = false
         try {
-          const bindingThread = getThread(threadId)
+          const bindingThread = getThreadCore(threadId)
           if (bindingThread?.metadata) {
             const bindingMetadata = JSON.parse(bindingThread.metadata) as Record<string, unknown>
             harnessFeatureBinding = await resolveHarnessFeatureBindingContext(bindingMetadata)
@@ -7251,6 +7668,12 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               isWorkflowNotificationInvoke &&
               (getAgentModeFromMetadata(bindingMetadata) === "workflow" ||
                 hasBotWorkflowCapability(bindingMetadata))
+            // Older ordinary threads have no binding metadata. Publish evidence of their
+            // mode without applying a workspace default retroactively.
+            if (!harnessFeatureBinding && !Object.hasOwn(bindingMetadata, "chatProject")) {
+              const mode = chatGenerationMode(threadId, bindingMetadata)
+              if (mode) saveChatBinding(getDb(), threadId, mode, null, true)
+            }
           }
         } catch {
           // Non-project threads or unparsable metadata: leave the trace untagged.
@@ -7359,6 +7782,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         const throwIfInvokeAborted = (): void => {
           if (
             abortController.signal.aborted ||
+            getSideThreadLifetimeSignal(threadId)?.aborted ||
             !isCurrentRunMessageQueueOwner(threadId, runToken)
           ) {
             throw createAbortError()
@@ -7367,7 +7791,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
 
         const pauseActiveGoalForRuntimeStop = (reason: string): void => {
           if (
-            !messageControlsEnabled ||
+            !goalControlsEnabled ||
             !isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
           ) return
           const activeGoal = goalManager.getActive(threadId)
@@ -7938,7 +8362,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
 
           // Fire SessionStart once per thread lifetime (not per turn). SessionEnd fires when the
           // thread is deleted (threads:delete) or the app is quitting.
-          await fireSessionStartOnce(
+          const sessionStart = fireSessionStartOnce(
             threadId,
             sessionWorkspacePath,
             onHookResult,
@@ -7947,8 +8371,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             turnState.turnId,
             harnessAgentContext.pluginOutputDir,
             harnessAgentContext.systemId,
-            getHarnessHookContext(harnessAgentContext)
+            getHarnessHookContext(harnessAgentContext),
+            abortController.signal
           )
+          await waitForAbort(sessionStart, abortController.signal)
           throwIfInvokeAborted()
           sendActiveHookNotice(window, channel, workspacePath)
 
@@ -7992,10 +8418,16 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           // marker message, not user input — they must NOT run explicit-skill
           // activation or the UserPromptSubmit hook, or a plugin could block /
           // rewrite / halt the result-report turn.
-          if (!isInternalNotificationTurn) {
+          let submittedImagePrompt: string | undefined
+          if (imageAdmission?.recovered) {
+            effectiveMessage = imageAdmission.recovered.preparedText!
+            routingMessage = effectiveMessage
+          } else if (!isInternalNotificationTurn) {
+            imageAdmission?.beginHook()
             const preparedPrompt = await prepareUserPromptForCurrentRun(message, modelInputMessage)
             throwIfInvokeAborted()
             if (!preparedPrompt.accepted) {
+              imageAdmission?.reject()
               if (preparedPrompt.blockedBy === "explicit_skill") {
                 // Distinct from a completion (Stop) hook halt: this input never
                 // reached the model, and IM tells the user so.
@@ -8041,6 +8473,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               return
             }
             effectiveMessage = preparedPrompt.content
+            if (imageAdmission || (runExecutionContext.source === "bot" && runExecutionContext.prepareBotChatImages &&
+              !runGoalId && !botSkillDispatch)) submittedImagePrompt = preparedPrompt.submissionContent
             if (onBotUserPromptPrepared) {
               const approvedRequest = runGoalId ? "" : preparedPrompt.submissionContent
               const approved = onBotUserPromptPrepared(
@@ -8433,6 +8867,64 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             }
           }
 
+          const { approveChatImages, bindBotChatImages } = await import("../chat-images")
+          let approvedImages: SubmittedChatImage[] = []
+          if (imageAdmission?.recovered) {
+            effectiveMessage = imageAdmission.recovered.preparedText!
+            approvedImages = imageAdmission.recovered.images
+          } else if (imageAdmission) {
+            approvedImages = await approveChatImages(threadId, message, submittedImagePrompt ?? "", request.chatImages, userMessageId)
+            if (approvedImages.some(ref => effectiveMessage.split(chatImageMarker(ref)).length !== 2))
+              throw new Error("获准的图片标记丢失或重复，请重新添加")
+          } else if (submittedImagePrompt !== undefined && runExecutionContext.prepareBotChatImages) {
+            approvedImages = await runExecutionContext.prepareBotChatImages(submittedImagePrompt, abortController.signal)
+            for (const ref of approvedImages) {
+              const marker = chatImageMarker(ref)
+              if (effectiveMessage.includes(marker)) throw new Error("图片标记不唯一，请重新添加")
+              effectiveMessage += "\n\n" + marker
+            }
+          }
+          const allowDesktopImages = runExecutionContext.source === "desktop" && metadata.botHostId !== "local" &&
+            !isManagedTransportWindow(window) && !isInternalNotificationTurn
+          const botResumeMessageId = runExecutionContext.source === "bot" && (resumeCheckpointId || continueBotTaskCheckpointId)
+            ? runExecutionContext.resumeBotChatImageMessageId : undefined
+          const botResumeReceipt = botResumeMessageId
+            ? (await import("../chat-images")).boundChatImageReceipt(threadId, botResumeMessageId) : undefined
+          const resumingBotImages = Boolean(botResumeMessageId &&
+            checkpointHasChatImages(durableRuntimeTail.checkpointTuple?.checkpoint, botResumeMessageId))
+          if (resumingBotImages) {
+            if (!botResumeReceipt?.images.length || botResumeReceipt.source !== "bot" ||
+                !runExecutionContext.validateBotChatImageAccess)
+              throw new Error("原 Bot 任务的图片授权不可用，请检查原任务")
+            runExecutionContext.validateBotChatImageAccess()
+          }
+          const hasHistoryImages = (allowDesktopImages && await durableTailRequiresImages(threadId, durableRuntimeTail)) ||
+            resumingBotImages
+          if (request.chatImages?.length && !approvedImages.length &&
+            !effectiveMessage.replace(/<attachment\b[^>]*media="image"[^>]*\/>/g, "").trim()) {
+            throw new Error("输入处理后没有可提交的内容")
+          }
+          const imageRouting = approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
+            taskSource: "chat", threadId, requiresImages: true, managedExecution,
+            continuation: resumingBotImages ? "resume" : undefined,
+            requestedModelId: modelId || parsedThreadMetadata.modelId,
+            routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
+          }) : undefined
+          throwIfInvokeAborted()
+          if (imageAdmission || (allowDesktopImages && hasHistoryImages)) runExecutionContext.validateChatDocument?.()
+          imageAdmission?.accept(effectiveMessage, approvedImages)
+          if (runExecutionContext.source === "bot" && approvedImages.length) {
+            if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
+            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages)
+            effectiveMessage = receipt.preparedText ?? effectiveMessage
+            approvedImages = receipt.images
+          }
+          // A request-specific receipt distinguishes an admitted prompt from a hook or lease rejection.
+          if (!isInternalNotificationTurn) {
+            acknowledgePrompt(workspacePath)
+            runExecutionContext.onBotChatImageAdmission?.()
+          }
+
           if (!isCoordinatorNotificationTurn && effectiveAgentMode === "coordinator") {
             safeSendToWindow(window, channel, {
               type: "custom",
@@ -8655,11 +9147,12 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           )
             .filter((part): part is string => typeof part === "string" && part.length > 0)
             .join("\n\n")
-          const preparedRouting = await resolveStandardTurnRouting({
+          const preparedRouting = imageRouting ?? await resolveStandardTurnRouting({
             taskSource: "chat",
             message: routingDecisionMessage || effectiveMessage,
             threadId,
             requestedModelId,
+            threadMetadata: runExecutionContext.source === "desktop" ? metadata : undefined,
             managedExecution,
             routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
           })
@@ -8743,7 +9236,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                   abortController.signal,
                   runGoal,
                   augmentedUserFields,
-                  "notification"
+                  "notification",
+                  { turn: turnState, initial: true }
                 )
             : effectiveMessage === message
               ? new HumanMessage({
@@ -8765,6 +9259,12 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                   }
                 })
 
+          if (approvedImages.length && userHumanMessage) {
+            userHumanMessage.additional_kwargs.cmb_chat_images = approvedImages
+            if (runExecutionContext.source === "bot")
+              userHumanMessage.additional_kwargs.cmb_chat_images_source = "bot"
+          }
+
           const notificationOccurrenceBoundary = isInternalNotificationTurn
             ? captureThreadMessageProviderOccurrenceBoundary(threadId)
             : undefined
@@ -8783,7 +9283,13 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           const coordinatorNotificationInput = coordinatorNotificationFields
             ? isCoordinatorNotificationTurn
               ? createPhysicalRunHiddenUserMessage(
-                  threadId, runToken, abortController.signal, runGoal, coordinatorNotificationFields, "notification"
+                  threadId,
+                  runToken,
+                  abortController.signal,
+                  runGoal,
+                  coordinatorNotificationFields,
+                  "notification",
+                  { turn: turnState, initial: true }
                 )
               : new HumanMessage(coordinatorNotificationFields)
             : undefined
@@ -8831,6 +9337,14 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             onStartHookSkipped: onHookSkippedFactory("SubagentStart"),
             onStopHookSkipped: onHookSkippedFactory("SubagentStop")
           })
+          if (
+            runExecutionContext.source === "desktop" &&
+            metadata.botHostId !== "local" &&
+            !isManagedTransportWindow(window) &&
+            !isInternalNotificationTurn
+          ) {
+            turnState.fileChangeTurnId = turnState.userMessageId ?? userMessageId
+          }
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
             runLease: {
@@ -8840,6 +9354,14 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
+              chatImageMessageScope: allowDesktopImages ? {
+                source: "desktop", messageId: approvedImages.length ? userMessageId : undefined
+              } :
+                runExecutionContext.source === "bot" && (approvedImages.length || resumingBotImages) ? {
+                  messageId: resumingBotImages ? botResumeMessageId : userMessageId,
+                  validateAccess: runExecutionContext.validateBotChatImageAccess
+                } : undefined,
+              validateChatDocument: allowDesktopImages ? runExecutionContext.validateChatDocument : undefined,
               outputStyle: getRequestedOutputStyle(metadata),
               currentRunMessageQueueOwnerToken: runToken,
               onPrimaryModelRequestState:
@@ -8900,10 +9422,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               retryHooks: buildModelRetryHooks(window, channel, () =>
                 isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
+              fileChangeTurnId: turnState.fileChangeTurnId,
               hookTurnId: turnState.turnId,
               onHookSkippedFactory,
               hookScope,
@@ -8987,18 +9509,16 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               throwIfInvokeAborted()
               // First attempt sends the message; subsequent attempts resume from checkpoint
               const input = isFirstAttempt && !resumeCheckpointId ? { messages: humanMessages } : null
+              imageAdmission?.start()
               stream = await agent.stream(input, streamConfig)
               throwIfInvokeAborted()
               usedModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = getStandardTurnFailoverAttempt(preparedRouting, candidateId, err)
+              if (!attempt) throw err
               lastInitializationError = err
-              failoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              failoverAttempts.push(attempt)
               console.warn(`[Agent][Failover] ${candidateId} failed: ${err}, trying next...`)
               // Keep isFirstAttempt=true: init-time errors (createAgentRuntime / agent.stream)
               // happen before any graph tick, so HumanMessage is NOT yet checkpointed.
@@ -9024,40 +9544,11 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           // Notify frontend if failover happened — update model display + context window
           const notifyFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (failoverAttempts.length > 0 && usedModelId !== effectiveModelId) {
-              const usedCfg = getModelConfigByRef(usedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: usedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${failoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: failoverAttempts,
-                  activeModelId: usedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: usedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${failoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                usedModelId!
-              )
-              // Update effectiveModelId for downstream trace/feedback
-              effectiveModelId = usedModelId
-            }
+            if (!usedModelId || usedModelId === effectiveModelId || failoverAttempts.length === 0) return
+            invokeRoutingResult = publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "invoke"), usedModelId, failoverAttempts
+            )
+            effectiveModelId = usedModelId
           }
           notifyFailover()
 
@@ -9589,19 +10080,14 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             label: string
           ): Promise<boolean> => {
             if (isHookHaltError(error) || error instanceof StreamTranscriptRollbackError) throw error
-            if (!isRetryableApiError(error) || remainingCandidates.length === 0) {
-              return false
-            }
+            if (remainingCandidates.length === 0) return false
+            const attempt = getStandardTurnFailoverAttempt(preparedRouting, usedModelId, error)
+            if (!attempt) return false
             if (abortController.signal.aborted) throw error
 
-            const failedModelId = usedModelId ?? "unknown"
-            failoverAttempts.push({
-              modelId: failedModelId,
-              error: String(error),
-              timestamp: Date.now()
-            })
+            failoverAttempts.push(attempt)
             console.warn(
-              `[Agent][Failover] ${label} ${failedModelId} failed: ${error}, trying next...`
+              `[Agent][Failover] ${label} ${attempt.modelId} failed: ${error}, trying next...`
             )
 
             if (!abortController.signal.aborted) {
@@ -9619,7 +10105,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           }
 
           const getCurrentGoalForContinuation = (expectedGoal: ThreadGoal): ThreadGoal | null => {
-            if (!messageControlsEnabled) return null
+            if (!goalControlsEnabled) return null
             const latestGoal = goalManager.getActive(threadId)
             if (
               !latestGoal ||
@@ -9705,19 +10191,14 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || remainingCandidates.length === 0) {
-                throw error
-              }
+              if (remainingCandidates.length === 0) throw error
+              const attempt = getStandardTurnFailoverAttempt(preparedRouting, usedModelId, error)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              const failedModelId = usedModelId ?? "unknown"
-              failoverAttempts.push({
-                modelId: failedModelId,
-                error: String(error),
-                timestamp: Date.now()
-              })
+              failoverAttempts.push(attempt)
               console.warn(
-                `[Agent][Failover] Mid-stream ${failedModelId} failed: ${error}, trying next...`
+                `[Agent][Failover] Mid-stream ${attempt.modelId} failed: ${error}, trying next...`
               )
 
               if (!abortController.signal.aborted) {
@@ -9773,7 +10254,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                     abortController.signal,
                     runGoal,
                     { content: revisionPrompt },
-                    isCoordinatorNotificationTurn ? "notification" : "goal"
+                    isCoordinatorNotificationTurn ? "notification" : "goal",
+                    { turn: turnState }
                   )
                   const revisionStream = await agent.stream(
                     { messages: [revisionInput] },
@@ -9823,7 +10305,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                 break
               }
 
-              const activeGoal = messageControlsEnabled ? goalManager.getActive(threadId) : null
+              const activeGoal = goalControlsEnabled ? goalManager.getActive(threadId) : null
               if (
                 !activeGoal ||
                 !isGoalBoundaryStillCurrent(
@@ -10245,6 +10727,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               workflowNotificationTerminalEligibleForManaged = true
             }
             if (invokeFinalOutcome === "success") {
+              markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
                 threadId,
                 workspacePath,
@@ -10285,6 +10768,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               )
             }
             turnStateShouldDispose = true
+            if (imageAdmission && invokeFinalOutcome === "success") {
+              imageAwaitingContinuation = await graphStillHasImageWork(threadId, () => agent!.getState(streamConfig))
+            }
             if (!autoModeTerminal) {
               if (invokeFinalOutcome === "success") {
                 markAutoModeTerminal("success", "normal")
@@ -10487,13 +10973,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                         apiKey: config.apiKey,
                         ...getModelClientOptions(config, { sessionId: threadId }),
                         maxTokens: config.maxOutputTokens,
-                        ...samplingFields(config.model, {
-                          temperature: config.temperature,
-                          topP: config.topP
-                        }),
-                        modelKwargs: {
-                          ...topKModelKwargs(config.model, config.topK)
-                        }
+                        ...samplingFields(config),
+                        modelKwargs: topKModelKwargs(config.topK)
                       })
                     }
 
@@ -10751,10 +11232,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             pauseActiveGoalForRuntimeStop(`Agent run failed: ${errMsg}`)
             console.error("[Agent] Error:", error)
             if (!stopHookFired) {
-              const stopFailureErrorCode = extractErrorDetail(
-                error,
-                lastFetchErrorByChannel.get(channel)
-              ).code
+              const stopFailureErrorCode = extractErrorDetail(error).code
               const stopFailureContext: HookContext = {
                 workspacePath: sessionWorkspacePath,
                 sessionId: threadId,
@@ -11025,6 +11503,11 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         pendingPhysicalStreamRunSetupGuard = undefined
       }
     }).finally(() => {
+      try {
+        if (imageWasStopped()) imageAdmission?.finish("cancelled")
+      } finally {
+        imageAdmission?.release()
+      }
       // Nothing classified this run: an early return, or a throw before the
       // main body ever started. Reporting `unknown` lets a managed caller tell
       // "ended without a reply" from "never reported".
@@ -11034,19 +11517,24 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
 
   // Transport adapter for renderer-originated agent invocations.
   ipcMain.on("agent:invoke", (event, request: AgentInvokeParams) => {
-    const window = BrowserWindow.fromWebContents(event.sender)
+    const window = chatWindowForSender(event, getChatWindow)
     if (!window) {
       console.error("[Agent] No window found")
       return
     }
 
-    void startAgentRun(request, createBrowserWindowAgentRunDelivery(window))
+    const validateChatDocument = () => { assertChatAttachmentWindow(event, getChatWindow) }
+    const imageInvoke = request.chatImages?.length ? trackDesktopImageInvoke(request.threadId) : undefined
+    void startAgentRun(request, createBrowserWindowAgentRunDelivery(window), {
+      source: "desktop", validateChatDocument, signal: imageInvoke?.signal
+    })
       .then((handle) => {
-        void handle.completion.catch((error) => {
+        void handle.completion.finally(imageInvoke?.release).catch((error) => {
           console.error(`[Agent] Run completion failed for thread ${handle.threadId}:`, error)
         })
       })
       .catch((error) => {
+        imageInvoke?.release()
         console.error(`[Agent] Failed to start run for thread ${request.threadId}:`, error)
       })
   })
@@ -11064,18 +11552,15 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         agentMode: requestedAgentMode
       }: AgentResumeParams
     ) => {
+      const window = chatWindowForSender(event, getChatWindow)
+      if (!window) return
       const channel = resolveAgentStreamRequestChannel(`agent:stream:${threadId}`, streamRequestId)
-      lastFetchErrorByChannel.delete(channel)
+      retryCandidateByChannel.delete(channel)
       lastFailoverByChannel.delete(channel)
-      const window = BrowserWindow.fromWebContents(event.sender)
-
       console.log("[Agent] Received resume request:", { threadId, command, modelId })
 
-      if (!window) {
-        console.error("[Agent] No window found for resume")
-        return
-      }
       if (rejectAgentStartDuringShutdown(window, channel)) return
+      if (rejectClosedSideThread(threadId, window, channel)) return
       if (rejectDesktopRunForRemoteReadOnlyThread(threadId, window, channel)) return
       if (rejectDesktopRunForForeignOwner(threadId, window, channel)) return
 
@@ -11285,7 +11770,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         const nextResumeRunToken = uuid()
         const resumeReplacement = await withThreadRunMutationLock(threadId, () =>
           withActiveRunReplacementLock(threadId, async () => {
-            if (rejectAgentStartDuringShutdown(window, channel)) {
+            if (rejectAgentStartDuringShutdown(window, channel) || rejectClosedSideThread(threadId, window, channel)) {
               return { startRejectedDuringShutdown: true as const }
             }
             const latestThread = getThreadCore(threadId)
@@ -11321,7 +11806,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               existingController.abort()
               await waitForReplacedRunToSettle(threadId)
             }
-            if (rejectAgentStartDuringShutdown(window, channel)) {
+            if (rejectAgentStartDuringShutdown(window, channel) || rejectClosedSideThread(threadId, window, channel)) {
               clearCurrentRunMessageQueue(threadId, nextResumeRunToken)
               revokeSandboxAclsForRun(threadId)
               discardAgentAutoCommitTracking(threadId)
@@ -11426,7 +11911,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             threadId,
             metadata,
             () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
-            { continuationTurnId: turnState.turnId }
+            { continuationTurnId: turnState.turnId, resumedTurn: turnState }
           )
         )
         if (forkBoundarySetup.status === "abandoned") return
@@ -11743,6 +12228,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           onHookSkippedFactory
         })
 
+        let resumeImageMessageId: string | undefined
+        let resumeImagePending: boolean | undefined = false
+        let releaseResumeImage: (() => void) | undefined
         let resumeErrorModelId: string | undefined
         let resumeAutoModeTerminal: AutoModeTerminal | undefined
         const resumeWorkflowLaunchedRunIds = new Set<string>()
@@ -11754,11 +12242,27 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         pendingPhysicalStreamRunSetupGuard = undefined
         try {
           const requestedModelIdResume = modelId || (metadata.model as string | undefined)
+          const resumeRow = getThreadCore(threadId)
+          const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
+            userInputProjections: resumeRow ? botHistoryInputProjection(threadId, resumeRow) : undefined
+          })
+          const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
+          const exactResumeImageId = imageOriginId &&
+            checkpointDesktopImageMessageIds(resumeDurableRuntimeTail.checkpointTuple?.checkpoint).includes(imageOriginId)
+            ? imageOriginId : undefined
+          if (metadata.botHostId !== "local" && imageOriginId &&
+              getCheckpointUserMessageIndex(resumeDurableRuntimeTail.checkpointTuple?.checkpoint, imageOriginId) >= 0) {
+            const { trackContinuedChatImageSubmission } = await import("../chat-images")
+            releaseResumeImage = trackContinuedChatImageSubmission(threadId, imageOriginId)
+            if (releaseResumeImage) resumeImageMessageId = imageOriginId
+          }
           const preparedResumeRouting = await resolveStandardTurnRouting({
+            requiresImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, resumeDurableRuntimeTail),
             taskSource: "chat",
             threadId,
             continuation: "resume",
             requestedModelId: requestedModelIdResume,
+            threadMetadata: metadata,
             routingMode: getGlobalRoutingMode()
           })
           throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
@@ -11782,10 +12286,6 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           const decisions = Array.from({ length: pendingCount }, () => ({ type: decisionType }))
           const resumeValue = { decisions }
           flushPendingStreamTranscriptMessages(threadId, runToken)
-          const resumeRow = getThreadCore(threadId)
-          const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
-            userInputProjections: resumeRow ? botHistoryInputProjection(threadId, resumeRow) : undefined
-          })
           throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
           if (resumeDurableRuntimeTail.persistedMessages.length > 0) {
             throw new Error(
@@ -11811,11 +12311,22 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             onStartHookSkipped: onHookSkippedFactory("SubagentStart"),
             onStopHookSkipped: onHookSkippedFactory("SubagentStop")
           })
+          const fileOwner = await awaitResumeSetup(() =>
+            restoreFileChangeTurnId(
+              threadId, turnState, metadata, resumeDurableRuntimeTail.checkpointTuple, forkBoundarySetup.value
+            )
+          )
+          if (fileOwner.status === "abandoned") return
+          turnState.fileChangeTurnId = fileOwner.value
           const resumeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
+              chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
+                source: "desktop", messageId: exactResumeImageId
+              },
+              validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,
               currentRunMessageQueueOwnerToken: runToken,
               onTurnCompletionRecovery: (input, writeToStream) => {
@@ -11834,10 +12345,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               retryHooks: buildModelRetryHooks(window, channel, () =>
                 isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
+              fileChangeTurnId: turnState.fileChangeTurnId,
               hookTurnId: turnState.turnId,
               onHookSkippedFactory,
               hookScope,
@@ -11873,13 +12384,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               resumeErrorModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = getStandardTurnFailoverAttempt(preparedResumeRouting, candidateId, err)
+              if (!attempt) throw err
               lastInitializationError = err
-              resumeFailoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              resumeFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Resume] ${candidateId} failed: ${err}, trying next...`
               )
@@ -11907,38 +12415,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           // Notify frontend + persist routing state if failover happened
           const notifyResumeFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (resumeFailoverAttempts.length > 0 && resumeUsedModelId !== effectiveResumeModelId) {
-              const usedCfg = getModelConfigByRef(resumeUsedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: resumeUsedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${resumeFailoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: resumeFailoverAttempts,
-                  activeModelId: resumeUsedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: resumeUsedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${resumeFailoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                resumeUsedModelId!
-              )
-            }
+            if (!resumeUsedModelId || resumeUsedModelId === effectiveResumeModelId || resumeFailoverAttempts.length === 0) return
+            publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "resume"), resumeUsedModelId, resumeFailoverAttempts
+            )
           }
           notifyResumeFailover()
 
@@ -12060,14 +12540,12 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || resumeRemainingCandidates.length === 0) throw error
+              if (resumeRemainingCandidates.length === 0) throw error
+              const attempt = getStandardTurnFailoverAttempt(preparedResumeRouting, resumeUsedModelId, error)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              resumeFailoverAttempts.push({
-                modelId: resumeUsedModelId ?? "unknown",
-                error: String(error),
-                timestamp: Date.now()
-              })
+              resumeFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Resume] Mid-stream ${resumeUsedModelId} failed: ${error}, trying next...`
               )
@@ -12113,7 +12591,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                   abortController.signal,
                   boundaryGoal,
                   { content: revisionPrompt },
-                  boundary?.notification ? "notification" : "goal"
+                  boundary?.notification ? "notification" : "goal",
+                  { turn: turnState }
                 )
                 const revisionStream = await resumeAgentRuntime.stream(
                   { messages: [revisionInput] },
@@ -12176,6 +12655,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             const completionFailure = readTurnCompletionFailure(threadId, runToken)
             if (completionFailure) sendHookNotice(completionFailure)
             if (!completionFailure) {
+              markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
                 threadId,
                 workspacePath,
@@ -12206,6 +12686,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             )
             throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
             turnStateShouldDispose = true
+            if (resumeImageMessageId && !completionFailure) {
+              resumeImagePending = await graphStillHasImageWork(threadId, () => resumeAgentRuntime!.getState(resumeStreamConfig))
+            }
             resumeAutoModeTerminal = completionFailure
               ? createAutoModeTerminal("error", "unknown", completionFailure)
               : createAutoModeTerminal("success", "normal")
@@ -12329,6 +12812,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           // 门禁状态按 threadId::runToken 挂在进程级 Map 上；每个物理运行的每条
           // 退出路径都必须清理，否则 Map 只增不减（三个入口都会产生状态）。
           clearTurnCompletionGateState(threadId, runToken)
+          await finishContinuedImageRun(threadId, resumeImageMessageId, resumeAutoModeTerminal,
+            resumeImagePending, runToken, abortController, releaseResumeImage)
           await settlePhysicalAgentRun({
             kind: "resume",
             threadId,
@@ -12412,20 +12897,18 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
   // longer interrupted via HITL middleware. This handler remains for backward
   // compatibility and non-execute tool interrupts.
   ipcMain.on("agent:interrupt", async (event, params: AgentInterruptParams) => {
+    const window = chatWindowForSender(event, getChatWindow)
+    if (!window) return
     const { threadId, streamRequestId, decision } = params
     const channel = resolveAgentStreamRequestChannel(`agent:stream:${threadId}`, streamRequestId)
-    lastFetchErrorByChannel.delete(channel)
+    retryCandidateByChannel.delete(channel)
     lastFailoverByChannel.delete(channel)
-    const window = BrowserWindow.fromWebContents(event.sender)
     const boundaryGoal = goalManager.getActive(threadId)
     const boundaryGoalId = boundaryGoal?.goalId ?? null
     const boundaryGoalActiveWindowId = boundaryGoal?.activeWindowId ?? null
 
-    if (!window) {
-      console.error("[Agent] No window found for interrupt response")
-      return
-    }
     if (rejectAgentStartDuringShutdown(window, channel)) return
+    if (rejectClosedSideThread(threadId, window, channel)) return
     if (rejectDesktopRunForRemoteReadOnlyThread(threadId, window, channel)) return
     if (rejectDesktopRunForForeignOwner(threadId, window, channel)) return
     if (
@@ -12484,7 +12967,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       const nextInterruptRunToken = uuid()
       const interruptReplacement = await withThreadRunMutationLock(threadId, () =>
         withActiveRunReplacementLock(threadId, async () => {
-          if (rejectAgentStartDuringShutdown(window, channel)) {
+          if (rejectAgentStartDuringShutdown(window, channel) || rejectClosedSideThread(threadId, window, channel)) {
             return { startRejectedDuringShutdown: true as const }
           }
           // Interrupt responses continue the same logical turn but use a new
@@ -12509,7 +12992,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             existingController.abort()
             await waitForReplacedRunToSettle(threadId)
           }
-          if (rejectAgentStartDuringShutdown(window, channel)) {
+          if (rejectAgentStartDuringShutdown(window, channel) || rejectClosedSideThread(threadId, window, channel)) {
             clearCurrentRunMessageQueue(threadId, nextInterruptRunToken)
             revokeSandboxAclsForRun(threadId)
             discardAgentAutoCommitTracking(threadId)
@@ -12604,7 +13087,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           threadId,
           metadata,
           () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
-          { continuationTurnId: turnState.turnId }
+          {
+            continuationTurnId: turnState.turnId,
+            resumedTurn: decision.type === "approve" ? turnState : undefined
+          }
         )
       )
       if (forkBoundarySetup.status === "abandoned") return
@@ -12920,6 +13406,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         onHookSkippedFactory
       })
 
+      let interruptImageMessageId: string | undefined
+      let interruptImagePending: boolean | undefined = false
+      let releaseInterruptImage: (() => void) | undefined
       let interruptErrorModelId: string | undefined
       let interruptAutoModeTerminal: AutoModeTerminal | undefined
       const interruptWorkflowLaunchedRunIds = new Set<string>()
@@ -12930,11 +13419,24 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       physicalStreamRunSetupGuard.handoff()
       pendingPhysicalStreamRunSetupGuard = undefined
       try {
+        const interruptTail = await getDurableRuntimeTail(threadId)
+        const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
+        const exactInterruptImageId = imageOriginId &&
+          checkpointDesktopImageMessageIds(interruptTail.checkpointTuple?.checkpoint).includes(imageOriginId)
+          ? imageOriginId : undefined
+        if (metadata.botHostId !== "local" && imageOriginId &&
+            getCheckpointUserMessageIndex(interruptTail.checkpointTuple?.checkpoint, imageOriginId) >= 0) {
+          const { trackContinuedChatImageSubmission } = await import("../chat-images")
+          releaseInterruptImage = trackContinuedChatImageSubmission(threadId, imageOriginId)
+          if (releaseInterruptImage) interruptImageMessageId = imageOriginId
+        }
         const preparedInterruptRouting = await resolveStandardTurnRouting({
+          requiresImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, interruptTail),
           taskSource: "chat",
           threadId,
           continuation: "interrupt",
           requestedModelId: modelId ?? undefined,
+          threadMetadata: metadata,
           routingMode: getGlobalRoutingMode()
         })
         throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
@@ -12967,11 +13469,22 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             onStartHookSkipped: onHookSkippedFactory("SubagentStart"),
             onStopHookSkipped: onHookSkippedFactory("SubagentStop")
           })
+          const fileOwner = await awaitInterruptSetup(() =>
+            restoreFileChangeTurnId(
+              threadId, turnState, metadata, interruptTail.checkpointTuple, forkBoundarySetup.value
+            )
+          )
+          if (fileOwner.status === "abandoned") return
+          turnState.fileChangeTurnId = fileOwner.value
           const interruptRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: interruptSubagentLifecycle.callbacks,
+              chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
+                source: "desktop", messageId: exactInterruptImageId
+              },
+            validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,
               outputStyle: getRequestedOutputStyle(metadata),
               currentRunMessageQueueOwnerToken: runToken,
@@ -12991,10 +13504,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               retryHooks: buildModelRetryHooks(window, channel, () =>
                 isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
+              fileChangeTurnId: turnState.fileChangeTurnId,
               hookTurnId: turnState.turnId,
               onHookSkippedFactory,
               hookScope,
@@ -13027,13 +13540,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               interruptErrorModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = getStandardTurnFailoverAttempt(preparedInterruptRouting, candidateId, err)
+              if (!attempt) throw err
               lastInitializationError = err
-              intFailoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              intFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Interrupt] ${candidateId} failed: ${err}, trying next...`
               )
@@ -13059,38 +13569,10 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           // Notify frontend + persist routing state if failover happened
           const notifyIntFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (intFailoverAttempts.length > 0 && intUsedModelId !== effectiveInterruptModelId) {
-              const usedCfg = getModelConfigByRef(intUsedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: intUsedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${intFailoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: intFailoverAttempts,
-                  activeModelId: intUsedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: intUsedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${intFailoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                intUsedModelId!
-              )
-            }
+            if (!intUsedModelId || intUsedModelId === effectiveInterruptModelId || intFailoverAttempts.length === 0) return
+            publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "interrupt"), intUsedModelId, intFailoverAttempts
+            )
           }
           notifyIntFailover()
 
@@ -13206,14 +13688,12 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || intRemainingCandidates.length === 0) throw error
+              if (intRemainingCandidates.length === 0) throw error
+              const attempt = getStandardTurnFailoverAttempt(preparedInterruptRouting, intUsedModelId, error)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              intFailoverAttempts.push({
-                modelId: intUsedModelId ?? "unknown",
-                error: String(error),
-                timestamp: Date.now()
-              })
+              intFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Interrupt] Mid-stream ${intUsedModelId} failed: ${error}, trying next...`
               )
@@ -13256,7 +13736,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
                   abortController.signal,
                   boundaryGoal,
                   { content: revisionPrompt },
-                  boundary?.notification ? "notification" : "goal"
+                  boundary?.notification ? "notification" : "goal",
+                  { turn: turnState }
                 )
                 const revisionStream = await intAgentRuntime.stream(
                   { messages: [revisionInput] },
@@ -13319,6 +13800,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             const completionFailure = readTurnCompletionFailure(threadId, runToken)
             if (completionFailure) sendHookNotice(completionFailure)
             if (!completionFailure) {
+              markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
                 threadId,
                 workspacePath,
@@ -13349,6 +13831,9 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
             )
             throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
             turnStateShouldDispose = true
+            if (interruptImageMessageId && !completionFailure) {
+              interruptImagePending = await graphStillHasImageWork(threadId, () => intAgentRuntime!.getState(interruptStreamConfig))
+            }
             interruptAutoModeTerminal = completionFailure
               ? createAutoModeTerminal("error", "unknown", completionFailure)
               : createAutoModeTerminal("success", "normal")
@@ -13486,6 +13971,8 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
       } finally {
         // 同 resume：门禁状态必须随物理运行一起释放。
         clearTurnCompletionGateState(threadId, runToken)
+        await finishContinuedImageRun(threadId, interruptImageMessageId, interruptAutoModeTerminal,
+          interruptImagePending, runToken, abortController, releaseInterruptImage)
         await settlePhysicalAgentRun({
           kind: "interrupt",
           threadId,
@@ -13566,7 +14053,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
   // Handle cancellation
   ipcMain.handle(
     "agent:cancel",
-    async (event, { threadId, cancelWorkers = false }: AgentCancelParams) => {
+    async (event, { threadId, cancelWorkers = false, reportForeground = false }: AgentCancelParams) => {
       return withThreadRunMutationLock(threadId, async () => {
         const lease = getLocalThreadRunLease(threadId)
         if (lease && lease.owner !== "desktop") {
@@ -13627,6 +14114,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
               )
             })
         }
+        const pendingImageInvokes = cancelWorkers ? [] : [...(desktopImageInvokes.get(threadId) ?? [])]
         const detachedShellCancelled =
           !cancelWorkers && !controller && LocalSandbox.cancelDetachedBackgroundTasks(threadId)
         if (controller && !cancelWorkers) {
@@ -13635,7 +14123,7 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
           // entrypoint with cancelWorkers=true and must not abort the foreground turn.
           LocalSandbox.cancelBackgroundTasks(threadId, { threadRunOwner: "desktop" })
           if (activeRunToken) flushPendingStreamTranscriptMessages(threadId, activeRunToken)
-          controller.abort()
+          stopDesktopRun(controller)
           // Keep activeRuns populated until the run's finally block resolves activeRunSettled.
           // A user can cancel and immediately send another message; the next invoke must wait
           // for checkpoint/sandbox cleanup before opening a replacement stream.
@@ -13643,10 +14131,13 @@ export function registerAgentHandlers(ipcMain: IpcMain): void {
         } else if (!detachedShellCancelled && !controller && !cancelWorkers) {
           console.warn(`[Agent] cancel: no active run found for thread ${threadId}`)
         }
-        const cancelled = Boolean(controller && !cancelWorkers) || detachedShellCancelled
+        for (const pending of pendingImageInvokes) stopDesktopRun(pending)
+        const cancelled = Boolean(controller && !cancelWorkers) || detachedShellCancelled || pendingImageInvokes.length > 0
         if (cancelled) handleAutoModeAgentCancelled(threadId)
         else if (workers.length > 0) handleAutoModeAgentCancelled(threadId, "background")
-        return cancelled
+        if (reportForeground !== true) return cancelled
+        const foregroundCancelled = Boolean(controller && !cancelWorkers && !completedForegroundRuns.has(controller))
+        return { cancelled, foregroundCancelled }
       })
     }
   )

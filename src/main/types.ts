@@ -33,6 +33,7 @@ export type ThreadStatus = "idle" | "busy" | "interrupted" | "error"
 export interface AgentInvokeParams {
   /** Original human input, before transport decorations and hook rewrites. */
   rawUserInput?: string
+  chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
   threadId: string
   streamRequestId?: string
   message: string
@@ -68,6 +69,7 @@ export interface AgentInterruptParams {
 export interface AgentCancelParams {
   threadId: string
   cancelWorkers?: boolean
+  reportForeground?: boolean
 }
 
 // Thread IPC
@@ -147,6 +149,7 @@ export interface Provider {
 
 // Model configuration
 export interface ModelConfig {
+  inputModalities?: ("text" | "image")[]
   id: string
   name: string
   provider: ProviderId
@@ -225,11 +228,21 @@ export type StreamEvent =
 
 export interface Message {
   id: string
+  /** A sent-image receipt exists; only the scoped preview IPC may read its pixels. */
+  hasChatImages?: true
   /** Added only to desktop history responses; storage and model inputs ignore it. */
   botHistoryInputOrigin?: import("../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../shared/bots/file-delivery").BotHistoryDeliveryScope
   /** Durable transcript order. Present on messages read from thread_messages pages. */
   ordinal?: number
+  /** An exact physical tool result persisted before this read window. */
+  historical_tool_replay_id?: string
+  /** An exact raw checkpoint replay verified against its original legacy import. */
+  legacy_checkpoint_replay_of?: string
+  /** Last bound result of the verified canonical exchange in the saved transcript. */
+  legacy_checkpoint_replay_end?: string
+  /** Proven outcomes for a replay target, including results outside the history window. */
+  legacy_checkpoint_tool_outcomes?: readonly import("../shared/tool-result-ownership").VerifiedToolOutcome[]
   provider_source_id?: string
   provider_occurrence?: number
   role: "user" | "assistant" | "system" | "tool"
@@ -364,9 +377,10 @@ export interface ThreadDeleteOptions {
   groupGuard?: ThreadGroupDeleteGuard
 }
 
-/** The ordinary delete path returns no value. Work draft cleanup requires its exact committed owner. */
 export type ThreadDeleteResult = void | {
-  deletedWork: NonNullable<import("../shared/bots/conversation").BotConversationDeletionOutcome["deletedWork"]>
+  deletedWork?: NonNullable<import("../shared/bots/conversation").BotConversationDeletionOutcome["deletedWork"]>
+  deletedSideThreadIds?: string[]
+  deletionError?: string
 }
 
 export interface ThreadMessagesPage {
@@ -857,7 +871,12 @@ export interface PluginMetadata {
    */
   origin?: "market" | "local"
   /** Market identity may differ from the name inside the uploaded ZIP manifest. */
-  marketplace?: { name: string; id?: string }
+  marketplace?: {
+    name: string
+    id?: string
+    developerName?: string
+    developerSapId?: string
+  }
   /** Main-verified source permission at the time of market installation. */
   sourceAccess?: "owner" | "whitelist"
   createdAt: string
@@ -990,6 +1009,8 @@ export interface PluginDetail {
   hookCount: number
   hooks: PluginHookMetadata[]
   manifest: PluginManifest | null
+  inspectionError?: string
+  inspectionWarnings?: string[]
 }
 
 // LSP types
@@ -1147,6 +1168,9 @@ export interface ApprovalRequest extends HITLRequest {
   suggestedCommitFileBasePath?: string
   /** For git_commit/git_push: preferred Git operation target (normally the repository root). */
   suggestedGitWorktreePath?: string
+  /** Literal argv resolved by the orchestrator for this pending push. */
+  gitPushArgs?: string[]
+  commitBindingVersion?: string
   /** For git_commit: concrete repository targets when the command cwd contains multiple repos. */
   suggestedGitRepositories?: Array<{
     path: string

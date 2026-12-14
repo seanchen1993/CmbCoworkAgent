@@ -5,7 +5,7 @@
  * consume multiple steps. Keep it centralized so every Cmb agent runtime uses
  * the same product-level budget.
  */
-export const AGENT_GRAPH_RECURSION_LIMIT_DEFAULT = 2_000
+export const AGENT_GRAPH_RECURSION_LIMIT_DEFAULT = 4_000
 export const AGENT_GRAPH_RECURSION_LIMIT_MIN = 25
 export const AGENT_GRAPH_RECURSION_LIMIT_MAX = 100_000
 

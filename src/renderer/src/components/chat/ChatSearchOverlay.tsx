@@ -68,9 +68,18 @@ export type SearchDurableMessages = (
 
 export type RevealDurableMessage = (
   match: DurableChatSearchMatch
-) => Promise<void> | void
+) => Promise<string | void> | string | void
+
+export interface ChatSearchReadingHit {
+  location: ChatSearchLocation
+  query: string
+  range: Range
+}
 
 interface ChatSearchOverlayProps {
+  compactSearch?: boolean
+  readingHitRef?: RefObject<ChatSearchReadingHit | null>
+  sideConversation?: boolean
   externalNavigation?: DurableSearchNavigation
   onExternalNavigationFinished?: (id: number, outcome: boolean | "cancelled") => void
   searchLocalCorpus?: (corpus: ChatSearchCorpus, query: string) => Promise<ChatSearchMatch[]>
@@ -85,6 +94,8 @@ interface ChatSearchOverlayProps {
   getSearchCorpus: (signal?: AbortSignal) => ChatSearchCorpus | Promise<ChatSearchCorpus>
   /** Ensures a virtualized message row is mounted before highlighting it. */
   onRevealMessage: (messageId: string) => void
+  /** Durable navigation validates the original ID before revealing its visible row. */
+  resolveDisplayMessageId?: (messageId: string) => string
   /** Searches durable pages beyond the currently loaded renderer window. */
   searchDurableMessages?: SearchDurableMessages
   /** Loads an unloaded durable result before the overlay asks to paint it. */
@@ -99,25 +110,43 @@ interface ChatSearchOverlayProps {
 export function useChatSearchShortcut(
   chatRoot: RefObject<HTMLElement | null>,
   canOpen: () => boolean,
-  setOpen: (open: boolean) => void
+  setOpen: (open: boolean) => void,
+  focusRequired = false
 ): void {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.shiftKey || event.altKey || event.isComposing) return
+      if (event.defaultPrevented || event.shiftKey || event.altKey || event.isComposing) return
       if (!((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f")) return
       const root = chatRoot.current
       if (!root || root.offsetParent === null || !canOpen()) return
+      const path = event.composedPath()
+      // Radix renders popovers outside their chat. Its trigger keeps the content ID in aria-controls.
+      const popover = path.find(node => node instanceof HTMLElement && node.dataset.slot === "popover-content")
+      const targetChat = path.find(node => node instanceof HTMLElement && node.hasAttribute("data-chat-thread-id")) ??
+        (popover instanceof HTMLElement && popover.id
+          ? document.querySelector(`[aria-controls="${CSS.escape(popover.id)}"]`)?.closest("[data-chat-thread-id]")
+          : null)
+      const targetSidePane = path.find(node =>
+        node instanceof HTMLElement && node.hasAttribute("data-btw-pane"))
+      if (targetChat) {
+        if (targetChat !== root) return
+      } else if (targetSidePane instanceof HTMLElement) {
+        if (!focusRequired || !targetSidePane.contains(root)) return
+      } else if (focusRequired || path.some(node =>
+        node instanceof HTMLElement && node.hasAttribute("data-btw-tab-owner"))) return
       event.preventDefault()
       if (!hasOpenModalDialog()) setOpen(true)
     }
     // Capture the shortcut even when clicking the transcript moved focus to <body>.
     window.addEventListener("keydown", handleKeyDown, true)
     return () => window.removeEventListener("keydown", handleKeyDown, true)
-  }, [canOpen, chatRoot, setOpen])
+  }, [canOpen, chatRoot, focusRequired, setOpen])
 }
 
 const HIGHLIGHT_NAME = "chat-search"
 const ACTIVE_HIGHLIGHT_NAME = "chat-search-active"
+const SIDE_HIGHLIGHT_NAME = "side-chat-search"
+const SIDE_ACTIVE_HIGHLIGHT_NAME = "side-chat-search-active"
 const STYLE_ELEMENT_ID = "chat-search-highlight-style"
 const SEARCH_THROTTLE_MS = 120
 const SEARCH_THROTTLE_MAX_WAIT_MS = 480
@@ -230,7 +259,7 @@ export function scrollChatSearchRangeIntoView(viewport: HTMLElement, range: Rang
   })
 }
 
-function isChatSearchRangeVisible(viewport: HTMLElement, range: Range): boolean {
+export function isChatSearchRangeVisible(viewport: HTMLElement, range: Range): boolean {
   const viewportBox = viewport.getBoundingClientRect()
   let left = viewportBox.left + viewport.clientLeft
   let right = left + viewport.clientWidth
@@ -541,23 +570,22 @@ function ensureHighlightStyle(): void {
   const style = document.createElement("style")
   style.id = STYLE_ELEMENT_ID
   style.textContent = `
-    ::highlight(${HIGHLIGHT_NAME}) {
+    ::highlight(${HIGHLIGHT_NAME}), ::highlight(${SIDE_HIGHLIGHT_NAME}) {
       background-color: rgba(250, 204, 21, 0.45);
       color: inherit;
     }
-    ::highlight(${ACTIVE_HIGHLIGHT_NAME}) {
+    ::highlight(${ACTIVE_HIGHLIGHT_NAME}), ::highlight(${SIDE_ACTIVE_HIGHLIGHT_NAME}) {
       background-color: #f97316;
       color: #ffffff;
     }
+    .compact-entry [data-chat-search-context-hit],
+    .compact-entry ::highlight(${ACTIVE_HIGHLIGHT_NAME}),
+    .compact-entry ::highlight(${SIDE_ACTIVE_HIGHLIGHT_NAME}) {
+      background-color: var(--compact-subtle);
+      color: var(--background);
+    }
   `
   document.head.appendChild(style)
-}
-
-function clearHighlights(): void {
-  const registry = getHighlightRegistry()
-  if (!registry) return
-  registry.delete(HIGHLIGHT_NAME)
-  registry.delete(ACTIVE_HIGHLIGHT_NAME)
 }
 
 /** Keep the DOM Range corpus identical to the text projection used by the data index. */
@@ -597,12 +625,16 @@ export function formatChatSearchStatus(
 }
 
 export function ChatSearchOverlay({
+  compactSearch = false,
+  readingHitRef,
+  sideConversation,
   externalNavigation,
   onExternalNavigationFinished,
   searchLocalCorpus,
   onRevealSearchContext,
   onCancelLocalSearch,
   validateSearchLocation,
+  resolveDisplayMessageId,
   open,
   onClose,
   getViewport,
@@ -614,6 +646,14 @@ export function ChatSearchOverlay({
   onCancelDurableReveal,
   recomputeKey
 }: ChatSearchOverlayProps): React.JSX.Element | null {
+  const highlightName = sideConversation ? SIDE_HIGHLIGHT_NAME : HIGHLIGHT_NAME
+  const activeHighlightName = sideConversation ? SIDE_ACTIVE_HIGHLIGHT_NAME : ACTIVE_HIGHLIGHT_NAME
+  const clearHighlights = useCallback(() => {
+    if (readingHitRef) readingHitRef.current = null
+    const registry = getHighlightRegistry()
+    registry?.delete(highlightName)
+    registry?.delete(activeHighlightName)
+  }, [highlightName, activeHighlightName, readingHitRef])
   const [query, setQuery] = useState("")
   const [matchCount, setMatchCount] = useState(0)
   const [activeIndex, setActiveIndex] = useState(0)
@@ -646,29 +686,45 @@ export function ChatSearchOverlay({
   const validationAbortRef = useRef<AbortController | null>(null)
   const contextRevealRef = useRef<ChatSearchReveal | null>(null)
   const contextRefreshFrameRef = useRef<number | null>(null)
+  const loadedReplayTargetsRef = useRef(new Map<string, string>())
   const revealCallbacksRef = useRef({
+    onCancelDurableReveal,
     onRevealMessage,
     onRevealDurableMessage,
     onDurableRevealFinished,
     onRevealSearchContext,
-    validateSearchLocation
+    validateSearchLocation,
+    resolveDisplayMessageId
   })
   useLayoutEffect(() => {
     // A durable page replaces the parent's visible-index map. Async continuations must use
     // the callbacks from that commit, not the map captured before hydration began.
     revealCallbacksRef.current = {
+      onCancelDurableReveal,
       onRevealMessage,
       onRevealDurableMessage,
       onDurableRevealFinished,
       onRevealSearchContext,
-      validateSearchLocation
+      validateSearchLocation,
+      resolveDisplayMessageId
     }
-  }, [onRevealMessage, onRevealDurableMessage, onDurableRevealFinished, onRevealSearchContext, validateSearchLocation])
+  }, [onCancelDurableReveal, onRevealMessage, onRevealDurableMessage, onDurableRevealFinished, onRevealSearchContext,
+    validateSearchLocation, resolveDisplayMessageId])
+
+  const displayIdFor = useCallback((messageId: string): string => {
+    const target = loadedReplayTargetsRef.current.get(messageId) ?? messageId
+    return revealCallbacksRef.current.resolveDisplayMessageId?.(target) ?? target
+  }, [])
 
   const searchGenerationRef = useRef(0)
   const searchMatcherRef = useRef(createChatSearchMatcher(CHAT_SEARCH_RESULT_LIMIT + 1))
   const autoRevealedQueryRef = useRef("")
-  const durableRevealIdentityRef = useRef("")
+  const durableRevealIdentityRef = useRef({ query: "", compactSearch })
+  const selectionBeforeModeChangeRef = useRef<{
+    key: string
+    index: number
+    keepBodyExcerpt: boolean
+  } | null>(null)
   const getSearchCorpusRef = useRef(getSearchCorpus)
   const searchLocalCorpusRef = useRef(searchLocalCorpus)
   const localSearchThrottleRef = useRef<
@@ -696,7 +752,7 @@ export function ChatSearchOverlay({
         cancelAnimationFrame(highlightFrameRef.current)
         highlightFrameRef.current = null
       }
-      onCancelDurableReveal?.()
+      revealCallbacksRef.current.onCancelDurableReveal?.()
       if (externalRef.current) {
         externalMatchRef.current = null
         finishThreadSearchNavigation(externalRef.current.id)
@@ -717,7 +773,7 @@ export function ChatSearchOverlay({
       viewport.removeEventListener("keydown", onKeyDown)
       viewport.removeEventListener("pointerdown", cancelNavigationFromInput)
     }
-  }, [getViewport, onCancelDurableReveal, open])
+  }, [getViewport, open])
 
   const setActive = useCallback((next: number): void => {
     activeIndexRef.current = next
@@ -726,7 +782,12 @@ export function ChatSearchOverlay({
 
   // Paint matches within the mounted active row. The global match count comes
   // from the data index, so transcript virtualization never hides results.
-  const applyHighlights = useCallback((ranges: Range[], active: number): void => {
+  const applyHighlights = useCallback((
+    ranges: Range[],
+    active: number,
+    location: ChatSearchLocation | undefined,
+    query: string
+  ): void => {
     const registry = getHighlightRegistry()
     const HighlightImpl = getHighlightCtor()
     if (!registry || !HighlightImpl) return
@@ -737,28 +798,42 @@ export function ChatSearchOverlay({
     }
 
     ensureHighlightStyle()
-    registry.set(HIGHLIGHT_NAME, new HighlightImpl(...ranges))
+    registry.set(highlightName, new HighlightImpl(...ranges))
 
     const activeRange = ranges[active]
+    if (readingHitRef) {
+      readingHitRef.current = location?.kind === "body" && activeRange && (
+        compactSearch || activeRange.startContainer.parentElement?.closest("[data-chat-search-context-key]")
+      )
+        ? { location, query, range: activeRange } : null
+    }
     if (activeRange) {
       const activeHighlight = new HighlightImpl(activeRange)
       // Paint the active match on top of the base highlight.
       activeHighlight.priority = 1
-      registry.set(ACTIVE_HIGHLIGHT_NAME, activeHighlight)
+      registry.set(activeHighlightName, activeHighlight)
     } else {
-      registry.delete(ACTIVE_HIGHLIGHT_NAME)
+      registry.delete(activeHighlightName)
     }
-  }, [])
+  }, [highlightName, activeHighlightName, clearHighlights, compactSearch, readingHitRef])
 
   const revealAndHighlight = useCallback(
     (match: OverlayChatSearchMatch, rawQuery: string, scroll: boolean): void => {
+      let messageId = match.messageId
       const findRow = (): { viewport: HTMLElement; row: HTMLElement } | null => {
         const viewport = getViewport()
-        const row = viewport
-          ? Array.from(viewport.querySelectorAll<HTMLElement>("[data-chat-message-id]")).find(
-              (candidate) => candidate.dataset.chatMessageId === match.messageId
-            )
+        const displayId = displayIdFor(messageId)
+        // A grouped tool may render in a different message's row. Prefer the
+        // exact, revealed slot when its source message also has a body row.
+        const compactRow = compactSearch && match.location?.kind === "summary" && viewport
+          ? Array.from(viewport.querySelectorAll<HTMLElement>("[data-compact-search-hit]"))
+              .find(candidate => candidate.dataset.compactSourceMessageId === displayId)
           : undefined
+        const row = compactRow ?? (viewport
+          ? Array.from(viewport.querySelectorAll<HTMLElement>("[data-chat-message-id]")).find(
+              (candidate) => candidate.dataset.chatMessageId === displayId
+            )
+          : undefined)
         return viewport && row ? { viewport, row } : null
       }
       if (!scroll) {
@@ -777,12 +852,13 @@ export function ChatSearchOverlay({
           : mounted
             ? collectMatchRanges(mounted.row, rawQuery.trim())
             : []
-        applyHighlights(ranges, match.location ? 0 : match.occurrenceIndex)
+        applyHighlights(ranges, match.location ? 0 : match.occurrenceIndex, match.location, rawQuery)
         return
       }
       const generation = highlightGenerationRef.current + 1
       const searchGeneration = searchGenerationRef.current
       const request = match.durableMatch?.externalNavigation
+      if (readingHitRef) readingHitRef.current = null
       highlightGenerationRef.current = generation
       pendingNavigationRef.current = generation
       validationAbortRef.current?.abort()
@@ -797,7 +873,7 @@ export function ChatSearchOverlay({
 
       const finish = (success = false): void => {
         if (!success) clearHighlights()
-        if (match.durableMatch) revealCallbacksRef.current.onDurableRevealFinished?.(match.messageId)
+        if (match.durableMatch) revealCallbacksRef.current.onDurableRevealFinished?.(messageId)
         if (request) {
           if (match.durableMatch) match.durableMatch.externalNavigation = undefined
           if (!success) externalMatchRef.current = null
@@ -844,7 +920,7 @@ export function ChatSearchOverlay({
           if (viewport && (viewport.scrollTop !== previousSeekTop || viewport.scrollHeight !== previousSeekHeight)) {
             previousSeekTop = viewport.scrollTop
             previousSeekHeight = viewport.scrollHeight
-            revealCallbacksRef.current.onRevealMessage(match.messageId)
+            revealCallbacksRef.current.onRevealMessage(messageId)
           }
           highlightFrameRef.current = requestAnimationFrame(() => tryHighlight(attempt + 1))
           return
@@ -877,8 +953,13 @@ export function ChatSearchOverlay({
           ? (cachedRange ?? findChatSearchLocationRange(row, match.location, rawQuery))
           : null
         if (match.location && !locationRange && !contextRequested) {
+          if (attempt === 0 && compactSearch && match.location.kind === "body") {
+            // The history header is already mounted, but its newly expanded prose may not be.
+            highlightFrameRef.current = requestAnimationFrame(() => tryHighlight(attempt + 1))
+            return
+          }
           contextRequested = true
-          const reveal = { messageId: match.messageId, location: match.location }
+          const reveal = { messageId: displayIdFor(messageId), location: match.location, navigationVersion: generation }
           contextRevealRef.current = reveal
           revealCallbacksRef.current.onRevealSearchContext?.(reveal)
           highlightFrameRef.current = requestAnimationFrame(() => tryHighlight(attempt + 1))
@@ -912,22 +993,39 @@ export function ChatSearchOverlay({
         }
         const settled = stableSince !== null && now - stableSince >= SEARCH_REVEAL_STABLE_MS
         if (settled || timedOut) {
-          if (settled && visible && apiSupported) applyHighlights(ranges, activeOccurrence)
+          if (settled && visible && apiSupported) applyHighlights(ranges, activeOccurrence, match.location, rawQuery)
           finish(settled && visible && apiSupported)
         } else {
           highlightFrameRef.current = requestAnimationFrame(() => tryHighlight(attempt + 1))
         }
       }
 
+      const highlightValidatedRow = (): void => {
+        if (compactSearch && match.location) {
+          // The original tool row may be folded out of the virtual list. Supply its slot
+          // before seeking so the parent can open the history and reveal the correct group.
+          const reveal = {
+            messageId: displayIdFor(messageId),
+            location: match.location,
+            navigationVersion: generation,
+            expandHistoryOnly: match.location.kind === "body"
+          }
+          contextRevealRef.current = reveal
+          revealCallbacksRef.current.onRevealSearchContext?.(reveal)
+          contextRequested = !reveal.expandHistoryOnly
+        }
+        tryHighlight(0)
+      }
+
       const revealMountedRow = (): void => {
         if (!isCurrent()) return
-        revealCallbacksRef.current.onRevealMessage(match.messageId)
+        revealCallbacksRef.current.onRevealMessage(messageId)
         const validate = revealCallbacksRef.current.validateSearchLocation
         if (match.location && validate) {
-          void validate({ messageId: match.messageId, location: match.location }, validation.signal)
+          void validate({ messageId: displayIdFor(messageId), location: match.location }, validation.signal)
             .then((valid) => {
               if (!isCurrent() || validation.signal.aborted) return
-              if (valid) tryHighlight(0)
+              if (valid) highlightValidatedRow()
               else {
                 clearHighlights()
                 finish()
@@ -939,7 +1037,7 @@ export function ChatSearchOverlay({
                 finish()
               }
             })
-        } else tryHighlight(0)
+        } else highlightValidatedRow()
       }
 
       const revealDurable = revealCallbacksRef.current.onRevealDurableMessage
@@ -954,7 +1052,16 @@ export function ChatSearchOverlay({
       if (match.durableMatch && revealDurable) {
         void Promise.resolve()
           .then(() => isCurrent() && revealDurable(match.durableMatch as DurableChatSearchMatch))
-          .then(revealMountedRow)
+          .then((canonical) => {
+            if (!isCurrent()) return
+            if (typeof canonical === "string") {
+              messageId = canonical
+              if (canonical !== match.messageId) loadedReplayTargetsRef.current.set(match.messageId, canonical)
+              if (request && externalMatchRef.current?.messageId === match.messageId)
+                externalMatchRef.current = { ...externalMatchRef.current, messageId }
+            }
+            revealMountedRow()
+          })
           .catch(() => {
             if (isCurrent()) {
               clearHighlights()
@@ -965,17 +1072,18 @@ export function ChatSearchOverlay({
       }
       revealMountedRow()
     },
-    [apiSupported, applyHighlights, getViewport]
+    [apiSupported, applyHighlights, clearHighlights, compactSearch, displayIdFor, getViewport, readingHitRef]
   )
 
   const publishMatches = useCallback(
     (rawQuery: string, repaint: boolean, allowAutoReveal: boolean): void => {
       const previousMatch = matchesRef.current[activeIndexRef.current]
-      const previousKey = previousMatch ? searchMatchKey(previousMatch) : ""
+      const savedSelection = selectionBeforeModeChangeRef.current
+      const previousKey = savedSelection?.key ?? (previousMatch ? searchMatchKey(previousMatch) : "")
       const merged = mergeChatSearchResults(
         localMatchesRef.current,
         durableMatchesRef.current.filter(
-          (match) => !localDocumentCoverageRef.current.get(match.messageId)
+          (match) => !localDocumentCoverageRef.current.get(displayIdFor(match.messageId))
         )
       )
       let explicitMatch = externalMatchRef.current
@@ -991,23 +1099,26 @@ export function ChatSearchOverlay({
         const clearExternalMatch = () => {
           externalMatchRef.current = null
           setExternalLocated(false)
-          contextRevealRef.current = null
-          revealCallbacksRef.current.onRevealSearchContext?.(null)
+          if (!compactSearch || pendingNavigationRef.current !== null) {
+            contextRevealRef.current = null
+            revealCallbacksRef.current.onRevealSearchContext?.(null)
+          }
           clearHighlights()
         }
         const wasCapped = localMatchesRef.current.length > CHAT_SEARCH_RESULT_LIMIT ||
           localScanStateRef.current.truncated || merged.truncated
+        const location = explicitMatch.location
+        const validate = revealCallbacksRef.current.validateSearchLocation
         if (wasCapped) {
-          const location = explicitMatch.location
-          const validate = revealCallbacksRef.current.validateSearchLocation
           if (repaint && location && validate) {
             externalMatchValidation.current?.abort()
             const controller = new AbortController()
             externalMatchValidation.current = controller
             const pinned = explicitMatch
-            void validate({ messageId: pinned.messageId, location }, controller.signal)
+            void validate({ messageId: displayIdFor(pinned.messageId), location }, controller.signal)
               .then((valid) => {
-                if (!valid && !controller.signal.aborted && externalMatchRef.current === pinned) {
+                if (controller.signal.aborted || externalMatchRef.current !== pinned || externalRef.current) return
+                if (!valid) {
                   clearExternalMatch()
                   publishMatchesRef.current(rawQuery, false, false)
                 }
@@ -1023,41 +1134,72 @@ export function ChatSearchOverlay({
 
       let nextIndex = explicitMatch ? explicitIndex : 0
       if (previousKey && !explicitMatch) {
-        const retainedIndex = merged.matches.findIndex(
-          (match) => searchMatchKey(match) === previousKey
-        )
+        const retainedIndex = merged.matches.findIndex((match) => searchMatchKey(match) === previousKey)
         nextIndex =
           retainedIndex >= 0
             ? retainedIndex
-            : Math.min(activeIndexRef.current, Math.max(0, merged.matches.length - 1))
+            : Math.min(savedSelection?.index ?? activeIndexRef.current, Math.max(0, merged.matches.length - 1))
       }
       setMatchCount(merged.matches.length)
       setActive(nextIndex)
 
       const scanState = durableScanStateRef.current
       const localState = localScanStateRef.current
-      setDurableScanning(scanState.scanning || localState.scanning)
+      const scanning = scanState.scanning || localState.scanning
+      if (!scanning) selectionBeforeModeChangeRef.current = null
+      setDurableScanning(scanning)
       setSearchTruncated(merged.truncated || scanState.truncated || localState.truncated)
       setDurableSearchFailed(scanState.failed || localState.failed)
 
       const activeMatch = merged.matches[nextIndex] ?? explicitMatch
+      const retainedSelection = activeMatch && savedSelection &&
+        searchMatchKey(activeMatch) === savedSelection.key
+      const keepBodyExcerpt = savedSelection?.keepBodyExcerpt && retainedSelection
+      if (savedSelection?.keepBodyExcerpt && !keepBodyExcerpt) {
+        // An empty intermediate page should not remove a mounted folded-answer excerpt.
+        if (scanning) return
+        contextRevealRef.current = null
+        revealCallbacksRef.current.onRevealSearchContext?.(null)
+      }
+      const previousContext = contextRevealRef.current
+      const activeDisplayId = activeMatch ? displayIdFor(activeMatch.messageId) : ""
+      if (
+        compactSearch && previousContext && pendingNavigationRef.current === null &&
+        (!activeMatch || previousContext.messageId !== activeDisplayId ||
+          previousContext.location.kind !== activeMatch.location?.kind ||
+          previousContext.location.blockIndex !== activeMatch.location?.blockIndex ||
+          previousContext.location.segmentOccurrence !== activeMatch.location?.segmentOccurrence)
+      ) {
+        // Updating the search index must not move the reader or collapse the work they opened.
+        if (!previousContext.expandHistoryOnly) {
+          const reveal = { ...previousContext, expandHistoryOnly: true }
+          contextRevealRef.current = reveal
+          revealCallbacksRef.current.onRevealSearchContext?.(reveal)
+        }
+        clearHighlights()
+        return
+      }
       if (!activeMatch) {
         contextRevealRef.current = null
         revealCallbacksRef.current.onRevealSearchContext?.(null)
         clearHighlights()
         return
       }
-      const previousContext = contextRevealRef.current
-      if (
-        repaint &&
-        previousContext &&
-        activeMatch.location &&
-        pendingNavigationRef.current === null &&
-        (previousContext.messageId !== activeMatch.messageId ||
-          chatSearchLocationKey(previousContext.location) !==
-            chatSearchLocationKey(activeMatch.location))
-      ) {
-        const reveal = { messageId: activeMatch.messageId, location: activeMatch.location }
+      const location = activeMatch.location
+      const restoreSelectedContext = compactSearch && retainedSelection && !scanning &&
+        !externalRef.current && !activeMatch.durableMatch
+      if (location && pendingNavigationRef.current === null && (
+        restoreSelectedContext || (repaint && previousContext && (
+          previousContext.messageId !== activeDisplayId ||
+          (previousContext.expandHistoryOnly && location.kind !== "body") ||
+          chatSearchLocationKey(previousContext.location) !== chatSearchLocationKey(location)
+        ))
+      )) {
+        const reveal = {
+          ...previousContext, messageId: activeDisplayId, location,
+          expandHistoryOnly: location.kind === "body" && !keepBodyExcerpt &&
+            (restoreSelectedContext || previousContext?.expandHistoryOnly)
+        }
         contextRevealRef.current = reveal
         revealCallbacksRef.current.onRevealSearchContext?.(reveal)
         if (contextRefreshFrameRef.current !== null)
@@ -1075,11 +1217,11 @@ export function ChatSearchOverlay({
       if (allowAutoReveal && autoRevealedQueryRef.current !== normalizedQuery) {
         autoRevealedQueryRef.current = normalizedQuery
         revealAndHighlight(activeMatch, rawQuery, true)
-      } else if (repaint && !activeMatch.durableMatch) {
+      } else if ((repaint && !activeMatch.durableMatch) || (savedSelection && !scanning)) {
         revealAndHighlight(activeMatch, rawQuery, false)
       }
     },
-    [revealAndHighlight, setActive]
+    [clearHighlights, compactSearch, displayIdFor, revealAndHighlight, setActive]
   )
 
   useEffect(() => {
@@ -1168,13 +1310,42 @@ export function ChatSearchOverlay({
   useEffect(() => {
     const nextRevealIdentity = open && normalizedQuery ? normalizedQuery : ""
     const previousRevealIdentity = durableRevealIdentityRef.current
-    if (
-      previousRevealIdentity !== nextRevealIdentity &&
-      (previousRevealIdentity || nextRevealIdentity)
-    ) {
-      onCancelDurableReveal?.()
+    const presentationChanged = previousRevealIdentity.compactSearch !== compactSearch
+    const sameQueryModeChange = Boolean(nextRevealIdentity) && presentationChanged &&
+      previousRevealIdentity.query === nextRevealIdentity
+    const interruptedNavigation = presentationChanged && pendingNavigationRef.current !== null
+    if (previousRevealIdentity.query !== nextRevealIdentity || interruptedNavigation) {
+      revealCallbacksRef.current.onCancelDurableReveal?.()
     }
-    durableRevealIdentityRef.current = nextRevealIdentity
+    const external = externalRef.current
+    if (interruptedNavigation && external && external.id === startedExternalRef.current) {
+      // Global history navigation uses a single-use ticket. Keep the local query open.
+      externalCallback.current?.(external.id, "cancelled")
+    }
+    if (sameQueryModeChange) {
+      // Hold the selection through empty and partial results from the two new scans.
+      autoRevealedQueryRef.current = normalizedQuery.toLowerCase()
+      const match = matchesRef.current[activeIndexRef.current]
+      const savedSelection = selectionBeforeModeChangeRef.current
+      if (interruptedNavigation) {
+        selectionBeforeModeChangeRef.current = null
+      } else if (savedSelection) {
+        if (readingHitRef?.current === null) savedSelection.keepBodyExcerpt = false
+      } else if (match) {
+        const context = contextRevealRef.current
+        const keepBodyExcerpt = match.location?.kind === "body" &&
+          (!readingHitRef || readingHitRef.current !== null) &&
+          context?.messageId === displayIdFor(match.messageId) && !context.expandHistoryOnly &&
+          chatSearchLocationKey(context.location) === chatSearchLocationKey(match.location)
+        selectionBeforeModeChangeRef.current = {
+          key: searchMatchKey(match), index: activeIndexRef.current, keepBodyExcerpt
+        }
+      }
+    } else {
+      autoRevealedQueryRef.current = ""
+      selectionBeforeModeChangeRef.current = null
+    }
+    durableRevealIdentityRef.current = { query: nextRevealIdentity, compactSearch }
 
     const generation = searchGenerationRef.current + 1
     onCancelLocalSearch?.()
@@ -1182,21 +1353,25 @@ export function ChatSearchOverlay({
     localRequestRef.current += 1
     localCorpusAbortRef.current?.abort()
     validationAbortRef.current?.abort()
-    contextRevealRef.current = null
+    if (!selectionBeforeModeChangeRef.current?.keepBodyExcerpt) {
+      contextRevealRef.current = null
+      revealCallbacksRef.current.onRevealSearchContext?.(null)
+    }
     if (contextRefreshFrameRef.current !== null) cancelAnimationFrame(contextRefreshFrameRef.current)
-    localScanStateRef.current = { scanning: false, truncated: false, failed: false }
-    revealCallbacksRef.current.onRevealSearchContext?.(null)
+    localScanStateRef.current = { scanning: sameQueryModeChange, truncated: false, failed: false }
     localSearchThrottleRef.current?.cancel()
     highlightGenerationRef.current += 1
     pendingNavigationRef.current = null
-    autoRevealedQueryRef.current = ""
     externalMatchRef.current = null
     externalMatchValidation.current?.abort()
+    loadedReplayTargetsRef.current.clear()
     localMatchesRef.current = []
     localOccurrenceCountsRef.current = new Map()
     localDocumentCoverageRef.current = new Map()
     durableMatchesRef.current = []
-    durableScanStateRef.current = { scanning: false, truncated: false, failed: false }
+    durableScanStateRef.current = {
+      scanning: sameQueryModeChange && Boolean(searchDurableMessages), truncated: false, failed: false
+    }
     searchMatcherRef.current = createChatSearchMatcher(CHAT_SEARCH_RESULT_LIMIT + 1)
     publishMatchesRef.current(normalizedQuery, false, false)
 
@@ -1221,8 +1396,8 @@ export function ChatSearchOverlay({
         ),
         shouldContinue: () => active && searchGenerationRef.current === generation,
         getLocalCoverage: (messageId) => ({
-          occurrenceCount: localOccurrenceCountsRef.current.get(messageId) ?? 0,
-          authoritative: localDocumentCoverageRef.current.get(messageId) ?? false
+          occurrenceCount: localOccurrenceCountsRef.current.get(displayIdFor(messageId)) ?? 0,
+          authoritative: localDocumentCoverageRef.current.get(displayIdFor(messageId)) ?? false
         }),
         onProgress: ({ addedMatches }) => {
           if (!active || searchGenerationRef.current !== generation) return
@@ -1254,7 +1429,8 @@ export function ChatSearchOverlay({
       window.clearTimeout(timer)
       externalMatchValidation.current?.abort()
     }
-  }, [normalizedQuery, onCancelDurableReveal, onCancelLocalSearch, open, searchDurableMessages])
+  }, [clearHighlights, compactSearch, displayIdFor, normalizedQuery, onCancelLocalSearch,
+    open, readingHitRef, searchDurableMessages])
 
   // Leading/trailing max-wait throttling guarantees progress during an
   // uninterrupted token stream while still coalescing the hot path.
@@ -1264,7 +1440,7 @@ export function ChatSearchOverlay({
       generation: searchGenerationRef.current,
       query: normalizedQuery
     })
-  }, [normalizedQuery, open, recomputeKey])
+  }, [compactSearch, normalizedQuery, open, recomputeKey])
 
   useEffect(() => {
     if (!externalNavigation || !open) return
@@ -1276,6 +1452,7 @@ export function ChatSearchOverlay({
       if (normalizedQuery !== externalNavigation.query.trim() ||
           startedExternalRef.current === externalNavigation.id) return
       startedExternalRef.current = externalNavigation.id
+      selectionBeforeModeChangeRef.current = null
       const target = externalNavigation.target
       const messageId = target.kind === "durableMessage" ? target.messageId
         : `${GOAL_USER_EVENT_MESSAGE_ID_PREFIX}${target.eventId}`
@@ -1320,7 +1497,7 @@ export function ChatSearchOverlay({
       highlightFrameRef.current = null
     }
     clearHighlights()
-  }, [open])
+  }, [clearHighlights, open])
 
   useEffect(() => {
     return () => {
@@ -1334,7 +1511,7 @@ export function ChatSearchOverlay({
       }
       clearHighlights()
     }
-  }, [])
+  }, [clearHighlights])
 
   const goToMatch = useCallback(
     (direction: 1 | -1): void => {
@@ -1344,6 +1521,7 @@ export function ChatSearchOverlay({
       setExternalLocated(false)
       const matches = matchesRef.current
       if (matches.length === 0) return
+      selectionBeforeModeChangeRef.current = null
       const next = activeIndexRef.current < 0
         ? (direction === 1 ? 0 : matches.length - 1)
         : (activeIndexRef.current + direction + matches.length) % matches.length
@@ -1355,9 +1533,9 @@ export function ChatSearchOverlay({
   )
 
   const handleKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    (event: React.KeyboardEvent<HTMLDivElement>): void => {
       if (event.nativeEvent.isComposing) return
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && event.target === inputRef.current) {
         event.preventDefault()
         goToMatch(event.shiftKey ? -1 : 1)
       } else if (event.key === "Escape") {
@@ -1385,10 +1563,16 @@ export function ChatSearchOverlay({
   return (
     <div
       data-chat-search-overlay
-      className="absolute right-4 top-3 z-30 flex max-w-[34rem] flex-col rounded-xl border border-border/70 bg-background/95 px-2 py-1.5 shadow-lg shadow-black/10 backdrop-blur-sm"
+      onKeyDown={handleKeyDown}
+      className={cn(
+        "absolute top-3 z-30 flex flex-col rounded-xl border border-border/70 bg-background/95 px-2 py-1.5 shadow-lg shadow-black/10 backdrop-blur-sm",
+        sideConversation ? "right-3 w-[calc(100%-1.5rem)] max-w-[26rem]" : "right-4 max-w-[34rem]"
+      )}
     >
-      <div className="flex items-center gap-1.5">
-        <Search className="ml-1 size-4 shrink-0 text-muted-foreground" />
+      <div className={sideConversation
+        ? "grid grid-cols-[minmax(0,1fr)_repeat(3,auto)] items-center gap-x-0.5"
+        : "flex items-center gap-1.5"}>
+        {!sideConversation && <Search className="ml-1 size-4 shrink-0 text-muted-foreground" />}
         <input
           ref={inputRef}
           value={query}
@@ -1396,14 +1580,19 @@ export function ChatSearchOverlay({
             if (externalRef.current) externalCallback.current?.(externalRef.current.id, "cancelled")
             setQuery(event.target.value)
           }}
-          onKeyDown={handleKeyDown}
           placeholder="在当前会话中搜索"
-          className="w-44 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+          className={cn(
+            "bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground",
+            sideConversation ? "min-w-0 w-full" : "w-44"
+          )}
           spellCheck={false}
         />
         <span
           aria-live="polite"
-          className="min-w-[5rem] shrink-0 text-center text-xs tabular-nums text-muted-foreground"
+          className={cn(
+            "text-xs tabular-nums text-muted-foreground",
+            sideConversation ? "order-last col-span-full break-words" : "min-w-[5rem] shrink-0 text-center"
+          )}
         >
           {statusText}
         </span>

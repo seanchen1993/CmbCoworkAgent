@@ -1,3 +1,4 @@
+import { modelInputModalities, type ModelInputModality } from "../shared/model-catalog"
 import {
   readContentFileSync,
   encodeMarketContent,
@@ -41,6 +42,12 @@ import { normalizeWorkspacePathKey } from "../shared/workspace-path"
 import { normalizeWindowCloseBehavior, type WindowCloseBehavior } from "../shared/close-to-tray"
 import { DEFAULT_STARTUP_VIEW, isStartupView, type StartupView } from "../shared/startup-view"
 import { isBotContextBudget, normalizeBotContextBudget } from "../shared/bots/context-budget"
+import {
+  DEFAULT_MODEL_RETRY_SETTINGS,
+  MODEL_RETRY_UNLIMITED,
+  readModelRetrySettings,
+  type ModelRetrySettings
+} from "../shared/model-retry-settings"
 import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
@@ -162,11 +169,15 @@ export function getOptimizerCandidatesPath(): string {
 }
 
 export function getThreadCheckpointDir(): string {
-  const dir = join(getOpenworkDir(), "threads")
+  const dir = peekThreadCheckpointDir()
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true })
   }
   return dir
+}
+
+export function peekThreadCheckpointDir(): string {
+  return join(OPENWORK_DIR, "threads")
 }
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/
@@ -391,7 +402,7 @@ function deleteIndexedCheckpointArtifacts(
 /** Resolve a history lookup without creating directories or registering a checkpoint. */
 export function peekThreadCheckpointPath(threadId: string): string {
   assertSafeThreadCheckpointId(threadId)
-  return threadCheckpointPath(join(OPENWORK_DIR, "threads"), threadId)
+  return threadCheckpointPath(peekThreadCheckpointDir(), threadId)
 }
 
 export function getThreadCheckpointPath(threadId: string): string {
@@ -1609,6 +1620,7 @@ export async function syncSkillsToClaudeDir(workDir: string): Promise<void> {
 
 // Custom model configurations stored as JSON in ~/.cmbcoworkagent/custom-models.json
 export interface CustomModelConfig {
+  inputModalities?: ModelInputModality[]
   id: string
   name: string
   baseUrl: string
@@ -1646,6 +1658,12 @@ export interface BuiltinModelOverride {
   tier?: "premium" | "economy"
 }
 
+export interface StoredBuiltinModelOverride extends BuiltinModelOverride {
+  samplingConfigured?: true
+  /** Pro's existing maxTokens field stores the UAT context override. */
+  productionMaxTokens?: number
+}
+
 export interface UserInfoConfig {
   sapId?: string //8
   ystId?: string //6
@@ -1667,19 +1685,17 @@ export const MAX_MAX_TOKENS = 1_000_000
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8_192
 export const MIN_MAX_OUTPUT_TOKENS = 1
 export const MAX_MAX_OUTPUT_TOKENS = 100_000
-export const DEFAULT_TEMPERATURE = 0.1
 export const MIN_TEMPERATURE = 0
 export const MAX_TEMPERATURE = 2
-export const DEFAULT_TOP_P = 0.95
 export const MIN_TOP_P = 0
 export const MAX_TOP_P = 1
-export const DEFAULT_TOP_K = 40
 export const MIN_TOP_K = 0
 export const MAX_TOP_K = 1_000
 export type ThinkingEffort = "low" | "high" | "max"
 export const DEFAULT_THINKING_EFFORT: ThinkingEffort = "high"
 
 export interface CustomModelPublicConfig {
+  inputModalities?: ModelInputModality[]
   id: string
   name: string
   baseUrl: string
@@ -1687,9 +1703,9 @@ export interface CustomModelPublicConfig {
   hasApiKey: boolean
   maxTokens: number
   maxOutputTokens: number
-  temperature: number
-  topP: number
-  topK: number
+  temperature?: number
+  topP?: number
+  topK?: number
   interleavedThinking?: boolean
   enableThinking?: boolean
   enableThinkingEffort?: boolean
@@ -1698,6 +1714,8 @@ export interface CustomModelPublicConfig {
 }
 
 interface StoredCustomModelRecord {
+  samplingConfigured?: true
+  inputModalities?: ModelInputModality[]
   id: string
   name: string
   baseUrl: string
@@ -1779,27 +1797,27 @@ function normalizeStoredModelTokenBudget(
   return { maxTokens, maxOutputTokens }
 }
 
-function normalizeTemperature(value: unknown): number {
+function normalizeTemperature(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_TEMPERATURE
+    return undefined
   }
 
-  if (value <= MIN_TEMPERATURE) return DEFAULT_TEMPERATURE
+  if (value <= MIN_TEMPERATURE) return undefined
   return Math.min(MAX_TEMPERATURE, value)
 }
 
-function normalizeTopP(value: unknown): number {
+function normalizeTopP(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_TOP_P
+    return undefined
   }
 
-  if (value <= MIN_TOP_P) return DEFAULT_TOP_P
+  if (value <= MIN_TOP_P) return undefined
   return Math.min(MAX_TOP_P, value)
 }
 
-function normalizeTopK(value: unknown): number {
+function normalizeTopK(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_TOP_K
+    return undefined
   }
 
   return Math.min(MAX_TOP_K, Math.max(MIN_TOP_K, Math.floor(value)))
@@ -1915,9 +1933,9 @@ function assertValidMaxOutputTokens(value: unknown): number {
   return parsed
 }
 
-function assertValidTemperature(value: unknown): number {
+function assertValidTemperature(value: unknown): number | undefined {
   if (value === undefined || value === null) {
-    return DEFAULT_TEMPERATURE
+    return undefined
   }
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -1931,9 +1949,9 @@ function assertValidTemperature(value: unknown): number {
   return value
 }
 
-function assertValidTopP(value: unknown): number {
+function assertValidTopP(value: unknown): number | undefined {
   if (value === undefined || value === null) {
-    return DEFAULT_TOP_P
+    return undefined
   }
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -1947,9 +1965,9 @@ function assertValidTopP(value: unknown): number {
   return value
 }
 
-function assertValidTopK(value: unknown): number {
+function assertValidTopK(value: unknown): number | undefined {
   if (value === undefined || value === null) {
-    return DEFAULT_TOP_K
+    return undefined
   }
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -2002,6 +2020,36 @@ function getSettingsStore(): Store {
   return _settingsStore
 }
 
+const MODEL_RETRY_SETTINGS_KEY = "modelRetry"
+let modelRetrySettingsCache: ModelRetrySettings | undefined
+
+export function getStoredModelRetrySettings(strict = false): ModelRetrySettings {
+  if (modelRetrySettingsCache) return modelRetrySettingsCache
+  try {
+    const value = getSettingsStore().get(MODEL_RETRY_SETTINGS_KEY)
+    const settings = value === undefined ? DEFAULT_MODEL_RETRY_SETTINGS : readModelRetrySettings(value, "storage")
+    if (!settings) throw new Error("Invalid stored model retry settings")
+    modelRetrySettingsCache = settings
+    return settings
+  } catch (error) {
+    if (strict) throw error
+    console.warn("[Storage] Failed to load model retry settings; using defaults:", error)
+    return DEFAULT_MODEL_RETRY_SETTINGS
+  }
+}
+
+export function setStoredModelRetrySettings(value: unknown): ModelRetrySettings {
+  const settings = readModelRetrySettings(value)
+  if (!settings) throw new Error("Invalid model retry settings")
+  if ((settings.maxRetries === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null) ||
+      Object.values(settings.statusOverrides).includes(MODEL_RETRY_UNLIMITED)) {
+    throw new Error("Unlimited model retries require a time limit")
+  }
+  getSettingsStore().set(MODEL_RETRY_SETTINGS_KEY, settings)
+  modelRetrySettingsCache = settings
+  return settings
+}
+
 export function getStoredIdleModelUseUat(): boolean {
   try {
     return getSettingsStore().get("idleModelUseUat", false) === true
@@ -2013,19 +2061,47 @@ export function getStoredIdleModelUseUat(): boolean {
 
 const BUILTIN_MODEL_OVERRIDES_KEY = "builtinModelOverrides"
 
-export function getBuiltinModelOverrides(): Record<string, BuiltinModelOverride> {
-  const raw = getSettingsStore().get(BUILTIN_MODEL_OVERRIDES_KEY, {}) as unknown
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
-  return raw as Record<string, BuiltinModelOverride>
+// Older versions prefilled all three sampling fields. Only values explicitly
+// saved by a version with optional sampling may reach a request.
+function resetLegacySampling<T extends StoredBuiltinModelOverride>(record: T): T {
+  if (
+    record.samplingConfigured === true ||
+    !("temperature" in record || "topP" in record || "topK" in record)
+  ) return record
+  const clean = { ...record }
+  delete clean.temperature
+  delete clean.topP
+  delete clean.topK
+  return clean
 }
 
-export function setBuiltinModelOverride(id: string, override: BuiltinModelOverride): void {
+export function getBuiltinModelOverrides(): Record<string, StoredBuiltinModelOverride> {
+  const raw = getSettingsStore().get(BUILTIN_MODEL_OVERRIDES_KEY, {}) as unknown
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
+  const overrides = { ...raw } as Record<string, StoredBuiltinModelOverride>
+  let changed = false
+  for (const [id, record] of Object.entries(overrides)) {
+    if (!record || typeof record !== "object") continue
+    overrides[id] = resetLegacySampling(record)
+    if (overrides[id] !== record) changed = true
+  }
+  if (changed) {
+    try {
+      getSettingsStore().set(BUILTIN_MODEL_OVERRIDES_KEY, overrides)
+    } catch (error) {
+      console.warn("[Models] Could not persist built-in sampling reset:", error)
+    }
+  }
+  return overrides
+}
+
+export function setBuiltinModelOverride(id: string, override: StoredBuiltinModelOverride): void {
   const normalizedId = id.trim()
   if (!normalizedId) throw new Error("内置模型 ID 不能为空")
   const current = getBuiltinModelOverrides()
   getSettingsStore().set(BUILTIN_MODEL_OVERRIDES_KEY, {
     ...current,
-    [normalizedId]: override
+    [normalizedId]: { ...override, samplingConfigured: true }
   })
 }
 
@@ -2250,7 +2326,10 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
       customModelsRawCache = []
       return []
     }
-    customModelsRawCache = parsed.filter(
+    const clean = parsed.map(item =>
+      item && typeof item === "object" && !Array.isArray(item) ? resetLegacySampling(item) : item
+    )
+    customModelsRawCache = clean.filter(
       (item): item is StoredCustomModelRecord =>
         !!item &&
         typeof item === "object" &&
@@ -2259,6 +2338,13 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
         typeof (item as { baseUrl?: unknown }).baseUrl === "string" &&
         typeof (item as { model?: unknown }).model === "string"
     )
+    if (clean.some((record, i) => record !== parsed[i])) {
+      try {
+        persistCustomModelsFile(clean)
+      } catch (error) {
+        console.warn("[Models] Could not persist custom sampling reset:", error)
+      }
+    }
     return cloneStoredCustomModels(customModelsRawCache)
   } catch {
     customModelsRawCache = []
@@ -2266,8 +2352,18 @@ function readCustomModelsRaw(): StoredCustomModelRecord[] {
   }
 }
 
+function persistCustomModelsFile(items: unknown[]): void {
+  const tempFile = `${CUSTOM_MODELS_FILE}.${uuid()}.tmp`
+  try {
+    writeFileSync(tempFile, JSON.stringify(items, null, 2))
+    renameSync(tempFile, CUSTOM_MODELS_FILE)
+  } finally {
+    if (existsSync(tempFile)) unlinkSync(tempFile)
+  }
+}
+
 function writeCustomModelsRaw(items: StoredCustomModelRecord[]): void {
-  writeFileSync(CUSTOM_MODELS_FILE, JSON.stringify(items, null, 2))
+  persistCustomModelsFile(items)
   customModelsRawCache = cloneStoredCustomModels(items)
 }
 
@@ -2308,9 +2404,7 @@ function migrateLegacyCustomModel(): void {
       model: legacy.model,
       maxTokens: normalizeMaxTokens(legacy.maxTokens),
       maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-      temperature: DEFAULT_TEMPERATURE,
-      topP: DEFAULT_TOP_P,
-      topK: DEFAULT_TOP_K
+      samplingConfigured: true
     }
     writeCustomModelsRaw([migrated])
   } catch {
@@ -2332,6 +2426,7 @@ function toPublicConfig(
     name: config.name || config.model,
     baseUrl: config.baseUrl,
     model: config.model,
+    inputModalities: modelInputModalities(config.inputModalities),
     hasApiKey: !!getCustomModelApiKey(config.id, env),
     maxTokens: tokenBudget.maxTokens,
     maxOutputTokens: tokenBudget.maxOutputTokens,
@@ -2364,6 +2459,7 @@ export function getCustomModelConfigs(): CustomModelConfig[] {
       name: item.name || item.model,
       baseUrl: item.baseUrl,
       model: item.model,
+      inputModalities: modelInputModalities(item.inputModalities),
       apiKey: getCustomModelApiKey(item.id, env),
       maxTokens: tokenBudget.maxTokens,
       maxOutputTokens: tokenBudget.maxOutputTokens,
@@ -2397,6 +2493,7 @@ export function getCustomModelConfigById(id: string): CustomModelConfig | null {
     name: record.name || record.model,
     baseUrl: record.baseUrl,
     model: record.model,
+    inputModalities: modelInputModalities(record.inputModalities),
     apiKey: getCustomModelApiKey(record.id),
     maxTokens: tokenBudget.maxTokens,
     maxOutputTokens: tokenBudget.maxOutputTokens,
@@ -2469,9 +2566,11 @@ export function upsertCustomModelConfig(
   )
   const nextRecord: StoredCustomModelRecord = {
     id: targetId,
+    samplingConfigured: true,
     name: normalizedName,
     baseUrl: validatedBaseUrl,
     model: normalizedModel,
+    inputModalities: modelInputModalities(config.inputModalities),
     maxTokens: validatedMaxTokens,
     maxOutputTokens: validatedMaxOutputTokens,
     temperature: validatedTemperature,
@@ -2668,15 +2767,21 @@ function normalizeMcpConnector(value: unknown): import("./types").McpConnectorCo
 
 export function getMcpConnectors(): import("./types").McpConnectorConfig[] {
   getOpenworkDir()
-  if (!existsSync(MCP_CONNECTORS_FILE)) return []
+  if (!existsSync(MCP_CONNECTORS_FILE)) {
+    return []
+  }
   try {
     const content = readFileSync(MCP_CONNECTORS_FILE, "utf-8")
     const parsed = JSON.parse(content) as unknown
-    if (!Array.isArray(parsed)) return []
+    if (!Array.isArray(parsed)) {
+      console.error(`[MCP] Invalid connector config: ${MCP_CONNECTORS_FILE}`)
+      return []
+    }
     return parsed
       .map((item) => normalizeMcpConnector(item))
       .filter((item): item is import("./types").McpConnectorConfig => item !== null)
-  } catch {
+  } catch (error) {
+    console.error(`[MCP] Failed to read connector config: ${MCP_CONNECTORS_FILE}`, error)
     return []
   }
 }
@@ -3166,13 +3271,24 @@ function parseBrowserCdpConfigRecord(parsed: Record<string, unknown>): BrowserCd
 
 export function getBrowserCdpConfig(): BrowserCdpConfig {
   getOpenworkDir()
-  if (!existsSync(BROWSER_CDP_CONFIG_FILE)) return defaultBrowserCdpConfig()
+  if (!existsSync(BROWSER_CDP_CONFIG_FILE)) {
+    const defaults = defaultBrowserCdpConfig()
+    console.info(`[BrowserCdpConfig] missing, using defaults: ${BROWSER_CDP_CONFIG_FILE}`)
+    return defaults
+  }
   try {
     const content = readFileSync(BROWSER_CDP_CONFIG_FILE, "utf-8")
     const parsed = JSON.parse(content) as Record<string, unknown>
-    return parseBrowserCdpConfigRecord(parsed)
-  } catch {
-    return defaultBrowserCdpConfig()
+    const config = parseBrowserCdpConfigRecord(parsed)
+    console.info(`[BrowserCdpConfig] loaded: enabled=${config.enabled}`)
+    return config
+  } catch (error) {
+    const defaults = defaultBrowserCdpConfig()
+    console.error(
+      `[BrowserCdpConfig] failed to read, using defaults: ${BROWSER_CDP_CONFIG_FILE}`,
+      error
+    )
+    return defaults
   }
 }
 

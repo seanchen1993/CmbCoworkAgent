@@ -179,13 +179,27 @@
   font-size: 15px;
 }
 .bots-sidebar-toolbar {
+  --bot-toolbar-left: max(14px, var(--titlebar-inset-left, 0px));
+  container: bot-sidebar-toolbar / inline-size;
   display: flex;
+  flex-shrink: 0;
   align-items: center;
-  gap: 8px;
+  gap: clamp(4px, calc((100cqw - var(--bot-toolbar-left) - 14px - 3 * 36px) / 2), 8px);
   justify-content: flex-end;
   min-height: 68px;
-  padding: 12px 14px 20px;
-  padding-left: max(14px, var(--titlebar-inset-left, 0px));
+  padding: 12px 14px 20px var(--bot-toolbar-left);
+}
+/* Three 36px buttons need at least 116px with the minimum gap. */
+@container bot-sidebar-toolbar (width < 116px) {
+  .bots-sidebar-toolbar > .bot-toolbar-back {
+    display: none;
+  }
+}
+/* At very small zoom levels, place the two original controls below the native titlebar. */
+@container bot-sidebar-toolbar (width < 76px) {
+  .bots-sidebar-toolbar > .bot-toolbar-action {
+    margin-top: calc(24px + var(--sidebar-safe-padding, 0px));
+  }
 }
 .bot-pinned-list {
   display: grid;
@@ -3165,7 +3179,7 @@ button.bot-json-caret:focus-visible {
 }
 
 /* The same list becomes an avatar rail while the divider is being dragged. */
-@container bot-sidebar (max-width: 179px) {
+@container bot-sidebar (width < 180px) {
   .bot-sidebar-safe-area {
     /* Follow the live drag width as well as the persisted sidebar preference. */
     display: block;
@@ -3187,8 +3201,11 @@ button.bot-json-caret:focus-visible {
     align-items: center;
     gap: 6px;
   }
-  .bots-sidebar-toolbar > button:first-child {
+  .bots-sidebar-toolbar > :is(.bot-toolbar-search, .bot-toolbar-back) {
     display: none;
+  }
+  .bots-sidebar-toolbar > .bot-toolbar-action {
+    margin-top: 0;
   }
   .bot-search {
     justify-content: center;

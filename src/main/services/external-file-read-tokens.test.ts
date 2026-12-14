@@ -8,7 +8,8 @@ import {
   externalFileReadGrantCountForTests,
   issueExternalFileReadGrant,
   resolveExternalFileReadGrant,
-  revokeExternalFileReadGrantsForOwner
+  revokeExternalFileReadGrantsForOwner,
+  revokeExternalFileReadGrantsForThread
 } from "./external-file-read-tokens"
 import { WORKSPACE_FILE_PREVIEW_MAX_TEXT_BYTES } from "../../shared/workspace-file-preview"
 import { readPreviewTextPage } from "../workspace-file-preview/reader"
@@ -105,6 +106,21 @@ describe("external file read grants", () => {
     await expect(resolveExternalFileReadGrant(grant, 1, file)).resolves.toHaveProperty("filePath")
   })
 
+  it.skipIf(process.platform === "win32")("preserves a literal leading backslash in a POSIX filename", async () => {
+    const { root, file: neighboringFile } = await createTrustedRoot()
+    const name = "\\report.txt"
+    const file = path.join(root, name)
+    await writeFile(file, "trusted literal filename")
+    const issued = issueExternalFileReadGrant(root, 1, [name], "test-preview", { ownerThreadId: "thread" })
+    if ("error" in issued) throw new Error(issued.error)
+
+    await expect(resolveExternalFileReadGrant(issued.grant, 1, file)).resolves.toEqual({
+      filePath: await realpath(file),
+      rootPath: await realpath(root)
+    })
+    await expect(resolveExternalFileReadGrant(issued.grant, 1, neighboringFile)).resolves.toHaveProperty("error")
+  })
+
   it("is sender-bound without letting another sender invalidate the grant", async () => {
     const { root } = await createTrustedRoot()
     const issued = issueExternalFileReadGrant(root, 1, ["report.txt"], "test-preview")
@@ -116,6 +132,18 @@ describe("external file read grants", () => {
     await expect(resolveExternalFileReadGrant(grant, 1, "report.txt")).resolves.toHaveProperty(
       "filePath"
     )
+  })
+
+  it("revokes only the deleted thread's grants even if another thread uses the same scope", async () => {
+    const { root, file } = await createTrustedRoot()
+    const first = issueExternalFileReadGrant(root, 1, ["report.txt"], "test-preview", { ownerThreadId: "first" })
+    const second = issueExternalFileReadGrant(root, 1, ["report.txt"], "test-preview", { ownerThreadId: "second" })
+    if ("error" in first || "error" in second) throw new Error("Could not issue test grants")
+
+    revokeExternalFileReadGrantsForThread("first")
+
+    await expect(resolveExternalFileReadGrant(first.grant, 1, file)).resolves.toEqual({ error: "Invalid or expired grant" })
+    await expect(resolveExternalFileReadGrant(second.grant, 1, file)).resolves.toHaveProperty("filePath")
   })
 
   it("rejects traversal and arbitrary absolute paths outside the trusted root", async () => {

@@ -1,4 +1,11 @@
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
+import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
+import type { GitPushOutcome } from "../shared/git-push-recovery"
+import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
+import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
   GitBranchKind,
   GitBranchListResult,
@@ -8,6 +15,24 @@ import type {
   GitBranchMutationResult,
   GitCurrentBranchResult
 } from "../shared/git-branches"
+import type { DesignUrlImportApi } from "../shared/design-url-import"
+import type { DesignSessionApi, DesignSessionChange, DesignSessionSnapshot } from "../shared/managed-design-session"
+import type {
+  DesignArtifactPackageRef,
+  DesignAssetPreviewTicket,
+  DesignPackageCommitParams,
+  DesignPackageStageResult
+} from "../shared/design-package"
+import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
+import {
+  DESIGN_MARKET_DOWNLOAD_PROGRESS,
+  type DesignMarketApi
+} from "../shared/design-market"
+import {
+  DESIGN_SYSTEM_EXTRACTION_PROGRESS,
+  type DesignSystemLibraryApi,
+  type DesignSystemInfo
+} from "../shared/design-system"
 import { MARKET_SKILL_CATALOG_CHANGED, type MarketSkillCatalogPage } from "../shared/market-skill-catalog"
 import { localBotsApi } from "./bots"
 import { createBotWorkStreamPreview } from "./bot-work-stream-preview"
@@ -31,6 +56,11 @@ import type {
   RunAnalysisStages,
   RunAnalysisSessions
 } from "../shared/project-run-analysis"
+import type { PersonalEfficiencyExportOptions } from "../shared/personal-efficiency-export"
+import type {
+  PersonalEfficiencyData,
+  PersonalEfficiencyFilters
+} from "../shared/personal-efficiency"
 import type {
   ManagedRunSchedule,
   ManagedRunScheduleInput,
@@ -63,6 +93,7 @@ import type { UiGuideConfig, UiGuideState } from "../shared/ui-guides"
 import { contextBridge, ipcRenderer, shell } from "electron"
 import { randomUUID } from "node:crypto"
 import type { UpdateSourceInfo } from "../main/updater/channel-config"
+import { requirementsApi } from "./requirements-api"
 import {
   isWindowCloseBehavior,
   type CloseToTrayPromptAction,
@@ -71,6 +102,11 @@ import {
 } from "../shared/close-to-tray"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL, type StartupView } from "../shared/startup-view"
 import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import {
+  MODEL_RETRY_SETTINGS_GET_CHANNEL,
+  MODEL_RETRY_SETTINGS_SET_CHANNEL,
+  type ModelRetrySettings
+} from "../shared/model-retry-settings"
 import type {
   Thread,
   Message,
@@ -164,7 +200,11 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
-  AttachmentGrantParseRequest
+  AttachmentGrantParseRequest,
+  ParsedInlineImage,
+  SelectedImageGrantParseRequest,
+  WorkspaceChatImageRequest, ChatImageOwnerRequest, ChatImageStatusRequest, ChatImageSubmissionStatus,
+  DraftAttachmentImage, DraftChatImageRequest
 } from "../shared/file-attachment"
 import type { ParsedAttachment } from "../main/file-parser"
 import type { SkillPreviewGrantRequest, SkillPreviewGrantResult } from "../shared/skill-preview"
@@ -214,6 +254,8 @@ import type {
   HarnessRunArtifactGrantRefreshInput,
   HarnessRunArtifactGrantRefreshResult,
   HarnessRunArtifactRevealInput,
+  HarnessArchiveArtifactsInput,
+  HarnessArchiveArtifactsOptions,
   HarnessRunArtifactRevealResult,
   HarnessDeployUnitMapping,
   HarnessDeployUnitConfig,
@@ -244,9 +286,18 @@ import {
 } from "../shared/harness-board-types"
 import type {
   ProjectMetricFilters,
+  ProjectMetricGroup,
+  ProjectMetricGroupOptions,
+  DashboardOrgScope,
+  DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
+import type {
+  FeatureDeliveryFilters,
+  FeatureDeliveryOrgOptions,
+  FeatureDeliveryPage
+} from "../shared/feature-delivery"
 import type {
   HarnessBoardCatalogPageInput,
   HarnessBoardCatalogPageResult
@@ -267,30 +318,7 @@ import type {
   WorkflowWorktreeActionResponse
 } from "../main/ipc/workflow-worktree-payload"
 import type { TaskCardsListResult, TaskCardsQuery } from "../shared/task-card-types"
-import { BROWSER_PANEL_REQUEST_CHANNEL, BROWSER_SESSION_ID } from "../shared/browser-types"
-import type {
-  BrowserRecordingSession,
-  BrowserAttachOptions,
-  BrowserBounds,
-  BrowserCdpConfig,
-  BrowserScriptLibraryDeleteInput,
-  BrowserNavigateOptions,
-  BrowserPanelRequest,
-  BrowserProfileImportOptions,
-  BrowserProfileImportResult,
-  BrowserScriptExecutionInput,
-  BrowserScriptExecutionState,
-  BrowserScreenshotResult,
-  ScriptRecordingStartOptions,
-  BrowserScriptLibraryEntry,
-  BrowserScriptLibraryListOptions,
-  BrowserScriptLibraryReadInput,
-  BrowserRecordingDraftUpdateInput,
-  BrowserScriptLibrarySaveInput,
-  BrowserScriptLibraryUpdateInput,
-  BrowserState
-} from "../shared/browser-types"
-import { BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL } from "../shared/browser-types"
+import { createBrowserApi } from "./browser"
 import type { ExpertAgentEntry } from "../shared/expert-agent-types"
 import {
   APP_ATTENTION_CHANNEL,
@@ -429,6 +457,10 @@ const electronAPI = {
     ipcRenderer.invoke(GIT_CHANGE_NOTICE_SET_CHANNEL, enabled) as Promise<boolean>,
   getAgentRuntimeSettings: (): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_RUNTIME_SETTINGS_GET_CHANNEL) as Promise<AgentRuntimeSettings>,
+  getModelRetrySettings: (): Promise<ModelRetrySettings> =>
+    ipcRenderer.invoke(MODEL_RETRY_SETTINGS_GET_CHANNEL),
+  setModelRetrySettings: (value: ModelRetrySettings): Promise<ModelRetrySettings> =>
+    ipcRenderer.invoke(MODEL_RETRY_SETTINGS_SET_CHANNEL, value),
   setAgentToolStrategy: (value: AgentToolStrategy): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_TOOL_STRATEGY_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
   setAgentRuntimeRecursionLimit: (value: number): Promise<AgentRuntimeSettings> =>
@@ -466,132 +498,6 @@ const electronAPI = {
   process: {
     platform: process.platform,
     versions: process.versions
-  }
-}
-
-function createBrowserApi() {
-  return {
-    attach: (options?: BrowserAttachOptions): Promise<BrowserState> => {
-      return ipcRenderer.invoke("browser:attach", options) as Promise<BrowserState>
-    },
-    detach: (): Promise<BrowserState> => {
-      return ipcRenderer.invoke("browser:detach") as Promise<BrowserState>
-    },
-    setBounds: (bounds: BrowserBounds, visible?: boolean): Promise<BrowserState> => {
-      return ipcRenderer.invoke("browser:setBounds", bounds, visible) as Promise<BrowserState>
-    },
-    setZoomFactor: (zoomFactor: number): Promise<BrowserState> => {
-      return ipcRenderer.invoke("browser:setZoomFactor", zoomFactor) as Promise<BrowserState>
-    },
-    navigate: (url: string, options?: BrowserNavigateOptions): Promise<BrowserState> => {
-      return ipcRenderer.invoke("browser:navigate", url, options) as Promise<BrowserState>
-    },
-    goBack: (): Promise<BrowserState> =>
-      ipcRenderer.invoke("browser:goBack") as Promise<BrowserState>,
-    goForward: (): Promise<BrowserState> =>
-      ipcRenderer.invoke("browser:goForward") as Promise<BrowserState>,
-    reload: (): Promise<BrowserState> =>
-      ipcRenderer.invoke("browser:reload") as Promise<BrowserState>,
-    stop: (): Promise<BrowserState> => ipcRenderer.invoke("browser:stop") as Promise<BrowserState>,
-    clearConsole: (): Promise<BrowserState> =>
-      ipcRenderer.invoke("browser:clearConsole") as Promise<BrowserState>,
-    getState: (): Promise<BrowserState> =>
-      ipcRenderer.invoke("browser:getState") as Promise<BrowserState>,
-    startScriptRecording: (
-      options?: ScriptRecordingStartOptions
-    ): Promise<BrowserRecordingSession> =>
-      ipcRenderer.invoke(
-        "browser:startScriptRecording",
-        options
-      ) as Promise<BrowserRecordingSession>,
-    pauseScriptRecording: (): Promise<BrowserRecordingSession> =>
-      ipcRenderer.invoke("browser:pauseScriptRecording") as Promise<BrowserRecordingSession>,
-    updateScriptRecordingDraft: (
-      input: BrowserRecordingDraftUpdateInput
-    ): Promise<BrowserRecordingSession> =>
-      ipcRenderer.invoke(
-        "browser:updateScriptRecordingDraft",
-        input
-      ) as Promise<BrowserRecordingSession>,
-    resumeScriptRecording: (): Promise<BrowserRecordingSession> =>
-      ipcRenderer.invoke("browser:resumeScriptRecording") as Promise<BrowserRecordingSession>,
-    stopScriptRecording: (): Promise<BrowserRecordingSession> =>
-      ipcRenderer.invoke("browser:stopScriptRecording") as Promise<BrowserRecordingSession>,
-    getScriptRecording: (): Promise<BrowserRecordingSession> =>
-      ipcRenderer.invoke("browser:getScriptRecording") as Promise<BrowserRecordingSession>,
-    saveScriptLibraryEntry: (
-      input: BrowserScriptLibrarySaveInput
-    ): Promise<BrowserScriptLibraryEntry> =>
-      ipcRenderer.invoke(
-        "browser:saveScriptLibraryEntry",
-        input
-      ) as Promise<BrowserScriptLibraryEntry>,
-    listScriptLibraryEntries: (
-      options?: BrowserScriptLibraryListOptions
-    ): Promise<BrowserScriptLibraryEntry[]> =>
-      ipcRenderer.invoke("browser:listScriptLibraryEntries", options) as Promise<
-        BrowserScriptLibraryEntry[]
-      >,
-    readScriptLibraryScript: (input: BrowserScriptLibraryReadInput): Promise<string> =>
-      ipcRenderer.invoke("browser:readScriptLibraryScript", input) as Promise<string>,
-    updateScriptLibraryEntry: (input: BrowserScriptLibraryUpdateInput): Promise<void> =>
-      ipcRenderer.invoke("browser:updateScriptLibraryEntry", input) as Promise<void>,
-    deleteScriptLibraryEntry: (input: BrowserScriptLibraryDeleteInput): Promise<void> =>
-      ipcRenderer.invoke("browser:deleteScriptLibraryEntry", input) as Promise<void>,
-    executeRecordingScript: (input: BrowserScriptExecutionInput): Promise<void> =>
-      ipcRenderer.invoke("browser:executeRecordingScript", input) as Promise<void>,
-    getScriptExecutionState: (): Promise<BrowserScriptExecutionState> =>
-      ipcRenderer.invoke("browser:getScriptExecutionState") as Promise<BrowserScriptExecutionState>,
-    cancelRecordingScriptExecution: (): Promise<boolean> =>
-      ipcRenderer.invoke("browser:cancelRecordingScriptExecution") as Promise<boolean>,
-    getCdpConfig: (): Promise<BrowserCdpConfig> =>
-      ipcRenderer.invoke("browser:getCdpConfig") as Promise<BrowserCdpConfig>,
-    isProfileImportRuntimeEnabled: (): Promise<boolean> =>
-      ipcRenderer.invoke("browser:isProfileImportRuntimeEnabled") as Promise<boolean>,
-    saveCdpConfig: (updates: Partial<BrowserCdpConfig>): Promise<BrowserCdpConfig> =>
-      ipcRenderer.invoke("browser:saveCdpConfig", updates) as Promise<BrowserCdpConfig>,
-    captureScreenshot: (): Promise<BrowserScreenshotResult> =>
-      ipcRenderer.invoke("browser:captureScreenshot") as Promise<BrowserScreenshotResult>,
-    importProfileData: (
-      options: BrowserProfileImportOptions
-    ): Promise<BrowserProfileImportResult> =>
-      ipcRenderer.invoke(
-        "browser:importProfileData",
-        options
-      ) as Promise<BrowserProfileImportResult>,
-    disposeAllForRendererUnload: (): void => {
-      ipcRenderer.send("browser:disposeAllForRendererUnload")
-    },
-    onState: (callback: (state: BrowserState) => void): (() => void) => {
-      const channel = `browser:state:${BROWSER_SESSION_ID}`
-      const handler = (_: unknown, state: BrowserState): void => {
-        callback(state)
-      }
-      ipcRenderer.on(channel, handler)
-      return () => {
-        ipcRenderer.removeListener(channel, handler)
-      }
-    },
-    onPanelRequest: (callback: (request: BrowserPanelRequest) => void): (() => void) => {
-      const handler = (_: unknown, request: BrowserPanelRequest): void => {
-        callback(request)
-      }
-      ipcRenderer.on(BROWSER_PANEL_REQUEST_CHANNEL, handler)
-      return () => {
-        ipcRenderer.removeListener(BROWSER_PANEL_REQUEST_CHANNEL, handler)
-      }
-    },
-    onScriptExecutionState: (
-      callback: (state: BrowserScriptExecutionState) => void
-    ): (() => void) => {
-      const handler = (_: unknown, state: BrowserScriptExecutionState): void => {
-        callback(state)
-      }
-      ipcRenderer.on(BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL, handler)
-      return () => {
-        ipcRenderer.removeListener(BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL, handler)
-      }
-    }
   }
 }
 
@@ -791,7 +697,8 @@ const api = {
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
-      rawUserInput?: string
+      rawUserInput?: string,
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
     ): (() => void) => {
       const ambientChannel = command
         ? `agent:stream:${threadId}`
@@ -825,7 +732,8 @@ const api = {
           agentMode,
           coordinatorInternalNotification,
           userMessageId,
-          rawUserInput
+          rawUserInput,
+          chatImages
         })
       }
 
@@ -911,9 +819,9 @@ const api = {
         }
       }>
     },
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean }): Promise<void> => {
+    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }): Promise<boolean | void> => {
       if (options?.cancelWorkers) {
-        return ipcRenderer.invoke("agent:cancel", { threadId, ...options }).then(() => undefined)
+        return ipcRenderer.invoke("agent:cancel", { threadId, cancelWorkers: true }).then(() => undefined)
       }
       const cancelledAt = Date.now()
       cancelledAgentAttentionThreads.set(threadId, cancelledAt)
@@ -924,8 +832,10 @@ const api = {
       }, CANCELLED_AGENT_ATTENTION_TTL_MS)
       return ipcRenderer
         .invoke("agent:cancel", { threadId, ...options })
-        .then((cancelled: unknown) => {
-          if (cancelled !== true) cancelledAgentAttentionThreads.delete(threadId)
+        .then((result: boolean | { cancelled: boolean; foregroundCancelled: boolean }) => {
+          const details = result && typeof result === "object" ? result : undefined
+          if (!(details?.cancelled ?? (result === true))) cancelledAgentAttentionThreads.delete(threadId)
+          return options?.reportForeground ? Boolean(details?.foregroundCancelled) : undefined
         })
         .catch((error) => {
           cancelledAgentAttentionThreads.delete(threadId)
@@ -1109,6 +1019,8 @@ const api = {
         limit: options?.limit
       }) as Promise<{ runs: unknown[]; nextCursor: string | null }>
     },
+    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) =>
+      ipcRenderer.invoke("workflow:archived-cards", { threadId, runIds, attempts, afterOverview }) as Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>,
     getRun: (threadId: string, runId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("workflow:get-run", { threadId, runId }) as Promise<unknown | null>
     },
@@ -1146,14 +1058,16 @@ const api = {
     getAgentToolStream: (
       threadId: string,
       runId: string,
-      agentIndex: number
-    ): Promise<unknown[] | null> => {
+      agentIndex: number,
+      runStartedAtMs?: number
+    ): Promise<unknown[] | null | "superseded"> => {
       // Lazily read ONE finished subagent's persisted complete tool flow on click.
       return ipcRenderer.invoke("workflow:get-agent-toolstream", {
         threadId,
         runId,
-        agentIndex
-      }) as Promise<unknown[] | null>
+        agentIndex,
+        runStartedAtMs
+      }) as Promise<unknown[] | null | "superseded">
     },
     hydrate: (threadId: string): Promise<unknown> => {
       return ipcRenderer.invoke("workflow:hydrate", { threadId }) as Promise<unknown>
@@ -1201,6 +1115,16 @@ const api = {
     }
   },
   threads: {
+    onChatProjectChanged: (callback: (change: ChatProjectChange) => void): (() => void) => {
+      const listener = (_: Electron.IpcRendererEvent, change: ChatProjectChange) => callback(change)
+      ipcRenderer.on("threads:chatProjectChanged", listener)
+      return () => ipcRenderer.removeListener("threads:chatProjectChanged", listener)
+    },
+    workspaceProjects: (): Promise<Record<string, ChatProject>> => ipcRenderer.invoke("threads:workspaceProjects"),
+    setWorkspaceProject: (path: string, project: ChatProject | null): Promise<void> =>
+      ipcRenderer.invoke("threads:setWorkspaceProject", path, project),
+    setChatProject: (id: string, project: ChatProject | null): Promise<void> =>
+      ipcRenderer.invoke("threads:setChatProject", id, project),
     searchEnabled: process.env.CMB_DISABLE_THREAD_SEARCH !== "1",
     searchStart: (request: ThreadSearchStartRequest): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-start", request),
     searchContinue: (cursor: string): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-continue", cursor),
@@ -1245,8 +1169,8 @@ const api = {
     ): Promise<Thread | null> => {
       return ipcRenderer.invoke("threads:get", threadId, options)
     },
-    create: (metadata?: Record<string, unknown>): Promise<Thread> => {
-      return ipcRenderer.invoke("threads:create", metadata)
+    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject): Promise<Thread> => {
+      return ipcRenderer.invoke("threads:create", metadata, newWorkspaceProject)
     },
     fork: (params: ThreadForkParams): Promise<ThreadForkResponse> => {
       return ipcRenderer.invoke("threads:fork", params)
@@ -1350,6 +1274,9 @@ const api = {
     },
     getLatestCheckpoint: (threadId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("threads:latest-checkpoint", threadId)
+    },
+    getInterruptedTurnUserIds: (threadId: string): Promise<string[]> => {
+      return ipcRenderer.invoke("threads:interrupted-turn-user-ids", threadId)
     },
     getLatestCheckpointRuntimeState: (
       threadId: string,
@@ -1522,6 +1449,11 @@ const api = {
       }
     }
   },
+  btw: {
+    create: (request: BtwRequest): Promise<{ id: string; ordinal: number; thread: Thread }> =>
+      ipcRenderer.invoke("btw:create", request),
+    close: (id: string): Promise<void> => ipcRenderer.invoke("btw:close", id)
+  },
   models: {
     getCatalog: (): Promise<{
       models: ModelConfig[]
@@ -1556,11 +1488,11 @@ const api = {
       defaultMaxOutputTokens: number
       minMaxOutputTokens: number
       maxMaxOutputTokens: number
-      defaultTemperature: number
+
       maxTemperature: number
-      defaultTopP: number
+
       maxTopP: number
-      defaultTopK: number
+
       minTopK: number
       maxTopK: number
     }> => {
@@ -1571,11 +1503,11 @@ const api = {
         defaultMaxOutputTokens: number
         minMaxOutputTokens: number
         maxMaxOutputTokens: number
-        defaultTemperature: number
+
         maxTemperature: number
-        defaultTopP: number
+
         maxTopP: number
-        defaultTopK: number
+
         minTopK: number
         maxTopK: number
       }>
@@ -1589,9 +1521,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1608,9 +1540,9 @@ const api = {
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
-          temperature: number
-          topP: number
-          topK: number
+          temperature?: number
+          topP?: number
+          topK?: number
           interleavedThinking?: boolean
           enableThinking?: boolean
           enableThinkingEffort?: boolean
@@ -1629,9 +1561,9 @@ const api = {
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
-      temperature: number
-      topP: number
-      topK: number
+      temperature?: number
+      topP?: number
+      topK?: number
       interleavedThinking?: boolean
       enableThinking?: boolean
       enableThinkingEffort?: boolean
@@ -1646,9 +1578,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1668,9 +1600,9 @@ const api = {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1729,6 +1661,7 @@ const api = {
       return ipcRenderer.invoke("models:setCustomConfig", config) as Promise<void>
     },
     upsertCustomConfig: (config: {
+      inputModalities?: ("text" | "image")[]
       id?: string
       name: string
       baseUrl: string
@@ -1811,6 +1744,29 @@ const api = {
       }>
     }
   },
+  turnFiles: {
+    setCompactEditCapture: (enabled) => ipcRenderer.invoke("turnFiles:setCompactEditCapture", enabled),
+    onRecovered: (callback) => {
+      const handler = () => callback()
+      ipcRenderer.on("turnFiles:recovered", handler)
+      return () => { ipcRenderer.removeListener("turnFiles:recovered", handler) }
+    },
+    summaries: (thread, messageIds, leadingMessageId) =>
+      ipcRenderer.invoke("turnFiles:summaries", thread, messageIds, leadingMessageId),
+    reviewForTool: (thread, messageId, toolCallId, includeEditPatch) =>
+      ipcRenderer.invoke("turnFiles:reviewForTool", thread, messageId, toolCallId, includeEditPatch),
+    compactWriteTargets: (thread, calls) => ipcRenderer.invoke("turnFiles:compactWriteTargets", thread, calls),
+    files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
+    fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
+    workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),
+    workspaceChanges: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "changes", request),
+    workspaceStatusPathSpellings: (thread, paths) => ipcRenderer.invoke("turnFiles:workspaceStatusPathSpellings", thread, paths),
+    workspaceLfsStatus: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "lfs", request),
+    cancelStatusFilter: (thread, request) => ipcRenderer.invoke("turnFiles:cancelStatusFilter", thread, request),
+    patch: (thread, turn, id) => ipcRenderer.invoke("turnFiles:patch",thread,turn,id),
+    preview: (thread, turn) => ipcRenderer.invoke("turnFiles:preview",thread,turn),
+    rewind: (thread, turn) => ipcRenderer.invoke("turnFiles:rewind",thread,turn)
+  } satisfies import("../shared/turn-file-changes").TurnFilesApi,
   workspace: {
     get: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:get", threadId)
@@ -1988,15 +1944,7 @@ const api = {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -2016,15 +1964,7 @@ const api = {
         isGitRepo?: boolean
         taskId: string
         repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -2039,15 +1979,18 @@ const api = {
         error?: string
       }>
     },
+    listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
+      ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope): Promise<ManualCommitFiles> =>
+      ipcRenderer.invoke("workspace:getManualCommitFiles", { threadId, options }),
     getGitPanelMeta: (
       threadId: string,
-      options?: {
-        worktreePath?: string
+      options?: GitPanelOperationOptions & {
         includeSummary?: boolean
         refreshHead?: boolean
         includePushability?: boolean
       }
-    ): Promise<{
+    ): Promise<GitPanelSnapshot & {
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
@@ -2055,13 +1998,14 @@ const api = {
       changedFilesTotal?: number
       hasPendingDiff: boolean
       hasPushableCommit: boolean
+      panelCardNumber?: string
       pendingCommits?: Array<{ hash: string; message: string; date: string }>
       trackedFiles?: string[]
       repositoryRoots?: string[]
       worktreeBranch?: string | null
       error?: string
     }> => {
-      return ipcRenderer.invoke("workspace:getGitPanelMeta", { threadId, options }) as Promise<{
+      return ipcRenderer.invoke("workspace:getGitPanelMeta", { threadId, options }) as Promise<GitPanelSnapshot & {
         success: boolean
         isWorktree: boolean
         isGitRepo?: boolean
@@ -2069,6 +2013,7 @@ const api = {
         changedFilesTotal?: number
         hasPendingDiff: boolean
         hasPushableCommit: boolean
+        panelCardNumber?: string
         pendingCommits?: Array<{ hash: string; message: string; date: string }>
         trackedFiles?: string[]
         repositoryRoots?: string[]
@@ -2078,27 +2023,23 @@ const api = {
     },
     getGitPanelDiffs: (
       threadId: string,
-      options?: {
+      options?: GitPanelOperationOptions & {
         includeDiffs?: boolean
         includeChangedFiles?: boolean
         statusUntrackedMode?: "all" | "normal" | "no"
         visibleFileLimit?: number
-        worktreePath?: string
+        commitBindingVersion?: string
+        includeCommitTarget?: boolean
       }
-    ): Promise<{
+    ): Promise<GitPanelSnapshot & {
+      commitPreviewRevision?: string
+      unavailableFileCount?: number
+      commitPreviewTarget?: { root: string; scope: string; branch: string }
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -2108,20 +2049,15 @@ const api = {
       suggestedCommitMessage?: string
       error?: string
     }> => {
-      return ipcRenderer.invoke("workspace:getGitPanelDiffs", { threadId, options }) as Promise<{
+      return ipcRenderer.invoke("workspace:getGitPanelDiffs", { threadId, options }) as Promise<GitPanelSnapshot & {
+        commitPreviewRevision?: string
+        unavailableFileCount?: number
+        commitPreviewTarget?: { root: string; scope: string; branch: string }
         success: boolean
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -2135,21 +2071,16 @@ const api = {
     getGitPanelFileDiff: (
       threadId: string,
       filePath: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions & {
+        commitBindingVersion?: string
+        commitPreviewRevision?: string
+      }
     ): Promise<{
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }> => {
       return ipcRenderer.invoke("workspace:getGitPanelFileDiff", {
@@ -2161,15 +2092,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        file?: {
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }
+        file?: GitPanelFileDiffSummary
         error?: string
       }>
     },
@@ -2177,7 +2100,7 @@ const api = {
       threadId: string,
       targetPath: string,
       kind: "file" | "directory",
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{
       success: boolean
       entry?: string
@@ -2203,11 +2126,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -2218,11 +2137,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        }>
+        files: Array<GitPanelFileSummary>
         changedFilesTotal: number
         omittedFileCount: number
         hasPendingDiff: boolean
@@ -2247,7 +2162,7 @@ const api = {
       }>
     },
     cancelGitPanelReads: (
-      family?: "panel" | "changed-summary" | "summary" | "workspace-probe"
+      family?: "panel" | "knowledge-panel" | "changed-summary" | "summary" | "workspace-probe"
     ): Promise<void> => {
       return ipcRenderer.invoke("workspace:cancelGitPanelReads", family) as Promise<void>
     },
@@ -2318,35 +2233,28 @@ const api = {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: { worktreePath?: string; agentInitiated?: boolean }
-    ): Promise<{ success: boolean; error?: string }> => {
+      options?: GitPanelCommitOptions
+    ): Promise<GitPanelCommitResult> => {
       return ipcRenderer.invoke("workspace:commitWorktree", {
         threadId,
         message,
         filePaths,
         options
-      }) as Promise<{
-        success: boolean
-        error?: string
-      }>
+      }) as Promise<GitPanelCommitResult>
     },
     pushWorktree: (
       threadId: string,
-      options?: { worktreePath?: string }
-    ): Promise<{
-      success: boolean
+      options?: GitPanelPushOptions
+    ): Promise<GitPushOutcome & {
       autoCommitted?: boolean
-      error?: string
       steps?: Array<{
         step: "pull" | "commit" | "push" | "verify" | "final"
         status: "ok" | "failed" | "skipped"
         detail: string
       }>
     }> => {
-      return ipcRenderer.invoke("workspace:pushWorktree", { threadId, options }) as Promise<{
-        success: boolean
+      return ipcRenderer.invoke("workspace:pushWorktree", { threadId, options }) as Promise<GitPushOutcome & {
         autoCommitted?: boolean
-        error?: string
         steps?: Array<{
           step: "pull" | "commit" | "push" | "verify" | "final"
           status: "ok" | "failed" | "skipped"
@@ -2354,9 +2262,11 @@ const api = {
         }>
       }>
     },
+    cancelPushWorktree: (threadId: string, operationId: string): Promise<void> =>
+      ipcRenderer.invoke("workspace:cancelPushWorktree", { threadId, operationId }),
     pullWorktree: (
       threadId: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{ success: boolean; detail?: string; error?: string }> => {
       return ipcRenderer.invoke("workspace:pullWorktree", { threadId, options }) as Promise<{
         success: boolean
@@ -2367,7 +2277,7 @@ const api = {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: { worktreePath?: string }
+      options?: GitPanelRejectOptions
     ): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> => {
       return ipcRenderer.invoke("workspace:rejectWorktreeChanges", {
         threadId,
@@ -2382,7 +2292,7 @@ const api = {
     rejectWorktreeFile: (
       threadId: string,
       filePath: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{ success: boolean; error?: string }> => {
       return ipcRenderer.invoke("workspace:rejectWorktreeFile", {
         threadId,
@@ -2456,6 +2366,16 @@ const api = {
     }
   },
   file: {
+    readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
+      ipcRenderer.invoke("workspace:readDraftChatImage", request),
+    readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>
+      ipcRenderer.invoke("workspace:readMessageChatImages", request),
+    updateImageOwners: (request: ChatImageOwnerRequest): Promise<void> =>
+      ipcRenderer.invoke("workspace:updateChatImageOwners", request),
+    chatImageSubmissionStatus: (request: ChatImageStatusRequest): Promise<ChatImageSubmissionStatus> =>
+      ipcRenderer.invoke("workspace:chatImageSubmissionStatus", request),
+    attachWorkspaceImage: (request: WorkspaceChatImageRequest): Promise<ParsedAttachment> =>
+      ipcRenderer.invoke("workspace:attachChatImage", request),
     parseSelected: (
       request: AttachmentGrantParseRequest
     ): Promise<{
@@ -2464,6 +2384,15 @@ const api = {
       error?: string
     }> => {
       return ipcRenderer.invoke("file:parseSelected", request)
+    },
+    parseSelectedImage: (
+      request: SelectedImageGrantParseRequest
+    ): Promise<{
+      success: boolean
+      image?: ParsedInlineImage
+      error?: string
+    }> => {
+      return ipcRenderer.invoke("file:parseSelectedImage", request)
     },
     parseBytes: (
       request: AttachmentBytesParseRequest
@@ -2484,7 +2413,36 @@ const api = {
     },
     supportedExtensions: (): Promise<string[]> => {
       return ipcRenderer.invoke("file:supportedExtensions")
-    }
+    },
+    selectCode: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
+      ipcRenderer.invoke("file:select-code"),
+    selectPrototypeZip: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
+      ipcRenderer.invoke("file:select-prototype-zip"),
+    reauthorizePath: (payload: {
+      targetPath: string
+      kind: "file" | "directory"
+      defaultPath?: string
+    }): Promise<{ success: boolean; canceled?: boolean; grantedPath?: string; error?: string }> =>
+      ipcRenderer.invoke("file:reauthorize-path", payload),
+    readText: (
+      filePath: string
+    ): Promise<{
+      success: boolean
+      filename?: string
+      content?: string
+      error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+    }> => ipcRenderer.invoke("file:read-text", filePath),
+    readDataUrl: (
+      filePath: string
+    ): Promise<{
+      success: boolean
+      filename?: string
+      dataUrl?: string
+      size?: number
+      error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+    }> => ipcRenderer.invoke("file:read-data-url", filePath)
   },
   marketSkillShortcut: {
     get: (): Promise<MarketSkillShortcutResult<MarketSkillShortcutBinding>> =>
@@ -3041,6 +2999,18 @@ const api = {
       }
     }
   },
+  taskCommitBinding: {
+    onChanged: (callback) => {
+      const handler = (_: unknown, threadId: string): void => callback(threadId)
+      ipcRenderer.on("taskCommitBinding:changed", handler)
+      return () => { ipcRenderer.removeListener("taskCommitBinding:changed", handler) }
+    },
+    read: (threadId) => ipcRenderer.invoke("taskCommitBinding:read", threadId),
+    open: (threadId) => ipcRenderer.invoke("taskCommitBinding:open", threadId),
+    choose: (token) => ipcRenderer.invoke("taskCommitBinding:choose", token),
+    save: (token, card, roots) => ipcRenderer.invoke("taskCommitBinding:save", token, card, roots),
+    revoke: (token) => ipcRenderer.invoke("taskCommitBinding:revoke", token)
+  } satisfies TaskCommitBindingApi,
   autoCommit: {
     getSettings: (): Promise<AgentAutoCommitSettings> =>
       ipcRenderer.invoke("autoCommit:getSettings") as Promise<AgentAutoCommitSettings>,
@@ -3190,8 +3160,8 @@ const api = {
         ipcRenderer.removeListener("skill:intentRequest", handler)
       }
     },
-    intentResponse: (requestId: string, accepted: boolean): Promise<void> =>
-      ipcRenderer.invoke("skill:intentResponse", { requestId, accepted }) as Promise<void>,
+    intentResponse: (requestId: string, accepted: boolean): Promise<boolean> =>
+      ipcRenderer.invoke("skill:intentResponse", { requestId, accepted }) as Promise<boolean>,
     retryGeneration: (
       threadId: string,
       retryContext: { context: unknown; intentMode: string }
@@ -3207,6 +3177,7 @@ const api = {
       callback: (req: {
         threadId?: string
         requestId: string
+        source?: "proposal"
         skillId: string
         name: string
         description: string
@@ -3218,6 +3189,7 @@ const api = {
         req: {
           threadId?: string
           requestId: string
+          source?: "proposal"
           skillId: string
           name: string
           description: string
@@ -3237,12 +3209,17 @@ const api = {
         approved,
         content
       }) as Promise<void>,
+    onBtwRequestClosed: (callback: (request: BtwSkillRequestClosed) => void): (() => void) => {
+      const handler = (_event: unknown, request: BtwSkillRequestClosed): void => callback(request)
+      ipcRenderer.on("skill:btwRequestClosed", handler)
+      return () => ipcRenderer.removeListener("skill:btwRequestClosed", handler)
+    },
 
     // ── Streaming generation progress ──────────────────────────
     onGenerating: (
       callback: (event: {
         threadId?: string
-        phase: "start" | "token" | "done" | "error"
+        phase: "start" | "token" | "done" | "error" | "settled"
         text: string
       }) => void
     ): (() => void) => {
@@ -3250,7 +3227,7 @@ const api = {
         _: unknown,
         evt: {
           threadId?: string
-          phase: "start" | "token" | "done" | "error"
+          phase: "start" | "token" | "done" | "error" | "settled"
           text: string
         }
       ): void => {
@@ -4063,6 +4040,14 @@ const api = {
       ipcRenderer.invoke("featureGates:isEnabled", name, options)
   },
   dashboard: {
+    productModeOperations: (
+      range: { from: string; to: string },
+      opts?: { upperOrgLv1?: string[] }
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/product-mode-operations").ProductOperationsData
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:productModeOperations", range, opts),
     projectReportWorkspace: (): ReturnType<ProjectReportApi["projectReportWorkspace"]> =>
       ipcRenderer.invoke("dashboard:projectReportWorkspace"),
     projectReportRead: (
@@ -4138,6 +4123,7 @@ const api = {
       granularity: "day" | "week" | "month" | "custom",
       opts?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         fromLeanOnly?: boolean | null
         createdInRangeOnly?: boolean | null
         refreshProjects?: boolean
@@ -4150,6 +4136,7 @@ const api = {
       opts:
         | {
             upperOrgLv1?: string | string[] | null
+            selectedGroups?: ProjectMetricGroup[]
             fromLeanOnly?: boolean | null
             createdInRangeOnly?: boolean | null
           }
@@ -4178,16 +4165,14 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeOrgGroups", roomId, opts),
     knowledgeRoomPeople: (
       roomId: string,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeRoomPeople", roomId, opts),
-    knowledgeUserDetails: (opts?: {
-      upperOrgLv1?: string | string[] | null
-    }): Promise<{
+    knowledgeUserDetails: (opts?: DashboardOrgScope): Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
@@ -4201,9 +4186,7 @@ const api = {
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeActiveDetails", opts),
-    knowledgeReadDetails: (opts?: {
-      upperOrgLv1?: string | string[] | null
-    }): Promise<{
+    knowledgeReadDetails: (opts?: DashboardOrgScope): Promise<{
       success: boolean
       data?: KnowledgeReadDetails
       error?: string
@@ -4211,7 +4194,7 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeReadDetails", opts),
     knowledgeReadReaders: (
       file: KnowledgeReadFileRef,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{
       success: boolean
       data?: KnowledgeFileReaders
@@ -4220,16 +4203,14 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeReadReaders", file, opts),
     knowledgeProjectStats: (
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null; createdInRangeOnly?: boolean }
+      opts?: DashboardOrgScope & { createdInRangeOnly?: boolean }
     ): Promise<{
       success: boolean
       data?: KnowledgeProjectStats
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeProjectStats", range, opts),
-    knowledgeRecentConstraintFiles: (opts?: {
-      upperOrgLv1?: string | string[] | null
-    }): Promise<{
+    knowledgeRecentConstraintFiles: (opts?: DashboardOrgScope): Promise<{
       success: boolean
       data?: KnowledgeRecentConstraintFiles
       error?: string
@@ -4237,18 +4218,54 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeRecentConstraintFiles", opts),
     knowledgeCommitRate: (
       range: { from: string; to: string },
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:knowledgeCommitRate", range, opts),
     efficiency: (
       range: { from: string; to: string },
-      opts?: { upperOrgLv1?: string | string[] | null } & EfficiencyPluginFilter
+      opts?: {
+        upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
+        factRefreshKey?: number
+      } & EfficiencyPluginFilter
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:efficiency", range, opts),
     projectMetricGroupOptions: (
-      filters: Pick<ProjectMetricFilters, "range" | "upperOrgLv1">
-    ): Promise<{ success: boolean; data?: string[]; error?: string }> =>
+      filters: ProjectMetricGroupOptions
+    ): Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectMetricGroupOptions", filters),
+    featureDeliveryOrgOptions: (
+      filters: FeatureDeliveryFilters
+    ): Promise<{ success: boolean; data?: FeatureDeliveryOrgOptions; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDeliveryOrgOptions", filters),
+    featureDelivery: (
+      filters: FeatureDeliveryFilters,
+      page: number,
+      pageSize: number
+    ): Promise<{ success: boolean; data?: FeatureDeliveryPage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDelivery", filters, page, pageSize),
+    featureDeliveryExport: (
+      filters: FeatureDeliveryFilters
+    ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDeliveryExport", filters),
+    personalEfficiency: (
+      filters: PersonalEfficiencyFilters,
+      sapId?: string
+    ): Promise<{ success: boolean; data?: PersonalEfficiencyData; error?: string }> =>
+      ipcRenderer.invoke("dashboard:personalEfficiency", filters, sapId),
+    personalEfficiencyExport: (
+      filters: PersonalEfficiencyFilters,
+      options?: PersonalEfficiencyExportOptions
+    ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
+      ipcRenderer.invoke("dashboard:personalEfficiencyExport", filters, options),
+    projectMetricOverview: (
+      filters: ProjectMetricFilters
+    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
+      ipcRenderer.invoke("dashboard:projectMetricOverview", filters),
+    projectMetricIndicatorExport: (
+      filters: ProjectMetricFilters
+    ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
+      ipcRenderer.invoke("dashboard:projectMetricIndicatorExport", filters),
     projectMetricSummary: (
       filters: ProjectMetricFilters
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
@@ -4289,6 +4306,7 @@ const api = {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         status?: "active" | "archived" | null
         page?: number
         pageSize?: number
@@ -4303,6 +4321,7 @@ const api = {
       range: { from: string; to: string },
       opts?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         fromLeanOnly?: boolean | null
         createdInRangeOnly?: boolean | null
       }
@@ -4313,7 +4332,7 @@ const api = {
     projectModeTraces: (
       projectId: string,
       range: { from: string; to: string } | null,
-      options?: {
+      options?: DashboardOrgScope & {
         limit?: number
         page?: number
         pageSize?: number
@@ -4332,26 +4351,27 @@ const api = {
       projectId: string,
       featureSlug: string,
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeFeatureNodes", projectId, featureSlug, range, opts),
     projectModeOperationalDetails: (
       scope: { projectId: string; featureSlug?: string; nodeName?: string },
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeOperationalDetails", scope, range, opts),
     projectModeStageAnalysis: (
       projectId: string,
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null; featureSlug?: string }
+      opts?: DashboardOrgScope & { featureSlug?: string }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeStageAnalysis", projectId, range, opts),
     pluginAggregate: (
       adapterName: string,
-      range: { from: string; to: string }
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:pluginAggregate", adapterName, range),
+      ipcRenderer.invoke("dashboard:pluginAggregate", adapterName, range, scope),
     projectModeFeatureCommits: (
       projectId: string,
       featureSlug: string,
@@ -4363,6 +4383,7 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke(
@@ -4382,19 +4403,23 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeProjectCommits", projectId, range, options),
     botOverview: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
-    ): Promise<{ success: boolean; data?: import("../shared/bots/telemetry").BotOverviewData; error?: string }> =>
-      ipcRenderer.invoke("dashboard:botOverview", range, granularity, opts),
+      opts?: DashboardOrgScope
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/bots/telemetry").BotOverviewData
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:botOverview", range, granularity, opts),
     botActiveUsers: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null },
+      opts?: DashboardOrgScope,
       cursor?: string
     ): Promise<{
       success: boolean
@@ -4404,15 +4429,17 @@ const api = {
     overview: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:overview", range, granularity, opts),
     modelStats: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:modelStats", range, granularity, opts),
+    overviewGroupOptions: (rooms: string[], tab: DashboardOverviewTab) =>
+      ipcRenderer.invoke("dashboard:overviewGroupOptions", rooms, tab),
     orgOptions: (range: {
       from: string
       to: string
@@ -4421,19 +4448,22 @@ const api = {
     userStats: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:userStats", range, granularity, opts),
     userList: (
       range: { from: string; to: string },
       options?: {
         pageSize?: number
+        selectedGroups?: ProjectMetricGroup[]
         afterKey?: Record<string, string | number> | null
         keyword?: string | null
         upperOrgLv1?: string | null
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:userList", range, options),
+    userGenerationSplit: (sapId: string, range: { from: string; to: string }): Promise<{ success: boolean; data?: UserGenerationSplit; error?: string }> =>
+      ipcRenderer.invoke("dashboard:userGenerationSplit", sapId, range),
     userDetail: (
       sapId: string,
       range: { from: string; to: string },
@@ -4452,6 +4482,7 @@ const api = {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -4466,6 +4497,7 @@ const api = {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -4538,19 +4570,19 @@ const api = {
     productivity: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:productivity", range, granularity, opts),
     feedback: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:feedback", range, granularity, opts),
     advancedFeatures: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:advancedFeatures", range, granularity, opts),
     skillRecentTraces: (
@@ -4587,6 +4619,8 @@ const api = {
       options?:
         | number
         | {
+            upperOrgLv1?: string | string[] | null
+            selectedGroups?: ProjectMetricGroup[]
             projectMode?: boolean
             page?: number
             pageSize?: number
@@ -4606,6 +4640,7 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:commitDetails", range, options),
@@ -4617,6 +4652,7 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -4911,6 +4947,13 @@ const api = {
         projectId,
         slug
       }) as Promise<HarnessRunDetailViewModel>,
+    getArchiveArtifactsOptions: (
+      projectId: string,
+      slug: string
+    ): Promise<HarnessArchiveArtifactsOptions> =>
+      ipcRenderer.invoke("harnessBoard:getArchiveArtifactsOptions", projectId, slug),
+    archiveArtifacts: (input: HarnessArchiveArtifactsInput): Promise<{ writePath: string }> =>
+      ipcRenderer.invoke("harnessBoard:archiveArtifacts", input),
     refreshRunArtifactGrant: (
       input: HarnessRunArtifactGrantRefreshInput
     ): Promise<HarnessRunArtifactGrantRefreshResult> =>
@@ -4967,6 +5010,702 @@ const api = {
       return () => ipcRenderer.removeListener("harnessBoard:managedRunThreadCreated", handler)
     }
   },
+  design: {
+    importTemplate: ((source, designSystemKey) =>
+      ipcRenderer.invoke(
+        "design:import-template",
+        source,
+        designSystemKey
+      )) satisfies DesignTemplateApi["importTemplate"],
+    updateTemplateAssociation: ((reference, designSystemKey) =>
+      ipcRenderer.invoke("design:update-template-association", reference, designSystemKey)
+    ) satisfies DesignTemplateApi["updateTemplateAssociation"],
+    listImportedTemplates: (() =>
+      ipcRenderer.invoke(
+        "design:list-imported-templates"
+      )) satisfies DesignTemplateApi["listImportedTemplates"],
+    readTemplate: ((reference) =>
+      ipcRenderer.invoke(
+        "design:read-template",
+        reference
+      )) satisfies DesignTemplateApi["readTemplate"],
+    readSystem: ((id) =>
+      ipcRenderer.invoke("design:read-system", id)) satisfies DesignSystemLibraryApi["readSystem"],
+    saveSystem: ((draft) =>
+      ipcRenderer.invoke(
+        "design:save-system",
+        draft
+      )) satisfies DesignSystemLibraryApi["saveSystem"],
+    selectSystemFile: (() =>
+      ipcRenderer.invoke(
+        "design:select-system-file"
+      )) satisfies DesignSystemLibraryApi["selectSystemFile"],
+    exportSystem: ((content) =>
+      ipcRenderer.invoke(
+        "design:export-system",
+        content
+      )) satisfies DesignSystemLibraryApi["exportSystem"],
+    extractSystem: ((request) =>
+      ipcRenderer.invoke(
+        "design:extract-system",
+        request
+      )) satisfies DesignSystemLibraryApi["extractSystem"],
+    cancelSystemExtraction: ((requestId) =>
+      ipcRenderer.invoke(
+        "design:cancel-system-extraction",
+        requestId
+      )) satisfies DesignSystemLibraryApi["cancelSystemExtraction"],
+    onSystemExtractionProgress: ((callback) => {
+      const listener = (
+        _event: Electron.IpcRendererEvent,
+        progress: Parameters<typeof callback>[0]
+      ) => callback(progress)
+      ipcRenderer.on(DESIGN_SYSTEM_EXTRACTION_PROGRESS, listener)
+      return () => ipcRenderer.removeListener(DESIGN_SYSTEM_EXTRACTION_PROGRESS, listener)
+    }) satisfies DesignSystemLibraryApi["onSystemExtractionProgress"],
+    sessions: {
+      inspectEditable: (id) => ipcRenderer.invoke("design:inspect-editable", id),
+      edit: (id, command) => ipcRenderer.invoke("design:direct-edit", { id, command }),
+      tweak: (id, command) => ipcRenderer.invoke("design:session-tweak", { id, command }),
+      patchHistory: (id, operation, revision) =>
+        ipcRenderer.invoke("design:patch-history", { id, operation, revision }),
+      previewVisible: (id, runId, revision) =>
+        ipcRenderer.invoke("design:preview-visible", { id, runId, revision }),
+      migrate: (seeds) => ipcRenderer.invoke("design:sessions-migrate", seeds),
+      list: () => ipcRenderer.invoke("design:sessions-list"),
+      create: (seed) => ipcRenderer.invoke("design:session-create", seed),
+      open: (id) => ipcRenderer.invoke("design:session-open", id),
+      close: (id) => ipcRenderer.invoke("design:session-close", id),
+      patch: (id, patch, meta) => ipcRenderer.invoke("design:session-patch", { id, patch, meta }),
+      patchUi: (id, patch) => ipcRenderer.invoke("design:session-ui-patch", { id, patch }),
+      start: (request) => ipcRenderer.invoke("design:session-start", request),
+      stop: (id) => ipcRenderer.invoke("design:session-stop", id),
+      setWorkspace: (id, path) => ipcRenderer.invoke("design:session-workspace", { id, path }),
+      retry: (id, requestId) => ipcRenderer.invoke("design:session-retry", { id, requestId }),
+      delete: (id) => ipcRenderer.invoke("design:session-delete", id),
+      markRead: (id, seq) => ipcRenderer.invoke("design:session-read", { id, seq }),
+      onChange: (listener) => {
+        const handler = (_event: unknown, change: DesignSessionChange) => listener(change)
+        ipcRenderer.on("design:sessions-changed", handler)
+        return () => ipcRenderer.removeListener("design:sessions-changed", handler)
+      }
+    } satisfies DesignSessionApi,
+    generate: (
+      sessionId: string,
+      prompt: string,
+      onEvent: (event: {
+        type: string
+        token?: string
+        html?: string
+        error?: string
+        event?: unknown
+        artifactPath?: string
+        metadata?: unknown
+      }) => void,
+      modelId?: string,
+      history?: Array<{ role: "user" | "assistant"; content: string }>,
+      tabId?: string
+    ): (() => void) => {
+      const channel = `design:stream:${sessionId}`
+      const handler = (
+        _: unknown,
+        data: {
+          type: string
+          token?: string
+          html?: string
+          error?: string
+          event?: unknown
+          artifactPath?: string
+          metadata?: unknown
+        }
+      ): void => {
+        onEvent(data)
+        if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
+          if (data.type === "error") {
+            ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
+          }
+          ipcRenderer.removeListener(channel, handler)
+        }
+      }
+      ipcRenderer.on(channel, handler)
+      ipcRenderer.send("design:generate", { sessionId, prompt, modelId, history, tabId })
+      return () => ipcRenderer.removeListener(channel, handler)
+    },
+    storeHtml: (tabId: string, html: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke("design:store-html", tabId, html),
+    saveArtifact: (
+      tabId: string,
+      html: string,
+      workspacePath?: string,
+      metadata?: Record<string, unknown>
+    ): Promise<{ success: boolean; filePath?: string; error?: string }> =>
+      ipcRenderer.invoke("design:save-artifact", {
+        tabId,
+        html,
+        workspacePath,
+        metadata
+      }) as Promise<{
+        success: boolean
+        filePath?: string
+        error?: string
+      }>,
+    saveArtifactFile: (
+      filePath: string,
+      html: string,
+      workspacePath?: string,
+      metadata?: Record<string, unknown>
+    ): Promise<{ success: boolean; filePath?: string; error?: string }> =>
+      ipcRenderer.invoke("design:save-artifact-file", {
+        filePath,
+        html,
+        workspacePath,
+        metadata
+      }) as Promise<{
+        success: boolean
+        filePath?: string
+        error?: string
+      }>,
+    importFromUrl: ((request) =>
+      ipcRenderer.invoke(
+        "design:import-url",
+        request
+      )) satisfies DesignUrlImportApi["importFromUrl"],
+    cancelUrlImport: ((requestId) =>
+      ipcRenderer.invoke(
+        "design:cancel-url-import",
+        requestId
+      )) satisfies DesignUrlImportApi["cancelUrlImport"],
+    finishUrlImport: ((requestId, keep) =>
+      ipcRenderer.invoke(
+        "design:finish-url-import",
+        requestId,
+        keep
+      )) satisfies DesignUrlImportApi["finishUrlImport"],
+    prepareUrlImportForEditing: ((requestId, sessionId) =>
+      ipcRenderer.invoke(
+        "design:prepare-url-import-for-editing",
+        requestId,
+        sessionId
+      )) satisfies DesignUrlImportApi["prepareUrlImportForEditing"],
+    openImportBrowser: ((url) =>
+      ipcRenderer.invoke(
+        "design:open-import-browser",
+        url
+      )) satisfies DesignUrlImportApi["openImportBrowser"],
+    controlImportInteractions: ((action) =>
+      ipcRenderer.invoke("design:control-import-interactions", action)
+    ) satisfies DesignUrlImportApi["controlImportInteractions"],
+    onUrlImportProgress: ((callback) => {
+      const listener = (_event: unknown, progress: Parameters<typeof callback>[0]) =>
+        callback(progress)
+      ipcRenderer.on("design:import-url-progress", listener)
+      return () => ipcRenderer.removeListener("design:import-url-progress", listener)
+    }) satisfies DesignUrlImportApi["onUrlImportProgress"],
+    pickImportHtmlOrZip: (): Promise<{
+      canceled: boolean
+      filePath?: string
+      error?: string
+    }> => ipcRenderer.invoke("design:pick-import-html-or-zip"),
+    stageImportPackage: (
+      filePath: string,
+      workspacePath?: string
+    ): Promise<DesignPackageStageResult> =>
+      ipcRenderer.invoke("design:stage-import-package", { filePath, workspacePath }),
+    cancelImportPackage: (stageId: string): Promise<{ canceled: boolean }> =>
+      ipcRenderer.invoke("design:cancel-import-package", { stageId }),
+    commitImportPackage: (
+      params: DesignPackageCommitParams
+    ): Promise<{
+      success: boolean
+      snapshot?: DesignSessionSnapshot
+      artifactPackage?: DesignArtifactPackageRef | null
+      missingAssets?: string[]
+      outOfScopeAssets?: string[]
+      warnings?: string[]
+      error?: string
+    }> => ipcRenderer.invoke("design:commit-import-package", params),
+    acquirePreviewUrl: (
+      sessionId: string,
+      kind: "canvas" | "draft",
+      runId?: string
+    ): Promise<{
+      success: boolean
+      ticket?: DesignAssetPreviewTicket
+      error?: string
+    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId }),
+    releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
+      ipcRenderer.invoke("design:release-preview-url", { token }),
+    importPrototypeZip: (
+      filePath: string,
+      options?: {
+        workspacePath?: string
+        sessionId?: string | null
+        createNew?: boolean
+        designSystemId?: string | null
+      }
+    ): Promise<{
+      success: boolean
+      html?: string
+      title?: string
+      imageCount?: number
+      metadataCount?: number
+      snapshot?: DesignSessionSnapshot
+      artifactPackage?: DesignArtifactPackageRef | null
+      error?: string
+    }> =>
+      ipcRenderer.invoke("design:import-prototype-zip", { filePath, ...options }) as Promise<{
+        success: boolean
+        html?: string
+        title?: string
+        imageCount?: number
+        metadataCount?: number
+        snapshot?: DesignSessionSnapshot
+        artifactPackage?: DesignArtifactPackageRef | null
+        error?: string
+      }>,
+    syncContextFiles: (params: {
+      workspacePath?: string
+      designSessionId?: string
+      kind: "attachments" | "code"
+      files: Array<{ filename: string; sourcePath?: string; content?: string }>
+    }): Promise<{
+      success: boolean
+      dirPath?: string
+      files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
+      error?: string
+    }> =>
+      ipcRenderer.invoke("design:sync-context-files", params) as Promise<{
+        success: boolean
+        dirPath?: string
+        files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
+        error?: string
+      }>,
+    readArtifact: (
+      tabId: string,
+      workspacePath?: string
+    ): Promise<{ success: boolean; filePath?: string; html?: string; error?: string }> =>
+      ipcRenderer.invoke("design:read-artifact", { tabId, workspacePath }) as Promise<{
+        success: boolean
+        filePath?: string
+        html?: string
+        error?: string
+      }>,
+    readArtifactFile: (
+      filePath: string,
+      workspacePath?: string
+    ): Promise<{ success: boolean; filePath?: string; html?: string; error?: string }> =>
+      ipcRenderer.invoke("design:read-artifact-file", { filePath, workspacePath }) as Promise<{
+        success: boolean
+        filePath?: string
+        html?: string
+        error?: string
+      }>,
+    getArtifactPackageInfo: (
+      filePath: string,
+      workspacePath?: string,
+      sessionId?: string
+    ): Promise<{
+      success: boolean
+      filePath?: string
+      dirPath?: string
+      entryRelativePath?: string
+      relatedFileCount?: number
+      isPackage?: boolean
+      error?: string
+    }> =>
+      ipcRenderer.invoke("design:get-artifact-package-info", {
+        filePath,
+        workspacePath,
+        sessionId
+      }) as Promise<{
+        success: boolean
+        filePath?: string
+        dirPath?: string
+        entryRelativePath?: string
+        relatedFileCount?: number
+        isPackage?: boolean
+        error?: string
+      }>,
+    exportArtifactPackage: (
+      filePath: string,
+      workspacePath?: string,
+      options?: { sessionId?: string; suggestedName?: string; saveDialog?: boolean }
+    ): Promise<{
+      success: boolean
+      fileName?: string
+      savedPath?: string
+      canceled?: boolean
+      buffer?: ArrayBuffer
+      relatedFileCount?: number
+      error?: string
+    }> =>
+      ipcRenderer.invoke("design:export-artifact-package", {
+        filePath,
+        workspacePath,
+        ...options
+      }) as Promise<{
+        success: boolean
+        fileName?: string
+        savedPath?: string
+        canceled?: boolean
+        buffer?: ArrayBuffer
+        relatedFileCount?: number
+        error?: string
+      }>,
+    listSystems: (): Promise<DesignSystemInfo[]> => ipcRenderer.invoke("design:list-systems"),
+    listTemplates: (): Promise<DesignTemplateInfo[]> => ipcRenderer.invoke("design:list-templates"),
+    /**
+     * Full Agent Runtime path — gives Design access to Skills, MCP tools,
+     * Hooks, Approvals and context summarisation.
+     * Uses tabId as the LangGraph thread ID so multi-turn is handled natively
+     * by the checkpoint store (no manual apiHistory management needed).
+     */
+    agentGenerate: (
+      sessionId: string,
+      prompt: string,
+      onEvent: (event: {
+        type: string
+        token?: string
+        html?: string
+        error?: string
+        event?: unknown
+        artifactPath?: string
+        metadata?: unknown
+      }) => void,
+      tabId: string,
+      modelId?: string,
+      imageData?: string,
+      mimeType?: string,
+      currentHtml?: string,
+      skill?: { name: string; path: string },
+      workspacePath?: string,
+      artifactId?: string,
+      sourceArtifactPath?: string,
+      designSessionId?: string,
+      designSystemId?: string
+    ): (() => void) => {
+      const channel = `design:stream:${sessionId}`
+      const handler = (
+        _: unknown,
+        data: {
+          type: string
+          token?: string
+          html?: string
+          error?: string
+          event?: unknown
+          artifactPath?: string
+          metadata?: unknown
+        }
+      ): void => {
+        onEvent(data)
+        if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
+          if (data.type === "error") {
+            ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
+          }
+          ipcRenderer.removeListener(channel, handler)
+        }
+      }
+      ipcRenderer.on(channel, handler)
+      ipcRenderer.send("design:agent-generate", {
+        sessionId,
+        prompt,
+        modelId,
+        tabId,
+        imageData,
+        mimeType,
+        currentHtml,
+        skill,
+        workspacePath,
+        artifactId,
+        sourceArtifactPath,
+        designSessionId,
+        designSystemId
+      })
+      return () => ipcRenderer.removeListener(channel, handler)
+    },
+    askQuestions: (
+      sessionId: string,
+      prompt: string,
+      onEvent: (event: {
+        type: string
+        question?: unknown
+        questions?: unknown[]
+        error?: string
+      }) => void,
+      modelId?: string,
+      designSystemId?: string
+    ): (() => void) => {
+      const channel = `design:questions:${sessionId}`
+      const handler = (
+        _: unknown,
+        data: { type: string; question?: unknown; questions?: unknown[]; error?: string }
+      ): void => {
+        onEvent(data)
+        if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
+          if (data.type === "error") {
+            ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
+          }
+          ipcRenderer.removeListener(channel, handler)
+        }
+      }
+      ipcRenderer.on(channel, handler)
+      ipcRenderer.send("design:ask-questions", { sessionId, prompt, modelId, designSystemId })
+      return () => ipcRenderer.removeListener(channel, handler)
+    },
+    generateFromImage: (
+      sessionId: string,
+      prompt: string,
+      imageData: string,
+      mimeType: string,
+      onEvent: (event: { type: string; token?: string; html?: string; error?: string }) => void,
+      modelId?: string,
+      designSystemId?: string
+    ): (() => void) => {
+      const channel = `design:image-stream:${sessionId}`
+      const handler = (
+        _: unknown,
+        data: { type: string; token?: string; html?: string; error?: string }
+      ): void => {
+        onEvent(data)
+        if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
+          if (data.type === "error") {
+            ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
+          }
+          ipcRenderer.removeListener(channel, handler)
+        }
+      }
+      ipcRenderer.on(channel, handler)
+      ipcRenderer.send("design:generate-from-image", {
+        sessionId,
+        prompt,
+        imageData,
+        mimeType,
+        modelId,
+        designSystemId
+      })
+      return () => ipcRenderer.removeListener(channel, handler)
+    },
+    cancel: (sessionId: string): Promise<void> => ipcRenderer.invoke("design:cancel", sessionId),
+    saveVariant: (variantId: string, html: string): Promise<{ filePath: string }> =>
+      ipcRenderer.invoke("design:save-variant", variantId, html)
+  },
+  designMarket: {
+    getActor: (() =>
+      ipcRenderer.invoke("design-market:get-actor")) satisfies DesignMarketApi["getActor"],
+    listCatalog: ((query) =>
+      ipcRenderer.invoke("design-market:list-catalog", query)) satisfies DesignMarketApi["listCatalog"],
+    getSystemDetail: ((systemId) =>
+      ipcRenderer.invoke(
+        "design-market:get-system-detail",
+        systemId
+      )) satisfies DesignMarketApi["getSystemDetail"],
+    getTemplateDetail: ((templateId) =>
+      ipcRenderer.invoke(
+        "design-market:get-template-detail",
+        templateId
+      )) satisfies DesignMarketApi["getTemplateDetail"],
+    listMyUploads: (() =>
+      ipcRenderer.invoke("design-market:list-my-uploads")) satisfies DesignMarketApi["listMyUploads"],
+    listDownloaded: (() =>
+      ipcRenderer.invoke("design-market:list-downloaded")) satisfies DesignMarketApi["listDownloaded"],
+    extractPalette: ((markdown) =>
+      ipcRenderer.invoke(
+        "design-market:extract-palette",
+        markdown
+      )) satisfies DesignMarketApi["extractPalette"],
+    pickSystemMarkdownFile: (() =>
+      ipcRenderer.invoke(
+        "design-market:pick-system-markdown"
+      )) satisfies DesignMarketApi["pickSystemMarkdownFile"],
+    createSystemDraft: ((input) =>
+      ipcRenderer.invoke(
+        "design-market:create-system-draft",
+        input
+      )) satisfies DesignMarketApi["createSystemDraft"],
+    createSystemDraftFromLocal: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:create-system-draft-from-local",
+        localSystemId
+      )) satisfies DesignMarketApi["createSystemDraftFromLocal"],
+    saveSystemDraft: ((input) =>
+      ipcRenderer.invoke(
+        "design-market:save-system-draft",
+        input
+      )) satisfies DesignMarketApi["saveSystemDraft"],
+    discardSystemDraft: ((systemId) =>
+      ipcRenderer.invoke(
+        "design-market:discard-system-draft",
+        systemId
+      )) satisfies DesignMarketApi["discardSystemDraft"],
+    publishSystem: ((input) =>
+      ipcRenderer.invoke(
+        "design-market:publish-system",
+        input
+      )) satisfies DesignMarketApi["publishSystem"],
+    setSystemStatus: ((systemId, status) =>
+      ipcRenderer.invoke(
+        "design-market:set-system-status",
+        systemId,
+        status
+      )) satisfies DesignMarketApi["setSystemStatus"],
+    deleteSystem: ((systemId) =>
+      ipcRenderer.invoke(
+        "design-market:delete-system",
+        systemId
+      )) satisfies DesignMarketApi["deleteSystem"],
+    pickAndStageTemplatePackage: ((source) =>
+      ipcRenderer.invoke(
+        "design-market:pick-and-stage-template",
+        source
+      )) satisfies DesignMarketApi["pickAndStageTemplatePackage"],
+    stageLocalTemplatePackage: ((reference) =>
+      ipcRenderer.invoke(
+        "design-market:stage-local-template",
+        reference
+      )) satisfies DesignMarketApi["stageLocalTemplatePackage"],
+    pickManualCoverImage: (() =>
+      ipcRenderer.invoke(
+        "design-market:pick-manual-cover"
+      )) satisfies DesignMarketApi["pickManualCoverImage"],
+    createTemplateDraft: ((input) =>
+      ipcRenderer.invoke(
+        "design-market:create-template-draft",
+        input
+      )) satisfies DesignMarketApi["createTemplateDraft"],
+    saveTemplateDraft: ((input) =>
+      ipcRenderer.invoke(
+        "design-market:save-template-draft",
+        input
+      )) satisfies DesignMarketApi["saveTemplateDraft"],
+    discardTemplateDraft: ((templateId) =>
+      ipcRenderer.invoke(
+        "design-market:discard-template-draft",
+        templateId
+      )) satisfies DesignMarketApi["discardTemplateDraft"],
+    publishTemplate: ((input) =>
+      ipcRenderer.invoke(
+        "design-market:publish-template",
+        input
+      )) satisfies DesignMarketApi["publishTemplate"],
+    setTemplateStatus: ((templateId, status) =>
+      ipcRenderer.invoke(
+        "design-market:set-template-status",
+        templateId,
+        status
+      )) satisfies DesignMarketApi["setTemplateStatus"],
+    deleteTemplate: ((templateId) =>
+      ipcRenderer.invoke(
+        "design-market:delete-template",
+        templateId
+      )) satisfies DesignMarketApi["deleteTemplate"],
+    setTemplateVisibilityBySystemOwner: ((templateId, visibility, reason) =>
+      ipcRenderer.invoke(
+        "design-market:set-template-visibility",
+        templateId,
+        visibility,
+        reason
+      )) satisfies DesignMarketApi["setTemplateVisibilityBySystemOwner"],
+    adminTakedown: ((kind, assetId, reason) =>
+      ipcRenderer.invoke(
+        "design-market:admin-takedown",
+        kind,
+        assetId,
+        reason
+      )) satisfies DesignMarketApi["adminTakedown"],
+    adminRestore: ((kind, assetId, reason) =>
+      ipcRenderer.invoke(
+        "design-market:admin-restore",
+        kind,
+        assetId,
+        reason
+      )) satisfies DesignMarketApi["adminRestore"],
+    planDownload: ((kind, assetId, versionId, selectedLocalSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:plan-download",
+        kind,
+        assetId,
+        versionId,
+        selectedLocalSystemId
+      )) satisfies DesignMarketApi["planDownload"],
+    downloadSystem: ((systemId, versionId) =>
+      ipcRenderer.invoke(
+        "design-market:download-system",
+        systemId,
+        versionId
+      )) satisfies DesignMarketApi["downloadSystem"],
+    downloadTemplate: ((templateId, versionId, selectedLocalSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:download-template",
+        templateId,
+        versionId,
+        selectedLocalSystemId
+      )) satisfies DesignMarketApi["downloadTemplate"],
+    cancelDownload: ((downloadKey) =>
+      ipcRenderer.invoke(
+        "design-market:cancel-download",
+        downloadKey
+      )) satisfies DesignMarketApi["cancelDownload"],
+    countAffectedTemplatesForSystemRemoval: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:count-affected-templates",
+        localSystemId
+      )) satisfies DesignMarketApi["countAffectedTemplatesForSystemRemoval"],
+    removeSystemFromPicker: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:remove-system",
+        localSystemId
+      )) satisfies DesignMarketApi["removeSystemFromPicker"],
+    restoreSystemToPicker: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:restore-system",
+        localSystemId
+      )) satisfies DesignMarketApi["restoreSystemToPicker"],
+    removeTemplateFromPicker: ((localTemplateId) =>
+      ipcRenderer.invoke(
+        "design-market:remove-template",
+        localTemplateId
+      )) satisfies DesignMarketApi["removeTemplateFromPicker"],
+    restoreTemplateToPicker: ((localTemplateId) =>
+      ipcRenderer.invoke(
+        "design-market:restore-template",
+        localTemplateId
+      )) satisfies DesignMarketApi["restoreTemplateToPicker"],
+    uninstallSystem: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:uninstall-system",
+        localSystemId
+      )) satisfies DesignMarketApi["uninstallSystem"],
+    uninstallTemplate: ((localTemplateId) =>
+      ipcRenderer.invoke(
+        "design-market:uninstall-template",
+        localTemplateId
+      )) satisfies DesignMarketApi["uninstallTemplate"],
+    copySystemToLocal: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:copy-system-local",
+        localSystemId
+      )) satisfies DesignMarketApi["copySystemToLocal"],
+    copyTemplateToLocal: ((localTemplateId) =>
+      ipcRenderer.invoke(
+        "design-market:copy-template-local",
+        localTemplateId
+      )) satisfies DesignMarketApi["copyTemplateToLocal"],
+    previewDownloadedTemplate: ((localTemplateId, entryPath) =>
+      ipcRenderer.invoke(
+        "design-market:preview-downloaded-template",
+        localTemplateId,
+        entryPath
+      )) satisfies DesignMarketApi["previewDownloadedTemplate"],
+    onDownloadProgress: ((callback) => {
+      const listener = (
+        _event: Electron.IpcRendererEvent,
+        event: Parameters<typeof callback>[0]
+      ) => callback(event)
+      ipcRenderer.on(DESIGN_MARKET_DOWNLOAD_PROGRESS, listener)
+      return () => ipcRenderer.removeListener(DESIGN_MARKET_DOWNLOAD_PROGRESS, listener)
+    }) satisfies DesignMarketApi["onDownloadProgress"]
+  },
+  requirements: requirementsApi,
   app: {
     restart: (): Promise<void> => ipcRenderer.invoke("app:restart") as Promise<void>
   },
@@ -5078,14 +5817,15 @@ const api = {
   },
   gitPanel: {
     getCommitHistory: (
-      threadId: string
+      threadId: string,
+      options?: GitPanelOperationOptions
     ): Promise<{
       success: boolean
       projectPath: string | null
       records: GitCommitHistoryRecord[]
       error?: string
     }> =>
-      ipcRenderer.invoke("git-panel:getCommitHistory", { threadId }) as Promise<{
+      ipcRenderer.invoke("git-panel:getCommitHistory", { threadId, options }) as Promise<{
         success: boolean
         projectPath: string | null
         records: GitCommitHistoryRecord[]

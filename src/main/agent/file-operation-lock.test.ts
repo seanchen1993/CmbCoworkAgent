@@ -1,4 +1,14 @@
-import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile
+} from "node:fs/promises"
 import fsPromises from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -6,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   withFileOperation,
   withWorkspaceExecution,
+  withWorkspaceFileWrites,
   WorkspaceExecutionLockUnavailableError
 } from "./file-operation-lock"
 
@@ -93,38 +104,113 @@ describe("shared file resources", () => {
     expect(handler).toHaveBeenCalledTimes(1)
   })
 
-  it("rejects a queued path whose alias now points to a different file", async () => {
+  it("queues a nested workspace writer until the rewind publication link is removed", async () => {
     const root = await fixture()
-    const real = join(root, "real")
-    const other = join(root, "other")
-    const alias = join(root, "alias")
-    await Promise.all([mkdir(real), mkdir(other)])
-    await Promise.all([writeFile(join(real, "a"), "old"), writeFile(join(other, "a"), "new")])
-    await symlink(real, alias, process.platform === "win32" ? "junction" : "dir")
-    const entered = deferred()
+    const workspace = join(root, "nested")
+    const target = join(workspace, "file")
+    const staged = join(workspace, "stage")
+    const backup = join(workspace, "backup")
+    await mkdir(workspace)
+    await writeFile(target, "after the first turn")
+    await writeFile(staged, "before the first turn")
+    const published = deferred()
     const release = deferred()
-    const resolvedAlias = deferred()
-    const original = fsPromises.realpath
-    vi.spyOn(fsPromises, "realpath").mockImplementation(async (target) => {
-      const resolved = await original(target)
-      if (String(target) === join(alias, "a")) resolvedAlias.resolve()
-      return resolved
+    const queued = deferred()
+    const controller = new AbortController()
+    const addListener = controller.signal.addEventListener.bind(controller.signal)
+    vi.spyOn(controller.signal, "addEventListener").mockImplementation((...args) => {
+      addListener(...args)
+      if (args[0] === "abort") queued.resolve()
     })
-    const holder = withFileOperation(root, join(real, "a"), "write", async () => {
-      entered.resolve()
+    const rewind = withWorkspaceFileWrites(root, [target], async () => {
+      await rename(target, backup)
+      await link(staged, target)
+      published.resolve()
       await release.promise
+      await unlink(staged)
     })
-    await entered.promise
-    const handler = vi.fn(async () => undefined)
-    const pending = withFileOperation(root, join(alias, "a"), "write", handler)
-    const rejected = expect(pending).rejects.toThrow("File path changed")
-    await resolvedAlias.promise
-    await rm(alias)
-    await symlink(other, alias, process.platform === "win32" ? "junction" : "dir")
-    release.resolve()
-    await Promise.all([holder, rejected])
-    expect(handler).not.toHaveBeenCalled()
+    await published.promise
+    const writer = withFileOperation(
+      workspace,
+      target,
+      "write",
+      async () => {
+        const current = await readFile(target, "utf8")
+        await writeFile(target, `${current}, then edited in the nested workspace`)
+      },
+      controller.signal
+    )
+    try {
+      expect(
+        await Promise.race([queued.promise.then(() => "queued"), writer.then(() => "entered")])
+      ).toBe("queued")
+    } finally {
+      release.resolve()
+      await Promise.all([rewind, writer])
+    }
+    expect(await readFile(target, "utf8")).toBe(
+      "before the first turn, then edited in the nested workspace"
+    )
+    expect(await readFile(backup, "utf8")).toBe("after the first turn")
   })
+
+  it.each(["read", "write"] as const)("checks a single-link file twice for %s", async (access) => {
+    const root = await fixture()
+    const target = join(root, "file")
+    await writeFile(target, "starting bytes")
+    const stat = vi.spyOn(fsPromises, "stat")
+    const realpath = vi.spyOn(fsPromises, "realpath")
+
+    await expect(
+      withFileOperation(root, target, access, async () => readFile(target, "utf8"))
+    ).resolves.toBe("starting bytes")
+    expect(stat.mock.calls.filter(([file]) => file === target)).toHaveLength(2)
+    expect(realpath.mock.calls.filter(([file]) => file === target)).toHaveLength(2)
+  })
+
+  it.each(["single-file", "rewind-batch"] as const)(
+    "rejects a queued %s path whose alias now points to a different file",
+    async (kind) => {
+      const root = await fixture()
+      const real = join(root, "real")
+      const other = join(root, "other")
+      const alias = join(root, "alias")
+      await Promise.all([mkdir(real), mkdir(other)])
+      await Promise.all([writeFile(join(real, "a"), "old"), writeFile(join(other, "a"), "new")])
+      await symlink(real, alias, process.platform === "win32" ? "junction" : "dir")
+      const entered = deferred()
+      const release = deferred()
+      const resolvedAlias = deferred()
+      const original = fsPromises.realpath
+      vi.spyOn(fsPromises, "realpath").mockImplementation(async (target) => {
+        const resolved = await original(target)
+        if (String(target) === join(alias, "a")) resolvedAlias.resolve()
+        return resolved
+      })
+      const holder = withFileOperation(
+        kind === "single-file" ? root : real,
+        join(real, "a"),
+        "write",
+        async () => {
+          entered.resolve()
+          await release.promise
+        }
+      )
+      await entered.promise
+      const handler = vi.fn(async () => undefined)
+      const pending =
+        kind === "single-file"
+          ? withFileOperation(root, join(alias, "a"), "write", handler)
+          : withWorkspaceFileWrites(root, [join(alias, "a")], handler)
+      const rejected = expect(pending).rejects.toThrow("File path changed")
+      await resolvedAlias.promise
+      await rm(alias)
+      await symlink(other, alias, process.platform === "win32" ? "junction" : "dir")
+      release.resolve()
+      await Promise.all([holder, rejected])
+      expect(handler).not.toHaveBeenCalled()
+    }
+  )
 
   it("overlaps different files and same-file readers", async () => {
     const root = await fixture()

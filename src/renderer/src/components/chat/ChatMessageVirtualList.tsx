@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { ChatPresentationContext } from "./chat-presentation-context"
 import { botMessageDate } from "@/lib/bot-message-date"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
@@ -15,11 +15,25 @@ import type { HookLogBucket } from "@/lib/thread-context"
 import { getAssistantStartTime } from "@/lib/message-bubble-timing"
 import {
   areMessageRenderFieldsEqual,
-  areMessageToolRenderInputsEqual
+  areMessageToolRenderInputsEqual,
+  areToolRenderInputsForKeyEqual
 } from "@/lib/message-render-stability"
+import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import type { HITLRequest, Message, ToolCallState } from "@/types"
 import { HookLogChip } from "./HookLogViews"
-import { MessageBubble } from "./MessageBubble"
+import { TurnFileCard } from "./TurnFileCard"
+import type { ArchivedWorkflowCard } from "../../../../shared/workflow-card"
+import type { CompletedWorkflowCard, WorkflowLaunchView } from "@/lib/workflow-run-view"
+import { resolveTurnFileAnchors, type CompletedTurnFileAnchor } from "@/lib/turn-file-anchor"
+import type { TurnFileSummary } from "../../../../shared/turn-file-changes"
+import { MessageBubble, type CompactBubblePresentation } from "./MessageBubble"
+import type { CompactMessageLayout, CompactToolProjection, CompactGroup } from "@/lib/compact-tool-projection"
+import {
+  CompactToolReadingStore,
+  readWithoutCompactReading,
+  subscribeWithoutCompactReading,
+  type CompactGroupReadingState
+} from "@/lib/compact-tool-reading"
 import { ChatSearchContext } from "./ChatSearchContext"
 import { ReasoningExpansionContext, ReasoningExpansionStore } from "./reasoning-expansion-context"
 import { subscribeToMessageDiscard, type MessageAttempts } from "@/lib/message-discard-events"
@@ -28,6 +42,14 @@ import type {
   ChatScrollVirtualRangeRef,
   ChatScrollVirtualRangeSnapshot
 } from "./ChatScrollNavigator"
+
+type CompactViews = {
+  [K in "CompactToolGroup" | "CompactWorkedHeader"]: React.ComponentType<
+    React.ComponentProps<typeof import("./CompactToolGroup")[K]>
+  >
+} & {
+  WorkflowCompactCard?: typeof import("./WorkflowRunPanel").WorkflowCompactCard
+}
 
 export type ChatApprovalDecision =
   | "approve"
@@ -43,6 +65,7 @@ export interface ChatToolResultInfo {
 
 export const CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD = 100
 const DETACHED_HOOK_LOG_WINDOW_SIZE = 80
+const emptyCompactSourceMessages: readonly Message[] = []
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function getChatHistoryAnchorTop(row: HTMLElement): number {
@@ -57,10 +80,13 @@ export function getChatHistoryAnchorTop(row: HTMLElement): number {
 export type ChatMessageVirtualInitialLocation = FlatIndexLocationWithAlign | number
 
 // eslint-disable-next-line react-refresh/only-export-components
-export const shouldVirtualizeChatMessageList = (visibleMessageCount: number): boolean => {
+export const shouldVirtualizeChatMessageList = (
+  visibleMessageCount: number,
+  mountWhenEmpty = false
+): boolean => {
   // Keep one list implementation for the whole lifetime of a non-empty conversation. Switching
   // from plain DOM to Virtuoso at message 101 loses the user's anchor while streaming or paging.
-  return visibleMessageCount > 0
+  return visibleMessageCount > 0 || mountWhenEmpty
 }
 
 function clampVirtualItemIndex(index: number, itemCount: number): number {
@@ -108,13 +134,62 @@ export function resolveChatScrollVirtualRangeSnapshot(
       }
 }
 
+type TurnHeaderCache = {
+  threadId: string
+  sidecarsRecovered: boolean
+  leadingMessageId?: string
+  rows: Map<string, TurnFileSummary | null>
+}
+
+function turnHeadersForWindow(cache: TurnHeaderCache | null, leadingMessageId: string | undefined) {
+  if (!cache) return undefined
+  const previousLeadingId = cache.leadingMessageId
+  if (!previousLeadingId || previousLeadingId === leadingMessageId) return cache.rows
+  const summary = cache.rows.get(previousLeadingId)
+  if (!summary) return cache.rows
+
+  // If the original prompt enters the window, keep the same card and its state
+  // on the first render, before the summary effect reconciles the window.
+  const rows = new Map(cache.rows)
+  rows.delete(previousLeadingId)
+  const userId = summary.anchorUserId ?? summary.turnId
+  if (!rows.has(userId)) rows.set(userId, summary)
+  return rows
+}
+
 export interface ChatMessageVirtualListProps {
+  compactViews?: CompactViews
+  compactProjection?: CompactToolProjection
+  renderWorkflowContext?: (callKey: string) => React.ReactNode
+  archivedWorkflowCards?: ReadonlyMap<string, ArchivedWorkflowCard>
+  completedWorkflowTailStart?: number
+  completedWorkflowCards?: ReadonlyMap<string, CompletedWorkflowCard>
+  workflowCards?: ReadonlyMap<number, WorkflowLaunchView[]>
+  onOpenWorkflowDetails?: (runId: string | undefined, trigger?: HTMLButtonElement) => void
+  liveWorkflowAnchor?: number
+  liveWorkflowRunId?: string
+  compactReading?: CompactToolReadingStore
+  businessIndexById?: ReadonlyMap<string, number>
+  compactSearchCall?: string
+  compactSearchGroup?: string
+  onDismissCompactSearchGroup?: () => void
+  onCompactDisclosure?: (messageId: string, opening: boolean, groupKey?: string) => void
+  onToggleToolHistory?: (key: string, open: boolean, messageId: string) => void
+  onCompactFileAnchors?: (anchors: ReadonlyMap<string, boolean>) => void
+  turnFileMode?: "editable" | "readonly"
+  turnFileBusy?: boolean
+  turnFilePassiveRun?: boolean
+  turnFileAwaitingSidePrompt?: boolean
+  turnFileHistoryGapIndex?: number
   /** Bot-only entry presentation. Ordinary workbench rows retain their existing rendering. */
   historyReady?: boolean
+  /** Mount the virtual list on a confirmed empty workbench thread before the first send. */
+  mountWhenEmpty?: boolean
   canAnimateMessages?: boolean
   messageAttempts?: MessageAttempts
   searchReveal?: ChatSearchReveal | null
   messages: Message[]
+  assistantReplayContent?: ReadonlyMap<string, Message["content"]>
   visibleMessageIndexes: readonly number[]
   lastUserMessageIndex: number
   contentVersion: number
@@ -149,6 +224,7 @@ export interface ChatMessageVirtualListProps {
   assistantDurationMsById: Map<string, number>
   userSendTimeLabelById: Map<string, string>
   customScrollParent: HTMLDivElement | null
+  viewportVisible?: boolean
   virtuosoRef: React.RefObject<VirtuosoHandle | null>
   navigatorVirtualRangeRef: ChatScrollVirtualRangeRef
   /**
@@ -162,7 +238,26 @@ export interface ChatMessageVirtualListProps {
   footer: React.ReactNode
 }
 
+interface CompactRowState {
+  renderWorkflowContext?: ChatMessageVirtualListProps["renderWorkflowContext"]
+  views: CompactViews
+  layout: CompactMessageLayout
+  startsFlowBlock: boolean
+  messages: readonly Message[]
+  assistantReplayContent?: ReadonlyMap<string, Message["content"]>
+  groupContentVersion?: number
+  groupChoices?: ReadonlyMap<string, CompactGroupReadingState>
+  reading: CompactToolReadingStore
+  onDisclosure?: ChatMessageVirtualListProps["onCompactDisclosure"]
+  toggleHistory?: ChatMessageVirtualListProps["onToggleToolHistory"]
+  dismissSearchGroup?: () => void
+  revealGroup?: string
+  revealCall?: string
+  search?: ChatSearchReveal
+}
+
 interface ChatMessageRowProps {
+  compact?: CompactRowState
   entering: boolean
   onEntered(id: string): void
   messageGeneration: number
@@ -174,6 +269,13 @@ interface ChatMessageRowProps {
   hasUserAfterHead: boolean
   showAssistantMeta: boolean
   hookLogBucket?: HookLogBucket
+  fileSummary?: TurnFileSummary
+  compactFileSummary: boolean
+  onFileDisclosure: ChatMessageVirtualListProps["onCompactDisclosure"]
+  fileReadOnly: boolean
+  fileBusy: boolean
+  fileCardVisible: boolean
+  refreshFiles: (userId: string) => void
   contentMessageRefs: React.RefObject<Map<string, HTMLDivElement>>
   setMessageRef: ChatMessageVirtualListProps["setMessageRef"]
   isLoading: boolean
@@ -194,6 +296,7 @@ interface ChatMessageRowProps {
 }
 
 function ChatMessageRowImpl({
+  compact,
   entering,
   onEntered,
   messageGeneration,
@@ -204,6 +307,13 @@ function ChatMessageRowImpl({
   hasUserAfterHead,
   showAssistantMeta,
   hookLogBucket,
+  fileSummary,
+  compactFileSummary,
+  onFileDisclosure,
+  fileReadOnly,
+  fileBusy,
+  fileCardVisible,
+  refreshFiles,
   contentMessageRefs,
   setMessageRef,
   isLoading,
@@ -244,9 +354,101 @@ function ChatMessageRowImpl({
   const handleOpenHookLogBucket = useCallback(() => {
     if (hookLogBucket) onOpenHookLogBucket(hookLogBucket.turnId)
   }, [hookLogBucket, onOpenHookLogBucket])
+  const handleFileDisclosure = useCallback((opening: boolean, key: string) => {
+    onFileDisclosure?.(message.id, opening, key)
+  }, [message.id, onFileDisclosure])
 
+  const fileCard = fileSummary ? (
+    <TurnFileCard
+      key={JSON.stringify([threadId, fileSummary.turnId])}
+      thread={threadId}
+      summary={fileSummary}
+      compact={compactFileSummary}
+      onDisclosure={handleFileDisclosure}
+      readOnly={fileReadOnly}
+      busy={fileBusy}
+      visible={fileCardVisible}
+      refresh={refreshFiles}
+    />
+  ) : undefined
+  let compactBubble: CompactBubblePresentation | undefined
+  if (compact) {
+    const { layout, messages: sourceMessages } = compact
+    const { CompactToolGroup, CompactWorkedHeader } = compact.views
+    const history = layout.history
+    const renderGroup = (group: CompactGroup) => {
+      const revealed = compact.revealGroup === group.key
+      const readingState = compact.groupChoices?.get(group.key)
+      const sourceKey = () => readingState?.sourceKey ??
+        (group.items.some((item) => item.key === group.key) ? group.key : group.items[0].key)
+      return (
+        <React.Suspense key={group.key} fallback={null}>
+          <CompactToolGroup
+            group={group}
+            messages={sourceMessages}
+            assistantReplayContent={compact.assistantReplayContent}
+            threadId={threadId}
+            toolStates={toolCallStates}
+            toolResults={toolResults}
+            expanded={revealed || Boolean(readingState?.expanded)}
+            readingState={readingState}
+            onDetailsChange={(openDetails) => {
+              compact.onDisclosure?.(message.id, openDetails.size > (readingState?.openDetails.size ?? 0), group.key)
+              compact.reading.setGroupDetails(group.key, sourceKey(), openDetails)
+            }}
+            onExpandedChange={(open, openDetails) => {
+              const opening = group.items.length === 1 ? openDetails.has(group.items[0].key) : open
+              compact.onDisclosure?.(message.id, opening, group.key)
+              compact.reading.setGroupOpen(group.key, sourceKey(), open, openDetails)
+              if (revealed && !open) compact.dismissSearchGroup?.()
+            }}
+            revealKey={revealed ? compact.revealCall : undefined}
+            searchLocation={revealed && !compact.search?.expandHistoryOnly ? compact.search?.location : undefined}
+            revealVersion={revealed ? compact.search?.navigationVersion : undefined}
+          />
+        </React.Suspense>
+      )
+    }
+    const slots = new Map<number, React.ReactNode>()
+    const toolOrder = layout.afterBody.map(block => {
+      if (block.kind === "original") return block.slot
+      const slot = block.items[0].slot
+      slots.set(slot, renderGroup(block))
+      return slot
+    })
+    compactBubble = {
+      renderWorkflowContext: compact.renderWorkflowContext,
+      finalBody: layout.finalBody,
+      beforeContent: history || layout.beforeBody.length ? (
+        <>
+          {history && (
+            <React.Suspense fallback={null}>
+              <CompactWorkedHeader
+                expanded={history.open}
+                durationMs={history.durationMs}
+                interrupted={history.interrupted}
+                onToggle={history.collapsible ? () => {
+                  compact.onDisclosure?.(message.id, !history.open)
+                  compact.toggleHistory?.(history.key, !history.open, message.id)
+                } : undefined}
+              />
+            </React.Suspense>
+          )}
+          {layout.beforeBody.map(renderGroup)}
+        </>
+      ) : undefined,
+      hideBody: !layout.showBody,
+      hideReasoning: layout.hideReasoning,
+      hideAssistantHead: !layout.preserveAssistantHead,
+      tools: toolOrder.length ? slots : "hide",
+      toolOrder
+    }
+  }
   const bubble = (
     <MessageBubble
+      compact={compactBubble}
+      rememberMarkdownExpansion={Boolean(compact)}
+      fileCard={message.role === "assistant" ? fileCard : undefined}
       messageGeneration={messageGeneration}
       messageRevision={messageRevision}
       searchLocation={message.role === "assistant" && searchLocation?.kind === "body"
@@ -276,6 +478,7 @@ function ChatMessageRowImpl({
     <div
       ref={combinedRef}
       data-chat-message-row=""
+      className={compact?.startsFlowBlock ? "pt-1" : undefined}
       data-chat-message-id={message.id}
       data-message-role={message.role}
     >
@@ -293,6 +496,7 @@ function ChatMessageRowImpl({
       ) : (
         bubble
       )}
+      {message.role !== "assistant" && fileCard}
       {(message.role !== "assistant" || searchLocation?.kind !== "body") &&
         <ChatSearchContext location={searchLocation} />}
       {hookLogBucket && hookLogBucket.entries.length > 0 && (
@@ -304,10 +508,68 @@ function ChatMessageRowImpl({
   )
 }
 
+function areCompactLayoutsEqual(previous: CompactMessageLayout, next: CompactMessageLayout): boolean {
+  if (previous === next) return true
+  if (previous.beforeBody.length || previous.afterBody.length || next.beforeBody.length || next.afterBody.length) {
+    return false
+  }
+  const oldHistory = previous.history
+  const history = next.history
+  return previous.showBody === next.showBody &&
+    previous.hideReasoning === next.hideReasoning && previous.finalBody === next.finalBody &&
+    previous.preserveAssistantHead === next.preserveAssistantHead &&
+    (oldHistory === history || Boolean(oldHistory && history &&
+      oldHistory.key === history.key && oldHistory.headMessageIndex === history.headMessageIndex &&
+      oldHistory.open === history.open && oldHistory.collapsible === history.collapsible &&
+      oldHistory.durationMs === history.durationMs && oldHistory.interrupted === history.interrupted))
+}
+
+function areCompactRowToolInputsEqual(
+  layout: CompactMessageLayout,
+  previous: ChatMessageRowProps,
+  next: ChatMessageRowProps
+): boolean {
+  const previousChoices = previous.compact?.groupChoices
+  const nextChoices = next.compact?.groupChoices
+  const sameToolMaps = previous.toolCallStates === next.toolCallStates &&
+    previous.toolResults === next.toolResults &&
+    previous.pendingApprovalToolCallKeys === next.pendingApprovalToolCallKeys
+  if (sameToolMaps && previousChoices === nextChoices) return true
+
+  // A compact row can own tools from several source messages, and a closed work
+  // history can render only its header. Compare the blocks this row actually renders.
+  const sameBlock = (block: CompactMessageLayout["afterBody"][number]): boolean => {
+    if (block.kind === "original") {
+      if (sameToolMaps) return true
+      const call = next.message.tool_calls?.[block.slot]
+      return !call || areToolRenderInputsForKeyEqual(
+        getWorkerToolUiKey(next.message.id, call.id, block.slot), previous, next
+      )
+    }
+    return previousChoices?.get(block.key) === nextChoices?.get(block.key) &&
+      (sameToolMaps || block.items.every(item =>
+        item.slot < 0 || areToolRenderInputsForKeyEqual(item.key, previous, next)
+      ))
+  }
+  return layout.beforeBody.every(sameBlock) && layout.afterBody.every(sameBlock)
+}
+
 function areChatMessageRowPropsEqual(
   previous: Readonly<ChatMessageRowProps>,
   next: Readonly<ChatMessageRowProps>
 ): boolean {
+  const prior = previous.compact
+  const compact = next.compact
+  if (prior !== compact && (!prior || !compact ||
+      !areCompactLayoutsEqual(prior.layout, compact.layout) || prior.startsFlowBlock !== compact.startsFlowBlock ||
+      prior.messages !== compact.messages ||
+      prior.assistantReplayContent !== compact.assistantReplayContent ||
+      prior.groupContentVersion !== compact.groupContentVersion ||
+      prior.renderWorkflowContext !== compact.renderWorkflowContext ||
+      prior.onDisclosure !== compact.onDisclosure || prior.reading !== compact.reading || prior.toggleHistory !== compact.toggleHistory ||
+      prior.dismissSearchGroup !== compact.dismissSearchGroup ||
+      prior.revealGroup !== compact.revealGroup || prior.revealCall !== compact.revealCall ||
+      prior.search !== compact.search)) return false
   return (
     previous.entering === next.entering &&
     previous.onEntered === next.onEntered &&
@@ -320,6 +582,11 @@ function areChatMessageRowPropsEqual(
     previous.isLastMessage === next.isLastMessage &&
     previous.hasUserAfterHead === next.hasUserAfterHead &&
     previous.showAssistantMeta === next.showAssistantMeta &&
+    previous.fileSummary === next.fileSummary &&
+    (!next.fileSummary || (previous.compactFileSummary === next.compactFileSummary &&
+      previous.onFileDisclosure === next.onFileDisclosure && previous.fileReadOnly === next.fileReadOnly &&
+      previous.fileBusy === next.fileBusy && previous.fileCardVisible === next.fileCardVisible &&
+      previous.refreshFiles === next.refreshFiles)) &&
     previous.hookLogBucket === next.hookLogBucket &&
     previous.contentMessageRefs === next.contentMessageRefs &&
     previous.setMessageRef === next.setMessageRef &&
@@ -336,7 +603,9 @@ function areChatMessageRowPropsEqual(
     previous.assistantDurationMs === next.assistantDurationMs &&
     previous.userSendTimeLabel === next.userSendTimeLabel &&
     previous.searchLocation === next.searchLocation &&
-    areMessageToolRenderInputsEqual(previous.message, previous, next)
+    (compact
+      ? areCompactRowToolInputsEqual(compact.layout, previous, next)
+      : areMessageToolRenderInputsEqual(previous.message, previous, next))
   )
 }
 
@@ -366,6 +635,7 @@ interface ChatVirtualListContext {
   header: React.ReactNode
   footer: React.ReactNode
   anchorUpwardResize: true
+  viewportVisible: boolean
 }
 
 function ChatVirtualListHeader({
@@ -391,11 +661,36 @@ const chatVirtualListComponents = {
 }
 
 export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList({
+  turnFileMode,
+  turnFileBusy = false,
+  turnFilePassiveRun = false,
+  turnFileAwaitingSidePrompt = false,
+  turnFileHistoryGapIndex,
   historyReady = true,
+  mountWhenEmpty = false,
   canAnimateMessages = true,
   messageAttempts,
   messages,
+  assistantReplayContent,
   visibleMessageIndexes,
+  compactProjection,
+  workflowCards,
+  completedWorkflowCards,
+  archivedWorkflowCards,
+  completedWorkflowTailStart = 0,
+  renderWorkflowContext,
+  onOpenWorkflowDetails,
+  liveWorkflowAnchor,
+  liveWorkflowRunId,
+  compactReading,
+  compactViews,
+  businessIndexById,
+  compactSearchCall,
+  compactSearchGroup,
+  onDismissCompactSearchGroup,
+  onCompactDisclosure,
+  onToggleToolHistory,
+  onCompactFileAnchors,
   lastUserMessageIndex,
   contentVersion,
   historyHasMore,
@@ -429,6 +724,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   userSendTimeLabelById,
   searchReveal,
   customScrollParent,
+  viewportVisible = true,
   virtuosoRef,
   navigatorVirtualRangeRef,
   initialTopMostItemIndex,
@@ -439,6 +735,18 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   footer
 }: ChatMessageVirtualListProps): React.JSX.Element | null {
   const presentation = useContext(ChatPresentationContext)
+  const renderedIndexes = compactProjection?.visibleMessageIndexes ?? visibleMessageIndexes
+  const compactActive = Boolean(compactProjection)
+  const reading = useMemo(
+    () => compactActive ? compactReading ?? new CompactToolReadingStore() : undefined,
+    [compactActive, compactReading, threadId]
+  )
+  const readCompactGroupChoices = reading?.readGroups ?? readWithoutCompactReading
+  const compactGroupChoices = useSyncExternalStore(
+    reading?.subscribe ?? subscribeWithoutCompactReading,
+    readCompactGroupChoices,
+    readCompactGroupChoices
+  )
   const entranceIds = useMemo(
     () =>
       presentation === "bot"
@@ -456,7 +764,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
     entranceIds,
     presentation === "bot" && historyReady && canAnimateMessages
   )
-  const shouldVirtualize = shouldVirtualizeChatMessageList(visibleMessageIndexes.length)
+  const shouldVirtualize = shouldVirtualizeChatMessageList(renderedIndexes.length, mountWhenEmpty)
   const reasoningExpansion = useMemo<{
     threadId: string
     choices: NonNullable<React.ContextType<typeof ReasoningExpansionContext>>
@@ -480,24 +788,24 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
     () =>
       resolveChatMessageVirtualInitialLocation(
         initialTopMostItemIndex,
-        visibleMessageIndexes.length
+        renderedIndexes.length
       ),
-    [initialTopMostItemIndex, visibleMessageIndexes.length]
+    [initialTopMostItemIndex, renderedIndexes.length]
   )
 
   const handleVirtualRangeChanged = useCallback(
     (range: ListRange): void => {
       navigatorVirtualRangeRef.current = resolveChatScrollVirtualRangeSnapshot(
         messages,
-        visibleMessageIndexes,
+        renderedIndexes,
         range
       )
     },
-    [messages, navigatorVirtualRangeRef, visibleMessageIndexes]
+    [messages, navigatorVirtualRangeRef, renderedIndexes]
   )
 
   const handleItemsRendered = (): void => {
-    if (initialVirtualItemsRenderedThreadRef.current === threadId) return
+    if (!renderedIndexes.length || initialVirtualItemsRenderedThreadRef.current === threadId) return
     initialVirtualItemsRenderedThreadRef.current = threadId
     onInitialVirtualItemsRendered()
   }
@@ -533,17 +841,247 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
     </div>
   ), [canLoadReleasedHistory, historyPageLoading, onLoadReleasedHistoryWindow, onRestoreLatestHistoryWindow])
 
+  const [turnHeaders, setTurnHeaders] = useState<TurnHeaderCache | null>(null)
+  const turnHeaderCache = useRef<TurnHeaderCache | null>(null)
+  const [sidecarsRecovered, setSidecarsRecovered] = useState(false)
+  const [fileRefresh, setFileRefresh] = useState<{ threadId: string; userId: string } | null>(null)
+  const lastFileRefresh = useRef<typeof fileRefresh>(null)
+  const refreshFiles = useCallback((userId: string) => setFileRefresh({ threadId, userId }), [threadId])
+  const historyMessages = useRef(messages)
+  useLayoutEffect(() => { historyMessages.current = messages }, [messages])
+  const firstMessage = messages[0]
+  const firstHistoryId = firstMessage?.id
+  // Only send durable IDs accepted by the summary endpoint. An invalid optional
+  // page lookup must not reject the batch of visible prompts.
+  const leadingMessageId =
+    firstMessage?.ordinal !== undefined &&
+    firstMessage.role !== "user" &&
+    firstMessage.id.length > 0 &&
+    firstMessage.id.length <= 512 &&
+    !firstMessage.id.includes("\0")
+      ? firstMessage.id : undefined
+  const lastUserId = messages[lastUserMessageIndex]?.id
+  const fileTurnInProgress = isLoading || turnFileBusy
+  // A new side-chat prompt enters the transcript after main admits it.
+  const tailIncomplete = fileTurnInProgress && (!turnFileAwaitingSidePrompt || turnFilePassiveRun)
+  const canLoadLeadingSummary = !tailIncomplete || lastUserId !== undefined
+  const activeUserId = tailIncomplete && !turnFilePassiveRun ? lastUserId : undefined
+  const turnFilesEnabled = Boolean(
+    turnFileMode && typeof window !== "undefined" && window.api?.turnFiles
+  )
+  if (turnHeaders && (!turnFilesEnabled || !firstHistoryId)) setTurnHeaders(null)
+  type CompletedTail = { threadId: string; anchor: CompletedTurnFileAnchor }
+  const [tailOwnership, setTailOwnership] = useState<{
+    completedTail?: CompletedTail
+    passiveTail?: CompletedTail
+  }>({})
+  const { completedTail, passiveTail } = tailOwnership
+  const priorTail = passiveTail ?? (turnFilePassiveRun ? completedTail : undefined)
+  // Once the run settles, an evicted prompt no longer has a card to refresh.
+  // Release it so the next passive run can hold its own completed reply.
+  const heldTail =
+    priorTail?.threadId === threadId &&
+    priorTail.anchor.userId !== activeUserId &&
+    (turnFilePassiveRun || priorTail.anchor.userId === lastUserId ||
+      messages.some(({ id, role }) => role === "user" && id === priorTail.anchor.userId))
+      ? priorTail : undefined
+
+  useEffect(() => {
+    if (turnFilesEnabled) {
+      return window.api.turnFiles.onRecovered?.(() => setSidecarsRecovered(true))
+    }
+    return undefined
+  }, [turnFilesEnabled])
+
+  useEffect(() => {
+    if (!turnFilesEnabled || !firstHistoryId) {
+      turnHeaderCache.current = null
+      return
+    }
+    const previous = turnHeaderCache.current
+    let validCache = previous?.threadId === threadId && previous.sidecarsRecovered === sidecarsRecovered
+      ? previous : null
+    const previousLeadingId = validCache?.leadingMessageId
+    if (
+      turnFilePassiveRun && lastUserId && validCache && previousLeadingId &&
+      previousLeadingId !== leadingMessageId && heldTail?.anchor.userId !== lastUserId &&
+      !validCache.rows.has(lastUserId)
+    ) {
+      const summary = validCache.rows.get(previousLeadingId)
+      if (summary && !summary.notificationBoundary && (summary.anchorUserId ?? summary.turnId) === lastUserId) {
+        // Pagination exposed the passive run's prompt before we knew its cutoff.
+        // Invalidate now so a pending lookup or hidden viewport can't retain it.
+        const rows = new Map(validCache.rows)
+        rows.delete(previousLeadingId)
+        validCache = publish(rows)
+      }
+    }
+    // Keep measured rows in a hidden side chat and wait to read until it returns.
+    if (!viewportVisible) {
+      // A run can finish while hidden. Discard its leading summary so the next
+      // visible lookup picks up the settled notification boundary or file count.
+      if (leadingMessageId && !canLoadLeadingSummary && validCache?.rows.has(leadingMessageId)) {
+        const rows = new Map(validCache.rows)
+        rows.delete(leadingMessageId)
+        publish(rows)
+      }
+      return
+    }
+    const cached = turnHeadersForWindow(validCache, leadingMessageId)
+    let current = true
+    const refreshUserId = fileRefresh !== lastFileRefresh.current && fileRefresh?.threadId === threadId
+      ? fileRefresh.userId : undefined
+    // Read the durable cutoff once the passive run has settled.
+    const passiveUserId = turnFilePassiveRun ? undefined : heldTail?.anchor.userId
+    const rows = new Map<string, TurnFileSummary | null>()
+    const pending: string[] = []
+    function queueSummary(id: string) {
+      const summary = cached?.get(id)
+      if (id === activeUserId && !summary?.notificationBoundary) return
+      if (summary !== undefined) rows.set(id, summary)
+      const refreshId = summary?.anchorUserId ?? summary?.turnId ?? id
+      if (summary === undefined || refreshId === refreshUserId ||
+        (id === passiveUserId && !summary?.notificationBoundary)) pending.push(id)
+    }
+    // A page boundary is for display only; it never owns an active or passive run.
+    if (leadingMessageId && canLoadLeadingSummary) queueSummary(leadingMessageId)
+    for (const { id, role } of historyMessages.current) {
+      if (role === "user") queueSummary(id)
+    }
+    function publish(rows: TurnHeaderCache["rows"]) {
+      const cache = { threadId, sidecarsRecovered, leadingMessageId, rows }
+      turnHeaderCache.current = cache
+      for (const summary of rows.values()) {
+        if (summary) {
+          setTurnHeaders(cache)
+          return cache
+        }
+      }
+      // Pure conversation history only needs the negative cache, never a second list render.
+      setTurnHeaders(null)
+      return cache
+    }
+    // If work resumed on a previously cached prompt, invalidate its result before later guides arrive.
+    if (activeUserId && cached?.has(activeUserId)) publish(new Map(rows))
+    async function load() {
+      for (let offset = 0; current && offset < pending.length; offset += 256) {
+        const ids = pending.slice(offset, offset + 256)
+        const batch = leadingMessageId && ids[0] === leadingMessageId
+          ? await window.api.turnFiles.summaries(threadId, ids.slice(1), leadingMessageId)
+          : await window.api.turnFiles.summaries(threadId, ids)
+        for (const id of ids) {
+          if (!turnFilePassiveRun || id !== lastUserId || rows.has(id)) rows.set(id, null)
+        }
+        for (const row of batch) {
+          const id = row.leadingMessageId ?? row.anchorUserId ?? row.turnId
+          // A cold view may query before the hidden input has its durable
+          // ordinal. Read again at settlement so its reply cannot own the card.
+          if (!turnFilePassiveRun || id !== lastUserId || row.notificationBoundary ||
+            id === heldTail?.anchor.userId) rows.set(id, row)
+        }
+      }
+      if (current) {
+        if (passiveUserId && pending.includes(passiveUserId)) {
+          setTailOwnership((previous) => previous.passiveTail === heldTail
+            ? { completedTail: previous.completedTail } : previous)
+        }
+        lastFileRefresh.current = fileRefresh
+        publish(rows)
+      }
+    }
+    void load().catch(() => { if (current) publish(rows) })
+    return () => { current = false }
+  }, [threadId, turnFilesEnabled, firstHistoryId, leadingMessageId, canLoadLeadingSummary, lastUserId, activeUserId, historyWindowRevision,
+    fileRefresh, turnFilePassiveRun, heldTail, sidecarsRecovered, viewportVisible])
+
+  const turnSummaries = useMemo(
+    () => turnFileMode && turnHeaders?.threadId === threadId
+      ? turnHeadersForWindow(turnHeaders, leadingMessageId) : undefined,
+    [turnFileMode, turnHeaders, threadId, leadingMessageId]
+  )
+  const turnFileAnchors = useMemo(() => {
+    if (!turnSummaries) return undefined
+    return resolveTurnFileAnchors(
+      messages,
+      visibleMessageIndexes,
+      turnFileHistoryGapIndex,
+      tailIncomplete || Boolean(showReleasedHistoryAtEnd),
+      turnSummaries,
+      heldTail?.anchor
+    )
+  }, [
+    turnSummaries,
+    messages,
+    visibleMessageIndexes,
+    turnFileHistoryGapIndex,
+    tailIncomplete,
+    showReleasedHistoryAtEnd,
+    heldTail
+  ])
+
+  useLayoutEffect(() => {
+    if (!onCompactFileAnchors) return
+    const anchors = new Map<string, boolean>()
+    turnFileAnchors?.forEach((turn, index) => {
+      const summary = turnSummaries?.get(turn)
+      const id = messages[index]?.id
+      if (summary && id) anchors.set(id, Boolean(summary.notificationBoundary) || id === heldTail?.anchor.messageId)
+    })
+    onCompactFileAnchors(anchors)
+  }, [messages, onCompactFileAnchors, turnFileAnchors, turnSummaries, heldTail])
+
+  const completedMessageId = useMemo(() => {
+    if (tailIncomplete || !lastUserId || !turnSummaries?.get(lastUserId)) return undefined
+    for (let index = messages.length - 1; index >= lastUserMessageIndex; index -= 1) {
+      if (turnFileAnchors?.get(index) === lastUserId) return messages[index]?.id
+    }
+    return undefined
+  }, [turnSummaries, tailIncomplete, lastUserId, lastUserMessageIndex, turnFileAnchors, messages])
+
+  // Remember the last rendered completed turn and keep it stable through the
+  // passive stream and the first durable lookup. A foreground resume still
+  // invalidates a card for the user message it actually owns.
+  const nextPassiveTail = turnFilesEnabled && heldTail &&
+    !turnSummaries?.get(heldTail.anchor.userId)?.notificationBoundary ? heldTail : undefined
+  const nextCompletedTail = !turnFilesEnabled ? undefined
+    : turnFilePassiveRun ? heldTail
+    : completedMessageId && lastUserId
+      ? (completedTail?.threadId === threadId &&
+        completedTail.anchor.userId === lastUserId &&
+        completedTail.anchor.messageId === completedMessageId
+        ? completedTail : { threadId, anchor: { userId: lastUserId, messageId: completedMessageId } })
+      : undefined
+  if (completedTail !== nextCompletedTail || passiveTail !== nextPassiveTail) {
+    setTailOwnership({ completedTail: nextCompletedTail, passiveTail: nextPassiveTail })
+  }
+
   const renderMessage = useCallback(
-    (visibleIndex: number, messageIndex: number): React.JSX.Element | null => {
-      const message = messages[messageIndex]
-      if (!message) return null
+    (renderedIndex: number, messageIndex: number): React.JSX.Element | null => {
+      const row = messages[messageIndex]
+      if (!row) return null
+      const WorkflowCompactCard = compactViews?.WorkflowCompactCard
+      const content = assistantReplayContent?.get(row.id)
+      const message = content === undefined ? row : { ...row, content }
+      const visibleIndex = businessIndexById?.get(message.id) ?? renderedIndex
+      const layout = compactProjection?.rows.get(messageIndex)
+      // Virtual items already contribute 16px. Only the outer flow boundary needs 4px more.
+      const previousRendered = renderedIndexes[renderedIndex - 1]
+      const previousLayout = layout && compactProjection?.rows.get(previousRendered)
+      const startsFlowBlock = Boolean(layout && renderedIndex > 0 && (
+        layout.history || (layout.finalBody && !layout.beforeBody.length) ||
+        (previousLayout?.finalBody && !previousLayout.afterBody.length) ||
+        messages[previousRendered]?.role === "user"
+      ))
+      const ownsSearchGroup =
+        compactSearchGroup !== undefined &&
+        compactProjection?.ownerByGroupKey.get(compactSearchGroup) === messageIndex
       const startsAfterReleasedHistory = message.id === historyGapBeforeMessageId
       const previousMessageIndex = visibleMessageIndexes[visibleIndex - 1]
       const previousMessage =
         startsAfterReleasedHistory || previousMessageIndex === undefined
           ? null
           : (messages[previousMessageIndex] ?? null)
-      const nextMessageIndex = visibleMessageIndexes[visibleIndex + 1]
+      const nextMessageIndex = layout ? renderedIndexes[renderedIndex + 1] : visibleMessageIndexes[visibleIndex + 1]
       const nextMessage =
         nextMessageIndex === undefined ? null : (messages[nextMessageIndex] ?? null)
       const hookLogBucket =
@@ -551,22 +1089,54 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
           ? hookLogBucketByTurnId.get(message.id)
           : undefined
 
+      const turnId = turnFileAnchors?.get(layout?.fileSummarySourceIndex ?? messageIndex)
+      const fileSummary = turnId ? turnSummaries?.get(turnId) ?? undefined : undefined
       return (
         <>
           {startsAfterReleasedHistory && releasedHistory}
           <ChatMessageRow
+            compact={
+              layout && compactViews && reading ? {
+                renderWorkflowContext: message.tool_calls?.some(call => call.name === "workflow") ? renderWorkflowContext : undefined,
+                views: compactViews,
+                layout,
+                startsFlowBlock,
+                messages: layout.beforeBody.length || layout.afterBody.length
+                  ? messages : emptyCompactSourceMessages,
+                assistantReplayContent,
+                groupContentVersion: compactProjection?.groupContentVersions.get(messageIndex),
+                onDisclosure: onCompactDisclosure,
+                toggleHistory: onToggleToolHistory,
+                groupChoices: compactGroupChoices,
+                reading,
+                dismissSearchGroup: ownsSearchGroup ? onDismissCompactSearchGroup : undefined,
+                revealGroup: ownsSearchGroup ? compactSearchGroup : undefined,
+                revealCall: ownsSearchGroup ? compactSearchCall : undefined,
+                search: ownsSearchGroup ? searchReveal ?? undefined : undefined
+              } : undefined
+            }
             entering={enteringMessages.has(message.id)}
             onEntered={retireMessage}
             messageGeneration={messageAttempts?.generations.get(message.id) ?? 0}
             messageRevision={messageAttempts?.revision ?? 0}
-            searchLocation={searchReveal?.messageId === message.id ? searchReveal.location : undefined}
+            searchLocation={
+              !compactSearchGroup && !searchReveal?.expandHistoryOnly && searchReveal?.messageId === message.id
+                ? searchReveal.location : undefined
+            }
             message={message}
             previousMessage={previousMessage}
             isLastMessage={visibleIndex === visibleMessageIndexes.length - 1}
             hasUserAfterHead={messageIndex < lastUserMessageIndex}
             showAssistantMeta={
-              message.role !== "assistant" || nextMessage === null || nextMessage.role !== "assistant"
+              Boolean(fileSummary) || message.role !== "assistant" || nextMessage?.role !== "assistant"
             }
+            fileSummary={fileSummary}
+            compactFileSummary={Boolean(compactProjection)}
+            onFileDisclosure={onCompactDisclosure}
+            fileReadOnly={turnFileMode !== "editable"}
+            fileBusy={fileTurnInProgress}
+            fileCardVisible={viewportVisible}
+            refreshFiles={refreshFiles}
             hookLogBucket={hookLogBucket}
             contentMessageRefs={contentMessageRefs}
             setMessageRef={setMessageRef}
@@ -586,11 +1156,39 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
             assistantDurationMs={assistantDurationMsById.get(message.id)}
             userSendTimeLabel={userSendTimeLabelById.get(message.id) ?? null}
           />
+          {WorkflowCompactCard && onOpenWorkflowDetails && workflowCards?.get(messageIndex)?.map((launch) => (
+            <WorkflowCompactCard
+              key={launch.runId}
+              threadId={threadId}
+              runId={launch.runId}
+              name={launch.name}
+              completedCard={messageIndex < completedWorkflowTailStart || launch.superseded || liveWorkflowRunId === launch.runId
+                ? undefined : completedWorkflowCards?.get(launch.runId)}
+              completedCards={messageIndex >= completedWorkflowTailStart && !launch.superseded ? completedWorkflowCards : undefined}
+              archivedCard={launch.archiveAttempt && !launch.superseded && messageIndex >= completedWorkflowTailStart &&
+                liveWorkflowRunId !== launch.runId ? archivedWorkflowCards?.get(launch.runId) : undefined}
+              callKey={launch.callKey}
+              superseded={launch.superseded}
+              ended={launch.ended}
+              live={liveWorkflowAnchor === messageIndex && liveWorkflowRunId === launch.runId}
+              onOpen={onOpenWorkflowDetails}
+            />
+          ))}
         </>
       )
     },
     [
+      businessIndexById, compactProjection, compactViews, compactSearchGroup, compactSearchCall, compactGroupChoices,
+      renderedIndexes,
+      onCompactDisclosure, onDismissCompactSearchGroup, onToggleToolHistory, reading,
+      turnFileMode,
+      fileTurnInProgress,
+      viewportVisible,
+      turnFileAnchors,
+      turnSummaries,
+      refreshFiles,
       assistantDurationMsById,
+      assistantReplayContent,
       autoApproveGitPush,
       contentMessageRefs,
       contentVersion,
@@ -601,6 +1199,13 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
       hookLoggingEnabled,
       isLoading,
       lastUserMessageIndex,
+      liveWorkflowAnchor,
+      liveWorkflowRunId,
+      onOpenWorkflowDetails,
+      workflowCards,
+      completedWorkflowCards, archivedWorkflowCards,
+      completedWorkflowTailStart,
+      renderWorkflowContext,
       messages,
       messageAttempts,
       onApprovalDecision,
@@ -719,12 +1324,14 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
       <Virtuoso<number, ChatVirtualListContext>
         key={`${threadId}:${historyWindowRevision}`}
         ref={virtuosoRef}
-        data={visibleMessageIndexes}
+        data={renderedIndexes}
         customScrollParent={customScrollParent}
         initialTopMostItemIndex={resolvedInitialTopMostItemIndex}
-        alignToBottom
+        // A compact disclosure changes the measured list height. Flex bottom alignment
+        // would put the temporary difference above the clicked row.
+        alignToBottom={!compactProjection}
         atBottomThreshold={32}
-        followOutput={() => false}
+        followOutput={false}
         atBottomStateChange={onAtBottomStateChange}
         defaultItemHeight={112}
         increaseViewportBy={{ top: 600, bottom: 900 }}
@@ -735,7 +1342,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
         itemsRendered={handleItemsRendered}
         rangeChanged={handleVirtualRangeChanged}
         totalListHeightChanged={onContentHeightChanged}
-        context={{ header: historyHeader, footer: footerContent, anchorUpwardResize: true }}
+        context={{ header: historyHeader, footer: footerContent, anchorUpwardResize: true, viewportVisible }}
         components={chatVirtualListComponents}
         itemContent={(visibleIndex, messageIndex) => renderMessage(visibleIndex, messageIndex)}
       />

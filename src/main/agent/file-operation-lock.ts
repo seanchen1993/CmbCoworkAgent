@@ -111,14 +111,13 @@ class WorkspaceLock {
 const fileLocks = new Map<string, Entry>()
 const workspaceLocks = new Map<string, { lock: WorkspaceLock; users: number }>()
 
-async function resourceKey(target: string, linkDepth = 0): Promise<string> {
+async function resolveResourcePath(target: string, linkDepth = 0): Promise<string> {
   if (linkDepth >= 40) throw new Error("Too many symbolic links while resolving resource")
   let ancestor = path.resolve(target)
   const suffix: string[] = []
   for (;;) {
     try {
-      const canonical = path.join(await fs.realpath(ancestor), ...suffix)
-      return process.platform === "win32" ? canonical.toLowerCase() : canonical
+      return path.join(await fs.realpath(ancestor), ...suffix)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
       // realpath also reports ENOENT for a dangling link. Resolve its target
@@ -130,7 +129,7 @@ async function resourceKey(target: string, linkDepth = 0): Promise<string> {
             await fs.readlink(ancestor),
             ...suffix
           )
-          return resourceKey(target, linkDepth + 1)
+          return resolveResourcePath(target, linkDepth + 1)
         }
       } catch (linkError) {
         if ((linkError as NodeJS.ErrnoException).code !== "ENOENT") throw linkError
@@ -143,19 +142,30 @@ async function resourceKey(target: string, linkDepth = 0): Promise<string> {
   }
 }
 
-async function fileResourceKey(target: string): Promise<string> {
-  const canonical = await resourceKey(target)
+function resourceKey(physicalPath: string): string {
+  return process.platform === "win32" ? physicalPath.toLowerCase() : physicalPath
+}
+
+export async function getWorkspaceExecutionKey(workspace: string): Promise<string> {
+  return resourceKey(await resolveResourcePath(workspace))
+}
+
+type FileResource = { canonical: string; physicalPath: string; inode?: string; linkedInode?: string }
+const FILE_PATH_CHANGED = "File path changed while waiting for access; retry the operation."
+
+async function fileResource(target: string): Promise<FileResource> {
+  const physicalPath = await resolveResourcePath(target)
+  const canonical = resourceKey(physicalPath)
   try {
     const stat = await fs.stat(target, { bigint: true })
-    // realpath resolves symlinks, but distinct hard-link paths share an inode.
-    // Keep single-link/new files path-keyed so creation does not change the key.
-    if (stat.isFile() && stat.nlink > 1n && stat.ino !== 0n) {
-      return `inode:${stat.dev}:${stat.ino}`
+    if (stat.isFile() && stat.ino !== 0n) {
+      const inode = `inode:${stat.dev}:${stat.ino}`
+      return { canonical, physicalPath, inode, linkedInode: stat.nlink > 1n ? inode : undefined }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
   }
-  return canonical
+  return { canonical, physicalPath }
 }
 
 async function withLock<T>(
@@ -182,12 +192,13 @@ async function withLock<T>(
 async function withWorkspaceAccess<T>(
   workspace: string,
   access: WorkspaceAccess,
-  operation: () => Promise<T>,
+  operation: (workspaceKey: string) => Promise<T>,
   signal?: AbortSignal,
-  deadline?: number
+  deadline?: number,
+  readKey = getWorkspaceExecutionKey
 ): Promise<T> {
   signal?.throwIfAborted()
-  const key = await resourceKey(workspace)
+  const key = await readKey(workspace)
   let entry = workspaceLocks.get(key)
   if (!entry) {
     entry = { lock: new WorkspaceLock(), users: 0 }
@@ -195,7 +206,7 @@ async function withWorkspaceAccess<T>(
   }
   entry.users++
   try {
-    return await entry.lock.run(access, operation, signal, deadline)
+    return await entry.lock.run(access, () => operation(key), signal, deadline)
   } finally {
     if (--entry.users === 0) workspaceLocks.delete(key)
   }
@@ -208,15 +219,86 @@ export async function withWorkspaceExecution<T>(
   operation: () => Promise<T>,
   signal?: AbortSignal,
   /** Monotonic deadline for queued admission. A free lock can still be acquired. */
-  deadline?: number
+  deadline?: number,
+  onAcquired?: (workspaceKey: string) => void
 ): Promise<T> {
   return withWorkspaceAccess(
     workspace,
     access === "read" ? "scan" : "exclusive",
-    operation,
+    (workspaceKey) => {
+      onAcquired?.(workspaceKey)
+      return operation()
+    },
     signal,
     deadline
   )
+}
+
+/** Exclusive rewind also fences aliases used by sessions rooted in a nested workspace. */
+export async function withWorkspaceFileWrites<T>(
+  workspace: string,
+  paths: readonly string[],
+  operation: () => Promise<T>,
+  read: <R>(lookup: () => Promise<R>, signal: AbortSignal) => Promise<R> = lookup => lookup()
+): Promise<T> {
+  const admission = new AbortController()
+  const timeout = setTimeout(
+    () => admission.abort(new WorkspaceExecutionLockUnavailableError()),
+    3000
+  )
+  async function resolveFiles() {
+    const resources: FileResource[] = []
+    for (const file of paths) {
+      admission.signal.throwIfAborted()
+      resources.push(await read(() => fileResource(file), admission.signal))
+    }
+    return resources
+  }
+  try {
+    return await withWorkspaceAccess(
+      workspace,
+      "exclusive",
+      async () => {
+        const resources = await resolveFiles()
+        const pathKeys = [...new Set(resources.map(({ canonical }) => canonical))].sort()
+        const inodeKeys = [
+          ...new Set(resources.flatMap(({ linkedInode }) => (linkedInode ? [linkedInode] : [])))
+        ].sort()
+        // Acquire all path locks before any inode lock, just like a single-file operation.
+        const keys = pathKeys.concat(inodeKeys)
+        async function acquire(index: number): Promise<T> {
+          if (index < keys.length) {
+            return withLock(
+              fileLocks,
+              keys[index],
+              "write",
+              () => acquire(index + 1),
+              admission.signal
+            )
+          }
+          const current = await resolveFiles()
+          admission.signal.throwIfAborted()
+          if (
+            current.some(
+              (file, i) =>
+                file.canonical !== resources[i].canonical ||
+                file.linkedInode !== resources[i].linkedInode
+            )
+          ) {
+            throw new Error(FILE_PATH_CHANGED)
+          }
+          clearTimeout(timeout)
+          return operation()
+        }
+        return acquire(0)
+      },
+      admission.signal,
+      undefined,
+      value => read(() => getWorkspaceExecutionKey(value), admission.signal)
+    )
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 /** Acquire in workspace -> file order, after hooks and approval resolve the target. */
@@ -224,26 +306,44 @@ export async function withFileOperation<T>(
   workspace: string,
   filePath: string,
   access: Access,
-  operation: () => Promise<T>,
+  operation: (canonicalPath: string, physicalPath: string) => Promise<T>,
   signal?: AbortSignal
 ): Promise<T> {
   return withWorkspaceAccess(
     workspace,
     access === "read" ? "file-read" : "file-write",
     async () => {
-      const key = await fileResourceKey(filePath)
+      const original = await fileResource(filePath)
       return withLock(
         fileLocks,
-        key,
+        original.canonical,
         access,
         async () => {
-          // A queued path can be replaced by a symlink. Do not touch its new
-          // target under the old target's lock; let the caller retry resolution.
-          if ((await fileResourceKey(filePath)) !== key) {
-            throw new Error("File path changed while waiting for access; retry the operation.")
+          const current = await fileResource(filePath)
+          if (
+            current.canonical !== original.canonical ||
+            (original.linkedInode && current.inode !== original.linkedInode)
+          ) {
+            throw new Error(FILE_PATH_CHANGED)
           }
           signal?.throwIfAborted()
-          return operation()
+          if (!current.linkedInode) return operation(current.canonical, current.physicalPath)
+          // A rewind can briefly publish two links to one inode. Hold the path
+          // lock throughout, and use the inode lock to coordinate distinct aliases.
+          return withLock(
+            fileLocks,
+            current.linkedInode,
+            access,
+            async () => {
+              const latest = await fileResource(filePath)
+              if (latest.canonical !== current.canonical || latest.inode !== current.linkedInode) {
+                throw new Error(FILE_PATH_CHANGED)
+              }
+              signal?.throwIfAborted()
+              return operation(latest.canonical, latest.physicalPath)
+            },
+            signal
+          )
         },
         signal
       )

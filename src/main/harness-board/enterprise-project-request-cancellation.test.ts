@@ -10,7 +10,8 @@ import {
   HarnessEnterpriseRequestCancelledError,
   cancelAllHarnessEnterpriseRequestScopes,
   cancelHarnessEnterpriseRequestScope,
-  getEnterpriseProjectDetails
+  getEnterpriseProjectDetails,
+  searchDeployUnits
 } from "./enterprise-projects"
 import { HARNESS_ENTERPRISE_DETAIL_MAX_PROJECTS } from "./enterprise-projection-protocol"
 
@@ -39,8 +40,27 @@ describe("Harness enterprise request cancellation", () => {
 
   afterEach(() => {
     cancelAllHarnessEnterpriseRequestScopes()
+    vi.useRealTimers()
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()
+  })
+
+  it("times out deploy unit searches after 30 seconds and project details after 10", async () => {
+    vi.useFakeTimers()
+    vi.stubEnv("VITE_DEPLOY_UNIT_QUERY_URL", "https://example.test/deploy-units")
+    const units = searchDeployUnits({ keyword: "UNIT" }).catch((error: unknown) => error)
+    const projects = getEnterpriseProjectDetails({ prjCodeList: ["PROJECT-1"] }).catch(
+      (error: unknown) => error
+    )
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(await projects).toMatchObject({ message: "项目查询超时" })
+    expect(requestSignals[0]?.aborted).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(19_999)
+    expect(requestSignals[0]?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await units).toMatchObject({ message: "发布单元查询超时" })
   })
 
   it("aborts the prior fetch when the same renderer lane is superseded", async () => {

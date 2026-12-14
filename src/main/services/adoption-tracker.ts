@@ -29,6 +29,7 @@
  *   Retention: 14 days / 100 MB hard cap.
  */
 
+import { backgroundGitExecutable } from "./background-git"
 import { appendFile, readdir, readFile, stat, unlink, rename } from "fs/promises"
 import { existsSync, mkdirSync, statSync } from "fs"
 import {
@@ -42,7 +43,7 @@ import {
   sep
 } from "path"
 import { createHash, randomUUID } from "crypto"
-import { execFile, type ExecFileException } from "child_process"
+import { execFile } from "child_process"
 import { promisify } from "util"
 import { gzipSync, gunzipSync } from "zlib"
 import {
@@ -77,6 +78,15 @@ import {
   type EventReportResult,
   type IEventReporter
 } from "./event-reporter"
+import {
+  adjustCounts,
+  linePositions,
+  matchAddedLines,
+  sourcePosition,
+  setPositions,
+  type OwnershipLine
+} from "./adoption-line-transfer"
+import { AdoptionWorktrees } from "./adoption-worktree"
 import { getGitRootForPath } from "./git-repository-discovery"
 import {
   loadHarnessDeployUnitSnapshot,
@@ -100,8 +110,21 @@ import {
   type CommittedLineIndex
 } from "./commit-file-agent-lines"
 import {
+  getTransferCandidates,
+  hasMeasuredCommitFile,
+  findTransferFiles,
+  hasTransferSources,
+  getOutboxEvent,
+  getAdoptionPush,
+  type OwnershipChanges,
+  type TransferCandidate,
   cleanupAdoptionDeliveryRecords,
   closeAdoptionIndex,
+  pendingGenerationRepoPaths,
+  deferRepoGeneration,
+  listDueGenerationRepoChecks,
+  settleGenerationRepoCheck,
+  GENERATION_REPO_BATCH_SIZE,
   commitAdoptionMeasurements,
   deleteAdoptLineDetailsOlderThan,
   deleteThreadActiveSkillsOlderThan,
@@ -116,7 +139,7 @@ import {
   initializeAdoptionIndex,
   insertGenEventWithOutbox,
   listDueCommitJobs,
-  listDueOutboxEvents,
+  listDueOutboxIds,
   listPendingGenPaths,
   markCommitJobProcessing,
   markCommitJobRetry,
@@ -545,80 +568,7 @@ export function isCodeFile(filePath: string): boolean {
 }
 
 // ─────────────────────────────────────────────────────────
-// git work-tree gate
-//
-// code_gen is only reported for files that live inside a git work tree. Files
-// generated outside any git repo can never reach a commit, so our commit-driven
-// measurement never closes the loop on them — they would sit forever as "100%
-// uncommitted" noise. Such files are also where external platforms (e.g.
-// tag-dev / data-dev) own reporting via their own hook; gating here keeps the two
-// producers from double-counting the same generation, with the partition keyed
-// purely on a signal we own (git membership) — no coordination with that hook.
-//
-// Strict semantics: only a positive "true" from `--is-inside-work-tree` counts.
-// A missing repo, a git error, or git being unavailable all resolve to false
-// (skip). The result is cached per directory so the hot path spawns git at most
-// once per directory for the whole session. Trade-off: if git is ever
-// unavailable, code_gen reporting stops entirely — acceptable, since git is a
-// hard dependency of the rest of the app.
-// ─────────────────────────────────────────────────────────
-
-const GIT_WORKTREE_CACHE_MAX = 256
-const gitWorkTreeCache = new Map<string, boolean>()
-const gitWorkTreeRequests = new Map<string, Promise<boolean>>()
-
-function rememberGitWorkTreeResult(dir: string, inside: boolean): boolean {
-  // Bounded cache (Map preserves insertion order -> evict oldest first).
-  if (!gitWorkTreeCache.has(dir) && gitWorkTreeCache.size >= GIT_WORKTREE_CACHE_MAX) {
-    const oldest = gitWorkTreeCache.keys().next().value
-    if (oldest !== undefined) gitWorkTreeCache.delete(oldest)
-  }
-  gitWorkTreeCache.set(dir, inside)
-  return inside
-}
-
-async function isInsideGitWorkTree(absPath: string): Promise<boolean> {
-  const dir = dirname(absPath)
-  const cached = gitWorkTreeCache.get(dir)
-  if (cached !== undefined) return cached
-  const inFlight = gitWorkTreeRequests.get(dir)
-  if (inFlight) return inFlight
-
-  const startedAt = Date.now()
-  const request = execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-    cwd: dir,
-    encoding: "utf-8",
-    timeout: 5000,
-    maxBuffer: 1024 * 1024,
-    windowsHide: true
-  })
-    .then(({ stdout }) => {
-      const result = stdout.trim()
-      if (result !== "true") {
-        console.info("[AdoptionTracker] git work tree check returned non-true", {
-          dir,
-          stdout: result.slice(0, 120)
-        })
-      }
-      return rememberGitWorkTreeResult(dir, result === "true")
-    })
-    .catch((error: ExecFileException) => {
-      console.info("[AdoptionTracker] git work tree check failed", {
-        dir,
-        code: error.code,
-        signal: error.signal,
-        killed: error.killed,
-        elapsedMs: Date.now() - startedAt,
-        detail: (error.stderr?.trim() || error.message).slice(0, 512)
-      })
-      return rememberGitWorkTreeResult(dir, false)
-    })
-    .finally(() => {
-      if (gitWorkTreeRequests.get(dir) === request) gitWorkTreeRequests.delete(dir)
-    })
-  gitWorkTreeRequests.set(dir, request)
-  return request
-}
+const adoptionWorktrees = new AdoptionWorktrees()
 
 // ─────────────────────────────────────────────────────────
 // Line hashing (FNV-1a 32-bit) + normalisation
@@ -776,7 +726,9 @@ function packLocalJson(value: unknown): Uint8Array | null {
 function unpackLocalJson<T>(bytes: Uint8Array | null | undefined): T | null {
   if (!bytes) return null
   try {
-    const json = gunzipSync(Buffer.from(bytes)).toString("utf-8")
+    const json = gunzipSync(Buffer.from(bytes), {
+      maxOutputLength: LOCAL_SOURCE_TEXT_MAX_BYTES
+    }).toString("utf-8")
     return JSON.parse(json) as T
   } catch {
     return null
@@ -1367,11 +1319,18 @@ export function recordShellEdit(input: RecordShellEditInput): Promise<void> {
   return task
 }
 
-/** @internal Standalone regression seam; production recordGen remains fire-and-forget. */
-export async function waitForAdoptionRecordGenIdleForTest(): Promise<void> {
+async function waitForPendingGenerationWrites(): Promise<void> {
   while (inFlightRecordGenTasks.size > 0) {
     await Promise.all([...inFlightRecordGenTasks])
   }
+}
+
+export const waitForAdoptionRecordGenIdleForTest = waitForPendingGenerationWrites
+
+/** Join the existing bounded Electron quit cleanup without delaying individual writes. */
+export async function shutdownAdoptionTrackerAfterWrites(): Promise<void> {
+  await waitForPendingGenerationWrites()
+  shutdownAdoptionTracker()
 }
 
 function buildCodeGenerationProperties(args: {
@@ -1440,10 +1399,13 @@ function buildCodeGenerationProperties(args: {
 
 function enqueueTestCodeGeneration(
   properties: Record<string, unknown>,
-  createdAt: number
+  createdAt: number,
+  pendingRepoPath?: string
 ): boolean {
   const event = buildEvent("code_test_gen", "code_adoption", properties)
-  if (!enqueueEventOutbox(toOutboxEvent(event, createdAt))) {
+  const envelope = toOutboxEvent(event, createdAt)
+  if (pendingRepoPath) return deferRepoGeneration(pendingRepoPath, [envelope])
+  if (!enqueueEventOutbox(envelope)) {
     console.warn(
       `[AdoptionTracker] failed to persist code_test_gen event for genEventId=${String(properties.eventId ?? "unknown")}`
     )
@@ -1488,11 +1450,9 @@ async function doRecordGen(
       ctx.harnessDeployUnitId = resolveCodeDeployUnit(snapshot, absPath)
     }
 
-    // git-gate: only report generations that live inside a git work tree (see
-    // isInsideGitWorkTree). Non-git files never reach a commit and are where
-    // external platforms own reporting via their own hook — skipping them here
-    // avoids double-counting and removes events that could never close the loop.
-    if (!(await isInsideGitWorkTree(absPath))) {
+    const membership = await adoptionWorktrees.check(absPath)
+    const pendingRepoPath = membership === "unknown" ? absPath : undefined
+    if (membership === "outside") {
       console.log(`[AdoptionTracker] recordGen skip — not in a git work tree: ${input.filePath}`)
       return
     }
@@ -1526,7 +1486,8 @@ async function doRecordGen(
         deletedLineCount: resolveDeletedLineCount(input, lineChanges.deletedLineCount),
         createdAt,
         ctx,
-        testMatchRule
+        testMatchRule,
+        pendingRepoPath
       })
       return
     }
@@ -1548,7 +1509,8 @@ async function doRecordGen(
         deletedLineCount: resolveDeletedLineCount(input, baseline.supersededLineHashes.length),
         createdAt,
         ctx,
-        testMatchRule
+        testMatchRule,
+        pendingRepoPath
       })
       return
     }
@@ -1592,9 +1554,9 @@ async function doRecordGen(
     // gen_events, so commit measurement cannot turn it into a standard
     // code_adopt or add it to the existing adoption-rate numerator/denominator.
     if (testMatchRule) {
-      const persisted = enqueueTestCodeGeneration(generationProperties, createdAt)
+      const persisted = enqueueTestCodeGeneration(generationProperties, createdAt, pendingRepoPath)
       console.log(
-        `[AdoptionTracker] recordTestGen ${persisted ? "OK" : "FAILED"}: eventId=${eventId} file=${relPath} lineCount=${reportedLineCount} deletedLineCount=${deletedLineCount} matchRule=${testMatchRule} threadId=${input.threadId} traceId=${ctx.traceId ?? "none"}`
+        `[AdoptionTracker] recordTestGen ${persisted ? (pendingRepoPath ? "awaiting work tree" : "OK") : "FAILED"}: eventId=${eventId} file=${relPath} lineCount=${reportedLineCount} deletedLineCount=${deletedLineCount} matchRule=${testMatchRule} threadId=${input.threadId} traceId=${ctx.traceId ?? "none"}`
       )
       return
     }
@@ -1655,7 +1617,8 @@ async function doRecordGen(
         change_kind: changeAttribution.changeKind,
         ...observabilityColumns
       },
-      toOutboxEvent(generationEvent, createdAt)
+      toOutboxEvent(generationEvent, createdAt),
+      pendingRepoPath
     )
     if (!indexed) {
       console.warn(
@@ -1669,7 +1632,7 @@ async function doRecordGen(
     // The outbox drain performs a final durability check before network I/O.
     scheduleBatchedCodeGenOutboxDrain()
     console.log(
-      `[AdoptionTracker] recordGen OK: eventId=${eventId} file=${relPath} lineCount=${reportedLineCount} rawHashes=${baseline.rawGeneratedLineCount} supersededHashes=${oldLineHashes.length} deletedLineCount=${deletedLineCount} threadId=${input.threadId} traceId=${ctx.traceId ?? "none"}`
+      `[AdoptionTracker] recordGen ${pendingRepoPath ? "awaiting work tree" : "OK"}: eventId=${eventId} file=${relPath} lineCount=${reportedLineCount} rawHashes=${baseline.rawGeneratedLineCount} supersededHashes=${oldLineHashes.length} deletedLineCount=${deletedLineCount} threadId=${input.threadId} traceId=${ctx.traceId ?? "none"}`
     )
   } catch (e) {
     console.warn("[AdoptionTracker] doRecordGen failed:", e)
@@ -1693,7 +1656,9 @@ function emitSkippedLargeAtGen(args: {
   /** Attribution snapshot taken before any await — see doRecordGen. */
   ctx: AdoptionContext
   testMatchRule: TestCodeMatchRule | null
+  pendingRepoPath?: string
 }): void {
+  const { pendingRepoPath } = args
   const {
     eventId,
     input,
@@ -1724,9 +1689,9 @@ function emitSkippedLargeAtGen(args: {
   })
 
   if (testMatchRule) {
-    const persisted = enqueueTestCodeGeneration(generationProperties, createdAt)
+    const persisted = enqueueTestCodeGeneration(generationProperties, createdAt, pendingRepoPath)
     console.log(
-      `[AdoptionTracker] recordTestGen ${persisted ? "OK" : "FAILED"}: eventId=${eventId} file=${relPath} lineCount=${lineCount} deletedLineCount=${deletedLineCount} matchRule=${testMatchRule} oversize=true threadId=${input.threadId} traceId=${ctx.traceId ?? "none"}`
+      `[AdoptionTracker] recordTestGen ${persisted ? (pendingRepoPath ? "awaiting work tree" : "OK") : "FAILED"}: eventId=${eventId} file=${relPath} lineCount=${lineCount} deletedLineCount=${deletedLineCount} matchRule=${testMatchRule} oversize=true threadId=${input.threadId} traceId=${ctx.traceId ?? "none"}`
     )
     return
   }
@@ -1770,11 +1735,11 @@ function emitSkippedLargeAtGen(args: {
     changeKind: changeAttribution.changeKind,
     ...observabilityProps
   })
+  const events = [toOutboxEvent(generationEvent, createdAt), toOutboxEvent(adoptEvent, createdAt)]
   if (
-    enqueueEventOutboxBatch(
-      [toOutboxEvent(generationEvent, createdAt), toOutboxEvent(adoptEvent, createdAt)],
-      false
-    )
+    pendingRepoPath
+      ? deferRepoGeneration(pendingRepoPath, events)
+      : enqueueEventOutboxBatch(events, false)
   ) {
     scheduleBatchedCodeGenOutboxDrain()
   } else {
@@ -2479,6 +2444,12 @@ export interface StagedSnapshot {
   stagedContent: Buffer | null
 }
 
+// Reconciliation can inspect a worktree copy from its patch alone. If a local
+// generation arrives concurrently, materialize its committed blob on demand.
+export type CommitMeasurementSnapshot =
+  | StagedSnapshot
+  | { absPath: string; stagedContent: undefined }
+
 // Bound how many `git show` blob reads run at once so a large staged set can't
 // spawn dozens of git processes simultaneously.
 const GIT_SHOW_CONCURRENCY = 4
@@ -2520,7 +2491,7 @@ export async function captureStagedSnapshotsForCommit(
     let gitRoot = workingDir
     try {
       gitRoot = (
-        await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+        await execFileAsync(await backgroundGitExecutable(), ["rev-parse", "--show-toplevel"], {
           encoding: "utf-8",
           cwd: workingDir,
           timeout: 5000,
@@ -2533,7 +2504,7 @@ export async function captureStagedSnapshotsForCommit(
     }
 
     const raw = (
-      await execFileAsync("git", ["diff", "--cached", "--name-status", "-z"], {
+      await execFileAsync(await backgroundGitExecutable(), ["diff", "--cached", "--name-status", "-z"], {
         encoding: "utf-8",
         cwd: workingDir,
         timeout: 5000,
@@ -2593,7 +2564,7 @@ export async function captureStagedSnapshotsForCommit(
       }
       try {
         const stagedContent = (
-          await execFileAsync("git", ["show", `:${entry.relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `:${entry.relPath}`], {
             encoding: "buffer",
             cwd: workingDir,
             timeout: 5000,
@@ -2618,6 +2589,45 @@ export async function captureStagedSnapshotsForCommit(
   }
 }
 
+interface WorktreeLayout {
+  common: string
+  linked: boolean
+}
+const layouts = new Map<string, WorktreeLayout>()
+const rootKey = (p: string) =>
+  process.platform === "win32" ? resolvePath(p).toLowerCase() : resolvePath(p)
+
+async function readLayout(cwd: string, originalRoot?: string): Promise<string> {
+  // The fallback may be a bare common directory with no --show-toplevel.
+  const fields = await gitIdentityOutput(cwd, [
+    "rev-parse",
+    ...(originalRoot ? [] : ["--show-toplevel"]),
+    "--absolute-git-dir",
+    "--git-common-dir",
+    "--is-shallow-repository"
+  ])
+  const parts = fields.split(/\r?\n/)
+  const root = originalRoot ?? parts.shift()!
+  const [gitDir, commonDir, shallow] = parts
+  if (root && gitDir && commonDir && shallow === "false") {
+    const key = rootKey(root)
+    const common = rootKey(resolvePath(cwd, commonDir))
+    if (layouts.size >= 256) layouts.delete(layouts.keys().next().value!)
+    layouts.set(key, { common, linked: !!originalRoot || rootKey(gitDir) !== common })
+  } else if (root) layouts.delete(rootKey(root))
+  return root
+}
+
+function commitJobKey(root: string, sha: string): string {
+  return createHash("sha256")
+    .update(`${resolvePath(root).replace(/\\/g, "/")}\0${sha.toLowerCase()}`)
+    .digest("hex")
+}
+
+export function wasEmptyTransferProbe(root: string, sha: string): boolean {
+  return getCommitJob(commitJobKey(root, sha))?.empty_transfer_probe === 1
+}
+
 interface ResolvedCommitIdentity {
   repoPath: string
   commitSha: string
@@ -2625,11 +2635,11 @@ interface ResolvedCommitIdentity {
   jobId: string
 }
 
-async function gitIdentityOutput(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
+async function gitIdentityOutput(cwd: string, args: string[], timeout = 5000): Promise<string> {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
     cwd,
     encoding: "utf-8",
-    timeout: 5000,
+    timeout,
     maxBuffer: 1024 * 1024,
     windowsHide: true
   })
@@ -2647,7 +2657,7 @@ async function gitIdentityOutput(cwd: string, args: string[]): Promise<string> {
  * path under the main checkout and silently match nothing.
  */
 async function resolveCommitIdentity(
-  snapshots: StagedSnapshot[],
+  snapshots: CommitMeasurementSnapshot[],
   commitSha?: string,
   commitTimeMs?: number,
   repoPath?: string,
@@ -2660,7 +2670,7 @@ async function resolveCommitIdentity(
     let execCwd = ""
     if (cwd) {
       try {
-        root = await gitIdentityOutput(cwd, ["rev-parse", "--show-toplevel"])
+        root = await readLayout(cwd)
         execCwd = root
       } catch {
         // Work tree gone (removed worktree, deleted checkout) — try the fallback.
@@ -2680,6 +2690,7 @@ async function resolveCommitIdentity(
       // Already canonical: callers pass the root git itself reported earlier.
       root = resolvePath(repoPath)
       execCwd = gitCwd
+      await readLayout(gitCwd, root)
     }
     const requestedSha = commitSha?.trim() || "HEAD"
     const sha = await gitIdentityOutput(execCwd, [
@@ -2694,9 +2705,7 @@ async function resolveCommitIdentity(
       resolvedCommitTimeMs = Number.isFinite(seconds) ? seconds * 1000 : undefined
     }
     const normalizedRoot = resolvePath(root)
-    const jobId = createHash("sha256")
-      .update(`${normalizedRoot.replace(/\\/g, "/")}\0${sha.toLowerCase()}`)
-      .digest("hex")
+    const jobId = commitJobKey(normalizedRoot, sha)
     return {
       repoPath: normalizedRoot,
       commitSha: sha,
@@ -2725,7 +2734,7 @@ export async function getCommitMeasurementStatus(
 async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnapshot[]> {
   const raw = (
     await execFileAsync(
-      "git",
+      await backgroundGitExecutable(),
       ["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "-m", job.commit_sha],
       {
         cwd: job.repo_path,
@@ -2766,7 +2775,7 @@ async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnap
       return
     }
     const content = (
-      await execFileAsync("git", ["show", `${job.commit_sha}:${entry.relPath}`], {
+      await execFileAsync(await backgroundGitExecutable(), ["show", `${job.commit_sha}:${entry.relPath}`], {
         cwd: job.repo_path,
         encoding: "buffer",
         timeout: 10_000,
@@ -2787,6 +2796,8 @@ async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnap
 async function readPendingCommitFileDiffs(
   job: CommitJobRow,
   absPaths: string[],
+  transferPaths: Set<string>,
+  collectText: boolean,
   gitCwd?: string
 ): Promise<Map<string, CommitFileDiff> | null> {
   const pendingPaths = new Set(
@@ -2794,7 +2805,7 @@ async function readPendingCommitFileDiffs(
   )
   const relPaths: string[] = []
   for (const absPath of absPaths) {
-    if (!pendingPaths.has(absPath)) continue
+    if (!pendingPaths.has(absPath) && !transferPaths.has(absPath)) continue
     const relPath = toRepoRelativePath(job.repo_path, absPath)
     if (relPath) relPaths.push(relPath)
   }
@@ -2803,16 +2814,311 @@ async function readPendingCommitFileDiffs(
   // still readable from the main checkout that shares its object store.
   const cwd = gitCwd && !existsSync(job.repo_path) ? gitCwd : job.repo_path
   const startedAt = Date.now()
-  const diffs = await readCommitFileDiffs({ cwd, commitSha: job.commit_sha, relPaths })
+  const diffs = await readCommitFileDiffs({ cwd, commitSha: job.commit_sha, relPaths, collectText })
   console.log(
     `[AdoptionTracker] commit diff: commitSha=${job.commit_sha} files=${relPaths.length} ok=${diffs !== null} durationMs=${Date.now() - startedAt}`
   )
   return diffs
 }
 
+function findTransferPaths(
+  layout: WorktreeLayout | undefined,
+  root: string,
+  paths: Iterable<string>,
+  through: number
+): Set<string> {
+  const result = new Set<string>()
+  if (!layout || !shouldStoreLocalSourceText() || !hasTransferSources(layout.common)) return result
+  const since = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
+  const files = new Map<string, string>()
+  for (const path of paths) {
+    const rel = toRepoRelativePath(root, path)
+    if (rel) files.set(rel, path)
+  }
+  for (const rel of findTransferFiles(
+    layout.common,
+    rootKey(root),
+    [...files.keys()],
+    since,
+    through
+  ))
+    result.add(files.get(rel)!)
+  return result
+}
+
+// One budget per commit, including failed ancestry probes. A slow repository or
+// a crowded path must not turn optional matching into a scan of its history.
+interface TransferBudget {
+  bytes: number
+  gitMs: number
+}
+function decodeOwnershipLines(blob: Uint8Array, budget: TransferBudget): OwnershipLine[] | null {
+  // Gzip ISIZE is the uncompressed length for our single bounded member.
+  const bytes = Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength)
+  if (bytes.length < 4) return null
+  budget.bytes -= bytes.readUInt32LE(bytes.length - 4)
+  if (budget.bytes < 0) return null
+  const rows = unpackLocalJson<OwnershipLine[]>(bytes)
+  return Array.isArray(rows) &&
+    rows.every((row) => row && typeof row.text === "string" && typeof row.lineNumber === "number")
+    ? rows
+    : null
+}
+
+async function ownershipGit(
+  cwd: string,
+  args: string[],
+  budget: TransferBudget
+): Promise<string | null> {
+  if (budget.gitMs <= 0) return null
+  const start = performance.now()
+  try {
+    return await gitIdentityOutput(cwd, args, Math.min(1000, Math.ceil(budget.gitMs)))
+  } catch {
+    return null
+  } finally {
+    budget.gitMs -= performance.now() - start
+  }
+}
+
+function registerSourceEvidence(
+  measurement: FileMeasurement,
+  layout: WorktreeLayout,
+  job: CommitJobRow,
+  rel: string,
+  added: Map<number, string>,
+  budget: TransferBudget,
+  removed?: Set<string>
+): void {
+  const rollup = measurement.fileEvent?.outboxEvent
+  if (!rollup || !job.commit_time_ms) return
+  const props = (JSON.parse(rollup.payloadJson) as CoworkEvent).properties!
+  const agentLines = linePositions(props.agentLineRanges, props.agentLineRangesTruncated)
+  if (!agentLines) return
+  const unique = new Map<string, number>()
+  for (const [pos, text] of added) unique.set(text, unique.has(text) ? 0 : pos)
+  for (const write of measurement.writes) {
+    const detail = write.details
+    if (!detail || !write.outboxEvent) continue
+    const lines = decodeOwnershipLines(detail.details_blob, budget)
+    if (!lines) continue
+    let eligible = false
+    for (const [index, line] of lines.entries()) {
+      const pos = sourcePosition(lines, index, added, unique)
+      if (
+        pos &&
+        !removed?.has(line.text) &&
+        agentLines.has(pos) &&
+        line.status === "adopted" &&
+        !line.text.includes("\uFFFD")
+      ) {
+        line.sourceLine = pos
+        eligible = true
+      }
+    }
+    const packed = eligible && packLocalJson(lines)
+    if (!packed) continue
+    detail.details_blob = packed
+    detail.rel_path = rel
+    detail.origin = {
+      commonDir: layout.common,
+      root: rootKey(job.repo_path),
+      time: job.commit_time_ms,
+      adoptId: write.outboxEvent.eventId,
+      fileId: rollup.eventId
+    }
+  }
+}
+
+async function isNonMergeCommit(
+  cwd: string,
+  sha: string,
+  budget: TransferBudget
+): Promise<boolean> {
+  const parents = await ownershipGit(cwd, ["rev-list", "--parents", "-n1", sha], budget)
+  const parts = parents?.split(/\s+/)
+  return !!parts && parts[0] === sha && parts.length <= 2
+}
+
+async function transferFileOwnership(args: {
+  job: CommitJobRow
+  layout: WorktreeLayout
+  relPath: string
+  diff: CommitFileDiff
+  snapshot: CommitMeasurementSnapshot
+  measurement: FileMeasurement
+  changes: OwnershipChanges
+  ancestry: Map<string, boolean | null>
+  budget: TransferBudget
+  cwd: string
+}): Promise<void> {
+  const { job, layout, relPath, diff, snapshot, measurement, changes, ancestry, budget, cwd } = args
+  const sha = job.commit_sha,
+    time = job.commit_time_ms
+  if (
+    !time ||
+    !diff.addedText ||
+    snapshot.stagedContent === null ||
+    hasMeasuredCommitFile(sha, relPath)
+  )
+    return
+  const rows = getTransferCandidates(
+    layout.common,
+    rootKey(job.repo_path),
+    relPath,
+    Date.now() - GEN_ATTRIBUTION_WINDOW_MS,
+    time
+  )
+  if (!rows.length) return
+  // A merge can contain an entire second parent's changes as first-parent additions.
+  if (!ancestry.has(sha)) ancestry.set(sha, await isNonMergeCommit(cwd, sha, budget))
+  if (!ancestry.get(sha)) return
+  const sources: {
+    row: TransferCandidate
+    sha: string
+    detail: AdoptLineDetailsInput
+    lines: OwnershipLine[]
+  }[] = []
+  for (const row of rows) {
+    if (row.commit_sha === sha) continue
+    if (!ancestry.has(row.commit_sha)) {
+      // Bound history queries for a commit, even with a very crowded relative path.
+      if (ancestry.size >= 17) return
+      const base = await ownershipGit(cwd, ["merge-base", row.commit_sha, sha], budget)
+      ancestry.set(row.commit_sha, base ? base !== sha && base !== row.commit_sha : null)
+    }
+    // If history is inconclusive, this file could have multiple origins.
+    if (ancestry.get(row.commit_sha) === null) return
+    if (!ancestry.get(row.commit_sha)) continue
+    const detail = getAdoptLineDetails(row.commit_sha, row.gen_event_id)
+    if (!detail) return
+    const lines = decodeOwnershipLines(detail.details_blob, budget)
+    if (!lines) return
+    sources.push({ row, detail, sha: row.commit_sha, lines })
+  }
+  if (!sources.length) return
+  const existing = measurement.fileEvent
+  const targetFile: CoworkEvent = existing
+    ? JSON.parse(existing.outboxEvent.payloadJson)
+    : buildCommitFileEvent({
+        commitSha: sha,
+        absPath: snapshot.absPath,
+        relPath,
+        rollup: {
+          generatedLineCount: 0,
+          effectiveGeneratedLineCount: 0,
+          adoptedLineCount: 0,
+          genEventIds: []
+        },
+        committedLines: null,
+        adoptedCounts: new Map(),
+        fileDiff: diff,
+        measuredAt: Date.now()
+      })
+  const targetProps = targetFile.properties!
+  const occupied = linePositions(targetProps.agentLineRanges, targetProps.agentLineRangesTruncated)
+  if (!occupied) return
+  const added = new Map(diff.addedText)
+  for (const [pos, text] of added)
+    if (diff.removedText?.has(text) || text.includes("\uFFFD")) added.delete(pos)
+  const matches = matchAddedLines(sources, added, occupied)
+  if (!matches.size) return
+  const revisions = new Map<string, { original: string; event: CoworkEvent }>()
+  const mutable = (id: string) => {
+    let revision = revisions.get(id)
+    if (!revision) {
+      const old = getOutboxEvent(id)
+      if (!old) return null
+      revision = { original: old.payload_json, event: JSON.parse(old.payload_json) }
+      revisions.set(id, revision)
+    }
+    return revision.event
+  }
+  const details: OwnershipChanges["details"] = []
+  const credits: EventOutboxInput[] = []
+  const now = Date.now()
+  for (const source of sources) {
+    const moved = source.lines.filter((line) => matches.has(line))
+    if (!moved.length) continue
+    const { row } = source
+    const original = mutable(row.adopt_id),
+      file = mutable(row.file_id)
+    if (!original?.properties || !file?.properties) return
+    const positions = linePositions(
+      file.properties.agentLineRanges,
+      file.properties.agentLineRangesTruncated
+    )
+    if (!positions || moved.some((line) => !positions.has(line.sourceLine!))) return
+    const receiver: CoworkEvent = {
+      ...original,
+      eventId: randomUUID(),
+      eventTime: targetFile.eventTime,
+      properties: {
+        ...original.properties,
+        eventId: `a_${randomUUID()}`,
+        commitSha: sha,
+        sourceCommitSha: source.sha,
+        generatedLineCount: moved.length,
+        effectiveGeneratedLineCount: moved.length,
+        adoptedLineCount: moved.length,
+        ownershipRevision: 1,
+        measureLatencyMs: now - Date.parse(String(original.properties.generatedAt)),
+        measuredAt: new Date(now).toISOString()
+      }
+    }
+    credits.push(toOutboxEvent(receiver, now))
+    for (const line of moved) {
+      line.transferredTo = sha
+      positions.delete(line.sourceLine!)
+      occupied.add(matches.get(line)!)
+    }
+    adjustCounts(original.properties, -moved.length)
+    adjustCounts(file.properties, -moved.length)
+    original.properties.ownershipRevision = Number(original.properties.ownershipRevision ?? 0) + 1
+    file.properties.ownershipRevision = Number(file.properties.ownershipRevision ?? 0) + 1
+    setPositions(file.properties, positions)
+    adjustCounts(targetProps, moved.length)
+    ;(targetProps.genEventIds as string[]).push(row.gen_event_id)
+    const fromBlob = packLocalJson(source.lines)
+    const toBlob = packLocalJson(
+      moved.map(({ lineNumber, status, text }) => ({ lineNumber, status, text }))
+    )
+    if (!fromBlob || !toBlob) return
+    details.push(
+      {
+        genId: row.gen_event_id,
+        previous: source.detail.details_blob,
+        row: { ...source.detail, details_blob: fromBlob }
+      },
+      {
+        genId: row.gen_event_id,
+        row: {
+          commit_sha: sha,
+          file_path: snapshot.absPath,
+          rel_path: relPath,
+          details_blob: toBlob,
+          measured_at: now
+        }
+      }
+    )
+  }
+  setPositions(targetProps, occupied)
+  targetProps.fileDeleted = false
+  targetProps.addedNonBlankLineCount = [...diff.addedText.values()].filter((text) =>
+    text.trim()
+  ).length
+  const target = toOutboxEvent(targetFile, now)
+  if (existing) existing.outboxEvent = target
+  else credits.push(target)
+  for (const { original, event } of revisions.values())
+    changes.revisions.push({ original, event: toOutboxEvent(event, now) })
+  changes.details.push(...details)
+  changes.events.push(...credits)
+}
+
 async function runCommitJob(
   jobId: string,
-  suppliedSnapshots?: StagedSnapshot[],
+  suppliedSnapshots?: CommitMeasurementSnapshot[],
   gitCwd?: string
 ): Promise<boolean> {
   const initial = getCommitJob(jobId)
@@ -2826,7 +3132,7 @@ async function runCommitJob(
     const job = getCommitJob(jobId)
     if (!job) throw new Error(`commit job disappeared: ${jobId}`)
     const snapshots = suppliedSnapshots ?? (await captureSnapshotsFromCommit(job))
-    const measurable: StagedSnapshot[] = []
+    const measurable: CommitMeasurementSnapshot[] = []
     const seenPaths = new Set<string>()
     for (const snapshot of snapshots) {
       const absPath = resolvePath(snapshot.absPath)
@@ -2859,30 +3165,134 @@ async function runCommitJob(
         if (timer) clearTimeout(timer)
       }
     }
+    const through = maxCreated ?? Date.now()
+    for (const file of pendingGenerationRepoPaths(() => paths, 0, through)) {
+      let restored: number
+      do {
+        restored = settleGenerationRepoCheck(file, "inside", through)
+        // A large commit/backlog must leave time for UI IPC between batches.
+        if (restored) await new Promise<void>((resume) => setImmediate(resume))
+      } while (restored === GENERATION_REPO_BATCH_SIZE)
+    }
+    const cwd = gitCwd && !existsSync(job.repo_path) ? gitCwd : job.repo_path
+    const root = rootKey(job.repo_path)
+    if (!layouts.has(root))
+      await readLayout(cwd, cwd !== job.repo_path ? job.repo_path : undefined).catch(
+        () => undefined
+      )
+    const layout = layouts.get(root)
+    const transferPaths = findTransferPaths(
+      layout,
+      job.repo_path,
+      paths,
+      job.commit_time_ms ?? Date.now()
+    )
     const fileDiffs = await readPendingCommitFileDiffs(
       job,
       measurable.map((snapshot) => snapshot.absPath),
+      transferPaths,
+      (!!layout?.linked && shouldStoreLocalSourceText()) || transferPaths.size > 0,
       gitCwd
     )
     const writes: AdoptionMeasurementWrite[] = []
     const fileEvents: AdoptionFileEventWrite[] = []
+    const changes: OwnershipChanges = {
+      transferProbe: transferPaths.size > 0,
+      detailsLimits: {
+        maxRows: LOCAL_ADOPT_DETAILS_MAX_ROWS,
+        maxBytes: LOCAL_ADOPT_DETAILS_MAX_BYTES
+      },
+      revisions: [],
+      events: [],
+      details: []
+    }
+    const budget: TransferBudget = { bytes: 8 * 1024 * 1024, gitMs: 2000 }
+    let matchedFiles = 0
+    const ancestry = new Map<string, boolean | null>()
     for (const snapshot of measurable) {
       const relPath = toRepoRelativePath(job.repo_path, snapshot.absPath)
-      const measurement = await buildMeasurementsForFile(snapshot.absPath, {
-        ...(snapshot.stagedContent === null
-          ? { stagedDeleted: true }
-          : { currentContent: snapshot.stagedContent }),
-        commitSha: job.commit_sha,
-        commitTimeMs: job.commit_time_ms ?? undefined,
-        repoRoot: job.repo_path,
-        // A file missing from a successful diff is unchanged against the first
-        // parent (a merge brought it in), so it simply has no added lines.
-        fileDiff: fileDiffs && relPath ? (fileDiffs.get(relPath) ?? emptyCommitFileDiff()) : null
-      })
+      let content = snapshot.stagedContent
+      if (
+        content === undefined &&
+        relPath &&
+        findPendingGensForFile(snapshot.absPath, Date.now() - GEN_ATTRIBUTION_WINDOW_MS, maxCreated)
+          .length
+      ) {
+        content = (
+          await execFileAsync(await backgroundGitExecutable(), ["show", `${job.commit_sha}:${relPath}`], {
+            cwd,
+            encoding: "buffer",
+            timeout: 10000,
+            maxBuffer: STAGED_BLOB_MAX_BYTES,
+            windowsHide: true
+          })
+        ).stdout
+      }
+      const measurement: FileMeasurement =
+        content === undefined
+          ? { writes: [] }
+          : await buildMeasurementsForFile(snapshot.absPath, {
+              ...(content === null ? { stagedDeleted: true } : { currentContent: content }),
+              commitSha: job.commit_sha,
+              commitTimeMs: job.commit_time_ms ?? undefined,
+              repoRoot: job.repo_path,
+              // A file missing from a successful diff is unchanged against the first
+              // parent (a merge brought it in), so it simply has no added lines.
+              fileDiff:
+                fileDiffs && relPath ? (fileDiffs.get(relPath) ?? emptyCommitFileDiff()) : null
+            })
+      const diff = relPath ? fileDiffs?.get(relPath) : undefined
+      if (
+        budget.bytes > 0 &&
+        layout &&
+        relPath &&
+        diff?.addedText &&
+        !diff.binary &&
+        diff.addedLineCount <= MAX_LINES_FOR_MEASURE
+      ) {
+        if (++matchedFiles % 8 === 0) await new Promise<void>((resume) => setImmediate(resume))
+        if (layout.linked && measurement.fileEvent) {
+          if (!ancestry.has(job.commit_sha))
+            ancestry.set(job.commit_sha, await isNonMergeCommit(cwd, job.commit_sha, budget))
+          if (ancestry.get(job.commit_sha))
+            registerSourceEvidence(
+              measurement,
+              layout,
+              job,
+              relPath,
+              diff.addedText,
+              budget,
+              diff.removedText
+            )
+        }
+        if (budget.bytes > 0 && transferPaths.has(snapshot.absPath)) {
+          await transferFileOwnership({
+            job,
+            layout,
+            relPath,
+            diff,
+            snapshot,
+            measurement,
+            changes,
+            ancestry,
+            budget,
+            cwd
+          }).catch((error) => {
+            // An unreadable optional source must not stall the receiver's own
+            // generations; the normal measurement still commits atomically.
+            budget.bytes = 0
+            console.warn(
+              "[AdoptionTracker] skipped unreadable worktree ownership evidence",
+              job.commit_sha,
+              error
+            )
+          })
+        }
+      }
       writes.push(...measurement.writes)
       if (measurement.fileEvent) fileEvents.push(measurement.fileEvent)
     }
-    const result = commitAdoptionMeasurements(writes, jobId, fileEvents)
+    const result = commitAdoptionMeasurements(writes, jobId, fileEvents, changes)
     if (!result.success) throw new Error("failed to persist adoption measurement transaction")
     if (result.enqueuedCount > 0) scheduleOutboxDrain()
     console.log(
@@ -2902,7 +3312,7 @@ async function runCommitJob(
 
 function runCommitJobDeduped(
   jobId: string,
-  suppliedSnapshots?: StagedSnapshot[],
+  suppliedSnapshots?: CommitMeasurementSnapshot[],
   gitCwd?: string
 ): Promise<boolean> {
   const existing = inFlightCommitJobs.get(jobId)
@@ -2925,7 +3335,7 @@ function runCommitJobDeduped(
  * must not mark the commit processed when it resolves false.
  */
 export async function measureForCommit(
-  snapshots: StagedSnapshot[],
+  snapshots: CommitMeasurementSnapshot[],
   commitSha?: string,
   commitTimeMs?: number,
   repoPath?: string,
@@ -2955,9 +3365,23 @@ export async function measureForCommit(
   return runCommitJobDeduped(job.job_id, snapshots.length > 0 ? snapshots : undefined, gitCwd)
 }
 
+export function getWorktreeTransferPathsForCommit(
+  snapshots: StagedSnapshot[],
+  repoPath: string,
+  time?: number
+): Set<string> {
+  return findTransferPaths(
+    layouts.get(rootKey(repoPath)),
+    repoPath,
+    snapshots.map((s) => s.absPath),
+    time ?? Date.now()
+  )
+}
+
 export function hasPendingGenerationsForCommit(
   snapshots: StagedSnapshot[],
-  commitTimeMs?: number
+  commitTimeMs?: number,
+  repoPath?: string
 ): boolean {
   if (!initialized) return false
   const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
@@ -2980,7 +3404,15 @@ export function hasPendingGenerationsForCommit(
       return true
     if (findPendingGensForFile(snap.absPath, minCreated, maxCreated).length > 0) return true
   }
-  return false
+  if (repoPath && getWorktreeTransferPathsForCommit(snapshots, repoPath, commitTimeMs).size)
+    return true
+  return (
+    pendingGenerationRepoPaths(
+      () => snapshots.map((s) => resolvePath(s.absPath)),
+      minCreated,
+      maxCreated ?? Date.now()
+    ).length > 0
+  )
 }
 
 // ─────────────────────────────────────────────────────────
@@ -3216,6 +3648,7 @@ function parseStoredGeneratedLineDetails(
     ) {
       return null
     }
+    if ((record as OwnershipLine).transferredTo) continue
     details.push({
       lineNumber: record.lineNumber,
       text: record.text,
@@ -3317,7 +3750,7 @@ export async function readLocalCommitAdoptionLines(
       let gitRoot: string
       try {
         gitRoot = (
-          await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+          await execFileAsync(await backgroundGitExecutable(), ["rev-parse", "--show-toplevel"], {
             encoding: "utf-8",
             cwd: dirname(absPath),
             timeout: 5000,
@@ -3333,7 +3766,7 @@ export async function readLocalCommitAdoptionLines(
       let blob: Buffer
       try {
         blob = (
-          await execFileAsync("git", ["show", `${sha}:${relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `${sha}:${relPath}`], {
             encoding: "buffer",
             cwd: gitRoot,
             timeout: 5000,
@@ -3475,8 +3908,11 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
   }
   if (!isOutboxLifecycleCurrent(generation, signal)) return
   resetInterruptedOutboxEvents(Date.now() - OUTBOX_SENDING_STALE_MS)
-  const rows = listDueOutboxEvents(Date.now(), OUTBOX_BATCH_SIZE)
-  for (const row of rows) {
+  const ids = listDueOutboxIds(Date.now(), OUTBOX_BATCH_SIZE)
+  for (const id of ids) {
+    // A transfer can revise a later row while the previous upload is awaiting I/O.
+    const row = getOutboxEvent(id)
+    if (!row || (row.status !== "pending" && row.status !== "retry")) continue
     if (!isOutboxLifecycleCurrent(generation, signal)) return
     if (Date.now() - row.created_at >= OUTBOX_RETRY_WINDOW_MS) {
       markOutboxFailed(row.event_id, "retry window expired after 24 hours", Date.now(), true)
@@ -3494,6 +3930,14 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
       ) {
         throw new Error("outbox payload identity does not match its immutable key")
       }
+      const props = event.properties
+      const revisedSha =
+        props?.ownershipRevision &&
+        event.eventName === "code_adopt" &&
+        typeof props.commitSha === "string"
+          ? props.commitSha
+          : undefined
+      if (revisedSha) Object.assign(props!, getAdoptionPush(revisedSha))
       const reporter = getEventReporter()
       const result = await reportOutboxEventWithDeadline(reporter, event, signal, () => {
         reporterInvoked = true
@@ -3510,7 +3954,9 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
           }
         : result
       if (reportResult.ok) {
-        markOutboxDelivered(row.event_id)
+        if (revisedSha && getAdoptionPush(revisedSha)?.pushOperationId !== props?.pushOperationId)
+          markOutboxDeferred(row.event_id, "push confirmed during adoption upload", Date.now())
+        else markOutboxDelivered(row.event_id)
       } else {
         const attempted = reportResult.attempted !== false
         const delay = retryDelayMs(row.attempts, reportResult.retryAfterMs, OUTBOX_RETRY_DELAYS_MS)
@@ -3556,6 +4002,35 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
     }
   }
   if (isOutboxLifecycleCurrent(generation, signal)) flushAdoptionIndex()
+}
+
+// Separate from delivery: a slow Git probe must never hold up ready outbox events.
+let repoCheckRunning = false
+export async function retryGenerationRepoChecks(): Promise<void> {
+  if (!initialized || repoCheckRunning) return
+  repoCheckRunning = true
+  const lifecycle = outboxLifecycleGeneration
+  try {
+    for (const { id, file } of listDueGenerationRepoChecks(
+      Date.now(),
+      GENERATION_REPO_BATCH_SIZE
+    )) {
+      const checkedAt = Date.now()
+      const state = await adoptionWorktrees.check(file, "retry")
+      if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+      try {
+        settleGenerationRepoCheck(file, state, checkedAt, id)
+      } catch (error) {
+        // One malformed envelope must not starve the other due rows.
+        settleGenerationRepoCheck(file, "unknown", checkedAt, id)
+        console.warn("[AdoptionTracker] deferred generation restore failed:", { id, error })
+      }
+    }
+  } catch (error) {
+    console.warn("[AdoptionTracker] deferred work tree check failed:", error)
+  } finally {
+    repoCheckRunning = false
+  }
 }
 
 /** Flush all currently due adoption events. Exported for deterministic tests. */
@@ -3664,6 +4139,7 @@ export async function initializeAdoptionTracker(): Promise<boolean> {
     if (typeof sweepTimer.unref === "function") sweepTimer.unref()
 
     outboxTimer = setInterval(() => {
+      void retryGenerationRepoChecks()
       void flushAdoptionEventOutbox()
     }, OUTBOX_POLL_INTERVAL_MS)
     if (typeof outboxTimer.unref === "function") outboxTimer.unref()
@@ -3674,6 +4150,7 @@ export async function initializeAdoptionTracker(): Promise<boolean> {
     if (typeof commitJobTimer.unref === "function") commitJobTimer.unref()
 
     queueMicrotask(() => {
+      void retryGenerationRepoChecks()
       void flushAdoptionEventOutbox()
       void flushAdoptionCommitJobs()
     })
@@ -3688,6 +4165,7 @@ export async function initializeAdoptionTracker(): Promise<boolean> {
 }
 
 export function shutdownAdoptionTracker(): void {
+  layouts.clear()
   initialized = false
   outboxLifecycleGeneration += 1
   outboxLifecycleController.abort()

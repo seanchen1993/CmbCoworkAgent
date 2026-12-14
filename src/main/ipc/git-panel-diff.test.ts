@@ -17,6 +17,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -406,11 +407,36 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
       expect(state.files[0]?.path).toBe("fileB.txt")
       expect(state.files[0]?.status).toBe("renamed")
       expect(state.files[0]?.previousPath).toBe("fileA.txt")
+      expect(state.files[0]).toMatchObject({ xy: "??", inferredMove: true })
 
       // 核心回归点：header 的快速摘要（buildGitPanelMetaState）必须同样合并移动，
       // 算成 1 而不是“删除 + 新增”的 2，否则点开详情前后数量对不上。
       const meta = await buildGitPanelMetaState("thread-test", createGitPanelTestContext(localRepo))
       expect(meta.changedFilesTotal).toBe(1)
+    } finally {
+      rmSync(localRepo, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps ambiguous sets of identical old or new paths separate", { timeout: 30_000 }, async () => {
+    const localRepo = createRepo("gitpanel-ambiguous-moves-")
+    try {
+      const oldPaths = ["old-a.txt", "old-b.txt", "old-c.txt"]
+      const newPaths = ["new-a.txt", "new-b.txt", "new-c.txt"]
+      for (const [i, path] of oldPaths.entries()) {
+        writeFileSync(join(localRepo, path), i < 2 ? "two sources\n" : "two targets\n")
+      }
+      gitIn(localRepo, ["add", "."])
+      gitIn(localRepo, ["commit", "-qm", "base"])
+      for (const path of oldPaths) rmSync(join(localRepo, path))
+      for (const [i, path] of newPaths.entries()) {
+        writeFileSync(join(localRepo, path), i === 0 ? "two sources\n" : "two targets\n")
+      }
+      const state = await buildGitPanelState(localRepo, [], {
+        silent: true, includeAllWhenNoTracked: true, includeDiffs: false
+      })
+      expect(state.files.map((file) => file.path).sort()).toEqual([...oldPaths, ...newPaths].sort())
+      expect(state.files.every((file) => !file.inferredMove && !file.previousPath)).toBe(true)
     } finally {
       rmSync(localRepo, { recursive: true, force: true })
     }
@@ -433,6 +459,91 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
     }
   })
 
+  it("keeps an add/add conflict separate from a deleted file with matching content", { timeout: 30_000 }, async () => {
+    const localRepo = createRepo("gitpanel-add-add-")
+    try {
+      // Git's own rename detection can consume the separate deletion before porcelain emits it.
+      gitIn(localRepo, ["config", "status.renames", "false"])
+      writeFileSync(join(localRepo, "deleted.txt"), "independent content\n")
+      gitIn(localRepo, ["add", "."])
+      gitIn(localRepo, ["commit", "-qm", "base"])
+      const baseBranch = gitIn(localRepo, ["symbolic-ref", "--short", "HEAD"]).trim()
+      gitIn(localRepo, ["checkout", "-qb", "other"])
+      writeFileSync(join(localRepo, "conflict.txt"), "theirs\n")
+      gitIn(localRepo, ["add", "conflict.txt"])
+      gitIn(localRepo, ["commit", "-qm", "theirs"])
+      gitIn(localRepo, ["checkout", "-q", baseBranch])
+      writeFileSync(join(localRepo, "conflict.txt"), "ours\n")
+      gitIn(localRepo, ["add", "conflict.txt"])
+      gitIn(localRepo, ["commit", "-qm", "ours"])
+      expect(() => gitIn(localRepo, ["merge", "other"])).toThrow()
+      copyFileSync(join(localRepo, "deleted.txt"), join(localRepo, "conflict.txt"))
+      rmSync(join(localRepo, "deleted.txt"))
+
+      const state = await buildGitPanelState(localRepo, [], {
+        silent: true,
+        includeAllWhenNoTracked: true,
+        includeDiffs: false,
+        includeChangedFiles: true
+      })
+      expect(state.files).toMatchObject([
+        { path: "conflict.txt", xy: "AA", status: "added" },
+        { path: "deleted.txt", xy: " D", status: "deleted" }
+      ])
+      expect(state.files.every((file) => !file.previousPath && !file.inferredMove)).toBe(true)
+      const selected = await resolveSelectedChangedFilesForGitOps(localRepo, ["conflict.txt"])
+      expect(selected).toEqual(["conflict.txt"])
+    } finally {
+      rmSync(localRepo, { recursive: true, force: true })
+    }
+  })
+
+  it("preserves overlapping and compound status records in both list scans", { timeout: 30_000 }, async () => {
+    const localRepo = createRepo("gitpanel-overlap-")
+    try {
+      gitIn(localRepo, ["config", "status.renames", "false"])
+      const write = (path: string, text: string) => writeFileSync(join(localRepo, path), text)
+      write("same.txt", "replacement\n")
+      write("delete-1.txt", "replacement\n")
+      write("delete-2.txt", "modified addition\n")
+      write("staged.txt", "base\n")
+      gitIn(localRepo, ["add", "."])
+      gitIn(localRepo, ["commit", "-qm", "base"])
+      gitIn(localRepo, ["rm", "--cached", "same.txt"])
+      rmSync(join(localRepo, "delete-1.txt"))
+      rmSync(join(localRepo, "delete-2.txt"))
+      write("added.txt", "first addition\n")
+      write("staged.txt", "modified delete\n")
+      gitIn(localRepo, ["add", "added.txt", "staged.txt"])
+      write("added.txt", "modified addition\n")
+      rmSync(join(localRepo, "staged.txt"))
+      write("copy.txt", "modified delete\n")
+
+      const expected = [
+        { path: "added.txt", xy: "AM" },
+        { path: "copy.txt", xy: "??" },
+        { path: "delete-1.txt", xy: " D" },
+        { path: "delete-2.txt", xy: " D" },
+        { path: "same.txt", xy: "??", companionXY: "D ", status: "untracked" },
+        { path: "staged.txt", xy: "MD" }
+      ]
+      for (const includeAllWhenNoTracked of [true, false]) {
+        const state = await buildGitPanelState(localRepo, expected.map((file) => file.path), {
+          silent: true,
+          includeAllWhenNoTracked,
+          includeDiffs: false
+        })
+        expect(state.files.sort((a, b) => a.path.localeCompare(b.path))).toMatchObject(expected)
+        expect(state.files.every((file) => !file.previousPath && !file.inferredMove)).toBe(true)
+      }
+      const text = gitIn(localRepo, ["status", "--porcelain", "--untracked-files=all"])
+      const fallback = await collectChangedFileEntriesFromStatus(localRepo, text, [])
+      expect(fallback.sort((a, b) => a.path.localeCompare(b.path))).toMatchObject(expected)
+    } finally {
+      rmSync(localRepo, { recursive: true, force: true })
+    }
+  })
+
   it("keeps both explicitly supplied paths for an indexed rename", async () => {
     const localRepo = createRepo("gitpanel-selected-indexed-rename-")
     try {
@@ -442,6 +553,15 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
       renameSync(join(localRepo, "old-name.ts"), join(localRepo, "new-name.ts"))
       gitIn(localRepo, ["add", "-A"])
 
+      const state = await buildGitPanelState(localRepo, [], {
+        silent: true,
+        includeAllWhenNoTracked: true,
+        includeDiffs: false
+      })
+      expect(state.files).toMatchObject([
+        { path: "new-name.ts", previousPath: "old-name.ts", xy: "R ", status: "renamed" }
+      ])
+      expect(state.files[0]?.inferredMove).toBeUndefined()
       const selected = await resolveSelectedChangedFilesForGitOps(localRepo, [
         "old-name.ts",
         "new-name.ts"
@@ -453,7 +573,27 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
     }
   })
 
-  it("does not widen a copied destination to its independently modified source", async () => {
+  it("refuses a stale rename commit selection when the old name is recreated", async () => {
+    const localRepo = createRepo("gitpanel-stale-rename-")
+    try {
+      writeFileSync(join(localRepo, "source.txt"), "original\n")
+      gitIn(localRepo, ["add", "."])
+      gitIn(localRepo, ["commit", "-qm", "base"])
+      gitIn(localRepo, ["mv", "source.txt", "destination.txt"])
+      const selected = ["source.txt", "destination.txt"]
+      expect(await resolveSelectedChangedFilesForGitOps(localRepo, selected)).toEqual(selected)
+      writeFileSync(join(localRepo, "source.txt"), "unrelated replacement\n")
+      await expect(resolveSelectedChangedFilesForGitOps(localRepo, selected)).rejects.toThrow("原路径")
+      writeFileSync(join(localRepo, ".gitignore"), "source.txt\n")
+      expect(gitIn(localRepo, ["status", "--porcelain"])).not.toContain("?? source.txt")
+      await expect(resolveSelectedChangedFilesForGitOps(localRepo, selected)).rejects.toThrow("原路径")
+      expect(readFileSync(join(localRepo, "source.txt"), "utf8")).toBe("unrelated replacement\n")
+    } finally {
+      rmSync(localRepo, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it("does not widen a copied destination to its independently modified source", { timeout: 30_000 }, async () => {
     const localRepo = createRepo("gitpanel-selected-indexed-copy-")
     try {
       writeFileSync(join(localRepo, "source.ts"), "shared content\n")
@@ -461,8 +601,16 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
       gitIn(localRepo, ["commit", "-q", "-m", "init"])
       gitIn(localRepo, ["config", "status.renames", "copies"])
       copyFileSync(join(localRepo, "source.ts"), join(localRepo, "copy.ts"))
-      gitIn(localRepo, ["add", "copy.ts"])
       writeFileSync(join(localRepo, "source.ts"), "independent source edit\n")
+      gitIn(localRepo, ["add", "copy.ts", "source.ts"])
+
+      const state = await buildGitPanelState(localRepo, [], {
+        silent: true, includeAllWhenNoTracked: true, includeDiffs: false
+      })
+      expect(state.files).toMatchObject([
+        { path: "copy.ts", previousPath: "source.ts", status: "copied", xy: "C " },
+        { path: "source.ts", status: "modified", xy: "M " }
+      ])
 
       const selected = await resolveSelectedChangedFilesForGitOps(localRepo, ["copy.ts"])
 
@@ -495,6 +643,24 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
 })
 
 describe("Git status path projection", () => {
+  it.each(["nul", "text"])("preserves both XY columns and old paths in %s records", async (format) => {
+    const codes = ["DD", "AU", "UD", "UA", "DU", "AA", "UU", "T ", " T", "MM", "AM", "AD", "??", "RM", "C "]
+    const entries = codes.map((xy, index) => ({
+      xy,
+      path: `file ${index}.txt`,
+      previousPath: xy === "RM" || xy === "C " ? `previous ${index}.txt` : undefined
+    }))
+    const delimiter = format === "nul" ? "\0" : "\r\n"
+    const records = entries.map(({ xy, path, previousPath }) => {
+      if (!previousPath) return `${xy} ${path}`
+      return format === "nul"
+        ? `${xy} ${path}\0${previousPath}`
+        : `${xy} ${previousPath} -> ${path}`
+    })
+    const files = await collectChangedFileEntriesFromStatus(repo, records.join(delimiter) + delimiter, [])
+    expect(files).toMatchObject(entries)
+  })
+
   it("keeps the event loop responsive while projecting 10k status entries", async () => {
     // Warm the request-scoped git-root cache so this specifically measures the
     // cooperative parser/path projection rather than the child git process.
@@ -567,6 +733,7 @@ describe("buildGitPanelState — full mode (includeDiffs:true)", () => {
 
     const tracked = state.files.find((f) => f.path === "tracked.txt")
     expect(tracked?.diffLoaded).toBe(true)
+    expect(tracked?.xy).toBe(" M")
     expect(tracked?.diff).toContain("line2 changed")
   })
 })
@@ -719,6 +886,7 @@ describe("buildGitPanelDiffState — workspace review scope", () => {
       expect(state.success).toBe(true)
       expect(state.changedFilesTotal).toBe(2)
       expect(state.files.map((file) => file.path).sort()).toEqual(["B/b.txt", "C/c.txt"])
+      expect(state.files.map((file) => file.xy)).toEqual([" M", " M"])
     } finally {
       rmSync(workspace, { recursive: true, force: true })
     }
@@ -1002,3 +1170,55 @@ describe("buildGitPanelMetaState — pushability", () => {
     }
   })
 })
+
+// Run with CMB_GIT_PANEL_STATUS_PERF=1 and -t "benchmarks lazy". An absolute GIT_TRACE
+// log path also reports how many Git commands the unopened file list issues per sample.
+it.skipIf(process.env.CMB_GIT_PANEL_STATUS_PERF !== "1")(
+  "benchmarks lazy Git panel reads and status projection",
+  async () => {
+    const { readFileSync } = await import("node:fs")
+    const localRepo = createRepo("git-panel-status-perf-")
+    const trace = process.env.GIT_TRACE
+    const commands = () => trace
+      ? (readFileSync(trace, "utf8").match(/built-in: git /g) ?? []).length
+      : undefined
+    const paths = Array.from({ length: 200 }, (_, index) => `file-${index}.txt`)
+    const codes = [" M", "AM", "MM", "UU", "??"]
+    const porcelain = Array.from({ length: 10_000 }, (_, index) =>
+      `${codes[index % codes.length]} bulk/file-${index}.txt\0`
+    ).join("")
+    try {
+      for (const path of paths) writeFileSync(join(localRepo, path), "original\n")
+      gitIn(localRepo, ["add", "."])
+      gitIn(localRepo, ["commit", "-qm", "seed benchmark"])
+      for (const path of paths) writeFileSync(join(localRepo, path), "edited\n")
+      const samples: Array<{ listMs: number; gitCommands?: number; projectMs: number }> = []
+      for (let round = 0; round < 7; round++) {
+        const before = commands()
+        const start = performance.now()
+        const state = await buildGitPanelState(localRepo, [], {
+          silent: true, includeAllWhenNoTracked: true, includeDiffs: false,
+          includeChangedFiles: true, visibleFileLimit: paths.length
+        })
+        const listed = performance.now()
+        const after = commands()
+        expect(state.files).toHaveLength(paths.length)
+        expect(state.files.every((file) => file.diffLoaded === false && file.diff === "")).toBe(true)
+        await collectChangedFileEntriesFromStatus(localRepo, " M warm.txt\0", [])
+        const projectionStart = performance.now()
+        const projected = await collectChangedFileEntriesFromStatus(localRepo, porcelain, [])
+        const projectedMs = performance.now() - projectionStart
+        expect(projected).toHaveLength(10_000)
+        samples.push({
+          listMs: Math.round(listed - start),
+          gitCommands: before !== undefined && after !== undefined ? after - before : undefined,
+          projectMs: Math.round(projectedMs)
+        })
+      }
+      console.log("GIT_PANEL_STATUS_PERF", JSON.stringify(samples))
+    } finally {
+      rmSync(localRepo, { recursive: true, force: true })
+    }
+  },
+  120_000
+)

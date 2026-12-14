@@ -1,17 +1,26 @@
+import { backgroundGitExecutable, findBackgroundGitExecutable } from "./background-git"
 import { execFile } from "child_process"
 import { createHash, randomUUID } from "crypto"
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
 import { homedir } from "os"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath } from "path"
 import { promisify } from "util"
+import {
+  getRegisteredReposPath,
+  readRegisteredRepos,
+  type RegisteredGitHookRepo
+} from "./git-hook-registry"
 import { getOpenworkDir } from "../storage"
 import { nowIsoLocal } from "../util/local-time"
 import { parseGitRemoteInfo } from "../utils/git-remote"
 import {
   getCommitMeasurementStatus,
   hasPendingGenerationsForCommit,
+  wasEmptyTransferProbe,
+  getWorktreeTransferPathsForCommit,
   isCodeFile,
   measureForCommit,
+  type CommitMeasurementSnapshot,
   type StagedSnapshot
 } from "./adoption-tracker"
 import { scheduleMarkCodeAdoptionCommitsPushed } from "./code-adoption-push-updater"
@@ -145,17 +154,7 @@ interface HookPushIntent {
   records?: HookPushRecord[]
 }
 
-interface RegisteredGitHookRepo {
-  gitRoot: string
-  enabled: boolean
-  registeredAt: string
-  updatedAt: string
-  lastSyncedAt?: string
-  lastErrorAt?: string
-  lastError?: string
-}
-
-type GitHookSyncResult = "synced" | "busy" | "unavailable"
+type GitHookSyncResult = "synced" | "busy" | "unavailable" | "git-missing"
 
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const syncInFlight = new Set<string>()
@@ -206,10 +205,6 @@ function getHookEventsDir(): string {
 
 function getRepoEventsDir(gitRoot: string): string {
   return join(getHookEventsDir(), repoKey(gitRoot))
-}
-
-function getRegisteredReposPath(): string {
-  return join(getGitHookBaseDir(), "repos.json")
 }
 
 async function ensureDir(dir: string): Promise<void> {
@@ -271,25 +266,6 @@ function resolveTouchedFilePath(workspacePath: string, filePath: string): string
   if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) return resolvePath(trimmed)
   if (!workspacePath.trim()) return null
   return resolvePath(join(workspacePath, trimmed))
-}
-
-async function readRegisteredRepos(): Promise<RegisteredGitHookRepo[]> {
-  const raw = await readJsonFile<RegisteredGitHookRepo[]>(getRegisteredReposPath())
-  if (!Array.isArray(raw)) return []
-  return raw.flatMap((repo): RegisteredGitHookRepo[] => {
-    if (!repo || typeof repo.gitRoot !== "string" || !repo.gitRoot.trim()) return []
-    return [
-      {
-        gitRoot: repo.gitRoot,
-        enabled: repo.enabled !== false,
-        registeredAt: repo.registeredAt || nowIsoLocal(),
-        updatedAt: repo.updatedAt || repo.registeredAt || nowIsoLocal(),
-        ...(repo.lastSyncedAt ? { lastSyncedAt: repo.lastSyncedAt } : {}),
-        ...(repo.lastErrorAt ? { lastErrorAt: repo.lastErrorAt } : {}),
-        ...(repo.lastError ? { lastError: repo.lastError } : {})
-      }
-    ]
-  })
 }
 
 async function saveRegisteredRepos(repos: RegisteredGitHookRepo[]): Promise<void> {
@@ -360,7 +336,7 @@ async function runGit(
   args: string[],
   options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }
 ): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
     cwd,
     encoding: "utf-8",
     timeout: options?.timeoutMs ?? GIT_EXEC_TIMEOUT_MS,
@@ -703,7 +679,7 @@ ${HOOK_END_MARKER}
 `
 }
 
-function buildHookHelperScript(): string {
+function buildHookHelperScript(installedGit: string | null): string {
   return `#!/usr/bin/env node
 /* eslint-disable no-console */
 const fs = require("fs")
@@ -734,8 +710,35 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true })
 }
 
+// Git normally supplies its own exec directory to hooks. GUI clients may use a
+// different PATH, so fall back to the executable resolved by the app at install.
+function hookGitExecutable() {
+  if (process.platform !== "darwin") return "git"
+  const execDir = process.env.GIT_EXEC_PATH
+  const candidates = [
+    execDir && path.isAbsolute(execDir) && path.join(execDir, "git"),
+    ${JSON.stringify(installedGit)}
+  ]
+  let launcher
+  try { launcher = fs.statSync("/usr/bin/git", { bigint: true }) } catch {}
+  for (const candidate of candidates) {
+    if (!candidate || !path.isAbsolute(candidate)) continue
+    try {
+      const file = fs.realpathSync(candidate)
+      const info = fs.statSync(file, { bigint: true })
+      if (!info.isFile() || file === "/usr/bin/git" ||
+          (launcher && info.dev === launcher.dev && info.ino === launcher.ino)) continue
+      fs.accessSync(file, fs.constants.X_OK)
+      return file
+    } catch {}
+  }
+  return null
+}
+
+const gitExecutable = hookGitExecutable()
 function runGit(args, options = {}) {
-  return childProcess.execFileSync("git", args, {
+  if (!gitExecutable) throw new Error("Git unavailable for hook collection")
+  return childProcess.execFileSync(gitExecutable, args, {
     cwd: options.cwd || process.cwd(),
     encoding: options.encoding || "utf8",
     maxBuffer: options.maxBuffer || 20 * 1024 * 1024,
@@ -1007,7 +1010,7 @@ const HELPER_WRITE_RETRY_CODES = ["EACCES", "EBUSY", "EPERM"]
 
 async function ensureHookHelper(): Promise<string> {
   const helperPath = getHookHelperPath()
-  const script = buildHookHelperScript()
+  const script = buildHookHelperScript(await findBackgroundGitExecutable())
 
   // Don't touch the file when it is already this build's. Every install and the
   // startup refresh land here, so on Windows — where replacing a file another
@@ -1518,7 +1521,8 @@ async function processReadyCommitSnapshot(repoDir: string, name: string): Promis
   )
   if (
     !existingJobStatus &&
-    (snapshots.length === 0 || !hasPendingGenerationsForCommit(snapshots, commitTimeMs))
+    (snapshots.length === 0 ||
+      !hasPendingGenerationsForCommit(snapshots, commitTimeMs, meta.gitRoot))
   ) {
     console.log(
       `[GitHook] skip commit snapshot without pending code_gen: commitSha=${meta.commitSha} files=${snapshots.length}`
@@ -1540,6 +1544,13 @@ async function processReadyCommitSnapshot(repoDir: string, name: string): Promis
     console.warn(
       `[GitHook] adoption measurement not durable yet; keeping ready snapshot: commitSha=${meta.commitSha}`
     )
+    return
+  }
+
+  if (wasEmptyTransferProbe(meta.gitRoot, meta.commitSha)) {
+    processed.add(meta.commitSha)
+    await saveProcessedCommitSet(repoDir, processed)
+    await moveEventDir(snapshotDir, join(repoDir, "skipped"), name)
     return
   }
 
@@ -1784,7 +1795,7 @@ async function runGitBuffer(
   args: string[],
   options?: { timeoutMs?: number }
 ): Promise<Buffer> {
-  const { stdout } = await execFileAsync("git", args, {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
     cwd,
     encoding: "buffer",
     timeout: options?.timeoutMs ?? GIT_EXEC_TIMEOUT_MS,
@@ -1970,18 +1981,25 @@ async function reconcileOneCommit(
   // sha into processed-commits.json (checked at the top of this function).
   const commitTimeMs = await getCommitTimeMs(gitRoot, commitSha)
   const existingJobStatus = await getCommitMeasurementStatus(gitRoot, commitSha)
-  if (
-    !existingJobStatus &&
-    (probe.length === 0 || !hasPendingGenerationsForCommit(probe, commitTimeMs))
-  ) {
-    processed.add(commitSha)
-    await saveProcessedCommitSet(repoDir, processed)
-    return
+  let transferPaths: Set<string> | undefined
+  if (!existingJobStatus && !hasPendingGenerationsForCommit(probe, commitTimeMs)) {
+    transferPaths = getWorktreeTransferPathsForCommit(probe, gitRoot, commitTimeMs)
+    if (!transferPaths.size) {
+      processed.add(commitSha)
+      await saveProcessedCommitSet(repoDir, processed)
+      return
+    }
   }
 
-  const snapshots: StagedSnapshot[] = []
+  const snapshots: CommitMeasurementSnapshot[] = []
   for (const entry of entries) {
     const absPath = resolvePath(gitRoot, entry.relPath)
+    // Transfers read their added lines from one bounded diff for the commit.
+    if (transferPaths) {
+      if (transferPaths.has(absPath))
+        snapshots.push({ absPath, stagedContent: entry.status.startsWith("D") ? null : undefined })
+      continue
+    }
     if (entry.status.startsWith("D")) {
       snapshots.push({ absPath, stagedContent: null })
       continue
@@ -2004,6 +2022,11 @@ async function reconcileOneCommit(
 
   const measurementCompleted = await measureForCommit(snapshots, commitSha, commitTimeMs, gitRoot)
   if (!measurementCompleted) return
+  if (wasEmptyTransferProbe(gitRoot, commitSha)) {
+    processed.add(commitSha)
+    await saveProcessedCommitSet(repoDir, processed)
+    return
+  }
 
   const [stats, branch, remoteUrl] = await Promise.all([
     getCommitStats(gitRoot, commitSha),
@@ -2298,6 +2321,7 @@ async function reconcilePushesForRepo(gitRoot: string): Promise<void> {
 }
 
 export async function syncGitHookEvents(workspacePath: string): Promise<GitHookSyncResult> {
+  if (!(await findBackgroundGitExecutable())) return "git-missing"
   const gitRoot = await resolveGitRoot(workspacePath)
 
   // A registered root whose directory is gone — the usual end state of a

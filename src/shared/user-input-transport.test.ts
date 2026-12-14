@@ -63,6 +63,14 @@ describe("stripUserInputTransportDecorations", () => {
     ).toBe("打开首页")
   })
 
+  it("keeps old persisted browser messages readable without generating that format", () => {
+    expect(
+      stripUserInputTransportDecorations(
+        "使用内置浏览器 browser_*工具（不允许使用截图功能）：打开旧会话"
+      )
+    ).toBe("打开旧会话")
+  })
+
   it("drops a leading slash command but not a leading absolute path", () => {
     expect(stripUserInputTransportDecorations("/goal 把首页速度提上去")).toBe("把首页速度提上去")
     expect(stripUserInputTransportDecorations("/Users/demo/src 看下")).toBe("/Users/demo/src 看下")
@@ -70,16 +78,10 @@ describe("stripUserInputTransportDecorations", () => {
 })
 
 describe("built-in browser prefixes", () => {
-  it("uses reusable-operation wording", () => {
-    expect(BUILTIN_BROWSER_PROMPT_PREFIX).toContain("匹配的可复用操作")
-    expect(BUILTIN_BROWSER_PROMPT_PREFIX).not.toContain("匹配的录制脚本")
-  })
-
-  it("uses the iframe extractor when iframe content cannot be read", () => {
-    expect(BUILTIN_BROWSER_PROMPT_PREFIX).not.toContain("页面读取先用 browser_snapshot")
-    expect(BUILTIN_BROWSER_PROMPT_PREFIX).toContain("iframe 内容无法读取时")
-    expect(BUILTIN_BROWSER_PROMPT_PREFIX).toContain("inAppBrowser_extract_iframes")
-    expect(BUILTIN_BROWSER_PROMPT_PREFIX).toContain("支持跨域")
+  it("routes browser operations through the local skill", () => {
+    expect(BUILTIN_BROWSER_PROMPT_PREFIX).toContain("devclaw-in-app-browser 技能")
+    expect(BUILTIN_BROWSER_PROMPT_PREFIX).not.toContain("inAppBrowser_extract_iframes")
+    expect(BUILTIN_BROWSER_PROMPT_PREFIX).not.toContain("WPS 在线文档")
   })
 
   it("stay the pair the composer actually prepends", () => {

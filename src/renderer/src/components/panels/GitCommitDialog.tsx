@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { AlertTriangle, CheckCircle2, Loader2 } from "lucide-react"
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
@@ -27,6 +27,14 @@ const COMMIT_TYPES = [
 export type CommitType = (typeof COMMIT_TYPES)[number]["value"]
 
 const NO_COMMIT_TYPE_VALUE = "__no_commit_type__"
+const ALL_COMMIT_REPOSITORIES = "__all_commit_repositories__"
+const CURRENT_COMMIT_REPOSITORY = "__current_commit_repository__"
+
+export interface GitCommitDraft {
+  cardNumber: string
+  commitType: CommitType | ""
+  commitMessage: string
+}
 
 export interface GitCommitRepositoryOption {
   path: string
@@ -53,6 +61,11 @@ interface GitCommitDialogProps {
   isWorktree?: boolean
   onOpenChange: (open: boolean) => void
   onRepositoryPathChange?: (value: string) => void
+  onSelectAllRepositories?: () => void
+  currentRepositoryLabel?: string
+  repositoryGroups?: ReactNode
+  complete?: boolean
+  formLocked?: boolean
   onCardNumberChange: (value: string, card?: TaskCardItem | null) => void
   onCommitTypeChange: (value: CommitType | "") => void
   onCommitMessageChange: (value: string) => void
@@ -79,6 +92,11 @@ export function GitCommitDialog({
   isWorktree = false,
   onOpenChange,
   onRepositoryPathChange,
+  onSelectAllRepositories,
+  currentRepositoryLabel,
+  repositoryGroups,
+  complete = false,
+  formLocked = false,
   onCardNumberChange,
   onCommitTypeChange,
   onCommitMessageChange,
@@ -122,17 +140,19 @@ export function GitCommitDialog({
   }, [open])
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => { if (!running) onOpenChange(next) }}>
       <DialogContent
         ref={setDialogContent}
-        className="sm:max-w-lg rounded-2xl border border-border bg-background p-0 shadow-xl overflow-visible"
+        className={cn("sm:max-w-lg rounded-2xl border border-border bg-background p-0 shadow-xl overflow-visible",
+          repositoryGroups && "max-h-[92vh] sm:max-w-2xl overflow-y-auto")}
+        aria-label={repositoryGroups ? "全部仓库提交" : "Git Commit"}
       >
         <div className="px-5 py-4 border-b border-border/70">
           <div className="text-[16px] font-semibold">Git Commit</div>
         </div>
 
-        <div className="rounded-xl border border-border/70 bg-muted/25 p-3 mx-4 space-y-2">
-          {repositoryRequired && (
+        {repositoryGroups ?? <div className="rounded-xl border border-border/70 bg-muted/25 p-3 mx-4 space-y-2">
+          {(repositoryRequired || onSelectAllRepositories) && (
             <div className="space-y-1.5 pb-2 border-b border-border/60">
               <div className="flex items-center justify-between text-xs">
                 <label htmlFor="git-commit-repository" className="font-medium text-foreground">
@@ -148,8 +168,11 @@ export function GitCommitDialog({
                 </span>
               </div>
               <Select
-                value={repositoryPath ?? undefined}
-                onValueChange={(value) => onRepositoryPathChange?.(value)}
+                value={repositoryRequired ? repositoryPath ?? undefined : CURRENT_COMMIT_REPOSITORY}
+                onValueChange={(value) => {
+                  if (value === ALL_COMMIT_REPOSITORIES) onSelectAllRepositories?.()
+                  else if (value !== CURRENT_COMMIT_REPOSITORY) onRepositoryPathChange?.(value)
+                }}
                 disabled={running}
               >
                 <SelectTrigger
@@ -162,7 +185,13 @@ export function GitCommitDialog({
                   <SelectValue placeholder="选择本次 Commit 的目标仓库" />
                 </SelectTrigger>
                 <SelectContent>
-                  {repositories.map((repository) => (
+                  {onSelectAllRepositories && (
+                    <SelectItem value={ALL_COMMIT_REPOSITORIES}>全部仓库</SelectItem>
+                  )}
+                  {!repositoryRequired && (
+                    <SelectItem value={CURRENT_COMMIT_REPOSITORY}>{currentRepositoryLabel || "当前仓库"}</SelectItem>
+                  )}
+                  {repositoryRequired && repositories.map((repository) => (
                     <SelectItem key={repository.path} value={repository.path}>
                       {repository.displayPath}
                     </SelectItem>
@@ -171,7 +200,7 @@ export function GitCommitDialog({
               </Select>
               {repositoryMissing && (
                 <div className="text-[11px] leading-5 text-muted-foreground">
-                  当前视图包含多个仓库，请在此选择一个具体仓库；本次提交只会包含该仓库中已勾选的文件。
+                  请选择提交范围。
                 </div>
               )}
             </div>
@@ -199,7 +228,7 @@ export function GitCommitDialog({
               <span className="ml-1 text-rose-600 dark:text-rose-400">-{deletions}</span>
             </span>
           </div>
-        </div>
+        </div>}
 
         <form
           className="px-5 py-4 space-y-4"
@@ -215,6 +244,7 @@ export function GitCommitDialog({
                 </label>
               </div>
               <Select
+                disabled={running || formLocked}
                 value={historySelectValue}
                 onValueChange={(recordId) => {
                   setSelectedHistoryId(recordId)
@@ -259,7 +289,7 @@ export function GitCommitDialog({
               onValueChange={(nextValue, card) => onCardNumberChange(nextValue, card)}
               preferredText={preferredTaskText}
               autoSelect={false}
-              disabled={running}
+              disabled={running || formLocked}
               placeholder="选择任务卡片"
               className={cn(
                 cardMissing && "border-destructive/50 focus-visible:ring-destructive/40"
@@ -274,6 +304,7 @@ export function GitCommitDialog({
               <span className="text-[11px] text-muted-foreground">可选</span>
             </div>
             <Select
+              disabled={running || formLocked}
               value={commitType || NO_COMMIT_TYPE_VALUE}
               onValueChange={(value) => {
                 onCommitTypeChange(value === NO_COMMIT_TYPE_VALUE ? "" : (value as CommitType))
@@ -308,6 +339,7 @@ export function GitCommitDialog({
             </div>
             <textarea
               id="git-message"
+              disabled={running || formLocked}
               value={commitMessage}
               onChange={(e) => onCommitMessageChange(e.target.value)}
               placeholder="请输入本次修改说明"
@@ -326,7 +358,7 @@ export function GitCommitDialog({
               </code>
             </div>
           )}
-          {noSelectedFiles && (
+          {noSelectedFiles && !repositoryGroups && (
             <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-200">
               <div className="flex items-start gap-2">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -341,7 +373,7 @@ export function GitCommitDialog({
           )}
         </form>
         <div className="px-5 pb-5 pt-2 flex flex-col gap-2">
-          <Button
+          {!complete && <Button
             id="git-commit-button"
             type="button"
             className="w-full h-9"
@@ -363,15 +395,16 @@ export function GitCommitDialog({
                 Commit 提交
               </>
             )}
-          </Button>
+          </Button>}
           <Button
             id="git-cancel-button"
             type="button"
             variant="ghost"
             className="w-full h-9"
+            disabled={running}
             onClick={() => onOpenChange(false)}
           >
-            取消
+            {repositoryGroups ? "关闭" : "取消"}
           </Button>
         </div>
       </DialogContent>

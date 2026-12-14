@@ -4,6 +4,7 @@ import type {
   KnowledgeBaseState,
   KnowledgeBaseStateItem,
   KnowledgeBaseSyncResult,
+  KnowledgeBaseType,
   KnowledgeDepositionWorkspace,
   KnowledgeWorkspaceRole,
   KnowledgeWorkspaceState,
@@ -12,7 +13,7 @@ import type {
 import { resolve } from "node:path"
 import { rm } from "node:fs/promises"
 import { stripVTControlCharacters } from "node:util"
-import { formatKnowledgeSyncError } from "./knowledge-sync-error"
+import { formatKnowledgeSyncError, isGitMissingError } from "./knowledge-sync-error"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
 import { getLocalThreadRunLeases } from "../agent/thread-run-lease"
 import { getThreadCore } from "../db"
@@ -27,6 +28,7 @@ import {
   writeKnowledgeState
 } from "./knowledge-base-state"
 import {
+  KnowledgeRepositoryFallbackError,
   KnowledgeRepositoryLocalChangesError,
   knowledgeWorkspaceHasChanges,
   syncKnowledgeRepository,
@@ -34,7 +36,7 @@ import {
 } from "./knowledge-repository"
 
 const BACKGROUND_REFRESH_DELAY_MS = 30 * 60 * 1_000
-const MIN_REFRESH_INTERVAL_MS = 225 * 60 * 1_000
+const MIN_REFRESH_INTERVAL_MS = 465 * 60 * 1_000
 const REFRESH_INTERVAL_JITTER_MS = 30 * 60 * 1_000
 const QUERY_PATH = "/devclaw/knowledge-config/query"
 const QUERY_TIMEOUT_MS = 5_000
@@ -123,6 +125,11 @@ function errorMessage(
   return stripVTControlCharacters(message).slice(0, 4_096)
 }
 
+function gitFailureDetails(error: unknown): unknown {
+  if (error instanceof AggregateError) return gitFailureDetails(error.errors[0])
+  return isRecord(error) ? error.knowledgeGit : undefined
+}
+
 async function queryCloudKnowledgeBases(): Promise<ReturnType<typeof parseCloudKnowledgeItems>> {
   const startedAt = Date.now()
   const controller = new AbortController()
@@ -144,6 +151,7 @@ async function queryCloudKnowledgeBases(): Promise<ReturnType<typeof parseCloudK
             },
             {
               idKey: "hello-world-master",
+              knowledgeType: 1,
               name: "Hello World 测试知识库",
               description: "外网多知识库调试",
               repoUrl: "https://github.com/octocat/Hello-World.git",
@@ -224,11 +232,17 @@ async function validateCloudKnowledgeBases(items: ReturnType<typeof parseCloudKn
       })
     } catch (error) {
       failedIds.add(item.idKey)
-      const message = `${item.idKey} Git 分支配置检查失败：${errorMessage(error, item)}`
-      errors.push(message)
-      console.warn(`[knowledge_manage] ${message}，跳过本次更新并保留已有本地配置`, {
-        elapsedMs: Date.now() - startedAt
-      })
+      const git = gitFailureDetails(error)
+      const details = errorMessage(error, item)
+      const useDetails = !git || (error instanceof Error && error.name === "TimeoutError")
+      const message = isGitMissingError(error)
+        ? formatKnowledgeSyncError(error)
+        : `${item.idKey} Git 分支配置检查失败：${useDetails ? details : formatKnowledgeSyncError(error)}`
+      if (!errors.includes(message)) errors.push(message)
+      console.warn(
+        `[knowledge_manage] ${item.idKey} Git 分支配置检查失败：${details}，跳过本次更新并保留已有本地配置`,
+        { elapsedMs: Date.now() - startedAt, git }
+      )
     }
   }
   return { validItems, failedIds, errors }
@@ -270,10 +284,29 @@ async function syncWorkspace(
     }
   } catch (error) {
     const blocked = error instanceof KnowledgeRepositoryLocalChangesError
-    const message = blocked ? error.message : formatKnowledgeSyncError(error)
+    let message = blocked ? error.message : formatKnowledgeSyncError(error)
+    if (error instanceof KnowledgeRepositoryFallbackError) {
+      const sshMessage = formatKnowledgeSyncError(error.sshError)
+      const fallback = item.repoUrl.toLowerCase().startsWith("https://") ? "HTTPS" : "备用地址"
+      message =
+        sshMessage === message
+          ? `SSH 和 ${fallback}：${message}`
+          : `SSH：${sshMessage} ${fallback}：${message}`
+    }
     if (!blocked) {
+      const sshFailure =
+        error instanceof KnowledgeRepositoryFallbackError
+          ? `\nSSH 失败：${errorMessage(error.sshError, item)}`
+          : ""
       console.warn(
-        `[knowledge_manage] ${item.idKey}/${role} 同步失败：${errorMessage(error, item)}`
+        `[knowledge_manage] ${item.idKey}/${role} 同步失败：${errorMessage(error, item)}${sshFailure}`,
+        {
+          git: gitFailureDetails(error),
+          sshGit:
+            error instanceof KnowledgeRepositoryFallbackError
+              ? gitFailureDetails(error.sshError)
+              : undefined
+        }
       )
     }
     await updateWorkspace(item.idKey, {
@@ -283,7 +316,7 @@ async function syncWorkspace(
     })
     return { role, status: blocked ? "paused" : "failed", message }
   } finally {
-    if (role === "read") {
+    if (role === "write") {
       previewRevisions.set(item.idKey, (previewRevisions.get(item.idKey) ?? 0) + 1)
     }
     syncingRole = null
@@ -348,13 +381,13 @@ async function listFromState(state: KnowledgeBaseState | null): Promise<Knowledg
           syncing: syncingId === item.idKey && syncingRole === entry.role
         }))
       )
-      const read = workspaces.find((entry) => entry.role === "read")!
+      const write = workspaces.find((entry) => entry.role === "write")!
       return {
         ...item,
         workspaces,
         previewRevision: previewRevisions.get(item.idKey) ?? 0,
-        localPath: read.localPath,
-        localValid: read.localValid
+        localPath: write.localPath,
+        localValid: write.localValid
       }
     })
   )
@@ -459,7 +492,8 @@ export async function resolveProjectKnowledgeBases(
   for (const id of new Set(ids.map((id) => id.trim()).filter(Boolean))) {
     const item = state?.knowledgeBases.find((entry) => entry.idKey === id)
     if (
-      item?.workspaces.find((entry) => entry.role === "read")?.status === "success" &&
+      item?.knowledgeType === 0 &&
+      item.workspaces.find((entry) => entry.role === "read")?.status === "success" &&
       (await isValidKnowledgeDirectory(id, "read"))
     ) {
       result.push({ id: item.idKey, name: item.name, path: knowledgeDirectory(id, "read") })
@@ -477,12 +511,34 @@ export async function resolveKnowledgeDepositionPath(
   const id = targetId ?? ids[0]
   if (!ids.includes(id)) throw new Error("所选知识库未绑定到当前项目")
   const item = (await readKnowledgeState())?.knowledgeBases.find((entry) => entry.idKey === id)
-  if (!item || !(await isValidKnowledgeDirectory(id, "write"))) {
+  if (item?.knowledgeType === 1) throw new Error("所选知识库只能用于产物归档")
+  return resolveKnowledgeWritePath(item)
+}
+
+async function resolveKnowledgeWritePath(item: KnowledgeBaseStateItem | undefined): Promise<string> {
+  if (!item || !(await isValidKnowledgeDirectory(item.idKey, "write"))) {
     throw new Error("知识沉淀工作区不可用，请前往公共系统约束 Tab 下载或处理")
   }
-  const path = knowledgeDirectory(id, "write")
+  const path = knowledgeDirectory(item.idKey, "write")
   if (isKnowledgeDirectoryBusy(path)) throw new Error("知识库正在同步或删除，请稍后再发起沉淀会话")
   return path
+}
+
+export async function resolveKnowledgeGitWorkspace(idKey: string, writing = false): Promise<string> {
+  if (typeof idKey !== "string" || !idKey.trim()) throw new Error("未选择知识库")
+  const item = (await readKnowledgeState())?.knowledgeBases.find((entry) => entry.idKey === idKey)
+  if (item?.visibility !== "visible") throw new Error("该知识库当前不可用")
+  const workspacePath = await resolveKnowledgeWritePath(item)
+  if (writing && isKnowledgeDirectoryInUse(workspacePath)) {
+    throw new Error("沉淀会话正在使用该工作区，请在会话结束后提交")
+  }
+  return workspacePath
+}
+
+export async function resolveArtifactArchiveWorkspace(idKey: string): Promise<string> {
+  const item = (await readKnowledgeState())?.knowledgeBases.find((entry) => entry.idKey === idKey)
+  await assertSelectableKnowledgeBase(item, 1)
+  return resolveKnowledgeWritePath(item)
 }
 
 export async function prepareKnowledgeDeposition(
@@ -511,16 +567,26 @@ export async function assertSelectableKnowledgeBaseIds(
   for (const id of normalized) {
     if (preservedIds.includes(id)) continue
     const selected = state?.knowledgeBases.find((item) => item.idKey === id)
-    if (
-      !selected ||
-      selected.visibility !== "visible" ||
-      selected.workspaces.find((entry) => entry.role === "read")?.status !== "success" ||
-      !(await isValidKnowledgeDirectory(id, "read"))
-    ) {
-      throw new Error("所选知识库当前不可用，请刷新知识库列表后重试")
-    }
+    await assertSelectableKnowledgeBase(selected, 0)
   }
   return normalized
+}
+
+async function assertSelectableKnowledgeBase(
+  item: KnowledgeBaseStateItem | undefined,
+  knowledgeType: KnowledgeBaseType
+): Promise<void> {
+  if (
+    !item ||
+    item.visibility !== "visible" ||
+    item.workspaces.find((entry) => entry.role === "read")?.status !== "success" ||
+    !(await isValidKnowledgeDirectory(item.idKey, "read"))
+  ) {
+    throw new Error("所选知识库当前不可用，请刷新知识库列表后重试")
+  }
+  if (item.knowledgeType !== knowledgeType) {
+    throw new Error(knowledgeType === 1 ? "请选择产物归档知识库" : "请选择代码知识库")
+  }
 }
 
 function runBackgroundRefresh(): void {

@@ -15,6 +15,8 @@ import {
   resolveStreamTranscriptFlush,
   type QueuedStreamTranscriptMessage
 } from "../src/main/ipc/stream-transcript-flush.ts"
+import { persistedMessageFromStreamPayload } from "../src/main/ipc/stream-transcript-payload.ts"
+import { selectStreamTranscriptValueSnapshots } from "../src/main/ipc/stream-transcript-values.ts"
 import {
   clearCurrentRunMessageQueue,
   registerCurrentRunCompletedAssistantRoute,
@@ -476,6 +478,72 @@ async function testMessageLookupHelpersStayBoundedToRequestedRange(): Promise<vo
   await db.closeDatabase()
 }
 
+async function testWorkflowLaunchEvidenceWithNativeTranscriptTiming(): Promise<void> {
+  const db = await import("../src/main/db/index.ts")
+  const threadId = "thread-native-workflow-launch"
+  const runId = "wf_123456789abc"
+  const receiptText = JSON.stringify({ status: "launched", runId })
+  const assistant = {
+    id: ["langchain_core", "messages", "AIMessage"],
+    kwargs: {
+      id: "launch-call",
+      content: "",
+      tool_calls: [{ name: "workflow", id: "resume-call", args: { resumeFromRunId: runId } }]
+    }
+  }
+  const tool = {
+    id: ["langchain_core", "messages", "ToolMessage"],
+    kwargs: { id: "launch-result", name: "workflow", tool_call_id: "resume-call", content: receiptText }
+  }
+  const [call] = selectStreamTranscriptValueSnapshots({ messages: [assistant] })
+  const assistantMessage = persistedMessageFromStreamPayload(call)!
+  await delay(5)
+  const [, receipt] = selectStreamTranscriptValueSnapshots({ messages: [assistant, tool] })
+  const receiptMessage = persistedMessageFromStreamPayload(receipt)!
+  const flush = resolveStreamTranscriptFlush({
+    queuedMessages: [assistantMessage, receiptMessage],
+    loadBaselineMessages: () => []
+  })
+  await db.initializeDatabase()
+  try {
+    db.createThread(threadId)
+    db.upsertThreadMessages(threadId, flush.messages, {
+      preserveExistingOrder: flush.preserveExistingOrder,
+      streamAttempt: new db.ThreadMessageStreamAttempt(threadId)
+    })
+    const [savedCall, savedReceipt] = db.getThreadMessages(threadId)
+    assertEqual(savedCall.start_at, undefined, "native assistant write omits renderer timing")
+    assertEqual(savedReceipt.start_at, undefined, "native tool write omits renderer timing")
+    const readEvidence = () =>
+      db.getThreadWorkflowLaunchEvidence(threadId, savedCall.ordinal!, savedReceipt.ordinal!)
+    const evidence = readEvidence()
+    assertEqual(evidence?.callStartedAt, +assistantMessage.created_at, "native assistant observation")
+    assertEqual(evidence?.receiptObservedAt, +receiptMessage.created_at, "native receipt observation")
+    assertEqual(evidence?.resumeFromRunId, runId, "native resume tool arguments")
+    assertEqual(evidence?.receipt, receiptText, "native launch receipt")
+
+    for (const message of [savedCall, savedReceipt]) {
+      db.getDb().run(`INSERT INTO legacy_checkpoint_transcript_imports
+        (thread_id, message_id, content_key, owned_by_migration) VALUES (?, ?, 'migration', 1)`,
+      [threadId, message.id])
+      assertEqual(readEvidence(), undefined, "migration-owned messages cannot prove a native launch")
+      db.getDb().run(`DELETE FROM legacy_checkpoint_transcript_imports
+        WHERE thread_id = ? AND message_id = ?`, [threadId, message.id])
+    }
+
+    db.getDb().run("UPDATE thread_messages SET stream_authority = 0 WHERE thread_id = ?", [threadId])
+    assertEqual(readEvidence(), undefined, "ordinary creation timestamps lack snapshot authority")
+    db.upsertThreadMessages(threadId, [
+      { ...savedCall, start_at: savedCall.created_at },
+      { ...savedReceipt, start_at: savedReceipt.created_at }
+    ], { preserveExistingOrder: true })
+    assertEqual(readEvidence()?.receipt, receiptText, "legacy rows with explicit timing still prove the launch")
+  } finally {
+    db.deleteThread(threadId)
+    await db.closeDatabase()
+  }
+}
+
 async function testDurableTailFeedsRuntimeContext(): Promise<void> {
   const db = await import("../src/main/db/index.ts")
   const { withCheckpointer, closeCheckpointer } = await import("../src/main/agent/runtime.ts")
@@ -602,6 +670,27 @@ async function testDurableTailFeedsRuntimeContext(): Promise<void> {
     "checkpoint 后的问题", "projection never changes stored user history")
   assertEqual((await getDurableRuntimeTail(threadId)).messages[0].content,
     "checkpoint 后的问题", "ordinary callers without opt-in retain their original behavior")
+
+  // Display rows may have no media markers after reconciliation. Resolve by row identity.
+  const imageDatabase = db.getDb()
+  const { captureThreadIncarnation: imageThreadIncarnation } = await import("../src/main/services/thread-incarnation.ts")
+  const { threadIncarnationKey } = await import("../src/shared/thread-incarnation.ts")
+  const { normalizeGitWorkspacePathKey } = await import("../src/shared/workspace-path.ts")
+  const imageThread = db.getThreadCore(threadId)!
+  const imageScope = { incarnation: threadIncarnationKey(imageThreadIncarnation(imageThread)),
+    workspace: normalizeGitWorkspacePathKey(JSON.parse(imageThread.metadata || "{}").workspacePath ?? "") }
+  for (const approvedText of ["sanitized-only", ""]) {
+    imageDatabase.run("INSERT OR REPLACE INTO chat_image_messages VALUES (?, ?, ?, ?)",
+      [threadId, "user-2", "digest", JSON.stringify({ images: [], phase: "accepted", scope: imageScope, preparedText: approvedText })])
+    const approved = await getDurableRuntimeTail(threadId)
+    assertEqual(approved.messages[0].content, approvedText, "empty image manifests preserve Hook-approved text")
+  }
+  for (const phase of ["reserved", "rejected"]) {
+    imageDatabase.run("UPDATE chat_image_messages SET images_json=? WHERE thread_id=? AND message_id=?",
+      [JSON.stringify({ images: [], phase }), threadId, "user-2"])
+    assertEqual((await getDurableRuntimeTail(threadId)).messages.length, 1, "unapproved input stays out of runtime")
+  }
+  imageDatabase.run("DELETE FROM chat_image_messages WHERE thread_id=? AND message_id=?", [threadId, "user-2"])
 
   const { BotStore } = await import("../src/main/bots/store.ts")
   const { NativeSqliteAdapter } = await import("../src/main/db/native-sqlite-adapter.ts")
@@ -3772,6 +3861,7 @@ async function main(): Promise<void> {
     await testTranscriptUpsertDoesNotTouchThreadUpdatedAt()
     await testTranscriptContentIsBounded()
     await testMessageLookupHelpersStayBoundedToRequestedRange()
+    await testWorkflowLaunchEvidenceWithNativeTranscriptTiming()
     await testDurableTailFeedsRuntimeContext()
     await testReplaceThreadMessageIdKeepsSingleCanonicalRow()
     await testAssistantToolCallAliasDoesNotPolluteFinalTextAnswer()

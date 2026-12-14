@@ -19,13 +19,15 @@ describe("original input transport", () => {
         threadId: "thread-raw-input"
       })
       const decorated = "用户原文\n\n<CMBDEVCLAW-SKILL-USE-V1>程序说明</CMBDEVCLAW-SKILL-USE-V1>"
+      const images = [{ id: "attachment", filename: "image.png", slot: 0 }]
       const submission = stream.submit(
         { messages: [{ type: "human", content: decorated }] },
-        { config: { configurable: { raw_user_input: rawUserInput } } }
+        { config: { configurable: { raw_user_input: rawUserInput, chat_images: images } } }
       )
       await vi.waitFor(() => expect(streamAgent).toHaveBeenCalledOnce())
       expect(streamAgent.mock.calls[0][1]).toBe(decorated)
       expect(streamAgent.mock.calls[0][8]).toBe(rawUserInput)
+      expect(streamAgent.mock.calls[0][9]).toEqual(images)
       onEvent({ type: "done" })
       await submission
     }

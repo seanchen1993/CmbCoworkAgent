@@ -1,5 +1,6 @@
-import { useState, useCallback, useEffect, useMemo, type ComponentPropsWithoutRef } from "react"
-import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown"
+import { memo, useState, useCallback, useEffect, useMemo, type ComponentPropsWithoutRef } from "react"
+import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps } from "react-markdown"
+import type { Root, RootContent } from "mdast"
 import remarkGfm from "remark-gfm"
 import remarkBreaks from "remark-breaks"
 import rehypeHighlight from "rehype-highlight"
@@ -9,6 +10,12 @@ import { remarkBotAutolinks } from "@/lib/bot-autolink-remark"
 
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks]
 const BOT_DELIVERY_REMARK_PLUGINS = [...REMARK_PLUGINS, () => remarkBotAutolinks({ originInProseOnly: true })]
+const REHYPE_PLUGINS = [rehypeHighlight]
+const ALLOW_BLOB_URL_TRANSFORM = (url: string): string =>
+  url.startsWith("blob:") ? url : defaultUrlTransform(url)
+
+// Toolbar and layout updates can rerender the viewer without changing its Markdown.
+const MarkdownBody = memo(ReactMarkdown)
 
 interface MarkdownPreviewProps {
   content: string
@@ -20,11 +27,18 @@ interface MarkdownPreviewProps {
   whiteBackground?: boolean
   viewMode?: "preview" | "source"
   botDelivery?: boolean
+  nativeWorkspacePaths?: boolean
   /**
    * 读取本地图片（相对路径已解析为可读路径），返回 base64 内容。
    * 未提供时本地相对路径图片按原样渲染（一般会裂图）。
    */
   readBinaryFile?: (resolvedPath: string) => Promise<string | null>
+  /** 读取本地 HTML 文件内容，用于在 Markdown 预览中以内嵌沙箱渲染。 */
+  readHtmlFile?: (resolvedPath: string) => Promise<string | null>
+  /** 打开 Markdown 中指向本地文件的相对链接。 */
+  onOpenLocalFile?: (resolvedPath: string) => void
+  /** 允许调用方生成的内存 Blob URL；默认仍使用 react-markdown 的安全协议白名单。 */
+  allowBlobUrls?: boolean
 }
 
 /**
@@ -114,15 +128,19 @@ function safeDecodeUri(value: string): string {
  * - mdPath 为工作区相对路径时返回工作区相对路径（走 readBinaryFile）。
  * 支持 `./`、`../`、子目录；越界（`..` 超出根）时收敛到根。
  */
-function resolveMarkdownImagePath(mdPath: string, src: string): string | null {
+type NativeImagePaths = "posix-encoded" | "windows-unc" | undefined
+
+function resolveMarkdownImagePath(mdPath: string, src: string, nativeImagePaths: NativeImagePaths): string | null {
   const raw = stripQueryAndHash(src.trim())
   if (!raw || raw.startsWith("#") || raw.startsWith("/")) return null
   if (hasProtocol(raw)) return null
 
-  const normalized = safeDecodeUri(raw).replace(/\\/g, "/")
+  const decoded = safeDecodeUri(raw)
+  const normalized = nativeImagePaths === "posix-encoded" ? decoded : decoded.replace(/\\/g, "/")
   if (!normalized) return null
 
-  const mdNormalized = mdPath.replace(/\\/g, "/")
+  const nativePosixPath = mdPath.startsWith("/") && !mdPath.startsWith("//") && window.electron?.process?.platform !== "win32"
+  const mdNormalized = nativePosixPath ? mdPath : mdPath.replace(/\\/g, "/")
   // 绝对路径（/xxx）需要保留前导 `/`，拼回结果时补上。
   const isAbsolute = mdNormalized.startsWith("/")
   const segments = mdNormalized.split("/")
@@ -139,20 +157,41 @@ function resolveMarkdownImagePath(mdPath: string, src: string): string | null {
   }
 
   let resolved = baseSegments.join("/")
-  if (isAbsolute) resolved = `/${resolved}`
+  if (isAbsolute) resolved = (nativeImagePaths === "windows-unc" ? "//" : "/") + resolved
   return resolved || null
 }
+
+// remark-rehype encodes a raw backslash as %5C. Keep legacy relative separators
+// distinct from explicit filename escapes before that conversion happens.
+function remarkLegacyImageSeparators() {
+  return (tree: Root) => {
+    function walk(node: Root | RootContent) {
+      // A local relative definition can be shared with a link, which renders
+      // as a span. Leave external and absolute destinations untouched.
+      if ((node.type === "image" || node.type === "definition") &&
+          !node.url.startsWith("/") && !node.url.startsWith("\\") && !hasProtocol(node.url)) {
+        node.url = node.url.replace(/\\/g, "/")
+      }
+      if ("children" in node) for (const child of node.children) walk(child)
+    }
+    walk(tree)
+  }
+}
+
+const NATIVE_POSIX_REMARK_PLUGINS = [...REMARK_PLUGINS, remarkLegacyImageSeparators]
 
 function MarkdownImage({
   src,
   alt,
   mdPath,
+  nativeImagePaths,
   readBinaryFile,
   ...props
 }: {
   src?: string
   alt?: string
   mdPath: string
+  nativeImagePaths: NativeImagePaths
   readBinaryFile?: (resolvedPath: string) => Promise<string | null>
 } & React.ImgHTMLAttributes<HTMLImageElement>): React.JSX.Element {
   const [loadedImage, setLoadedImage] = useState<{ src: string; url: string } | null>(null)
@@ -166,7 +205,7 @@ function MarkdownImage({
     if (hasProtocol(src) || src.startsWith("data:")) return
     if (!readBinaryFile) return
 
-    const resolved = resolveMarkdownImagePath(mdPath, src)
+    const resolved = resolveMarkdownImagePath(mdPath, src, nativeImagePaths)
     if (!resolved) return
 
     readBinaryFile(resolved)
@@ -185,10 +224,68 @@ function MarkdownImage({
     return () => {
       cancelled = true
     }
-  }, [src, mdPath, readBinaryFile])
+  }, [src, mdPath, nativeImagePaths, readBinaryFile])
 
   const loadedUrl = loadedImage && loadedImage.src === src ? loadedImage.url : undefined
   return <img src={directUrl ?? loadedUrl ?? src ?? ""} alt={alt ?? ""} {...props} />
+}
+
+function MarkdownHtml({
+  path,
+  label,
+  readHtmlFile
+}: {
+  path: string
+  label: React.ReactNode
+  readHtmlFile: (resolvedPath: string) => Promise<string | null>
+}): React.JSX.Element {
+  const [loaded, setLoaded] = useState<{
+    path: string
+    html: string | null
+    failed: boolean
+  } | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    void readHtmlFile(path)
+      .then((content) => {
+        if (cancelled) return
+        setLoaded({ path, html: content, failed: content === null })
+      })
+      .catch(() => {
+        if (!cancelled) setLoaded({ path, html: null, failed: true })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [path, readHtmlFile])
+
+  const current = loaded?.path === path ? loaded : null
+
+  return (
+    <span className="my-4 block overflow-hidden rounded-lg border border-border bg-white not-prose">
+      <span className="block border-b border-border bg-muted/40 px-3 py-2 text-xs font-medium text-foreground">
+        {label}
+      </span>
+      {current?.failed ? (
+        <span className="flex h-32 items-center justify-center text-sm text-destructive">
+          HTML 加载失败
+        </span>
+      ) : !current ? (
+        <span className="flex h-32 items-center justify-center text-sm text-muted-foreground">
+          正在加载 HTML
+        </span>
+      ) : (
+        <iframe
+          title={typeof label === "string" ? label : "HTML 预览"}
+          srcDoc={current.html ?? ""}
+          sandbox=""
+          loading="lazy"
+          className="block h-[360px] w-full border-0 bg-white"
+        />
+      )}
+    </span>
+  )
 }
 
 export function MarkdownPreview({
@@ -200,18 +297,59 @@ export function MarkdownPreview({
   defaultExpanded = true,
   whiteBackground = false,
   viewMode,
+  readBinaryFile,
+  readHtmlFile,
+  onOpenLocalFile,
   botDelivery = false,
-  readBinaryFile
+  nativeWorkspacePaths = false,
+  allowBlobUrls = false
 }: MarkdownPreviewProps) {
   const [copySuccess, setCopySuccess] = useState(false)
   const [isExpanded, setIsExpanded] = useState(defaultExpanded)
   const [internalViewMode, setInternalViewMode] = useState<"preview" | "source">("preview")
   const currentViewMode = viewMode ?? internalViewMode
+  let nativeImagePaths: NativeImagePaths
+  if (nativeWorkspacePaths && path && !botDelivery) {
+    const windows = window.electron?.process?.platform === "win32"
+    if (windows && /^[/\\]{2}/.test(path)) nativeImagePaths = "windows-unc"
+    if (!windows && path.startsWith("/") && !path.startsWith("//") && /%5c/i.test(content)) {
+      nativeImagePaths = "posix-encoded"
+    }
+  }
+  const remarkPlugins = botDelivery ? BOT_DELIVERY_REMARK_PLUGINS
+    : nativeImagePaths === "posix-encoded" && content.includes("\\") ? NATIVE_POSIX_REMARK_PLUGINS
+      : REMARK_PLUGINS
 
   // img 需要访问当前文件的 path 和读取回调，无法用模块级常量组件，按实例组装。
   const markdownComponents = useMemo<Components>(
     () => ({
       ...(botDelivery ? BOT_DELIVERY_MARKDOWN_COMPONENTS : MARKDOWN_COMPONENTS),
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      a({ node: _node, href, children, ...props }) {
+        if (isExternalHref(href)) {
+          return (
+            <MarkdownLink href={href} openInBrowser={botDelivery} {...props}>
+              {children}
+            </MarkdownLink>
+          )
+        }
+        const resolvedPath = href && path ? resolveMarkdownImagePath(path, href, nativeImagePaths) : null
+        if (resolvedPath && /\.html?$/i.test(stripQueryAndHash(resolvedPath)) && readHtmlFile) {
+          return <MarkdownHtml path={resolvedPath} label={children} readHtmlFile={readHtmlFile} />
+        }
+        if (resolvedPath && onOpenLocalFile) {
+          return (
+            <button
+              type="button"
+              className="cursor-pointer border-0 bg-transparent p-0 text-primary underline underline-offset-2 hover:text-primary/80"
+              onClick={() => onOpenLocalFile(resolvedPath)}
+            >
+              {children}
+            </button>
+          )
+        }
+        return <span {...props}>{children}</span>
+      },
       // `node` is destructured out so it isn't spread onto the DOM element.
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       img({ node: _node, src, alt, ...props }) {
@@ -220,13 +358,14 @@ export function MarkdownPreview({
             src={src}
             alt={alt}
             mdPath={path ?? ""}
+            nativeImagePaths={nativeImagePaths}
             readBinaryFile={readBinaryFile}
             {...props}
           />
         )
       }
     }),
-    [botDelivery, path, readBinaryFile]
+    [botDelivery, nativeImagePaths, onOpenLocalFile, path, readBinaryFile, readHtmlFile]
   )
 
   const toggleExpanded = useCallback(() => {
@@ -315,7 +454,9 @@ export function MarkdownPreview({
               Markdown{currentViewMode === "preview" ? "预览" : "源码"}
             </span>
             {path && (
-              <span className="font-mono text-xs text-muted-foreground">{path.split(/[/\\]/).pop()}</span>
+              <span className="font-mono text-xs text-muted-foreground">
+                {path.split(/[/\\]/).pop()}
+              </span>
             )}
           </div>
           <div className="flex items-center gap-1">
@@ -361,13 +502,14 @@ export function MarkdownPreview({
             className={`markdown-preview max-w-none p-6 ${whiteBackground ? "bg-background-elevated prose prose-gray dark:prose-invert" : "prose prose-gray dark:prose-invert"}`}
           >
             <div className="streaming-markdown text-sm leading-relaxed overflow-auto">
-              <ReactMarkdown
+              <MarkdownBody
                 components={markdownComponents}
-                rehypePlugins={[rehypeHighlight]}
-                remarkPlugins={botDelivery ? BOT_DELIVERY_REMARK_PLUGINS : REMARK_PLUGINS}
+                rehypePlugins={REHYPE_PLUGINS}
+                remarkPlugins={remarkPlugins}
+                urlTransform={allowBlobUrls ? ALLOW_BLOB_URL_TRANSFORM : defaultUrlTransform}
               >
                 {content ?? ""}
-              </ReactMarkdown>
+              </MarkdownBody>
             </div>
           </div>
         ) : (
