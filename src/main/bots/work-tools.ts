@@ -4,6 +4,7 @@ import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
+import type { BotToolReferences } from "./input-images"
 import { MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -24,10 +25,12 @@ export function createBotWorkTools(
   task: Pick<BotTask, "id" | "workId" | "mockSource"> & Partial<Pick<BotTask, "origin">>,
   getHost: () => LocalBotHost,
   signal: AbortSignal,
-  onWaiting?: (waiting: boolean) => void
+  onWaiting?: (waiting: boolean) => void,
+  references?: BotToolReferences
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const retries = new BotToolRetries()
+  const resolveFiles = (ids: string[]) => references ? ids.map(references.resolve) : ids
   // An introduction can receive a live user submission through steering. The
   // Host still checks that authority on invocation, including for introductions.
   const ordinaryConversationTools = !task.workId && !task.mockSource &&
@@ -62,7 +65,8 @@ export function createBotWorkTools(
     incarnation: z.object({ token: z.string().min(1).max(4096).nullable(), legacyCreatedAt: z.number().int().nonnegative() })
   }).strict()
   const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).default([]).describe(
-    "Selected input_id values from the current user's attachment blocks. The host transfers their retained bytes; do not paste attachment XML or substitute source paths. Omit when no attachment is needed."
+    (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
+    " The host transfers their retained bytes. Do not substitute source paths. Omit when no attachment is needed."
   )
   const invoke = async (
     name: string,
@@ -438,7 +442,7 @@ export function createBotWorkTools(
               goal: goal ?? title,
               contextMessageIds,
               workspace,
-              ...(inputFileIds.length ? { inputFileIds } : {})
+              ...(inputFileIds.length ? { inputFileIds: resolveFiles(inputFileIds) } : {})
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
@@ -483,7 +487,7 @@ export function createBotWorkTools(
         invoke("bot_work_send", config, (host) => {
           const source = { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           return inputFileIds.length
-            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, inputFileIds)
+            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, resolveFiles(inputFileIds))
             : host.sendWork(source, workId, message, expectedVersion)
         }),
       {

@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { snapshotBotDeliveryFile } from "./file-copy"
 import { createGroupInputReader } from "./group-delivery"
+import { compileBotParts } from "./input-images"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
@@ -76,7 +77,7 @@ function fixture() {
   }
 }
 
-it("grants only the selected group task its original source and complete paginated text", async () => {
+it.each(["v1", "v2"])("grants only the selected group task its original source and complete paginated text (%s)", async version => {
   const f = fixture()
   const dir = await mkdtemp(join(tmpdir(), "bot-group-input-access-"))
   try {
@@ -101,33 +102,48 @@ it("grants only the selected group task its original source and complete paginat
     const input = { groupId: group.id, requestId: "group-originals", targetBotIds: [f.bot.id], replyToId: "quote-c",
       text: "Review originals" + buildAttachmentMessageParts(files).attachmentModelBlocks }
     expect(() => f.host.sendGroup(input)).toThrow("缺少原件授权")
-    f.host.sendGroup({ ...input, inputImageIds: ids })
+    const userText = "Review originals"
+    const parts = [{ type: "text" as const, text: userText },
+      ...ids.map(attachmentId => ({ type: "attachment" as const, attachmentId }))]
+    f.store.attachmentEndpoint = () => ({ capability: "text", modelId: "text" })
+    const ordered = version === "v2"
+    f.host.sendGroup({ ...input, inputImageIds: ids, ...(ordered ? { text: userText,
+      attachmentSubmission: { parts, userText, recipients: f.store.preflightAttachments({
+        groupId: group.id, targetBotIds: input.targetBotIds, inputIds: ids, userText
+      }) } } : {}) })
     const row = f.store.groupMessages(group.id).find(m => m.id === input.requestId)!
     expect(row.text).toContain("📎 report.py")
     expect(row.text).not.toContain("excerpt")
     expect(row.text).not.toContain(ids[0])
     expect(row.hasInputImages).toBeUndefined()
-    expect(row.attachmentDeliveries).toBeUndefined()
+    if (!ordered) expect(row.attachmentDeliveries).toBeUndefined()
     const a = f.store.pendingConversationTasks(f.bot.id, group.id)[0]
     const notified = f.store.pendingConversationTasks(c.id, group.id)[0]
     expect(notified.origin.kind).toBe("discussion")
     expect(notified.message).not.toContain("excerpt")
     expect(notified.message).not.toContain(ids[1])
     await vi.waitFor(() => expect(f.store.getTask(a.id).state).toBe("running"))
-    const reader = createGroupInputReader(a.id, () => f.host, new AbortController().signal)
+    const compiled = ordered ? compileBotParts(a, parts, f.host.inputFilesForTask(a.id)) : undefined
+    const reader = createGroupInputReader(a.id, () => f.host, new AbortController().signal, compiled?.toolReferences)
+    const selectors = ordered ? reader.description.match(/document-\d+/g)! : ids
+    if (ordered) {
+      expect(selectors).toEqual(["document-1", "document-2"])
+      expect(compiled!.message).not.toContain(ids[0])
+      expect(reader.description).not.toContain(ids[1])
+    }
     const read = async (inputId: string, offset = 0) => JSON.parse(await reader.invoke({ inputId, offset, encoding: "utf8" }))
-    await expect(read(ids[0])).rejects.toThrow("读取授权")
-    f.host.recordGroupInputAccess(a.id, a.message)
-    await expect(read(ids[0])).resolves.toMatchObject({ content: originals[0], nextOffset: null })
-    const first = await read(ids[1]), last = await read(ids[1], first.nextOffset)
+    await expect(read(selectors[0])).rejects.toThrow("读取授权")
+    f.host.recordGroupInputAccess(a.id, compiled?.message ?? a.message)
+    await expect(read(selectors[0])).resolves.toMatchObject({ content: originals[0], nextOffset: null })
+    const first = await read(selectors[1]), last = await read(selectors[1], first.nextOffset)
     expect(first.content + last.content).toBe(originals[1])
     expect(last.nextOffset).toBeNull()
     f.host.recordGroupInputAccess(a.id, buildAttachmentMessageParts([files[0]]).attachmentModelBlocks)
-    await expect(read(ids[1])).rejects.toThrow("读取授权")
+    await expect(read(selectors[1])).rejects.toThrow("读取授权")
     await expect(f.host.readGroupInput(notified.id, ids[0], 0, "base64")).rejects.toThrow("授权")
     f.store.saveGroup({ ...group, memberIds: [c.id] }, group)
     f.store.saveGroup(group, f.store.getGroup(group.id))
-    await expect(read(ids[0])).rejects.toThrow("授权")
+    await expect(read(selectors[0])).rejects.toThrow("授权")
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -152,6 +168,9 @@ it.each(["vision", "text"] as const)("gates the original illustrated document by
       attachmentSubmission: { userText: scope.userText, recipients: f.store.preflightAttachments(scope) } })
     const task = f.store.pendingConversationTasks(f.bot.id, group.id)[0]
     await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe("running"))
+    const compiled = compileBotParts(task, [{ type: "attachment", attachmentId: file.botInputId! }],
+      f.host.inputFilesForTask(task.id))
+    expect(compiled.toolReferences.description.includes("document-1")).toBe(capability === "vision")
     f.host.recordGroupInputAccess(task.id, task.message)
     const read = (offset: number) => f.host.readGroupInput(task.id, file.botInputId!, offset, "utf8")
     if (capability === "vision") {

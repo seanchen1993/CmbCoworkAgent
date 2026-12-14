@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 import { compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
-import { withoutOriginalReference } from "./attachment-delivery"
+import { canReadGroupOriginal, withoutOriginalReference } from "./attachment-delivery"
+import { hasAuthoredAttachmentText } from "../../shared/attachment-delivery"
 import type { BotTask } from "../../shared/bots/contracts"
 import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
 export { botImageMime, hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
@@ -46,8 +47,32 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
   const excerpts = origin.kind === "user" ? origin.attachmentSubmission?.excerpts ?? [] : []
   const selected = new Set(parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : []))
   const retained = excerpts.filter(e => selected.has("excerpt-" + e.position))
-  return compileAttachmentMessageV2(parts, [...inputs, ...retained.map(e => ({ ...excerptFile(e), attachmentId: "excerpt-" + e.position }))], textOnly)
+  const message = compileAttachmentMessageV2(parts, [...inputs, ...retained.map(e => ({
+    ...excerptFile(e), attachmentId: "excerpt-" + e.position
+  }))], textOnly)
+  // Keep selectors in this task's tool schema, out of the transcript and group notifications.
+  // They only locate a snapshot. The host still checks post-Hook admission and revocation.
+  const selectors = new Map<string, string>()
+  let documents = 0, photos = 0
+  for (const part of parts) {
+    if (part.type !== "attachment") continue
+    const index = files.findIndex(file => file.id === part.attachmentId)
+    const file = files[index]
+    if (!file) { documents++; continue } // visible excerpt, no original
+    const withheld = textOnly && hasBotInputImages(file)
+    if (withheld && (isBotImageInput(file) || !hasAuthoredAttachmentText(inputs[index]))) continue
+    const selector = isBotImageInput(file) ? "photo-" + ++photos : "document-" + ++documents
+    if (!withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
+      selectors.set(selector, file.id)
+  }
+  return { ...message, toolReferences: {
+    description: "Use these input IDs in message order (count visible documents including excerpts " +
+      "and standalone photos separately, starting at 1): " + ([...selectors.keys()].join(", ") || "none") + ".",
+    resolve: (id: string) => selectors.get(id) ?? id
+  } }
 }
+
+export type BotToolReferences = ReturnType<typeof compileBotParts>["toolReferences"]
 
 export function botV2InputIds(task: BotTask, files: readonly BotInputFile[], body: string, compiledBody?: string) {
   const parts = botTaskParts(task)

@@ -1536,6 +1536,7 @@ export function createLocalBotRunPort(
           const parts = botTaskParts(task)
           const wireText = parts?.map(p => p.type === "text" ? p.text : "").join("").trim() || "📎 附件"
           const compiled = parts ? compileBotParts(task, parts, files) : undefined
+          const toolReferences = routingAttachments ? undefined : compiled?.toolReferences
           const v2 = parts && routingAttachments ? parts.map(p => p.type === "text" ? p.text :
             botSkillAttachmentLabel(files.find(f => f.id === p.attachmentId)!)).join("") : compiled?.message
           if (v2 !== undefined && !task.message.endsWith(wireText)) throw new BotError("CONFLICT", "附件问题已变化，请重新核对")
@@ -1972,7 +1973,7 @@ export function createLocalBotRunPort(
                     : undefined,
                 additionalTools: [...resultTools, ...(mock
                     ? [
-                        ...createBotWorkTools(task, getHost, signal, waiting),
+                        ...createBotWorkTools(task, getHost, signal, waiting, toolReferences),
                         ...scopedMemoryTools(),
                         ...(!simulated
                           ? [
@@ -2018,7 +2019,7 @@ export function createLocalBotRunPort(
                     : botTaskGroupId(task)
                       ? [
                           ...scopedMemoryTools(),
-                          ...(groupOriginals ? [createGroupInputReader(task.id, getHost, signal)] : []),
+                          ...(groupOriginals ? [createGroupInputReader(task.id, getHost, signal, toolReferences)] : []),
                           createBotGroupMessageTool(task, getHost, signal, (content) => {
                             hasPublicContribution = true
                             finalText = content
@@ -2083,7 +2084,7 @@ export function createLocalBotRunPort(
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
                             ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []), createBotGroupMessageTool(task, getHost, signal, () => {})]
                             : []),
-                          ...createBotWorkTools(task, getHost, signal, waiting),
+                          ...createBotWorkTools(task, getHost, signal, waiting, toolReferences),
                           ...createBotDeliveryTools(workspacePath, signal, captureDeliveredFiles, peerDelivery, false,
                             storageRoot, work?.id, desktopWork
                               ? reference => getHost().acceptedDeliveryInputFile?.(task.id, reference, historyStorage)

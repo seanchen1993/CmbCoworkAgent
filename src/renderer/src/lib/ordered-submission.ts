@@ -1,6 +1,6 @@
 import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
+import type { AtFileEdit } from "../features/mentions/atFileAttachments"
 
 /** Keep file identities while editing the text-only projection used by the queue. */
 export function replaceSubmissionText(parts: AttachmentPartV2[], value: string): AttachmentPartV2[] {
@@ -38,10 +38,8 @@ export function replaceSubmissionText(parts: AttachmentPartV2[], value: string):
 }
 
 export function resolveSubmissionParts(parts: AttachmentPartV2[], files: FileAttachment[], raw: string,
-  edits: readonly { start: number; end: number; text: string }[], workspace: string | null | undefined) {
+  edits: readonly AtFileEdit[]) {
   const selected = new Set(parts.flatMap(part => part.type === "attachment" ? [part.attachmentId] : []))
-  const unplaced = files.filter(file => !selected.has(file.attachmentId!))
-  const normalize = normalizeGitWorkspacePathKey
   // The mention parser works on trimmed text. Retain the exact whitespace on each
   // side of an inline attachment and translate the parser offsets into that projection.
   const literal = parts.map(part => part.type === "text" ? part.text : "").join("")
@@ -54,21 +52,25 @@ export function resolveSubmissionParts(parts: AttachmentPartV2[], files: FileAtt
     if (part.type === "attachment") { next.push(part); continue }
     let local = 0
     for (const edit of edits) {
-      const start = edit.start + leading, end = edit.end + leading
-      if (start < cursor || end > cursor + part.text.length) continue
-      const path = normalize(edit.text.trim())
-      const index = unplaced.findIndex(file => normalize(file.filePath) === path ||
-        normalize(file.filePath) === normalize(workspace ?? "") + "/" + path)
-      if (index < 0) continue
-      const before = part.text.slice(local, start - cursor) + (/^\s/u.test(edit.text) ? " " : "")
-      if (before) next.push({ type: "text", text: before })
-      next.push({ type: "attachment", attachmentId: unplaced.splice(index, 1)[0].attachmentId! })
+      const start = edit.tokenStart + leading, end = edit.end + leading
+      if (end <= cursor || start >= cursor + part.text.length) continue
+      if (start >= cursor) {
+        const before = part.text.slice(local, start - cursor)
+        if (before) next.push({ type: "text", text: before })
+        // Repeated references share a single selection, including existing inline anchors.
+        const attachmentId = files[edit.attachmentIndex].attachmentId!
+        if (!selected.has(attachmentId)) {
+          next.push({ type: "attachment", attachmentId })
+          selected.add(attachmentId)
+        }
+      }
       local = end - cursor
     }
     if (local < part.text.length) next.push({ type: "text", text: part.text.slice(local) })
     cursor += part.text.length
   }
-  for (const file of unplaced) next.push({ type: "attachment", attachmentId: file.attachmentId! })
+  for (const file of files) if (!selected.has(file.attachmentId!))
+    next.push({ type: "attachment", attachmentId: file.attachmentId! })
   const compact: AttachmentPartV2[] = []
   for (const part of next) {
     const last = compact.at(-1)

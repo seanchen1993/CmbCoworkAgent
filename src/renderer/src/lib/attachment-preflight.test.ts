@@ -7,6 +7,10 @@ const text: AttachmentDeliveryScope = { version: 1, mode: "text", capability: "t
 const recipient = [{ botId: "b", scope: text }]
 
 describe("renderer attachment delivery decisions", () => {
+  it("does not claim a model limitation for a plain text attachment", () => {
+    expect(describeDelivery({ ...text, omittedImages: 0, capability: "vision" })).toBe("文字和可读附件")
+  })
+
   it("requires consent before sending text-only to an undeclared endpoint", async () => {
     const check = vi.fn(async (allow: boolean) => {
       if (!allow) throw new Error("模型未声明图片能力")

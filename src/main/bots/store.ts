@@ -4413,12 +4413,25 @@ export class BotStore {
       if (!row || row.work_review_prepared !== 1) continue
       const projected = this.inputProjection(row)
       if (projected === null) continue
-      let body = this.replyInputBody(projected ?? source.message, source.origin, true)
-      // Files retain their separate, explicitly selected handoff. Do not copy unselected file bodies.
-      for (const file of this.inputFiles(source.botId, source.origin.inputFileIds ?? [])) {
+      // Only the explicitly selected files travel with an assignment. V2 has no XML
+      // boundaries, so project the whole admitted sequence back to its authored text.
+      const files = this.inputFiles(source.botId, source.origin.inputFileIds ?? [])
+      const submission = source.origin.attachmentSubmission
+      let prepared = projected ?? source.message
+      if (submission?.parts && !selectedMainBotSkill(source)) {
+        const compiled = compileBotParts(source, submission.parts, files).message.trim()
+        const start = compiled ? prepared.indexOf(compiled) : -1
+        // A partial Hook rewrite cannot be safely separated from the document bodies.
+        if (start < 0 || prepared.indexOf(compiled, start + compiled.length) >= 0) continue
+        prepared = prepared.slice(0, start) + submission.userText + prepared.slice(start + compiled.length)
+      }
+      let body = this.replyInputBody(prepared, source.origin, true)
+      for (const file of files) {
         if (!file.attachment) continue
         const block = buildAttachmentMessageParts([file.attachment]).attachmentModelBlocks.trim()
         body = body.replaceAll(block, "")
+        if (!submission?.parts && source.origin.attachmentDelivery?.mode === "text")
+          body = body.replaceAll(textBotFileBlock(file), "")
         if (source.origin.attachmentDelivery && source.origin.explicitSkill) body = body.replaceAll(botSkillAttachmentLabel(file), "")
       }
       if (body.trim()) requests.push(body)

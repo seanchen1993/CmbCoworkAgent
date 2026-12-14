@@ -8,6 +8,7 @@ import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { parseBotFileDelivery } from "../../shared/bots/file-delivery"
 import type { LocalBotHost } from "./host"
+import type { BotToolReferences } from "./input-images"
 import {
   extractVisibleText,
   readFinishSignal,
@@ -17,17 +18,21 @@ import { MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import { botTruncationReminder } from "./delivery-protocol"
 
-export function createGroupInputReader(taskId: string, getHost: () => LocalBotHost, signal: AbortSignal) {
+export function createGroupInputReader(
+  taskId: string, getHost: () => LocalBotHost, signal: AbortSignal, references?: BotToolReferences
+) {
   return tool(async ({ inputId, offset, encoding }, config) => {
     signal.throwIfAborted()
     if (getHookAgentIdFromRequest(config)) throw new Error("此原件仅授权给群消息的收件人")
-    const page = await getHost().readGroupInput(taskId, inputId, offset, encoding)
+    const page = await getHost().readGroupInput(taskId, references?.resolve(inputId) ?? inputId, offset, encoding)
     signal.throwIfAborted()
     return JSON.stringify(page)
   }, {
     name: "bot_read_group_attachment",
     metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-    description: "Read the original bytes of an authorized document in this group assignment, including unparsed files and content beyond the excerpt. Use the exact input_id from the current attachment block. Continue with nextOffset. Use base64 for binary or non-UTF-8 files.",
+    description: "Read the original bytes of an authorized document in this group assignment, including unparsed files and content beyond the excerpt. " +
+      (references?.description ?? "Use the exact input_id from the current attachment block.") +
+      " Continue with nextOffset. Use base64 for binary or non-UTF-8 files.",
     schema: z.object({ inputId: z.string().min(1).max(128), offset: z.number().int().nonnegative().default(0),
       encoding: z.enum(["utf8", "base64"]).default("utf8") })
   })

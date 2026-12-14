@@ -3,6 +3,7 @@ import { botEditorParts, mentionEditorContent, mentionEditorDraft } from "./bot-
 import type { BotGroupMention, BotMessageMention } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
+import type { AtFileEdit } from "../features/mentions/atFileAttachments"
 import { replaceSubmissionText, resolveSubmissionParts } from "./ordered-submission"
 
 interface BotEditorLayout {
@@ -129,7 +130,7 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
 }
 
 export function botSubmissionParts(key: string, text: string, files: readonly FileAttachment[], raw = text,
-  edits: readonly { start: number; end: number; text: string }[] = [], workspace?: string | null) {
+  edits: readonly AtFileEdit[] = []) {
   const saved = loadBotEditorLayout(key, text)
   if (!files.length || files.some(f => !f.botInputId && !f.originalUnavailable) ||
       (!saved && !edits.length && files.every(f => !f.attachmentId && !f.originalUnavailable))) return
@@ -140,6 +141,20 @@ export function botSubmissionParts(key: string, text: string, files: readonly Fi
   const selected = new Map(items.map(f => [f.attachmentId, f.receipt]))
   const parts = (saved?.parts ?? [{ type: "text" as const, text }])
     .filter(p => p.type === "text" || selected.has(p.attachmentId))
-  return resolveSubmissionParts(replaceSubmissionText(parts, raw), items, raw, edits, workspace)
+  return resolveSubmissionParts(replaceSubmissionText(parts, raw), items, raw, edits)
     .map(p => p.type === "attachment" ? { ...p, attachmentId: selected.get(p.attachmentId)! } : p)
+}
+
+/** V1 keeps the normalized path. V2 keeps only the whitespace before each file atom. */
+export function projectBotMentions(mentions: readonly BotMessageMention[], edits: readonly AtFileEdit[],
+  partsText?: string) {
+  let shift = partsText === undefined ? 0 : partsText.trimStart().length - partsText.length
+  let index = 0
+  return mentions.map(mention => {
+    while (index < edits.length && edits[index].end <= mention.start) {
+      const edit = edits[index++]
+      shift += (partsText === undefined ? edit.start + edit.text.length : edit.tokenStart) - edit.end
+    }
+    return { ...mention, start: mention.start + shift, end: mention.end + shift }
+  })
 }

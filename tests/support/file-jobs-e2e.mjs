@@ -609,6 +609,12 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   assert.equal(await editor.evaluate(input => input.value.slice(input.selectionStart)), "_RIGHT",
     "mixed-paste transaction preserves the insertion point")
   const beforeCut = await editor.inputValue()
+  await editor.press("Control+z")
+  assert.equal(await editor.inputValue(), "C_LEFT_BC_RIGHT", "one undo restores the pre-paste selection")
+  await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor({ state: "detached" })
+  await editor.press("Control+y")
+  assert.equal(await editor.inputValue(), beforeCut)
+  await chat.getByRole("button", { name: "移除附件 ordered.png" }).waitFor()
   const afterCut = await editor.evaluate(input => {
     const start = input.value.indexOf("[附件 1]")
     if (start === -1) throw Error("missing bound attachment")

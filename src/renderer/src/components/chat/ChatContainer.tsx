@@ -12,7 +12,7 @@ import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import type { BotGroupInputControl } from "@/components/bots/BotGroupMentionInput"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
-import { botAttachmentLabels, botSubmissionParts, clearBotEditorLayout } from "@/lib/bot-editor-layout"
+import { botAttachmentLabels, botSubmissionParts, clearBotEditorLayout, projectBotMentions } from "@/lib/bot-editor-layout"
 import { parseBotMessageMentions } from "../../../../shared/bots/message-mentions"
 import type { BotDefinition, BotMessageReply } from "../../../../shared/bots/contracts"
 import { botReplyDisplayText, parseBotMessageReply } from "../../../../shared/bots/message-reply"
@@ -291,7 +291,7 @@ import {
 } from "../../../../shared/file-attachment"
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
-import { attachmentDisplayBlock, compileAttachmentMessageV2 } from "../../../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
 import { replaceSubmissionText, resolveSubmissionParts } from "../../lib/ordered-submission"
 import { InlineComposerSession } from "../../lib/inline-composer-session"
 import { inlineDisplay, inlineRanges, pasteCharacterCount, type InlineDraft } from "../../lib/inline-composer"
@@ -6737,15 +6737,17 @@ export function ChatContainer({
   const v2WriteEnabled = attachmentV2WriteEnabled(surface === "bot" ? "bot-private" :
     surface === "harness-project" ? "feature" : surface === "harness-feature-session" ? "project" : "ordinary")
   const anchorOrder = JSON.stringify(inlineEnabled && v2WriteEnabled ? inline.parts(input).flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) : [])
-  const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean, displayOnly = false) => {
+  const preflightFiles = useCallback(async (files: FileAttachment[], userText: string, allowTextOnly: boolean,
+    displayOnly = false, partsV2?: AttachmentPartV2[]) => {
     if (botPreflight) return botPreflight(files, userText, allowTextOnly, displayOnly)
     if (!desktopImageSurface || managedUpload) throw new Error("当前会话无法核对附件发送范围")
     const orderedIds: string[] = JSON.parse(anchorOrder)
     const rank = new Map(orderedIds.map((id, i) => [id, i]))
-    if (rank.size) files = [...files].sort((left, right) =>
+    if (displayOnly && rank.size) files = [...files].sort((left, right) =>
       (rank.get(left.attachmentId ?? "") ?? rank.size) - (rank.get(right.attachmentId ?? "") ?? rank.size))
     const result = await window.api.file.preflightAttachmentDelivery({
-      threadId, workspacePath: workspacePath ?? null, modelId: currentModel, files, userText, allowTextOnly
+      threadId, workspacePath: workspacePath ?? null, modelId: currentModel, files, userText, allowTextOnly,
+      ...(partsV2 ? { partsV2 } : {})
     })
     return [{ botId: "", scope: deliveryScope(result), fileSummaries: result.fileSummaries }]
   }, [botPreflight, desktopImageSurface, managedUpload, threadId, workspacePath, currentModel, anchorOrder])
@@ -7917,20 +7919,16 @@ export function ChatContainer({
       const resolvedAttachments = useOrdered ? parsedAttachments.map(file => file.attachmentId ? file :
         { ...file, attachmentId: crypto.randomUUID() }) : parsedAttachments
       const ordered = useOrdered ? resolveSubmissionParts(submissionParts!, resolvedAttachments,
-        rawMessage, atFileResolution.textEdits, workspacePath) : undefined
+        rawMessage, atFileResolution.textEdits) : undefined
 
-      const botParts = v2WriteEnabled && surface === "bot" && (!selectedBotMentions.length || Boolean(attachmentUserText(rawMessage, cleanedMessage, selectedBotMentions)))
-        ? botSubmissionParts("private:" + threadId, input, resolvedAttachments, rawMessage, atFileResolution.textEdits, workspacePath) : undefined
+      const legacyInput = attachmentUserText(rawMessage, cleanedMessage,
+        [...atFileResolution.textEdits, ...selectedBotMentions])
+      const botParts = v2WriteEnabled && surface === "bot" && (!selectedBotMentions.length || legacyInput)
+        ? botSubmissionParts("private:" + threadId, input, resolvedAttachments, rawMessage, atFileResolution.textEdits) : undefined
+      const botText = botParts?.map(part => part.type === "text" ? part.text : "").join("")
       const authoredInput = ordered ? ordered.map(part => part.type === "text" ? part.text : "").join("") :
-        botParts ? botParts.map(part => part.type === "text" ? part.text : "").join("").trim() :
-        attachmentUserText(rawMessage, cleanedMessage, [...atFileResolution.textEdits, ...selectedBotMentions])
-      for (const edit of [...atFileResolution.textEdits].reverse()) {
-        const next = rawMessage.slice(0, edit.start) + edit.text + rawMessage.slice(edit.end)
-        const delta = edit.text.length - (edit.end - edit.start)
-        selectedBotMentions = selectedBotMentions.map((mention) => mention.start >= edit.end
-          ? { ...mention, start: mention.start + delta, end: mention.end + delta } : mention)
-        rawMessage = next
-      }
+        botText?.trim() ?? legacyInput
+      selectedBotMentions = projectBotMentions(selectedBotMentions, atFileResolution.textEdits, botText)
       rawMessage = submitsSideReferences ? appendBtwReferences(cleanedMessage, sideReferences) : cleanedMessage
       if ((sideComposer || queueRestoredDraft || managedTurn?.attachWorkspaceFile) &&
           (mentionCountLimitHit || mentionAttachmentLimitHit || atFileWarningMessage)) {
@@ -8024,7 +8022,7 @@ export function ChatContainer({
       if (hasVisualFiles || botParts) {
         try {
           deliveryPlan = await authorizeAttachmentDelivery(
-            allow => preflightFiles(resolvedAttachments, authoredInput, allow), recipients =>
+            allow => preflightFiles(resolvedAttachments, authoredInput, allow, false, ordered), recipients =>
               chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
               latestModelSelection.current === currentModel && confirmTextDelivery(recipients),
             recipients => { if (hasVisualFiles) reviewAttachmentChange(shownAtSubmit, recipients) }
@@ -12609,15 +12607,32 @@ export function ChatContainer({
                           const editingInline = inlineEnabled && Boolean(pasted && inline.semanticParts(el.value))
                           if (!paste.handled && !fold && !editingInline) return
                           event.preventDefault()
-                          if (pasted) {
-                            if (inlineEnabled) {
+                          if (inlineEnabled && pasted) {
+                            const start = el.selectionStart, end = el.selectionEnd
+                            const insert = (ids: string[]) => {
                               const old = inline.current(el.value)
-                              applyInline(inline.edit(el.value, el.selectionStart, el.selectionEnd,
-                                [{ type: fold ? "paste" : "text", text: pasted }]), old)
-                            } else {
-                              el.setRangeText(pasted, el.selectionStart, el.selectionEnd, "end")
-                              setInput(el.value)
+                              applyInline(inline.edit(el.value, start, end, [
+                                { type: fold ? "paste" : "text", text: pasted },
+                                ...ids.map(attachmentId => ({ type: "attachment" as const, attachmentId }))
+                              ]), old)
                             }
+                            if (!paste.handled) return insert([])
+                            // Admission reserves all IDs before reading bytes. Keep text and atoms in
+                            // one undo step, including when a file fails later and needs reselection.
+                            let admitted = false
+                            clearError()
+                            void paste.inputs.then(inputs => fileJobs.add(inputs, undefined, ids => {
+                              admitted = true
+                              insert(ids)
+                            })).catch(error => {
+                              if (!admitted && inputRef.current === el) insert([])
+                              setError(error instanceof Error ? error.message : "读取剪贴板失败")
+                            })
+                            return
+                          }
+                          if (pasted) {
+                            el.setRangeText(pasted, el.selectionStart, el.selectionEnd, "end")
+                            setInput(el.value)
                           }
                           void paste.inputs.then(handleAttachmentInputs).catch(error =>
                             setError(error instanceof Error ? error.message : "读取剪贴板失败"))

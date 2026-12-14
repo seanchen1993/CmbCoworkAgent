@@ -69,9 +69,18 @@ interface ResolveAtFileAttachmentsParams {
   cancelWorkspaceFileReads?: () => void
 }
 
+export interface AtFileEdit {
+  start: number
+  tokenStart: number
+  end: number
+  text: string
+  /** Index in the resolved list, before draft IDs become host receipt IDs. */
+  attachmentIndex: number
+}
+
 interface ResolveAtFileAttachmentsResult {
   cleanedMessage: string
-  textEdits: { start: number; end: number; text: string }[]
+  textEdits: AtFileEdit[]
   attachments: FileAttachment[]
   mentionCountLimitHit: boolean
   mentionAttachmentLimitHit: boolean
@@ -245,17 +254,18 @@ export async function readBoundedWorkspaceMentionFile(params: {
 // 1. 只有真正被转换成附件（或已由现有附件覆盖）的 mention 才会被消费；
 // 2. 失败/不支持/未命中的 @文本 会保留原样，避免功能异常时悄悄吞掉用户输入。
 function stripHandledAtFileMentions(
-  rawMessage: string, handledMentionPaths: ReadonlySet<string>,
+  rawMessage: string, handledMentionPaths: ReadonlyMap<string, number>,
   protectedRanges: readonly { start: number; end: number }[]
 ) {
-  const textEdits: { start: number; end: number; text: string }[] = []
+  const textEdits: AtFileEdit[] = []
   for (const match of rawMessage.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s"]+))/gu)) {
     const start = match.index!, end = start + match[0].length
     const tokenStart = start + (/^\s/u.test(match[0]) ? 1 : 0)
     if (protectedRanges.some((range) => range.start < end && range.end > tokenStart)) continue
     const normalized = normalizeAtFileMentionPath(match[1] ?? match[2])
-    if (!normalized || !handledMentionPaths.has(normalized)) continue
-    textEdits.push({ start, end, text: `${tokenStart > start ? " " : ""}${normalized}` })
+    const attachmentIndex = handledMentionPaths.get(normalized)
+    if (!normalized || attachmentIndex === undefined) continue
+    textEdits.push({ start, tokenStart, end, text: `${tokenStart > start ? " " : ""}${normalized}`, attachmentIndex })
   }
   let cleanedMessage = rawMessage
   for (const edit of [...textEdits].reverse())
@@ -303,10 +313,13 @@ export async function inspectDraftWorkspaceMentions(files: readonly FileAttachme
 
 /** Picked Bot originals and desktop images may use an opaque or empty filePath. */
 function selectedWorkspacePaths(files: readonly FileAttachment[]) {
-  return new Set(files.flatMap(file => {
+  const paths = new Map<string, number>()
+  files.forEach((file, index) => {
     const source = (file as FileAttachment & { draftWorkspaceJob?: string }).draftWorkspaceJob
-    return (source ? [file.filePath, source] : [file.filePath]).map(normalizeGitWorkspacePathKey)
-  }))
+    const path = normalizeGitWorkspacePathKey(source || file.filePath)
+    if (path && !paths.has(path)) paths.set(path, index)
+  })
+  return paths
 }
 
 /** Use the same selected chips, exact typed paths and non-file mention ranges as submission. */
@@ -323,12 +336,15 @@ export function workspaceMentionDraftView(
   const existing = selectedWorkspacePaths(attachments)
   const add = (path: string) => {
     const key = normalizeGitWorkspacePathKey(resolveWorkspaceMentionAbsolutePath(workspace, path))
-    if (!existing.has(key)) paths.set(key, path)
+    if (!existing.has(key)) {
+      existing.set(key, attachments.length + paths.size)
+      paths.set(key, path)
+    }
+    return existing.get(key)!
   }
   for (const chip of selected) if (isMentionedWorkspaceFileForWorkspace(chip, workspace)) add(chip.workspaceFilePath)
-  for (const file of matches) add(file.path)
   const { textEdits } = stripHandledAtFileMentions(input,
-    new Set(matches.map(file => normalizeAtFileMentionPath(file.path))), protectedRanges)
+    new Map(matches.map(file => [normalizeAtFileMentionPath(file.path), add(file.path)])), protectedRanges)
   const replacing = selected.filter(file => isMentionedWorkspaceFileForWorkspace(file, workspace) &&
     paths.has(normalizeGitWorkspacePathKey(file.absolutePath)))
   return { paths: [...paths.values()], textEdits, replacing }
@@ -375,7 +391,7 @@ export async function resolveAtFileAttachments(
     let mentionAttachmentLimitHit = false
     // warningMessage 只做“非致命提醒”，不影响最终发送。
     let warningMessage: string | undefined
-    const handledMentionPaths = new Set<string>()
+    const handledMentionPaths = new Map<string, number>()
     // 用绝对路径做 key，可以把“手选的 mention”和“手打的 @path”合并成一份最终附件。
     const mentionCandidates = new Map<
       string,
@@ -448,9 +464,10 @@ export async function resolveAtFileAttachments(
       const budgetFor = readWorkspaceAttachment ? botMentionTextBudgets(retainedPaths, maxTotalChars - currentAttachmentChars) : undefined
       for (const [pathKey, { mentionFile, sourcePaths }] of mentionCandidates) {
         // 已经作为显式附件或前序 mention 带入的文件不再重复追加。
-        if (existingAttachmentPaths.has(pathKey)) {
+        const existingIndex = existingAttachmentPaths.get(pathKey)
+        if (existingIndex !== undefined) {
           // 这个路径已经在附件列表里了，说明对应的 mention 文本可以安全消费掉。
-          sourcePaths.forEach((path) => handledMentionPaths.add(path))
+          sourcePaths.forEach(path => handledMentionPaths.set(path, existingIndex))
           continue
         }
 
@@ -472,8 +489,7 @@ export async function resolveAtFileAttachments(
           currentAttachmentChars += attachment.content.length
           if (attachment.visualNotice) warningMessage = attachment.visualNotice
           currentAttachments.push(attachment)
-          sourcePaths.forEach(path => handledMentionPaths.add(path))
-          existingAttachmentPaths.add(pathKey)
+          sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
           continue
         }
 
@@ -484,8 +500,7 @@ export async function resolveAtFileAttachments(
           if (!attachment.botInputId || attachment.content.length > budget)
             throw new Error("@文件未能保存为 Bot 输入附件，请重新选择。")
           currentAttachments.push(attachment)
-          sourcePaths.forEach(path => handledMentionPaths.add(path))
-          existingAttachmentPaths.add(pathKey)
+          sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
           currentAttachmentChars += attachment.content.length
           continue
         }
@@ -529,8 +544,7 @@ export async function resolveAtFileAttachments(
           size: readResult.size ?? content.length,
           truncated
         })
-        sourcePaths.forEach((path) => handledMentionPaths.add(path))
-        existingAttachmentPaths.add(pathKey)
+        sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
         currentAttachmentChars += content.length
       }
     }

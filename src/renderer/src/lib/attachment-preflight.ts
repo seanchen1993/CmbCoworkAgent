@@ -11,6 +11,7 @@ export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejecte
 
 export function describeDelivery(scope: AttachmentDeliveryScope): string {
   if (scope.mode === "images") return "正文和图片"
+  if (scope.omittedImages === 0) return "文字和可读附件"
   const reason = scope.capability === "text" ? "模型仅支持文字"
     : scope.capability === "catalog-unavailable" ? "模型目录暂不可读，图片能力未确认"
     : "模型未声明图片能力"
