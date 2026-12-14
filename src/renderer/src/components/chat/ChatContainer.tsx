@@ -294,7 +294,7 @@ import {
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
 import { attachmentDisplayBlock, attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
-import { replaceSubmissionText, resolveSubmissionParts } from "../../lib/ordered-submission"
+import { replaceSubmissionText, resolveSubmissionParts, submissionText } from "../../lib/ordered-submission"
 import { InlineComposerSession } from "../../lib/inline-composer-session"
 import { inlineDisplay, inlineRanges, pasteCharacterCount, type InlineDraft } from "../../lib/inline-composer"
 import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
@@ -8470,7 +8470,10 @@ export function ChatContainer({
 
   const startEditingQueuedMessage = useCallback((message: QueuedMessage): void => {
     setEditingQueueId(message.id)
-    setEditingQueueText(sideComposer ? readBtwReferences(message.text).body : message.text)
+    // Display text can include normalized @file paths or omit edge whitespace.
+    const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
+    setEditingQueueText(parts ? submissionText(parts)
+      : sideComposer ? readBtwReferences(message.text).body : message.text)
   }, [sideComposer])
 
   const resumeParkedQueuedMessage = async (draft: QueuedMessage): Promise<void> => {
@@ -8563,13 +8566,14 @@ export function ChatContainer({
       toast.message("该消息正在提交引导，请稍后再编辑")
       return
     }
-    const nextBody = editingQueueText.trim()
+    const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
+    const nextBody = parts ? editingQueueText : editingQueueText.trim()
     const quotes = sideComposer ? readBtwReferences(message.text).quotes : []
     // A reference, attachment, or skill can supply the entire draft payload.
     const hasNonTextPayload =
       quotes.length > 0 || Boolean(message.attachmentInputs?.files.length) ||
       Boolean(message.attachmentModelBlocks?.trim()) || Boolean(message.skillBlock?.trim())
-    if (!nextBody && !hasNonTextPayload) return
+    if (!nextBody.trim() && !hasNonTextPayload && !parts?.some(part => part.type === "attachment")) return
     // Mirror handleSubmit's hard cap. A freshly-composed draft is already checked
     // there before it can enter the queue, but the edit textarea has no length
     // limit of its own — without this, editing an already-queued draft is the one
@@ -8586,9 +8590,11 @@ export function ChatContainer({
       )
       return
     }
-    const nextText = appendBtwReferences(nextBody, quotes.map(text => ({ text })))
+    const edited = appendBtwReferences(nextBody, quotes.map(text => ({ text })))
+    const changed = parts ? nextBody !== submissionText(parts) : edited !== message.text
+    const nextText = changed ? edited : message.text
     const updatedMessage = { ...message, text: nextText,
-      ...(message.attachmentInputs && nextText !== message.text ? { attachmentInputs: { ...message.attachmentInputs, userText: nextBody, allowTextOnly: false,
+      ...(message.attachmentInputs && changed ? { attachmentInputs: { ...message.attachmentInputs, userText: nextBody, allowTextOnly: false,
         ...(message.attachmentInputs.partsV2 ? { partsV2: replaceSubmissionText(message.attachmentInputs.partsV2, nextBody) } : {}) },
         attachmentConsent: undefined } : {}) }
     setEditingQueueId(null)
@@ -8600,9 +8606,9 @@ export function ChatContainer({
     }
     if (!message.handoffRequestedAt) {
       updateQueuedMessage(message.id, { text: nextText,
-        ...(updatedMessage.attachmentInputs ? { attachmentInputs: updatedMessage.attachmentInputs, attachmentConsent: undefined } : {}),
-        ...(message.botAttachmentSubmission && nextText !== message.text ? { botAttachmentSubmission: {
-          ...message.botAttachmentSubmission, userText: nextBody, allowTextOnly: false,
+        ...(changed && updatedMessage.attachmentInputs ? { attachmentInputs: updatedMessage.attachmentInputs, attachmentConsent: undefined } : {}),
+        ...(message.botAttachmentSubmission && changed ? { botAttachmentSubmission: {
+          ...message.botAttachmentSubmission, userText: nextBody.trim(), allowTextOnly: false,
           ...(message.botAttachmentSubmission.parts ? { parts: replaceSubmissionText(message.botAttachmentSubmission.parts, nextBody) } : {}) } } : {}) })
       return
     }

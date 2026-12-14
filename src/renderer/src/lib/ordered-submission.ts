@@ -2,9 +2,13 @@ import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { AtFileEdit } from "../features/mentions/atFileAttachments"
 
+export function submissionText(parts: readonly AttachmentPartV2[]) {
+  return parts.map(part => part.type === "text" ? part.text : "").join("")
+}
+
 /** Keep file identities while editing the text-only projection used by the queue. */
 export function replaceSubmissionText(parts: AttachmentPartV2[], value: string): AttachmentPartV2[] {
-  const text = parts.map(part => part.type === "text" ? part.text : "").join("")
+  const text = submissionText(parts)
   if (text === value) return parts
   if (value === text.trim()) {
     const start = text.length - text.trimStart().length

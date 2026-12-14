@@ -10,6 +10,7 @@ import { canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, i
 import { createElectronStream } from "./electron-stream"
 import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { InlineComposerSession } from "./inline-composer-session"
+import { replaceSubmissionText, submissionText } from "./ordered-submission"
 import {
   forgetCompactStopBeforeGuideReply,
   readCompactStopsBeforeGuideReply,
@@ -445,7 +446,7 @@ it.each([
   expect(deleted).toHaveBeenCalledWith(queued.id)
 })
 
-function bindQueuedEdit(text: string, sideComposer = true) {
+function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string, unknown> = {}) {
   const declarations: string[] = []
   function visit(node: ts.Node): void {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
@@ -459,7 +460,7 @@ function bindQueuedEdit(text: string, sideComposer = true) {
   }
   visit(source)
   const code = ts.transpileModule(`
-    const message = { id: "queued", text };
+    const message = { id: "queued", text, ...extra };
     const getQueuedMessage = () => message;
     const managedTurn = undefined;
     const guidingQueuedMessageIdsRef = { current: new Set() };
@@ -476,11 +477,42 @@ function bindQueuedEdit(text: string, sideComposer = true) {
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const updateQueuedMessage = vi.fn()
   const toast = { error: vi.fn() }
-  const edit = new Function("text", "sideComposer", "appendBtwReferences", "readBtwReferences", "updateQueuedMessage", "toast", code)
-  return { ...edit(text, sideComposer, appendBtwReferences, readBtwReferences, updateQueuedMessage, toast), updateQueuedMessage, toast }
+  const edit = new Function("text", "sideComposer", "appendBtwReferences", "readBtwReferences", "updateQueuedMessage", "toast",
+    "extra", "replaceSubmissionText", "submissionText", code)
+  return { ...edit(text, sideComposer, appendBtwReferences, readBtwReferences, updateQueuedMessage, toast,
+    extra, replaceSubmissionText, submissionText), updateQueuedMessage, toast }
 }
 
 describe("queued auxiliary edits", () => {
+  it.each(["leftright", "left@photo.pngright"])(
+    "edits authored V2 text independently of queue display %s", async display => {
+      const left = { type: "text", text: "  left" }
+      const photo = { type: "attachment", attachmentId: "photo" }
+      const right = { type: "text", text: "right  " }
+      const edit = bindQueuedEdit(display, false, { attachmentInputs: {
+        files: [{ attachmentId: "photo" }], partsV2: [left, photo, right], userText: "  leftright  "
+      } })
+      expect(edit.open()).toBe("  leftright  ")
+      edit.setText("  leftright  !")
+      await edit.save()
+      const updated = edit.updateQueuedMessage.mock.calls[0][1]
+      expect(updated.attachmentInputs.partsV2).toEqual([left, photo, { type: "text", text: "right  !" }])
+      expect(updated.attachmentInputs.userText).toBe("  leftright  !")
+    }
+  )
+  it("keeps an ordered Bot draft between repeated characters on a suffix edit", async () => {
+    const text = { type: "text", text: "aa" }
+    const photo = { type: "attachment", attachmentId: "photo" }
+    const edit = bindQueuedEdit("aaaa", false, { botAttachmentSubmission: {
+      parts: [text, photo, text], userText: "aaaa"
+    } })
+    expect(edit.open()).toBe("aaaa")
+    edit.setText("aaaa!")
+    await edit.save()
+    expect(edit.updateQueuedMessage.mock.calls[0][1].botAttachmentSubmission.parts)
+      .toEqual([text, photo, { type: "text", text: "aa!" }])
+  })
+
   it("validates the body separately and preserves long references on save", async () => {
     const body = "问".repeat(12000)
     const refs = [{ text: "甲".repeat(7000) }, { text: "乙".repeat(7000) }]
