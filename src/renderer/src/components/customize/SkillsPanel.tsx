@@ -30,6 +30,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle
 } from "@/components/ui/dialog"
@@ -1429,6 +1430,8 @@ export function SkillsPanel(): React.JSX.Element {
   const [marketSkillMap, setMarketSkillMap] = useState<Record<string, SkillMarketInfo>>({})
   const [marketSkillCatalogReady, setMarketSkillCatalogReady] = useState(false)
   const [selectedSkill, setSelectedSkill] = useState<SkillMetadata | null>(null)
+  const [skillPendingDeletion, setSkillPendingDeletion] = useState<SkillMetadata | null>(null)
+  const [isDeletingSkill, setIsDeletingSkill] = useState(false)
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null)
   const [selectedFileContent, setSelectedFileContent] = useState<string | null>(null)
   const [selectedFilePreviewKind, setSelectedFilePreviewKind] = useState<FilePreviewKind>("text")
@@ -1812,14 +1815,13 @@ export function SkillsPanel(): React.JSX.Element {
   const handleDeleteSkill = useCallback(
     async (skill: SkillMetadata) => {
       if (!window.api?.skills?.delete) return
-      if (
-        !confirm(
-          `确定要删除技能「${skill.name}」吗？\n\n特别注意：删除后的技能文件不会进入垃圾箱，会直接从磁盘移除。`
-        )
-      )
-        return
-      const res = await window.api.skills.delete(skill.path)
-      if (res.success) {
+      setIsDeletingSkill(true)
+      try {
+        const res = await window.api.skills.delete(skill.path)
+        if (!res.success) {
+          toast.error(res.error || "删除失败")
+          return
+        }
         removeEditedSkillPathFromStorage(skill.path)
         marketInstalledSourceStorage.removeName(skill.name, "skill")
         marketInstalledVersionStorage.removeVersion(skill.name, "skill")
@@ -1836,8 +1838,11 @@ export function SkillsPanel(): React.JSX.Element {
           return next
         })
         void refreshSkills(true).catch(console.error)
-      } else {
-        alert(res.error || "删除失败")
+        setSkillPendingDeletion(null)
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "删除失败")
+      } finally {
+        setIsDeletingSkill(false)
       }
     },
     [
@@ -2430,7 +2435,9 @@ export function SkillsPanel(): React.JSX.Element {
           setSelectedBinaryMimeType(null)
         }}
         onDelete={
-          selectedSkill?.source === "user" ? () => handleDeleteSkill(selectedSkill) : undefined
+          selectedSkill?.source === "user"
+            ? () => setSkillPendingDeletion(selectedSkill)
+            : undefined
         }
         deleteDisabledReason={selectedSkillDeleteDisabledReason}
         onPublish={
@@ -2447,6 +2454,43 @@ export function SkillsPanel(): React.JSX.Element {
         isEdited={selectedSkillIsEdited}
         hasMarketEntry={selectedSkillHasMarketEntry}
       />
+
+      <Dialog
+        open={skillPendingDeletion !== null}
+        onOpenChange={(open) => {
+          if (!open && !isDeletingSkill) setSkillPendingDeletion(null)
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除技能</DialogTitle>
+            <DialogDescription>
+              确定要删除技能「{skillPendingDeletion?.name}」吗？
+            </DialogDescription>
+          </DialogHeader>
+          <p className="text-sm font-semibold text-destructive">
+            特别注意：删除后的技能文件不会进入垃圾箱，会直接从磁盘移除。
+          </p>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={isDeletingSkill}
+              onClick={() => setSkillPendingDeletion(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={isDeletingSkill}
+              onClick={() => {
+                if (skillPendingDeletion) void handleDeleteSkill(skillPendingDeletion)
+              }}
+            >
+              {isDeletingSkill ? "删除中…" : "删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <UploadSkillDialog
         open={uploadDialogOpen}
