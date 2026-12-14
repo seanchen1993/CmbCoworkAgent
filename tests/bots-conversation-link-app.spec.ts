@@ -454,11 +454,20 @@ async function main() {
     assert.equal(linked.workspacePath, originalWorkspace)
     const taskHeader = page.locator("[data-bot-task-header]")
     assert.ok(!(await taskHeader.innerText()).includes(originalWorkspace))
-    await taskHeader.getByRole("button", { name: "工作目录：original-workspace", exact: true }).click()
+    await taskHeader.getByRole("button", { name: "更多任务操作", exact: true }).click()
+    await page.getByRole("button", { name: "工作目录：original-workspace", exact: true }).click()
     await page.getByText(originalWorkspace, { exact: true }).last().waitFor()
     await page.getByRole("button", { name: "打开文件夹", exact: true }).last().waitFor()
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: async (text: string) => { Reflect.set(window, "copiedWorkspace", text) }
+      } })
+    })
     await page.getByRole("button", { name: "复制路径", exact: true }).click()
     await page.getByRole("button", { name: "已复制", exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => Reflect.get(window, "copiedWorkspace")), originalWorkspace)
+    await page.evaluate(() => Reflect.deleteProperty(navigator, "clipboard"))
+    await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     await page.screenshot({ path: join(out, "artifacts", "bot-task-custom-workspace.png"), fullPage: true })
     assert.equal(
@@ -475,6 +484,24 @@ async function main() {
     assert.equal(preserved.metadata.workspacePath, originalWorkspace)
     console.log("stage: existing-associated-no-execution", threadId, linked.work.id)
     await assertManagedGoalReadOnly()
+    if (process.argv.includes("--attachments")) {
+      await takeControl()
+      await assertLinkedDraft()
+      await chat().getByRole("button", { name: "归还控制权", exact: true }).click()
+      await assertManagedGoalReadOnly()
+      await takeControl()
+      await assertLinkedDraft()
+      await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
+      await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
+      await page.getByRole("button", { name: "确认解除", exact: true }).click()
+      await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
+      await fileChip.waitFor()
+      assert.equal(await editor().inputValue(), "LINK_RETAINED_DRAFT [附件 1]")
+      assert.ok(!calls.some(call => call.user.includes("LINK_RETAINED_DRAFT")))
+      assert.deepEqual(errors, [])
+      console.log("Draft position survived link, owner control changes and unlink without a send")
+      return
+    }
     await returnToTask(linked.work.id)
     await assertManagedGoalReadOnly()
     // Main chat learns the association and can retrieve pre-link history without running that work.
@@ -884,12 +911,14 @@ async function main() {
     )
     assert.equal(newLink.work.id, created.work.id)
     const defaultLabel = `${setup.bot.name} · 默认工作区`
+    await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).waitFor()
-    await page.getByText(defaultLabel, { exact: true }).first().waitFor()
+    await page.getByText("默认", { exact: true }).last().waitFor()
     assert.ok(!(await page.locator("[data-bot-task-header]").innerText()).includes(newLink.workspacePath))
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).click()
     await page.getByText(newLink.workspacePath, { exact: true }).last().waitFor()
     await page.screenshot({ path: join(out, "artifacts", "bot-task-default-workspace-detail.png"), fullPage: true })
+    await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     await page
       .getByText(/LINK_NEW_REPLY/)
@@ -924,6 +953,7 @@ async function main() {
     const backBounds = await page.getByRole("button", { name: "返回 Bot 任务", exact: true }).boundingBox()
     const moreBounds = await page.getByRole("button", { name: "更多任务操作", exact: true }).boundingBox()
     assert.ok(backBounds && moreBounds && Math.abs(backBounds.y - moreBounds.y) < 10, "header actions stay together on one line")
+    await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).click()
     await page.getByRole("button", { name: "复制路径", exact: true }).waitFor()
     await page.screenshot({ path: join(out, "artifacts", "bot-task-workspace-dark-compact.png"), fullPage: true })

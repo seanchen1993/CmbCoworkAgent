@@ -397,10 +397,21 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await verifyColdLegacyImageRouting(page, workspacePath, bytes, modelRequests, server.address().port)
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(saved.title, { exact: true }).first().click()
-    await chat.getByRole("button", { name: "滚动到第 2 次提问", exact: true }).click()
+    const docMarker = chat.getByRole("button", { name: "滚动到第 2 次提问", exact: true })
     for (const n of [1, 20]) {
       const restored = docMessage.getByRole("button", { name: new RegExp("含 " + n + " 张图$") })
-      await restored.waitFor()
+      // Restoring scroll position can evict this virtual row after the initial jump.
+      const deadline = Date.now() + 30_000
+      for (;;) {
+        await docMarker.click()
+        await docMessage.evaluateAll(rows => rows[0]?.scrollIntoView({ block: "center", behavior: "instant" }))
+        try {
+          await restored.waitFor({ timeout: 1500 })
+          break
+        } catch (error) {
+          if (error.name !== "TimeoutError" || Date.now() >= deadline) throw error
+        }
+      }
       assert.equal(await restored.getAttribute("aria-expanded"), "false")
     }
     const botName = "Attachment Preview Bot"
