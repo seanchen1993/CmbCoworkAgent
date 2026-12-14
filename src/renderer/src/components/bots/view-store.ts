@@ -38,7 +38,6 @@ export type HarnessBoardReturn = {
   tab: "features" | "tasks" | "chat"
   preferences: BoardPreferences
 }
-export type HarnessBoardEntry = HarnessBoardReturn | { kind: "create-project" }
 
 export type BotReturnTarget = HarnessBoardReturn | {
   kind: "bots-board"

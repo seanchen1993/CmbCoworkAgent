@@ -46,8 +46,8 @@ vi.mock("@radix-ui/react-dialog", async original => ({
 vi.mock("./use-task-board", async original => ({
   ...await original<typeof import("./use-task-board")>(),
   useProjectBotConfig: () => ({ value: data.value, refresh: vi.fn() }),
-  useBoardSidebar: () => ({ value: { projects: [{ projectId: "project-a", name: "审批项目", activeCount: 0 }], historyProjects: [],
-    totals: { active: 0, running: 0, attention: 0, unassigned: 0 } } }),
+  useBoardSidebar: () => ({ value: { projects: [{ projectId: "project-a", name: "审批项目", activeCount: 4, preview: [] }], historyProjects: [],
+    allActiveCount: 7, runningCount: 0, attentionCount: 0, unassignedCount: 3 } }),
   useBoardBots: () => ({ value: [bot] }),
   useProjectActiveCount: () => undefined
 }))
@@ -62,6 +62,10 @@ const setSpaceImDmSync = vi.fn(async () => config)
 const client = { hostId: "local", im: {}, board: {}, projectConfig: { setSpaceImDmSync },
   snapshot: async () => ({ personalIm: data.personalIm }) } as unknown as BotClient
 const noop = () => {}
+const renderHub = () =>
+  renderToStaticMarkup(
+    createElement(BotsHubView, { client, onOpenWorkbench: noop, onReturnToHarness: noop })
+  )
 
 afterEach(() => {
   data.value = undefined
@@ -83,10 +87,13 @@ it("UX-① shows a separate project sidebar row with group, preview and unread s
 })
 
 it("UX-② mounts project chat in both tab surfaces and preserves the return tab", () => {
+  data.value = { ...config, imChannels: [group] }
   const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: config.projectId, boardProjectTab: "chat" as const }
   useBotViewStore.getState().update(client.hostId, view)
-  const hub = renderToStaticMarkup(createElement(BotsHubView, { client, onOpenWorkbench: noop, onReturnToHarness: noop }))
-  for (const label of ["概览", "任务", "对话", "项目对话内容", "任务视图", "Bots", "全部任务", "会话运行中", "收件箱", "非项目模式任务", 'aria-label="视图设置"']) expect(hub).toContain(label)
+  const hub = renderHub()
+  for (const label of ["概览", "任务 4", "对话", "项目对话内容", "任务视图", "Bots", "全部任务", "会话运行中", "收件箱", "非项目任务", 'aria-label="视图设置"']) expect(hub).toContain(label)
+  expect(hub).toContain("招乎群「审批群」")
+  expect(data.embedded).toHaveBeenCalledWith(expect.objectContaining({ hideProjectHeader: true }))
   for (const removed of ["切换到旧版 Bots", "Bot 会话与管理", "启用任务看板"]) expect(hub).not.toContain(removed)
   const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
     client, projectId: config.projectId, projectName: "审批项目", featureCount: 1, onOpenWork: noop, onBindBot: noop,
@@ -98,6 +105,34 @@ it("UX-② mounts project chat in both tab surfaces and preserves the return tab
   expect(data.embedded).toHaveBeenLastCalledWith(expect.objectContaining({
     embedded: true, destination: { kind: "project", projectId: config.projectId }
   }))
+  expect(data.embedded.mock.lastCall?.[0].hideProjectHeader).toBeFalsy()
+})
+
+it("非项目任务与收件箱同级，项目列表不提供新建入口", () => {
+  useBotViewStore.getState().update(client.hostId, { surface: "board", boardScope: "unassigned" })
+  const hub = renderHub()
+  const [sidebar, main] = hub.split("<main")
+  expect(sidebar).toMatch(/收件箱.*非项目任务.*>项目<.*审批项目/)
+  expect(sidebar).toMatch(/aria-current="page".*非项目任务<span[^>]*>3<\/span>/)
+  expect(main).toContain(">非项目任务</h2>")
+  expect(hub).not.toContain("新建项目")
+})
+
+it("项目概览保留负责 Bot 的更换限制和招乎配置，任务数仅在标签和侧栏显示", () => {
+  data.value = { ...config, hasTaskHistory: true, imChannels: [group] }
+  useBotViewStore.getState().update(client.hostId, {
+    surface: "board",
+    boardScope: "project",
+    boardProjectId: config.projectId,
+    boardProjectTab: "overview"
+  })
+  const hub = renderHub()
+  expect(hub).toMatch(/负责 Bot<\/label><button[^>]*disabled/)
+  expect(hub).toContain("招乎接入")
+  expect(hub).toContain("任务 4")
+  for (const label of ["该项目已有任务历史", "与项目 Bot 对话", "活跃任务"]) {
+    expect(hub).not.toContain(label)
+  }
 })
 
 it("UX shows the project binding choices and uses the existing dialog for a project group", () => {

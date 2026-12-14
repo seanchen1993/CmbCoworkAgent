@@ -111,7 +111,7 @@ export function ProjectBotBindingSection(props: BindingProps) {
           portalContainer={portalContainer} triggerClassName={cn(harnessCard && "h-9", triggerClassName)}
           disabled={disabled || saving || locked || !bots || !client.projectConfig ||
             (props.mode === "edit" && config.value === undefined)} />
-        {locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
+        {harnessCard && locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
         {(botsError || config.error || imError) && <p role="alert" className="text-xs text-destructive">{botsError || config.error || imError}</p>}
       </div>
       {value && bots?.some(candidate => candidate.id === value) && client.im && client.projectConfig && props.mode === "create" && <fieldset className="mt-4 grid gap-2 text-sm" disabled={disabled}>

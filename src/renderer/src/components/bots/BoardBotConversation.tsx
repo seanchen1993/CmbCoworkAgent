@@ -13,7 +13,7 @@ import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
 import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 
 export function BoardBotConversation({
-  client, destination, onOpenWork, onReturn, returnLabel, embedded, projectName, onRequestBindBot
+  client, destination, onOpenWork, onReturn, returnLabel, embedded, hideProjectHeader, projectName, onRequestBindBot
 }: {
   client: BotClient
   destination: BotConversationDestination
@@ -21,6 +21,7 @@ export function BoardBotConversation({
   onReturn?: () => void
   returnLabel?: string
   embedded?: boolean
+  hideProjectHeader?: boolean
   projectName?: string
   onRequestBindBot?: () => void
 }) {
@@ -108,7 +109,7 @@ export function BoardBotConversation({
     conversation.groupScopeId === groupId || conversation.bindingId === groupId) : undefined
   return (
     <div className="bots-workspace flex min-h-0 min-w-0 flex-1 flex-col">
-      {item ? (
+      {item && (
         <>
           {!embedded && <div className="app-drag-region h-9 shrink-0" />}
           <div className="@container shrink-0 border-b border-border/60 text-muted-foreground" data-bot-task-header="">
@@ -121,7 +122,8 @@ export function BoardBotConversation({
               })} />
           </div>
         </>
-      ) : (
+      )}
+      {!item && !hideProjectHeader && (
         <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
           <BotAvatar color={bot.color} shape={bot.shape} size={28} />
           <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{projectName || projectConversation?.projectName || "项目主会话"}</h2>

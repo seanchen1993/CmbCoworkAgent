@@ -1,5 +1,5 @@
 import { lazy, Suspense, useMemo, type ReactNode } from "react"
-import { Loader2, MessageSquare } from "lucide-react"
+import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { BotClient } from "../../../../shared/bots/contracts"
@@ -17,40 +17,31 @@ import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
 import { ProjectZhaohuBadge } from "./ProjectZhaohuBadge"
 import { TaskAttentionInbox } from "./TaskAttentionInbox"
 import { TaskBoardSidebar } from "./TaskBoardSidebar"
-import { useBoardAttention, useBoardSidebar, useProjectActiveCount, useProjectBotConfig } from "./use-task-board"
+import { useBoardAttention, useBoardSidebar, useProjectActiveCount } from "./use-task-board"
 
 const BotsWorkspace = lazy(() => import("../bots/BotsWorkspace").then(module => ({ default: module.BotsWorkspace })))
 
-function ProjectOverview({ client, project, activeCount, onOpenChat }: {
+function ProjectOverview({ client, project }: {
   client: BotClient
   project: BotBoardSidebar["projects"][number] | BotBoardSidebar["historyProjects"][number]
-  activeCount?: number | string
-  onOpenChat(): void
 }) {
   const deleted = "archived" in project && !project.archived
-  const config = useProjectBotConfig(client, deleted ? undefined : project.projectId)
   return (
     <section className="min-h-0 flex-1 overflow-y-auto px-5 py-6">
-      <div className="max-w-lg space-y-5 rounded-xl border border-border bg-card p-5">
-        {!deleted && <>
-          <ProjectBotBindingSection client={client} mode="edit" projectId={project.projectId} projectName={project.name} />
-          <Button variant="outline" disabled={!config.value} onClick={onOpenChat}>
-            <MessageSquare className="size-4" />与项目 Bot 对话
-          </Button>
-        </>}
-        {activeCount !== undefined && <p className="text-sm text-muted-foreground">活跃任务 <strong className="tabular-nums text-foreground">{activeCount}</strong></p>}
-        {deleted && <p className="text-sm text-muted-foreground">项目已删除，任务历史可在任务页查看。</p>}
+      <div className="max-w-lg rounded-xl border border-border bg-card p-5">
+        {deleted
+          ? <p className="text-sm text-muted-foreground">项目已删除，任务历史可在任务页查看。</p>
+          : <ProjectBotBindingSection client={client} mode="edit" projectId={project.projectId} projectName={project.name} />}
       </div>
     </section>
   )
 }
 
-function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, onCreateProject }: {
+function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench }: {
   client: BotClient
   view: BotViewState
   surfaceSwitcher?: ReactNode
   onOpenWorkbench(): void
-  onCreateProject?(): void
 }) {
   const { value: sidebar, error, refresh } = useBoardSidebar(client, view.expandedBoardProjects)
   const update = (patch: Partial<BotViewState>) => useBotViewStore.getState().update(client.hostId, patch)
@@ -74,18 +65,18 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
     return names
   }, [sidebar])
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 bg-background">
+    <div className="bots-workspace min-h-0 [--background:var(--bot-canvas)] [--border:var(--bot-line)] [--card:var(--bot-elevated)] [--muted:var(--bot-hover)]">
       <TaskBoardSidebar data={sidebar} scope={view.boardScope} projectId={view.boardProjectId}
         expanded={view.expandedBoardProjects} surfaceSwitcher={surfaceSwitcher} onSelect={select}
         onExpand={id => update({ expandedBoardProjects: view.expandedBoardProjects.includes(id)
           ? view.expandedBoardProjects.filter(projectId => projectId !== id) : [...view.expandedBoardProjects, id] })}
         onPreview={(id, workId) => select("project", id, workId)}
-        onOpenWorkbench={onOpenWorkbench} onCreateProject={onCreateProject} />
+        onOpenWorkbench={onOpenWorkbench} />
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="app-drag-region h-10 shrink-0" />
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-4 pb-3">
-          <h2 className="min-w-0 truncate font-semibold">{project?.name ??
-            ({ all: "全部任务", running: "会话运行中", attention: "收件箱", unassigned: "非项目模式任务",
+          <h2 className="min-w-0 truncate py-1.5 font-semibold">{project?.name ??
+            ({ all: "全部任务", running: "会话运行中", attention: "收件箱", unassigned: "非项目任务",
               project: "项目任务", archived_history: "历史项目" })[view.boardScope]}</h2>
           {hasProject && <Tabs value={view.boardProjectTab} onValueChange={tab => {
             if (tab === "overview" || tab === "tasks" || tab === "chat") update({ boardProjectTab: tab, selectedBoardWorkId: null })
@@ -110,10 +101,10 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
         </div>}
         {hasProject && view.boardProjectTab === "overview"
           ? project
-            ? <ProjectOverview key={project.projectId} client={client} project={project} activeCount={activeCount} onOpenChat={() => openProjectChat(project.projectId)} />
+            ? <ProjectOverview key={project.projectId} client={client} project={project} />
             : <p role="status" className="p-5 text-sm text-muted-foreground">正在读取项目概览…</p>
           : view.boardProjectId && !deleted && view.boardProjectTab === "chat"
-            ? <BoardBotConversation key={view.boardProjectId} client={client} projectName={project?.name} embedded
+            ? <BoardBotConversation key={view.boardProjectId} client={client} embedded hideProjectHeader
                 destination={{ kind: "project", projectId: view.boardProjectId }}
                 onOpenWork={destination => {
                   if (destination.kind === "work")
@@ -149,11 +140,10 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench, on
   )
 }
 
-export function BotsHubView({ client = localBotClient(), onReturnToHarness, onOpenWorkbench, onCreateProject }: {
+export function BotsHubView({ client = localBotClient(), onReturnToHarness, onOpenWorkbench }: {
   client?: BotClient
   onReturnToHarness(target: HarnessBoardReturn): void
   onOpenWorkbench(): void
-  onCreateProject?(): void
 }) {
   const view = useBotViewStore(state => state.hosts[client.hostId] ?? DEFAULT_BOT_VIEW)
   const unread = useLocalBotsUnread()
@@ -173,7 +163,7 @@ export function BotsHubView({ client = localBotClient(), onReturnToHarness, onOp
     />
   ) : undefined
   if (activeSurface === "board" && client.board) {
-    return <TaskBoardWorkspace client={client} view={view} surfaceSwitcher={surfaceSwitcher} onOpenWorkbench={onOpenWorkbench} onCreateProject={onCreateProject} />
+    return <TaskBoardWorkspace client={client} view={view} surfaceSwitcher={surfaceSwitcher} onOpenWorkbench={onOpenWorkbench} />
   }
   const back = () => {
     const store = useBotViewStore.getState()

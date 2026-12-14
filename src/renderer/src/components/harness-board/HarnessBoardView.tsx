@@ -2,7 +2,7 @@ import { featureBoardTaskEntry, ProjectDetailTabs } from "./ProjectDetailTabs"
 import { ProjectBotBindingSection } from "../task-board/ProjectBotBindingSection"
 import { CreatedProjectImDialogs, EMPTY_PROJECT_IM_OPTIONS, prepareCreatedProjectIm,
   type ProjectImBindingFlow } from "../task-board/ProjectImBindingDialogs"
-import type { HarnessBoardEntry, HarnessBoardReturn } from "../bots/view-store"
+import type { HarnessBoardReturn } from "../bots/view-store"
 import type { OpenWorkThread } from "../task-board/board-actions"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { type EnterpriseProjectCodeVerification, EnterpriseProjectSearchInput, useEnterpriseProjectCodeVerification, harnessProjectCreateInputClassName, harnessProjectPopoverContentClassName, cleanIpcError, ENTERPRISE_PROJECT_SEARCH_DEBOUNCE_MS } from "./EnterpriseProjectSearchInput"
@@ -8189,7 +8189,7 @@ function ProjectFeatureSidebar({
 
 interface HarnessBoardViewProps {
   onActiveSessionThreadChange?: (threadId: string | null) => void
-  initialBoardEntry?: HarnessBoardEntry
+  initialBoardEntry?: HarnessBoardReturn
   onBoardEntryHandled?: () => void
   onOpenBoardWork?: Parameters<typeof ProjectDetailPage>[0]["onOpenBoardWork"]
 }
@@ -8210,8 +8210,7 @@ export function HarnessBoardView({
   onBoardEntryHandled,
   onOpenBoardWork = () => {}
 }: HarnessBoardViewProps = {}): React.JSX.Element {
-  const [boardEntry] = useState(initialBoardEntry)
-  const initialBoard = boardEntry?.kind === "harness" ? boardEntry : undefined
+  const [initialBoard] = useState(initialBoardEntry)
   const [featureBoardEntry, setFeatureBoardEntry] = useState<HarnessBoardReturn>()
   const [initialCatalogSnapshot] = useState(readHarnessBoardCatalogCache)
   const [projects, setProjects] = useState<HarnessProjectListItem[]>(
@@ -9703,14 +9702,13 @@ export function HarnessBoardView({
   }, [openProjectDialogAdapterSession])
 
   useEffect(() => {
-    if (!boardEntry) return
+    if (!initialBoard) return
     const frame = window.requestAnimationFrame(() => {
-      if (boardEntry.kind === "create-project") openCreateDialog()
-      else void loadProjectDetail(boardEntry.projectId)
+      void loadProjectDetail(initialBoard.projectId)
       onBoardEntryHandled?.()
     })
     return () => window.cancelAnimationFrame(frame)
-  }, [boardEntry, loadProjectDetail, openCreateDialog, onBoardEntryHandled])
+  }, [initialBoard, loadProjectDetail, onBoardEntryHandled])
 
   const handleCreateDialogOpenChange = useCallback(
     (open: boolean) => {

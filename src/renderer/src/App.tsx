@@ -1,5 +1,5 @@
 import {
-  DEFAULT_BOT_VIEW, boardWorkConversation, useBotViewStore, type HarnessBoardEntry, type HarnessBoardReturn
+  DEFAULT_BOT_VIEW, boardWorkConversation, useBotViewStore, type HarnessBoardReturn
 } from "@/components/bots/view-store"
 import type { OpenWorkThread } from "@/components/task-board/board-actions"
 import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
@@ -359,9 +359,9 @@ function App(): React.JSX.Element {
   const [isLoading, setIsLoading] = useState(true)
   const [leftWidth, setLeftWidth] = useState(LEFT_DEFAULT)
   const [workerSplitLeftPercent, setWorkerSplitLeftPercent] = useState(50)
-  const [harnessBoardEntry, setHarnessBoardEntry] = useState<HarnessBoardEntry>()
+  const [harnessBoardEntry, setHarnessBoardEntry] = useState<HarnessBoardReturn>()
   const clearHarnessBoardEntry = useCallback(() => setHarnessBoardEntry(undefined), [])
-  const openHarnessBoardEntry = useCallback((entry: HarnessBoardEntry) => {
+  const openHarnessBoardEntry = useCallback((entry: HarnessBoardReturn) => {
     setHarnessBoardEntry(entry)
     useAppStore.getState().setMainView("harness")
   }, [])
@@ -1374,8 +1374,7 @@ function App(): React.JSX.Element {
 
                 {renderedMainView === "bots" ? (
                   <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsHubView onReturnToHarness={openHarnessBoardEntry}
-                    onOpenWorkbench={() => useAppStore.getState().setMainView("thread")}
-                    onCreateProject={() => openHarnessBoardEntry({ kind: "create-project" })} /></Suspense>
+                    onOpenWorkbench={() => useAppStore.getState().setMainView("thread")} /></Suspense>
                 ) : renderedMainView === "kanban" ? (
                   <main className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
                     <Suspense
