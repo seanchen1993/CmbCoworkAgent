@@ -12,15 +12,21 @@ import { botImReplyText } from "../services/im/bot-reply-text"
 export function readStageReply(threadId: string, messageId: string, workspace?: string) {
   const db = getDb()
   return db.withReadSnapshot(() => {
-    const stmt = db.prepare(`SELECT message_id FROM thread_messages
-      WHERE thread_id=? AND role='user' AND ordinal < (
-        SELECT ordinal FROM thread_messages WHERE thread_id=? AND message_id=? AND role='assistant'
-      ) ORDER BY ordinal DESC,created_at DESC,message_id DESC LIMIT 1`)
+    // Standalone publications have no user row. Their ID is also the host's
+    // request ID, which the store verifies against the publication receipt.
     let requestId: string | undefined
-    try {
-      stmt.bind([threadId, threadId, messageId])
-      if (stmt.step()) requestId = String(stmt.getAsObject().message_id)
-    } finally { stmt.free() }
+    if (messageId.startsWith("work-result-publication-")) {
+      requestId = messageId
+    } else {
+      const stmt = db.prepare(`SELECT message_id FROM thread_messages
+        WHERE thread_id=? AND role='user' AND ordinal < (
+          SELECT ordinal FROM thread_messages WHERE thread_id=? AND message_id=? AND role='assistant'
+        ) ORDER BY ordinal DESC,created_at DESC,message_id DESC LIMIT 1`)
+      try {
+        stmt.bind([threadId, threadId, messageId])
+        if (stmt.step()) requestId = String(stmt.getAsObject().message_id)
+      } finally { stmt.free() }
+    }
     const [message] = requestId ? getThreadMessagesByIds(threadId, [messageId]) : []
     if (!requestId || message?.role !== "assistant" || message.is_error ||
         ("subagent_tool_call_id" in message && message.subagent_tool_call_id))

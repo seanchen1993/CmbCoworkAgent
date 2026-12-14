@@ -144,16 +144,20 @@ export function BotConversationTools({
   const threadId =
     conversationThreadId ?? (groupId ? `group-${groupId}-${botId}` : (bot?.threadId ?? null))
   const [stageShare, setStageShare] = useState<{ botId: string; source: BotGroupStageSource; details: BotStageShareDetails } | null>(null)
+  const shareRevision = useRef(0)
   const canShare = Boolean(!groupId && !projectMainThreadId && client.im?.stageDetails && client.im.shareStage &&
     publicationGroups?.some(group => group.state === "active" && group.botId === botId && !group.spaceProjectId &&
       group.contextMode !== "reuse_bot_thread"))
   const shareReply = useCallback(async (messageId: string) => {
     if (!canShare || !threadId || !client.im?.stageDetails) return
     const source = { threadId, messageId, workId: publicationWorkId }
+    const revision = ++shareRevision.current
     try {
       const details = await client.im.stageDetails(botId, source)
-      setStageShare({ botId, source, details })
-    } catch (cause) { toast.error(botErrorMessage(cause, "无法读取这条回复，请重新打开对话。")) }
+      if (revision === shareRevision.current) setStageShare({ botId, source, details })
+    } catch (cause) {
+      if (revision === shareRevision.current) toast.error(botErrorMessage(cause, "无法读取这条回复，请重新打开对话。"))
+    }
   }, [botId, canShare, client, threadId, publicationWorkId])
   const context = useThreadContext()
   const savedExecutionDetails = useBotViewStore((state) =>
@@ -825,7 +829,7 @@ export function BotConversationTools({
           <DialogContent className="bot-dialog bot-share-dialog" data-bot-popup>
             <DialogTitle>发送到群</DialogTitle>
             <DialogDescription className="sr-only">确认接收群和要发送的内容。</DialogDescription>
-            <BotShareWorkResult client={client} stage={stageShare} groups={publicationGroups}
+            <BotShareWorkResult key={stageShare.source.messageId} client={client} stage={stageShare} groups={publicationGroups}
               onClose={() => setStageShare(current => current === stageShare ? null : current)} />
           </DialogContent>
         </Dialog>

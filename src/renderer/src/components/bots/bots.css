@@ -4484,6 +4484,17 @@ button.bot-inline-mention:focus-visible {
 .bot-share-work-result .bot-share-scroll { overflow: auto; max-height: min(54dvh, 440px); }
 .bot-share-caption { margin: 14px 0 6px; font-size: 12px; color: var(--muted-foreground); }
 .bot-share-caption:first-child { margin-top: 0; }
+.bot-share-files { display: flex; align-items: center; justify-content: space-between; }
+.bot-share-files button { color: var(--foreground); }
+.bot-share-work-result label.bot-share-file {
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.bot-share-file:hover { background: var(--muted); }
+.bot-share-file input { flex: none; }
 .bot-share-recipient { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .bot-share-recipient svg, .bot-share-search svg { flex-shrink: 0; }
 .bot-share-recipient strong, .bot-share-list label { overflow-wrap: anywhere; }

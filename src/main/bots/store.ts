@@ -3454,7 +3454,9 @@ export class BotStore {
     return { work, packet, audience }
   }
   shareDetails(botId: string, workId: string, messageId: string) {
-    const { work, packet, audience } = this.shareableResult(botId, workId, messageId)
+    return this.resultSharePreview(this.shareableResult(botId, workId, messageId))
+  }
+  private resultSharePreview({ work, packet, audience }: ReturnType<BotStore["shareableResult"]>) {
     return { summary: this.groupReportText(packet), files: groupAttachmentLabels(packet.attachments, work.workspace?.path),
       groupScopeId: audience?.scopeId, ...(audience?.reply ? { replyBinding: { id: audience.reply.bindingId, version: audience.reply.grantVersion } } : {}) }
   }
@@ -3509,9 +3511,24 @@ export class BotStore {
       [botId,source.threadId,stage.requestId,source.workId ?? null])[0]
     if (!receipt) throw new BotError("CONFLICT", "找不到这条回复的原始任务。")
     const origin = JSON.parse(String(receipt.origin_json)) as BotTaskOrigin
+    // A result can be attached to a normal parent reply, written as a separate
+    // publication, or opened from the worker's final message. Never use the
+    // latest summary as a substitute for the particular message selected.
+    if (origin.kind === "work_result") {
+      if (work || !origin.review || origin.review.phase === "confirm")
+        throw new BotError("CONFLICT", "请先在原任务确认这次交付。")
+      const result = this.shareableResult(botId, origin.workId, source.messageId)
+      if (result.work.parentThreadId !== source.threadId || result.packet.workThreadId !== origin.workThreadId ||
+          result.packet.executionTaskId !== origin.executionTaskId || result.packet.requestTaskId !== origin.review.requestTaskId)
+        throw new BotError("CONFLICT", "这条消息与原任务结果不匹配，请重新选择。")
+      return { result, fingerprint: stage.fingerprint }
+    }
+    const published = work && this.acknowledgedWorkPacket(work)
+    if (published && (published.finalMessageId === source.messageId || published.responseMessageId === source.messageId))
+      return { result: this.shareableResult(botId, published.workId, published.id), fingerprint: stage.fingerprint }
     const delivery = origin.kind === "work" ? origin.delivery : undefined
     const review = work && this.workResultReview(work.id)
-    if (origin.kind === "work_result" || (origin.kind === "work" && origin.dispatch === "repair") ||
+    if ((origin.kind === "work" && origin.dispatch === "repair") ||
         delivery?.confirmBeforeSending || delivery?.review || review?.delivery?.confirmBeforeSending || review?.delivery?.review)
       throw new BotError("CONFLICT", "这项交付需要使用原任务的结果确认与分享。")
     if (origin.kind !== "user" && origin.kind !== "mock" && origin.kind !== "work")
@@ -3528,9 +3545,6 @@ export class BotStore {
     const groupScopeId = binding ? this.contexts.forBinding(botId, binding)?.groupScopeId ?? binding : originalGroup ?? currentScope
     if (!work && source.threadId !== bot.threadId && (!binding || this.appGroup(botId, binding).threadId !== source.threadId))
       throw new BotError("CONFLICT", "该群对话的连接已变化。")
-    const published = work && this.acknowledgedWorkPacket(work)
-    if (published && (published.finalMessageId === source.messageId || published.responseMessageId === source.messageId))
-      throw new BotError("CONFLICT", "这份结果已经确认，请在原任务点「发到群」选择正文和附件。")
     let replyBinding: BotStageShareDetails["replyBinding"]
     if (binding) {
       let version = proof && !proof.personal ? proof.grantVersion : origin.appGroupGrantVersion
@@ -3569,13 +3583,20 @@ export class BotStore {
   }
 
   stageDetails(botId: string, source: BotGroupStageSource): BotStageShareDetails {
-    const { summary, fingerprint, groupScopeId, replyBinding } = this.stageMessage(botId, source)
+    const stage = this.stageMessage(botId, source)
+    if (stage.result) {
+      const { files, ...preview } = this.resultSharePreview(stage.result)
+      const { workId, id } = stage.result.packet
+      return { ...preview, fingerprint: stage.fingerprint, workResult: { workId, messageId: id, files } }
+    }
+    const { summary, fingerprint, groupScopeId, replyBinding } = stage
     return { summary, fingerprint, groupScopeId, replyBinding }
   }
 
   shareStage(botId: string, source: BotGroupStageSource, bindingId: string, version: number, fingerprint: string) {
     return this.transaction(() => {
       const stage = this.stageMessage(botId, source)
+      if (stage.result) throw new BotError("CONFLICT", "这条回复已有任务结果，请重新打开分享窗口。")
       if (stage.fingerprint !== fingerprint) throw new BotError("CONFLICT", "回复已更新，请重新预览后再发送。")
       const group = this.appGroup(botId, bindingId)
       const scope = this.contexts.forBinding(botId, bindingId)?.groupScopeId ?? bindingId

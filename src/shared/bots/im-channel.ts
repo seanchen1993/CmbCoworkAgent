@@ -329,6 +329,8 @@ export interface BotGroupStageSource {
 }
 
 export interface BotStageShareDetails {
+  /** Only a published result can be sent with attachment indexes via shareWorkResult. */
+  workResult?: { workId: string; messageId: string; files: string[] }
   summary: string
   fingerprint: string
   groupScopeId?: string

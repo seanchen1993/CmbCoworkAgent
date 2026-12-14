@@ -154,3 +154,93 @@ it("derives a pending question's audience from the turn and rechecks its origina
   db.run("UPDATE bot_im_bindings SET grant_version=2 WHERE id=?", [room])
   for (const task of [main, work]) expect(store.questionGroupTarget(task)).toBeNull()
 })
+
+it.each(["private", "group"])("opens the selected report in the %s parent and sends only checked files", (mode) => {
+  const { store, bot, group } = fixture()
+  const target = group("product")
+  const parent = mode === "group"
+    ? store.sendAppGroupConversation(bot.id, target, "parent", "打开三个页面", "app")
+    : store.enqueue({ botId: bot.id, requestId: "parent", message: "打开三个页面" })
+  store.transition(parent.id, "running")
+  store.recordPreparedInput(parent.id, parent.message)
+  transcript.createThread(parent.threadId, { botId: bot.id, botHostId: "local", workspacePath: env.root })
+  const { work, task } = store.createWork({ botId: bot.id, operationId: "pages", title: "浏览器检查", goal: "打开三个页面" },
+    { taskId: parent.id, callId: "pages", key: "pages" })
+  store.settle(parent.id, "completed", null)
+  const publish = (run: typeof task, id: string, summary: string) => {
+    store.transition(run.id, "running")
+    store.recordPreparedInput(run.id, run.message)
+    expect(store.armWorkResultReview(run.id, "same-incarnation", true, true)).toBe(true)
+    const files = [1, 2, 3].map(index => ({
+      name: id + "-" + index + ".png", filePath: "/work/" + index + ".png",
+      attachmentPath: "/retained/" + id + "/" + index + ".png", size: index
+    }))
+    store.recordWorkResultEvidence(run.id, { callId: id, files, assistantMessageId: "files-" + id })
+    store.settle(run.id, "completed", null, "执行完成", files)
+    store.flushReplies()
+    const review = store.recentTasks().find(item => item.origin.kind === "work_result" &&
+      item.origin.review?.phase === "review" && item.origin.executionTaskId === run.id)!
+    store.transition(review.id, "running")
+    record(parent.threadId, review.requestId, "user", review.message)
+    record(parent.threadId, "draft-" + id, "assistant", "内部草稿")
+    record(parent.threadId, id, "assistant", summary + "\n[查看原任务结果](local-link)")
+    const selected = files.map((_, fileIndex) => ({ sourceTaskId: run.id, callId: id, fileIndex }))
+    store.commitWorkResultReview(review.id, null, selected, [], undefined, {
+      filesSelected: true, messageId: id, finalText: summary
+    })
+    store.settle(review.id, "completed", null, summary)
+    store.flushReplies()
+    const publication = store.recentTasks().find(item => item.origin.kind === "work_result" &&
+      item.origin.review?.phase === "publish" && item.origin.executionTaskId === run.id)!
+    const source = { threadId: parent.threadId, messageId: id }
+    expect(() => store.stageDetails(bot.id, source)).toThrow(/确认/)
+    store.transition(publication.id, "running")
+    expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+    store.settle(publication.id, "completed", null)
+    expect(() => store.stageDetails(bot.id, { ...source, messageId: "draft-" + id })).toThrow(/确认/)
+    return { source, publicationId: publication.requestId }
+  }
+  const first = publish(task, "first", "三个页面均已加载")
+  const next = store.enqueue({ botId: bot.id, workId: work.id, requestId: "again", message: "再检查一遍" })
+  publish(next, "second", "第二轮检查完成")
+  const details = store.stageDetails(bot.id, first.source)
+  expect(details.summary).toBe("三个页面均已加载")
+  expect(details.workResult).toEqual({ workId: work.id, messageId: first.publicationId,
+    files: ["first-1.png", "first-2.png", "first-3.png"] })
+  expect(() => store.shareStage(bot.id, first.source, target, 1, details.fingerprint)).toThrow(/任务结果/)
+  const { workId, messageId } = details.workResult!
+  if (mode === "group") {
+    expect(details.groupScopeId).toBe(target)
+    const other = group("other")
+    expect(() => store.shareWorkResult(bot.id, workId, messageId, other, [0], 1)).toThrow(/无法/)
+    expect(store.im.history(bot.id, other).items).toHaveLength(0)
+  }
+  expect(() => store.shareWorkResult(bot.id, workId, messageId, target, [3], 1)).toThrow(/附件/)
+  expect(store.shareWorkResult(bot.id, workId, messageId, target, [0, 2], 1)).toBe("queued")
+  const items = store.im.history(bot.id, target).items
+  expect(items.filter(item => item.text === details.summary)).toHaveLength(1)
+  expect(items.flatMap(item => item.files?.map(file => file.name) ?? []).sort()).toEqual(["first-1.png", "first-3.png"])
+})
+
+it("recognizes a standalone published result even with no preceding user message", () => {
+  const { store, bot } = fixture()
+  transcript.createThread(bot.threadId, { botId: bot.id, botHostId: "local", workspacePath: env.root })
+  const { work, task } = store.createWork({ botId: bot.id, operationId: "standalone", title: "核对", goal: "核对" })
+  store.transition(task.id, "running")
+  store.recordPreparedInput(task.id, task.message)
+  store.armWorkResultReview(task.id, "incarnation")
+  store.settle(task.id, "completed", null, "核对完毕")
+  store.flushReplies()
+  const review = store.recentTasks().find(item => item.origin.kind === "work_result" && item.origin.review?.phase === "review")!
+  store.transition(review.id, "running")
+  store.commitWorkResultReview(review.id, { kind: "ready", summary: "核对无误", evidenceIds: [] })
+  store.settle(review.id, "completed", null)
+  store.flushReplies()
+  const publication = store.recentTasks().find(item => item.origin.kind === "work_result" && item.origin.review?.phase === "publish")!
+  store.transition(publication.id, "running")
+  record(bot.threadId, publication.requestId, "assistant", "核对无误")
+  expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+  expect(store.stageDetails(bot.id, { threadId: bot.threadId, messageId: publication.requestId })).toMatchObject({
+    summary: "核对无误", workResult: { workId: work.id, messageId: publication.requestId, files: [] }
+  })
+})

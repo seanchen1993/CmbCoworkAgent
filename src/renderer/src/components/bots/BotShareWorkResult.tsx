@@ -27,14 +27,15 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
   client: BotClient
   groups: readonly BotImConversation[]
 }) {
+  const workResult = stage?.details.workResult
   const [packet, setPacket] = useState<{
     summary: string
     files: string[]
     groupScopeId?: string
     replyBinding?: { id: string; version: number }
-  } | undefined>(stage ? { ...stage.details, files: [] } : undefined)
+  } | undefined>(stage ? { ...stage.details, files: workResult?.files ?? [] } : undefined)
   const [query, setQuery] = useState("")
-  const [files, setFiles] = useState<number[]>([])
+  const [files, setFiles] = useState<number[]>(() => workResult?.files.map((_, i) => i) ?? [])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState("")
   const scope =
@@ -55,16 +56,19 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
     stage && targets.length === 1 ? targets[0] : undefined
   )
   const matches = targets.filter(group => group.title.toLowerCase().includes(query.trim().toLowerCase()))
-  const message = work?.resultPublicationId
+  const message = workResult?.messageId ?? work?.resultPublicationId
+  const workId = workResult?.workId ?? work?.id
   const api = client.im
   if (
-    !api || (stage ? !api.shareStage : !message || !api.shareWorkResult || !api.shareDetails) ||
+    !api || (!stage && (!message || !api.shareWorkResult || !api.shareDetails)) ||
     work?.spaceId || work?.deletionPending || work?.deletionCommitted ||
     (work?.conversation && work.conversation.state !== "bound")
   )
     return null
   if (!targets.length) {
-    return scope && (packet || groups.some(group => scope === (group.groupScopeId ?? group.id))) ? <p className="bot-share-work-result" role="status">原群连接已变化，这份结果保留在 App 中。</p> : null
+    if (stage || (scope && (packet || groups.some(group => scope === (group.groupScopeId ?? group.id)))))
+      return <p className="bot-share-work-result" role="status">原群连接已变化，这份结果保留在 App 中。</p>
+    return null
   }
   const selectedGroup = matches.find(
     (group) => group.id === target?.id && group.bindingVersion === target.bindingVersion
@@ -99,13 +103,14 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
     setNotice("")
     try {
       let status: BotGroupDeliveryState
-      if (stage) {
-        if (!selectedGroup.bindingVersion) throw new Error("请刷新目标群的连接后再发送。")
-        status = await api.shareStage!(stage.botId, stage.source, selectedGroup.id,
-          selectedGroup.bindingVersion, stage.details.fingerprint)
+      if (stage && !selectedGroup.bindingVersion) throw new Error("请刷新目标群的连接后再发送。")
+      if (stage && !workResult) {
+        if (!api.shareStage) throw new Error("当前版本无法分享这条回复。")
+        status = await api.shareStage(stage.botId, stage.source, selectedGroup.id,
+          selectedGroup.bindingVersion!, stage.details.fingerprint)
       } else {
-        if (!message) return
-        status = await api.shareWorkResult!(work.botId, work.id, message, selectedGroup.id, files, selectedGroup.bindingVersion)
+        if (!api.shareWorkResult || !workId || !message) throw new Error("请重新打开任务结果。")
+        status = await api.shareWorkResult(selectedGroup.botId, workId, message, selectedGroup.id, files, selectedGroup.bindingVersion)
       }
       const feedback = deliveryNotice(status, selectedGroup.title)
       if (stage) {
@@ -146,9 +151,17 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
               </div>}
           <div className="bot-share-caption">消息预览</div>
           <p className="bot-share-body">{packet.summary}</p>
-          {packet.files.length > 0 && <div className="bot-share-caption">随附文件</div>}
+          {packet.files.length > 0 && (
+            <div className="bot-share-caption bot-share-files">
+              <span>随附文件 · 已选 {files.length}/{packet.files.length}</span>
+              {packet.files.length > 1 && <button type="button" disabled={busy}
+                onClick={() => setFiles(files.length === packet.files.length ? [] : packet.files.map((_, i) => i))}>
+                {files.length === packet.files.length ? "取消全选" : "全选"}
+              </button>}
+            </div>
+          )}
           {packet.files.map((name, i) => (
-            <label key={i}>
+            <label className="bot-share-file" key={i}>
               <input
                 type="checkbox"
                 checked={files.includes(i)}
@@ -159,7 +172,7 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
                   )
                 }
               />
-              {name}
+              <span>{name}</span>
             </label>
           ))}
           </div>
