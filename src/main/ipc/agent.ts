@@ -8969,9 +8969,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           let coordinatorNotificationHumanMessage: string | undefined
           let persistedCoordinatorTurnPromptForMetadata: string | undefined
           if (effectiveAgentMode === "coordinator") {
+            const composerSkillBlock = orderedInput ? controls?.skillBlock ?? null : undefined
             const parsedCoordinatorSelectedSkill =
-              extractCoordinatorSelectedSkill(effectiveMessage) ?? undefined
-            effectiveMessage = adaptCoordinatorSkillUseForWorkerDelegation(effectiveMessage)
+              extractCoordinatorSelectedSkill(effectiveMessage, composerSkillBlock) ?? undefined
+            effectiveMessage = adaptCoordinatorSkillUseForWorkerDelegation(effectiveMessage, composerSkillBlock)
             await coordinatorWorkerManager.restoreWorkersForThread({
               parentThreadId: threadId,
               workspacePath,

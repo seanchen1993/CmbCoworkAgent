@@ -890,6 +890,7 @@ function bindSideReceipt() {
     trimmedInput: input,
     managedTurn: undefined,
     keepImageDraft: false,
+    imageSource: undefined,
     composedDraft: {},
     claimedAttachments,
     claimedMentionedFiles,

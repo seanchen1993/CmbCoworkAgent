@@ -24,6 +24,22 @@ describe("ordinary image outbox", () => {
     expect(left).not.toBe(imageComposerSource(composer))
   })
 
+  it("uses expanded content for claims and still recovers parked folded display strings", () => {
+    const text = "abc".repeat(400)
+    const folded = { ...composer, draftInput: "[粘贴文本 · 1200 字符]" }
+    const expanded = { ...composer, draftInput: text }
+    const words = { type: "text" as const, text }
+    const parts = [words, { type: "attachment" as const, attachmentId: "a" }]
+    const key = imageComposerSource(folded, parts)
+    expect(key).toBe(imageComposerSource(expanded, parts))
+    expect(key).not.toBe(imageComposerSource(folded, [{ ...words, text: "def".repeat(400) }, parts[1]]))
+    expect(imageComposerSource(folded, [words])).toBe(imageComposerSource(expanded))
+    const legacy = JSON.stringify([...JSON.parse(imageComposerSource(folded)), parts])
+    const queue = [{ ...entry, imageDelivery: { ...entry.imageDelivery!, source: legacy } }]
+    expect(ownsParkedImageComposer(folded, queue, "/work", "uuid:original", parts)).toBe(true)
+    expect(ownsParkedImageComposer(folded, queue, "/work", "uuid:original", [...parts].reverse())).toBe(false)
+  })
+
   it("writes the full recovery record before pin; Enter while the pin is delayed cannot park the same composer again", async () => {
     const release = claimImageComposer("thread", "/work", source)!
     const queue: QueuedMessage[] = []

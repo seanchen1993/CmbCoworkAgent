@@ -106,8 +106,17 @@ export async function runFrozenImageOutbox(entry: QueuedMessage, operations: {
 type ImageComposer = Pick<ThreadState, "draftInput" | "draftAttachments" | "draftMentionedWorkspaceFiles" |
   "draftSkill" | "draftBuiltinBrowser" | "draftBotReplyTo">
 
-/** Compare the original composer across a restart between parking and clearing it. */
-export function imageComposerSource(draft: ImageComposer, inlineParts?: readonly import("../../../shared/attachment-message-v2").AttachmentPartV2[]): string {
+type ComposerParts = readonly import("../../../shared/attachment-message-v2").AttachmentPartV2[]
+
+/** Expanding a long paste is a display change, not a new submission. */
+export function imageComposerSource(draft: ImageComposer, inlineParts?: ComposerParts): string {
+  if (!inlineParts) return serializeComposer(draft)
+  const draftInput = inlineParts.map(part => part.type === "text" ? part.text : "").join("")
+  return serializeComposer({ ...draft, draftInput },
+    inlineParts.some(part => part.type === "attachment") ? inlineParts : undefined)
+}
+
+function serializeComposer(draft: ImageComposer, inlineParts?: ComposerParts): string {
   return JSON.stringify([draft.draftInput, draft.draftAttachments.map(file =>
     file.image ? [file.image.id] : [file.filename, file.filePath, file.size, file.content,
       ...(file.embeddedImages ?? []).map(image => image.id)]),
@@ -117,10 +126,14 @@ export function imageComposerSource(draft: ImageComposer, inlineParts?: readonly
 }
 
 export function ownsParkedImageComposer(draft: ImageComposer, queue: QueuedMessage[],
-  workspacePath: string | null, incarnation: string, inlineParts?: Parameters<typeof imageComposerSource>[1]): boolean {
+  workspacePath: string | null, incarnation: string, inlineParts?: ComposerParts): boolean {
   const source = imageComposerSource(draft, inlineParts)
+  // Earlier versions stored the folded display string alongside expanded parts.
+  let legacy: string | undefined
   return queue.some(item => item.imageDelivery?.workspacePath === workspacePath &&
-    item.imageDelivery.incarnation === incarnation && item.imageDelivery.source === source)
+    item.imageDelivery.incarnation === incarnation &&
+    (item.imageDelivery.source === source || (inlineParts !== undefined &&
+      item.imageDelivery.source === (legacy ??= serializeComposer(draft, inlineParts)))))
 }
 
 export type ImageSendPhase = "preparing" | "submitted" | "accepted"

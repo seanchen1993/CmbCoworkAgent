@@ -8156,12 +8156,13 @@ export function ChatContainer({
       }
       const clearClaimedDraft = () => {
         const currentDraft = threadContext.getThreadState(threadId)
-        const unchangedText = currentDraft.draftInput === input
-        // An in-progress drop changes the layout before it publishes an attachment.
+        // A pending drop changes the layout without changing the visible text.
+        // Expanding a long paste changes the visible text without editing the message.
+        const unchangedText = imageSource === undefined
+          ? currentDraft.draftInput === input : liveComposerSource() === imageSource
         if (!sideComposer && !managedTurn && keepComposerDraft && !defaultText &&
             (!unchangedText || currentDraft.draftAttachments !== claimedAttachments ||
-              currentDraft.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
-              (imageSource !== undefined && liveComposerSource() !== imageSource))) return
+              currentDraft.draftMentionedWorkspaceFiles !== claimedMentionedFiles)) return
         if (!defaultText && unchangedText &&
           (!managedTurn?.mentionOptions || currentDraft.draftBotMentions === draftBotMentions)) {
           if (surface === "bot" && currentDraft.draftAttachments === claimedAttachments)

@@ -2001,13 +2001,6 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
 
   if (process.argv.includes("--delayed-ack")) {
     await dropFile("waiting.txt", Buffer.from("ACK_TEST_FILE"))
-    await typeWithFiles(page, composer, "Wait for admission")
-    await composer.press("Enter")
-    await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length === 1)
-    await composer.press("Enter")
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-    assert.equal(await composer.inputValue(), "Wait for admission")
-    assert.equal(await queue.count(), 0)
     const accept = async () => {
       await app.evaluate((_electron, workspace) => {
         const [run] = globalThis.attachmentQueueFixture.runs
@@ -2015,6 +2008,36 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
       }, workspacePath)
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     }
+    if (process.argv.includes("--expand-paste")) {
+      const pasted = "长文本".repeat(350)
+      await composer.evaluate((el, text) => {
+        const data = new DataTransfer()
+        data.setData("text/plain", text)
+        el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+      }, pasted)
+      assert.match(await composer.inputValue(), /^\[粘贴文本/)
+      await composer.press("Enter")
+      await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length === 1)
+      await composer.evaluate(el => el.setSelectionRange(1, 1))
+      await composer.press("Alt+Enter")
+      assert.equal(await composer.inputValue(), pasted)
+      await composer.press("Enter")
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await composer.inputValue(), pasted)
+      assert.equal(await queue.count(), 0)
+      await accept()
+      assert.equal(await composer.inputValue(), "")
+      assert.equal(await app.evaluate(() => globalThis.attachmentQueueFixture.runs.length), 1)
+      console.log("Expanding a long paste preserved the in-flight submission identity")
+      return
+    }
+    await typeWithFiles(page, composer, "Wait for admission")
+    await composer.press("Enter")
+    await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length === 1)
+    await composer.press("Enter")
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await composer.inputValue(), "Wait for admission")
+    assert.equal(await queue.count(), 0)
     if (process.argv.includes("--pending-file")) {
       // The second insertion only changes the internal layout until its read completes.
       await page.evaluate(() => {
