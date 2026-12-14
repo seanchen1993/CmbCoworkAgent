@@ -1319,6 +1319,18 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const chooser = page.waitForEvent("filechooser")
     await page.getByRole("button", { name: "重新选择", exact: true }).click()
     await (await chooser).setFiles(inside)
+    const removeInside = page.getByLabel("移除附件 inside.txt", { exact: true })
+    await removeInside.click()
+    await removeInside.waitFor({ state: "detached" })
+    await draft.press("Control+z")
+    await removeInside.waitFor()
+    assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
+      (part: { text?: string }) => part.text ?? "[file]"
+    ), ["左", "[file]", "右!"])
+    await draft.press("Control+y")
+    await removeInside.waitFor({ state: "detached" })
+    await draft.press("Control+z")
+    await removeInside.waitFor()
     await recipients.fill("Local mentioned")
     await page.getByRole("option", { name: "Local mentioned", exact: true }).click()
     await page.locator(".bot-new-chat").waitFor({ state: "detached" })

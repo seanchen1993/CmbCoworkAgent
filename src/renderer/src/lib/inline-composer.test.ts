@@ -5,6 +5,21 @@ import { InlineComposerSession } from "./inline-composer-session"
 afterEach(() => vi.unstubAllGlobals())
 
 describe("inline attachment editor", () => {
+  it("preserves leading cards on command selection, typing and history recall", () => {
+    const session = new InlineComposerSession()
+    const first = { type: "attachment" as const, attachmentId: "first" }
+    const second = { type: "attachment" as const, attachmentId: "second" }
+    session.edit("", 0, 0, [first])
+    session.change("", "/bro", 4)
+    expect(session.replaceText("/bro", "")?.parts).toEqual([first])
+    expect(session.replaceText("", "recalled")?.parts).toEqual([first, { type: "text", text: "recalled" }])
+    session.replaceText("recalled", "")
+    session.change("", "after", 5)
+    session.edit("after", 5, 5, [second])
+    expect(session.parts("after")).toEqual([first, { type: "text", text: "after" }, second])
+    expect(session.replaceText("after", "goal")?.parts).toEqual([first, { type: "text", text: "goal" }, second])
+    expect(session.undo("goal", false)?.parts).toEqual([first, { type: "text", text: "after" }, second])
+  })
   it("preserves the replacement caret between a pair of surviving characters", () => {
     const draft = replaceInline([{ type: "text", text: "ABCD" }], 1, 3, [{ type: "text", text: "XX" }])
     expect(inlineDisplay(draft.parts)).toBe("AXXD")

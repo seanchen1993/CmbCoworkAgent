@@ -49,6 +49,14 @@ export class InlineComposerSession {
     return this.save(replaceInline(prior.parts, start, end, insert, cut))
   }
 
+  /** Slash commands and prompt history replace the text, leaving cards in the draft. */
+  replaceText(previous: string, value: string) {
+    const draft = this.current(previous)
+    if (!draft.parts.some(part => part.type === "attachment")) return undefined
+    if (previous === value) return draft
+    return this.edit(previous, 0, previous.length, value ? [{ type: "text", text: value }] : [])
+  }
+
   change(previous: string, value: string, caret: number) {
     const prior = this.current(previous)
     this.remember(this.past, prior)

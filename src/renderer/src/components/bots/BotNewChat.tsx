@@ -200,7 +200,10 @@ export function BotNewChat({
                   type="button"
                   aria-label={`移除附件 ${file.name}`}
                   disabled={busy}
-                  onClick={() => onFiles(current => current.filter(item => item !== file))}
+                  onClick={() => {
+                    if (!rich || !editor.current?.removeAttachment?.(labelId(file)))
+                      onFiles(current => current.filter(item => item !== file))
+                  }}
                 >
                   <X size={14} />
                 </button>

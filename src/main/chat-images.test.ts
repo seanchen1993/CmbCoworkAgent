@@ -406,6 +406,12 @@ describe("chat image input", () => {
     expect(beginChatImageSubmission(input)).toHaveProperty("replay")
   })
 
+  it("keeps the shared pre-authorization invoke log free of document previews", () => {
+    const source = readFileSync(new URL("./ipc/agent.ts", import.meta.url), "utf8")
+    const log = source.match(/console\.log\("\[Agent\] Received invoke request:",\s*\{([^}]+)\}/)
+    expect(log?.[1].split(",").map(field => field.trim())).toEqual(["threadId", "modelId"])
+  })
+
   it.each([0, 8, 13])("separates goal controls and the ordered document at offset %i", async position => {
     const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
     const { parseGoalSlashCommand } = await import("./agent/goals/slash")

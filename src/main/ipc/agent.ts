@@ -6759,11 +6759,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // it. See AgentRunDelivery.window before using anything else.
       const window = delivery.window
 
-      console.log("[Agent] Received invoke request:", {
-        threadId,
-        message: message.substring(0, 50),
-        modelId
-      })
+      // The first character may already be from a private document.
+      console.log("[Agent] Received invoke request:", { threadId, modelId })
 
       const hasCoordinatorNotificationPrefixAtInvoke = message
         .trimStart()

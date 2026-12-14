@@ -2645,7 +2645,7 @@ export function ChatContainer({
     clearError,
     clearHookInterruption,
     setContextReminder,
-    setDraftInput: setInput,
+    setDraftInput: writeInput,
     setDraftBotInput,
     setDraftBotReplyTo,
     setDraftAttachments: setAttachments,
@@ -3025,6 +3025,12 @@ export function ChatContainer({
   const inlineKey = JSON.stringify([surface, threadId, workspacePath, currentThread && threadDraftIncarnation(currentThread)])
   const inline = useMemo(() => new InlineComposerSession(), [inlineKey])
   const inlineEnabled = desktopImageSurface && !managedUpload
+  const setInput = useCallback<typeof writeInput>((value, cursor, files, layout) => {
+    const next = inlineEnabled && !layout && !files
+      ? inline.replaceText(threadContext.getThreadState(threadId).draftInput, value)
+      : layout
+    writeInput(value, cursor, files, next)
+  }, [inlineEnabled, inline, threadContext, threadId, writeInput])
   const compositionDraft = useRef<{ session: InlineComposerSession; value: string; draft: InlineDraft; start: number; end: number } | null>(null)
   const [compositionText, setCompositionText] = useState<string | null>(null)
   const retainedInlineFiles = useMemo(() => new Map<string, FileAttachment>(), [inline])
