@@ -1999,6 +1999,37 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     await composer.press("Enter")
   }
 
+  if (process.argv.includes("--delayed-ack")) {
+    await dropFile("waiting.txt", Buffer.from("ACK_TEST_FILE"))
+    await typeWithFiles(page, composer, "Wait for admission")
+    await composer.press("Enter")
+    await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length === 1)
+    await composer.press("Enter")
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await composer.inputValue(), "Wait for admission")
+    assert.equal(await queue.count(), 0)
+    // Even before the live handler settles, a different draft can enqueue.
+    await composer.press("End")
+    await page.keyboard.insertText(" again")
+    await composer.press("Enter")
+    await queue.getByText(/Wait for admission again/).first().waitFor()
+    const parked = await page.evaluate(id =>
+      JSON.parse(localStorage.getItem("cmbcowork:message-queue:" + id)), threadId)
+    assert.equal(parked.length, 1)
+    assert.equal(parked[0].attachmentInputs.userText, "Wait for admission again")
+    assert.equal(parked[0].attachmentInputs.files[0].content, "ACK_TEST_FILE")
+    await composer.fill("New draft")
+    await app.evaluate((_electron, workspace) => {
+      const [run] = globalThis.attachmentQueueFixture.runs
+      run.sender.send(run.channel, { type: "custom", data: { type: "user_prompt_accepted", workspacePath: workspace } })
+    }, workspacePath)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await composer.inputValue(), "New draft")
+    assert.equal(await app.evaluate(() => globalThis.attachmentQueueFixture.runs.length), 1)
+    console.log("Delayed prompt acceptance blocked duplicate TXT submission and preserved a later edit")
+    return
+  }
+
   await dropFile("draft-preview.png", bytes)
   const preview = chat.getByRole("button", { name: "预览图片 draft-preview.png" })
   await preview.click()

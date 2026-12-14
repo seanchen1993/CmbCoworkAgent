@@ -7830,7 +7830,9 @@ export function ChatContainer({
       const keepComposerDraft = keepImageDraft || Boolean(submissionParts &&
         (claimedAttachments.length || mentionedFiles.length || trimmedInput.includes("@") || /<\/?attachment\b/i.test(trimmedInput)))
       let imageSource: string | undefined
-      if (keepImageDraft && !managedTurn) {
+      // A retained text draft can also re-enter through the queue while the
+      // live submit is still waiting for user_prompt_accepted.
+      if (keepComposerDraft && !managedTurn && !sideComposer) {
         const state = threadContext.getThreadState(threadId)
         if (state.draftAttachments !== claimedAttachments || state.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
             (!defaultText && state.draftInput.trim() !== input.trim())) return
@@ -8045,7 +8047,7 @@ export function ChatContainer({
       // generic "请分析以下文件内容" would compete with it.
       const hasVisualFiles = resolvedAttachments.some(attachmentVisualCount)
       const userText = botParts ? authoredInput || "📎 附件" : rawMessage || (attachmentPayload && !hasVisualFiles && !keepImageDraft && !skill ? "请分析以下文件内容。" : "")
-      if (browser && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft)
+      if (browser && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepComposerDraft)
         setSelectedBuiltinBrowser(false)
       if (shouldOpenGoalDetailsForStatus) {
         setGoalDetailsOpen(true)
@@ -8412,6 +8414,8 @@ export function ChatContainer({
                 liveSubmitPreparingThreads.delete(threadId)
               } else if (keepComposerDraft) {
                 clearClaimedDraft()
+                releaseImageSource?.()
+                releaseImageSource = undefined
               }
               if (isSameGitWorkspacePath(submittedHistoryWorkspace, acceptedWorkspace)) history?.accept()
               else history?.discard()
