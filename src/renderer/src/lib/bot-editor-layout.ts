@@ -97,11 +97,19 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
   if (!files.length && (finalText === previousText ||
     !original?.parts.some(part => part.type === "attachment"))) return
   const read = (saved: BotEditorLayout | undefined, text: string, selected: readonly FileAttachment[],
-    mentions: (BotGroupMention | BotMessageMention)[]) => {
+    mentions: (BotGroupMention | BotMessageMention)[], preservePending = false) => {
     const doc = structuredClone(saved?.doc ?? mentionEditorContent(text, mentions))
     const ids = new Set(selected.map(file => file.attachmentId))
-    for (const paragraph of doc.content ?? []) paragraph.content = paragraph.content?.filter(node =>
-      node.type !== "botAttachment" || ids.delete(node.attrs?.attachmentId))
+    // The destination may already own positions for jobs awaiting a read or reselection.
+    // These atoms carry no authority. botSubmissionParts still requires a selected file.
+    const seen = new Set<string>()
+    for (const paragraph of doc.content ?? []) paragraph.content = paragraph.content?.filter(node => {
+      if (node.type !== "botAttachment") return true
+      const id = node.attrs?.attachmentId
+      if (!id || seen.has(id)) return false
+      seen.add(id)
+      return ids.delete(id) || (preservePending && !files.some(file => file.attachmentId === id))
+    })
     for (const file of selected) if (file.attachmentId && ids.delete(file.attachmentId)) {
       const paragraph = doc.content!.at(-1)!
       ;(paragraph.content ??= []).push({ type: "botAttachment", attrs: { attachmentId: file.attachmentId, label: file.filename } })
@@ -109,11 +117,7 @@ export function transferBotEditorLayout(sourceKey: string, targetKey: string, so
     return doc
   }
   const source = read(loadBotEditorLayout(sourceKey, sourceText), sourceText, files, [])
-  // Appending text changes no file ownership. Keep pending atoms too, since they do not
-  // appear in previousFiles until their jobs finish.
-  const prior = !files.length && original
-    ? structuredClone(original.doc)
-    : read(original, previousText, previousFiles, previousMentions)
+  const prior = read(original, previousText, previousFiles, previousMentions, true)
   const paragraphs = prior.content!
   const added = source.content!
   // A file-only handoff can omit whitespace while keeping every selected atom.

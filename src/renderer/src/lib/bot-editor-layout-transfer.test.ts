@@ -48,7 +48,7 @@ describe("new Bot chat draft transfer", () => {
   })
 
   it.each(['["local","group"]', "private:thread"])(
-    "keeps a pending destination atom through text-only transfer and rollback in %s",
+    "keeps a pending destination atom through text and file transfers and rollback in %s",
     (key) => {
       const left = { type: "text", text: "L" } as const
       const right = { type: "text", text: "R" } as const
@@ -73,6 +73,22 @@ describe("new Bot chat draft transfer", () => {
         { type: "text", text: "R\n\nNEW" }
       ])
       undo?.()
+      expect(loadBotEditorLayout(key, "LR")).toEqual(original)
+
+      const incoming = { ...file, attachmentId: "incoming", botInputId: "receipt-2" }
+      const revert = transferBotEditorLayout("new:local", key, "NEW", "LR", merged, [incoming], [])
+      const beforeReselect = botSubmissionParts(key, merged, [incoming])
+      expect(beforeReselect).toEqual([
+        { type: "text", text: merged },
+        { type: "attachment", attachmentId: "receipt-2" }
+      ])
+      expect(botSubmissionParts(key, merged, [incoming, file])).toEqual([
+        left,
+        { type: "attachment", attachmentId: "receipt" },
+        { type: "text", text: "R\n\nNEW" },
+        { type: "attachment", attachmentId: "receipt-2" }
+      ])
+      revert?.()
       expect(loadBotEditorLayout(key, "LR")).toEqual(original)
 
       const rollback = transferBotEditorLayout("new:local", key, "NEW", "LR", merged, [], [file])

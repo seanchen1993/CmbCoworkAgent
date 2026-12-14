@@ -137,6 +137,30 @@ describe("ordinary composer workspace changes", () => {
     return { inline, stop, errors }
   }
 
+  it("clears the remounted file-only editor when an earlier instance consumes the same draft", () => {
+    const session = fixture()
+    const original = open(session, "/a")
+    session.actions.setDraftInput("", undefined, [selected], original.inline.edit("", 0, 0, [anchor]))
+    original.stop()
+    const reopened = open(session, "/a")
+    expect(reopened.inline.parts("")).toEqual([anchor])
+    original.inline.clear()
+    session.actions.setDraftInput("")
+    session.actions.setDraftAttachments([])
+    expect(values.size).toBe(0)
+    expect(reopened.inline.semanticParts("")).toBeUndefined()
+    const attachmentId = crypto.randomUUID()
+    const next = { ...selected, attachmentId, draftJobId: attachmentId, content: "new file" }
+    const draft = reopened.inline.edit("", 0, 0, [{ type: "attachment", attachmentId }])
+    session.actions.setDraftInput("", undefined, [next], draft)
+    expect(compileAttachmentMessageV2(reopened.inline.parts(""), session.state().draftAttachments).message)
+      .toContain("new file")
+    reopened.stop()
+    const cold = open(fixture(), "/a")
+    expect(cold.inline.parts("")).toEqual([{ type: "attachment", attachmentId }])
+    cold.stop()
+  })
+
   it.each([true, false])("keeps both ordered drafts across A → B → A and restart (mounted=%s)", mounted => {
     const session = fixture()
     const a = open(session, "/a")

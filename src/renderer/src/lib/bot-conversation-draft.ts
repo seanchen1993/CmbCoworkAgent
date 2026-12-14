@@ -206,7 +206,7 @@ export function bindOrdinaryImageDraft(context: DraftContext,
     if (!error) saved = hasStagedFiles
     return error
   }
-  const stopDraft = bindDraft(context, id, restore, save, onError)
+  const stopDraft = bindDraft(context, id, restore, save, onError, inline)
   const stopJobs = jobs?.subscribe(() => {
     const next = jobs.hasUnresolved()
     if (pending === next) return
@@ -521,7 +521,8 @@ function bindDraft(
   threadId: string,
   restore: () => string | null,
   saveDraft: () => string | null,
-  onError: (error: string | null) => void
+  onError: (error: string | null) => void,
+  inline?: import("./inline-composer-session").InlineComposerSession
 ) {
   const restoreError = restore()
   let {
@@ -550,6 +551,9 @@ function bindDraft(
       current.draftBuiltinBrowser === previousBuiltinBrowser
     )
       return
+    // An earlier mount can consume a file-only draft without changing its visible text.
+    // Clear the currently bound editor before it can persist the removed positions again.
+    if (previousInline && !current.draftInline && !current.draftInput) inline?.clear()
     previousText = current.draftInput
     previousInline = current.draftInline
     previousAttachments = current.draftAttachments
