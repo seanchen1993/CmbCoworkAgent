@@ -1,6 +1,9 @@
 import { parseSkillUseBlock } from "@/features/slash-commands/skill-marker"
 import { stripBuiltinBrowserPrompt } from "@/features/builtin-browser/chat-integration"
-import { maskFramedAttachmentBodies } from "../../../../shared/user-attachment-display"
+import {
+  attachmentDisplayText,
+  maskFramedAttachmentBodies
+} from "../../../../shared/user-attachment-display"
 import { readBtwReferences } from "../../../../shared/btw-references"
 import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import type { Message } from "@/types"
@@ -305,14 +308,18 @@ function getMessageText(content: Message["content"]): string {
 }
 
 function getQuestionPreview(content: Message["content"], sideComposer: boolean): string {
-  let body = maskFramedAttachmentBodies(getMessageText(content))
-  if (sideComposer && typeof content === "string") {
+  const displayText = attachmentDisplayText(content)
+  const legacyAttachments = displayText === undefined
+  let body = displayText ?? maskFramedAttachmentBodies(getMessageText(content))
+  if (sideComposer && (!legacyAttachments || typeof content === "string")) {
     const visible = stripBuiltinBrowserPrompt(parseSkillUseBlock(body)?.rest ?? body)
-    const parsed = readBtwReferences(visible)
+    const parsed = readBtwReferences(visible, { legacyAttachments })
     body = parsed.body.trim() || (parsed.quotes.length ? `${parsed.quotes.length} 条注释` : visible)
   }
+  if (legacyAttachments) {
+    body = body.replace(/<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g, "📎 $1")
+  }
   const text = body
-    .replace(/<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g, "📎 $1")
     .replace(/<CMBDEVCLAW-SKILL-USE-V1>[\s\S]*?<\/CMBDEVCLAW-SKILL-USE-V1>/g, "")
     .replace(/\s+/g, " ")
     .trim()

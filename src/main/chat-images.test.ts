@@ -406,6 +406,39 @@ describe("chat image input", () => {
     expect(beginChatImageSubmission(input)).toHaveProperty("replay")
   })
 
+  it.each([0, 8, 13])("separates goal controls and the ordered document at offset %i", async position => {
+    const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
+    const { parseGoalSlashCommand } = await import("./agent/goals/slash")
+    const { formatSkillUseBlock } = await import("../shared/skill-use-block")
+    const { compileAttachmentMessageV2 } = await import("../shared/attachment-message-v2")
+    const example = formatSkillUseBlock({ name: "example", path: "example/SKILL.md" })
+    const selection = { name: "chosen", path: "chosen/SKILL.md" }
+    const file = { filename: "notes.txt", mimeType: "text/plain", filePath: "", truncated: false,
+      attachmentId: "doc", content: "X".repeat(5000) + example, size: 6000 }
+    const userText = "/goal compare"
+    const partsV2 = [{ type: "text" as const, text: userText.slice(0, position) },
+      { type: "attachment" as const, attachmentId: "doc" },
+      { type: "text" as const, text: userText.slice(position) }]
+    const inputs = { files: [file], userText, partsV2, allowTextOnly: false }
+    const body = compileAttachmentMessageV2(partsV2, inputs.files).message.trim()
+    for (const skill of [undefined, formatSkillUseBlock(selection)]) {
+      const message = skill ? body + "\n\n" + skill : body
+      const capture = vi.fn()
+      const visible = plainAttachmentPresentation(message, inputs, capture)
+      expect(visible).not.toContain(file.content)
+      expect(message).toContain(file.content)
+      const controls = capture.mock.calls[0][0]
+      expect(controls.skillBlock).toBe(skill)
+      const goal = parseGoalSlashCommand(message, controls)
+      expect(goal).toMatchObject({ type: "set", text: "compare", displayText: "compare" })
+      if (goal.type !== "set") throw new Error("goal missing")
+      expect(goal.context?.transportSummary).toContain("notes.txt")
+      expect(goal.context?.explicitSkill).toEqual(skill ? selection : undefined)
+      expect(JSON.stringify(goal)).not.toContain("example")
+      expect(parseGoalSlashCommand(message, { ...controls, userText: "/goal pause" }).type).toBe("invalid")
+    }
+  })
+
   it("matches only the primary layout when a side reference repeats the literal question", async () => {
     const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
     const { appendBtwReferences } = await import("../shared/btw-references")
@@ -570,7 +603,10 @@ describe("chat image input", () => {
       const id = crypto.randomUUID()
       const request = { message: compiledV2!.message, threadId: "parent", userMessageId: id,
         modelId: "vision", chatImages: compiledV2!.chatImages, attachmentInputs: inputs, attachmentDelivery: scope }
-      await verifyOrdinaryAttachmentDispatch(request, undefined, () => {})
+      const controls = vi.fn()
+      await verifyOrdinaryAttachmentDispatch(request, undefined, () => {}, undefined, undefined, controls)
+      expect(controls).toHaveBeenCalledWith({ userText: before + after,
+        attachmentNames: ["figure.png"], skillBlock: undefined })
       const claim = beginChatImageSubmission(request)
       if (!claim || !("owner" in claim)) throw new Error("missing claim")
       const marker = chatImageMarker(request.chatImages[0])

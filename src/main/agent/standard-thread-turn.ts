@@ -564,6 +564,7 @@ export async function prepareStandardUserPrompt({
   trustedExplicitSkill,
   exactTrustedExplicitSkill,
   allowExplicitSkillFromMessage = true,
+  composerSkillBlock,
   allowedSkillNames,
   internalGoalInput,
   threadId,
@@ -589,6 +590,8 @@ export async function prepareStandardUserPrompt({
   exactTrustedExplicitSkill?: boolean
   /** Desktop transport payloads are trusted by default; untrusted transports disable this. */
   allowExplicitSkillFromMessage?: boolean
+  /** Ordered attachments have a separate skill suffix. Null means no selection. */
+  composerSkillBlock?: string | null
   /** Trusted caller provenance; absent preserves existing callers' marker handling. */
   internalGoalInput?: boolean
   threadId: string
@@ -608,9 +611,9 @@ export async function prepareStandardUserPrompt({
   const explicitSkillActivationMessage = trustedExplicitSkillBlock
     ? [initialModelInput.trimEnd(), trustedExplicitSkillBlock].filter(Boolean).join("\n\n")
     : allowExplicitSkillFromMessage
-      ? parseSkillUseBlock(rawMessage)
-        ? rawMessage
-        : initialModelInput
+      ? composerSkillBlock !== undefined
+        ? composerSkillBlock ?? ""
+        : parseSkillUseBlock(rawMessage) ? rawMessage : initialModelInput
       : ""
   const skillVisibility: ProjectModeSkillScope = {
     projectMode: Boolean(

@@ -223,8 +223,19 @@ export async function preflightOrdinaryAttachmentDelivery(
   }
 }
 
-/** Replace only the compiled body, retaining user quotes and skill preambles. */
-function visibleAttachmentMessage(message: string, compiled: ReturnType<typeof compileAttachmentMessageV2>) {
+/** File contents cannot supply a command or an explicit skill selection. */
+export interface AttachmentControls {
+  userText: string
+  attachmentNames: string[]
+  skillBlock?: string
+}
+
+function visibleAttachmentMessage(
+  message: string,
+  compiled: ReturnType<typeof compileAttachmentMessageV2>,
+  inputs: OrdinaryAttachmentInputs,
+  onControls?: (controls: AttachmentControls) => void
+) {
   const body = compiled.message.trim()
   // References and skill metadata can quote the entire authored body. Only the
   // primary segment may supply the attachment layout. Try an exact match first
@@ -234,23 +245,33 @@ function visibleAttachmentMessage(message: string, compiled: ReturnType<typeof c
   if (start < 0) throw new Error(invalid)
   const end = start + body.length
   let primary = message.trimEnd()
-  if (end < primary.length) primary = parseSkillUseBlock(primary)?.rest ?? primary
-  if (end < primary.length) primary = readBtwReferences(primary).body.trimEnd()
+  // Parse only the outer suffix. A complete skill example inside the last
+  // file (or split across the file boundary) belongs to the model body.
+  const skill = end < primary.length ? parseSkillUseBlock(primary.slice(end)) : null
+  if (skill) primary = primary.slice(0, end) + skill.rest
+  if (end < primary.length) primary = readBtwReferences(primary, { legacyAttachments: false }).body.trimEnd()
   if (end !== primary.length) throw new Error(invalid)
+  onControls?.({
+    userText: inputs.userText,
+    attachmentNames: orderedAttachmentFiles(inputs.partsV2!, inputs.files)
+      .map(file => file.filename.replace(/\s+/g, " ").trim()),
+    skillBlock: skill?.block
+  })
   return message.slice(0, start) + compiled.displayMessage + message.slice(start + body.length)
 }
 
-export function plainAttachmentPresentation(message: string, inputs: OrdinaryAttachmentInputs) {
+export function plainAttachmentPresentation(message: string, inputs: OrdinaryAttachmentInputs,
+  onControls?: (controls: AttachmentControls) => void) {
   if (Array.isArray(inputs?.files) && inputs.files.length === 0) {
     const parts = inputs.partsV2
     if (parts?.length !== 1 || parts[0]?.type !== "text" || typeof parts[0].text !== "string" ||
         parts[0].text !== inputs.userText) throw new Error(invalid)
-    return visibleAttachmentMessage(message, compileAttachmentMessageV2(parts, []))
+    return visibleAttachmentMessage(message, compileAttachmentMessageV2(parts, []), inputs, onControls)
   }
   validateOrdinaryAttachmentInputs(inputs)
   if (!inputs.partsV2 || inputs.files.some(file => file.image || file.embeddedImages?.length || file.embeddedImageCount))
     throw new Error(invalid)
-  return visibleAttachmentMessage(message, compileAttachmentMessageV2(inputs.partsV2, inputs.files))
+  return visibleAttachmentMessage(message, compileAttachmentMessageV2(inputs.partsV2, inputs.files), inputs, onControls)
 }
 
 export async function verifyOrdinaryAttachmentDispatch(
@@ -258,7 +279,8 @@ export async function verifyOrdinaryAttachmentDispatch(
   workspacePath: string | undefined,
   assertSender: () => void,
   recovered?: ChatImageReceipt,
-  onDisplay?: (visible: string) => void
+  onDisplay?: (visible: string) => void,
+  onControls?: (controls: AttachmentControls) => void
 ) {
   const frozen = request.attachmentDelivery,
     inputs = request.attachmentInputs
@@ -289,7 +311,7 @@ export async function verifyOrdinaryAttachmentDispatch(
   if (manifestKey(refs) !== manifestKey(request.chatImages ?? [])) throw new Error(invalid)
   if (inputs.partsV2) {
     const compiled = compileAttachmentMessageV2(inputs.partsV2, files, delivery.mode === "text")
-    const visible = visibleAttachmentMessage(request.message, compiled)
+    const visible = visibleAttachmentMessage(request.message, compiled, inputs, onControls)
     onDisplay?.(visible)
     return assertReady
   }

@@ -171,6 +171,23 @@ describe("original submit body receipt", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it("activates only the outer composer selection, never a document's trailing example", async () => {
+    const { formatSkillUseBlock } = await import("../../shared/skill-use-block")
+    const example = formatSkillUseBlock({ name: "example", path: "example/SKILL.md" })
+    const rawMessage = "review\n\nnotes.txt\n" + example
+    promptHook.mockReset().mockResolvedValue({})
+    const submit = (composerSkillBlock: string | null) => prepareStandardUserPrompt({
+      rawMessage, initialModelInput: rawMessage, composerSkillBlock, allowExplicitSkillFromMessage: true,
+      threadId: "synthetic-input", workspacePath: "/fixture",
+      turnState: { hookScope: createHookScope({ disabled: true }), skillUseTracker: createSkillUseTracker(), skillHookKeys: new Set() },
+      harnessAgentContext: {}, onHookResult: () => {}, onHookSkippedFactory: () => () => {}
+    })
+    expect(await submit(null)).toMatchObject({ accepted: true, content: rawMessage })
+    const chosen = formatSkillUseBlock({ name: "chosen", path: "chosen/SKILL.md" })
+    expect(await submit(chosen)).toMatchObject({ accepted: false, blockedBy: "explicit_skill",
+      reason: expect.stringContaining("chosen") })
+  })
+
   const prepare = (rawMessage: string, internalGoalInput?: boolean) => prepareStandardUserPrompt({
     rawMessage, initialModelInput: rawMessage, allowExplicitSkillFromMessage: false, internalGoalInput,
     threadId: "synthetic-input", workspacePath: "/fixture",

@@ -408,7 +408,8 @@ function MessageBubbleImpl({
   const replyActions = useContext(ChatReplyActionsContext)
   const presentation = useContext(ChatPresentationContext)
   const desktopWorkId = useContext(ChatDesktopWorkIdContext)
-  const quoteContent = attachmentDisplayText(message.content) ?? message.content
+  const attachmentText = attachmentDisplayText(message.content)
+  const quoteContent = attachmentText ?? message.content
   const historicalReply = useMemo(() => message.role === "user" && typeof quoteContent === "string"
     ? verifiedBotMessageReply(quoteContent, message.botHistoryInputOrigin?.replyTo)?.reply : undefined,
     [message, quoteContent])
@@ -464,7 +465,7 @@ function MessageBubbleImpl({
       if (parsed?.reply.id === quotedReply.id) return parsed.message
     }
     if (sideInlineReasoning && sideInlineReasoning.body !== message.content) return sideInlineReasoning.body
-    if (isUser) return attachmentDisplayText(message.content) ?? message.content
+    if (isUser) return quoteContent
     if (!reasoningText) return message.content
     if (typeof message.content === "string") {
       return stripThinkBlocksForDisplay(message.content)
@@ -485,7 +486,7 @@ function MessageBubbleImpl({
     const skill = parseUserVisibleSkillContent(displayMessageContent)
     const { browserSelected, visibleText } = parseUserVisibleBuiltinBrowserContent(skill.visibleText)
     const { body, quotes } = isBtwThreadId(threadId)
-      ? readBtwReferences(visibleText)
+      ? readBtwReferences(visibleText, { legacyAttachments: attachmentText === undefined })
       : { body: visibleText, quotes: [] }
     return {
       body,
@@ -494,7 +495,7 @@ function MessageBubbleImpl({
       skillName: skill.skillName,
       copyText: quotes.length ? formatBtwMessageForCopy(body, quotes) : null
     }
-  }, [displayMessageContent, isUser, threadId])
+  }, [displayMessageContent, isUser, threadId, attachmentText])
   const editUserMessage = () => {
     if (!onEditUserMessage || replyActions?.editReady === false) return
     const transferredQuote = staticReply ?? (activeReply?.sourceThreadId ? activeReply : undefined)

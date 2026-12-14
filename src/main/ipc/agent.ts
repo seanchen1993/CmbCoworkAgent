@@ -1562,9 +1562,11 @@ function persistGoalUserMessage(
   }
 }
 
-function buildPersistedGoalSetUserMessage(displayText: string, transportPayload: string): string {
+function buildPersistedGoalSetUserMessage(
+  displayText: string, transportPayload: string, names?: string[]
+): string {
   const command = `/goal ${displayText.trim()}`.trimEnd()
-  const attachmentNames = extractGoalTransportAttachmentNames(transportPayload)
+  const attachmentNames = names ?? extractGoalTransportAttachmentNames(transportPayload)
   const visibleAttachmentNames = attachmentNames.slice(0, MAX_PERSISTED_GOAL_ATTACHMENT_NAMES)
   const remainingAttachmentCount = Math.max(
     0,
@@ -6745,14 +6747,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
-      const initialInvokeCoordinatorRequest = resolveCoordinatorModeRequest(
-        message,
-        initialInvokeMetadata,
-        {
-          allowForcedRequests:
-            messageControlsEnabled && allowsForcedCoordinatorRequests(initialInvokeMetadata)
-        }
-      )
+      const orderedInput = Boolean(request.attachmentPresentationV2 || request.attachmentInputs?.partsV2)
+      let controls: import("../ordinary-attachment-delivery").AttachmentControls | undefined
+      const captureControls = (value: import("../ordinary-attachment-delivery").AttachmentControls) => {
+        controls = value
+      }
       const initialInvokeWorkspacePath = initialInvokeParsedMetadata.workspacePath
       const baseChannel = `agent:stream:${threadId}`
       // May be a managed transport's shim rather than a real window — only
@@ -6815,7 +6814,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // host-owned receipt flag; user text cannot impersonate its result turn.
       const isWorkflowNotificationInvoke =
         messageControlsEnabled &&
-        (isWorkflowNotificationTurnMessage(message) ||
+        ((!orderedInput && isWorkflowNotificationTurnMessage(message)) ||
           (continueBotTaskCheckpointId !== undefined && workflowNotificationClaim !== undefined)) &&
         (initialInvokeAgentMode === "workflow" ||
           (runExecutionContext.source === "bot" &&
@@ -6865,7 +6864,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               isManagedTransportWindow(window) || request.attachmentDelivery || request.attachmentInputs || request.chatImages?.length)
             throw new Error("当前入口无法提交桌面附件")
           const { plainAttachmentPresentation } = await import("../ordinary-attachment-delivery")
-          attachmentPresentation = plainAttachmentPresentation(message, request.attachmentPresentationV2)
+          attachmentPresentation = plainAttachmentPresentation(message, request.attachmentPresentationV2, captureControls)
         } catch (error) {
           const reason = error instanceof Error ? error.message : "附件展示文本无效"
           safeSendToWindow(window, channel, { type: "error", error: reason })
@@ -6911,7 +6910,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             const { verifyOrdinaryAttachmentDispatch } = await import("../ordinary-attachment-delivery")
             validateAttachmentInputs = await verifyOrdinaryAttachmentDispatch(request, initialInvokeWorkspacePath,
               () => runExecutionContext.validateChatDocument?.(), imageAdmission?.recovered,
-              visible => { attachmentPresentation = visible })
+              visible => { attachmentPresentation = visible }, captureControls)
           }
           if (imageAdmission && imageWasStopped()) {
             imageAdmission.finish("cancelled")
@@ -6925,6 +6924,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           return
         }
       }
+      const initialInvokeCoordinatorRequest = resolveCoordinatorModeRequest(
+        controls?.userText ?? message,
+        initialInvokeMetadata,
+        {
+          allowForcedRequests:
+            messageControlsEnabled && allowsForcedCoordinatorRequests(initialInvokeMetadata)
+        }
+      )
       let modelInputMessage = message
       let routingMessage = message
       let rootUserPrompt = message
@@ -6954,7 +6961,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         !isWorkflowNotificationInvoke &&
         !isBotInternalTurnInvoke
       ) {
-        const goalCommand = parseGoalSlashCommand(message)
+        const goalCommand = parseGoalSlashCommand(message, controls)
         if (goalCommand.type === "set" || goalCommand.type === "resume") {
           userMessageId = userMessageId?.trim() || uuid()
         }
@@ -7139,7 +7146,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 return
               }
               const validatedGoalText = validateGoalText(goalCommand.text)
-              const transportPayload = extractGoalTransportPayload(message)
+              const transportPayload = controls ? controls.skillBlock ?? "" : extractGoalTransportPayload(message)
+              // Keep the ordered source (including any image slots) on the launch
+              // turn only. Persistence receives just the objective and metadata.
+              const launchPayload = controls?.attachmentNames.length ? message : transportPayload
               if (!getThreadWorkspacePath(threadId)) {
                 safeSendToWindow(window, channel, {
                   type: "error",
@@ -7191,7 +7201,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               })
               persistGoalUserMessage(
                 threadId,
-                buildPersistedGoalSetUserMessage(goalCommand.displayText, transportPayload),
+                buildPersistedGoalSetUserMessage(goalCommand.displayText, transportPayload, controls?.attachmentNames),
                 goal.goalId,
                 goal.activeWindowId,
                 userMessageId
@@ -7206,7 +7216,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               rootUserPrompt = goal.objective
               routingMessage = buildGoalRoutingMessage(goal)
               modelInputMessage = appendGoalExplicitSkillContext(
-                appendGoalStartTurnContext(buildGoalStartPrompt(goal), transportPayload),
+                appendGoalStartTurnContext(buildGoalStartPrompt(goal), launchPayload),
                 goal
               )
             }
@@ -7424,7 +7434,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             disposeTurnRuntimeState(threadId, turnState)
           }
         })
-        const trimmedInitialMessage = message.trimStart()
+        const trimmedInitialMessage = (controls?.userText ?? message).trimStart()
         const shouldDeferUserTranscriptForModeCommit =
           initialInvokeCoordinatorRequest.source === "message-prefix"
         const goalTranscriptBoundary =
@@ -7498,7 +7508,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             guard: physicalStreamRunSetupGuard,
             operation: async () => {
               const committedPrefix = await commitGuardedInitialCoordinatorPrefix({
-                rawMessage: message,
+                rawMessage: attachmentPresentation ?? message,
                 prefixStrippedMessage: initialInvokeCoordinatorRequest.message,
                 withMutation: (operation) =>
                   workflowRunManager.withThreadTransitionLease(threadId, () =>
@@ -7541,7 +7551,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     threadId,
                     visibleMessage,
                     userMessageId,
-                    goalTranscriptBoundary
+                    goalTranscriptBoundary,
+                    attachmentPresentation !== undefined,
+                    visibleMessage === originalPresentation ? labelRanges : undefined
                   ),
                 onRollbackError: (rollbackError) => {
                   console.error(
@@ -8201,7 +8213,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // survive the renderer→main chain). The prefix branch below neutralizes a
           // pasted prefix as ordinary text.
           const matchesWorkflowNotificationPrompt =
-            isWorkflowNotificationTurnMessage(message) ||
+            (!orderedInput && isWorkflowNotificationTurnMessage(message)) ||
             (continueBotTaskCheckpointId !== undefined && workflowNotificationClaim !== undefined)
           // Neutralize a pasted prefix of EITHER internal marker: the TURN trigger OR
           // the V1 notification marker. The renderer AND the export path both hide any
@@ -8298,7 +8310,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           } else if (messageControlsEnabled && hasWorkflowNotificationPrefix) {
             effectiveMessage = neutralizeWorkflowPlumbingUserText(effectiveMessage)
             modelInputMessage = effectiveMessage
-            visibleTranscriptUserMessage = effectiveMessage
+            visibleTranscriptUserMessage = attachmentPresentation === undefined ? effectiveMessage :
+              neutralizeWorkflowPlumbingUserText(attachmentPresentation)
           }
 
           const hasCoordinatorNotificationPrefix = message
@@ -8362,6 +8375,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 !botSkillDispatch && messageControlsEnabled &&
                 (runExecutionContext.source === "desktop" ||
                   runExecutionContext.allowTrustedTransportSkillMarker === true),
+              composerSkillBlock: controls ? controls.skillBlock ?? null : undefined,
               threadId,
               workspacePath,
               turnState,
@@ -8509,7 +8523,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             initialInvokeAgentMode
           )
           const coordinatorRequest = resolveCoordinatorModeRequest(effectiveMessage, metadata, {
-            allowForcedRequests: messageControlsEnabled && allowsForcedCoordinatorRequests(metadata)
+            allowForcedRequests: messageControlsEnabled && allowsForcedCoordinatorRequests(metadata) &&
+              (!controls || initialInvokeCoordinatorRequest.source === "message-prefix" ||
+                initialInvokeCoordinatorRequest.source === "environment")
           })
           effectiveMessage = coordinatorRequest.message
           if (
@@ -8518,7 +8534,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             containsCoordinatorInternalMarker(effectiveMessage)
           ) {
             effectiveMessage = neutralizeCoordinatorInternalUserText(effectiveMessage)
-            visibleTranscriptUserMessage = effectiveMessage
+            visibleTranscriptUserMessage = attachmentPresentation === undefined ? effectiveMessage :
+              neutralizeCoordinatorInternalUserText(attachmentPresentation)
           }
           if (
             !userTranscriptMessagePersisted &&

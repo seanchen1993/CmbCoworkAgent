@@ -64,9 +64,9 @@ function extractSkillName(payload: string): string | null {
   return match ? sanitizeTransportLabel(match[1] ?? "") || null : null
 }
 
-function buildTransportContextSummary(payload: string): string | null {
+function buildTransportContextSummary(payload: string, names?: string[]): string | null {
   const transport = maskFramedAttachmentBodies(payload)
-  const attachmentNames = extractAttachmentNames(transport)
+  const attachmentNames = names ?? extractAttachmentNames(transport)
   const skillName = extractSkillName(transport)
   const parts: string[] = []
   if (attachmentNames.length > 0) {
@@ -78,9 +78,9 @@ function buildTransportContextSummary(payload: string): string | null {
   return parts.length > 0 ? truncate(parts.join("；"), MAX_TRANSPORT_CONTEXT_CHARS) : null
 }
 
-function buildGoalContext(payload: string): GoalContext | undefined {
+function buildGoalContext(payload: string, names?: string[]): GoalContext | undefined {
   const context: GoalContext = {}
-  const transportSummary = buildTransportContextSummary(payload)
+  const transportSummary = buildTransportContextSummary(payload, names)
   if (transportSummary) {
     context.transportSummary = transportSummary
   }
@@ -104,22 +104,30 @@ export function sanitizeGoalSlashCommandForPersistence(input: string): string {
   return splitGoalTransportPayload(input).commandText.trim() || "/goal"
 }
 
-export function parseGoalSlashCommand(input: string): GoalSlashCommand {
-  const { commandText: trimmed, payload } = splitGoalTransportPayload(input)
+export function parseGoalSlashCommand(
+  input: string,
+  controls?: import("../../ordinary-attachment-delivery").AttachmentControls
+): GoalSlashCommand {
+  // Structured submissions already distinguish authored text from transport.
+  // Never infer a goal or a skill by scanning the expanded document.
+  const { commandText: trimmed, payload } = controls
+    ? { commandText: controls.userText.trim(), payload: controls.skillBlock ?? "" }
+    : splitGoalTransportPayload(input)
   if (!/^\/goal(?:\s|$)/i.test(trimmed)) return { type: "none" }
 
   const afterCommand = trimmed.slice("/goal".length)
 
   const arg = afterCommand.trim()
   const lower = arg.toLowerCase()
-  const context = payload ? buildGoalContext(payload) : undefined
+  const hasTransport = Boolean(payload || controls?.attachmentNames.length)
+  const context = hasTransport ? buildGoalContext(payload, controls?.attachmentNames) : undefined
   if (!arg) {
-    return payload
+    return hasTransport
       ? { type: "invalid", reason: TRANSPORT_REQUIRES_GOAL_TEXT_REASON }
       : { type: "status" }
   }
   if (
-    payload &&
+    hasTransport &&
     (lower === "status" || lower === "pause" || lower === "resume" || isGoalClearAlias(lower))
   ) {
     return { type: "invalid", reason: CONTROL_COMMAND_WITH_TRANSPORT_REASON }
