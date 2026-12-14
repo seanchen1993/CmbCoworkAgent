@@ -4,7 +4,7 @@ import Paragraph from "@tiptap/extension-paragraph"
 import Text from "@tiptap/extension-text"
 import HardBreak from "@tiptap/extension-hard-break"
 import { Placeholder, UndoRedo } from "@tiptap/extensions"
-import { Plugin, TextSelection } from "@tiptap/pm/state"
+import { Plugin, TextSelection, type EditorState } from "@tiptap/pm/state"
 import { isHistoryTransaction } from "@tiptap/pm/history"
 import type { EditorView } from "@tiptap/pm/view"
 import { Slice, type Node as EditorNode } from "@tiptap/pm/model"
@@ -188,6 +188,18 @@ function skipAttachments(doc: EditorNode, position: number, direction: number) {
     if (next?.type.name !== "botAttachment") return position
     position += direction * next.nodeSize
   }
+}
+
+/** Keep a mixed paste adjacent in ProseMirror history even when the cursor
+ * skipped existing invisible cards after replacing the selected text. */
+export function appendAtBotCards(state: EditorState, ids: readonly string[]) {
+  const { doc, selection } = state
+  if (!selection.empty) return
+  const from = skipAttachments(doc, selection.head, -1)
+  if (from === selection.head) return
+  const cards = doc.slice(from, selection.head).content
+  const added = ids.map(attachmentId => state.schema.node("botAttachment", { attachmentId }))
+  return state.tr.replaceWith(from, selection.head, [...cards.content, ...added]).scrollIntoView()
 }
 
 /** Let the normal keymaps and browser handle the next visible character, including IME and emoji. */

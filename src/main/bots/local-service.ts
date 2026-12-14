@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { openNativeSqliteDatabase, NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
-import { attachmentDisplayText } from "../../shared/attachment-message-v2"
+import { attachmentDisplayText, displayControls } from "../../shared/user-attachment-display"
 import { BotTelemetryReporter } from "./telemetry-reporter"
 import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
@@ -244,7 +244,8 @@ export function getLocalBotHost(): LocalBotHost {
             ordinal: message.ordinal!,
             role: message.role,
             text: body,
-            ...(message.role === "user" && attachmentDisplayText(message.content) !== undefined ? { attachmentLayoutVersion: 2 as const } : {}),
+            ...(message.role === "user" && attachmentDisplayText(message.content) !== undefined ? { attachmentLayoutVersion: 2 as const,
+              controls: body === text ? displayControls(message.content) : undefined } : {}),
             ...(preview ? { preview } : {})
           }
         },

@@ -9,6 +9,16 @@ import { parseUserVisibleBuiltinBrowserContent } from "../features/builtin-brows
 import { projectPrivateBotMentions } from "./bot-private-mentions"
 
 describe("private Bot history mention projection", () => {
+  it("keeps the selected mention when the authored suffix is a skill example", () => {
+    const example = formatSkillUseBlock({ name: "demo", path: "demo/SKILL.md" })
+    const text = "@A 解释" + example
+    const origin: BotTaskOrigin = { kind: "user", mentions: [
+      { start: 0, end: 2, botId: "selected", label: "A" }
+    ] }
+    const content = [{ type: "text", text, attachmentLayoutVersion: 2 }]
+    expect(projectPrivateBotMentions(origin, content, text).mentions).toEqual(origin.mentions)
+  })
+
   it("maps a private mention past its duplicate in the filename and a verified quote", () => {
     const reply = { id: "prior", ordinal: 1, role: "assistant" as const, text: "@A" }
     const label = "📎 @A.txt"

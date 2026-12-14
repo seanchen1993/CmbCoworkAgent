@@ -4,6 +4,7 @@ import { AllSelection, EditorState, TextSelection } from "@tiptap/pm/state"
 import type { EditorView } from "@tiptap/pm/view"
 import { history, undo, redo, closeHistory } from "@tiptap/pm/history"
 import {
+  appendAtBotCards,
   botAttachmentPlugin,
   botEditorParts,
   groupEditorContent,
@@ -20,6 +21,7 @@ import {
   pasteBotEditorFiles
 } from "./bot-group-editor"
 import { groupMessageRecipients, groupMentionQuery } from "./bot-group-mentions"
+import { InlineComposerSession } from "./inline-composer-session"
 
 const schema = getSchema(groupEditorExtensions())
 const member = { start: 0, end: 3, botId: "a", label: "甲乙" }
@@ -48,6 +50,31 @@ describe("card-only Bot attachments", () => {
     expect(parts(state)).toEqual(["before", "two", "新", "after"])
     expect(undo(state, dispatch)).toBe(true)
     expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+  })
+
+  it("places mixed paste files after existing right-edge cards in both editors", () => {
+    let state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin(), history()] })
+    const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }
+    dispatch(state.tr.setSelection(TextSelection.create(doc, 2, 3)))
+    dispatch(closeHistory(state.tr))
+    dispatch(state.tr.insertText("新"))
+    dispatch(appendAtBotCards(state, ["added"])!)
+    expect(state.selection.head).toBe(6)
+    expect(parts(state)).toEqual(["before", "新", "one", "two", "added", "乙", "after"])
+
+    const session = new InlineComposerSession()
+    const original = botEditorParts(doc.toJSON())
+    session.restore({ version: 2, parts: original, start: 0, end: 1 })
+    const next = session.edit("甲乙", 0, 1, [
+      { type: "text", text: "新" }, { type: "attachment", attachmentId: "added" }
+    ])
+    expect(next.parts).toEqual(botEditorParts(state.doc.toJSON()))
+    expect([next.start, next.end]).toEqual([1, 1])
+    expect(session.undo("新乙", false)?.parts).toEqual(original)
+    expect(undo(state, dispatch)).toBe(true)
+    expect(state.doc.eq(doc)).toBe(true)
+    expect(redo(state, dispatch)).toBe(true)
+    expect(botEditorParts(state.doc.toJSON())).toEqual(next.parts)
   })
 
   it("keeps reversed selection direction and gives consecutive anchors no visible width", () => {

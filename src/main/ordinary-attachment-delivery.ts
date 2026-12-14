@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { readBtwReferences } from "../shared/btw-references"
+import { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX } from "../shared/user-input-transport"
 import { parseSkillUseBlock } from "../shared/skill-use-block"
 import { compileAttachmentMessageV2, orderedAttachmentFiles } from "../shared/attachment-message-v2"
 import { basename, isAbsolute, relative } from "node:path"
@@ -225,6 +226,7 @@ export async function preflightOrdinaryAttachmentDelivery(
 
 /** File contents cannot supply a command or an explicit skill selection. */
 export interface AttachmentControls {
+  browser?: boolean
   userText: string
   attachmentNames: string[]
   skillBlock?: string
@@ -255,6 +257,8 @@ function visibleAttachmentMessage(
     userText: inputs.userText,
     attachmentNames: orderedAttachmentFiles(inputs.partsV2!, inputs.files)
       .map(file => file.filename.replace(/\s+/g, " ").trim()),
+    ...([BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX]
+      .some(prefix => message.slice(0, start).startsWith(prefix)) ? { browser: true } : {}),
     skillBlock: skill?.block
   })
   return message.slice(0, start) + compiled.displayMessage + message.slice(start + body.length)

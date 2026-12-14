@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { botReplyDisplayText, formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
-import { attachmentDisplayBlock, attachmentDisplayText, attachmentEditText } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayBlock, attachmentDisplayText, attachmentEditText, displayControls } from "../../../../shared/user-attachment-display"
 import {
   ContextMenu,
   ContextMenuTrigger,
@@ -408,6 +408,7 @@ function MessageBubbleImpl({
   const replyActions = useContext(ChatReplyActionsContext)
   const presentation = useContext(ChatPresentationContext)
   const desktopWorkId = useContext(ChatDesktopWorkIdContext)
+  const controls = displayControls(message.content)
   const attachmentText = attachmentDisplayText(message.content)
   const quoteContent = attachmentText ?? message.content
   const historicalReply = useMemo(() => message.role === "user" && typeof quoteContent === "string"
@@ -483,8 +484,11 @@ function MessageBubbleImpl({
   }, [isUser, message.content, reasoningText, quotedReply, quoteContent, sideInlineReasoning])
   const userText = useMemo(() => {
     if (!isUser || typeof displayMessageContent !== "string") return null
-    const skill = parseUserVisibleSkillContent(displayMessageContent)
-    const { browserSelected, visibleText } = parseUserVisibleBuiltinBrowserContent(skill.visibleText)
+    const skill = controls?.skill === false ? { visibleText: displayMessageContent, skillName: null }
+      : parseUserVisibleSkillContent(displayMessageContent)
+    const { browserSelected, visibleText } = controls?.browser === false
+      ? { browserSelected: false, visibleText: skill.visibleText }
+      : parseUserVisibleBuiltinBrowserContent(skill.visibleText)
     const { body, quotes } = isBtwThreadId(threadId)
       ? readBtwReferences(visibleText, { legacyAttachments: attachmentText === undefined })
       : { body: visibleText, quotes: [] }
@@ -495,7 +499,7 @@ function MessageBubbleImpl({
       skillName: skill.skillName,
       copyText: quotes.length ? formatBtwMessageForCopy(body, quotes) : null
     }
-  }, [displayMessageContent, isUser, threadId, attachmentText])
+  }, [displayMessageContent, isUser, threadId, attachmentText, controls?.skill, controls?.browser])
   const editUserMessage = () => {
     if (!onEditUserMessage || replyActions?.editReady === false) return
     const transferredQuote = staticReply ?? (activeReply?.sourceThreadId ? activeReply : undefined)
@@ -507,7 +511,7 @@ function MessageBubbleImpl({
       const parsed = quotedReply && parseBotMessageReply(authored)
       const body = parsed && parsed.reply.id === quotedReply?.id ? parsed.message : authored
       const edit = transferredQuote ? formatTransferredBotReplyEdit(body, transferredQuote) : body
-      onEditUserMessage({ ...message, content: [attachmentDisplayBlock(edit)] })
+      onEditUserMessage({ ...message, content: [attachmentDisplayBlock(edit, undefined, controls)] })
     } else onEditUserMessage(replyActions || staticReply ? {
       ...message,
       content: transferredQuote && typeof displayMessageContent === "string"
@@ -653,8 +657,8 @@ function MessageBubbleImpl({
   // Only strip the skill-use tail from OUR user messages; assistant text that
   // happens to quote the tag (e.g. while discussing the protocol) copies verbatim.
   const plainTextForCopy = userText?.copyText ?? extractMessagePlainText(displayMessageContent, {
-    stripSkillUse: isUser,
-    stripBuiltinBrowser: isUser
+    stripSkillUse: isUser && controls?.skill !== false,
+    stripBuiltinBrowser: isUser && controls?.browser !== false
   })
   const canShowGoal = isUser && !isBtwThreadId(threadId)
   const goalUserSetMessage = canShowGoal ? parseGoalUserSetMessage(plainTextForCopy) : null

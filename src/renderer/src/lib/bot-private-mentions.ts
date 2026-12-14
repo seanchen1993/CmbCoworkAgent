@@ -2,7 +2,7 @@ import type { BotMessageMention, BotTaskOrigin } from "../../../shared/bots/cont
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { parseBotMessageReply } from "../../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../../shared/user-input-transport"
-import { attachmentDisplayText, attachmentEditText, cleanUserAttachmentContentForDisplay, userAttachmentSpans } from "../../../shared/user-attachment-display"
+import { attachmentDisplayText, attachmentEditText, displayControls, cleanUserAttachmentContentForDisplay, userAttachmentSpans } from "../../../shared/user-attachment-display"
 import { parseSkillUseBlock } from "../features/slash-commands/skill-marker"
 import { parseUserVisibleBuiltinBrowserContent } from "../features/builtin-browser/chat-integration"
 
@@ -47,8 +47,8 @@ function cleanAttachments(projection: Projection): Projection | null {
   }
 }
 
-function project(projection: Projection, origin: Extract<BotTaskOrigin, { kind: "user" }>, ordered = false) {
-  let current = ordered ? projection : cleanAttachments(projection)
+function project(projection: Projection, origin: Extract<BotTaskOrigin, { kind: "user" }>, controls?: ReturnType<typeof displayControls>) {
+  let current = controls ? projection : cleanAttachments(projection)
   if (!current) return null
   if (origin.replyTo) {
     const parsed = parseBotMessageReply(current.text)
@@ -68,12 +68,13 @@ function project(projection: Projection, origin: Extract<BotTaskOrigin, { kind: 
     current = remove(current, prefix, prefix + removed)
     if (!current || current.text !== parsed.message) return null
   }
-  const skill = parseSkillUseBlock(current.text)
+  const skill = controls?.skill === false ? null : parseSkillUseBlock(current.text)
   if (skill) {
     if (!current.text.startsWith(skill.rest)) return null
     current = remove(current, skill.rest.length, current.text.length)
     if (!current) return null
   }
+  if (controls?.browser === false) return current
   const browser = parseUserVisibleBuiltinBrowserContent(current.text)
   if (browser.visibleText !== current.text) {
     const removed = current.text.length - browser.visibleText.length
@@ -132,7 +133,7 @@ export function projectPrivateBotMentions(
   // Wire coordinates include the browser/reply prefix but exclude leading
   // whitespace and attachment labels. Restore them before removing the envelope.
   const parsed = origin.replyTo && parseBotMessageReply(authored)
-  const prefix = (authored.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? BOT_BROWSER_PROMPT_PREFIX.length : 0) +
+  const prefix = (displayControls(nativeContent)?.browser && authored.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? BOT_BROWSER_PROMPT_PREFIX.length : 0) +
     (parsed ? authored.length - parsed.message.length : 0)
   const body = authored.slice(prefix)
   const leading = body.length - body.trimStart().length
@@ -145,7 +146,7 @@ export function projectPrivateBotMentions(
       }
       return { ...mention, start: mention.start + shift, end: mention.end + shift }
     })
-    const result = project({ text, mentions: parseBotMessageMentions(text, mentions) }, origin, true)
+    const result = project({ text, mentions: parseBotMessageMentions(text, mentions) }, origin, displayControls(nativeContent))
     if (result?.text !== visibleText) return mismatch
     return { mentions: parseBotMessageMentions(visibleText, result.mentions) }
   } catch { return mismatch }

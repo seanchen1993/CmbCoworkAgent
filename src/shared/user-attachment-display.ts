@@ -77,13 +77,28 @@ export function projectUserAttachmentContent(content: string): { text: string; i
 }
 
 /** Structured transcript text stops legacy XML projection from consuming user-authored examples. */
-export function attachmentDisplayBlock(text: string, ranges?: unknown) {
+export interface DisplayControls { skill: boolean; browser: boolean }
+
+// V2 author text may itself contain complete transport examples. Only the
+// separately supplied outer controls are decorations. Legacy strings have no layout.
+export function displayControls(content: unknown): DisplayControls | undefined {
+  if (attachmentDisplayText(content) === undefined || !Array.isArray(content)) return
+  return readControls(content[0].attachmentControls)
+}
+
+function readControls(value: unknown): DisplayControls {
+  const flags = value as Partial<DisplayControls> | undefined
+  return { skill: flags?.skill === true, browser: flags?.browser === true }
+}
+
+export function attachmentDisplayBlock(text: string, ranges?: unknown, controls?: DisplayControls) {
   return { type: "text" as const, text, attachmentLayoutVersion: 2 as const,
+    ...(controls?.skill || controls?.browser ? { attachmentControls: controls } : {}),
     ...(Array.isArray(ranges) && ranges.length ? { attachmentLabelRanges: ranges } : {}) }
 }
 
-export function checkpointDisplayContent(visible: string, layoutVersion: unknown, ranges?: unknown) {
-  return layoutVersion === 2 ? [attachmentDisplayBlock(visible, ranges)] : visible
+export function checkpointDisplayContent(visible: string, layoutVersion: unknown, ranges?: unknown, controls?: unknown) {
+  return layoutVersion === 2 ? [attachmentDisplayBlock(visible, ranges, readControls(controls))] : visible
 }
 
 /** Re-edit only the authored text. Old or rewritten rows have no proven label bounds. */

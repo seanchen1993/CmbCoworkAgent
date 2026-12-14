@@ -5085,7 +5085,8 @@ function persistVisibleUserTranscriptMessage(
   messageId?: string,
   goal?: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null,
   attachmentLayoutV2 = false,
-  labelRanges?: number[][]
+  labelRanges?: number[][],
+  presentationControls?: import("../../shared/user-attachment-display").DisplayControls
 ): boolean {
   if (!content.trim()) return true
   if (isWorkflowPlumbingTranscriptContent(content)) return true
@@ -5096,7 +5097,7 @@ function persistVisibleUserTranscriptMessage(
         {
           id: messageId?.trim() || uuid(),
           role: "user",
-          content: attachmentLayoutV2 ? [attachmentDisplayBlock(content, labelRanges)] : content,
+          content: attachmentLayoutV2 ? [attachmentDisplayBlock(content, labelRanges, presentationControls)] : content,
           ...(goal?.goalId ? { goal_id: goal.goalId } : {}),
           ...(goal?.activeWindowId ? { active_window_id: goal.activeWindowId } : {}),
           created_at: new Date()
@@ -7492,6 +7493,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         const labelRanges = attachmentPresentation === undefined ? undefined :
           runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentLabelRanges :
           attachmentLabelRanges(visibleTranscriptUserMessage, request.attachmentInputs ?? request.attachmentPresentationV2)
+        const presentationControls = {
+          skill: Boolean(runExecutionContext.trustedExplicitSkill ||
+            (controls?.skillBlock && visibleTranscriptUserMessage.trimEnd().endsWith(controls.skillBlock))),
+          browser: runExecutionContext.source === "bot"
+            ? Boolean(runExecutionContext.botAttachmentBrowser) : Boolean(controls?.browser)
+        }
         const originalPresentation = visibleTranscriptUserMessage
         let prefixedCoordinatorModeCommitted = false
 
@@ -7550,7 +7557,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     userMessageId,
                     goalTranscriptBoundary,
                     attachmentPresentation !== undefined,
-                    visibleMessage === originalPresentation ? labelRanges : undefined
+                    visibleMessage === originalPresentation ? labelRanges : undefined,
+                    visibleMessage === originalPresentation ? presentationControls : undefined
                   ),
                 onRollbackError: (rollbackError) => {
                   console.error(
@@ -7589,7 +7597,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             userMessageId,
             goalTranscriptBoundary,
             attachmentPresentation !== undefined,
-            visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined
+            visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined,
+            visibleTranscriptUserMessage === originalPresentation ? presentationControls : undefined
           )
         }
         if (runExecutionContext.remotePolicy?.disableHooks)
@@ -8546,7 +8555,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               userMessageId,
               goalTranscriptBoundary,
               attachmentPresentation !== undefined,
-              visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined
+              visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined,
+              visibleTranscriptUserMessage === originalPresentation ? presentationControls : undefined
             )
           }
 
@@ -8758,7 +8768,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     userMessageId,
                     goalTranscriptBoundary,
                     attachmentPresentation !== undefined,
-                    visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined
+                    visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined,
+                    visibleTranscriptUserMessage === originalPresentation ? presentationControls : undefined
                   )
                 }
               })
@@ -9261,6 +9272,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             userHumanMessage.additional_kwargs.cmb_attachment_layout_version = 2
             if (labelRanges && visibleTranscriptUserMessage === originalPresentation)
               userHumanMessage.additional_kwargs.cmb_attachment_label_ranges = labelRanges
+            if (visibleTranscriptUserMessage === originalPresentation && (presentationControls.skill || presentationControls.browser))
+              userHumanMessage.additional_kwargs.cmb_attachment_controls = presentationControls
           }
           if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
             userHumanMessage.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = runExecutionContext.botAttachmentInput

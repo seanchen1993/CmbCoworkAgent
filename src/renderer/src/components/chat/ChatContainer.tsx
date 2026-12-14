@@ -291,7 +291,7 @@ import {
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES
 } from "../../../../shared/file-attachment"
-import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayText, cleanUserAttachmentContentForDisplay, displayControls } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
 import { attachmentDisplayBlock, attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
 import { editQueueLayout, resolveSubmissionParts, submissionText, type QueueEditLayout } from "../../lib/ordered-submission"
@@ -7229,7 +7229,7 @@ export function ChatContainer({
   const appendVisibleUserMessageWithTime = useCallback(
     async (
       content: string,
-      options: { id?: string; layoutV2?: QueuedMessage["attachmentInputs"]; hasChatImages?: boolean; attachmentDelivery?: AttachmentDeliveryScope; contextLabel?: "requirement-workbench" } = {}
+      options: { id?: string; layoutV2?: QueuedMessage["attachmentInputs"]; controls?: Pick<QueuedMessage, "skillBlock" | "builtinBrowser">; hasChatImages?: boolean; attachmentDelivery?: AttachmentDeliveryScope; contextLabel?: "requirement-workbench" } = {}
     ): Promise<Message> => {
       const userStartAt = new Date()
       const userMessage: Message = {
@@ -7237,7 +7237,11 @@ export function ChatContainer({
         role: "user",
         ...(options.hasChatImages ? { hasChatImages: true as const } : {}),
         ...(options.attachmentDelivery ? { attachmentDelivery: options.attachmentDelivery } : {}),
-        content: options.layoutV2?.partsV2 ? [attachmentDisplayBlock(content, attachmentLabelRanges(content, options.layoutV2))] : content,
+        content: options.layoutV2?.partsV2 ? [attachmentDisplayBlock(content, attachmentLabelRanges(content, options.layoutV2), {
+          skill: Boolean(options.controls?.skillBlock?.trim() && options.contextLabel !== "requirement-workbench" &&
+            content.trimEnd().endsWith(options.controls.skillBlock.trim())),
+          browser: options.controls?.builtinBrowser === true
+        })] : content,
         created_at: userStartAt,
         start_at: userStartAt,
         end_at: userStartAt,
@@ -8343,7 +8347,7 @@ export function ChatContainer({
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
         const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
-          layoutV2: composedDraft.attachmentInputs,
+          controls: composedDraft, layoutV2: composedDraft.attachmentInputs,
           contextLabel:
             surface === "requirement-session" && isFirstMessage
               ? "requirement-workbench"
@@ -8414,7 +8418,7 @@ export function ChatContainer({
               if (sideUserMessageId && !isBtwSubmissionBlocked(threadId)) {
                 sidePromptAccepted = true
                 void appendVisibleUserMessageWithTime(displayContent, { id: sideUserMessageId,
-                  layoutV2: composedDraft.attachmentInputs })
+                  controls: composedDraft, layoutV2: composedDraft.attachmentInputs })
                 clearClaimedDraft()
                 liveSubmitPreparingThreads.delete(threadId)
               } else if (keepComposerDraft) {
@@ -9041,7 +9045,7 @@ export function ChatContainer({
                   acknowledged = true
                   setPhase("accepted")
                   const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
-                  void appendVisibleUserMessageWithTime(display, { id, layoutV2: entry.attachmentInputs,
+                  void appendVisibleUserMessageWithTime(display, { id, controls: entry, layoutV2: entry.attachmentInputs,
                     hasChatImages: Boolean(entry.chatImages?.length), attachmentDelivery: request.attachmentDelivery })
                   if (!threadMessages.length && currentThread?.title?.startsWith("Thread ")) {
                     const title = entry.text.trim() || entry.skillName
@@ -9276,7 +9280,7 @@ export function ChatContainer({
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
       await appendVisibleUserMessageWithTime(displayContent, {
         id: queued.id,
-        layoutV2: queued.attachmentInputs,
+        controls: queued, layoutV2: queued.attachmentInputs,
         contextLabel: queued.contextLabel
       })
       if (isBtwSubmissionBlocked(threadId)) {
@@ -10385,13 +10389,16 @@ export function ChatContainer({
       // up in the current skills list — if the skill was removed since that
       // message was sent, drop the chip and surface a notice; sending the raw
       // name as text is never useful.
-      const skillParsed = parseSkillUseBlock(original)
+      const controls = displayControls(message.content)
+      const skillParsed = controls?.skill === false ? null : parseSkillUseBlock(original)
       // Bot sends keep the selected skill in their Host-verified origin instead
       // of the visible body. Ordinary chats retain their existing marker path.
       const originSkill = replySource?.skillFor?.(message.id) ?? (surface === "default" ? message.botHistoryInputOrigin?.explicitSkill : undefined)
       if (surface === "default" && message.botHistoryInputOrigin?.replyTo) setDraftBotReplyTo(null)
       const bodyAfterSkill = skillParsed ? skillParsed.rest : original
-      const browserParsed = parseBuiltinBrowserEditDraft(bodyAfterSkill)
+      const browserParsed = controls?.browser === false
+        ? { browserSelected: false, visibleText: bodyAfterSkill }
+        : parseBuiltinBrowserEditDraft(bodyAfterSkill)
       const bodyAfterBrowser = browserParsed.visibleText
       let missingSkillName: string | null = null
       // Only touch selectedSkill when the edited message itself carried a skill

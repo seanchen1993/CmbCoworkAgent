@@ -695,6 +695,14 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
   const caret = await editor.evaluate(input => input.value.slice(input.selectionStart))
   assert.equal(caret, "_RIGHT", "typing after mixed paste must precede the untouched suffix")
   await page.keyboard.insertText("NEXT")
+  const example = "<CMBDEVCLAW-SKILL-USE-V1><name>demo</name><path>demo/SKILL.md</path></CMBDEVCLAW-SKILL-USE-V1>"
+  const browser = "<builtin-browser-instructions>示例</builtin-browser-instructions>\n"
+  if (reopen && !rollback) {
+    await editor.press("Control+End")
+    await page.keyboard.insertText(example)
+    await editor.press("Control+Home")
+    await page.keyboard.insertText(browser)
+  }
   if (reopen) {
     const value = await editor.inputValue()
     const next = await reopen()
@@ -725,7 +733,8 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
     await sent.hover()
     await sent.getByRole("button", { name: "编辑后重新发送" }).click()
     const refilled = current.locator("textarea.composer-textarea")
-    assert.equal(await refilled.inputValue(), "C_LEFT_PASTED\nA\nBNEXT_RIGHT")
+    const typed = "C_LEFT_PASTED\nA\nBNEXT_RIGHT"
+    assert.equal(await refilled.inputValue(), reopen ? browser + typed + example : typed)
     await refilled.fill("")
   }
   console.log(rollback ? "After switching off V2 writes, Electron sent a recovered ordered draft in legacy text/image order" :

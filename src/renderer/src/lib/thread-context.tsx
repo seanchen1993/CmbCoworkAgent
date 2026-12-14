@@ -7038,7 +7038,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                   typeof visibleUserMessage === "string" &&
                   visibleUserMessage.length > 0
                     ? checkpointDisplayContent(visibleUserMessage, additionalKwargs?.cmb_attachment_layout_version,
-                        additionalKwargs?.cmb_attachment_label_ranges)
+                        additionalKwargs?.cmb_attachment_label_ranges, additionalKwargs?.cmb_attachment_controls)
                     : checkpointContent
                 let content: Message["content"] = ""
                 if (typeof rawContent === "string") content = rawContent

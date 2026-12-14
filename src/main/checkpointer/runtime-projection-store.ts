@@ -1938,7 +1938,7 @@ function buildDurableLegacyCheckpointMessages(
     if (isInternalNotificationMessage(message)) continue
     const effectiveContent =
       role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0
-        ? checkpointDisplayContent(visibleUserMessage, additionalKwargs.cmb_attachment_layout_version, additionalKwargs.cmb_attachment_label_ranges)
+        ? checkpointDisplayContent(visibleUserMessage, additionalKwargs.cmb_attachment_layout_version, additionalKwargs.cmb_attachment_label_ranges, additionalKwargs.cmb_attachment_controls)
         : rawContent
     const content =
       typeof effectiveContent === "string" || Array.isArray(effectiveContent)

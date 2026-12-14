@@ -50,7 +50,7 @@ import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
 import { BotMockChannelStore } from "./mock-channel-store"
 import { assertBotMockText, parseBotChannelSource } from "./mock-channel-validation"
-import { cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
+import { attachmentDisplayBlock, cleanUserAttachmentContentForDisplay, type DisplayControls } from "../../shared/user-attachment-display"
 import { createHash, randomUUID } from "node:crypto"
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -464,7 +464,7 @@ export class BotStore {
       messageIds: string[],
       layoutOnly?: true
     ) => Map<string, string>,
-    private readonly readReply?: (threadId: string, messageId: string, desktopWork?: true | "legacy") => BotMessageReply | null,
+    private readonly readReply?: (threadId: string, messageId: string, desktopWork?: true | "legacy") => (BotMessageReply & { controls?: DisplayControls }) | null,
     private readonly readQuestionResult?: (
       request: UserInputRequest,
       messageId: string
@@ -3498,7 +3498,7 @@ export class BotStore {
     const source = desktopWork ? this.readReply?.(threadId, messageId, legacyDesktopQuote ? "legacy" : true) :
       this.readReply?.(threadId, messageId)
     if (!source) throw new BotError("NOT_FOUND", "原消息已不可用，无法引用")
-    const { attachmentLayoutVersion, ...sourceReply } = source
+    const { attachmentLayoutVersion, controls, ...sourceReply } = source
     let text = sourceReply.text
     let literal = attachmentLayoutVersion === 2
     if (source.role === "user") {
@@ -3513,7 +3513,8 @@ export class BotStore {
       ...(literal ? { attachmentLayoutVersion: 2 as const } : {}),
       text: projectVisibleChatSearchContent(
         source.role,
-        source.role === "user" && !literal ? cleanUserAttachmentContentForDisplay(text) : text
+        source.role !== "user" ? text : literal ? [attachmentDisplayBlock(text, undefined, controls)] :
+          cleanUserAttachmentContentForDisplay(text)
       ).slice(0, 8_000)
     }
     if (!isBotMessageReply(reply) || reply.id !== messageId)

@@ -43,7 +43,7 @@ import { parseBotAttachmentPreflight } from "../../shared/bots/validation"
 import { getThreadCore, getThreadMessagesByIds } from "../db"
 import { botHistoryInputProjection } from "../bots/history-input-projection"
 import { matchesThreadIncarnation } from "../services/thread-incarnation"
-import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
+import { attachmentDisplayText, admittedTranscriptContent, cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
 import { projectVisibleChatSearchContent } from "../../shared/chat-search-visible-content"
 import type { ThreadDeletionService } from "./threads"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
@@ -290,7 +290,7 @@ export function registerBotHandlers(
     if (content === undefined) return reply
     const text = content === null ? "" :
       projectVisibleChatSearchContent("user", attachmentDisplayText(message.content) === undefined
-        ? cleanUserAttachmentContentForDisplay(content) : content).slice(0, 8_000)
+        ? cleanUserAttachmentContentForDisplay(content) : admittedTranscriptContent(message.content, content)).slice(0, 8_000)
     const projected = { id: reply.id, ordinal: reply.ordinal, role: reply.role, text,
       ...(attachmentDisplayText(message.content) !== undefined ? { attachmentLayoutVersion: 2 as const } : {}) }
     if (!isBotMessageReply(projected))

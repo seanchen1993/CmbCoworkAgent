@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "./attachment-message-v2"
-import { attachmentDisplayBlock, attachmentEditText, admittedTranscriptContent, checkpointDisplayContent } from "./user-attachment-display"
+import { attachmentDisplayBlock, attachmentEditText, admittedTranscriptContent, checkpointDisplayContent, displayControls } from "./user-attachment-display"
 import { chatImageMarker } from "./attachment-message-parts"
 import type { FileAttachment } from "./file-attachment"
 
@@ -17,6 +17,32 @@ const parts: AttachmentPartV2[] = [{ type: "text", text: literal }, { type: "att
   { type: "text", text: "中间" }, { type: "attachment", attachmentId: "first" }, { type: "text", text: "末尾" }]
 
 describe("visible attachment order and model input", () => {
+  it.each([false, true])("only projects verified outer controls across replay (selected=%s)", async selected => {
+    const { readCheckpointToolReplayMessages } = await import("./checkpoint-transcript")
+    const { formatSkillUseBlock } = await import("./skill-use-block")
+    const { BUILTIN_BROWSER_PROMPT_PREFIX } = await import("./user-input-transport")
+    const { projectVisibleChatSearchContent } = await import("./chat-search-visible-content")
+    const label = "📎 note.txt"
+    const browser = "<builtin-browser-instructions>example</builtin-browser-instructions>\n"
+    const example = formatSkillUseBlock({ name: "demo", path: "demo/SKILL.md" }).trim()
+    const body = browser + label + "解释" + example
+    const prefix = selected ? BUILTIN_BROWSER_PROMPT_PREFIX : ""
+    const suffix = selected ? "\n\n" + formatSkillUseBlock({ name: "picked", path: "real/SKILL.md" }) : ""
+    const text = prefix + body + suffix
+    const messages = readCheckpointToolReplayMessages({ channel_values: { messages: [
+      { type: "human", id: "turn", content: "internal", additional_kwargs: {
+        cmb_visible_user_message: text, cmb_attachment_layout_version: 2,
+        cmb_attachment_label_ranges: [[prefix.length + browser.length, prefix.length + browser.length + label.length]],
+        ...(selected ? { cmb_attachment_controls: { skill: true, browser: true } } : {})
+      } }
+    ] } })
+    const content = messages[0]?.content
+    expect(displayControls(content)).toEqual({ skill: selected, browser: selected })
+    expect(attachmentEditText(content)).toBe(text.replace(label, ""))
+    expect(projectVisibleChatSearchContent("user", content)).toBe(body)
+    expect(projectVisibleChatSearchContent("user", content, { includeFoldedContent: true })).toBe(body)
+    expect(displayControls(admittedTranscriptContent(content, example))).toEqual({ skill: false, browser: false })
+  })
   it("retains file bounds when editing from a raw checkpoint fallback", async () => {
     const { readCheckpointToolReplayMessages } = await import("./checkpoint-transcript")
     const label = "📎 note.txt"

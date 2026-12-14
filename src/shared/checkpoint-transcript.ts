@@ -707,7 +707,7 @@ export function readCheckpointToolReplayMessages(checkpoint: unknown): Checkpoin
       content: role === "user"
         ? metadata?.cmb_visible_user_message && typeof metadata.cmb_visible_user_message === "string"
           ? checkpointDisplayContent(metadata.cmb_visible_user_message, metadata.cmb_attachment_layout_version,
-              metadata.cmb_attachment_label_ranges)
+              metadata.cmb_attachment_label_ranges, metadata.cmb_attachment_controls)
           : getMessageContent(message)
         : getMessageContent(message),
       reasoning: role === "assistant" ? extractVisibleReasoning(message) || undefined : undefined,
@@ -988,7 +988,7 @@ export function deriveCheckpointTranscriptIndex(checkpoint: unknown): Checkpoint
     const effectiveContent =
       role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0
         ? checkpointDisplayContent(visibleUserMessage, additionalKwargs?.cmb_attachment_layout_version,
-            additionalKwargs?.cmb_attachment_label_ranges)
+            additionalKwargs?.cmb_attachment_label_ranges, additionalKwargs?.cmb_attachment_controls)
         : checkpointContent
 
     if (isVisibleTranscriptMessage(role, effectiveContent)) {

@@ -1,3 +1,4 @@
+import { displayControls } from "./user-attachment-display"
 import { buildStreamingMarkdownPreview } from "./streaming-markdown-preview"
 import { systemNoticeBlockText } from "./goal-notice-presentation"
 import { getCollapsedToolCallSummary } from "./tool-call-summary"
@@ -108,8 +109,10 @@ export function createChatSearchPlan(
   }
   for (const middle of middles) append(middle.text, middle.blockIndex, middle.start, middle.end)
   segments.sort((a, b) => a.blockIndex - b.blockIndex || a.start - b.start)
+  const controls = role === "user" ? displayControls(content) : undefined
   return {
     role,
+    ...(controls ? { attachmentControls: controls } : {}),
     ...(role === "user" && options.sideConversation ? { sideUserContent: typeof content === "string" ? "text" as const : "blocks" as const } : {}),
     segments,
     truncated: truncated || legacyProjectionTruncated,

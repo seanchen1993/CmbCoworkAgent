@@ -26,6 +26,7 @@ import type { BotDefinition, BotMessageMention } from "../../../../shared/bots/c
 import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { groupMentionQuery, type BotGroupMention } from "@/lib/bot-group-mentions"
 import {
+  appendAtBotCards,
   botEditorParts,
   BOT_EDITOR_TEXT_LIMIT,
   GroupMentionNode,
@@ -398,6 +399,11 @@ function BotMentionInput<M extends Mention>({
           if (node.type.name === "botAttachment") missing.delete(String(node.attrs.attachmentId))
         })
         if (!missing.size) return
+        const append = !range && appendAtBotCards(editor.state, [...missing])
+        if (append) {
+          editor.view.dispatch(append)
+          return
+        }
         const atoms = [...missing].map(attachmentId => ({
           type: "botAttachment", attrs: { attachmentId, label: "附件" }
         }))

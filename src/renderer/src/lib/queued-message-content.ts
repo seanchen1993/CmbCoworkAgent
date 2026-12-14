@@ -123,7 +123,8 @@ export function getQueuedPreview(message: QueuedMessage, sideConversation = fals
   const content = getQueuedDisplayContent(references?.quotes.length
     ? { ...message, text: references.body, builtinBrowser: false }
     : message)
-  const display = (parseSkillUseBlock(content)?.rest ?? content).replace(/\s+/g, " ").trim()
+  const display = (message.skillBlock && message.contextLabel !== "requirement-workbench"
+    ? parseSkillUseBlock(content)?.rest ?? content : content).replace(/\s+/g, " ").trim()
   return display || (references?.quotes.length ? `${references.quotes.length} 条注释` : "待执行消息")
 }
 

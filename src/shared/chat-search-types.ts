@@ -13,6 +13,7 @@ export interface ChatSearchPlan {
   sideUserContent?: "text" | "blocks"
   stripThink?: boolean
   cleanAttachments?: boolean
+  attachmentControls?: import("./user-attachment-display").DisplayControls
   segments: ChatSearchSourceSegment[]
   truncated: boolean
 }

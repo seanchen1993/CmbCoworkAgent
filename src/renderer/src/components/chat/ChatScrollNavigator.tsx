@@ -2,6 +2,7 @@ import { parseSkillUseBlock } from "@/features/slash-commands/skill-marker"
 import { stripBuiltinBrowserPrompt } from "@/features/builtin-browser/chat-integration"
 import {
   attachmentDisplayText,
+  displayControls,
   maskFramedAttachmentBodies
 } from "../../../../shared/user-attachment-display"
 import { readBtwReferences } from "../../../../shared/btw-references"
@@ -310,17 +311,20 @@ function getMessageText(content: Message["content"]): string {
 function getQuestionPreview(content: Message["content"], sideComposer: boolean): string {
   const displayText = attachmentDisplayText(content)
   const legacyAttachments = displayText === undefined
+  const controls = displayControls(content)
   let body = displayText ?? maskFramedAttachmentBodies(getMessageText(content))
+  if (controls?.skill) body = parseSkillUseBlock(body)?.rest ?? body
+  if (controls?.browser) body = stripBuiltinBrowserPrompt(body)
   if (sideComposer && (!legacyAttachments || typeof content === "string")) {
-    const visible = stripBuiltinBrowserPrompt(parseSkillUseBlock(body)?.rest ?? body)
+    const visible = legacyAttachments ? stripBuiltinBrowserPrompt(parseSkillUseBlock(body)?.rest ?? body) : body
     const parsed = readBtwReferences(visible, { legacyAttachments })
     body = parsed.body.trim() || (parsed.quotes.length ? `${parsed.quotes.length} 条注释` : visible)
   }
   if (legacyAttachments) {
     body = body.replace(/<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g, "📎 $1")
+    body = body.replace(/<CMBDEVCLAW-SKILL-USE-V1>[\s\S]*?<\/CMBDEVCLAW-SKILL-USE-V1>/g, "")
   }
   const text = body
-    .replace(/<CMBDEVCLAW-SKILL-USE-V1>[\s\S]*?<\/CMBDEVCLAW-SKILL-USE-V1>/g, "")
     .replace(/\s+/g, " ")
     .trim()
 

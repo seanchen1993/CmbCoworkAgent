@@ -40,6 +40,13 @@ export function migrateInlineDisplay(text: string, inline: InlineDraft) {
 
 export function replaceInline(parts: readonly InlinePart[], start: number, end: number,
   insert: readonly InlinePart[], cut = false): InlineDraft {
+  // Mixed paste replaces text first. At the resulting caret, new files follow
+  // any cards already on the right edge, just as in the Bot editor.
+  if (start < end && insert.length > 1 && insert[0].type !== "attachment" &&
+      insert.slice(1).every(part => part.type === "attachment")) {
+    const text = replaceInline(parts, start, end, [insert[0]], cut)
+    return replaceInline(text.parts, text.start, text.end, insert.slice(1))
+  }
   const before: InlinePart[] = [], after: InlinePart[] = []
   for (const row of inlineRanges(parts)) {
     if (row.end <= start) before.push(row.part)

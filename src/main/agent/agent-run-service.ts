@@ -243,6 +243,7 @@ export interface AgentRunExecutionContext {
   /** Visible order resolved from the Bot host’s authorized originals for this turn. */
   botAttachmentPresentation?: string
   botAttachmentLabelRanges?: number[][]
+  botAttachmentBrowser?: boolean
   botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onBotAttachmentDeliveryConfirmed?: () => void
   onBotAttachmentDeliveryAttempt?: () => void
