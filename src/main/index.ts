@@ -148,7 +148,8 @@ const EVENT_CATEGORIES = new Set<EventCategory>([
   "memory",
   "hook",
   "im",
-  "workspace"
+  "workspace",
+  "product"
 ])
 
 function isTrackEventPayload(payload: unknown): payload is {

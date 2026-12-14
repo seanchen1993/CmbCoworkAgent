@@ -1,4 +1,5 @@
 import { createHarnessFeatureThread } from "@/lib/harness-feature-thread"
+import { PRODUCT_EVENTS } from "../../../../shared/product-mode-operations"
 import { getHarnessRunNextAction } from "@/lib/harness-run-next-action"
 import {
   clearRequirementDevelopmentIntent,
@@ -79,6 +80,19 @@ export async function completeRequirementDevelopment(input: {
       functionCount: intent.functionCount,
       hasPrototype: intent.hasPrototype
     })
+    if (intent.requirementId.startsWith("space:")) {
+      void window.electron.ipcRenderer.invoke("track-event", {
+        eventName: PRODUCT_EVENTS.developmentLinked,
+        eventCategory: "product",
+        properties: {
+          schemaVersion: 1,
+          requirementId: intent.requirementId,
+          requirementOrigin: "space",
+          entrySurface: "requirement_space",
+          developmentThreadId: thread.thread_id
+        }
+      })
+    }
   }
 
   clearRequirementDevelopmentIntent()
