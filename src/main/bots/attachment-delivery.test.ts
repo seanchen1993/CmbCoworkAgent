@@ -77,12 +77,14 @@ describe("frozen Bot attachment delivery", () => {
     }
   )
 
-  it("admits a private visual report when the question ends in a literal skill example", async () => {
+  it.each([1, 2])("admits a private visual report with %i trailing literal skill examples", async count => {
     const { db, store, a } = fixture()
     try {
       const { formatSkillUseBlock, parseSkillUseBlock } = await import("../../shared/skill-use-block")
-      const { compileBotParts, botV2InputIds } = await import("./input-images")
-      const userText = "解释这个示例\n" + formatSkillUseBlock({ name: "demo", path: "demo/SKILL.md" }).trim()
+      const { compileBotParts, botV2InputIds, literalBotSkillMarker } = await import("./input-images")
+      const examples = ["demo", "other"].slice(0, count).map(name =>
+        formatSkillUseBlock({ name, path: name + "/SKILL.md" }).trim())
+      const userText = "解释示例\n" + examples.join("\n")
       const id = store.retainInputFile(a.id, report,
         join(tmpdir(), ".bot-deliveries", "c".repeat(64), "report.docx")).botInputId!
       const recipients = store.preflightAttachments({ botId: a.id, userText, inputIds: [id] })
@@ -100,10 +102,12 @@ describe("frozen Bot attachment delivery", () => {
       expect(compiled.displayMessage).toContain(userText)
       expect(parseSkillUseBlock(compiled.message)).toBeNull()
       expect(compiled.message).toContain("&lt;CMBDEVCLAW-SKILL-USE-V1>")
-      expect(botV2InputIds(task, files, compiled.message)).toEqual([id])
+      const runtimeBody = literalBotSkillMarker(compiled.message)
+      expect(runtimeBody).toBe(compiled.message)
+      expect(botV2InputIds(task, files, runtimeBody)).toEqual([id])
       expect(botV2InputIds(task, files, compiled.message.replace("&lt;", "<"))).toEqual([])
       store.transition(task.id, "running")
-      store.recordPreparedInput(task.id, compiled.message)
+      store.recordPreparedInput(task.id, runtimeBody)
       expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [id] })
     } finally { db.close() }
   })

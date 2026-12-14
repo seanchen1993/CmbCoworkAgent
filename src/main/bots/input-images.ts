@@ -19,10 +19,10 @@ import { inputFileSnapshot, retainedInputFileIds } from "./input-files"
 import { parseSkillUseBlock, SKILL_USE_TAG_NAME } from "../../shared/skill-use-block"
 
 export function literalBotSkillMarker(text: string): string {
-  const parsed = parseSkillUseBlock(text)
-  if (!parsed) return text
-  const start = text.lastIndexOf(`<${SKILL_USE_TAG_NAME}>`)
-  return text.slice(0, start) + "&lt;" + text.slice(start + 1)
+  if (!parseSkillUseBlock(text)) return text
+  // An earlier opener could otherwise pair with the trailing closing tag on
+  // the second pass through the runtime and change the body bound to the files.
+  return text.replaceAll(`<${SKILL_USE_TAG_NAME}>`, `&lt;${SKILL_USE_TAG_NAME}>`)
 }
 
 export function botStageKey(task: BotTask, file: BotInputFile) {
