@@ -8347,7 +8347,7 @@ export function ChatContainer({
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
         const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
-          controls: composedDraft, layoutV2: composedDraft.attachmentInputs,
+          controls: composedDraft.attachmentInputs?.partsV2 ? composedDraft : undefined, layoutV2: composedDraft.attachmentInputs,
           contextLabel:
             surface === "requirement-session" && isFirstMessage
               ? "requirement-workbench"
@@ -8418,7 +8418,7 @@ export function ChatContainer({
               if (sideUserMessageId && !isBtwSubmissionBlocked(threadId)) {
                 sidePromptAccepted = true
                 void appendVisibleUserMessageWithTime(displayContent, { id: sideUserMessageId,
-                  controls: composedDraft, layoutV2: composedDraft.attachmentInputs })
+                  controls: composedDraft.attachmentInputs?.partsV2 ? composedDraft : undefined, layoutV2: composedDraft.attachmentInputs })
                 clearClaimedDraft()
                 liveSubmitPreparingThreads.delete(threadId)
               } else if (keepComposerDraft) {
@@ -9045,7 +9045,7 @@ export function ChatContainer({
                   acknowledged = true
                   setPhase("accepted")
                   const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
-                  void appendVisibleUserMessageWithTime(display, { id, controls: entry, layoutV2: entry.attachmentInputs,
+                  void appendVisibleUserMessageWithTime(display, { id, controls: entry.attachmentInputs?.partsV2 ? entry : undefined, layoutV2: entry.attachmentInputs,
                     hasChatImages: Boolean(entry.chatImages?.length), attachmentDelivery: request.attachmentDelivery })
                   if (!threadMessages.length && currentThread?.title?.startsWith("Thread ")) {
                     const title = entry.text.trim() || entry.skillName
@@ -9280,7 +9280,7 @@ export function ChatContainer({
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
       await appendVisibleUserMessageWithTime(displayContent, {
         id: queued.id,
-        controls: queued, layoutV2: queued.attachmentInputs,
+        controls: queued.attachmentInputs?.partsV2 ? queued : undefined, layoutV2: queued.attachmentInputs,
         contextLabel: queued.contextLabel
       })
       if (isBtwSubmissionBlocked(threadId)) {

@@ -41,6 +41,10 @@ export function getQueuedModelContent(
   const primary = `${text}${message.attachmentModelBlocks ?? ""}`.trim()
   const content = [primary, message.skillBlock].filter((part) => part && part.trim()).join("\n\n")
   if (!message.botReplyTo) return content
+  // Insert a real quote before the entire authored V2 question. Inferring
+  // browser selection from its first words would split a literal prefix.
+  if (browserTarget === "bot" && message.botAttachmentSubmission?.parts && !message.builtinBrowser)
+    return formatBotMessageReply("", message.botReplyTo) + content
   const quoted = formatBotMessageReply(content, message.botReplyTo, browserTarget)
   // The workbench browser prefix stays outermost. The quote is only model
   // context here; this path cannot issue a Bot reply receipt.

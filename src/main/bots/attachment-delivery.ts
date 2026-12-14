@@ -62,10 +62,14 @@ export async function recoverBotTextSource(file: BotInputFile) {
 
 export function assertBotParts(submission: BotAttachmentSubmission, files: readonly BotInputFile[], body: string) {
   const ids = submission.parts?.flatMap(p => p.type === "attachment" ? [p.attachmentId] : []) ?? []
-  const question = parseBotMessageReply(body)?.message ?? body
-  const plain = (question.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? question.slice(BOT_BROWSER_PROMPT_PREFIX.length) : question).trim()
+  // An authored question can itself start with a complete browser or quote
+  // example. Consume at most one outer envelope, only when the wire text needs it.
+  const expected = submission.userText || "📎 附件"
+  const matches = (text: string) => text.trim() === expected ||
+    (text.startsWith(BOT_BROWSER_PROMPT_PREFIX) && text.slice(BOT_BROWSER_PROMPT_PREFIX.length).trim() === expected)
+  const matched = matches(body) || matches(parseBotMessageReply(body)?.message ?? "")
   const excerptIds = (submission.excerpts ?? []).map(e => "excerpt-" + e.position)
-  if (plain !== (submission.userText || "📎 附件") || ids.length !== files.length + excerptIds.length ||
+  if (!matched || ids.length !== files.length + excerptIds.length ||
       excerptIds.some(id => !ids.includes(id)) ||
       new Set(ids).size !== ids.length || files.some(file => !ids.includes(file.id) || !verified(file)))
     throw new BotError("CONFLICT", "附件问题或原件已变化，请重新核对")

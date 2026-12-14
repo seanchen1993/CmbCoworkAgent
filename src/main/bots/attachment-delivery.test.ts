@@ -77,6 +77,27 @@ describe("frozen Bot attachment delivery", () => {
     }
   )
 
+  it("does not remove a browser prefix or reply example from the authored question", async () => {
+    const { BOT_BROWSER_PROMPT_PREFIX: browser } = await import("../../shared/user-input-transport")
+    const { formatBotMessageReply } = await import("../../shared/bots/message-reply")
+    const { assertBotParts } = await import("./attachment-delivery")
+    const reply = { id: "prior", ordinal: 1, role: "assistant" as const, text: "source" }
+    const { db, store, a } = fixture()
+    try {
+      const id = store.retainInputFile(a.id, report,
+        join(tmpdir(), ".bot-deliveries", "c".repeat(64), "report.docx")).botInputId!
+      const files = store.inputFiles(a.id, [id])
+      for (const userText of [browser + "ordinary", formatBotMessageReply("example", reply)]) {
+        const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: id }]
+        const submission = { userText, parts, recipients: [] }
+        for (const text of [userText, browser + userText, formatBotMessageReply(browser + userText, reply)])
+          expect(() => assertBotParts(submission, files, text)).not.toThrow()
+        expect(() => assertBotParts(submission, files, "changed")).toThrow("已变化")
+        expect(() => assertBotParts(submission, [], userText)).toThrow("已变化")
+      }
+    } finally { db.close() }
+  })
+
   it.each([1, 2])("admits a private visual report with %i trailing literal skill examples", async count => {
     const { db, store, a } = fixture()
     try {

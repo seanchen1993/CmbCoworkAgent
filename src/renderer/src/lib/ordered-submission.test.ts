@@ -112,6 +112,7 @@ describe("ordered submission", () => {
 
   it.each([
     { raw: "ask @a.txt @peer", expected: "ask  @peer" },
+    { raw: "使用 Bot 浏览器 bot_browser 工具：hi @a.txt @peer", expected: "使用 Bot 浏览器 bot_browser 工具：hi  @peer" },
     { raw: '@photo.png ask @peer @"report 1.docx" 😄 @peer @photo.png', expected: "ask @peer  😄 @peer" }
   ])("freezes the actual Bot text and selected identities for $raw", async ({ raw, expected }) => {
     const workId = raw.includes("docx") ? "work" : undefined
@@ -146,6 +147,13 @@ describe("ordered submission", () => {
     expect(send.message).toBe(expected)
     expect(send.mentions).toEqual(botMentions)
     expect(send.attachmentSubmission?.parts).toEqual(parts)
+    const botReplyTo = { id: "prior", ordinal: 1, role: "assistant" as const, text: "old" }
+    for (const builtinBrowser of [false, true]) {
+      const quoted = getQueuedBotMessageInput({ ...draft, botReplyTo, builtinBrowser })
+      expect(quoted.message.endsWith(userText)).toBe(true)
+      for (const mention of quoted.mentions ?? [])
+        expect(quoted.message.slice(mention.start, mention.end)).toBe("@peer")
+    }
   })
 
   it("trims both ends without moving interior references", () => {
