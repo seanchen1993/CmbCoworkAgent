@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path"
 import type {
   KnowledgeBaseState,
   KnowledgeBaseStateItem,
+  KnowledgeBaseType,
   KnowledgeWorkspaceRole,
   KnowledgeWorkspaceState
 } from "../../shared/knowledge-base-types"
@@ -11,6 +12,7 @@ import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 
 export interface CloudKnowledgeBase {
   idKey: string
+  knowledgeType: KnowledgeBaseType
   name: string
   description: string
   ownerId: string
@@ -88,6 +90,10 @@ export function parseCloudKnowledgeItems(value: unknown): CloudKnowledgeBase[] {
   const seen = new Set<string>()
   return value.map((raw) => {
     if (!isRecord(raw)) throw new Error("知识库配置项格式无效")
+    const { knowledgeType = 0 } = raw
+    if (knowledgeType !== 0 && knowledgeType !== 1) {
+      throw new Error("知识库 knowledgeType 必须为 0 或 1")
+    }
     if (
       typeof raw.idKey !== "string" ||
       typeof raw.name !== "string" ||
@@ -121,6 +127,7 @@ export function parseCloudKnowledgeItems(value: unknown): CloudKnowledgeBase[] {
     seen.add(idKey)
     return {
       idKey,
+      knowledgeType,
       name,
       description,
       repoUrl,

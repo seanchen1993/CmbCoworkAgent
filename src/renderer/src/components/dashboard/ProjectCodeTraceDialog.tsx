@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronRight, Info, Loader2 } from "lucide-react"
 import { DrilldownArrow } from "./DrilldownArrow"
@@ -288,10 +289,12 @@ function CodeTraceRow({
 function CodeTracePages({
   target,
   bucket,
-  upperOrgLv1
+  upperOrgLv1,
+  selectedGroups
 }: {
   target: ProjectCodeTraceTarget
   bucket: StageBucket
+  selectedGroups?: ProjectMetricGroup[]
   upperOrgLv1?: string | string[] | null
 }) {
   const [page, setPage] = useState(0)
@@ -320,6 +323,7 @@ function CodeTracePages({
             projectId: target.projectId,
             bucket,
             upperOrgLv1,
+            selectedGroups,
             cursor,
             pageSize: 20
           })
@@ -348,7 +352,7 @@ function CodeTracePages({
     return () => {
       cancelled = true
     }
-  }, [target.projectId, bucket, upperOrgLv1, page, cursor, retry])
+  }, [target.projectId, bucket, upperOrgLv1, selectedGroups, page, cursor, retry])
   const data = result?.page === page ? result.data : null
   const lines = summary
     ? bucket === "plugin_constrained"
@@ -481,9 +485,11 @@ function CodeTracePages({
 export function ProjectCodeTraceDialog({
   target,
   upperOrgLv1,
+  selectedGroups,
   onClose
 }: {
   target: ProjectCodeTraceTarget
+  selectedGroups?: ProjectMetricGroup[]
   upperOrgLv1?: string | string[] | null
   onClose: () => void
 }) {
@@ -513,10 +519,11 @@ export function ProjectCodeTraceDialog({
           ))}
         </div>
         <CodeTracePages
-          key={`${bucket}:${JSON.stringify(upperOrgLv1)}`}
+          key={`${bucket}:${JSON.stringify([upperOrgLv1, selectedGroups])}`}
           target={target}
           bucket={bucket}
           upperOrgLv1={upperOrgLv1}
+          selectedGroups={selectedGroups}
         />
       </DialogContent>
     </Dialog>

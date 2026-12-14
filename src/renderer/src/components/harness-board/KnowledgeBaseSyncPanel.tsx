@@ -1,8 +1,9 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  GitBranch,
   Info,
   Loader2,
   RefreshCw,
@@ -19,6 +20,7 @@ import { Badge, badgeVariants, type BadgeProps } from "@/components/ui/badge"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { KnowledgePreviewPanel } from "./KnowledgePreviewPanel"
 import { KnowledgeBaseDeleteDialog } from "./KnowledgeBaseDeleteDialog"
+import { KnowledgeGitDrawer } from "./KnowledgeGitDrawer"
 import { SystemConstraintsGuideButton } from "./SystemConstraintsGuideButton"
 
 function knowledgeStatus(
@@ -45,6 +47,8 @@ function knowledgeStatus(
 
 export function KnowledgeBaseSyncPanel({
   result,
+  archivedKnowledgeBaseId,
+  onArchiveNavigationHandled,
   loading,
   syncingIds,
   expandedIds,
@@ -60,6 +64,8 @@ export function KnowledgeBaseSyncPanel({
   onOpenPath
 }: {
   result: KnowledgeBaseListResult | null
+  archivedKnowledgeBaseId: string | null
+  onArchiveNavigationHandled: () => void
   loading: boolean
   syncingIds: Set<string>
   expandedIds: Set<string>
@@ -77,6 +83,26 @@ export function KnowledgeBaseSyncPanel({
   const items = result?.knowledgeBases ?? []
   const [pendingDelete, setPendingDelete] = useState<KnowledgeBaseListItem | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [gitTargetId, setGitTargetId] = useState<string | null>(null)
+  const gitItem = items.find(
+    (item) =>
+      item.idKey === (archivedKnowledgeBaseId ?? gitTargetId) && item.visibility === "visible"
+  )
+  const gitWorkspace = gitItem?.workspaces.find((workspace) => workspace.role === "write")
+  const gitWorkspaceAvailable = gitWorkspace?.localValid === true
+
+  useEffect(() => {
+    if (!archivedKnowledgeBaseId) return
+    if (gitWorkspaceAvailable) {
+      setGitTargetId(archivedKnowledgeBaseId)
+      toast.success("产物归档成功，请检查变更，关联任务卡片后提交并推送到码云")
+    } else {
+      setGitTargetId(null)
+      toast.warning("产物已归档，目标知识库工作区暂不可用，无法打开变更面板")
+    }
+    onArchiveNavigationHandled()
+  }, [archivedKnowledgeBaseId, gitWorkspaceAvailable, onArchiveNavigationHandled])
+
   const operationBusy =
     loading ||
     deleting ||
@@ -151,6 +177,7 @@ export function KnowledgeBaseSyncPanel({
               syncingIds.has(item.idKey) || result?.syncingIds.includes(item.idKey) === true
             const expanded = expandedIds.has(item.idKey)
             const historical = item.visibility !== "visible"
+            const writeWorkspace = item.workspaces.find((workspace) => workspace.role === "write")
             const status = knowledgeStatus(item, syncing)
             const owner = [item.ownerName, item.ownerId].filter((value) => value.trim()).join("/")
             const commonError =
@@ -185,6 +212,12 @@ export function KnowledgeBaseSyncPanel({
                         title={item.gitRef}
                       >
                         <span className="truncate">{item.gitRef}</span>
+                      </Badge>
+                      <Badge
+                        variant="outline"
+                        className="shrink-0 font-normal normal-case tracking-normal text-muted-foreground"
+                      >
+                        {item.knowledgeType === 1 ? "产物归档知识库" : "代码知识库"}
                       </Badge>
                       <Badge
                         variant={status.variant}
@@ -270,6 +303,15 @@ export function KnowledgeBaseSyncPanel({
                       )}
                     </Button>
                     <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={historical || operationBusy || !writeWorkspace?.localValid}
+                      onClick={() => setGitTargetId(item.idKey)}
+                    >
+                      <GitBranch className="size-3.5" />
+                      查看变更
+                    </Button>
+                    <Button
                       size="sm"
                       disabled={historical || operationBusy}
                       onClick={() => onSync(item.idKey)}
@@ -320,6 +362,14 @@ export function KnowledgeBaseSyncPanel({
         blocked={deleteBlocked}
         onClose={() => setPendingDelete(null)}
         onConfirm={() => void confirmDelete()}
+      />
+      <KnowledgeGitDrawer
+        target={
+          gitItem && gitWorkspace?.localValid
+            ? { id: gitItem.idKey, name: gitItem.name, workspacePath: gitWorkspace.localPath }
+            : null
+        }
+        onClose={() => setGitTargetId(null)}
       />
     </section>
   )

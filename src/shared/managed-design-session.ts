@@ -23,6 +23,7 @@ import type {
 import type { DesignTweakValue } from "./design-protocol"
 import type { DesignEditCommand, DesignEditableDocument } from "./design-edit"
 import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
+import type { ModelRetryInfo } from "./model-retry-settings"
 
 export type { TabState, Message, SessionMeta }
 export type DesignRunKind = "questions" | "agent" | "image" | "patch"
@@ -92,6 +93,9 @@ export interface DesignRunEvent {
   maxRetries?: number
   reason?: string
   delayMs?: number
+  phase?: ModelRetryInfo["phase"]
+  retryAt?: number
+  deadlineAt?: number
   artifactPath?: string
   metadata?: DesignArtifactMetadata
   patchStatus?: DesignPatchStatus
@@ -428,7 +432,10 @@ export function asDesignModelRetryState(event: unknown): DesignModelRetryState |
     attempt: raw.attempt,
     maxRetries: raw.maxRetries,
     reason: typeof raw.reason === "string" ? raw.reason : "模型暂时不可用",
-    delayMs: typeof raw.delayMs === "number" ? raw.delayMs : 0
+    delayMs: typeof raw.delayMs === "number" ? raw.delayMs : 0,
+    ...(raw.phase === "waiting" || raw.phase === "requesting" ? { phase: raw.phase } : {}),
+    ...(typeof raw.retryAt === "number" && { retryAt: raw.retryAt }),
+    ...(typeof raw.deadlineAt === "number" && { deadlineAt: raw.deadlineAt })
   }
 }
 

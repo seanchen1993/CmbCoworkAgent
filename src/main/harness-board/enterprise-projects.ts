@@ -40,6 +40,7 @@ import {
 
 const ENTERPRISE_PROJECT_SEARCH_PAGE_SIZE = 15
 const DEPLOY_UNIT_SEARCH_PAGE_SIZE = 20
+const DEPLOY_UNIT_SEARCH_TIMEOUT_MS = 30_000
 const DEPLOY_UNIT_FALLBACK_ORG_ID = "991175"
 const ENTERPRISE_PROJECT_SEARCH_TIMEOUT_MS = 10000
 const ENTERPRISE_PROJECT_SUCCESS_CODE = "SUC0000"
@@ -793,7 +794,7 @@ export async function searchDeployUnits(
   }
 
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), ENTERPRISE_PROJECT_SEARCH_TIMEOUT_MS)
+  const timeout = setTimeout(() => controller.abort(), DEPLOY_UNIT_SEARCH_TIMEOUT_MS)
   const requestPayload = {
     deployUnit,
     orgId,

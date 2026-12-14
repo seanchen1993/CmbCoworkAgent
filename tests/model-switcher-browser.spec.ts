@@ -330,9 +330,28 @@ async function main(): Promise<void> {
     assert.equal(await productionContext.isEnabled(), true)
     assert.equal(await page.getByText(/非服务时段/).count(), 0)
     assert.equal(await page.getByRole("button", { name: /测试连接/ }).isEnabled(), true)
+    const sampling = page.locator("details").filter({ hasText: "高级配置（采样参数）" })
+    const topP = sampling.getByRole("spinbutton", { name: "top_p" })
+    assert.equal(await topP.isVisible(), false)
+    await sampling.locator("summary").click()
+    assert.equal(await topP.inputValue(), "")
+    await topP.fill("0.8")
+    await page.getByRole("button", { name: /测试连接/ }).click()
+    await page.waitForFunction(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readSampling().testedSampling.topP === 0.8
+    )
+    await topP.fill("")
+    await sampling.getByRole("spinbutton", { name: "top_k" }).fill("0")
     await productionContext.fill("240000")
     await page.getByRole("button", { name: "保存", exact: true }).click()
     await settle()
+    const saved = await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readSampling().savedSampling
+    )
+    assert.equal(saved.topP, undefined)
+    assert.equal(saved.temperature, undefined)
+    assert.equal(saved.topK, 0)
+
 
     await page.evaluate(() => {
       const fixture = (window as unknown as FixtureWindow).modelSwitcherFixture

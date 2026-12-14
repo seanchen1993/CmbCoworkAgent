@@ -1,3 +1,4 @@
+import { backgroundGitExecutable, findBackgroundGitExecutable } from "../services/background-git"
 import { spawn } from "node:child_process"
 import { lstat, open, readdir, realpath } from "node:fs/promises"
 import { constants, type Stats } from "node:fs"
@@ -127,7 +128,7 @@ function checkBudget(deadline: number): void {
 }
 
 /** No shell expansion, repository redirection, prompts or optional Git locks. */
-function git(
+async function git(
   root: string,
   args: string[],
   deadline: number,
@@ -135,9 +136,10 @@ function git(
   input?: string,
   maxBytes = 8 * 1024 * 1024
 ): Promise<Buffer> {
+  const executable = await backgroundGitExecutable()
   checkBudget(deadline)
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["-C", root, ...args], {
+    const child = spawn(executable, ["-C", root, ...args], {
       env: {
         ...withoutGitRepositoryOverrides(process.env),
         GIT_OPTIONAL_LOCKS: "0",
@@ -688,6 +690,10 @@ export async function beginShellFileCapture(options: {
     )
     if (!profile.canWrite) {
       if (profile.background) console.info("[ShellFileEffects] skipped: shell background command")
+      release()
+      return null
+    }
+    if (!(await bounded(findBackgroundGitExecutable(), Math.max(1, deadline - Date.now())))) {
       release()
       return null
     }

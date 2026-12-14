@@ -79,6 +79,12 @@ afterEach(async () => {
   rmSync(tracesDir, { recursive: true, force: true })
 })
 
+function snapshotWriteContext(threadId: string): AdoptionContext | undefined {
+  const context = contexts.get(threadId)
+  // Deployment lookup runs asynchronously. Capture only the data available at this write.
+  return context && structuredClone({ ...context, harnessDeployUnitSnapshot: undefined })
+}
+
 async function runChild(options: {
   withTrace: boolean
   readOwnSkill?: boolean
@@ -102,13 +108,13 @@ async function runChild(options: {
     defaultModelId: "test",
     traceContext: parent?.getTraceContext(),
     cleanupThread: async () => undefined,
-    isRetryableApiError: () => false,
+    isResumableStreamFailure: () => false,
     createRuntime: async ({ threadId }) => ({
       stream: async () =>
         (async function* () {
           options.beforeFirstWrite?.()
           // The first tool can write before the stream observes any Skill read.
-          firstWriteContext = structuredClone(contexts.get(threadId))
+          firstWriteContext = snapshotWriteContext(threadId)
           const messages: AIMessage[] = []
           if (options.readOwnSkill) {
             messages.push(
@@ -130,7 +136,7 @@ async function runChild(options: {
               }
             ]
           }
-          laterWriteContext = structuredClone(contexts.get(threadId))
+          laterWriteContext = snapshotWriteContext(threadId)
           messages.push(new AIMessage({ id: "done", content: "done" }))
           yield ["values", { messages }]
         })()

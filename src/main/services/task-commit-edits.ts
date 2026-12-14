@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile, lstat, realpath } from "node:fs/promises"
 import path from "node:path"
 import { promisify } from "node:util"
+import { findBackgroundGitExecutable } from "./background-git"
 import { getDb } from "../db"
 import { withoutGitRepositoryOverrides } from "./git-environment"
 
@@ -59,6 +60,8 @@ export async function verifyTaskCommitEdits(
   verifiedPreimages = new Map<string, string | null>(),
   candidate?: { sha: string; parent: string }
 ) {
+  const executable = await findBackgroundGitExecutable()
+  if (!executable) return false
   const env = withoutGitRepositoryOverrides(process.env, "workspace")
   const options = {
     windowsHide: true,
@@ -68,7 +71,7 @@ export async function verifyTaskCommitEdits(
     encoding: "buffer" as const
   }
   const git = (...args: string[]) =>
-    exec("git", ["--literal-pathspecs", "-C", root, ...args], options)
+    exec(executable, ["--literal-pathspecs", "-C", root, ...args], options)
   const entries = new Map<string, string>()
   const filtered: {
     file: string
@@ -161,7 +164,7 @@ export async function verifyTaskCommitEdits(
     }
     const batch = filtered.slice(start, end)
     try {
-      const process = exec("git", ["-C", root, "cat-file", "--batch", "--filters"], {
+      const process = exec(executable, ["-C", root, "cat-file", "--batch", "--filters"], {
         ...options,
         maxBuffer: bytes + 1024
       })
