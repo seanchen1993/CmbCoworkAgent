@@ -3207,7 +3207,11 @@ export function ChatContainer({
           const currentDraft = threadContext.getThreadState(threadId)
           if (currentDraft.draftAttachments !== originalAttachments ||
             currentDraft.draftMentionedWorkspaceFiles !== existingMentions) return
-          next = currentDraft.draftAttachments.map(file => file === replacement ? selected : file)
+          // Keep the card's position, but use only the new picker result for file access.
+          const picked = replacement.attachmentId
+            ? { ...selected, attachmentId: replacement.attachmentId }
+            : selected
+          next = currentDraft.draftAttachments.map(file => file === replacement ? picked : file)
         } else next = [...attachmentsRef.current, ...files]
         const budgetError = attachmentSourceBudgetError(next)
         if (budgetError) throw new Error(budgetError)

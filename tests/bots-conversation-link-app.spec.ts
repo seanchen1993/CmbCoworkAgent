@@ -491,8 +491,24 @@ async function main() {
       await assertManagedGoalReadOnly()
       await takeControl()
       await assertLinkedDraft()
-      const fromBot = process.argv.includes("--detach-file")
-      if (fromBot) {
+      const reselect = process.argv.includes("--reselect-file")
+      const fromBot = reselect || process.argv.includes("--detach-file")
+      if (reselect) {
+        await editor().press("Control+End")
+        await page.keyboard.insertText("LINK_UNLINKED")
+        await app.evaluate(({ dialog }, selected) => {
+          const original = dialog.showOpenDialog
+          dialog.showOpenDialog = async () => {
+            dialog.showOpenDialog = original
+            return { canceled: false, filePaths: [selected] }
+          }
+        }, join(originalWorkspace, "existing.md"))
+        const choose = chat().getByRole("button", { name: "重新选择原文件 existing.md" })
+        await choose.click()
+        await choose.waitFor({ state: "hidden" })
+        assert.equal(await editor().textContent(), "LINK_RETAINED_DRAFT LINK_UNLINKED")
+        assert.equal(await editor().locator("[data-bot-attachment]").count(), 1)
+      } else if (fromBot) {
         await fileChip.click()
         await fileChip.waitFor({ state: "hidden" })
         await addExistingFile("LINK_UNLINKED")
@@ -502,12 +518,15 @@ async function main() {
       await page.getByRole("button", { name: "确认解除", exact: true }).click()
       await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
       await fileChip.waitFor()
-      assert.equal(await editor().inputValue(), fromBot ? "LINK_UNLINKED " : "LINK_RETAINED_DRAFT ")
+      assert.equal(await editor().inputValue(), reselect ? "LINK_RETAINED_DRAFT LINK_UNLINKED" :
+        fromBot ? "LINK_UNLINKED " : "LINK_RETAINED_DRAFT ")
       assert.ok(!calls.some(call => call.user.includes("LINK_RETAINED_DRAFT") || call.user.includes("LINK_UNLINKED")))
       if (fromBot) {
         await send()
         await page.getByText(/LINK_UNLINKED_REPLY/).last().waitFor({ timeout: 45_000 })
-        const posted = calls.find(call => call.user.startsWith("LINK_UNLINKED"))?.user ?? ""
+        const prefix = reselect ? "LINK_RETAINED_DRAFT" : "LINK_UNLINKED"
+        const posted = calls.find(call => call.user.startsWith(prefix))?.user ?? ""
+        if (reselect) assert.match(posted, /LINK_RETAINED_DRAFT[\s\S]*Original workspace content\.[\s\S]*LINK_UNLINKED/)
         assert.match(posted, /existing\.md[\s\S]*Original workspace content\./)
         assert.doesNotMatch(posted, /input_id=|Unrelated workspace content\.|<attachment\b|Original file retained|\.bot-deliveries/)
         assert.ok(!posted.includes(originalWorkspace))

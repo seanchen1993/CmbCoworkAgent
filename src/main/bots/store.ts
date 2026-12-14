@@ -4269,7 +4269,9 @@ export class BotStore {
       if (task.state !== "queued") this.supersedeUnpublishedWorkResults(task, body)
       // A rewritten creation request invalidates the original goal and its derived title.
       // Resolving its own picker receipt does not change the submitted goal.
-      if (task.workId && task.requestId === `work-start-${task.workId}` && body !== projectSkillWorkInput(task, files))
+      // V2 stores the question separately. Only V1 embeds picker blocks in task.message.
+      if (task.workId && task.requestId === `work-start-${task.workId}` &&
+          (parts ? !displayAdmitted : body !== projectSkillWorkInput(task, files)))
         this.db.run("UPDATE bot_work_items SET omit_result_title=omit_result_title|? WHERE id=? AND bot_id=?",
           [OMIT_ORIGINAL_WORK_GOAL, task.workId, task.botId])
     })

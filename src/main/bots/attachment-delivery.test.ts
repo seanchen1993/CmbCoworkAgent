@@ -42,6 +42,41 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it.each([[true, false], [true, true], [false, false], [false, true]])(
+    "checks the skill work goal after preparation (ordered=%s, rewritten=%s)", async (ordered, rewritten) => {
+      const { db, store, a } = fixture()
+      try {
+        const file = { filename: "notes.txt", filePath: "", content: "approved notes",
+          mimeType: "text/plain", size: 14, truncated: false }
+        const id = store.retainInputFile(a.id, file,
+          join(tmpdir(), ".bot-deliveries", "a".repeat(64), file.filename)).botInputId!
+        const userText = "Review"
+        const recipients = store.preflightAttachments({ botId: a.id, inputIds: [id], userText })
+        const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: id }]
+        const workspace = { kind: "directory" as const, path: tmpdir() }
+        const { work, task } = store.createWork({
+          botId: a.id, operationId: "skill-work", title: "Notes", goal: userText, inputFileIds: [id],
+          explicitSkill: { name: "review", path: "/skills/review" }, workspace,
+          attachmentSubmission: { userText, recipients, ...(ordered ? { parts } : {}) }
+        }, undefined, workspace)
+        expect(task.message === userText).toBe(ordered)
+        const { compileBotParts } = await import("./input-images")
+        const { projectSkillWorkInput } = await import("./input-files")
+        const files = store.inputFiles(a.id, [id])
+        const compiled = ordered ? compileBotParts(task, parts, files) : undefined
+        const prepared = compiled ? compiled.prefix + compiled.message : projectSkillWorkInput(task, files)
+        expect(prepared).toContain(file.content)
+        store.transition(task.id, "running")
+        store.beginInputPreparation(task.id)
+        store.recordPreparedInput(task.id, rewritten ? userText : prepared)
+        expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: rewritten ? [] : [id] })
+        const [owner] = store.desktopDeliveryWorks(work.threadId)
+        expect(owner.id).toBe(work.id)
+        expect(Boolean(owner.omitResultTitle)).toBe(rewritten)
+      } finally { db.close() }
+    }
+  )
+
   it("keeps the verified quote and browser envelope while removing labels only from the edit", async () => {
     const { db, store, a } = fixture()
     try {
