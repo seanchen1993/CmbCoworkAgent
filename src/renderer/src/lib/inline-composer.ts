@@ -63,9 +63,11 @@ export function replaceInline(parts: readonly InlinePart[], start: number, end: 
 export function reconcileInline(draft: InlineDraft, value: string, selectionEnd: number): InlineDraft {
   const prev = inlineDisplay(draft.parts)
   let prefix = 0, suffix = 0
-  while (prefix < selectionEnd && prefix < prev.length && prev[prefix] === value[prefix]) prefix++
-  while (suffix < value.length - selectionEnd && suffix < prev.length - prefix &&
+  // The native caret ends the edit. Match its untouched suffix first so
+  // inserting a repeated character cannot push the edit past a hidden card.
+  while (suffix < value.length - selectionEnd && suffix < prev.length &&
     prev[prev.length - 1 - suffix] === value[value.length - 1 - suffix]) suffix++
+  while (prefix < selectionEnd && prefix < prev.length - suffix && prev[prefix] === value[prefix]) prefix++
   return replaceInline(draft.parts, prefix, prev.length - suffix,
     [{ type: "text", text: value.slice(prefix, value.length - suffix) }])
 }

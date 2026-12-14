@@ -26,6 +26,15 @@ describe("inline attachment editor", () => {
     const typed = replaceInline(draft.parts, draft.start, draft.end, [{ type: "text", text: "Y" }])
     expect(inlineDisplay(typed.parts)).toBe("AXXYD")
   })
+  it.each(["a", "\n", "😀"])("keeps the native caret before a repeated %j suffix without input data", unit => {
+    const label = { type: "attachment" as const, attachmentId: "file" }
+    const text = (count: number) => ({ type: "text" as const, text: unit.repeat(count) })
+    const draft = { version: 2 as const, parts: [text(2), label, text(2)], start: unit.length, end: unit.length }
+    const changed = reconcileInline(draft, unit.repeat(5), 2 * unit.length)
+    expect(changed.parts).toEqual([text(3), label, text(2)])
+    expect([changed.start, changed.end]).toEqual([2 * unit.length, 2 * unit.length])
+    expect(reconcileInline(changed, unit.repeat(4), unit.length)).toEqual(draft)
+  })
   it("separates literal labels and identical-looking references across UTF-16 edits", () => {
     const text = "😀[附件 1]中"
     const draft = replaceInline([{ type: "text", text }], 2, 2,
