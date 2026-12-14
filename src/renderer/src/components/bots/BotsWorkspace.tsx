@@ -20,6 +20,7 @@ import {
   Loader2,
   MessageCircle,
   MoreHorizontal,
+  PanelLeftOpen,
   PanelRight,
   Pin,
   PinOff,
@@ -475,6 +476,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       (keyword) => keyword.includes(groupActionQuery)
     )
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const searchTriggerRef = useRef<HTMLButtonElement>(null)
   const [newChat, setNewChat] = useState(false)
   const [initialNewChatDraft] = useState(
     () => useBotViewStore.getState().newChatDrafts[client.hostId] ?? createBotNewChatDraft()
@@ -1896,6 +1898,23 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
   }
   const sidebarCollapsed = clampBotPanelWidth("sidebar", view.sidebarWidth) < 180
   const returnToWorkbench = () => useAppStore.getState().setMainView("thread")
+  const hubSearchOpen = Boolean(surfaceSwitcher) && searchOpen
+  const expandSidebar = () => updateView({ sidebarWidth: 264 })
+  const expandSearch = () => {
+    if (sidebarCollapsed) expandSidebar()
+    setSearchOpen(true)
+    requestAnimationFrame(() => searchInputRef.current?.focus())
+  }
+  const exitSearch = () => {
+    setQuery("")
+    setSearchOpen(false)
+    requestAnimationFrame(() => searchTriggerRef.current?.focus())
+  }
+  const toolbarAction = hubSearchOpen
+    ? { label: "退出搜索", Icon: ArrowLeft, onClick: exitSearch }
+    : surfaceSwitcher && sidebarCollapsed
+      ? { label: "展开侧栏", Icon: PanelLeftOpen, onClick: expandSidebar }
+      : { label: "返回工作台", Icon: ArrowLeft, onClick: returnToWorkbench }
   const footerActions = [
     <BotWorkspaceMenu
       key="account"
@@ -1992,24 +2011,17 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           }}
         >
           {!hasReturn && !surfaceSwitcher && <div className="bot-sidebar-safe-area" aria-hidden="true" />}
-          {surfaceSwitcher && (
-            <>
-              <div className="app-drag-region h-10 shrink-0" />
-              <div className="flex shrink-0 items-center justify-between gap-1.5 px-3 pb-2 [-webkit-app-region:no-drag]">
-                {surfaceSwitcher}
-              </div>
-            </>
-          )}
-          <div className="bots-sidebar-toolbar" data-has-surface-switcher={surfaceSwitcher ? "true" : undefined}>
+          {surfaceSwitcher && <div className="app-drag-region h-10 shrink-0" />}
+          <div className={surfaceSwitcher ? "bot-hub-toolbar" : "bots-sidebar-toolbar"}>
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
                   type="button"
                   className="bot-icon-button bot-toolbar-action bot-toolbar-back"
-                  aria-label="返回工作台"
-                  onClick={returnToWorkbench}
+                  aria-label={toolbarAction.label}
+                  onClick={toolbarAction.onClick}
                 >
-                  <ArrowLeft size={19} aria-hidden="true" />
+                  <toolbarAction.Icon size={surfaceSwitcher ? 17 : 19} aria-hidden="true" />
                 </button>
               </TooltipTrigger>
               <TooltipContent
@@ -2018,29 +2030,63 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 hideWhenDetached
                 className="bot-control-tooltip rounded-xl"
               >
-                返回工作台
+                {toolbarAction.label}
               </TooltipContent>
             </Tooltip>
-            <button
-              className="bot-icon-button bot-toolbar-action bot-toolbar-search"
-              aria-label="搜索 Bot"
-              onClick={() => {
-                if (view.sidebarWidth < 180) updateView({ sidebarWidth: 264 })
-                setSearchOpen((value) => !value)
-              }}
-            >
-              <Search size={19} />
-            </button>
+            {!hubSearchOpen && surfaceSwitcher}
+            {!hubSearchOpen || sidebarCollapsed ? (
+              <button
+                ref={searchTriggerRef}
+                type="button"
+                className="bot-icon-button bot-toolbar-action bot-toolbar-search"
+                aria-label={surfaceSwitcher && sidebarCollapsed ? "展开搜索 Bot" : "搜索 Bot"}
+                title="搜索 Bot"
+                onClick={surfaceSwitcher || !searchOpen ? expandSearch : () => setSearchOpen(false)}
+              >
+                <Search size={surfaceSwitcher ? 16 : 19} />
+              </button>
+            ) : (
+              <div className="bot-hub-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  ref={searchInputRef}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                      event.stopPropagation()
+                      exitSearch()
+                    }
+                  }}
+                  placeholder="搜索 Bot"
+                  aria-label="搜索 Bot"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="bot-icon-button"
+                    aria-label="清空搜索"
+                    onClick={() => {
+                      setQuery("")
+                      searchInputRef.current?.focus()
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+            )}
             <ContextMenu onOpenChange={setSidebarMenuOpen}>
               <ContextMenuTrigger asChild>
                 <button
                   ref={newConversationTrigger}
-                  className="bot-icon-button bot-toolbar-action"
+                  className="bot-icon-button bot-toolbar-action bot-toolbar-create"
                   aria-label="新建 Bot"
+                  title="新建 Bot"
                   disabled={newChatBusy}
                   onClick={(event) => openNewBot("", event.currentTarget)}
                 >
-                  <Plus size={22} />
+                  <Plus size={surfaceSwitcher ? 19 : 22} />
                 </button>
               </ContextMenuTrigger>
               <ContextMenuContent
@@ -2074,7 +2120,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
               </ContextMenuContent>
             </ContextMenu>
           </div>
-          {searchOpen && (
+          {!surfaceSwitcher && searchOpen && (
             <label className="bot-search">
               <button
                 type="button"
@@ -2082,8 +2128,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 aria-label="展开搜索 Bot"
                 onClick={(event) => {
                   event.preventDefault()
-                  updateView({ sidebarWidth: 264 })
-                  requestAnimationFrame(() => searchInputRef.current?.focus())
+                  expandSearch()
                 }}
               >
                 <Search size={17} />

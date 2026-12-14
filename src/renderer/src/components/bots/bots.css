@@ -240,11 +240,6 @@
   min-height: 68px;
   padding: 12px 14px 20px var(--bot-toolbar-left);
 }
-.bots-sidebar-toolbar[data-has-surface-switcher="true"] {
-  --bot-toolbar-left: 14px;
-  min-height: 44px;
-  padding: 4px 14px 12px;
-}
 /* Three 36px buttons need at least 116px with the minimum gap. */
 @container bot-sidebar-toolbar (width < 116px) {
   .bots-sidebar-toolbar > .bot-toolbar-back {
@@ -425,6 +420,78 @@
 }
 .bot-search-expand {
   display: none;
+}
+/* Search replaces the view switcher without moving the conversation list. */
+.bot-hub-toolbar {
+  --hub-action-size: 28px;
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  padding: 0 10px 10px;
+  -webkit-app-region: no-drag;
+}
+.bot-hub-toolbar .bot-surface-switcher {
+  gap: inherit;
+}
+.bot-hub-toolbar .bot-toolbar-action,
+.bot-hub-toolbar .bot-surface-switcher > button {
+  width: var(--hub-action-size);
+  height: var(--hub-action-size);
+  border-radius: 8px;
+  color: var(--muted-foreground);
+}
+.bot-hub-toolbar .bot-toolbar-create {
+  color: var(--bot-text);
+}
+.bot-hub-toolbar .bot-toolbar-action:hover,
+.bot-hub-toolbar .bot-surface-switcher > button:hover {
+  background: var(--bot-hover);
+  color: var(--bot-text);
+}
+@container bot-sidebar (width < 244px) {
+  .bot-hub-toolbar {
+    --hub-action-size: 24px;
+    gap: 1px;
+    padding-inline: 6px;
+  }
+}
+.bot-hub-search {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 32px;
+  color: var(--bot-muted);
+  border-radius: 9px;
+  background: var(--bot-hover);
+  border: 1px solid transparent;
+}
+.bot-hub-search:focus-within {
+  border-color: var(--border-emphasis);
+  background: var(--bot-elevated);
+  color: var(--bot-text);
+}
+.bot-hub-search > svg {
+  position: absolute;
+  left: 9px;
+  pointer-events: none;
+}
+.bot-hub-search input {
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 8px 0 32px;
+  font-size: 13px;
+  color: var(--bot-text);
+  background: transparent;
+  outline: none;
+}
+.bot-hub-search .bot-icon-button {
+  width: 24px;
+  height: 24px;
+  margin-right: 3px;
 }
 .bot-list-item.bot-search-create-group {
   width: calc(100% - 28px);
@@ -3329,6 +3396,16 @@ button.bot-json-caret:focus-visible {
 
 /* The same list becomes an avatar rail while the divider is being dragged. */
 @container bot-sidebar (width < 180px) {
+  .bot-hub-toolbar {
+    justify-content: center;
+    padding-inline: 2px;
+  }
+  .bot-hub-toolbar .bot-surface-switcher {
+    display: none;
+  }
+  .bot-hub-search {
+    overflow: hidden;
+  }
   .bot-sidebar-safe-area {
     /* Follow the live drag width as well as the persisted sidebar preference. */
     display: block;

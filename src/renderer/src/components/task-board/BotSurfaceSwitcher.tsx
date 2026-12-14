@@ -5,6 +5,11 @@ import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import type { BotSurfacePreference } from "../bots/view-store"
 
+const SURFACES = [
+  { value: "board", label: "任务视图", notice: "任务视图有待处理事项" },
+  { value: "bots", label: "Bots", notice: "Bots 有未读消息" }
+] as const
+
 const PREFERENCE_OPTIONS: ReadonlyArray<{ value: BotSurfacePreference; label: string }> = [
   { value: "remember", label: "记住上次使用的视图" },
   { value: "board", label: "始终默认打开任务视图" },
@@ -33,50 +38,37 @@ export function BotSurfaceSwitcher({
   className?: string
 }) {
   return (
-    <div className={cn("inline-flex min-w-0 items-center gap-1 [-webkit-app-region:no-drag]", className)}>
+    <div className={cn("bot-surface-switcher flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]", className)}>
       <div
         role="group"
         aria-label="视图切换"
-        className="inline-flex items-center rounded-lg bg-muted p-0.5 text-xs font-medium"
+        className="bot-surface-options mx-auto grid h-8 min-w-0 max-w-60 flex-1 grid-cols-[minmax(62px,1fr)_1fr] rounded-[10px] bg-foreground/[0.06] p-[3px] text-xs font-medium dark:bg-white/10"
       >
-        <button
-          type="button"
-          aria-pressed={surface === "board"}
-          onClick={() => onSelectSurface("board")}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors",
-            surface === "board"
-              ? "bg-background text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
-        >
-          <span>任务视图</span>
-          {hasAttention && (
-            <span
-              className="size-1.5 rounded-full bg-status-warning"
-              aria-label="任务视图有待处理事项"
-            />
-          )}
-        </button>
-        <button
-          type="button"
-          aria-pressed={surface === "bots"}
-          onClick={() => onSelectSurface("bots")}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors",
-            surface === "bots"
-              ? "bg-background text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
-        >
-          <span>Bots</span>
-          {hasUnread && (
-            <span
-              className="size-1.5 rounded-full bg-destructive"
-              aria-label="Bots 有未读消息"
-            />
-          )}
-        </button>
+        {SURFACES.map(({ value, label, notice }) => (
+          <button
+            key={value}
+            type="button"
+            title={label}
+            aria-pressed={surface === value}
+            onClick={() => onSelectSurface(value)}
+            className={cn(
+              "relative flex items-center justify-center rounded-[7px] whitespace-nowrap transition-colors",
+              surface === value
+                ? "bg-background-elevated text-foreground shadow-sm dark:bg-white/15"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <span>{label}</span>
+            {(value === "board" ? hasAttention : hasUnread) && (
+              <span
+                className={cn("absolute top-0.5 right-0.5 size-1.5 rounded-full",
+                  value === "board" ? "bg-status-warning" : "bg-destructive"
+                )}
+                aria-label={notice}
+              />
+            )}
+          </button>
+        ))}
       </div>
       <Popover>
         <PopoverTrigger asChild>
@@ -84,11 +76,11 @@ export function BotSurfaceSwitcher({
             type="button"
             variant="ghost"
             size="icon"
-            className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+            className="size-8 rounded-lg text-muted-foreground hover:text-foreground data-[state=open]:bg-foreground/10"
             aria-label="视图设置"
             title="视图设置"
           >
-            <Settings2 className="size-3.5" aria-hidden="true" />
+            <Settings2 className="size-4" aria-hidden="true" />
           </Button>
         </PopoverTrigger>
         <PopoverContent align="start" className="w-60 rounded-xl p-1.5" aria-label="视图设置">
@@ -117,7 +109,7 @@ export function BotSurfaceSwitcher({
               )
             })}
           </div>
-          {onToggleClosedColumns && (
+          {surface === "board" && onToggleClosedColumns && (
             <div className="mt-1.5 border-t border-border pt-1.5">
               <p className="px-2 py-1 text-xs font-medium text-muted-foreground">任务列表</p>
               <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-muted">
