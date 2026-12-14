@@ -129,6 +129,7 @@ export interface CanvasNodeSummary {
   width: number
   height: number
   imageFillIndex?: number
+  visible?: boolean
   locked?: boolean
 }
 

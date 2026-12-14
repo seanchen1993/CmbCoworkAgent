@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { cp, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { CodegenError, type CodegenScope, type Source } from "../../../../shared/design-codegen"
 import type {
   CanvasAssetRef,
   CanvasDiagnostic,
@@ -80,6 +81,47 @@ function imageExtension(bytes: Buffer): CanvasAssetRef["ext"] {
   if (bytes.toString("ascii", 0, 3) === "GIF") return "gif"
   if (bytes.toString("ascii", 8, 12) === "WEBP") return "webp"
   return "bin"
+}
+
+export const CODEGEN_ARTBOARDS = new Set(["FRAME", "SECTION", "COMPONENT", "COMPONENT_SET"])
+
+export interface PinnedCodegenSnapshot {
+  directory: string
+  source: Source
+  images: Record<string, CanvasAssetRef>
+}
+
+export function codegenSnapshotRoots(scene: SerializedCanvasScene, pageId: string, scope: CodegenScope) {
+  type Node = { id: string; name: string; type: string; visible: boolean; childIds: string[] }
+  const field = scene.graph.nodes as { entries?: [string, Node][] } | undefined
+  const nodes = new Map(field?.entries ?? [])
+  const page = nodes.get(pageId)
+  const requested = new Set(scope.nodeIds)
+  if (!requested.size) throw new CodegenError("INVALID_INPUT", "Choose layers or artboards to generate")
+  if (page?.type !== "CANVAS" || requested.size !== scope.nodeIds.length) {
+    throw new CodegenError("UNAVAILABLE", "Canvas scope changed", true)
+  }
+  const roots: string[] = []
+  const visited = new Set<string>()
+  const pending = page.childIds.slice().reverse().map(id => ({ id, covered: false, top: true }))
+  while (pending.length) {
+    const { id, covered, top } = pending.pop()!
+    const node = nodes.get(id)
+    if (!node || visited.has(id)) throw new CodegenError("UNAVAILABLE", "Invalid canvas hierarchy", true)
+    visited.add(id)
+    const selected = requested.delete(id)
+    if (selected && scope.kind === "selected-artboards" &&
+      (!top || !node.visible || !CODEGEN_ARTBOARDS.has(node.type))) {
+      throw new CodegenError("UNAVAILABLE", "An artboard changed", true)
+    }
+    if (selected && !covered) roots.push(id)
+    for (let i = node.childIds.length - 1; i >= 0; i--) {
+      pending.push({ id: node.childIds[i], covered: covered || selected, top: false })
+    }
+  }
+  if (requested.size) throw new CodegenError("UNAVAILABLE", "Selection is outside the current page", true)
+  if (roots.length > 250) throw new CodegenError("LIMIT_EXCEEDED", "Choose at most 250 independent roots")
+  return roots
 }
 
 export class CanvasDocumentStore {
@@ -170,7 +212,7 @@ export class CanvasDocumentStore {
     await rm(await this.revisionFile(workspace, id, revision), { force: true })
   }
 
-  async read(workspace: string, id: string, revision: number, sha256?: string) {
+  private async readRevision(workspace: string, id: string, revision: number, sha256?: string) {
     const path = await this.revisionFile(workspace, id, revision)
     const stat = await lstat(path)
     if (!stat.isFile() || stat.size > MAX_DOCUMENT) throw new Error("无效的画布快照")
@@ -179,7 +221,53 @@ export class CanvasDocumentStore {
     const document = JSON.parse(data.toString("utf8")) as CanvasDocument
     if (document.schemaVersion !== 1 || document.revision !== revision || document.sessionId !== id)
       throw new Error("画布快照与提交指针不匹配")
-    return document
+    return { document, data }
+  }
+
+  async read(workspace: string, id: string, revision: number, sha256?: string) {
+    return (await this.readRevision(workspace, id, revision, sha256)).document
+  }
+
+  async pinCodegen(
+    workspace: string, source: Omit<Source, "nodeIds">, scope: CodegenScope,
+    directory: string, signal: AbortSignal
+  ): Promise<PinnedCodegenSnapshot> {
+    const { sessionId, revision, snapshotSha256, pageId } = source
+    const { document, data } = await this.readRevision(workspace, sessionId, revision, snapshotSha256)
+    if (document.scene.revision !== revision) throw new CodegenError("UNAVAILABLE", "Canvas revision changed", true)
+    const nodeIds = codegenSnapshotRoots(document.scene, pageId, scope)
+    const staging = directory + "." + randomUUID()
+    await mkdir(staging, { mode: 0o700 })
+    try {
+      await writeCanvasFile(join(staging, "revision.json"), data)
+      const entries = Object.entries(document.assets)
+      if (entries.length) {
+        const assetDirectory = await this.assetsDirectory(workspace, sessionId)
+        let total = 0
+        const copied = new Set<string>()
+        for (const [, ref] of entries) {
+          signal.throwIfAborted()
+          if (!/^[a-f0-9]{64}$/.test(ref.sha256) || !/^(png|jpg|gif|webp|bin)$/.test(ref.ext) ||
+            !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || (total += ref.bytes) > MAX_ASSETS) {
+            throw new CodegenError("LIMIT_EXCEEDED", "Invalid canvas image budget")
+          }
+          const name = ref.sha256 + "." + ref.ext
+          if (copied.has(name)) continue
+          const file = join(assetDirectory, name)
+          const stat = await lstat(file)
+          if (!stat.isFile() || stat.size !== ref.bytes) throw new Error("Canvas image size mismatch")
+          const bytes = await readFile(file, { signal })
+          if (bytes.byteLength !== ref.bytes || canvasHash(bytes) !== ref.sha256) throw new Error("Canvas image hash mismatch")
+          await writeCanvasFile(join(staging, name), bytes)
+          copied.add(name)
+        }
+      }
+      signal.throwIfAborted()
+      await rename(staging, directory)
+      return { directory, source: { ...source, nodeIds }, images: document.assets }
+    } finally {
+      await rm(staging, { recursive: true, force: true })
+    }
   }
 
   async hydrate(workspace: string, doc: CanvasDocument): Promise<SerializedCanvasScene> {

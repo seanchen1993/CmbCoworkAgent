@@ -43,7 +43,7 @@ export default defineConfig({
       name: "design-canvas-manifest",
       closeBundle() {
         const files = manifestFiles(outDir).sort((a, b) => a.path.localeCompare(b.path))
-        for (const page of ["index.html", "decoder.html", "compile-dom.html"]) {
+        for (const page of ["index.html", "decoder.html", "compile-dom.html", "export-codegen.html"]) {
           if (!files.some((entry) => entry.path === page)) throw new Error("Missing canvas " + page)
         }
         for (const asset of ["canvaskit", "taffy", "harfbuzz"]) {
@@ -65,7 +65,7 @@ export default defineConfig({
   // The pinned Taffy and HarfBuzz ESM loaders use top-level await. Electron 39 supports it.
   build: {
     outDir, emptyOutDir: true, target: "esnext", assetsInlineLimit: 0,
-    rollupOptions: { input: { editor: fileURLToPath(new URL("./index.html", import.meta.url)), decoder: fileURLToPath(new URL("./decoder.html", import.meta.url)), domCompiler: fileURLToPath(new URL("./compile-dom.html", import.meta.url)) } }
+    rollupOptions: { input: { editor: fileURLToPath(new URL("./index.html", import.meta.url)), decoder: fileURLToPath(new URL("./decoder.html", import.meta.url)), domCompiler: fileURLToPath(new URL("./compile-dom.html", import.meta.url)), codegen: fileURLToPath(new URL("./export-codegen.html", import.meta.url)) } }
   },
   worker: { format: "es" }
 })

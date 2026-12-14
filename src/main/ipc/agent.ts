@@ -162,7 +162,12 @@ import {
 import { matchesAgentPublicationContext } from "../services/agent-publication-context"
 import { canRunSideThread, getSideThreadLifetimeSignal } from "./btw-chat"
 import { isBtwThreadId } from "../../shared/btw-chat"
-import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
+import {
+  captureThreadIncarnation,
+  matchesThreadIncarnation,
+  type ThreadIncarnation
+} from "../services/thread-incarnation"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import {
   isThreadMetadataHydrationWorkerUnavailable,
   readThreadWorkspacePathInWorker
@@ -6040,7 +6045,15 @@ async function autoProposeSKill(
   await runSkillProposalFlow(threadId, context, mode, worthinessReason, canResetSession)
 }
 
-export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => BrowserWindow | null): void {
+export function registerAgentHandlers(
+  ipcMain: IpcMain,
+  getChatWindow: () => BrowserWindow | null,
+  getDesignCapabilities?: () => DesignCapabilityService | undefined
+): void {
+  const designAccessForThread = (threadId: string, incarnation: ThreadIncarnation | null) => {
+    const service = incarnation && getDesignCapabilities?.()
+    return service && incarnation ? { service, caller: { threadId, incarnation } } : undefined
+  }
   currentChatWindow = getChatWindow
   console.log("[Agent] Registering agent handlers...")
   LocalSandbox.onBackgroundShellChange((change) => {
@@ -6676,6 +6689,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // mode/workspace commit (mirrors the UAT initial snapshot).
       const messageControlsEnabled = runExecutionContext.remotePolicy?.disableMessageControls !== true
       const initialInvokeThread = getThreadCore(threadId)
+      const invokeDesignAccess = runExecutionContext.source === "desktop" && initialInvokeThread
+        ? designAccessForThread(threadId, captureThreadIncarnation(initialInvokeThread))
+        : undefined
       const goalControlsEnabled = messageControlsEnabled && !isBtwThreadId(threadId)
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
@@ -9220,6 +9236,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
+            designAccess: invokeDesignAccess,
             runLease: {
               owner: runExecutionContext.localRunLease?.owner ?? "desktop",
               runId: runToken
@@ -12242,6 +12259,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           turnState.fileChangeTurnId = fileOwner.value
           const resumeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
+            designAccess: designAccessForThread(threadId, resumeThreadIncarnation),
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
@@ -12878,6 +12896,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
 
     // Get workspace path from thread metadata - REQUIRED
     const thread = getThread(threadId)
+    const interruptDesignAccess = designAccessForThread(
+      threadId,
+      thread ? captureThreadIncarnation(thread) : null
+    )
     const parsedThreadMetadata = parseStandardThreadMetadata(thread?.metadata, {
       onParseError: () =>
         console.warn("[Agent] Failed to parse thread metadata, using empty object")
@@ -13432,6 +13454,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           turnState.fileChangeTurnId = fileOwner.value
           const interruptRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
+            designAccess: interruptDesignAccess,
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: interruptSubagentLifecycle.callbacks,

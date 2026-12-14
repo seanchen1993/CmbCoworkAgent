@@ -889,6 +889,8 @@ export interface StandardThreadRuntimeFactoryInput {
   baseOptions:
     | Omit<CreateAgentRuntimeOptions, "modelId">
     | (() => Omit<CreateAgentRuntimeOptions, "modelId">)
+  /** Design access captured by the desktop entrypoint for this thread incarnation. */
+  designAccess?: CreateAgentRuntimeOptions["designAccess"]
   harnessContext?: HarnessAgentContext
   remotePolicy?: RemoteTurnPolicy
 }
@@ -967,6 +969,7 @@ export function prepareStandardThreadRuntimeFactory(
         input.remotePolicy
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
+      designAccess: input.source === "desktop" ? input.designAccess : undefined,
       // Only the foreground desktop caller or the Bot Host can grant media access.
       chatImageMessageScope: (input.source === "desktop" && isDesktopChatImageScope(callerOptions.chatImageMessageScope)) ||
         (input.source === "bot" && !isDesktopChatImageScope(callerOptions.chatImageMessageScope))

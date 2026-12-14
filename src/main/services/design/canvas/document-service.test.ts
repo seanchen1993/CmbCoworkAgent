@@ -1,6 +1,6 @@
 import sharp from "sharp"
 import { inspectCanvasImage } from "./image-assets"
-import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -39,6 +39,45 @@ describe("canvas durable revisions", () => {
     workspace = await mkdtemp(join(tmpdir(), "cmb-canvas-service-"))
     connect()
     id = (await service.create({ requestId: "unit", workspace })).id
+  })
+
+  it("pins full canvas-order scopes across move and remove without hydrating images", async () => {
+    const children = Array.from({ length: 101 }, (_, i) => ({
+      id: `nested-${i}`, name: "Child", type: "GROUP", visible: true, childIds: []
+    }))
+    const nodes = [
+      { id: "page", name: "Page", type: "CANVAS", visible: true, childIds: ["parent", "second"] },
+      { id: "parent", name: "Artboard", type: "FRAME", visible: true, childIds: children.map(child => child.id) },
+      { id: "second", name: "Other", type: "FRAME", visible: true, childIds: [] },
+      ...children
+    ]
+    const scene = {
+      ...EMPTY_CANVAS_SCENE, pageId: "another-page", revision: 1,
+      graph: { nodes: { $canvasType: "map", entries: nodes.map(node => [node.id, node]) },
+        images: { $canvasType: "map", entries: [["image", { $canvasType: "bytes", entries: [137, 80, 78, 71, 13, 10, 26, 10] }]] } }
+    }
+    await service.commitCandidate(id, "pin-commit", 0, JSON.stringify(scene))
+    const expected = { workspace: await realpath(workspace), revision: 1, pageId: "page" }
+    const pinDirectory = join(workspace, "pin")
+    const hydrate = vi.spyOn(service.files, "hydrate")
+    const pin = service.pinCodegenSnapshot(id, expected, {
+      kind: "selected-layers", nodeIds: ["second", ...children.map(child => child.id), "parent"]
+    }, pinDirectory, new AbortController().signal)
+    const moveRoot = join(workspace, "new-location")
+    await mkdir(moveRoot)
+    const moving = service.move(id, moveRoot)
+    const fixed = await pin
+    expect(fixed.source.nodeIds).toEqual(["parent", "second"])
+    expect(hydrate).not.toHaveBeenCalled()
+    await moving
+    const explicit = service.pinCodegenSnapshot(id, { ...expected, workspace: await realpath(moveRoot) }, {
+      kind: "selected-artboards", nodeIds: ["second"]
+    }, join(workspace, "explicit-pin"), new AbortController().signal)
+    const removing = service.remove(id)
+    expect((await explicit).source.nodeIds).toEqual(["second"])
+    await removing
+    expect(await readFile(join(pinDirectory, fixed.images.image.sha256 + ".png"))).toHaveLength(8)
+    expect(JSON.parse(await readFile(join(pinDirectory, "revision.json"), "utf8")).scene.graph.images.entries).toEqual([])
   })
 
   it("removes uncommitted create files after publish or SQLite failure and can retry", async () => {

@@ -1,5 +1,6 @@
 import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
 import { DesignCanvasHost } from "./DesignCanvasHost"
+import { DesignCodegenEntry } from "./codegen/DesignCodegenEntry"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
 import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
 import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasDiagnostic, type CanvasAttachment } from "../../../../shared/design-canvas"
@@ -5614,6 +5615,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         <div className="design-chrome-actions">
           {isVectorCanvas && currentSessionId && (
             <>
+              <DesignCodegenEntry key={currentSessionId} sessionId={currentSessionId}
+                disabled={readyCanvasSession !== currentSessionId} />
               <div role="group" aria-label="画布图片" className="design-chrome-group">
                 <button type="button" className="design-chrome-control"
                   disabled={templateDisabled || attachmentLoading || readyCanvasSession !== currentSessionId}

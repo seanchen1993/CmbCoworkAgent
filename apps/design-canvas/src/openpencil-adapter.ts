@@ -603,7 +603,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     revision,
     pageId: editor.state.currentPageId,
     nodes: [...editor.graph.getAllNodes()].map(
-      ({ id, parentId, type, name, text, layoutMode, x, y, width, height, fills, locked }) => ({
+      ({ id, parentId, type, name, text, layoutMode, x, y, width, height, fills, locked, visible }) => ({
         id,
         parentId,
         type,
@@ -613,7 +613,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         x,
         y,
         width,
-        height, locked, imageFillIndex: fills.findIndex((fill) => fill.type === "IMAGE")
+        height, locked, visible, imageFillIndex: fills.findIndex((fill) => fill.type === "IMAGE")
       })
     ),
     selection: [...editor.state.selectedIds],

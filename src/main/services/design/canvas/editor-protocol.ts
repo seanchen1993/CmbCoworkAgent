@@ -40,7 +40,8 @@ export interface CanvasEditorProtocol {
 
 export function installCanvasEditorProtocol(
   resourcesDir = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), "out"),
-  partition = "design-canvas-editor"
+  partition = "design-canvas-editor",
+  strictOffline = false
 ): CanvasEditorProtocol {
   const entries = manifest.verifyDesignCanvasResources(resourcesDir)
   const root = join(resourcesDir, "design-canvas")
@@ -78,8 +79,10 @@ export function installCanvasEditorProtocol(
     }
   })
   target.webRequest.onBeforeRequest(
-    { urls: ["http://*/*", "https://*/*"] },
+    { urls: strictOffline ? ["<all_urls>"] : ["http://*/*", "https://*/*"] },
     ({ url }, callback) => {
+      if (strictOffline && (url.startsWith(`${DESIGN_CANVAS_SCHEME}://${DESIGN_CANVAS_HOST}/`) ||
+        url.startsWith("blob:") || url.startsWith("data:"))) return callback({})
       recordExternalAttempt(url)
       callback({ cancel: true })
     }

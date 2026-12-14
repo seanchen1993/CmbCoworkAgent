@@ -384,6 +384,7 @@ import { registerCodeExecToolsHandlers } from "./ipc/code-exec-tools"
 import { registerRoutingHandlers } from "./ipc/routing"
 import { registerDashboardHandlers } from "./ipc/dashboard"
 import { registerDesignHandlers } from "./ipc/design"
+import type { DesignCapabilityService } from "./services/design/capabilities/service"
 import { DESIGN_CANVAS_CAPTURE_SCHEME, DESIGN_CANVAS_SCHEME } from "../shared/design-canvas"
 import {
   disposeDesignCanvasEditorHost,
@@ -1225,9 +1226,10 @@ if (browserNativeMessagingHostLaunch) {
         pathToFileURL(join(__dirname, "../renderer/index.html")).href
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
-    registerAgentHandlers(ipcMain, getChatWindow)
+    let designCapabilities: DesignCapabilityService | undefined
+    registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
     registerWorkflowHandlers(ipcMain)
-    const deleteThread = registerThreadHandlers(ipcMain)
+    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
     // A locally built desktop can load the bundled file without a dev server.
@@ -1249,7 +1251,7 @@ if (browserNativeMessagingHostLaunch) {
       thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, () => designCapabilities)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
@@ -1271,7 +1273,9 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain)
-    shutdownDesignCanvas = registerDesignHandlers((window) => window === mainWindow).shutdownCanvas
+    const design = registerDesignHandlers((window) => window === mainWindow)
+    designCapabilities = design.capabilities
+    shutdownDesignCanvas = design.shutdownCanvas
     registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)

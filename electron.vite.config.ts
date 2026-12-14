@@ -136,7 +136,8 @@ export default defineConfig({
         entry: {
           index: "src/preload/index.ts",
           "design-canvas": "src/preload/design-canvas.ts",
-          "design-canvas-import": "src/preload/design-canvas-import.ts"
+          "design-canvas-import": "src/preload/design-canvas-import.ts",
+          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts"
         },
         formats: ["cjs"]
       }

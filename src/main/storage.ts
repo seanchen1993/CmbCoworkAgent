@@ -3279,14 +3279,19 @@ export function getPlugins(): PluginMetadata[] {
     const content = readFileSync(PLUGINS_FILE, "utf-8")
     const parsed = JSON.parse(content) as unknown
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (item): item is PluginMetadata =>
-        item != null &&
-        typeof item === "object" &&
-        typeof (item as Record<string, unknown>).id === "string" &&
-        typeof (item as Record<string, unknown>).name === "string" &&
-        typeof (item as Record<string, unknown>).path === "string"
-    )
+    return parsed
+      .filter(
+        (item): item is PluginMetadata =>
+          item != null &&
+          typeof item === "object" &&
+          typeof (item as Record<string, unknown>).id === "string" &&
+          typeof (item as Record<string, unknown>).name === "string" &&
+          typeof (item as Record<string, unknown>).path === "string"
+      )
+      .map((item) => {
+        Reflect.deleteProperty(item, "designCodegen")
+        return item
+      })
   } catch {
     return []
   }

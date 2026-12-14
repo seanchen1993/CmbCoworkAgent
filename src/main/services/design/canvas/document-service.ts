@@ -1,3 +1,5 @@
+import { CodegenError, type CodegenScope } from "../../../../shared/design-codegen"
+import type { DesignArtboardItem } from "../../../../shared/design-capability"
 import { CanvasImageAssets, type inspectCanvasImage } from "./image-assets"
 import type { DesignSystemInfo } from "../../../../shared/design-system"
 import { realpath, stat } from "node:fs/promises"
@@ -16,7 +18,7 @@ import {
 } from "../../../../shared/managed-design-session"
 import type { DesignRunManager } from "../run-manager"
 import type { CanvasCommit, CanvasHead, DesignSessionStore } from "../session-store"
-import { CanvasDocumentStore, canvasHash, checkCanvasId, parseCanvasScene } from "./document-store"
+import { CODEGEN_ARTBOARDS, CanvasDocumentStore, canvasHash, checkCanvasId, parseCanvasScene } from "./document-store"
 
 export const EMPTY_CANVAS_SCENE: SerializedCanvasScene = {
   version: 1,
@@ -33,7 +35,7 @@ async function resolveCanvasWorkspace(workspace: string): Promise<string> {
   return resolved
 }
 
-type CanvasSessionRegistry = Pick<DesignRunManager, "get" | "create" | "commitCanvas" | "remove">
+type CanvasSessionRegistry = Pick<DesignRunManager, "get" | "getSummary" | "create" | "commitCanvas" | "remove">
 
 export class CanvasDocumentService {
   private readonly images: CanvasImageAssets
@@ -101,7 +103,7 @@ export class CanvasDocumentService {
   }
 
   current(id: string): { workspace: string; head: CanvasHead } {
-    const session = this.manager.get(id)
+    const session = this.manager.getSummary(id)
     const head = this.sessions.canvasHead(id)
     if (session.meta.kind !== "canvas" || !head || !session.workspacePath)
       throw new Error("画布会话不存在")
@@ -266,6 +268,52 @@ export class CanvasDocumentService {
       const { workspace, head } = this.current(id)
       const doc = await this.files.read(workspace, id, head.revision, head.sha256)
       return { head, json: JSON.stringify(await this.files.hydrate(workspace, doc)) }
+    })
+  }
+
+  describeCommittedArtboards(id: string, expectedWorkspace: string, pageId?: string, signal?: AbortSignal) {
+    return this.enqueue(id, async () => {
+      signal?.throwIfAborted()
+      const { head, workspace } = this.current(id)
+      if (this.deleting.has(id) || workspace !== expectedWorkspace) {
+        throw new CodegenError("UNAVAILABLE", "Canvas workspace changed", true)
+      }
+      const { scene } = await this.files.read(workspace, id, head.revision, head.sha256)
+      signal?.throwIfAborted()
+      type Node = { name: string; type: string; visible: boolean; childIds: string[] }
+      const field = scene.graph.nodes as { entries?: Array<[string, Node]> } | undefined
+      const nodes = new Map(field?.entries ?? [])
+      const items: DesignArtboardItem[] = []
+      for (const [id, page] of nodes) {
+        if (page.type !== "CANVAS" || (pageId !== undefined && pageId !== id)) continue
+        for (const nodeId of page.childIds) {
+          const node = nodes.get(nodeId)
+          if (node?.visible && CODEGEN_ARTBOARDS.has(node.type)) {
+            items.push({ pageId: id, pageName: page.name, nodeId, name: node.name })
+          }
+        }
+      }
+      if (pageId !== undefined && nodes.get(pageId)?.type !== "CANVAS") {
+        throw new CodegenError("NOT_FOUND", "Canvas page is unavailable")
+      }
+      return { revision: head.revision, items }
+    })
+  }
+
+  pinCodegenSnapshot(
+    id: string, expected: { workspace: string; revision: number; pageId: string; sha256?: string },
+    scope: CodegenScope, directory: string, signal: AbortSignal
+  ) {
+    return this.enqueue(id, async () => {
+      signal.throwIfAborted()
+      const { head, workspace } = this.current(id)
+      if (this.deleting.has(id) || workspace !== expected.workspace || head.revision !== expected.revision ||
+          (expected.sha256 !== undefined && head.sha256 !== expected.sha256)) {
+        throw new CodegenError("UNAVAILABLE", "Canvas revision or workspace changed", true)
+      }
+      return this.files.pinCodegen(workspace, {
+        sessionId: id, pageId: expected.pageId, revision: head.revision, snapshotSha256: head.sha256
+      }, scope, directory, signal)
     })
   }
 

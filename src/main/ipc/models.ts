@@ -4534,7 +4534,9 @@ function modelProvidersFromConfigs(configs: ReturnType<typeof getModelConfigs>):
 export function registerModelHandlers(
   ipcMain: IpcMain,
   getMainWindow: () => BrowserWindow | null = () => null,
-  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
+  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false,
+  designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
+    "onThreadWorkspaceCommitted"> | undefined
 ): void {
   const workspaceScanCleanupOwners = new Set<number>()
   // List all effective models.
@@ -4914,11 +4916,13 @@ export function registerModelHandlers(
               mutateLatestThreadMetadata(threadId, (current) => {
                 bindThreadWorkspace(current, newPath)
               })
+              const revokeDesignGrants = designCapabilities?.()?.onThreadWorkspaceCommitted(threadId, newPath)
               recentEpoch = ++recentWorkspaceSelectionEpoch
               // Calling startWatching here advances its generation before releasing the lease. The
               // potentially slow worker startup is awaited outside so workspace B can supersede A.
               watcherStart = startWatching(threadId, newPath)
               committed = true
+              await revokeDesignGrants
             })
           )
 
@@ -4963,6 +4967,7 @@ export function registerModelHandlers(
               })
               stopWatching(threadId)
               committed = true
+              await designCapabilities?.()?.onThreadWorkspaceCommitted(threadId, newPath)
             })
           )
           if (!committed) return readCurrentPath()
@@ -5114,9 +5119,11 @@ export function registerModelHandlers(
               mutateLatestThreadMetadata(threadId, (current) => {
                 bindThreadWorkspace(current, selectedPath)
               })
+              const revokeDesignGrants = designCapabilities?.()?.onThreadWorkspaceCommitted(threadId, selectedPath)
               recentEpoch = ++recentWorkspaceSelectionEpoch
               watcherStart = startWatching(threadId, selectedPath)
               committed = true
+              await revokeDesignGrants
             })
           )
 

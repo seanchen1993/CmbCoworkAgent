@@ -1251,7 +1251,7 @@ interface CustomAPI {
      * runId+agentIndex). Best-effort, not persisted. Returns unsubscribe. */
     onWorkflowAgentStream: (threadId: string, callback: (payload: unknown) => void) => () => void
   }
-  threads: {
+  threads: import("../shared/design-capability").DesignAttachmentThreadApi & {
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void) => () => void
     workspaceProjects: () => Promise<Record<string, ChatProject>>
     setWorkspaceProject: (path: string, project: ChatProject | null) => Promise<void>
@@ -2380,7 +2380,7 @@ interface CustomAPI {
     restart: () => Promise<void>
     cancelByThread: (threadId: string) => Promise<boolean>
   }
-  design: {
+  design: import("../shared/design-capability").DesignAttachmentApi & {
     canvas: DesignCanvasApi<DesignSessionSnapshot>
     importTemplate: DesignTemplateApi["importTemplate"]
     updateTemplateAssociation: DesignTemplateApi["updateTemplateAssociation"]

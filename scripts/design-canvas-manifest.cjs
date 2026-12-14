@@ -41,7 +41,7 @@ function readCanvasManifest(root) {
     seen.add(relative.toLowerCase())
     entries.set(relative, { path: relative, size: entry.size, sha256: entry.sha256 })
   }
-  for (const page of ["index.html", "decoder.html", "compile-dom.html"]) {
+  for (const page of ["index.html", "decoder.html", "compile-dom.html", "export-codegen.html"]) {
     if (!entries.has(page)) throw new Error(`Design-canvas manifest is missing ${page}`)
   }
   for (const asset of ["canvaskit", "taffy", "harfbuzz"]) {

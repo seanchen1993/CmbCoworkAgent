@@ -1,3 +1,4 @@
+import { CodegenError, type CodegenCanvasScope, type CodegenScope } from "../../shared/design-codegen"
 import { randomUUID } from "node:crypto"
 import { realpath } from "node:fs/promises"
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
@@ -31,7 +32,7 @@ import {
 import { inspectCanvasImage } from "../services/design/canvas/image-assets"
 import { locateCanvasSpace } from "../services/design/canvas/canvas-space"
 import { DESIGN_PAGE_ASSET_MAX_FILES } from "../../shared/design-assets"
-import { canvasHash, parseCanvasScene } from "../services/design/canvas/document-store"
+import { CODEGEN_ARTBOARDS, canvasHash, parseCanvasScene } from "../services/design/canvas/document-store"
 import type { CanvasDocumentService } from "../services/design/canvas/document-service"
 import {
   getDesignCanvasEditorHost,
@@ -318,15 +319,64 @@ export class DesignCanvasController {
       try {
         await this.documents.flush(id)
         finishSubmission = this.documents.beginRunSubmission(id)
-        const state = await this.host.command({ type: "get_state" }) as CanvasState
-        if (this.lease !== lease || !lease.ready || lease.lifetime.signal.aborted || !("pageId" in state) || state.editing || state.saving ||
-            state.revision !== this.revision(id)) throw new Error("画布已变更，请重试")
+        const state = await this.readSettledCanvas(lease)
         return await start({ startRevision: state.revision, pageId: state.pageId, selectedNodeIds: state.selection.slice(0, 100) })
       } finally {
         finishSubmission?.()
         if (this.lease === lease) await this.updateReadOnly(lease).catch(() => this.recover(lease))
       }
     })
+  }
+
+  private async readSettledCanvas(lease: CanvasLease) {
+    const state = await this.host.command({ type: "get_state" }) as CanvasState
+    if (this.lease !== lease || !lease.ready || lease.lifetime.signal.aborted || !("pageId" in state) ||
+      state.editing || state.saving || state.revision !== lease.displayedRevision ||
+      state.revision !== this.revision(lease.sessionId)) {
+      throw new CodegenError("UNAVAILABLE", "画布已变更，请重试", true)
+    }
+    return state
+  }
+
+  private async codegenLease(window: BrowserWindow, attachment: CanvasAttachment) {
+    const lease = this.valid(window, attachment)
+    if (!lease?.ready) throw new CodegenError("UNAVAILABLE", "画布尚未就绪，请重试", true)
+    await this.sync(lease).catch(() => {
+      throw new CodegenError("UNAVAILABLE", "请完成画布编辑后重试", true)
+    })
+    return lease
+  }
+
+  async describeCodegenScope(window: BrowserWindow, attachment: CanvasAttachment): Promise<CodegenCanvasScope> {
+    const lease = await this.codegenLease(window, attachment)
+    return this.serialize(lease, async () => {
+      const state = await this.readSettledCanvas(lease)
+      return {
+        pageId: state.pageId, revision: state.revision, selection: state.selection,
+        artboards: state.nodes.filter(node => node.parentId === state.pageId && node.visible !== false && CODEGEN_ARTBOARDS.has(node.type))
+          .map(({ id, name }) => ({ id, name }))
+      }
+    })
+  }
+
+  async captureCodegenSnapshot(window: BrowserWindow, input: CanvasAttachment & {
+    scope: CodegenScope; pageId: string; revision: number; workspace: string
+  }, directory: string, signal: AbortSignal) {
+    const lease = await this.codegenLease(window, input)
+    const { pin } = await this.serialize(lease, async () => {
+      signal.throwIfAborted()
+      const state = await this.readSettledCanvas(lease)
+      const selected = new Set(state.selection)
+      if (state.pageId !== input.pageId || state.revision !== input.revision ||
+        (input.scope.kind === "selected-layers" &&
+          (selected.size !== input.scope.nodeIds.length || input.scope.nodeIds.some(id => !selected.has(id))))) {
+        throw new CodegenError("UNAVAILABLE", "画布选区已变更，请重试", true)
+      }
+      return { pin: this.documents.pinCodegenSnapshot(
+        input.sessionId, input, input.scope, directory, signal
+      ) }
+    })
+    return pin
   }
 
   async prepareBriefRun<T>(

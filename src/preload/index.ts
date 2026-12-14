@@ -1,3 +1,5 @@
+import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
+import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
 import { CANVAS_API } from "../shared/design-canvas-app-ipc"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
@@ -1089,6 +1091,16 @@ const api = {
     }
   },
   threads: {
+    ...({
+      listDesignAttachments: threadId => ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.list, threadId),
+      revokeDesignAttachment: (threadId, snapshotId) =>
+        ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.revoke, { threadId, snapshotId }),
+      onDesignAttachmentsChanged: callback => {
+        const receive = (_event: Electron.IpcRendererEvent, threadId: string) => callback(threadId)
+        ipcRenderer.on(DESIGN_ATTACHMENT_IPC.changed, receive)
+        return () => ipcRenderer.removeListener(DESIGN_ATTACHMENT_IPC.changed, receive)
+      }
+    } satisfies DesignAttachmentThreadApi),
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void): (() => void) => {
       const listener = (_: Electron.IpcRendererEvent, change: ChatProjectChange) => callback(change)
       ipcRenderer.on("threads:chatProjectChanged", listener)
@@ -4948,6 +4960,10 @@ const api = {
     }
   },
   design: {
+    describeScope: ((attachment) =>
+      ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.scope, attachment)) satisfies DesignAttachmentApi["describeScope"],
+    attachToThread: ((request) =>
+      ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.attach, request)) satisfies DesignAttachmentApi["attachToThread"],
     canvas: {
       pickImageAssets: (request) => ipcRenderer.invoke(CANVAS_API.pickImageAssets, request),
       placeImage: (request) => ipcRenderer.invoke(CANVAS_API.placeImage, request),

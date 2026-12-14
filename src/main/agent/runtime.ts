@@ -444,6 +444,9 @@ import {
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
 import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
+import { createDesignCapabilityTools, DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
+import type { DesignCapabilityCaller } from "../services/design/capabilities/grant-store"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import { detectJavaProject } from "../lsp"
 import {
   buildAgentsPromptLoadStatusItems,
@@ -711,6 +714,7 @@ const SHARED_TOOL_NAMES = new Set([
   "search_tool",
   "inspect_tool",
   "view_image",
+  ...DESIGN_CAPABILITY_TOOL_NAMES,
   // Different files can progress independently, including while awaiting approval.
   "write_file",
   "edit_file"
@@ -5104,6 +5108,10 @@ export interface CreateAgentRuntimeOptions {
   imDeliveryContext?: ScheduledTaskImDeliveryContext
   /** Skip the manage_skill tool (disable skill evolution for scheduled/heartbeat agents) */
   noSkillEvolutionTool?: boolean
+  /** Keep the built-in design capability tools out of isolated design runtimes. */
+  noDesignCapabilityTools?: boolean
+  /** Host-owned design access for the persisted conversation, including its leaf agents. */
+  designAccess?: { service: DesignCapabilityService; caller: DesignCapabilityCaller }
   /** Enable the interactive user-input tool. Only foreground, user-invoked runs should set this. */
   enableRequestUserInput?: boolean
   /** Trusted Bot presentation only; ordinary callers retain the original question schema. */
@@ -6313,8 +6321,28 @@ The workspace root is: ${fileRoot}`
     )
   }
 
+  if (!options.noDesignCapabilityTools && options.designAccess) {
+    extraTools.push(...createDesignCapabilityTools({
+      ...options.designAccess,
+      abortSignal: sideConversationSignal ?? options.abortSignal
+    }))
+  }
+
   if (options.additionalTools?.length) {
     extraTools.push(...(options.additionalTools as unknown as RuntimeTool[]))
+  }
+
+  // Detached leaves have their own tool policy and abort signal. Their design
+  // access retains the persisted caller and the parent runtime's design-tool ceiling.
+  const filesystemToolDenials = options.filesystemAccess &&
+    blockedToolNamesForAccess(options.filesystemAccess)
+  const inheritedDesignOptions = options.designAccess && {
+    designAccess: options.designAccess,
+    noDesignCapabilityTools: options.noDesignCapabilityTools,
+    blockedToolNames: DESIGN_CAPABILITY_TOOL_NAMES.filter((name) =>
+      runtimeBlockedToolNames.has(name) || filesystemToolDenials?.has(name) ||
+      (options.allowedToolNames !== undefined && !options.allowedToolNames.includes(name))
+    )
   }
 
   if (hasWorkflowTool) {
@@ -6391,6 +6419,7 @@ The workspace root is: ${fileRoot}`
               memoryEnabled: memoryEnabledForThread,
               sharedTaskContext,
               capabilityService: options.capabilityService,
+              ...inheritedDesignOptions,
               agentMode: "normal",
               traceContext: subagentOptions.traceContext,
               disableSubagents: true,
@@ -7021,6 +7050,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7100,6 +7130,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice

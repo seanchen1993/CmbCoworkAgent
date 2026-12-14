@@ -19,6 +19,12 @@ import type { SubagentExportTarget as ExportScope } from "../../shared/subagent-
 import { formatHookDateTime } from "../../shared/hook-time"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { IpcMain, BrowserWindow, dialog, type IpcMainInvokeEvent } from "electron"
+import {
+  designAttachmentThreadIdSchema,
+  designRevokeAttachmentSchema
+} from "../../shared/design-capability"
+import { DESIGN_ATTACHMENT_IPC } from "../../shared/design-capability-ipc"
+import { validateCodegen } from "../../shared/design-codegen-schema"
 import { constants as fsConstants } from "fs"
 import { copyFile, lstat, mkdir } from "fs/promises"
 import path from "path"
@@ -3139,7 +3145,11 @@ async function sideThreadHasNoCheckpoint(threadId: string): Promise<boolean> {
   }
 }
 
-export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService {
+export function registerThreadHandlers(
+  ipcMain: IpcMain,
+  designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
+    "listSnapshots" | "revokeSnapshot" | "revokeThread" | "onThreadWorkspaceCommitted"> | undefined
+): ThreadDeletionService {
   const checkpointHydrations = new Map<number, AbortController>()
   const checkpointHydrationOperations = new Map<string, Set<AbortController>>()
   function beginCheckpointHydration(
@@ -3172,6 +3182,40 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
     hasActiveAgentRun(threadId) || hasPendingApprovalForThread(threadId) ||
     isExternallyManagedThreadRunBusy(threadId, metadata) || workflowRunManager.isActive(threadId) ||
     coordinatorWorkerManager.hasRunningWorkersForThread(threadId))
+
+  function requireAttachmentSender(event: IpcMainInvokeEvent) {
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (window?.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error("设计附件请求来自无效窗口")
+    }
+  }
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.list, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const threadId = validateCodegen(designAttachmentThreadIdSchema, raw)
+    const lease = captureThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!lease || !service) return []
+    const listed = await service.listSnapshots(lease, {})
+    if (listed.ok) return listed.data.items
+    if (listed.error.code === "ACCESS_DENIED") return []
+    throw new Error(listed.error.message)
+  })
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.revoke, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const { threadId, snapshotId } = validateCodegen(designRevokeAttachmentSchema, raw)
+    const lease = requireThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!service) throw new Error("设计附件暂不可用，请重试")
+    await withThreadMutationLeaseLock(lease, async () => {
+      requireAttachmentSender(event)
+      const result = await service.revokeSnapshot(lease, snapshotId)
+      if (!result.ok) throw new Error(result.error.message)
+    })
+    if (!event.sender.isDestroyed()) event.sender.send(DESIGN_ATTACHMENT_IPC.changed, threadId)
+  })
+
   // Read a bounded page of task summaries. The renderer incrementally builds the
   // directory so Electron never structured-clones an unbounded task table.
   ipcMain.handle("threads:list-page", async (event, options?: ThreadSummaryPageOptions) => {
@@ -3571,6 +3615,9 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
               throw new Error("仍有动态工作流在运行，请先等待其完成或取消后再切换模式。")
             }
             const { row } = patchLatestThreadMetadata(threadId, patch)
+            if (latestMetadata.workspacePath !== latestCandidate.workspacePath) {
+              await designCapabilities?.()?.onThreadWorkspaceCommitted(threadId, latestCandidate.workspacePath)
+            }
             return serializeThreadRow(row)
           }
           throw new Error("会话模式状态持续变化，请稍后重试。")
@@ -4229,6 +4276,7 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
         // Avoid a worker startup per item in batches of empty/small tasks.
         dbDeleteThread(threadId)
       }
+      designCapabilities?.()?.revokeThread(threadId)
       void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)

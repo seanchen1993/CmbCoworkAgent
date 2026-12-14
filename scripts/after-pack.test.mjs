@@ -36,7 +36,7 @@ function fixture(t, platform = "darwin") {
   const canvas = join(platform === "darwin" ? resources : join(root, "resources"), "design-canvas")
   const wasm = "assets/canvaskit-test.wasm"
   const files = Object.entries({
-    "index.html": "<!doctype html>", "decoder.html": "<!doctype html>", "compile-dom.html": "<!doctype html>", [wasm]: "test wasm",
+    "index.html": "<!doctype html>", "decoder.html": "<!doctype html>", "compile-dom.html": "<!doctype html>", "export-codegen.html": "<!doctype html>", [wasm]: "test wasm",
     "assets/taffy-test.wasm": "test taffy", "assets/harfbuzz-test.wasm": "test harfbuzz"
   }).map(
     ([path, value]) => {
@@ -112,7 +112,7 @@ test("routes a Windows target to the task-commit Git installer", async (t) => {
 for (const target of ["darwin", "win32", "linux"]) {
   test(`accepts a complete canvas resource manifest on ${target}`, (t) => {
     const f = fixture(t, target)
-    assert.equal(canvasManifest.verifyDesignCanvasResources(dirname(f.canvas)).size, 6)
+    assert.equal(canvasManifest.verifyDesignCanvasResources(dirname(f.canvas)).size, 7)
   })
   test(`rejects a missing decoder entry on ${target}`, async (t) => {
     const f = fixture(t, target)
@@ -129,6 +129,14 @@ for (const target of ["darwin", "win32", "linux"]) {
     manifest.files = manifest.files.filter((file) => file.path !== "compile-dom.html")
     writeFileSync(path, JSON.stringify(manifest))
     await assert.rejects(afterPack(f.context), /missing compile-dom\.html/)
+  })
+  test(`rejects a missing codegen exporter entry on ${target}`, async (t) => {
+    const f = fixture(t, target)
+    const path = join(f.canvas, "manifest.json")
+    const manifest = JSON.parse(readFileSync(path, "utf8"))
+    manifest.files = manifest.files.filter((file) => file.path !== "export-codegen.html")
+    writeFileSync(path, JSON.stringify(manifest))
+    await assert.rejects(afterPack(f.context), /missing export-codegen\.html/)
   })
   test(`rejects missing CanvasKit WASM on ${target}`, async (t) => {
     const f = fixture(t, target)

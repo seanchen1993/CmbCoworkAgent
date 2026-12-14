@@ -101,7 +101,7 @@ export function exportSceneJson(
   return json
 }
 
-export function loadSceneJson(json: string): {
+export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, Uint8Array>): {
   graph: SceneGraph
   pageId: string
   revision: number
@@ -168,7 +168,8 @@ export function loadSceneJson(json: string): {
 
   graph.rootId = source.rootId
   graph.nodes = source.nodes
-  graph.images = source.images
+  if (binaryImages && source.images.size) throw new Error("Mixed scene image transports")
+  graph.images = binaryImages ? new Map(binaryImages) : source.images
   graph.variables = source.variables
   graph.variableCollections = source.variableCollections
   graph.enabledLibraries = source.enabledLibraries

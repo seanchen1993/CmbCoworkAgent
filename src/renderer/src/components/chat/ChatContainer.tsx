@@ -1,3 +1,4 @@
+import { findDesignHandoffSkill, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { prepareBtwComposerFocus } from "@/lib/btw-composer-focus"
@@ -43,6 +44,7 @@ import {
   ChatUserImagePresentationContext
 } from "./chat-presentation-context"
 import { MessageImageGallery } from "./MessageImageGallery"
+import { DesignAttachmentChips } from "./DesignAttachmentChips"
 import { QueuedMessageActions } from "./QueuedMessageActions"
 import { projectBotExecution } from "@/lib/bot-execution-visibility"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
@@ -105,7 +107,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
-import { selectThreadSummary, useAppStore } from "@/lib/store"
+import { isThreadDeletionPending, isThreadRetired, selectThreadSummary, useAppStore } from "@/lib/store"
 import { GitChangeNotice } from "@/components/git/GitChangeNotice"
 import {
   consumePendingHarnessNextAction,
@@ -291,7 +293,7 @@ import {
   runFrozenImageOutbox,
   type ImageSendPhase
 } from "@/lib/image-outbox"
-import { threadIncarnationKey } from "../../../../shared/thread-incarnation"
+import { matchesThreadIncarnationSnapshot, threadIncarnationKey } from "../../../../shared/thread-incarnation"
 import {
   getQueuedModelContent,
   getQueuedDisplayContent,
@@ -2497,6 +2499,8 @@ export function ChatContainer({
     harnessAgentmdLoadStatus,
     currentModel,
     draftInput: input,
+    pendingDesignHandoffs,
+    setDesignHandoff,
     draftPromptHistoryCursor,
     draftBotReplyTo,
     draftBotMentions,
@@ -6189,6 +6193,148 @@ export function ChatContainer({
       slashResetSelection()
     },
     [clearCapabilityQuery, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
+  )
+
+  const ownsDesignHandoffComposer = useAppStore(
+    (state) =>
+      state.mainView === "thread" &&
+      state.currentThreadId === threadId &&
+      !state.showCustomizeView
+  )
+  const designHandoffReady =
+    surface === "default" &&
+    visible &&
+    ownsDesignHandoffComposer &&
+    !readOnly &&
+    !managedTurn &&
+    Boolean(workspacePath) &&
+    !historyLoading &&
+    !historyRestorationPending &&
+    !historyRestorationFailed
+  const canUseDesignHandoff =
+    designHandoffReady && !isLoading && !pendingUserInput && !pendingApproval
+  const canPrefillDesignHandoff =
+    canUseDesignHandoff &&
+    !input.trim() &&
+    !hasPendingFilePayload &&
+    !selectedSkill &&
+    !selectedBuiltinBrowser &&
+    !draftBotReplyTo &&
+    !draftBotMentions?.length
+
+  const applyDesignHandoff = useCallback(
+    async (
+      handoff: DesignComposerHandoff,
+      action: "prefill" | "insert" | "prompt",
+      isAvailable: () => boolean
+    ) => {
+      const currentDraft = () => {
+        const app = useAppStore.getState()
+        const thread = selectThreadSummary(app, threadId)
+        const draft = threadContext.getThreadState(threadId)
+        if (
+          !canUseDesignHandoff ||
+          !isAvailable() ||
+          !chatViewMountedRef.current ||
+          readOnlyRef.current ||
+          managedTurnRef.current ||
+          app.mainView !== "thread" ||
+          app.showCustomizeView ||
+          app.currentThreadId !== threadId ||
+          !thread ||
+          isThreadRetired(threadId) ||
+          isThreadDeletionPending(threadId) ||
+          handoff.threadId !== threadId ||
+          handoff.workspacePath !== draft.workspacePath ||
+          thread.metadata?.workspacePath !== handoff.workspacePath ||
+          !matchesThreadIncarnationSnapshot(threadDraftIncarnation(thread), handoff.incarnation) ||
+          Date.parse(handoff.expiresAt) <= Date.now() ||
+          draft.pendingDesignHandoffs?.[handoff.snapshotId] !== handoff ||
+          draft.historyLoading ||
+          draft.historyRestorationPending ||
+          draft.historyRestorationFailed ||
+          draft.scheduledTaskLoading ||
+          draft.pendingUserInput ||
+          draft.pendingApproval ||
+          isComposingRef.current ||
+          threadContext.getStreamData(threadId).isLoading ||
+          liveSubmitPreparingThreads.has(threadId)
+        )
+          return
+        return draft
+      }
+
+      const before = currentDraft()
+      if (!before) return
+      const requestedSkill = action === "prompt" ? undefined : handoff.skill
+      const existingSkill = before.draftSkill
+      if (
+        action === "prefill" &&
+        (before.draftInput.trim() ||
+          before.draftAttachments.length ||
+          before.draftMentionedWorkspaceFiles.length ||
+          existingSkill ||
+          before.draftBuiltinBrowser ||
+          before.draftBotReplyTo ||
+          before.draftBotMentions?.length)
+      )
+        return
+      if (
+        requestedSkill &&
+        (before.draftBuiltinBrowser ||
+          (existingSkill &&
+            (existingSkill.name !== requestedSkill.name ||
+              existingSkill.path !== requestedSkill.path)))
+      ) {
+        toast.info("当前草稿已有技能或能力。可仅插入设计提示。")
+        return
+      }
+
+      let skill: NonNullable<typeof selectedSkill> | undefined
+      if (requestedSkill) {
+        try {
+          const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion)
+          if (!currentDraft()) return
+          if (isSkillCatalogFresh(catalog, useAppStore.getState().pluginVersion)) {
+            const { skills, disabledSkillIds } = projectChatSkillCatalog(catalog)
+            const match = findDesignHandoffSkill(requestedSkill, skills, disabledSkillIds)
+            if (match) skill = { name: match.name, path: match.path, restored: true }
+          }
+        } catch {
+          if (!currentDraft()) return
+        }
+        if (!skill) {
+          toast.info("所选技能暂不可用。可仅插入设计提示，或重试。")
+          return
+        }
+      }
+
+      const latest = currentDraft()
+      if (
+        !latest ||
+        latest.draftInput !== before.draftInput ||
+        latest.draftSkill !== before.draftSkill ||
+        latest.draftBuiltinBrowser !== before.draftBuiltinBrowser ||
+        (action === "prefill" &&
+          (latest.draftAttachments.length ||
+            latest.draftMentionedWorkspaceFiles.length ||
+            latest.draftBotReplyTo ||
+            latest.draftBotMentions?.length))
+      )
+        return
+      const text = latest.draftInput.trim()
+        ? latest.draftInput + "\n\n" + handoff.prompt
+        : handoff.prompt
+      if (text.trim().length > MAX_INPUT_CHARS) {
+        toast.error("插入后会超过消息长度上限。可复制提示后编辑。")
+        return
+      }
+      const actions = threadContext.getThreadActions(threadId)
+      actions.setDraftInput(text)
+      if (skill && !existingSkill) actions.setDraftSkill(skill)
+      actions.setDesignHandoff(handoff.snapshotId)
+    },
+    [canUseDesignHandoff, threadContext, threadId]
   )
 
   async function openSideQuestion(question: string, clearComposer = true) {
@@ -11380,6 +11526,22 @@ export function ChatContainer({
                             )}
                           </div>
                         </div>
+                      )}
+                      {surface === "default" && !managedTurn && workspacePath && (
+                        <DesignAttachmentChips
+                          key={JSON.stringify([threadId, workspacePath])}
+                          threadId={threadId}
+                          running={isLoading}
+                          input={input}
+                          setInput={setInput}
+                          handoffs={pendingDesignHandoffs}
+                          prefillReady={designHandoffReady}
+                          canPrefill={canPrefillDesignHandoff}
+                          canApplyHandoff={canUseDesignHandoff}
+                          onApplyHandoff={applyDesignHandoff}
+                          onClearHandoff={setDesignHandoff}
+                          className={composerRightClearanceClass ?? undefined}
+                        />
                       )}
                       {/* Textarea */}
                       {managedTurn?.mentionOptions ? (

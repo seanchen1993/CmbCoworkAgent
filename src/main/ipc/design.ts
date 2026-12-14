@@ -70,7 +70,22 @@ import type { DesignTemplateReference, DesignTemplateImportResult, DesignTemplat
 import { normalizeTemplateSystemKey } from "../../shared/design-template"
 import { resolveTemplateAssociation, validateTemplateSelection } from "../services/design/template-association"
 import Store from "electron-store"
-import { getDb } from "../db"
+import { getDb, getThreadCore } from "../db"
+import { canonicalDesignWorkspace } from "../services/design/capabilities/grant-store"
+import { DesignCapabilityService } from "../services/design/capabilities/service"
+import { captureThreadIncarnation } from "../services/thread-incarnation"
+import { parseThreadMetadata } from "../services/thread-metadata"
+import { requireThreadMutationLease, withThreadMutationLeaseLock } from "./thread-run-mutation-lock"
+import {
+  designAttachToThreadSchema,
+  designCanvasAttachmentSchema,
+  type DesignThreadAttachment
+} from "../../shared/design-capability"
+import { DESIGN_ATTACHMENT_IPC } from "../../shared/design-capability-ipc"
+import { CodegenError } from "../../shared/design-codegen"
+import { validateCodegen } from "../../shared/design-codegen-schema"
+import { hasOrdinaryLocalConversationShape, isRegularChatThread } from "../../shared/thread-search-scope"
+import { matchesThreadIncarnationSnapshot, type ThreadIncarnationSnapshot } from "../../shared/thread-incarnation"
 import { DesignSessionStore } from "../services/design/session-store"
 import { DesignRunManager } from "../services/design/run-manager"
 import { DesignDraftPublisher } from "../services/design/draft-preview"
@@ -2127,7 +2142,8 @@ function createDesignRuntime(options: Parameters<typeof createAgentRuntime>[0]) 
     noSkillEvolutionTool: true,
     enableAgentsPrompt: false,
     maxRetryAttempts: DESIGN_MODEL_MAX_RETRY_ATTEMPTS,
-    ...options
+    ...options,
+    noDesignCapabilityTools: true
   })
 }
 
@@ -2183,6 +2199,7 @@ function sleepDesignRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
 // ─────────────────────────────────────────────────────────
 
 export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) => boolean): {
+  capabilities: DesignCapabilityService
   shutdownCanvas(): Promise<void>
 } {
   const watchedAssetOwners = new WeakSet<WebContents>()
@@ -2782,6 +2799,18 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       }
     }
   })
+  const capabilities = new DesignCapabilityService({
+    root: path.join(app.getPath("userData"), "design-capabilities"),
+    documents: canvasDocuments,
+    sessions: sessionStore,
+    readThread: threadId => {
+      const row = getThreadCore(threadId)
+      return row ? {
+        incarnation: captureThreadIncarnation(row),
+        workspacePath: parseThreadMetadata(row.metadata).workspacePath
+      } : null
+    }
+  })
   void canvasDocuments.replay().catch((error) => console.warn("[Design Canvas] Startup recovery failed", error))
   app.on("will-quit", () => manager.interruptAll())
   approvalDecisionBroker.subscribePending((registration) => {
@@ -2934,7 +2963,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   })
   function requireCanvasSubscriber(event: IpcMainInvokeEvent, id: string) {
     const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
+    if (!owner || owner.isDestroyed() || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
       (isCanvasOwner && !isCanvasOwner(owner)) || !subscribers.get(event.sender.id)?.has(id))
       throw new Error("此窗口未打开画布会话")
     return owner
@@ -2945,6 +2974,92 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     if (!access) throw new Error("请等离线画布加载完成后再提交")
     return access.attachmentId
   }
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.scope, async (event, raw: unknown) => {
+    const attachment = validateCodegen(designCanvasAttachmentSchema, raw)
+    const owner = requireCanvasSubscriber(event, attachment.sessionId)
+    canvasDocuments.current(attachment.sessionId)
+    const scope = await canvasController.describeCodegenScope(owner, attachment)
+    requireCanvasSubscriber(event, attachment.sessionId)
+    return scope
+  })
+
+  const attachmentRequests = new WeakMap<WebContents, Map<string, {
+    fingerprint: string
+    incarnation: ThreadIncarnationSnapshot
+    result: Promise<DesignThreadAttachment>
+    expiresAt?: number
+  }>>()
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.attach, (event, raw: unknown) => {
+    const { requestId, threadId, attachmentId, requireSameWorkspace, ...selection } = validateCodegen(
+      designAttachToThreadSchema,
+      raw
+    )
+    const { sessionId, expectedRevision } = selection
+    const requireAccess = () => {
+      const owner = requireCanvasSubscriber(event, sessionId)
+      const access = canvasController.openAgentAccess(sessionId, owner, attachmentId)
+      if (!access) throw new Error("画布连接已变更，请刷新选区后重试")
+      return { owner, signal: access.signal }
+    }
+    requireAccess()
+    const lease = requireThreadMutationLease(threadId, "编码会话已不存在，请重新选择")
+    let requests = attachmentRequests.get(event.sender)
+    if (!requests) attachmentRequests.set(event.sender, (requests = new Map()))
+    for (const [id, entry] of requests) {
+      if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) requests.delete(id)
+    }
+    const fingerprint = sourceHash(JSON.stringify([threadId, attachmentId, requireSameWorkspace, selection]))
+    const previous = requests.get(requestId)
+    if (previous) {
+      if (previous.fingerprint !== fingerprint ||
+          !matchesThreadIncarnationSnapshot(previous.incarnation, lease.incarnation)) {
+        throw new Error("发送请求已用于其他会话或选区，请重新发送")
+      }
+      return previous.result
+    }
+
+    const result = withThreadMutationLeaseLock(lease, async (row) => {
+      const metadata = parseThreadMetadata(row.metadata)
+      if (!isRegularChatThread({ thread_id: row.thread_id, metadata }) ||
+          !hasOrdinaryLocalConversationShape(metadata)) {
+        throw new Error("请选择本地编码会话")
+      }
+      const { owner, signal } = requireAccess()
+      // Always capture from the canvas workspace. The grant independently binds
+      // the snapshot to the target thread's current workspace and incarnation.
+      const { workspace } = canvasDocuments.current(sessionId)
+      if (requireSameWorkspace) {
+        const [source, target] = await Promise.all([
+          canonicalDesignWorkspace(workspace),
+          canonicalDesignWorkspace(metadata.workspacePath)
+        ])
+        if (!source || source !== target) {
+          throw new CodegenError("UNAVAILABLE", "画布工作区已变更，请刷新选区后重试", true)
+        }
+      }
+      const pushed = await capabilities.grantPush(lease, selection, async (directory, captureSignal) => {
+        requireAccess()
+        const pin = await canvasController.captureCodegenSnapshot(owner, {
+          ...selection, attachmentId, workspace, revision: expectedRevision
+        }, directory, captureSignal)
+        requireAccess()
+        return pin
+      }, signal)
+      if (!pushed.ok) {
+        throw new CodegenError(pushed.error.code, pushed.error.message, pushed.error.retryable)
+      }
+      return { ...pushed.data, threadId }
+    })
+    const entry = { fingerprint, incarnation: lease.incarnation, result, expiresAt: undefined as number | undefined }
+    requests.set(requestId, entry)
+    const sender = event.sender
+    void result.then((attached) => {
+      entry.expiresAt = Date.parse(attached.expiresAt)
+      if (!sender.isDestroyed()) sender.send(DESIGN_ATTACHMENT_IPC.changed, threadId)
+    }, () => requests.delete(requestId))
+    return result
+  })
 
   function replaySubmission(id: string, requestId: string) {
     const previous = sessionStore.findRequest(requestId)
@@ -3331,7 +3446,9 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
           throw new Error("此窗口未打开画布会话")
         canvasDocuments.assertEditable(id)
         await canvasController.flushSession(owner, id)
-        return canvasDocuments.move(id, nextWorkspacePath)
+        const moved = await canvasDocuments.move(id, nextWorkspacePath)
+        if (moved.workspacePath !== current.workspacePath) capabilities.revokeSession(id)
+        return moved
       }
       manager.assertNoPendingEdit(id)
       if (current.activeRunId) throw new Error("设计运行中无法切换工作目录，请先停止任务")
@@ -3395,7 +3512,9 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         manager.stop(id)
         await manager.waitForCanvas(id)
         await canvasController.closeSession(owner, id)
-        return await canvasDocuments.remove(id)
+        await canvasDocuments.remove(id)
+        capabilities.revokeSession(id)
+        return
       } finally {
         finishDelete()
       }
@@ -5419,9 +5538,9 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       return { filePath }
     }
   )
-  return { shutdownCanvas: async () => {
+  return { capabilities, shutdownCanvas: async () => {
     manager.interruptAll()
-    await Promise.all([canvasController.shutdownDomImports(), canvasController.shutdownPixsoImports(), canvasController.shutdown(),
+    await Promise.all([capabilities.close(), canvasController.shutdownDomImports(), canvasController.shutdownPixsoImports(), canvasController.shutdown(),
       ...manager.list().filter((session) => session.kind === "canvas").map((session) => manager.waitForCanvas(session.id))])
   } }
 }

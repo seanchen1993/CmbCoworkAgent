@@ -54,6 +54,13 @@ export interface DesignSessionSummary {
   hasPendingApproval: boolean
 }
 
+export interface CanvasSessionHeadItem {
+  sessionId: string
+  workspacePath: string
+  title: string
+  revision: number
+}
+
 /** Separate from model checkpoints: this is the durable, user-visible transcript. */
 export class DesignSessionStore {
   constructor(private readonly db: NativeSqliteAdapter) {
@@ -131,6 +138,23 @@ export class DesignSessionStore {
     return this.rows("SELECT * FROM design_sessions")
       .map((row) => this.decode(row))
       .sort((left, right) => compareDesignSessionOrder(left.meta, right.meta))
+  }
+
+  listCanvasHeadsPage(after: string, limit: number): CanvasSessionHeadItem[] {
+    return this.rows(
+      `SELECT s.id, s.workspace_path, h.revision,
+        CASE WHEN json_valid(s.meta) THEN json_extract(s.meta, '$.title') END AS title
+      FROM design_sessions s JOIN design_canvas_head h ON h.session_id = s.id
+      WHERE s.id > ? AND s.workspace_path IS NOT NULL
+        AND CASE WHEN json_valid(s.meta) THEN json_extract(s.meta, '$.kind') END = 'canvas'
+      ORDER BY s.id LIMIT ?`,
+      [after, limit]
+    ).map(row => ({
+      sessionId: String(row.id),
+      workspacePath: String(row.workspace_path),
+      title: typeof row.title === "string" ? row.title : "离线画布",
+      revision: Number(row.revision)
+    }))
   }
 
   listSummaries(): DesignSessionSummary[] {
