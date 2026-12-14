@@ -112,7 +112,7 @@ export function RequirementStatusTags({
       activeLabel: "已规范",
       icon: FileCheck2,
       activeDescription:
-        "这个需求特性已经生成了规范的 PRD 文件，可以查看完整的需求说明和功能清单。",
+        "这个需求特性已经通过Agent沟通生成了规范的 PRD 文件，点击可以查看完整的需求说明和功能清单。",
       inactiveDescription:
         "这个需求特性还没有生成规范的 PRD 文件。完成需求沟通和专家分析后，就会变为“已规范”。"
     },
@@ -125,7 +125,7 @@ export function RequirementStatusTags({
         ? "这个需求特性已经有可查看的页面原型，可以用来确认页面样式和操作流程。"
         : "这个需求特性已经创建设计会话，可以返回会话继续沟通和完善原型。",
       inactiveDescription:
-        "这个需求特性还没有页面原型。完成原型设计后，就可以在这里查看并确认效果。"
+        "这个需求特性还没有跳转到设计模式创建会话"
     },
     {
       hideForSpace: true,
@@ -143,7 +143,7 @@ export function RequirementStatusTags({
       activeLabel: "开发中",
       icon: Code2,
       activeDescription: "这个需求已经创建开发会话，可以继续进入项目模式推进实现。",
-      inactiveDescription: "这个需求尚未创建开发会话。点击“去开发”可以选择代码目录并开始开发。"
+      inactiveDescription: "这个需求尚未跳转到项目模式并且创建会话"
     }
   ]
 

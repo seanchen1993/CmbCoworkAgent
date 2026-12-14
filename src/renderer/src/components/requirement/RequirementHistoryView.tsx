@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronLeft, ChevronRight, Plus, Search } from "lucide-react"
+import { ChevronLeft, ChevronRight, Info, Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -390,6 +390,12 @@ export function RequirementHistoryView({
               )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {sourceFilter === "space" && (
+                <div className="mb-3 flex shrink-0 items-center gap-2 rounded-lg border border-primary/15 bg-primary/5 px-3 py-2 text-xs text-muted-foreground" role="note">
+                  <Info className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <span>此处数据与「精益之星 → 交付规划 → 需求池」一致。</span>
+                </div>
+              )}
               {sourceFilter === "space" ? (
                 <StatusFilterRow
                   key="space"
