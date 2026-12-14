@@ -11,6 +11,11 @@ export const THREAD_ATTACHMENT_SURFACES: readonly string[] = [
   "default", "requirement-session", "harness-project", "harness-feature-session"
 ]
 
+function supportsThreadUpload(file: File) {
+  const dot = file.name.lastIndexOf(".")
+  return dot > 0 && chatUploadExtensions.includes(file.name.slice(dot).toLowerCase())
+}
+
 type ClipboardImage = { filename: string; token: string; size: number }
 export type ComposerFileInput = { kind: "file"; file: File } |
   { kind: "clipboard-request"; metadata: Promise<ClipboardImage | null> } |
@@ -309,6 +314,16 @@ export class ComposerFileJobs {
     const reservable: ComposerFileRow[] = []
     for (const row of rows) {
       const input = this.inputs.get(row.id)
+      // A single unsupported File would otherwise reject the whole reservation.
+      // Keep its position for reselection without reading or retaining its bytes.
+      if (scope.kind === "thread" && input?.kind === "file" && !supportsThreadUpload(input.file)) {
+        if (this.current(row.id, row.attempt)) {
+          this.inputs.delete(row.id)
+          this.fail(row.id, new Error(/\.doc$/i.test(input.file.name)
+            ? "请将原文件另存为 docx 格式后重新选择。" : "不支持此文件格式，请重新选择或移除。"))
+        }
+        continue
+      }
       if (input?.kind === "clipboard-request") {
         try {
           const image = await input.metadata
@@ -485,7 +500,7 @@ export function readComposerPaste(data: DataTransfer, trusted: boolean, allowAll
   // Match the textarea's LF value before computing any offsets or folding text.
   const text = data.getData("text/plain").replace(/\r\n?/g, "\n")
   const list = Array.from(data.files ?? [])
-  const supported = (file: File) => allowAllFiles || chatUploadExtensions.some(ext => file.name.toLowerCase().endsWith(ext))
+  const supported = (file: File) => allowAllFiles || supportsThreadUpload(file)
   // Choose one clipboard representation, then give every file in it a job.
   // Filtering individual entries could silently send only part of the batch.
   const useList = list.some(supported)

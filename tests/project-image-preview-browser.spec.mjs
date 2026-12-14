@@ -72,6 +72,7 @@ try {
     import React, { useCallback, useState } from "react"
     import { createRoot } from "react-dom/client"
     import "/src/renderer/src/index.css"
+    import { THREAD_ATTACHMENT_SURFACES } from "/src/renderer/src/lib/composer-file-jobs.ts"
     import { MessageImageGallery } from "/src/renderer/src/components/chat/MessageImageGallery.tsx"
     import { AttachmentImagePreview } from "/src/renderer/src/components/chat/AttachmentImagePreview.tsx"
     import { MessageBubble } from "/src/renderer/src/components/chat/MessageBubble.tsx"

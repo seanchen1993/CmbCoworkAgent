@@ -6742,7 +6742,9 @@ export function ChatContainer({
   )
   const botCaret = botInputRef.current?.selectionStart ?? input.length
 
-  const allowWorkspaceImages = desktopImageSurface && !managedTurn && !readOnly
+  // Requirement sessions accept user-selected files, but do not expose
+  // workspace image suggestions or the ordinary message gallery.
+  const allowWorkspaceImages = desktopImageSurface && surface !== "requirement-session" && !managedTurn && !readOnly
   const latestModelSelection = useRef(currentModel)
   latestModelSelection.current = currentModel
   const presentedDelivery = useRef<BotAttachmentRecipient[]>(undefined)
@@ -6832,7 +6834,7 @@ export function ChatContainer({
   const presentUserImages = useCallback((message: Message) => {
     // A re-linked thread may contain inputs owned by an earlier work of the same Bot.
     if (!(linkedImageHistory && message.botHistoryInputOrigin?.hasInputImages) &&
-        (!desktopImageSurface || managedUpload)) {
+        (!desktopImageSurface || surface === "requirement-session" || managedUpload)) {
       const managedImages = parentImagePresentation?.(message)
       if (managedImages != null || surface !== "bot" || !desktopWorkId) return managedImages
     }
@@ -6849,7 +6851,7 @@ export function ChatContainer({
     desktopWorkId, linkedImageHistory, parentImagePresentation
   ])
   useEffect(() => {
-    if (!allowWorkspaceImages || historyOnly || restoredBotDraftError || historyLoading || !currentThread ||
+    if (!inlineEnabled || managedTurn || readOnly || historyOnly || restoredBotDraftError || historyLoading || !currentThread ||
         currentThread.metadata?.botId || currentThread.metadata?.botWorkId ||
         currentThread.metadata?.botLocalConversation) return
     const savedWorkspace = currentThread.metadata?.workspacePath
@@ -6876,7 +6878,7 @@ export function ChatContainer({
       if (active) toast.error("无法核对当前工作区，附件草稿暂未恢复。")
     })
     return () => { active = false; stop?.() }
-  }, [allowWorkspaceImages, historyOnly, restoredBotDraft, restoredBotDraftError, historyLoading, currentThread,
+  }, [managedTurn, readOnly, historyOnly, restoredBotDraft, restoredBotDraftError, historyLoading, currentThread,
     imageDraftBinding, threadContext, workspacePath, fileJobs.controller, inlineEnabled, inline])
   const atFileMentions = useAtFileMentions({
     allowImages: allowWorkspaceImages || Boolean(inspectBotMention),

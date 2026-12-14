@@ -8,6 +8,7 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
 import { createElectronStream } from "./electron-stream"
+import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { InlineComposerSession } from "./inline-composer-session"
 import {
   forgetCompactStopBeforeGuideReply,
@@ -70,7 +71,7 @@ it("checks detached file receipts after hydration without installing a second dr
   const recoverHandoffs = vi.fn()
   const bindOrdinaryImageDraft = vi.fn()
   const bindings = {
-    allowWorkspaceImages: true, historyOnly: false, restoredBotDraft: true, restoredBotDraftError: null,
+    managedTurn: undefined, readOnly: false, historyOnly: false, restoredBotDraft: true, restoredBotDraftError: null,
     historyLoading: false, currentThread: { metadata: { workspacePath: "/work" } }, workspacePath: "/work",
     normalizeGitWorkspacePathKey: (value: string) => value, fileJobs: { controller: { recoverHandoffs } },
     bindOrdinaryImageDraft, threadId: "active", inlineEnabled: true, inline: {},
@@ -82,7 +83,8 @@ it("checks detached file receipts after hydration without installing a second dr
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
   const run = new Function(...Object.keys(bindings), js + "\nreturn callback()")
-  for (const guard of [{ historyLoading: true }, { historyOnly: true }, { allowWorkspaceImages: false },
+  for (const guard of [{ historyLoading: true }, { historyOnly: true }, { inlineEnabled: false },
+    { managedTurn: {} }, { readOnly: true },
     { restoredBotDraftError: "暂时无法恢复" }, { workspacePath: "/elsewhere" },
     { currentThread: { metadata: { workspacePath: "/work", botId: "linked" } } }]) {
     run(...Object.values({ ...bindings, ...guard }))
@@ -521,6 +523,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
   const bindings: Record<string, unknown> = {
     React,
     chatUploadLabel,
+    THREAD_ATTACHMENT_SURFACES,
     MAX_ATTACHMENT_PICKER_FILES,
     MAX_ATTACHMENT_TOTAL_CHARS,
     IconPopoverButton,
@@ -677,7 +680,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     promptHistory: { browsing: false },
     enabledSkillsForSlash: [],
     inline: new InlineComposerSession(),
-    attachmentV2WriteEnabled, legacyLiteralAttachmentError,
+    THREAD_ATTACHMENT_SURFACES, attachmentV2WriteEnabled, legacyLiteralAttachmentError,
     useSlashCommands: (params: Parameters<typeof buildSlashPopoverMode>[0]) => ({ mode: buildSlashPopoverMode(params) }),
     useAtFileMentions: (params: { disabled: boolean }) => params,
     BUILTIN_BROWSER_COMMAND,

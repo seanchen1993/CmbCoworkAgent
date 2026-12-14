@@ -246,7 +246,14 @@ export function botAttachmentPlugin() {
         const inside = TextSelection.near(doc.resolve(at)).from
         update.insert(update.mapping.map(inside), node)
       })
-      return update.docChanged ? update : null
+      // Backspace temporarily steps over an atom to delete the preceding
+      // character. Once that edit lands, type or insert after the card again.
+      if (update.selection.empty) {
+        const head = update.selection.head
+        const at = skipAttachments(update.doc, head, 1)
+        if (at !== head) update.setSelection(TextSelection.create(update.doc, at))
+      }
+      return update.docChanged || update.selectionSet ? update : null
     }
   })
 }
