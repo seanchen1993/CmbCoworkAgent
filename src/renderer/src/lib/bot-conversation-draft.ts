@@ -106,6 +106,7 @@ function inDraftWorkspace(file: FileAttachment, root: string) {
 // edits (including ordinary text, which is not persisted) only for that lifetime.
 type OrdinaryDraftScope = {
   key: string
+  parked?: boolean
   unsaved: Map<string, ReturnType<typeof composerDraft>["draft"]>
 }
 const ordinaryScopes = new WeakMap<ThreadActions, OrdinaryDraftScope>()
@@ -148,6 +149,7 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   const actions = context.getThreadActions(id)
   const scope: OrdinaryDraftScope = ordinaryScopes.get(actions) ?? { key, unsaved: new Map() }
   ordinaryScopes.set(actions, scope)
+  scope.parked = false
   let saved = false
   const state = context.getThreadState(id)
   // The previous tab may have unmounted before the workspace changed. The new
@@ -189,7 +191,8 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   }
   let pending = jobs?.hasUnresolved() ?? false
   const save = () => {
-    if (isThreadRetired(id) || normalizeGitWorkspacePathKey(context.getThreadState(id).workspacePath ?? "") !== root)
+    if (scope.parked || isThreadRetired(id) ||
+        normalizeGitWorkspacePathKey(context.getThreadState(id).workspacePath ?? "") !== root)
       return null
     const { draft, empty } = composerDraft(context, id)
     const orderedDraft = inline?.semanticParts(draft.text) ? inline.current(draft.text) : draft.inline
@@ -331,10 +334,10 @@ export function chatFileJobDraftKey(surface: string, threadId: string, workspace
 export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinaryThreadRef,
   workspace?: string | null): (() => void) | undefined {
   const current = composerDraft(context, ref.threadId)
-  const scope = { kind: "thread" as const, threadId: ref.threadId, workspacePath: workspace ?? null }
+  const jobScope = { kind: "thread" as const, threadId: ref.threadId, workspacePath: workspace ?? null }
   const { token, legacyCreatedAt } = ref.incarnation
   if (["default", "harness-project", "harness-feature-session"].some(surface =>
-    hasPendingComposerFileJobs(chatFileJobDraftKey(surface, ref.threadId, workspace, scope, { token, legacyCreatedAt }))))
+    hasPendingComposerFileJobs(chatFileJobDraftKey(surface, ref.threadId, workspace, jobScope, { token, legacyCreatedAt }))))
     throw new Error("普通聊天仍有未确认的附件，请先处理或移除，再关联 Bot。")
   const root = normalizeGitWorkspacePathKey(workspace ?? "")
   const key = botThreadDraftKey(ref.threadId)
@@ -356,6 +359,13 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
   if (draft.inline) botLayoutFromInline(draft.inline, draft.attachments)
   const storage = globalThis.localStorage
   const original = storage.getItem(key)
+  const actions = context.getThreadActions(ref.threadId)
+  const scope = ordinaryScopes.get(actions)
+  if (!current.empty && workspace !== undefined && scope && scope.key !== ordinaryKey)
+    throw new Error("原草稿的附件属于其他工作区，请先返回原工作区处理。")
+  const resident = scope?.key === ordinaryKey && !current.empty ? scope : undefined
+  const source = cold?.draft || resident ? storage.getItem(ordinaryKey) : null
+  const unsaved = resident?.unsaved.get(ordinaryKey)
   const attachments = draft.attachments.some(file => !file.botInputId && !file.originalUnavailable)
     ? draft.attachments.map(file => {
         if (file.botInputId || file.originalUnavailable) return file
@@ -366,17 +376,38 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
     : draft.attachments
   writeThreadComposerDraft(ref, { ...draft, attachments })
   const written = storage.getItem(key)
-  if (!current.empty && attachments !== draft.attachments)
-    context.getThreadActions(ref.threadId).setDraftAttachments(attachments)
-  if (written === original && attachments === draft.attachments) return
-  // Leave a newer write or a completed deletion untouched.
-  return () => {
+  // Move only this workspace's copy after the thread record is durable. A lost
+  // link reply keeps the draft parked. An explicitly rejected link rolls it back.
+  let moved = false
+  const rollback = () => {
+    if (resident) resident.parked = false
     if (storage.getItem(key) !== written) return
+    if (moved && source !== null && storage.getItem(ordinaryKey) === null)
+      storage.setItem(ordinaryKey, source)
+    if (unsaved && resident && !resident.unsaved.has(ordinaryKey))
+      resident.unsaved.set(ordinaryKey, unsaved)
     if (attachments !== draft.attachments && context.getThreadState(ref.threadId).draftAttachments === attachments)
-      context.getThreadActions(ref.threadId).setDraftAttachments(draft.attachments)
+      actions.setDraftAttachments(draft.attachments)
     if (original === null) storage.removeItem(key)
     else storage.setItem(key, original)
   }
+  try {
+    if (source !== null && storage.getItem(ordinaryKey) === source) {
+      storage.removeItem(ordinaryKey)
+      moved = true
+    }
+    if (resident) {
+      // The ordinary editor can still be mounted when we convert the files.
+      resident.parked = true
+      resident.unsaved.delete(ordinaryKey)
+    }
+    if (!current.empty && attachments !== draft.attachments)
+      actions.setDraftAttachments(attachments)
+  } catch (error) {
+    rollback()
+    throw error
+  }
+  return rollback
 }
 
 export function loadBotConversationDraft(hostId: string, botId: string, workId?: string) {

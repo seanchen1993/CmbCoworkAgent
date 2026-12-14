@@ -69,6 +69,8 @@ export const botDraftContentSchema = z.object({
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 
+const MAX_DRAFT_RECORD_CHARS = 1_000_000
+
 /** Per-conversation records only; no transcript, checkpoints or file bytes. */
 export function saveBotDraftRecord<T>(
   key: string,
@@ -81,7 +83,12 @@ export function saveBotDraftRecord<T>(
     if (!storage) return null
     const value = schema.parse(record)
     if (empty) storage.removeItem(key)
-    else storage.setItem(key, JSON.stringify(value))
+    else {
+      const serialized = JSON.stringify(value)
+      if (serialized.length > MAX_DRAFT_RECORD_CHARS)
+        return "草稿过大，暂未保存到本机。请保留当前窗口，缩短内容后重试。"
+      storage.setItem(key, serialized)
+    }
     return null
   } catch {
     return "草稿暂未保存到本机，请保留当前窗口并重试。"
@@ -98,7 +105,7 @@ export function loadBotDraftRecord<T>(
   try {
     const value = globalThis.localStorage?.getItem(key)
     if (!value) return {}
-    if (value.length > 1_000_000) throw new Error("Oversized draft")
+    if (value.length > MAX_DRAFT_RECORD_CHARS) throw new Error("Oversized draft")
     return { draft: schema.parse(JSON.parse(value)) }
   } catch {
     return { error: "未能恢复这份草稿，本机记录仍保留；请先检查后再继续编辑。" }

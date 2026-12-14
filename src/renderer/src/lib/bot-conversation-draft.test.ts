@@ -609,6 +609,29 @@ describe("drafts that remain with an unlinked native thread", () => {
     release()
   })
 
+  it("keeps the last readable record when folded pastes exceed the draft limit", async () => {
+    const { inlineDisplay } = await import("./inline-composer")
+    const input = fixture()
+    const inline = new InlineComposerSession()
+    const errors = vi.fn()
+    const close = bindOrdinaryImageDraft(input.context, row, null, errors, undefined, inline)
+    for (let i = 0; i < 6; i++) {
+      const text = input.state().draftInput
+      const draft = inline.edit(text, text.length, text.length, [
+        { type: "paste", text: "界".repeat(175_000) }
+      ])
+      input.publish({ draftInput: inlineDisplay(draft.parts), draftInline: draft })
+      if (i < 5) expect(errors).toHaveBeenLastCalledWith(null)
+    }
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining("草稿过大"))
+    expect(input.state().draftInline?.parts).toHaveLength(6)
+    close()
+    const cold = fixture()
+    const stop = bindOrdinaryImageDraft(cold.context, row, null, error => expect(error).toBeNull())
+    expect(cold.state().draftInline?.parts).toHaveLength(5)
+    stop()
+  })
+
   function associationFixture() {
     const original = fixture()
     const queuedMessages: QueuedMessage[] = []
@@ -616,14 +639,58 @@ describe("drafts that remain with an unlinked native thread", () => {
     const finish = vi.fn<(id: string, error?: string) => Promise<void>>(async () => {})
     const refresh = vi.fn(async () => {})
     vi.stubGlobal("window", { api: { threads: { get } } })
+    const actions = { ...original.actions, setQueueAutoDrainSuppressed: vi.fn() }
     const context = {
       ...original.context,
       getThreadState: () => ({ ...original.state(), queuedMessages }),
-      getThreadActions: () => ({ ...original.actions, setQueueAutoDrainSuppressed: vi.fn() })
+      getThreadActions: () => actions
     } as unknown as Parameters<typeof completeBotConversationTransition>[0]
-    return { original, get, finish, refresh,
+    return { original, context, get, finish, refresh,
       complete: (signal?: AbortSignal) => completeBotConversationTransition(context, linkRequest, finish, refresh, signal) }
   }
+
+  it.each(["hot", "cold", "lost reply"])("never revives a consumed ordinary draft on unlink (%s)", async mode => {
+    const { clearBotEditorLayout } = await import("./bot-editor-layout")
+    const f = associationFixture()
+    const id = "10000000-2000-4000-8000-000000000128"
+    const stage = (session: ReturnType<typeof fixture>, root: string | null, context = session.context) => {
+      session.publish({ workspacePath: root })
+      const inline = new InlineComposerSession()
+      const stop = bindOrdinaryImageDraft(context, row, root, error => expect(error).toBeNull(), undefined, inline)
+      const layout = inline.edit("AB", 1, 1, [{ type: "attachment", attachmentId: id }])
+      session.publish({ draftInput: "AB", draftInline: layout, draftAttachments: [{ ...file, attachmentId: id }] })
+      return stop
+    }
+    stage(fixture(), "/unrelated")()
+    const unrelated = [...values]
+    const close = mode === "hot" ? stage(f.original, null, f.context) : stage(fixture(), null)
+    const before = [...values]
+    if (mode !== "hot") close()
+    f.finish.mockRejectedValueOnce(new Error("rejected"))
+    await expect(f.complete()).rejects.toThrow("rejected")
+    expect([...values]).toEqual(before)
+    if (mode === "lost reply") {
+      f.get.mockResolvedValueOnce(row).mockResolvedValueOnce({
+        ...row, metadata: { ...row.metadata, botLocalConversation: true }
+      })
+      f.finish.mockRejectedValueOnce(new Error("lost"))
+      await expect(f.complete()).rejects.toThrow("lost")
+    } else await f.complete()
+    close()
+    const bot = fixture()
+    const release = bindBotConversationDraft(bot.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "old-work", ref)
+    expect(bot.state().draftAttachments[0].attachmentId).toBe(id)
+    clearBotEditorLayout("private:" + ref.threadId)
+    bot.actions.setDraftInput("", undefined, [])
+    preserveUnlinkComposerDraft(bot.context, link)
+    release()
+    expect([...values]).toEqual(unrelated)
+    const reopened = fixture()
+    const stop = bindOrdinaryImageDraft(reopened.context, row, null, error => expect(error).toBeNull())
+    expect(reopened.state()).toMatchObject({ draftInput: "", draftAttachments: [] })
+    stop()
+  })
 
   it("parks a resident ordinary composer before committing a natural link and restores it after a cold start", async () => {
     const f = associationFixture()
