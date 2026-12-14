@@ -1,12 +1,34 @@
 import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { AtFileEdit } from "../features/mentions/atFileAttachments"
+import type { BotMessageMention } from "../../../shared/bots/contracts"
+import { expandedParts, inlineEditRange, replaceInline } from "./inline-composer"
 
 export function submissionText(parts: readonly AttachmentPartV2[]) {
   return parts.map(part => part.type === "text" ? part.text : "").join("")
 }
 
-/** Keep file identities while editing the text-only projection used by the queue. */
+export interface QueueEditLayout {
+  parts: AttachmentPartV2[]
+  mentions?: BotMessageMention[]
+}
+
+/** Rebase only the identities outside the actual edit. Retyping a label grants no identity. */
+export function editQueueLayout(layout: QueueEditLayout, value: string, caret: number,
+  selection?: { start: number; end: number }): QueueEditLayout {
+  const previous = submissionText(layout.parts)
+  const { start, end, text } = inlineEditRange(previous, value, caret, selection)
+  const delta = value.length - previous.length
+  const mentions = layout.mentions?.flatMap(item => {
+    if (item.end <= start) return [item]
+    if (item.start < end) return []
+    return [{ ...item, start: item.start + delta, end: item.end + delta }]
+  })
+  const next = replaceInline(layout.parts, start, end, [{ type: "text", text }])
+  return { parts: expandedParts(next.parts), mentions }
+}
+
+/** Keep file identities when projecting a different body for an existing submission. */
 export function replaceSubmissionText(parts: AttachmentPartV2[], value: string): AttachmentPartV2[] {
   const text = submissionText(parts)
   if (text === value) return parts

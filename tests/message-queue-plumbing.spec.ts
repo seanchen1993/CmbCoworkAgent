@@ -2807,7 +2807,9 @@ function testEditLengthErrorDoesNotPolluteThreadError(): void {
   // from the edit that produced it.
   const saveStart = chat.indexOf("const saveEditingQueuedMessage = useCallback")
   assert(saveStart >= 0, "saveEditingQueuedMessage not found")
-  const saveBody = chat.slice(saveStart, saveStart + 2000)
+  const saveEnd = chat.indexOf("\n  }, [", saveStart)
+  assert(saveEnd > saveStart, "saveEditingQueuedMessage callback end not found")
+  const saveBody = chat.slice(saveStart, saveEnd)
   assertIncludes(
     saveBody,
     "if (nextBody.length > MAX_INPUT_CHARS) {\n      toast.error(",

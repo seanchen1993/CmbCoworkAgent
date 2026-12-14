@@ -60,16 +60,25 @@ export function replaceInline(parts: readonly InlinePart[], start: number, end: 
   return { version: 2, parts: next, start: caret, end: caret }
 }
 
-export function reconcileInline(draft: InlineDraft, value: string, selectionEnd: number): InlineDraft {
-  const prev = inlineDisplay(draft.parts)
+export function inlineEditRange(prev: string, value: string, selectionEnd: number,
+  selection?: { start: number; end: number }) {
+  if (selection && selection.start < selection.end && selection.start <= selectionEnd &&
+      prev.slice(0, selection.start) === value.slice(0, selection.start) &&
+      prev.slice(selection.end) === value.slice(selectionEnd)) {
+    return { start: selection.start, end: selection.end, text: value.slice(selection.start, selectionEnd) }
+  }
   let prefix = 0, suffix = 0
   // The native caret ends the edit. Match its untouched suffix first so
   // inserting a repeated character cannot push the edit past a hidden card.
   while (suffix < value.length - selectionEnd && suffix < prev.length &&
     prev[prev.length - 1 - suffix] === value[value.length - 1 - suffix]) suffix++
   while (prefix < selectionEnd && prefix < prev.length - suffix && prev[prefix] === value[prefix]) prefix++
-  return replaceInline(draft.parts, prefix, prev.length - suffix,
-    [{ type: "text", text: value.slice(prefix, value.length - suffix) }])
+  return { start: prefix, end: prev.length - suffix, text: value.slice(prefix, value.length - suffix) }
+}
+
+export function reconcileInline(draft: InlineDraft, value: string, selectionEnd: number): InlineDraft {
+  const edit = inlineEditRange(inlineDisplay(draft.parts), value, selectionEnd)
+  return replaceInline(draft.parts, edit.start, edit.end, [{ type: "text", text: edit.text }])
 }
 
 export function expandedParts(parts: readonly InlinePart[]): AttachmentPartV2[] {

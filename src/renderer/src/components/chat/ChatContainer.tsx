@@ -294,7 +294,7 @@ import {
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
 import { attachmentDisplayBlock, attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
-import { replaceSubmissionText, resolveSubmissionParts, submissionText } from "../../lib/ordered-submission"
+import { editQueueLayout, resolveSubmissionParts, submissionText, type QueueEditLayout } from "../../lib/ordered-submission"
 import { InlineComposerSession } from "../../lib/inline-composer-session"
 import { inlineDisplay, inlineRanges, pasteCharacterCount, type InlineDraft } from "../../lib/inline-composer"
 import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
@@ -2189,6 +2189,8 @@ export function ChatContainer({
   // authoritative handoff reconciliation.
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null)
   const [editingQueueText, setEditingQueueText] = useState("")
+  const queueLayout = useRef<QueueEditLayout | null>(null)
+  const queueSelection = useRef<{ start: number; end: number } | undefined>(undefined)
   const [draggingQueueId, setDraggingQueueId] = useState<string | null>(null)
   const queuedEditRequestRef = useRef(0)
   const guidingQueuedMessageIdsRef = useRef(new Set<string>())
@@ -8472,8 +8474,17 @@ export function ChatContainer({
     setEditingQueueId(message.id)
     // Display text can include normalized @file paths or omit edge whitespace.
     const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
-    setEditingQueueText(parts ? submissionText(parts)
-      : sideComposer ? readBtwReferences(message.text).body : message.text)
+    const body = parts ? submissionText(parts)
+      : sideComposer ? readBtwReferences(message.text).body : message.text
+    const leading = body.length - body.trimStart().length
+    queueSelection.current = undefined
+    queueLayout.current = parts ? {
+      parts: [...parts],
+      mentions: message.botMentions?.map(item => ({
+        ...item, start: item.start + leading, end: item.end + leading
+      }))
+    } : null
+    setEditingQueueText(body)
   }, [sideComposer])
 
   const resumeParkedQueuedMessage = async (draft: QueuedMessage): Promise<void> => {
@@ -8515,7 +8526,17 @@ export function ChatContainer({
     })
   }
 
+  const changeEditingQueueText = useCallback((text: string, caret: number) => {
+    setEditingQueueText(text)
+    // Each native edit has its own unchanged suffix. The final string alone
+    // cannot identify edits on opposite sides of a hidden attachment.
+    if (queueLayout.current)
+      queueLayout.current = editQueueLayout(queueLayout.current, text, caret, queueSelection.current)
+    queueSelection.current = undefined
+  }, [])
+
   const cancelEditingQueuedMessage = useCallback((): void => {
+    queueLayout.current = null
     setEditingQueueId(null)
     setEditingQueueText("")
   }, [])
@@ -8553,6 +8574,7 @@ export function ChatContainer({
     if (!editingQueueId) return
     const message = getQueuedMessage(editingQueueId)
     if (!message) {
+      queueLayout.current = null
       setEditingQueueId(null)
       setEditingQueueText("")
       return
@@ -8591,14 +8613,27 @@ export function ChatContainer({
       return
     }
     const edited = appendBtwReferences(nextBody, quotes.map(text => ({ text })))
-    const changed = parts ? nextBody !== submissionText(parts) : edited !== message.text
-    const nextText = changed ? edited : message.text
+    const layout = parts ? queueLayout.current : null
+    const nextParts = layout?.parts
+    if (parts && (!nextParts || submissionText(nextParts) !== nextBody)) {
+      toast.error("附件位置已变化，请重新打开编辑。")
+      return
+    }
+    const leading = nextBody.length - nextBody.trimStart().length
+    const mentions = layout?.mentions?.map(item => ({
+      ...item, start: item.start - leading, end: item.end - leading
+    }))
+    const changed = parts ? JSON.stringify(parts) !== JSON.stringify(nextParts) ||
+      JSON.stringify(mentions) !== JSON.stringify(message.botMentions) : edited !== message.text
+    const nextText = !changed ? message.text
+      : message.botAttachmentSubmission?.parts ? nextBody.trim() || "📎 附件" : edited
     const updatedMessage = { ...message, text: nextText,
       ...(message.attachmentInputs && changed ? { attachmentInputs: { ...message.attachmentInputs, userText: nextBody, allowTextOnly: false,
-        ...(message.attachmentInputs.partsV2 ? { partsV2: replaceSubmissionText(message.attachmentInputs.partsV2, nextBody) } : {}) },
+        ...(message.attachmentInputs.partsV2 ? { partsV2: nextParts } : {}) },
         attachmentConsent: undefined } : {}) }
     setEditingQueueId(null)
     setEditingQueueText("")
+    if (parts) queueLayout.current = null
 
     if (message.imageDelivery) {
       await replaceImageDraft(message, updatedMessage)
@@ -8606,10 +8641,11 @@ export function ChatContainer({
     }
     if (!message.handoffRequestedAt) {
       updateQueuedMessage(message.id, { text: nextText,
+        ...(changed && mentions ? { botMentions: mentions } : {}),
         ...(changed && updatedMessage.attachmentInputs ? { attachmentInputs: updatedMessage.attachmentInputs, attachmentConsent: undefined } : {}),
         ...(message.botAttachmentSubmission && changed ? { botAttachmentSubmission: {
           ...message.botAttachmentSubmission, userText: nextBody.trim(), allowTextOnly: false,
-          ...(message.botAttachmentSubmission.parts ? { parts: replaceSubmissionText(message.botAttachmentSubmission.parts, nextBody) } : {}) } } : {}) })
+          ...(message.botAttachmentSubmission.parts ? { parts: nextParts } : {}) } } : {}) })
       return
     }
 
@@ -11933,7 +11969,10 @@ export function ChatContainer({
                                 <div className="space-y-2">
                                   <textarea
                                     value={editingQueueText}
-                                    onChange={(e) => setEditingQueueText(e.target.value)}
+                                    onSelect={({ currentTarget: el }) => {
+                                      queueSelection.current = { start: el.selectionStart, end: el.selectionEnd }
+                                    }}
+                                    onChange={(e) => changeEditingQueueText(e.target.value, e.target.selectionEnd)}
                                     onKeyDown={(e) => {
                                       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                                         e.preventDefault()

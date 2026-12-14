@@ -10,7 +10,8 @@ import { canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, i
 import { createElectronStream } from "./electron-stream"
 import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { InlineComposerSession } from "./inline-composer-session"
-import { replaceSubmissionText, submissionText } from "./ordered-submission"
+import { editQueueLayout, submissionText } from "./ordered-submission"
+import { validateBotDraft } from "./bot-draft-sender"
 import {
   forgetCompactStopBeforeGuideReply,
   readCompactStopsBeforeGuideReply,
@@ -20,7 +21,7 @@ import { createCompactToolProjector, type CompactTurnOutcome } from "./compact-t
 import { findLegacyApprovalUserMessageId } from "./tool-call-display-state"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
 import type { Message, ToolCallState } from "../types"
-import { canClaimQueuedMessage, nextOrdinaryQueuedMessage } from "./queued-message-content"
+import { canClaimQueuedMessage, getQueuedBotMessageInput, nextOrdinaryQueuedMessage } from "./queued-message-content"
 import { releaseSubmitInFlightLock, tryAcquireSubmitInFlightLock } from "./submit-in-flight-lock"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
@@ -451,7 +452,7 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
   function visit(node: ts.Node): void {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       if (node.name.text === "MAX_INPUT_CHARS") declarations.push(`const ${node.getText(source)};`)
-      if (["startEditingQueuedMessage", "saveEditingQueuedMessage"].includes(node.name.text) &&
+      if (["startEditingQueuedMessage", "changeEditingQueueText", "saveEditingQueuedMessage"].includes(node.name.text) &&
           ts.isCallExpression(node.initializer)) {
         declarations.push(`const ${node.name.text} = ${node.initializer.arguments[0].getText(source)};`)
       }
@@ -466,21 +467,26 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
     const guidingQueuedMessageIdsRef = { current: new Set() };
     let editingQueueId = null;
     let editingQueueText = "";
+    const queueLayout = { current: null };
+    const queueSelection = { current: undefined };
     const setEditingQueueId = id => { editingQueueId = id; };
     const setEditingQueueText = value => { editingQueueText = value; };
     ${declarations.join("\n")}
     return {
       open: () => { startEditingQueuedMessage(message); return editingQueueText; },
       save: saveEditingQueuedMessage,
-      setText: setEditingQueueText
+      setText: (text, caret = text.length, selection) => {
+        queueSelection.current = selection;
+        changeEditingQueueText(text, caret);
+      }
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const updateQueuedMessage = vi.fn()
   const toast = { error: vi.fn() }
   const edit = new Function("text", "sideComposer", "appendBtwReferences", "readBtwReferences", "updateQueuedMessage", "toast",
-    "extra", "replaceSubmissionText", "submissionText", code)
+    "extra", "editQueueLayout", "submissionText", code)
   return { ...edit(text, sideComposer, appendBtwReferences, readBtwReferences, updateQueuedMessage, toast,
-    extra, replaceSubmissionText, submissionText), updateQueuedMessage, toast }
+    extra, editQueueLayout, submissionText), updateQueuedMessage, toast }
 }
 
 describe("queued auxiliary edits", () => {
@@ -511,6 +517,76 @@ describe("queued auxiliary edits", () => {
     await edit.save()
     expect(edit.updateQueuedMessage.mock.calls[0][1].botAttachmentSubmission.parts)
       .toEqual([text, photo, { type: "text", text: "aa!" }])
+  })
+
+  it.each([false, true])("tracks successive queue edits on both sides of the same file (Bot=%s)", async bot => {
+    const photo = { type: "attachment", attachmentId: "photo" }
+    const parts = [{ type: "text", text: "aa" }, photo, { type: "text", text: "aa" }]
+    const edit = bindQueuedEdit("aaaa", false, bot
+      ? { botAttachmentSubmission: { parts, userText: "aaaa" } }
+      : { attachmentInputs: { partsV2: parts, userText: "aaaa", files: [{}] } })
+    expect(edit.open()).toBe("aaaa")
+    edit.setText("aaaaa", 2)
+    edit.setText("aaaaa!", 6)
+    await edit.save()
+    const patch = edit.updateQueuedMessage.mock.calls[0][1]
+    expect(bot ? patch.botAttachmentSubmission.parts : patch.attachmentInputs.partsV2).toEqual([
+      { type: "text", text: "aaa" }, photo, { type: "text", text: "aa!" }
+    ])
+    expect(parts[0]).toEqual({ type: "text", text: "aa" })
+  })
+
+  it("does not replace the frozen layout or consent on an unchanged queue edit", async () => {
+    const partsV2 = [{ type: "attachment", attachmentId: "photo" }]
+    const edit = bindQueuedEdit("photo.png", false, {
+      attachmentInputs: { partsV2, userText: "", files: [{}] }
+    })
+    expect(edit.open()).toBe("")
+    await edit.save()
+    expect(edit.updateQueuedMessage).toHaveBeenCalledExactlyOnceWith("queued", { text: "photo.png" })
+  })
+
+  it("uses the actual queue selection when replacement repeats the first character", async () => {
+    const photo = { type: "attachment", attachmentId: "photo" }
+    const partsV2 = [{ type: "text", text: "aa" }, photo, { type: "text", text: "aa" }]
+    const edit = bindQueuedEdit("aaaa", false, { attachmentInputs: { files: [{}], partsV2 } })
+    edit.open()
+    edit.setText("a", 1, { start: 0, end: 4 })
+    await edit.save()
+    expect(edit.updateQueuedMessage.mock.calls[0][1].attachmentInputs.partsV2)
+      .toEqual([photo, { type: "text", text: "a" }])
+  })
+
+  it.each(["", "  "])("sends a Bot attachment after clearing the queue body to %j", async text => {
+    const photo = { type: "attachment", attachmentId: "photo" }
+    const edit = bindQueuedEdit("ask", false, { botAttachmentSubmission: {
+      parts: [{ type: "text", text: "ask" }, photo], userText: "ask"
+    } })
+    edit.open()
+    edit.setText(text)
+    await edit.save()
+    const updated = edit.updateQueuedMessage.mock.calls[0][1]
+    expect(validateBotDraft(updated)).toBeNull()
+    const input = getQueuedBotMessageInput(updated)
+    expect(input.message).toBe("📎 附件")
+    expect(input.attachmentSubmission?.userText).toBe("")
+    expect(submissionText(input.attachmentSubmission!.parts!)).toBe(text)
+  })
+
+  it.each([true, false])("only preserves untouched queued Bot mention IDs (retyped=%s)", async retyped => {
+    const parts = [{ type: "text", text: "  @A x" }, { type: "attachment", attachmentId: "photo" }]
+    const mention = { start: 0, end: 2, label: "A", botId: "selected-id" }
+    const edit = bindQueuedEdit("@A x", false, {
+      botAttachmentSubmission: { parts, userText: "@A x" }, botMentions: [mention]
+    })
+    expect(edit.open()).toBe("  @A x")
+    if (retyped) edit.setText("   x", 2, { start: 2, end: 4 })
+    edit.setText("  new @A x", retyped ? 8 : 6)
+    await edit.save()
+    const updated = edit.updateQueuedMessage.mock.calls[0][1]
+    expect(validateBotDraft(updated)).toBeNull()
+    expect(getQueuedBotMessageInput(updated).mentions ?? [])
+      .toEqual(retyped ? [] : [{ ...mention, start: 4, end: 6 }])
   })
 
   it("validates the body separately and preserves long references on save", async () => {
