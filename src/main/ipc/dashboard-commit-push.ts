@@ -14,6 +14,7 @@ import { chatWindowForSender } from "./chat-attachment-window"
 // This grant is independent of general dashboard, awards and project admin roles.
 const PUSH_ADMIN = "383331"
 const MAX_HITS = 2000
+const BULK_SIZE = 256
 const PREVIEW_MS = 5 * 60_000
 const COMMIT = "git.commit.created"
 const ADOPT = "code_adopt"
@@ -24,7 +25,8 @@ type Request = (body: Json) => Promise<unknown>
 interface Hit {
   _id: string
   _index: string
-  _version: number
+  _seq_no: number
+  _primary_term: number
   _source: {
     eventId?: string
     eventName: string
@@ -76,7 +78,7 @@ async function inspect(target: CommitPushTarget, search: Request) {
   const { key, id } = ownerOf(target)
   const raw = (await search({
     track_total_hits: true,
-    version: true,
+    seq_no_primary_term: true,
     size: MAX_HITS,
     sort: ["_doc"],
     _source: {
@@ -147,9 +149,15 @@ async function inspect(target: CommitPushTarget, search: Request) {
     !!commit._index &&
       changes.every(
         (h) =>
-          h._index === commit._index && h._id && Number.isSafeInteger(h._version) && h._version > 0
+          h._index === commit._index &&
+          typeof h._id === "string" &&
+          h._id.length > 0 &&
+          Number.isSafeInteger(h._seq_no) &&
+          h._seq_no >= 0 &&
+          Number.isSafeInteger(h._primary_term) &&
+          h._primary_term > 0
       ),
-    "事件索引或版本不一致，已停止补标"
+    "事件索引不一致或缺少并发校验信息，已停止补标"
   )
   const history = hits.filter(
     (h) => h._source.eventName === PUSH || h._source.properties.pushed === true
@@ -187,44 +195,100 @@ async function inspect(target: CommitPushTarget, search: Request) {
 type Plan = Awaited<ReturnType<typeof inspect>>
 type Ticket = { id: string; expires: number; plan: Plan }
 
-function markBody(plan: Plan, hits: Hit[], fields: Json) {
-  const { key, id } = ownerOf(plan.target)
-  const versions = Object.fromEntries(hits.map((h) => [h._id, h._version]))
-  return {
-    query: {
-      bool: {
-        filter: [
-          ...targetFilters(plan.target),
-          { term: { _index: hits[0]._index } },
-          { ids: { values: Object.keys(versions) } }
-        ],
-        must_not: [{ term: { "properties.pushed": true } }]
-      }
-    },
-    script: {
-      lang: "painless",
-      source: `
-        def p = ctx._source.properties;
-        def version = params.versions.get(ctx._id);
-        if (version == null || ctx._version != version.longValue() ||
-            ctx._source[params.ownerKey] != params.ownerId ||
-            p.commitSha != params.sha || p.pushed == true) {
-          ctx.op = 'noop';
-        } else {
-          for (def entry : params.fields.entrySet()) {
-            p[entry.getKey()] = entry.getValue();
-          }
-        }`,
-      params: { sha: plan.target.commitSha, ownerKey: key, ownerId: id, versions, fields }
+// Only touch the exact documents inspected in the main process. Sequence
+// guards also protect the owner, SHA and push state validated at preview time.
+function markBody(hits: Hit[], fields: Json): string {
+  const patch = JSON.stringify({ doc: { properties: fields } })
+  const lines: string[] = []
+  for (const hit of hits) {
+    lines.push(
+      JSON.stringify({
+        update: {
+          _index: hit._index,
+          _id: hit._id,
+          if_seq_no: hit._seq_no,
+          if_primary_term: hit._primary_term
+        }
+      }),
+      patch
+    )
+  }
+  return lines.join("\n") + "\n"
+}
+
+// Do not replay a write on another node after an ambiguous timeout.
+export async function postCommitPushBatch(
+  indexUrl: string,
+  headers: Record<string, string>,
+  ndjson: string,
+  readBytes: (response: Response, limit: number) => Promise<Uint8Array>
+): Promise<unknown> {
+  const params =
+    "refresh=true&filter_path=errors,items.update._id,items.update.status,items.update.result,items.update.error.type"
+  let response: Response
+  try {
+    response = await fetch(`${indexUrl}/_bulk?${params}`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/x-ndjson" },
+      body: ndjson,
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000)
+    })
+  } catch (e) {
+    console.warn("[Dashboard] Push mark transport error", e instanceof Error ? e.name : "unknown")
+    throw new Error("未收到 ES 补标响应，请刷新明细核对后再试")
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined)
+    if (response.status === 401 || response.status === 403)
+      throw new Error(`ES 拒绝补标写入（HTTP ${response.status}），请检查事件索引权限`)
+    throw new Error(`ES 补标请求失败（HTTP ${response.status}），请刷新后核对`)
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(await readBytes(response, 256 * 1024)))
+  } catch {
+    throw new Error("无法读取 ES 补标响应，请刷新明细核对后再试")
+  }
+}
+
+interface BulkResult {
+  errors?: boolean
+  items?: {
+    update?: { _id?: string; status?: number; result?: string; error?: { type?: string } }
+  }[]
+}
+
+function verifyBatch(raw: unknown, batch: Hit[], label: string): void {
+  const { errors, items } = (raw ?? {}) as BulkResult
+  check(
+    Array.isArray(items) && items.length === batch.length,
+    label + "补标响应不完整，请刷新后核对"
+  )
+  let updated = 0
+  let conflicts = 0
+  let detail = ""
+  for (const [i, entry] of items.entries()) {
+    const op = entry?.update
+    check(op && op._id === batch[i]._id, label + "补标响应与请求不一致，请刷新后核对")
+    if (op.status === 200 && op.result === "updated" && !op.error) updated++
+    else if (op.status === 409) conflicts++
+    else if (!detail) {
+      const type = op.error?.type || op.result || ""
+      detail =
+        [op.status, /^[a-z_]{1,80}$/.test(type) ? type : ""].filter(Boolean).join(" ") || "未知结果"
     }
   }
+  if (!errors && updated === batch.length) return
+  const note = conflicts ? `，${conflicts} 条在确认期间发生变化` : ""
+  const failure = detail ? `，ES 返回 ${detail}` : ""
+  throw new Error(`${label}本批已更新 ${updated}/${batch.length} 条${note}${failure}，请刷新后核对`)
 }
 
 export function registerCommitPushAdmin(
   ipc: IpcMain,
   getMainWindow: () => BrowserWindow | null,
   search: Request,
-  update: Request
+  update: (ndjson: string) => Promise<unknown>
 ): void {
   let ticket: Ticket | undefined
   let applying = false
@@ -305,21 +369,23 @@ export function registerCommitPushAdmin(
       // Mark the row last. After a partial failure it remains available for retry.
       for (const name of [ADOPT, COMMIT]) {
         const group = plan.changes.filter((h) => h._source.eventName === name)
-        if (!group.length) continue
-        requireAdmin(event)
-        const res = (await update(markBody(plan, group, fields))) as {
-          updated?: number
-          failures?: unknown[]
-          version_conflicts?: number
-          timed_out?: boolean
+        const label = name === ADOPT ? "采纳记录" : "提交记录"
+        for (let offset = 0; offset < group.length; offset += BULK_SIZE) {
+          requireAdmin(event)
+          const batch = group.slice(offset, offset + BULK_SIZE)
+          try {
+            const result = await update(markBody(batch, fields))
+            verifyBatch(result, batch, label)
+          } catch (error) {
+            console.warn("[Dashboard] manual Push batch failed", {
+              ...audit,
+              eventName: name,
+              offset,
+              expected: batch.length
+            })
+            throw error
+          }
         }
-        check(
-          !res.timed_out &&
-            !res.failures?.length &&
-            !res.version_conflicts &&
-            res.updated === group.length,
-          "部分记录发生变化，请刷新后重新核对"
-        )
       }
       const verified = await inspect(plan.target, search)
       check(
