@@ -3775,7 +3775,7 @@ export class BotStore {
         source_json,workspace_json,thread_context_json,space_id,entity_type,entity_id,board_status,completion_policy,task_origin_kind,sync_to_group,feature_slug,initialized)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [id, botId, `bot-work-${id}`, parentThreadId, title, goal,
-        board?.spaceId ? `space:${board.spaceId}` : context?.groupScopeId ? `im:${context.groupScopeId}` : source?.audienceKey ?? "desktop", now, now,
+        botTaskAudience({ spaceId: board?.spaceId, threadContext: context, mockSource: source }), now, now,
         source && !source.personal ? JSON.stringify(source) : null, workspace ? JSON.stringify(workspace) : null,
         context ? JSON.stringify(context) : null, board?.spaceId ?? null,
         board?.projectId ? "harness_project" : null, board?.projectId ?? null, board?.status ?? "in_progress",

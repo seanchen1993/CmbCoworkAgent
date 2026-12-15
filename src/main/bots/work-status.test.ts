@@ -79,6 +79,117 @@ describe("runtime status identity and bounded registry reads", () => {
       expect(fn).toHaveBeenCalledWith(work.threadId)
     }
   })
+  const grouped = {
+    ...work,
+    threadContext: {
+      threadId: work.threadId,
+      revision: 1,
+      mode: "connect_current",
+      groupScopeId: "group-a",
+      nativeConversationId: "conversation-a"
+    }
+  } satisfies BotWorkSummary
+  it.each(["connect_current", "independent"] as const)(
+    "reads live App-created group questions without a delivery grant (%s)",
+    (mode) => {
+      const read = readers()
+      const item = { ...grouped, threadContext: { ...grouped.threadContext, mode } }
+      read.thread.mockReturnValue({
+        created_at: 1,
+        metadata: JSON.stringify({ ...metadata, botAudienceKey: "im:group-a" })
+      })
+      const pending = projectBotWorkStatus(
+        { ...item, executionState: "waiting_user" },
+        readBotWorkRuntimeStatus(item, read),
+        true
+      )
+      expect(pending).toMatchObject({
+        phase: "waiting_user_input",
+        waitingFor: [{ kind: "user_input", count: 1, questions: ["继续吗？"] }]
+      })
+      read.userInput.mockReturnValue({ count: 0, questions: [] })
+      read.running.mockReturnValue(false)
+      expect(projectBotWorkStatus(item, readBotWorkRuntimeStatus(item, read), false).phase).toBe(
+        "idle"
+      )
+    }
+  )
+  it.each(["desktop", "im:group-b"])(
+    "rejects a group task on a foreign %s thread before reading questions",
+    (botAudienceKey) => {
+      const read = readers()
+      read.thread.mockReturnValue({
+        created_at: 1,
+        metadata: JSON.stringify({ ...metadata, botAudienceKey })
+      })
+      expect(readBotWorkRuntimeStatus(grouped, read).available).toBe(false)
+      expect(read.userInput).not.toHaveBeenCalled()
+      expect(read.running).not.toHaveBeenCalled()
+    }
+  )
+  it("honours the original desktop thread when a pre-existing task moves into a group", () => {
+    const moved: BotWorkSummary = {
+      ...grouped,
+      threadContext: { ...grouped.threadContext, nativeWorkAudience: "desktop" }
+    }
+    expect(readBotWorkRuntimeStatus(moved, readers()).available).toBe(true)
+  })
+  it("rejects a full work item when its stored audience disagrees with its scope", () => {
+    const read = readers()
+    read.thread.mockReturnValue({
+      created_at: 1,
+      metadata: JSON.stringify({ ...metadata, botAudienceKey: "im:group-a" })
+    })
+    const other = { ...grouped, audienceKey: "im:group-b" }
+    expect(readBotWorkRuntimeStatus(other, read).available).toBe(false)
+    expect(read.userInput).not.toHaveBeenCalled()
+  })
+  it("still verifies the original IM grant version for channel-created work", () => {
+    const read = readers()
+    const item: BotWorkSummary = {
+      ...grouped,
+      source: {
+        transport: "im",
+        bindingId: "binding",
+        conversationId: "conversation-a",
+        grantVersion: 2,
+        audienceKey: "im:group-a",
+        eventId: "event",
+        messageId: "message",
+        senderId: "sender"
+      }
+    }
+    const im = {
+      ...metadata,
+      botAudienceKey: "im:group-a",
+      botMockBindingId: "binding",
+      botMockConversationId: "conversation-a"
+    }
+    read.thread.mockReturnValue({
+      created_at: 1,
+      metadata: JSON.stringify({ ...im, botMockGrantVersion: 1 })
+    })
+    expect(readBotWorkRuntimeStatus(item, read).available).toBe(false)
+    expect(read.userInput).not.toHaveBeenCalled()
+    read.thread.mockReturnValue({
+      created_at: 1,
+      metadata: JSON.stringify({ ...im, botMockGrantVersion: 2 })
+    })
+    expect(readBotWorkRuntimeStatus(item, read).available).toBe(true)
+  })
+  it("checks the space audience and space id together", () => {
+    const read = readers()
+    const item = { ...work, spaceId: "s1" }
+    const space = { ...metadata, botAudienceKey: "space:s1", botSpaceId: "s1" }
+    read.thread.mockReturnValue({
+      created_at: 1,
+      metadata: JSON.stringify({ ...space, botSpaceId: "s2" })
+    })
+    expect(readBotWorkRuntimeStatus(item, read).available).toBe(false)
+    expect(read.userInput).not.toHaveBeenCalled()
+    read.thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify(space) })
+    expect(readBotWorkRuntimeStatus(item, read).available).toBe(true)
+  })
   it.each([{ botId: "other" }, { botAudienceKey: "other-group" }, { botMockBindingId: "other-binding" }])("rejects conflicting ownership before touching interactions: %j", change => {
     const read = readers()
     read.thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ ...metadata, ...change }) })
