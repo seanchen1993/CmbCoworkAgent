@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from "react"
 import { BUILTIN_BROWSER_LOG_PREFIX, BROWSER_SESSION_ID } from "../../../../shared/browser-types"
-import { hasOpenModalDialog, MODAL_DIALOG_CHANGE_EVENT } from "@/lib/modal-dialog"
+import { hasOpenModalDialog, hasOpenWorkflowInspectorPopup, MODAL_DIALOG_CHANGE_EVENT } from "@/lib/modal-dialog"
 import { useAppStore } from "@/lib/store"
 import { BROWSER_PANEL_RESTORE_WIDTH_EVENT } from "@/components/panels/useRightPanelLayout"
 
@@ -15,23 +15,28 @@ interface UseBrowserViewLifecycleOptions {
   currentThreadId: string | null
   harnessSessionThreadId: string | null
   visibleBtwThreadId?: string | null
+  /** Undefined when the pane is hidden, null when it has no active owner. */
+  getWorkflowBtwBrowserOwner?: () => string | null | undefined
   mainView: string
   rightPanelCollapsed: boolean
   isAgentFocusActive: boolean
   overlayModule?: "preview" | "git" | "browser" | null
   overlayThreadId?: string | null
-  onRequestBrowserPanel: (threadId: string | null) => void
+  workflowBrowserVisible?: boolean
+  onRequestBrowserPanel: (threadId: string | null, panelWidth?: number | "default") => boolean | void
 }
 
 export function useBrowserViewLifecycle({
   currentThreadId,
   harnessSessionThreadId,
   visibleBtwThreadId = null,
+  getWorkflowBtwBrowserOwner,
   mainView,
   rightPanelCollapsed,
   isAgentFocusActive,
   overlayModule = null,
   overlayThreadId = null,
+  workflowBrowserVisible = false,
   onRequestBrowserPanel
 }: UseBrowserViewLifecycleOptions): void {
   const rightModule = useAppStore((state) => state.rightModule)
@@ -45,7 +50,7 @@ export function useBrowserViewLifecycle({
       !isAgentFocusActive &&
       ((mainView === "thread" && Boolean(currentThreadId)) ||
         (mainView === "harness" && Boolean(harnessSessionThreadId)))) ||
-    overlayModule === "browser"
+    overlayModule === "browser" || workflowBrowserVisible
 
   const hideBrowserSession = useCallback((reason: string) => {
     console.info(
@@ -99,14 +104,18 @@ export function useBrowserViewLifecycle({
     if (typeof MutationObserver === "undefined" || !document.body) return
 
     let frame: number | null = null
+    let workflowPopupOpen = false
     const syncModalDialogState = (): void => {
       frame = null
       const modalDialogOpen = hasOpenModalDialog()
-      if (modalDialogOpen === modalDialogOpenRef.current) return
+      const popupOpen = workflowBrowserVisible && hasOpenWorkflowInspectorPopup()
+      const modalDialogChanged = modalDialogOpen !== modalDialogOpenRef.current
+      if (!modalDialogChanged && popupOpen === workflowPopupOpen) return
 
       modalDialogOpenRef.current = modalDialogOpen
+      workflowPopupOpen = popupOpen
       window.dispatchEvent(new Event(MODAL_DIALOG_CHANGE_EVENT))
-      if (modalDialogOpen && wasBrowserPanelVisibleRef.current) {
+      if (modalDialogChanged && modalDialogOpen && wasBrowserPanelVisibleRef.current) {
         hideBrowserSession("a modal dialog is open")
       }
     }
@@ -129,35 +138,40 @@ export function useBrowserViewLifecycle({
       observer.disconnect()
       if (frame !== null) window.cancelAnimationFrame(frame)
     }
-  }, [hideBrowserSession])
+  }, [hideBrowserSession, workflowBrowserVisible])
 
   useEffect(() => {
     return window.api.browser.onPanelRequest((request) => {
       const requestedThreadId = request.threadId ?? null
+      const workflowBtwOwner = getWorkflowBtwBrowserOwner?.()
+      if (workflowBtwOwner !== undefined && (!workflowBtwOwner || requestedThreadId !== workflowBtwOwner)) return
       // Non-thread surfaces such as the requirement workbench host their task's
       // Browser panel in ResourcePanelOverlay. Use that overlay's thread id so
       // an MCP browser request is not discarded merely because mainView is
       // "design" instead of "thread".
       const activeThreadId =
         mainView === "harness" ? harnessSessionThreadId : (currentThreadId ?? overlayThreadId)
-      const isVisibleBtwRequest = mainView === "thread" && requestedThreadId === visibleBtwThreadId
+      const isVisibleBtwRequest = mainView === "thread" && requestedThreadId !== null &&
+        (requestedThreadId === visibleBtwThreadId || requestedThreadId === workflowBtwOwner)
       if (
         requestedThreadId &&
         (!activeThreadId || (requestedThreadId !== activeThreadId && !isVisibleBtwRequest))
       ) {
         return
       }
-      if (request.panelWidth !== undefined || request.restoreDefaultPanelWidth) {
+      const panelWidth = request.panelWidth ?? (request.restoreDefaultPanelWidth ? "default" : undefined)
+      const handled = onRequestBrowserPanel(requestedThreadId, panelWidth)
+      if (!handled && panelWidth !== undefined) {
         window.dispatchEvent(
           new CustomEvent(BROWSER_PANEL_RESTORE_WIDTH_EVENT, {
             detail: { panelWidth: request.panelWidth }
           })
         )
       }
-      onRequestBrowserPanel(requestedThreadId)
     })
   }, [
     currentThreadId,
+    getWorkflowBtwBrowserOwner,
     harnessSessionThreadId,
     mainView,
     onRequestBrowserPanel,

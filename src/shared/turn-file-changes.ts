@@ -1,3 +1,5 @@
+import type { StructuredPatch } from "diff"
+
 export interface TurnFileSummary {
   turnId: string
   /** Last guided user row, when the display anchor differs from the file owner. */
@@ -25,6 +27,45 @@ export interface TurnFileItem {
   note: string
   /** Temporary original to inspect after an interrupted restore or cleanup failure. */
   recoveryPath?: string
+}
+
+export interface TurnFileToolReview {
+  turn: string
+  file: Pick<TurnFileItem, "id" | "path" | "currentPath" | "added" | "removed">
+  /** A unique receipt matched this saved file, so a fresh grant may open this exact path. */
+  trustedPreviewPath?: string
+  /** Actual line changes in this tool call, independent of the net turn diff. */
+  editCounts?: { added: number; removed: number }
+  /** Exact hunks requested when expanding this edit. */
+  editPatch?: StructuredPatch["hunks"]
+  /** The archived patch can be loaded by the original tool identity. */
+  hasEditPatch?: true
+  /** Compare an archived patch with an earlier file selection after a workspace change. */
+  archivedPath?: string
+}
+
+/** An archived path is a historical label. Only a live receipt can authorize a file preview. */
+export type TurnFileToolReviewResult =
+  | TurnFileToolReview
+  | { trustedPreviewPath: string; editCounts?: TurnFileToolReview["editCounts"] }
+  | { archivedPath: string; trustedPreviewPath?: never; editCounts?: never }
+  | "ambiguous"
+  | null
+
+export const MAX_COMPACT_WRITE_TARGETS = 128
+export type CompactWriteCall = readonly [messageId: string, toolCallId: string]
+
+/** Raw replacement args describe a request. The native receipts confirm it was applied. */
+export function hasCompactFileMutationReceipt(name: string, result?: unknown): boolean {
+  if (typeof result !== "string" || (name !== "edit_file" && name !== "write_file")) return false
+  // A post-write hook can ask for review after the sandbox has already persisted the file.
+  if (result.startsWith(`${name} '`)) {
+    return /' succeeded\. File is persisted on disk — do not retry; address the hook feedback below in your next turn\.\r?\n\[Hook /.test(result)
+  }
+  const prefix = name === "write_file" ? "Successfully wrote to " : "Successfully replaced "
+  if (!result.startsWith(prefix)) return false
+  // POSIX names can contain quotes and newlines, including text that looks like a hook annotation.
+  return /^(?:Successfully wrote to |Successfully replaced \d+ occurrence\(s\) in )'.+?'(?=\s*$|\r?\n\r?\n\[Hook (?:output|context|notice|requested review|stopped turn)\b)/s.test(result)
 }
 
 export interface TurnRewindPreview {
@@ -64,8 +105,13 @@ export function canOpenTurnFileInDefaultApp(filePath: string): boolean {
 export type TurnFileActionResult = boolean | { status: "needs-executable-path"; message: string }
 
 export interface TurnFilesApi {
+  setCompactEditCapture(enabled: boolean): Promise<void>
   onRecovered(callback: () => void): () => void
   summaries(thread: string, messageIds: string[], leadingMessageId?: string): Promise<TurnFileSummary[]>
+  reviewForTool(
+    thread: string, messageId: string, toolCallId: string, includeEditPatch?: true
+  ): Promise<TurnFileToolReviewResult>
+  compactWriteTargets(thread: string, calls: readonly CompactWriteCall[]): Promise<(string | null)[]>
   files(thread: string, turn: string): Promise<TurnFileItem[]>
   fileAction(thread: string, request: TurnFileAction): Promise<TurnFileActionResult>
   workspaceStatus(thread: string, paths: string[], request?: string): Promise<Record<string, string> | null>

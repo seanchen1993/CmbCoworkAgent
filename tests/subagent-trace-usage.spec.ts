@@ -45,7 +45,7 @@ async function main(): Promise<void> {
         traceContext: parent.getTraceContext(),
         defaultModelId: "test",
         cleanupThread: async () => {},
-        isRetryableApiError: () => false,
+        isResumableStreamFailure: () => false,
         createRuntime: async (options: { traceContext: TraceContext }) => ({
           stream: async (input: { messages: unknown[] }) =>
             (async function* () {

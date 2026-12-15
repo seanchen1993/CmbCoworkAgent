@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../../shared/project-metrics"
 import { useState, type ComponentType, type ReactNode } from "react"
 import {
   BookOpen,
@@ -87,6 +88,7 @@ export function KnowledgeOverviewPanel({
   rateLoading,
   rateError,
   rooms,
+  selectedGroups,
   refreshKey,
   createdInRangeOnly = false,
   onCreatedInRangeOnlyChange
@@ -104,15 +106,44 @@ export function KnowledgeOverviewPanel({
   rate: DashboardKnowledgeCommitRate | null
   rateLoading: boolean
   rateError: string | null
+  selectedGroups?: ProjectMetricGroup[]
   rooms: string[]
   refreshKey: number
   createdInRangeOnly?: boolean
   onCreatedInRangeOnlyChange?: (value: boolean) => void
 }): React.JSX.Element {
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const people = useKnowledgePeople(rooms, refreshKey)
-  const totals = accumulation?.totals ?? undefined
-  const users = accumulation?.users?.slice(0, 20) ?? []
+  const people = useKnowledgePeople(rooms, refreshKey, selectedGroups)
+  const grouped = !!selectedGroups?.length
+  const members = people.data?.items
+  const totals = grouped
+    ? members
+      ? {
+          totalNum: members.reduce((n, row) => n + row.totalNum, 0),
+          abandonedNum: members.reduce((n, row) => n + row.abandonedNum, 0)
+        }
+      : undefined
+    : accumulation?.totals
+  const activeNum = accumulation?.totals?.activeNum
+  const users = grouped
+    ? (members ?? [])
+        .map((row) => ({ name: row.userName, value: row.totalNum }))
+        .sort((a, b) => b.value - a.value)
+        .slice(0, 20)
+    : (accumulation?.users?.slice(0, 20) ?? [])
+  const groupCounts = new Map<string, number>()
+  if (grouped)
+    for (const row of members ?? []) {
+      const name = rooms.length === 1 ? row.groupName! : `${row.roomName}／${row.groupName}`
+      groupCounts.set(name, (groupCounts.get(name) ?? 0) + row.totalNum)
+    }
+  const groupRows = [...groupCounts]
+    .map(([name, value]) => ({ name, value }))
+    .sort((a, b) => b.value - a.value)
+  const memberError =
+    people.error ??
+    (people.data?.unavailableReason ? SCOPE_NOTES[people.data.unavailableReason] : undefined)
+  const userLoading = grouped ? people.loading : accumulationLoading
   const maxUser = Math.max(1, ...users.map((row) => row.value))
   const scopeNote = accumulation?.unavailableReason
     ? SCOPE_NOTES[accumulation.unavailableReason]
@@ -121,7 +152,7 @@ export function KnowledgeOverviewPanel({
     accumulationError ?? scopeNote ?? accumulation?.errors[key]
   const rateNote =
     rateError ?? (rate?.unavailableReason ? SCOPE_NOTES[rate.unavailableReason] : undefined)
-  const statSub = accumulationLoading ? "加载中…" : sectionError("totals")
+  const statSub = userLoading ? "加载中…" : grouped ? memberError : sectionError("totals")
   const readRatio = ratio(recentConstraintFiles?.fileCount, totals?.totalNum)
   const readShare = `${readRatio != null && recentConstraintFiles?.complete === false ? "≥" : ""}${percent(readRatio)}`
   return (
@@ -203,6 +234,7 @@ export function KnowledgeOverviewPanel({
       <section className="space-y-3">
         <div className="text-sm font-semibold">知识沉淀运行情况</div>
         <div className="text-[11px] text-muted-foreground">
+          {grouped && "更新数、技能修改采纳率和系统分布按所选室统计。"}
           知识总量及分布为累计数据，活跃指标统计近30天，不受日期筛选影响；技能修改采纳率按所选日期统计。
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -232,8 +264,10 @@ export function KnowledgeOverviewPanel({
                 onClick={() => setDetailsOpen(true)}
               >
                 <span className="whitespace-nowrap">
-                  {number(totals?.activeNum)}
-                  <span className="ml-1 text-[10px] font-normal text-muted-foreground">更新</span>
+                  {number(activeNum)}
+                  <span className="ml-1 text-[10px] font-normal text-muted-foreground">
+                    {grouped ? "更新（室）" : "更新"}
+                  </span>
                 </span>
                 <span className="whitespace-nowrap">
                   {recentConstraintFilesLoading ||
@@ -247,11 +281,11 @@ export function KnowledgeOverviewPanel({
               </button>
             }
             sub={
-              statSub ??
+              (accumulationLoading ? "加载中…" : sectionError("totals")) ??
               (recentConstraintFilesLoading
                 ? "读取加载中…"
                 : (recentConstraintFilesError ??
-                  `近30天 · 更新占比 ${percent(ratio(totals?.activeNum, totals?.totalNum))} · 读取占比 ${readShare}`))
+                  `近30天 · 更新占比 ${percent(ratio(activeNum, accumulation?.totals?.totalNum))} · 读取占比 ${readShare}`))
             }
             icon={Zap}
             color="bg-emerald-500"
@@ -267,7 +301,7 @@ export function KnowledgeOverviewPanel({
             }
           />
           <StatCard
-            label="技能修改采纳率"
+            label={grouped ? "技能修改采纳率（室）" : "技能修改采纳率"}
             value={rateLoading || rateError ? "—" : percent(rate?.rate)}
             sub={rateLoading ? "加载中…" : rateNote}
             icon={Wrench}
@@ -284,10 +318,12 @@ export function KnowledgeOverviewPanel({
               <span>用户分析</span>
               <span className="text-[10px] font-normal text-muted-foreground">提交次数 Top 20</span>
             </div>
-            {accumulationLoading || sectionError("users") || users.length === 0 ? (
+            {userLoading ||
+            (grouped ? memberError : sectionError("users")) ||
+            users.length === 0 ? (
               <Status
-                loading={accumulationLoading}
-                error={sectionError("users")}
+                loading={userLoading}
+                error={grouped ? memberError : sectionError("users")}
                 empty={users.length === 0}
               />
             ) : (
@@ -298,7 +334,7 @@ export function KnowledgeOverviewPanel({
                 aria-label="提交次数 Top 20 用户排行"
               >
                 {users.map((row, index) => (
-                  <div key={row.name} className="flex items-center gap-2 text-[11px]">
+                  <div key={index} className="flex items-center gap-2 text-[11px]">
                     <span className="w-5 shrink-0 tabular-nums text-amber-600">{index + 1}</span>
                     <span className="w-28 shrink-0 truncate" title={row.name}>
                       {row.name}
@@ -317,30 +353,40 @@ export function KnowledgeOverviewPanel({
               </div>
             )}
           </div>
-          <KnowledgeOrgDistribution
-            key={JSON.stringify([rooms, refreshKey])}
-            rooms={rooms}
-            initialRoom={accumulation?.orgRoom}
-            retry={scopeNote ? undefined : retryAccumulation}
-            items={accumulation?.orgs ?? null}
-            loading={accumulationLoading}
-            error={sectionError("orgs")}
-          />
+          {grouped ? (
+            <Distribution
+              title="组分布情况"
+              items={groupRows}
+              loading={people.loading}
+              error={memberError}
+            />
+          ) : (
+            <KnowledgeOrgDistribution
+              key={JSON.stringify([rooms, refreshKey])}
+              rooms={rooms}
+              initialRoom={accumulation?.orgRoom}
+              retry={scopeNote ? undefined : retryAccumulation}
+              items={accumulation?.orgs ?? null}
+              loading={accumulationLoading}
+              error={sectionError("orgs")}
+            />
+          )}
           <Distribution
-            title="系统分布情况"
+            title={grouped ? "系统分布情况（室）" : "系统分布情况"}
             items={accumulation?.systems ?? null}
             loading={accumulationLoading}
             error={sectionError("systems")}
           />
         </div>
       </section>
-      <KnowledgeUserDetailsTable key={JSON.stringify(rooms)} people={people} />
+      <KnowledgeUserDetailsTable key={JSON.stringify([rooms, selectedGroups])} people={people} />
       {detailsOpen && (
         <KnowledgeActiveDetailsDialog
           key={JSON.stringify([rooms, refreshKey])}
           open={detailsOpen}
           onOpenChange={setDetailsOpen}
           rooms={rooms}
+          selectedGroups={selectedGroups}
         />
       )}
     </div>

@@ -4,11 +4,15 @@ import { join } from "path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { syncKnowledgeRepository, validateKnowledgeRepositorySource } from "./knowledge-repository"
 
-const { runGit } = vi.hoisted(() => ({ runGit: vi.fn() }))
+const { runGit, resolvePrivateGitExecutable } = vi.hoisted(() => ({
+  runGit: vi.fn(),
+  resolvePrivateGitExecutable: vi.fn()
+}))
 vi.mock("child_process", async () => {
   const { promisify } = await import("util")
   return { execFile: Object.assign(() => undefined, { [promisify.custom]: runGit }) }
 })
+vi.mock("./git-push-executable", () => ({ resolvePrivateGitExecutable }))
 
 const url = "https://example.com/knowledge.git"
 const sshUrl = "git@example.com:knowledge.git"
@@ -33,6 +37,8 @@ beforeEach(async () => {
   httpsProbeFailure = undefined
   sshProbeFailure = undefined
   probeExistingCheckout = false
+  resolvePrivateGitExecutable.mockReset()
+  resolvePrivateGitExecutable.mockResolvedValue("/usr/bin/git")
   runGit.mockReset()
   runGit.mockImplementation(async (_file, args: string[], options: { cwd: string }) => {
     if (args.includes("ls-remote")) {
@@ -79,7 +85,17 @@ it("cancels a hanging branch validation after ten seconds without cancelling the
     })
   })
   const pending = validateKnowledgeRepositorySource(source)
-  const assertion = expect(pending).rejects.toThrow("Git 分支配置检查超时（10 秒）")
+  const assertion = expect(pending).rejects.toMatchObject({
+    name: "TimeoutError",
+    message: "Git 分支配置检查超时（10 秒）",
+    knowledgeGit: {
+      operation: "check-ref-format",
+      gitPathFromPath: "/usr/bin/git",
+      elapsedMs: expect.any(Number),
+      timeoutMs: 10_000,
+      killed: true
+    }
+  })
   await vi.advanceTimersByTimeAsync(9_999)
   expect(firstSignal?.aborted).toBe(false)
   await vi.advanceTimersByTimeAsync(1)
@@ -88,6 +104,40 @@ it("cancels a hanging branch validation after ten seconds without cancelling the
 
   await expect(validateKnowledgeRepositorySource(source)).resolves.toMatchObject(source)
   expect(runGit.mock.calls[1][2].signal.aborted).toBe(false)
+  expect(runGit.mock.calls[1][2].timeout).toBeUndefined()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it("preserves a real branch validation failure even if the timeout window elapses while resolving Git", async () => {
+  vi.useFakeTimers()
+  const branchError = Object.assign(
+    new Error("fatal: 'invalid..branch' is not a valid branch name"),
+    { code: 128 }
+  )
+  runGit.mockRejectedValueOnce(branchError)
+  let resolveGitPath!: (value: string) => void
+  resolvePrivateGitExecutable.mockImplementationOnce(
+    () =>
+      new Promise<string>((resolve) => {
+        resolveGitPath = resolve
+      })
+  )
+
+  const pending = validateKnowledgeRepositorySource(source)
+  await vi.waitFor(() => expect(resolveGitPath).toBeDefined())
+  await vi.advanceTimersByTimeAsync(10_000)
+  resolveGitPath("/usr/bin/git")
+
+  await expect(pending).rejects.toBe(branchError)
+  expect(branchError).toMatchObject({
+    knowledgeGit: {
+      operation: "check-ref-format",
+      gitPathFromPath: "/usr/bin/git",
+      timeoutMs: 10_000,
+      code: 128
+    }
+  })
+  expect(runGit.mock.calls[0][2].timeout).toBeUndefined()
   expect(vi.getTimerCount()).toBe(0)
 })
 
@@ -99,6 +149,19 @@ it("clones via SSH without trying HTTPS when SSH succeeds", async () => {
   expect(clones[0][2].timeout).toBe(120_000)
   expect(result.commit).toBe(commit)
   expect(console.log).not.toHaveBeenCalled()
+})
+
+it("enables long paths for every knowledge Git command on Windows", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+  Object.defineProperty(process, "platform", { value: "win32" })
+  try {
+    await syncKnowledgeRepository(source)
+    for (const [, args] of runGit.mock.calls) {
+      expect(args).toContain("core.longpaths=true")
+    }
+  } finally {
+    Object.defineProperty(process, "platform", platform)
+  }
 })
 
 it.each(["connection failed", "timed out"])("falls back to HTTPS after SSH %s", async (reason) => {
@@ -117,7 +180,8 @@ it.each(["connection failed", "timed out"])("falls back to HTTPS after SSH %s", 
   expect(clones[0][2].timeout).toBe(120_000)
   expect(clones[1][1]).toContain(url)
   expect(clones[1][1]).toContain(source.ref)
-  expect(clones[1][2].timeout).toBe(20_000)
+  expect(clones[1][2].timeout).toBe(240_000)
+  expect(result.updated).toBe(true)
   expect(result.path).toBe(previous.path)
   expect(await readFile(join(result.path, "AGENTS.md"), "utf8")).toBe("knowledge")
   expect(console.log).toHaveBeenCalledWith(
@@ -129,10 +193,25 @@ it.each(["connection failed", "timed out"])("falls back to HTTPS after SSH %s", 
 
 it("preserves the checkout and reports the HTTPS failure first when both clones fail", async () => {
   const previous = await syncKnowledgeRepository(source)
-  httpsFailure = new Error("https failed")
+  httpsFailure = Object.assign(new Error("https failed"), {
+    code: null,
+    killed: true,
+    signal: "SIGTERM"
+  })
   sshFailure = new Error("ssh failed")
   await expect(syncKnowledgeRepository(source)).rejects.toMatchObject({
     errors: [httpsFailure, sshFailure]
+  })
+  expect(httpsFailure).toMatchObject({
+    knowledgeGit: {
+      operation: "clone",
+      gitPathFromPath: "/usr/bin/git",
+      elapsedMs: expect.any(Number),
+      timeoutMs: 240_000,
+      code: null,
+      killed: true,
+      signal: "SIGTERM"
+    }
   })
   expect(await readFile(join(previous.path, "AGENTS.md"), "utf8")).toBe("knowledge")
   expect(await readdir(join(root, "knowledge"))).toHaveLength(1)

@@ -216,6 +216,13 @@ function testReconcileHydratedRun(): void {
     startedAtMs: 0
   })
   const live = mk("running")
+  const entered = { ...live, phaseHistory: { startedAtMs: 0, fromStart: true, entered: ["phase A"] } }
+  assert(reconcileHydratedWorkflowRun(entered, mk("completed")).phaseHistory === entered.phaseHistory,
+    "a terminal snapshot of this attempt keeps observed phase markers")
+  assert(!reconcileHydratedWorkflowRun(entered, { ...mk("completed"), startedAtMs: 1 }).phaseHistory,
+    "a later attempt sharing the run id must not inherit its predecessor's phase markers")
+  assert(reconcileHydratedWorkflowRun(entered, { ...mk("aborted"), startedAtMs: -1 }) === entered,
+    "a late snapshot of an older attempt cannot stop the active attempt on screen")
   assert(
     reconcileHydratedWorkflowRun(live, mk("running")) === live,
     "both running keeps the live state (may hold fresher progress)"
@@ -587,7 +594,7 @@ return "done"`
           })()
       }),
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false
+      isResumableStreamFailure: () => false
     }
   })
   try {
@@ -679,7 +686,7 @@ return "done"`
           })()
       }),
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false
+      isResumableStreamFailure: () => false
     }
   })
   try {
@@ -731,7 +738,7 @@ return "after"`
           })()
       }),
       cleanupThread: async () => undefined,
-      isRetryableApiError: () => false
+      isResumableStreamFailure: () => false
     }
   })
 
@@ -4832,7 +4839,7 @@ async function testWorkflowAgentIdentityStableAcrossRetry(): Promise<void> {
   const deps = {
     parentThreadId: "parent",
     cleanupThread: async () => {},
-    isRetryableApiError: (error: unknown) =>
+    isResumableStreamFailure: (error: unknown) =>
       error instanceof Error && error.message === "retryable runtime init",
     createRuntime: async (options: {
       threadId: string
@@ -4876,7 +4883,7 @@ async function testWorkflowRetryBoundarySurvivesSnapshotRollover(): Promise<void
   const deps: WorkflowSubagentDeps = {
     parentThreadId: "parent",
     cleanupThread: async () => {},
-    isRetryableApiError: () => false,
+    isResumableStreamFailure: () => false,
     createRuntime: async ({ additionalTools }) => ({
       stream: async (input) =>
         (async function* (): AsyncIterable<unknown> {
@@ -4931,7 +4938,7 @@ async function testWorktreeSubagentPromptAndBoundaryPropagation(): Promise<void>
   const deps = {
     parentThreadId: "parent",
     cleanupThread: async () => {},
-    isRetryableApiError: () => false,
+    isResumableStreamFailure: () => false,
     createRuntime: async (options: {
       extraSystemPrompt: string
       worktreeIsolation?: WorkflowWorktreeIsolationBoundary
@@ -5361,7 +5368,7 @@ async function testCancelledForegroundCannotLaunchWorkflow(workspace: string): P
         subagentDeps: {
           createRuntime: async () => { throw new Error("Must not execute") },
           cleanupThread: async () => {},
-          isRetryableApiError: () => false
+          isResumableStreamFailure: () => false
         }
       })
       let cancelled = false

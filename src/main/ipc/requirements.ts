@@ -1259,7 +1259,7 @@ async function createRequirement(
       if (!hasLivePickerGrant?.()) throw new Error("需求工作目录授权已失效")
     }
   })
-  reportRequirementEvent(PRODUCT_EVENTS.created, item)
+  reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
   return toRuntimeRequirement(item)
 }
 

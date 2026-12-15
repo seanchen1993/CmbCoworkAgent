@@ -39,6 +39,7 @@ import type {
   BrowserDeviceSize,
   BrowserDeviceViewport,
   BrowserNavigateOptions,
+  BrowserPanelCloseRequest,
   BrowserProfileImportSkipReason,
   BrowserProfileImportSkippedWebsite,
   BrowserScreenshotResult,
@@ -1094,8 +1095,9 @@ export class BrowserService {
     if (this.getActiveSession()) this.emitState()
   }
 
-  requestPanelClose(): void {
-    this.getUsableWindow().webContents.send(BROWSER_PANEL_CLOSE_REQUEST_CHANNEL)
+  requestPanelClose(threadId?: string): void {
+    const request: BrowserPanelCloseRequest | undefined = threadId ? { threadId } : undefined
+    this.getUsableWindow().webContents.send(BROWSER_PANEL_CLOSE_REQUEST_CHANNEL, request)
   }
 
   getState(): BrowserState {

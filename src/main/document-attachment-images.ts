@@ -1,8 +1,15 @@
 import { basename, extname, posix } from "node:path"
 import { DOMParser, type Options } from "@xmldom/xmldom"
 import type AdmZip from "adm-zip"
-import { utils } from "xlsx"
 import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGES } from "../shared/file-attachment"
+
+function encodeExcelCell(row: number, col: number): string {
+  let column = ""
+  for (let current = col; current >= 0; current = Math.floor(current / 26) - 1) {
+    column = String.fromCharCode(65 + (current % 26)) + column
+  }
+  return `${column}${row + 1}`
+}
 
 export interface DocumentImage {
   index: number
@@ -126,7 +133,7 @@ export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
         const row = coordinate("row"), col = coordinate("col")
         const position = Number.isInteger(row) && row >= 0 && row < 1048576 &&
           Number.isInteger(col) && col >= 0 && col < 16384
-          ? utils.encode_cell({ r: row, c: col }) + " 附近 " : ""
+          ? encodeExcelCell(row, col) + " 附近 " : ""
         for (const blip of elements(element, "blip")) {
           const part = links.get(relationshipId(blip, "embed"))
           const mime = Object.keys(formats).find(type =>

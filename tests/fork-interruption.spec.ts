@@ -69,13 +69,14 @@ async function testAbortPathsMarkStableForkBoundary(): Promise<void> {
 
 async function testAssistantActionsRenderAfterTools(): Promise<void> {
   const source = await readProjectFile("src/renderer/src/components/chat/MessageBubble.tsx")
-  const toolListIndex = source.indexOf("{hasToolCalls && (")
-  const forkActionIndex = source.indexOf('aria-label="从这里 fork"')
+  const toolListIndex = source.indexOf('{hasToolCalls && compact?.tools !== "hide" && (')
+  const actionRowIndex = source.indexOf('{shouldShowAssistantActions && presentation !== "bot"')
+  const forkActionIndex = source.indexOf('aria-label="从这里 fork"', actionRowIndex)
 
   assert(toolListIndex >= 0, "assistant tool list should exist")
   assert(forkActionIndex >= 0, "assistant fork action should exist")
   assert(
-    toolListIndex < forkActionIndex,
+    toolListIndex < actionRowIndex && actionRowIndex < forkActionIndex,
     "assistant actions must render after tool execution boxes"
   )
   assert.match(
@@ -85,7 +86,7 @@ async function testAssistantActionsRenderAfterTools(): Promise<void> {
   )
   assert.match(
     source,
-    /\{shouldShowAssistantActions && \(/,
+    /\{shouldShowAssistantActions && presentation !== "bot" && \(/,
     "assistant action row should not be gated directly on text content"
   )
 }
@@ -251,7 +252,12 @@ async function testDurableSyncThreadLifecycleBoundaries(): Promise<void> {
   )
   assert.match(
     source,
-    /updateThreadState\(threadId, \(state\) => \{[\s\S]*!durableTranscriptSyncGateRef\.current\.isCurrent\(threadId, seq\)[\s\S]*return mergeState\(state\)/,
+    /const isCurrentIdleSync = \(\): boolean =>\s*\(!canApply \|\| canApply\(\)\) &&\s*durableTranscriptSyncGateRef\.current\.isCurrent\(threadId, seq\)/,
+    "the durable transcript guard should check the current sync generation"
+  )
+  assert.match(
+    source,
+    /let snapshotApplied = false\s*updateThreadState\(threadId, \(state\) => \{\s*if \(!isCurrentIdleSync\(\)\) return \{\}[\s\S]*?return mergeState\(state\)/,
     "a deferred durable transcript updater should reject superseded sync generations"
   )
   assert.match(

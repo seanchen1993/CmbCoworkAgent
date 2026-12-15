@@ -34,6 +34,10 @@ export interface ChatSearchLocation {
 }
 
 export interface ChatSearchReveal {
+  /** Keep work expanded without injecting a search excerpt. */
+  expandHistoryOnly?: boolean
+  /** Changes on explicit navigation, stays stable on a streamed highlight repaint. */
+  navigationVersion?: number
   messageId: string
   location: ChatSearchLocation
 }

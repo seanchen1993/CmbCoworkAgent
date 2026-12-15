@@ -11,6 +11,7 @@ import {
 import { createHash } from "node:crypto"
 import path from "node:path"
 import {
+  archiveHarnessArtifacts,
   archiveHarnessProject,
   cancelHarnessDetailRequestScope,
   createHarnessFeature,
@@ -26,6 +27,7 @@ import {
   getHarnessProjectPublicAgentmdDeployUnits,
   getHarnessProjectRootPath,
   getHarnessRunDetail,
+  getHarnessArchiveArtifactsOptions,
   listHarnessDeployUnitMappings,
   getHarnessLeanTokenConfig,
   saveHarnessDeployUnitMappings,
@@ -38,7 +40,8 @@ import {
 } from "../harness-board/service"
 import {
   cancelHarnessCatalogScope,
-  readHarnessCatalogPageInWorker
+  readHarnessCatalogPageInWorker,
+  readSidebarFeatureTimesInWorker
 } from "../harness-board/catalog-client"
 import {
   cancelHarnessKnowledgePreviewOwner,
@@ -113,6 +116,7 @@ import type {
   HarnessAdapterRegistryItem,
   HarnessDynamicWorkflowConfig,
   HarnessKnowledgePreviewResult,
+  HarnessArchiveArtifactsInput,
   HarnessRunArtifactGrantRefreshInput,
   HarnessRunArtifactGrantRefreshResult,
   HarnessRunArtifactRevealInput,
@@ -138,6 +142,7 @@ import {
 import { projectHarnessPluginRunArtifacts } from "../../shared/harness-plugin-run-artifacts"
 import type {
   HarnessBoardCatalogPageInput,
+  HarnessCatalogRequestScope,
   HarnessBoardCatalogPageResult
 } from "../../shared/harness-board-types"
 
@@ -297,12 +302,13 @@ export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
       )
   )
 
+  ipcMain.handle("harnessBoard:sidebarFeatureTimes", (event) =>
+    readSidebarFeatureTimesInWorker(`${event.sender.id}:board-feature-times`)
+  )
+
   ipcMain.handle(
     "harnessBoard:cancelCatalogRequests",
-    (
-      event,
-      requestedScope?: "board" | "board-registry" | "board-settings" | "chat-binding"
-    ): void => {
+    (event, requestedScope?: HarnessCatalogRequestScope): void => {
       const prefix = `${event.sender.id}:`
       const suffixes = requestedScope
         ? [requestedScope]
@@ -314,6 +320,7 @@ export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
             "board",
             "board-registry",
             "board-sidebar",
+            "board-feature-times",
             "board-settings",
             "chat-binding"
           ]
@@ -753,6 +760,14 @@ export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
     cancelHarnessCatalogScope(`harness-dialog-tips:${event.sender.id}`)
     cancelEnterpriseSenderScopes(event.sender.id)
   })
+
+  ipcMain.handle(
+    "harnessBoard:getArchiveArtifactsOptions",
+    (_event, projectId: string, slug: string) => getHarnessArchiveArtifactsOptions(projectId, slug)
+  )
+  ipcMain.handle("harnessBoard:archiveArtifacts", (_event, input: HarnessArchiveArtifactsInput) =>
+    archiveHarnessArtifacts(input)
+  )
 
   ipcMain.handle(
     "harnessBoard:getRunDetail",

@@ -44,6 +44,7 @@ import {
 import { isSerializedSummarizationMessage } from "../../shared/context-compaction-messages"
 import {
   hasScopedGraphTranscriptBoundary,
+  NOTIFICATION_ASSISTANT_ID_PREFIX,
   NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY
 } from "../../shared/graph-transcript-boundary"
 import { GOAL_GATE_PARENT_BOUNDARY_METADATA_KEY } from "./goals/internal-prompt"
@@ -815,7 +816,7 @@ export function getCurrentRunNotificationAssistantIdentity(
   ) {
     return undefined
   }
-  const stableId = "cmb-notification-assistant:" + namespace
+  const stableId = NOTIFICATION_ASSISTANT_ID_PREFIX + namespace
   return { stableId, providerSourceId: stableId, providerOccurrence: 1 }
 }
 

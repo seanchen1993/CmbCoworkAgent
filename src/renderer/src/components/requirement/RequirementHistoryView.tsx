@@ -29,14 +29,31 @@ const sourceFilters: Array<{ value: RequirementSourceFilter; label: string }> = 
   { value: "space", label: "需求空间3.0" }
 ]
 const localStatuses = [
-  { value: "standardized", label: "PRD已规范" },
-  { value: "prototype", label: "原型已生成/设计中" },
-  { value: "published", label: "已发布到需求空间" },
-  { value: "development", label: "已进入开发" }
+  {
+    value: "standardized",
+    label: "PRD已规范",
+    description: "已通过与 Agent 对话澄清需求，并生成规范的 PRD 需求文件。"
+  },
+  {
+    value: "prototype",
+    label: "原型已生成/设计中",
+    description: "已携带规范 PRD 进入设计模式，创建设计会话并开展原型设计。"
+  },
+  {
+    value: "published",
+    label: "已发布到需求空间",
+    description: "已将规范 PRD 发布到需求空间 3.0，供后续查看和流转。"
+  },
+  {
+    value: "development",
+    label: "已进入开发",
+    description: "已从需求进入项目模式，创建或关联开发会话，开始实现需求。"
+  }
 ] as const
 type LocalStatus = (typeof localStatuses)[number]["value"]
 const spaceStatuses = Object.entries(REQUIREMENT_SPACE_STATUS_LABELS)
-  .filter(([value]) => value !== "CHECKING_SUCCESS")
+  // DEVELOPING is display-only: the Space API does not accept it as a filter.
+  .filter(([value]) => value !== "CHECKING_SUCCESS" && value !== "DEVELOPING")
   .map(([value, label]) => ({ value, label }))
 
 function StatusFilterRow({
@@ -45,7 +62,7 @@ function StatusFilterRow({
   onChange,
   label
 }: {
-  options: ReadonlyArray<{ value: string; label: string }>
+  options: ReadonlyArray<{ value: string; label: string; description?: string }>
   selected: string
   onChange: (status: string) => void
   label: string
@@ -65,22 +82,38 @@ function StatusFilterRow({
         <ChevronLeft className="size-4" />
       </button>
       <div ref={rowRef} className="flex min-w-0 flex-1 gap-2 overflow-x-hidden whitespace-nowrap">
-        {[{ value: "", label: "全部状态" }, ...options].map(({ value, label: optionLabel }) => (
-          <button
-            key={value}
-            type="button"
-            aria-pressed={selected === value}
-            onClick={() => onChange(value)}
-            className={cn(
-              "shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              selected === value
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-background-elevated text-muted-foreground hover:border-primary/50 hover:text-foreground"
-            )}
-          >
-            {optionLabel}
-          </button>
-        ))}
+        {[{ value: "", label: "全部状态" }, ...options].map(
+          ({ value, label: optionLabel, description }) => {
+            const button = (
+              <button
+                type="button"
+                aria-pressed={selected === value}
+                onClick={() => onChange(value)}
+                className={cn(
+                  "shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  selected === value
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-background-elevated text-muted-foreground hover:border-primary/50 hover:text-foreground"
+                )}
+              >
+                {optionLabel}
+              </button>
+            )
+            return description ? (
+              <Tooltip key={value}>
+                <TooltipTrigger asChild>{button}</TooltipTrigger>
+                <TooltipContent
+                  side="bottom"
+                  className="max-w-64 whitespace-normal text-xs leading-relaxed"
+                >
+                  {description}
+                </TooltipContent>
+              </Tooltip>
+            ) : (
+              <div key={value}>{button}</div>
+            )
+          }
+        )}
       </div>
       <button
         type="button"
@@ -359,14 +392,25 @@ export function RequirementHistoryView({
                   </span>
                 )}
               </form>
-              {sourceFilter === "space" && !spaceOrgLocked && (
-                <RequirementSpaceTreeSelect
-                  namespaces={spaceNamespaces}
-                  organizationTree={spaceOrganizationTree}
-                  selectedOrgId={selectedSpaceOrgId}
-                  loading={requirementSpaceLoading}
-                  onSelect={onSelectSpaceOrgId}
-                />
+              {sourceFilter === "space" && (
+                <div className="flex min-w-0 max-w-full items-center gap-2">
+                  {!spaceOrgLocked && (
+                    <RequirementSpaceTreeSelect
+                      namespaces={spaceNamespaces}
+                      organizationTree={spaceOrganizationTree}
+                      selectedOrgId={selectedSpaceOrgId}
+                      loading={requirementSpaceLoading}
+                      onSelect={onSelectSpaceOrgId}
+                    />
+                  )}
+                  <div
+                    className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+                    role="note"
+                  >
+                    <Info className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span>此处数据与「精益之星 → 交付规划 → 需求池」一致。</span>
+                  </div>
+                </div>
               )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
@@ -390,12 +434,6 @@ export function RequirementHistoryView({
               )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {sourceFilter === "space" && (
-                <div className="mb-3 flex shrink-0 items-center gap-2 rounded-lg border border-primary/15 bg-primary/5 px-3 py-2 text-xs text-muted-foreground" role="note">
-                  <Info className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <span>此处数据与「精益之星 → 交付规划 → 需求池」一致。</span>
-                </div>
-              )}
               {sourceFilter === "space" ? (
                 <StatusFilterRow
                   key="space"

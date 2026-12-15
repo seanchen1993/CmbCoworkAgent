@@ -441,8 +441,25 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   console.log("Initializing database at:", dbPath)
   threadMessageIdAliases.clear()
   const opened = openNativeSqliteDatabase(dbPath, "DB")
+  try {
+    initializeDatabaseSchema(opened.database, opened.recovered)
+  } catch (error) {
+    closeChatProjectSnapshots()
+    // Committed writes are already in the WAL. A checkpoint behind an active
+    // reader could delay cleanup and mask the error that made startup fail.
+    try {
+      opened.database.close({ checkpoint: false })
+    } catch (closeError) {
+      console.warn("[DB] Failed to close database after initialization error:", closeError)
+    }
+    throw error
+  }
   db = opened.database
+  console.log("Database initialized successfully")
+  return db
+}
 
+function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): void {
   initializeChatProjectTables(db)
 
   // Create tables if they don't exist
@@ -584,22 +601,22 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     )
   `)
   const runSchemaMigration = (migrationId: string, migrate: () => void): void => {
-    const applied = db!.exec(
+    const applied = db.exec(
       "SELECT 1 AS present FROM db_schema_migrations WHERE migration_id = ? LIMIT 1",
       [migrationId]
     )[0]?.values.length
     if (applied) return
-    db!.run("BEGIN")
+    db.run("BEGIN")
     try {
       migrate()
-      db!.run("INSERT INTO db_schema_migrations (migration_id, applied_at) VALUES (?, ?)", [
+      db.run("INSERT INTO db_schema_migrations (migration_id, applied_at) VALUES (?, ?)", [
         migrationId,
         Date.now()
       ])
-      db!.run("COMMIT")
+      db.run("COMMIT")
     } catch (error) {
       try {
-        db!.run("ROLLBACK")
+        db.run("ROLLBACK")
       } catch {
         // Preserve the original migration error.
       }
@@ -610,41 +627,52 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   runSchemaMigration("design-push-grants-v1", () => db!.run(DESIGN_PUSH_GRANTS_SCHEMA))
 
   runSchemaMigration("turn-files-predecessor-v1", () => {
-    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "predecessor")) {
-      db!.run("ALTER TABLE turn_file_changes ADD COLUMN predecessor TEXT")
+      db.run("ALTER TABLE turn_file_changes ADD COLUMN predecessor TEXT")
     }
   })
 
   runSchemaMigration("turn-files-recovery-path-v1", () => {
-    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "recovery_path")) {
-      db!.run("ALTER TABLE turn_file_changes ADD COLUMN recovery_path TEXT")
+      db.run("ALTER TABLE turn_file_changes ADD COLUMN recovery_path TEXT")
     }
   })
 
   runSchemaMigration("turn-files-text-encodings-v1", () => {
-    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "text_encodings")) {
-      db!.run("ALTER TABLE turn_file_changes ADD COLUMN text_encodings TEXT")
+      db.run("ALTER TABLE turn_file_changes ADD COLUMN text_encodings TEXT")
+    }
+  })
+
+  runSchemaMigration("turn-files-edit-evidence-v1", () => {
+    const columns = db.exec("PRAGMA table_info(turn_file_capture_events)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "edit_counts")) {
+      db.run("ALTER TABLE turn_file_capture_events ADD COLUMN edit_counts TEXT")
+    }
+    const files = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!files.some((column) => column[1] === "edit_patches")) {
+      db.run("ALTER TABLE turn_file_changes ADD COLUMN edit_patches TEXT")
     }
   })
 
   // Early summary previews included inferred Shell effects. Only file-tool evidence belongs here.
   runSchemaMigration("turn-files-drop-inferred-shell-v1", () => {
     // A preview build could also leave an overflow sentinel on an exclusively Shell turn.
-    db!.run(`DELETE FROM turn_file_changes AS marker WHERE marker.path=''
+    db.run(`DELETE FROM turn_file_changes AS marker WHERE marker.path=''
       AND EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn AND f.shell=1)
       AND NOT EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn
         AND f.path<>'' AND (f.shell=0 OR f.note='混有 Shell 和文件工具的修改'))
       AND NOT EXISTS (SELECT 1 FROM turn_file_capture_events e WHERE e.thread=marker.thread AND e.turn=marker.turn AND e.state='pending')`)
-    db!.run("DELETE FROM turn_file_changes WHERE shell=1 AND note<>'混有 Shell 和文件工具的修改'")
+    db.run("DELETE FROM turn_file_changes WHERE shell=1 AND note<>'混有 Shell 和文件工具的修改'")
   })
 
   runSchemaMigration("thread-message-reasoning-v1", () => {
-    const columns = db!.exec("PRAGMA table_info(thread_messages)")[0]?.values ?? []
+    const columns = db.exec("PRAGMA table_info(thread_messages)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "reasoning")) {
-      db!.run("ALTER TABLE thread_messages ADD COLUMN reasoning TEXT")
+      db.run("ALTER TABLE thread_messages ADD COLUMN reasoning TEXT")
     }
   })
 
@@ -723,7 +751,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   if (!legacyTranscriptMigrationColumns.some((column) => column[1] === "progress_key")) {
     db.run("ALTER TABLE legacy_checkpoint_transcript_migrations ADD COLUMN progress_key TEXT")
   }
-  if (opened.recovered) {
+  if (recovered) {
     // The restored durable database may predate independently committed checkpoint files.
     db.run("DELETE FROM legacy_checkpoint_transcript_migrations WHERE checkpoint_id = ?", [
       NATIVE_DURABLE_CHECKPOINT_ID
@@ -758,7 +786,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   runSchemaMigration("thread-message-buckets-v1", () => {
     // One-time idempotent repair. The marker commits with the summary rows, so
     // CREATE-table/crash cannot make a non-empty transcript look empty forever.
-    db!.run(`
+    db.run(`
       INSERT OR REPLACE INTO thread_message_buckets (
         thread_id, message_count, next_ordinal, updated_at
       )
@@ -821,7 +849,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   runSchemaMigration("thread-subagent-buckets-v1", () => {
     // Same transactional marker for the sidecar buckets. Ordinary startup
     // after this one-time repair touches only O(bucket-count) metadata rows.
-    db!.run(`
+    db.run(`
       INSERT OR REPLACE INTO thread_subagent_buckets (
         thread_id, subagent_id, message_count, next_ordinal, updated_at
       )
@@ -1061,7 +1089,16 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     BEGIN
       DELETE FROM task_commit_bindings WHERE thread_id = OLD.thread_id;
     END;
-    CREATE TRIGGER IF NOT EXISTS invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
+  `)
+  runSchemaMigration("task-commit-binding-scope-v2", () => {
+    const installedDefinition = () =>
+      db.exec(
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'invalidate_task_commit_workspace'"
+      )[0]?.values[0]?.[0]
+    const previous = installedDefinition()
+    db.run("DROP TRIGGER IF EXISTS invalidate_task_commit_workspace")
+    db.run(`
+    CREATE TRIGGER invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
     WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE thread_id = NEW.thread_id)
     BEGIN
       DELETE FROM task_commit_bindings WHERE thread_id = NEW.thread_id AND (
@@ -1082,7 +1119,11 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
           IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.botWorkId')
       );
     END;
-  `)
+    `)
+    // Compare SQLite's stored forms, including case-sensitive JSON paths. Old grants
+    // have no record of scope transitions that the previous trigger failed to observe.
+    if (previous !== installedDefinition()) db.run("DELETE FROM task_commit_bindings")
+  })
   ensureUiGuideSchema(db)
   ensureManagedRunSchedulesSchema(db)
   ensureImServiceSchema(db)
@@ -1092,9 +1133,6 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
 
   migrateLegacyMemorySessionOptIn(db)
   saveToDisk()
-
-  console.log("Database initialized successfully")
-  return database
 }
 
 export async function closeDatabase(): Promise<void> {
@@ -1992,6 +2030,66 @@ export function isFirstThreadUserMessage(threadId: string, messageId?: string): 
 /** Exclusive durable ordinal boundary for an already copied transcript. */
 export function getThreadMessageOrdinalBoundary(threadId: string): number {
   return getOrRepairThreadMessageBucket(getDb(), threadId).bucket.next_ordinal
+}
+
+/** Read the native launch pair without transferring the workflow script in the call arguments. */
+export function getThreadWorkflowLaunchEvidence(
+  threadId: string,
+  callOrdinal: number,
+  receiptOrdinal: number
+): { callStartedAt: number; receiptObservedAt: number; resumeFromRunId?: string; receipt: string } | undefined {
+  // Native stream snapshots can reach storage without renderer timing. Their
+  // created_at is observed by the main process when the message is received.
+  const stmt = getDb().prepare(
+    `WITH messages AS MATERIALIZED (
+       SELECT message_id, ordinal, role, tool_call_id, name, status, is_error,
+              COALESCE(start_at, CASE
+                WHEN role = 'assistant' AND (stream_authority & 4) = 4 THEN created_at
+                WHEN role = 'tool' AND (stream_authority & 1) = 1 THEN created_at
+              END) AS observed_at,
+              CASE WHEN role = 'assistant' AND length(CAST(tool_calls_json AS BLOB)) <= 1048576
+                   THEN tool_calls_json END AS tool_calls_json,
+              CASE WHEN role = 'tool' AND length(content_json) <= 65536 THEN content_json END AS receipt
+       FROM thread_messages
+       WHERE thread_id = ? AND ordinal IN (?, ?)
+       ORDER BY ordinal LIMIT 3
+     )
+     SELECT call.observed_at AS call_started_at, receipt.observed_at AS receipt_observed_at, receipt.receipt,
+            json_extract(tool.value, '$.args.resumeFromRunId') AS resume_from_run_id
+     FROM messages AS call
+     JOIN messages AS receipt ON receipt.ordinal = ? AND receipt.role = 'tool'
+     JOIN json_each(CASE WHEN json_valid(call.tool_calls_json) THEN call.tool_calls_json ELSE '[]' END) AS tool
+     WHERE call.ordinal = ? AND call.role = 'assistant' AND (SELECT count(*) FROM messages) = 2
+       AND receipt.name = 'workflow' AND receipt.is_error IS NOT 1 AND receipt.status IS NOT 'error'
+       AND receipt.tool_call_id IS NOT NULL AND receipt.receipt IS NOT NULL
+       AND receipt.ordinal > call.ordinal AND receipt.observed_at > call.observed_at
+       AND NOT EXISTS (
+         SELECT 1 FROM legacy_checkpoint_transcript_imports AS migration
+          WHERE migration.thread_id = ? AND migration.message_id IN (call.message_id, receipt.message_id)
+            AND migration.owned_by_migration = 1
+       )
+       AND CASE WHEN tool.type = 'object' THEN json_extract(tool.value, '$.name') = 'workflow'
+             AND json_extract(tool.value, '$.id') = receipt.tool_call_id ELSE 0 END
+     LIMIT 2`
+  )
+  try {
+    stmt.bind([threadId, callOrdinal, receiptOrdinal, receiptOrdinal, callOrdinal, threadId])
+    if (!stmt.step()) return undefined
+    const row = stmt.getAsObject()
+    if (stmt.step() || typeof row.call_started_at !== "number" || typeof row.receipt_observed_at !== "number") {
+      return undefined
+    }
+    const receipt = parseMessageContent(row.receipt)
+    if (typeof receipt !== "string") return undefined
+    return {
+      callStartedAt: row.call_started_at,
+      receiptObservedAt: row.receipt_observed_at,
+      resumeFromRunId: typeof row.resume_from_run_id === "string" ? row.resume_from_run_id : undefined,
+      receipt
+    }
+  } finally {
+    stmt.free()
+  }
 }
 
 /** Use the first durable reply to distinguish a recorded exchange from a cancelled input. */

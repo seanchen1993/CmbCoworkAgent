@@ -372,6 +372,7 @@ export async function runWorkflowEngine(
     // live fix). `started` only needs meta, not the globals, so this is safe.
     emitWithHeartbeat({
       kind: "started",
+      startedAt: options.runStore.state.startedAt,
       runId,
       name: options.parsed.meta.name,
       description: options.parsed.meta.description,

@@ -62,6 +62,31 @@ function normalizePath(filePath: string): string {
   return path.replace(/^\/+/, "").replace(/\/+$/, "")
 }
 
+/** Search the loaded workspace tree on demand without reading files or retaining a second index. */
+export async function searchWorkspacePreviewPaths(files: WorkspaceFileTreeFile[], rawQuery: string, signal: AbortSignal): Promise<string[]> {
+  const query = normalizePath(rawQuery).toLowerCase()
+  const matches: Array<{ path: string; rank: number }> = []
+  for (let offset = 0; offset < files.length && !signal.aborted; offset += 512) {
+    const end = Math.min(files.length, offset + 512)
+    for (let index = offset; index < end; index++) {
+      const file = files[index]
+      if (file.is_dir) continue
+      // Workspace scan paths carry a leading slash even when relative to the project.
+      const path = normalizePath(file.path)
+      const lower = path.toLowerCase()
+      if (!lower.includes(query)) continue
+      const name = lower.slice(lower.lastIndexOf("/") + 1)
+      const rank = path === rawQuery ? 0 : lower === query ? 1 : name === query ? 2 : name.startsWith(query) ? 3 : 4
+      const pos = matches.findIndex(other => rank < other.rank || (rank === other.rank && path.length < other.path.length))
+      if (pos >= 0) matches.splice(pos, 0, { path, rank })
+      else if (matches.length < 10) matches.push({ path, rank })
+      if (matches.length > 10) matches.pop()
+    }
+    if (end < files.length) await yieldToRenderer()
+  }
+  return matches.map(match => match.path)
+}
+
 function compareNodes(left: WorkspaceFileTreeNode, right: WorkspaceFileTreeNode): number {
   if (left.is_dir !== right.is_dir) return left.is_dir ? -1 : 1
   const localized = left.name.localeCompare(right.name)

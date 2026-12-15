@@ -130,7 +130,7 @@ function resolvePath(
   if (!value || value.startsWith("-") || /^[\d]+$/.test(value) || /[\r\n\0$`]/.test(value))
     return null
   if ([".", ".."].includes(value)) return cwd ? pathApi(cwd).resolve(cwd, value) : value
-  if (value === "/dev/null" || /^nul$/i.test(value) || /^https?:\/\//i.test(value)) return null
+  if (/^https?:\/\//i.test(value)) return null
   if (/^[A-Za-z]:[\\/]/.test(value)) return path.win32.normalize(value)
   if (syntax === "posix" && pathApi(cwd) === path.win32) {
     const msys = value.match(/^\/(?:cygdrive\/)?([a-z])(?:\/(.*))?$/i)
@@ -140,6 +140,12 @@ function resolvePath(
   const resolved = cwd ? api.resolve(cwd, value) : api.normalize(value)
   if (resolved === api.parse(resolved).root) return null
   return resolved
+}
+
+function isNullRedirection(target: TelemetryShellToken, syntax: CommandShellSyntax): boolean {
+  if (syntax === "posix") return target.value === "/dev/null"
+  if (syntax === "cmd") return /^nul$/i.test(target.value)
+  return !target.quoted && /^\$null$/i.test(target.value)
 }
 
 function executable(value: string): string {
@@ -367,7 +373,7 @@ function* classify(
       pipelineReads = []
       pipelineKind = scopes.at(-1)?.stdinKind ?? stdinKind
     }
-    const tokens = [...segment.tokens]
+    const tokens = segment.tokens
     const first = tokens[0]?.value
     const branch = [...scopes].reverse().find((scope) => scope.group === "if")
     if (branch && first === "then" && !branch.branchEntry) {
@@ -418,25 +424,8 @@ function* classify(
         profile.unknownPaths ||= currentCwds === null
       }
     }
-    const assignments: TelemetryShellToken[] = []
-    while (
-      tokens[0] &&
-      (/^\w+=/.test(tokens[0].value) ||
-        ["do", "then", "else", "elif", "if", "command", "env", "sudo"].includes(tokens[0].value))
-    ) {
-      if (/^\w+=/.test(tokens[0].value)) assignments.push(tokens[0])
-      tokens.shift()
-    }
-    if (!tokens.length) {
-      // Leading assignments on a command are temporary environment entries;
-      // only assignment-only statements mutate the enclosing Shell variables.
-      if (!(syntax === "posix" && (segment.pipeline || segment.piped)))
-        for (const token of assignments) assignVariable(token, segment.conditional)
-      if (closing?.kind) observeStdout(closing.kind, false, segment.piped)
-      continue
-    }
-    const name = closing ? "compound" : executable(tokens[0].value)
-    const words: string[] = []
+    // A redirect can come before the executable, or be the entire command.
+    let operandCount = 0
     const outputs: string[] = []
     const inputs: string[] = []
     const programs: string[] = []
@@ -446,9 +435,9 @@ function* classify(
     let stdoutRedirected = false
     let unknownOutput = false
     let heredoc = false
-    for (let i = closing ? 0 : 1; i < tokens.length; i++) {
+    for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i]
-      if (t.operator && /^(?:\d+)?(?:>|>>|<|<<-?|<<<|<>|>&|<&)$|^&>>?$/.test(t.value)) {
+      if (t.operator && /^(?:\d+)?(?:>|>>|>\||<|<<-?|<<<|<>|>&|<&)$|^&>>?$/.test(t.value)) {
         const target = tokens[++i]
         const operator = t.value.replace(/^\d+/, "")
         if (["<<", "<<-", "<<<"].includes(operator)) {
@@ -456,24 +445,50 @@ function* classify(
           if (t.heredocBody) programs.push(t.heredocBody)
           continue
         }
-        if ([">&", "<&"].includes(operator) && /^\d+$|^-$/.test(target?.value ?? "")) continue
+        if ([">&", "<&"].includes(operator) && /^(?:\d+-?|-)$/.test(target?.value ?? "")) continue
+        // Bash opens a filename for >&word only when the source is stdout.
+        if (syntax === "posix" && operator === ">&" && !/^(?:0*1)?>&$/.test(t.value)) continue
+        const output = [">", ">>", ">|", "&>", "&>>", ">&", "<>"].includes(operator)
+        if (output) stdoutRedirected ||= !/^\d/.test(t.value) || /^[01]/.test(t.value)
+        if (target && isNullRedirection(target, syntax)) continue
         const targets = target
           ? resolveWords(target, closing ? closing.cwdValues : currentCwds)
           : []
-        if ([">", ">>", "&>", "&>>", ">&", "<>"].includes(operator)) {
-          stdoutRedirected ||= !/^\d/.test(t.value) || /^[01]/.test(t.value)
-          const nullDevice = !!target && /^(?:\/dev\/null|nul)$/i.test(target.value)
-          hasOutput ||= !nullDevice
+        if (output) {
+          hasOutput = true
           if (targets.length) outputs.push(...targets)
-          else if (!nullDevice) unknownOutput = true
+          else unknownOutput = true
         }
         if (operator === "<") inputs.push(...targets)
-      } else if (!t.operator) words.push(t.value)
+      } else if (!t.operator) tokens[operandCount++] = t
     }
+    tokens.length = operandCount
+    const assignments: TelemetryShellToken[] = []
+    let start = 0
+    while (start < tokens.length) {
+      const t = tokens[start]
+      if (/^\w+=/.test(t.value)) assignments.push(t)
+      else if (!["do", "then", "else", "elif", "if", "command", "env", "sudo"].includes(t.value)) break
+      start++
+    }
+    if (start === tokens.length) {
+      if (!(syntax === "posix" && (segment.pipeline || segment.piped)))
+        for (const token of assignments) assignVariable(token, segment.conditional)
+      profile.readPaths.push(...inputs)
+      if (hasOutput) addEffect(closing?.kind ?? "model", outputs, unknownOutput)
+      profile.unknownPaths ||= unknownOutput
+      if (closing?.kind) observeStdout(closing.kind, stdoutRedirected, segment.piped)
+      continue
+    }
+    const executableWord = tokens[start].value
+    const name = closing ? "compound" : executable(executableWord)
+    const argumentStart = closing ? start : start + 1
+    const words: string[] = []
+    for (let index = argumentStart; index < tokens.length; index++) words.push(tokens[index].value)
     if (["cd", "pushd", "set-location"].includes(name)) {
-      const target = tokens.find(
-        (token, index) => index > 0 && !token.operator && token.value !== "/d"
-      )
+      if (hasOutput) addEffect("model", outputs, unknownOutput)
+      profile.unknownPaths ||= unknownOutput
+      const target = tokens.find((token, index) => index >= argumentStart && token.value !== "/d")
       const targets = target ? resolveWords(target) : []
       const next = targets.length ? new Set(targets) : null
       // Each pipeline command has its own environment in the POSIX path.
@@ -675,11 +690,11 @@ function* classify(
     } else if (name === "tee") {
       kind = pipelineKind ?? "model"
     } else if (
-      /\.(?:sh|bash|cmd|bat|ps1)$/i.test(tokens[0].value) ||
+      /\.(?:sh|bash|cmd|bat|ps1)$/i.test(executableWord) ||
       (["sh", "bash", "zsh"].includes(name) && words[0])
     ) {
       const script = resolvePath(
-        /[/.\\]/.test(tokens[0].value) ? tokens[0].value : words[0],
+        /[/.\\]/.test(executableWord) ? executableWord : words[0],
         currentCwd,
         syntax
       )

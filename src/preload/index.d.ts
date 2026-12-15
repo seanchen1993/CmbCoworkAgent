@@ -1,9 +1,11 @@
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -210,6 +212,8 @@ import type {
   HarnessRunArtifactGrantRefreshInput,
   HarnessRunArtifactGrantRefreshResult,
   HarnessRunArtifactRevealInput,
+  HarnessArchiveArtifactsInput,
+  HarnessArchiveArtifactsOptions,
   HarnessRunArtifactRevealResult,
   HarnessDeployUnitMapping,
   HarnessDeployUnitConfig,
@@ -230,6 +234,7 @@ import type {
   ManagedRunSummary,
   ManagedRunThreadCreatedEvent,
   HarnessBoardCatalogPageInput,
+  HarnessCatalogRequestScope,
   HarnessBoardCatalogPageResult
 } from "../shared/harness-board-types"
 import type {
@@ -241,6 +246,8 @@ import type {
   ProjectMetricFilters,
   ProjectMetricGroup,
   ProjectMetricGroupOptions,
+  DashboardOrgScope,
+  DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricProjectsData,
   ProjectMetricOverviewData,
@@ -248,6 +255,11 @@ import type {
   ProjectMetricTrendData,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
+import type {
+  FeatureDeliveryFilters,
+  FeatureDeliveryOrgOptions,
+  FeatureDeliveryPage
+} from "../shared/feature-delivery"
 import type {
   FeatureGateCheckOptions,
   FeatureGateCheckResult,
@@ -297,6 +309,7 @@ import type {
 } from "../shared/close-to-tray"
 import type { StartupView } from "../shared/startup-view"
 import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import type { ModelRetrySettings } from "../shared/model-retry-settings"
 
 interface ElectronAPI {
   openExternal: (url: string) => Promise<void>
@@ -319,6 +332,8 @@ interface ElectronAPI {
   getGitChangeNoticeEnabled: () => Promise<boolean>
   setGitChangeNoticeEnabled: (enabled: boolean) => Promise<boolean>
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>
+  getModelRetrySettings: () => Promise<ModelRetrySettings>
+  setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
@@ -488,6 +503,7 @@ interface DashboardCommitDetailsOptions {
   upperOrgLv1?: string | null
   userKeyword?: string | null
   orgLv1List?: string[]
+  selectedGroups?: ProjectMetricGroup[]
 }
 
 interface DashboardNonGitAdoptionReportsOptions {
@@ -496,6 +512,7 @@ interface DashboardNonGitAdoptionReportsOptions {
   upperOrgLv1?: string | null
   userKeyword?: string | null
   orgLv1List?: string[]
+  selectedGroups?: ProjectMetricGroup[]
   projectMode?: boolean
   projectId?: string | null
   featureSlug?: string | null
@@ -746,6 +763,7 @@ interface DashboardUserDetail {
 }
 
 interface DashboardUserListOptions {
+  selectedGroups?: ProjectMetricGroup[]
   pageSize?: number
   afterKey?: Record<string, string | number> | null
   keyword?: string | null
@@ -927,8 +945,7 @@ interface DashboardProjectModeProjectPageData {
  * 项目运营概览的三个全局筛选口径。总览、代码指标换数、项目列表、导出共用同一组，
  * 任何一处漏传都会让那块数据和其它块对不上。
  */
-interface DashboardProjectModeFilterOptions {
-  upperOrgLv1?: string | string[] | null
+interface DashboardProjectModeFilterOptions extends DashboardOrgScope {
   fromLeanOnly?: boolean | null
   /** 仅统计创建时间落在 range 内的项目；比较用的范围走同一次调用的 range 参数。 */
   createdInRangeOnly?: boolean | null
@@ -1004,7 +1021,7 @@ interface DashboardProjectModeData {
   availableSources?: string[]
 }
 
-interface DashboardProjectModeTracesOptions {
+interface DashboardProjectModeTracesOptions extends DashboardOrgScope {
   limit?: number
   page?: number
   pageSize?: number
@@ -1165,7 +1182,7 @@ interface CustomAPI {
         createdAt: number
       }
     }>
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean }) => Promise<void>
+    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }) => Promise<boolean | void>
     hasBackgroundShell: (threadId: string) => Promise<boolean>
     onBackgroundShellChanged: (threadId: string, callback: (active: boolean) => void) => () => void
     cancelBackgroundShell: (threadId: string) => Promise<void>
@@ -1222,6 +1239,7 @@ interface CustomAPI {
       threadId: string,
       options?: { cursor?: string | null; limit?: number }
     ) => Promise<{ runs: unknown[]; nextCursor: string | null }>
+    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) => Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>
     getRun: (threadId: string, runId: string) => Promise<unknown | null>
     cancelRun: (threadId: string, runId?: string) => Promise<boolean>
     worktreeAction: (
@@ -1243,8 +1261,9 @@ interface CustomAPI {
     getAgentToolStream: (
       threadId: string,
       runId: string,
-      agentIndex: number
-    ) => Promise<unknown[] | null>
+      agentIndex: number,
+      runStartedAtMs?: number
+    ) => Promise<unknown[] | null | "superseded">
     hydrate: (threadId: string) => Promise<unknown>
     requestPendingNotification: (threadId: string) => Promise<void>
     suppressPendingNotification: (threadId: string, suppressed?: boolean) => Promise<void>
@@ -1330,6 +1349,7 @@ interface CustomAPI {
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     getHistory: (threadId: string) => Promise<unknown[]>
     getLatestCheckpoint: (threadId: string) => Promise<unknown | null>
+    getInterruptedTurnUserIds: (threadId: string) => Promise<string[]>
     getLatestCheckpointRuntimeState: (
       threadId: string,
       options?: { requestScope?: "foreground-hydration" }
@@ -1419,11 +1439,11 @@ interface CustomAPI {
       defaultMaxOutputTokens: number
       minMaxOutputTokens: number
       maxMaxOutputTokens: number
-      defaultTemperature: number
+
       maxTemperature: number
-      defaultTopP: number
+
       maxTopP: number
-      defaultTopK: number
+
       minTopK: number
       maxTopK: number
     }>
@@ -1436,9 +1456,9 @@ interface CustomAPI {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1454,9 +1474,9 @@ interface CustomAPI {
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
-      temperature: number
-      topP: number
-      topK: number
+      temperature?: number
+      topP?: number
+      topK?: number
       interleavedThinking?: boolean
       enableThinking?: boolean
       enableThinkingEffort?: boolean
@@ -1475,9 +1495,9 @@ interface CustomAPI {
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
-        temperature: number
-        topP: number
-        topK: number
+        temperature?: number
+        topP?: number
+        topK?: number
         interleavedThinking?: boolean
         enableThinking?: boolean
         enableThinkingEffort?: boolean
@@ -1647,15 +1667,7 @@ interface CustomAPI {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1670,6 +1682,7 @@ interface CustomAPI {
       error?: string
     }>
     listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope) => Promise<ManualCommitFiles>
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -1710,15 +1723,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1740,15 +1745,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }>
     addGitignoreEntry: (
@@ -1767,11 +1764,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -1785,7 +1778,7 @@ interface CustomAPI {
       changedFiles: number
     }>
     cancelGitPanelReads: (
-      family?: "panel" | "changed-summary" | "summary" | "workspace-probe"
+      family?: "panel" | "knowledge-panel" | "changed-summary" | "summary" | "workspace-probe"
     ) => Promise<void>
     isGit: (
       folderPath: string,
@@ -1824,12 +1817,8 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ) => Promise<{
-      success: boolean
-      error?: string
-      warning?: string
-    }>
+      options?: GitPanelCommitOptions
+    ) => Promise<GitPanelCommitResult>
     pushWorktree: (
       threadId: string,
       options?: GitPanelPushOptions
@@ -1853,7 +1842,7 @@ interface CustomAPI {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions
+      options?: GitPanelRejectOptions
     ) => Promise<{
       success: boolean
       revertedFileCount?: number
@@ -2999,7 +2988,7 @@ interface CustomAPI {
       data?: { codeStats: DashboardCodeStats | null; skillCodeStats: DashboardCodeStats | null }
       error?: string
     }>
-    knowledgeAccumulation: (opts?: { upperOrgLv1?: string | string[] | null }) => Promise<{
+    knowledgeAccumulation: (opts?: DashboardOrgScope) => Promise<{
       success: boolean
       data?: KnowledgeAccumulationData
       error?: string
@@ -3007,7 +2996,7 @@ interface CustomAPI {
     }>
     knowledgeOrgGroups: (
       roomId: string,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{
       success: boolean
       data?: KnowledgeOrgItem[]
@@ -3016,26 +3005,26 @@ interface CustomAPI {
     }>
     knowledgeRoomPeople: (
       roomId: string,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
       cancelled?: boolean
     }>
-    knowledgeUserDetails: (opts?: { upperOrgLv1?: string | string[] | null }) => Promise<{
+    knowledgeUserDetails: (opts?: DashboardOrgScope) => Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
       cancelled?: boolean
     }>
-    knowledgeActiveDetails: (opts?: { upperOrgLv1?: string | string[] | null }) => Promise<{
+    knowledgeActiveDetails: (opts?: DashboardOrgScope) => Promise<{
       success: boolean
       data?: KnowledgeActiveDetails
       error?: string
       cancelled?: boolean
     }>
-    knowledgeReadDetails: (opts?: { upperOrgLv1?: string | string[] | null }) => Promise<{
+    knowledgeReadDetails: (opts?: DashboardOrgScope) => Promise<{
       success: boolean
       data?: KnowledgeReadDetails
       error?: string
@@ -3043,7 +3032,7 @@ interface CustomAPI {
     }>
     knowledgeReadReaders: (
       file: KnowledgeReadFileRef,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{
       success: boolean
       data?: KnowledgeFileReaders
@@ -3052,14 +3041,14 @@ interface CustomAPI {
     }>
     knowledgeProjectStats: (
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null; createdInRangeOnly?: boolean }
+      opts?: DashboardOrgScope & { createdInRangeOnly?: boolean }
     ) => Promise<{
       success: boolean
       data?: KnowledgeProjectStats
       error?: string
       cancelled?: boolean
     }>
-    knowledgeRecentConstraintFiles: (opts?: { upperOrgLv1?: string | string[] | null }) => Promise<{
+    knowledgeRecentConstraintFiles: (opts?: DashboardOrgScope) => Promise<{
       success: boolean
       data?: KnowledgeRecentConstraintFiles
       error?: string
@@ -3067,7 +3056,7 @@ interface CustomAPI {
     }>
     knowledgeCommitRate: (
       range: { from: string; to: string },
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: DashboardKnowledgeCommitRate; error?: string }>
     efficiency: (
       range: { from: string; to: string },
@@ -3080,6 +3069,17 @@ interface CustomAPI {
     projectMetricGroupOptions: (
       filters: ProjectMetricGroupOptions
     ) => Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }>
+    featureDeliveryOrgOptions: (
+      filters: FeatureDeliveryFilters
+    ) => Promise<{ success: boolean; data?: FeatureDeliveryOrgOptions; error?: string }>
+    featureDelivery: (
+      filters: FeatureDeliveryFilters,
+      page: number,
+      pageSize: number
+    ) => Promise<{ success: boolean; data?: FeatureDeliveryPage; error?: string }>
+    featureDeliveryExport: (
+      filters: FeatureDeliveryFilters
+    ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
       sapId?: string
@@ -3142,12 +3142,12 @@ interface CustomAPI {
       projectId: string,
       featureSlug: string,
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: DashboardProjectModeFeatureNode[]; error?: string }>
     projectModeOperationalDetails: (
       scope: { projectId: string; featureSlug?: string; nodeName?: string },
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{
       success: boolean
       data?: DashboardProjectModeOperationalDetails
@@ -3156,7 +3156,7 @@ interface CustomAPI {
     projectModeStageAnalysis: (
       projectId: string,
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null; featureSlug?: string }
+      opts?: DashboardOrgScope & { featureSlug?: string }
     ) => Promise<{
       success: boolean
       data?: DashboardProjectModeStageAnalysis
@@ -3164,7 +3164,8 @@ interface CustomAPI {
     }>
     pluginAggregate: (
       adapterName: string,
-      range: { from: string; to: string }
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: DashboardPluginAggregate; error?: string }>
     projectModeFeatureCommits: (
       projectId: string,
@@ -3200,12 +3201,16 @@ interface CustomAPI {
     botOverview: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
-    ) => Promise<{ success: boolean; data?: import("../shared/bots/telemetry").BotOverviewData; error?: string }>
+      opts?: DashboardOrgScope
+    ) => Promise<{
+      success: boolean
+      data?: import("../shared/bots/telemetry").BotOverviewData
+      error?: string
+    }>
     botActiveUsers: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null },
+      opts?: DashboardOrgScope,
       cursor?: string
     ) => Promise<{
       success: boolean
@@ -3215,13 +3220,17 @@ interface CustomAPI {
     overview: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
     modelStats: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
+    overviewGroupOptions: (
+      rooms: string[],
+      tab: DashboardOverviewTab
+    ) => Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }>
     orgOptions: (range: {
       from: string
       to: string
@@ -3229,7 +3238,7 @@ interface CustomAPI {
     userStats: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
     userList: (
       range: { from: string; to: string },
@@ -3245,6 +3254,7 @@ interface CustomAPI {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -3258,6 +3268,7 @@ interface CustomAPI {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -3295,17 +3306,17 @@ interface CustomAPI {
     productivity: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
     feedback: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
     advancedFeatures: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
     skillRecentTraces: (
       skill: string,
@@ -3331,6 +3342,8 @@ interface CustomAPI {
       options?:
         | number
         | {
+            upperOrgLv1?: string | string[] | null
+            selectedGroups?: ProjectMetricGroup[]
             projectMode?: boolean
             page?: number
             pageSize?: number
@@ -3407,10 +3420,9 @@ interface CustomAPI {
     onChanged: (callback: () => void) => () => void
   }
   harnessBoard: {
+    sidebarFeatureTimes: () => Promise<Record<string, number>>
     catalogPage: (input: HarnessBoardCatalogPageInput) => Promise<HarnessBoardCatalogPageResult>
-    cancelCatalogRequests: (
-      scope?: "board" | "board-registry" | "board-sidebar" | "board-settings" | "chat-binding"
-    ) => Promise<void>
+    cancelCatalogRequests: (scope?: HarnessCatalogRequestScope) => Promise<void>
     catalog: () => Promise<{
       projects: HarnessProjectListItem[]
       registry: HarnessAdapterRegistryItem[]
@@ -3496,6 +3508,11 @@ interface CustomAPI {
     ) => Promise<Record<string, HarnessProjectDetailViewModel>>
     stopWatchRefs: (scopeKey?: string) => Promise<void>
     getRunDetail: (projectId: string, slug: string) => Promise<HarnessRunDetailViewModel>
+    getArchiveArtifactsOptions: (
+      projectId: string,
+      slug: string
+    ) => Promise<HarnessArchiveArtifactsOptions>
+    archiveArtifacts: (input: HarnessArchiveArtifactsInput) => Promise<{ writePath: string }>
     refreshRunArtifactGrant: (
       input: HarnessRunArtifactGrantRefreshInput
     ) => Promise<HarnessRunArtifactGrantRefreshResult>

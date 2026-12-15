@@ -20,17 +20,13 @@ vi.mock("lucide-react", () => ({
   Loader2: () => null
 }))
 
-vi.mock("@/lib/message-render-stability", () => ({
-  areMessageRenderFieldsEqual: () => true,
-  areMessageToolRenderInputsEqual: () => true
-}))
-
 vi.mock("./HookLogViews", () => ({
   HookLogChip: () => null
 }))
 
 vi.mock("./MessageBubble", () => ({
-  MessageBubble: () => null
+  MessageBubble: ({ compact }: { compact?: { beforeContent?: React.ReactNode } }) =>
+    compact?.beforeContent ?? null
 }))
 
 import {
@@ -38,6 +34,15 @@ import {
   type ChatMessageVirtualListProps
 } from "./ChatMessageVirtualList"
 import { ChatScrollToBottomButton } from "./ChatScrollToBottomButton"
+import {
+  compactSearchDismissalScope,
+  createCompactToolProjector,
+  setCompactHistoryOpen,
+  type CompactMessageLayout,
+  type CompactSearchDismissal
+} from "@/lib/compact-tool-projection"
+import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
+import type { ChatSearchReveal } from "../../../../shared/chat-search-types"
 import {
   createChatScrollState,
   isChatScrollDetached,
@@ -50,6 +55,10 @@ import {
 
 interface CapturedVirtuosoProps {
   data: readonly number[]
+  itemContent: (visibleIndex: number, messageIndex: number) => React.ReactElement<{
+    children: React.ReactNode
+  }>
+  alignToBottom: boolean
   followOutput: false
   initialTopMostItemIndex?: {
     index: number | "LAST"
@@ -218,6 +227,7 @@ describe("chat scroll render/runtime harness", () => {
     const virtuoso = renderVirtualList(500, runtime)
     expect(virtuoso).not.toBeNull()
     expect(virtuoso?.data).toHaveLength(500)
+    expect(virtuoso?.alignToBottom).toBe(true)
     expect(virtuoso?.followOutput).toBe(false)
     expect(virtuoso?.initialTopMostItemIndex).toEqual({
       index: "LAST",
@@ -324,5 +334,265 @@ describe("chat scroll render/runtime harness", () => {
       unreadCount: 0,
       programmaticScrollGuard: false
     })
+  })
+
+  it("updates a compact row only for the tool blocks and groups it renders", () => {
+    const base = makeVirtualListProps(7, new ChatScrollRuntimeHarness())
+    const { messages, visibleMessageIndexes } = base
+    for (const [index, name] of [[1, "read_file"], [4, "read_file"], [5, "execute"], [6, "custom_tool"]] as const) {
+      messages[index] = {
+        ...messages[index],
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: `tool-${index}`, name, args: {} }]
+      }
+    }
+    messages[2] = { ...messages[2], role: "assistant" }
+    messages[3] = { ...messages[3], role: "user" }
+    const projection = createCompactToolProjector()({
+      enabled: true,
+      threadId: base.threadId,
+      messages,
+      visibleMessageIndexes,
+      changedMessages: messages,
+      structureVersion: 1,
+      isLoading: true
+    })!
+    renderToStaticMarkup(React.createElement(ChatMessageVirtualList, {
+      ...base,
+      compactProjection: projection,
+      compactViews: { CompactToolGroup: () => null, CompactWorkedHeader: () => null }
+    }))
+    const virtuoso = virtuosoProbe.latestProps as unknown as CapturedVirtuosoProps
+    type RowProps = {
+      compact: {
+        layout: CompactMessageLayout
+        messages: readonly unknown[]
+        groupChoices?: ReadonlyMap<string, object>
+        revealCall?: string
+      }
+    }
+    function rowAt(sourceIndex: number) {
+      const row = virtuoso.itemContent(virtuoso.data.indexOf(sourceIndex), sourceIndex)
+      return React.Children.toArray(row.props.children)[0] as React.ReactElement<RowProps> & {
+        type: { compare: (previous: RowProps, next: RowProps) => boolean }
+      }
+    }
+    const key = (index: number) => getWorkerToolUiKey(messages[index].id, `tool-${index}`, 0)
+    const shell = rowAt(1)
+    const answer = rowAt(2)
+    const group = rowAt(4)
+    const original = rowAt(6)
+    const laterTool = { toolResults: new Map([[key(5), { content: "changed" }]]) }
+    expect(shell.type.compare(shell.props, { ...shell.props, ...laterTool })).toBe(true)
+    expect(answer.type.compare(answer.props, { ...answer.props, ...laterTool })).toBe(true)
+    expect(group.type.compare(group.props, { ...group.props, ...laterTool })).toBe(false)
+    expect(original.type.compare(original.props, { ...original.props, ...laterTool })).toBe(true)
+    const originalApproval = { pendingApprovalToolCallKeys: new Set([key(6)]) }
+    expect(original.type.compare(original.props, { ...original.props, ...originalApproval })).toBe(false)
+
+    const groupKey = projection.groupByToolKey.get(key(5))!
+    const expanded = (props: RowProps): RowProps => ({
+      ...props,
+      compact: { ...props.compact, groupChoices: new Map([[groupKey, {}]]) }
+    })
+    expect(shell.type.compare(shell.props, expanded(shell.props))).toBe(true)
+    expect(group.type.compare(group.props, expanded(group.props))).toBe(false)
+
+    const { layout } = shell.props.compact
+    const history = layout.history!
+    expect(shell.props.compact.messages).toHaveLength(0)
+    expect(answer.props.compact.messages).toBe(shell.props.compact.messages)
+    expect(group.props.compact.messages).toBe(messages)
+    const rebuiltShell = (overrides: Partial<typeof history>): RowProps => ({
+      ...shell.props,
+      compact: {
+        ...shell.props.compact,
+        layout: { ...layout, beforeBody: [], afterBody: [], history: { ...history, ...overrides } }
+      }
+    })
+    expect(shell.type.compare(shell.props, rebuiltShell({}))).toBe(true)
+    expect(shell.type.compare(shell.props, rebuiltShell({ open: !history.open }))).toBe(false)
+    expect(shell.type.compare(shell.props, rebuiltShell({ interrupted: true }))).toBe(false)
+    expect(group.type.compare(group.props, {
+      ...group.props,
+      compact: { ...group.props.compact, messages: [...messages] }
+    })).toBe(false)
+    expect(group.type.compare(group.props, {
+      ...group.props,
+      compact: { ...group.props.compact, revealCall: key(5) }
+    })).toBe(false)
+  })
+
+  it("notifies the scroll owner for manual compact disclosures and preserves the next search reveal", () => {
+    const base = makeVirtualListProps(3, new ChatScrollRuntimeHarness())
+    const { messages, visibleMessageIndexes } = base
+    messages[1] = {
+      ...messages[1],
+      content: "",
+      reasoning: "working",
+      tool_calls: [{ id: "read", name: "read_file", args: { path: "needle" } }]
+    }
+    messages[2] = { ...messages[2], role: "assistant", content: "final answer" }
+    const readKey = getWorkerToolUiKey(messages[1].id, "read", 0)
+    const project = createCompactToolProjector()
+    const disclosureEvents: string[] = []
+    let dismissal: CompactSearchDismissal | undefined
+    let manuallyOpenHistories: ReadonlySet<string> | undefined
+
+    function render(version?: number) {
+      const headers: {
+        history?: { expanded: boolean; onToggle?: () => void }
+        group?: {
+          expanded?: boolean
+          onDetailsChange?: (openDetails: ReadonlySet<string>) => void
+          onExpandedChange?: (open: boolean, openDetails: ReadonlySet<string>) => void
+        }
+      } = {}
+      const scope = compactSearchDismissalScope(version, dismissal)
+      const activelyRevealed = version !== undefined && scope !== "history"
+      const search: ChatSearchReveal | null = version !== undefined && !scope ? {
+        messageId: messages[1].id,
+        navigationVersion: version,
+        location: {
+          kind: "summary", blockIndex: 0, sourceStart: 0, sourceEnd: 6, revision: "r",
+          start: 0, end: 6, segmentOccurrence: 0, context: "needle", contextStart: 0, contextEnd: 6
+        }
+      } : null
+      const projection = project({
+        enabled: true,
+        threadId: base.threadId,
+        messages,
+        visibleMessageIndexes,
+        changedMessages: messages,
+        structureVersion: 1,
+        isLoading: false,
+        openHistoryKeys: manuallyOpenHistories,
+        revealMessageId: activelyRevealed ? messages[1].id : undefined,
+        revealToolCallKey: activelyRevealed ? readKey : undefined
+      })!
+      const historyKey = projection.rows.get(1)!.history!.key
+      renderToStaticMarkup(React.createElement(ChatMessageVirtualList, {
+        ...base,
+        compactProjection: projection,
+        compactViews: {
+          CompactToolGroup: props => { headers.group = props; return null },
+          CompactWorkedHeader: props => { headers.history = props; return null }
+        },
+        compactSearchCall: search ? readKey : undefined,
+        compactSearchGroup: search ? projection.groupByToolKey.get(readKey) : undefined,
+        searchReveal: search,
+        onDismissCompactSearchGroup: () => {
+          if (version !== undefined) dismissal = { version, scope: "group" }
+        },
+        onCompactDisclosure: () => disclosureEvents.push("disclosure"),
+        onToggleToolHistory: (key, open) => {
+          disclosureEvents.push(open ? "open history" : "close history")
+          manuallyOpenHistories = setCompactHistoryOpen(manuallyOpenHistories, key, open)
+          if (!open && activelyRevealed && key === historyKey) {
+            dismissal = { version, scope: "history" }
+          }
+        }
+      }))
+      const virtuoso = virtuosoProbe.latestProps as unknown as CapturedVirtuosoProps
+      expect(virtuoso.alignToBottom).toBe(false)
+      renderToStaticMarkup(virtuoso.itemContent(virtuoso.data.indexOf(1), 1))
+      return headers
+    }
+
+    const firstReveal = render(1)
+    expect(firstReveal.history?.expanded).toBe(true)
+    expect(firstReveal.group?.expanded).toBe(true)
+    expect(render().history?.expanded).toBe(false)
+    expect(disclosureEvents).toEqual([])
+
+    firstReveal.group?.onDetailsChange?.(new Set([readKey]))
+    expect(disclosureEvents.splice(0)).toEqual(["disclosure"])
+
+    render(2).group?.onExpandedChange?.(false, new Set())
+    expect(disclosureEvents.splice(0)).toEqual(["disclosure"])
+    const groupClosed = render(2)
+    expect(groupClosed.history?.expanded).toBe(true)
+    expect(groupClosed.group?.expanded).toBe(false)
+    groupClosed.history?.onToggle?.()
+    expect(disclosureEvents.splice(0)).toEqual(["disclosure", "close history"])
+    expect(render(2).history?.expanded).toBe(false)
+    expect(manuallyOpenHistories).toBeUndefined()
+    expect(render().history?.expanded).toBe(false)
+
+    const nextReveal = render(3)
+    expect(nextReveal.history?.expanded).toBe(true)
+    expect(nextReveal.group?.expanded).toBe(true)
+    nextReveal.history?.onToggle?.()
+    expect(disclosureEvents.splice(0)).toEqual(["disclosure", "close history"])
+    const historyClosed = render(3)
+    expect(historyClosed.history?.expanded).toBe(false)
+    expect(historyClosed.group).toBeUndefined()
+    historyClosed.history?.onToggle?.()
+    expect(disclosureEvents.splice(0)).toEqual(["disclosure", "open history"])
+    expect(render().history?.expanded).toBe(true)
+    expect(render(4).group?.expanded).toBe(true)
+    expect(render().history?.expanded).toBe(true)
+    render(5).history?.onToggle?.()
+    expect(render(5).history?.expanded).toBe(false)
+    expect(render().history?.expanded).toBe(false)
+  })
+
+  it("updates a mixed group's owner when another source message changes in place", () => {
+    const base = makeVirtualListProps(4, new ChatScrollRuntimeHarness())
+    const { messages, visibleMessageIndexes } = base
+    messages[1] = {
+      ...messages[1],
+      content: "",
+      tool_calls: [{ id: "first", name: "read_file", args: { path: "first.ts" } }]
+    }
+    messages[2] = {
+      ...messages[2],
+      role: "assistant",
+      reasoning: "first thinking frame",
+      tool_calls: [
+        { id: "workflow", name: "workflow", args: {} },
+        { id: "task", name: "task", args: {} }
+      ]
+    }
+    const project = createCompactToolProjector()
+    const source = {
+      enabled: true,
+      threadId: base.threadId,
+      messages,
+      visibleMessageIndexes,
+      structureVersion: 1,
+      isLoading: true
+    }
+    const views = { CompactToolGroup: () => null, CompactWorkedHeader: () => null }
+    type Props = { compact: { groupContentVersion?: number } }
+    function rowAt(index: number, contentVersion: number) {
+      const projection = project({ ...source, contentVersion, changedMessages: [messages[2]] })
+      renderToStaticMarkup(React.createElement(ChatMessageVirtualList, {
+        ...base,
+        contentVersion,
+        compactProjection: projection,
+        compactViews: views
+      }))
+      const virtuoso = virtuosoProbe.latestProps as unknown as CapturedVirtuosoProps
+      const row = virtuoso.itemContent(virtuoso.data.indexOf(index), index)
+      return React.Children.toArray(row.props.children)[0] as React.ReactElement<Props> & {
+        type: { compare: (previous: Props, next: Props) => boolean }
+      }
+    }
+    const owner = rowAt(1, 1)
+    expect(owner.props.compact.groupContentVersion).toBeUndefined()
+
+    messages[2] = { ...messages[2], content: "more body tokens" }
+    expect(rowAt(1, 2).props.compact.groupContentVersion).toBeUndefined()
+
+    messages[2] = { ...messages[2], reasoning: "next thinking frame" }
+    const refreshedOwner = rowAt(1, 3)
+    expect(refreshedOwner.props.compact.groupContentVersion).toBe(1)
+    expect(owner.type.compare(owner.props, {
+      ...owner.props,
+      compact: { ...owner.props.compact, groupContentVersion: refreshedOwner.props.compact.groupContentVersion }
+    })).toBe(false)
+    expect(rowAt(2, 3).props.compact.groupContentVersion).toBeUndefined()
   })
 })

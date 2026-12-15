@@ -7,7 +7,18 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
 import { referencedDesignSnapshots } from "./design-attachment-handoff"
-import { canClaimQueuedMessage } from "./queued-message-content"
+import { createElectronStream } from "./electron-stream"
+import {
+  forgetCompactStopBeforeGuideReply,
+  readCompactStopsBeforeGuideReply,
+  rememberCompactStopBeforeGuideReply
+} from "./compact-tool-preference"
+import { createCompactToolProjector, type CompactTurnOutcome } from "./compact-tool-projection"
+import { findLegacyApprovalUserMessageId } from "./tool-call-display-state"
+import { getWorkerToolUiKey } from "./worker-tool-result-key"
+import type { Message, ToolCallState } from "../types"
+import { canClaimQueuedMessage, nextOrdinaryQueuedMessage } from "./queued-message-content"
+import { releaseSubmitInFlightLock, tryAcquireSubmitInFlightLock } from "./submit-in-flight-lock"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
 import { BTW_SLASH_COMMANDS, buildSlashPopoverMode } from "../features/slash-commands/useSlashCommands"
@@ -27,19 +38,278 @@ const source = ts.createSourceFile(
   ts.ScriptKind.TSX
 )
 
-it.each([
-  ["accepted", "old-A", false],
-  ["missing", "new-B", false],
-  ["missing", "new-B", true]
-] as const)("checks a frozen image send with receipt %s, model %s and stale design %s", async (initialStatus, modelId, staleDesign) => {
-  let submission: ts.Expression | undefined
-  function visit(node: ts.Node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(source) === "submitQueuedMessage" &&
-        node.initializer && ts.isCallExpression(node.initializer)) submission = node.initializer.arguments[0]
+function findCallback(name: string): string {
+  let callback: ts.Expression | undefined
+  function visit(node: ts.Node): void {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === name &&
+        node.initializer) {
+      if (ts.isCallExpression(node.initializer)) callback = node.initializer.arguments[0]
+      if (ts.isArrowFunction(node.initializer)) callback = node.initializer
+    }
     ts.forEachChild(node, visit)
   }
   visit(source)
-  if (!submission) throw new Error("Cannot find queue submission callback")
+  if (!callback) throw new Error(`Cannot find ${name} callback`)
+  return callback.getText(source)
+}
+
+function findLayoutEffectContaining(marker: string): string {
+  let callback: ts.Expression | undefined
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useLayoutEffect" &&
+        node.arguments[0]?.getText(source).includes(marker)) callback = node.arguments[0]
+    if (!callback) ts.forEachChild(node, visit)
+  }
+  visit(source)
+  if (!callback) throw new Error(`Cannot find layout effect containing ${marker}`)
+  return callback.getText(source)
+}
+
+it.each([false, true])("waits for transcript hydration before reading a missing chat anchor (failed=%s)", async failed => {
+  const threadId = "reading-thread"
+  const pendingChatSessionAnchorRef = { current: { threadId, messageId: "reading-anchor", loadingWindow: false } }
+  const clearPendingChatSessionAnchor = vi.fn()
+  const loadMessageWindowAround = vi.fn(async () => "reading-anchor")
+  const setChatSessionAnchorPhase = vi.fn()
+  const bindings = {
+    pendingChatSessionAnchorRef, threadId, scrollParent: {}, chatSessionAnchorPhase: "restoring",
+    historyLoading: false, historyPageLoading: false, restoringChatSessionAnchor: true,
+    clearPendingChatSessionAnchor, resolveDisplayMessageId: (messageId: string) => messageId,
+    getRenderedId: (messageId: string) => messageId, getRenderedIndex: () => undefined,
+    surface: "default", historyHasMore: true, historyWindowGap: null,
+    chatViewMountedRef: { current: true }, loadMessageWindowAround, setChatSessionAnchorPhase
+  }
+  const effect = findLayoutEffectContaining("const restoringLayout = chatSessionAnchorPhase")
+  const code = ts.transpileModule(`const run = (historyRestorationPending: boolean, historyRestorationFailed: boolean) => (${effect})();`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const run = new Function(...Object.keys(bindings), `${code}\nreturn run`)(...Object.values(bindings)) as
+    (historyRestorationPending: boolean, historyRestorationFailed: boolean) => void
+
+  run(true, false)
+  expect(loadMessageWindowAround).not.toHaveBeenCalled()
+  expect(clearPendingChatSessionAnchor).not.toHaveBeenCalled()
+
+  run(false, failed)
+  await Promise.resolve()
+  if (failed) {
+    expect(loadMessageWindowAround).not.toHaveBeenCalled()
+    expect(clearPendingChatSessionAnchor).toHaveBeenCalledOnce()
+  } else {
+    expect(loadMessageWindowAround).toHaveBeenCalledExactlyOnceWith(
+      { messageId: "reading-anchor" }, undefined, expect.any(Function)
+    )
+    expect(setChatSessionAnchorPhase).toHaveBeenCalledExactlyOnceWith("window-loaded")
+    expect(clearPendingChatSessionAnchor).not.toHaveBeenCalled()
+  }
+})
+
+it.each([true, false])("persists an empty-guide stop only after foreground confirmation (%s)", async cancelled => {
+  const threadId = "thread-stop-guide"
+  const persisted = new Map<string, string>()
+  const window = {
+    localStorage: { getItem: (key: string) => persisted.get(key), setItem: (key: string, value: string) => persisted.set(key, value) },
+    api: { agent: { cancel: async () => cancelled } }
+  }
+  vi.stubGlobal("window", window)
+  try {
+    const stream = createElectronStream({ threadId, transport: {
+      async stream({ signal }) {
+        return (async function* () {
+          yield { event: "custom", data: { type: "user_prompt_accepted" } }
+          yield { event: "custom", data: { type: "current_run_user_injected", messages: [{ id: "first-guide", content: "first guide" }] } }
+          yield { event: "custom", data: { type: "current_run_user_injected", messages: [{ id: "guide", content: "guide" }] } }
+          yield { event: "values", data: { messages: [
+            { type: "human", id: "prompt", content: "question" },
+            { type: "human", id: "first-guide", content: "first guide" },
+            { type: "ai", id: "read", content: "", tool_calls: [{ id: "read-call", name: "read_file", args: { path: "a.txt" } }] },
+            { type: "ai", id: "progress", content: "before guide" },
+            { type: "human", id: "guide", content: "guide" }
+          ] } }
+          if (!signal.aborted) {
+            await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+          }
+        })()
+      }
+    } })
+    const submit = (id: string) => stream.submit(null, {
+      trackCompactOutcome: true, config: { configurable: { hook_turn_id: id } }
+    })
+    const running = submit("prompt")
+    await vi.waitFor(() => expect(stream.messages.at(-1)?.id).toBe("guide"))
+    const recordCompactTurnOutcome = vi.fn()
+    const bindings = {
+      threadId, stream, window, recordCompactTurnOutcome, rememberCompactStopBeforeGuideReply,
+      managedTurn: null, scheduledTaskLoading: false, goalUi: {}, isManagedRunSessionActive: false, compactEnabled: false,
+      threadContext: { suppressCoordinatorNotificationAutoRun: vi.fn() }, setQueueAutoDrainSuppressed: vi.fn()
+    }
+    const script = ts.transpileModule("const stop = " + findCallback("handleCancel"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const stop = new Function(...Object.keys(bindings), script + "\nreturn stop")(...Object.values(bindings))
+    await stop({ preventDefault: vi.fn(), stopPropagation: vi.fn() })
+    await running
+    if (cancelled) expect(recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith("first-guide", "interrupted")
+    else expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
+
+    const subsequentStream = createElectronStream({ threadId, transport: {
+      async stream({ config }) {
+        return (async function* () {
+          if (config?.configurable?.hook_turn_id === "prompt" && !accepted) return
+          yield { event: "custom", data: { type: "user_prompt_accepted" } }
+        })()
+      }
+    } })
+    let accepted = false
+    const submitAgain = (id: string) => subsequentStream.submit(null, {
+      onPromptAccepted: () => { forgetCompactStopBeforeGuideReply(threadId, id) },
+      config: { configurable: { hook_turn_id: id } }
+    })
+    await submitAgain("follow-up")
+    await submitAgain("prompt")
+    const restored = readCompactStopsBeforeGuideReply(threadId)
+    expect(restored).toEqual(cancelled ? ["first-guide"] : [])
+    const created_at = new Date(0)
+    const messages: Message[] = [
+      { role: "user", id: "prompt", content: "question", created_at },
+      { role: "user", id: "first-guide", content: "first guide", created_at },
+      { role: "assistant", id: "read", content: "", created_at,
+        tool_calls: [{ id: "read-call", name: "read_file", args: { path: "a.txt" } }] },
+      { role: "assistant", id: "progress", content: "before guide", created_at },
+      { role: "user", id: "guide", content: "guide", created_at },
+      { role: "user", id: "follow-up", content: "next question", created_at },
+      { role: "assistant", id: "answer", content: "normal answer", created_at }
+    ]
+    const projection = createCompactToolProjector()({
+      enabled: true, threadId, messages, visibleMessageIndexes: messages.map((_, index) => index),
+      changedMessages: [], structureVersion: 1, isLoading: false,
+      turnOutcomes: new Map<string, CompactTurnOutcome>(restored.map(id => [id, "interrupted"]))
+    })
+    expect(projection?.rows.get(2)?.history).toMatchObject({ interrupted: cancelled, open: cancelled })
+    expect(readCompactStopsBeforeGuideReply("another-thread")).toEqual([])
+    accepted = true
+    await submitAgain("prompt")
+    expect(readCompactStopsBeforeGuideReply(threadId)).toEqual([])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each([
+  ["latest pending call", 0, "awaiting_approval", false, "second-prompt"],
+  ["approval outside the resident tail", 3, "awaiting_approval", false, undefined],
+  ["already settled call", 0, "completed", false, undefined],
+  ["approval predating a newer prompt", 0, "awaiting_approval", true, undefined]
+] as const)("resumes a legacy %s with the verified transcript anchor", async (_scenario, tailStart, status, laterPrompt, expected) => {
+  const created_at = new Date(0)
+  const user = (id: string): Message => ({ id, role: "user", content: id, created_at })
+  const toolCall = { id: "reused-call", name: "read_file", args: { path: "sample.txt" } }
+  const work = (id: string): Message => ({ id, role: "assistant", content: "", tool_calls: [toolCall], created_at })
+  const messages = [user("first-prompt"), work("first-work"), user("second-prompt"), work("second-work")]
+  if (laterPrompt) messages.push(user("third-prompt"))
+  const key = getWorkerToolUiKey("second-work", toolCall.id, 0)
+  const toolStates = new Map<string, ToolCallState>([[key, { id: toolCall.id, status, updatedAt: created_at }]])
+  const readUserMessageId = () => findLegacyApprovalUserMessageId(messages, new Set([key]), toolStates, tailStart)
+  const transport = vi.fn(async ({ signal }: { signal: AbortSignal }) =>
+    (async function* () {
+      yield { event: "messages", data: [{ type: "ai", id: "partial", content: "resumed" }, {}] }
+      if (!signal.aborted) {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+      }
+    })())
+  const stream = createElectronStream({ threadId: "thread", transport: { stream: transport } })
+  const pendingApproval = { id: "approval", tool_call: toolCall, pendingCount: 1, allowRuntimeRestoredCheckpointResume: true }
+  const bindings = {
+    historyOnly: false, pendingApproval, stream, threadId: "thread", currentModel: "model", agentMode: "normal",
+    legacyApprovalOwnerRef: { current: { request: pendingApproval, readUserMessageId, trackCompactOutcome: true } },
+    setToolCallState: vi.fn(), removePendingApproval: vi.fn()
+  }
+  const script = ts.transpileModule("const approve = " + findCallback("handleApprovalDecision"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const approve = new Function(...Object.keys(bindings), script + "\nreturn approve")(...Object.values(bindings))
+  const resumed = approve("approve")
+  await vi.waitFor(() => expect(stream.messages[0]?.id).toBe("partial"))
+  expect(transport).toHaveBeenCalledWith(expect.objectContaining({
+    command: { resume: { decision: "approve", pendingCount: 1, allowRuntimeRestoredCheckpointResume: true } },
+    config: { configurable: { thread_id: "thread", model_id: "model", agent_mode: "normal" } }
+  }))
+  await expect(stream.stopWithOutcome()).resolves.toBe(expected)
+  await resumed
+})
+
+it("keeps a classic legacy approval resume attributable after switching to compact", async () => {
+  const threadId = "thread"
+  const created_at = new Date(0)
+  const toolCall = { id: "read-call", name: "read_file", args: { path: "sample.txt" } }
+  const displayMessages: Message[] = [
+    { role: "user", id: "prompt", content: "question", created_at },
+    { role: "assistant", id: "approval-work", content: "", tool_calls: [toolCall], created_at }
+  ]
+  const key = getWorkerToolUiKey("approval-work", toolCall.id, 0)
+  const pendingApproval = { id: "approval", tool_call: toolCall, pendingCount: 1 }
+  let compact = false
+  const stream = createElectronStream({ threadId, compactOutcomeEnabled: () => compact, transport: {
+    async stream({ signal }) {
+      return (async function* () {
+        yield { event: "messages", data: [{ type: "ai", id: "resumed", content: "resumed work" }, {}] }
+        yield { event: "custom", data: { type: "current_run_user_injected", messages: [{ id: "guide", content: "guide" }] } }
+        yield { event: "messages", data: [{ type: "ai", id: "guided-work", content: "guided work" }, {}] }
+        if (!signal.aborted) {
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+        }
+      })()
+    }
+  } })
+  const submit = vi.spyOn(stream, "submit")
+  const findOwner = vi.fn(findLegacyApprovalUserMessageId)
+  const bindings = {
+    compactEnabled: compact, surface: "default", presentedApproval: pendingApproval,
+    historyWindowGap: false, historyGapMessageIndex: undefined, displayMessages, findLegacyApprovalUserMessageId: findOwner,
+    pendingApprovalToolCallKeys: new Set([key]),
+    toolCallDisplayStates: new Map<string, ToolCallState>([[key, { id: toolCall.id, status: "awaiting_approval", updatedAt: created_at }]]),
+    legacyApprovalOwnerRef: { current: null }, historyOnly: false, pendingApproval, stream, threadId,
+    currentModel: "model", agentMode: "normal", setToolCallState: vi.fn(), removePendingApproval: vi.fn()
+  }
+  const recordOwner = findLayoutEffectContaining("legacyApprovalOwnerRef.current =")
+  const script = ts.transpileModule(`(${recordOwner})(); return ${findCallback("handleApprovalDecision")}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const approve = new Function(...Object.keys(bindings), script)(...Object.values(bindings))
+  expect(findOwner).not.toHaveBeenCalled()
+  const resumed = approve("approve")
+  try {
+    await vi.waitFor(() => expect(stream.messages.at(-1)?.id).toBe("guided-work"))
+    expect(findOwner).toHaveBeenCalledOnce()
+    expect(stream.getActiveUserMessageId()).toBeUndefined()
+    compact = true
+    expect(stream.getActiveWorkUserMessageIds()).toEqual(new Set(["prompt", "guide"]))
+    await expect(stream.stopWithOutcome()).resolves.toBe("guide")
+    expect(submit).toHaveBeenCalledExactlyOnceWith(null, {
+      trackCompactOutcome: false,
+      visibleUserMessageId: "prompt",
+      command: { resume: { decision: "approve", pendingCount: 1, allowRuntimeRestoredCheckpointResume: false } },
+      config: { configurable: { thread_id: threadId, model_id: "model", agent_mode: "normal" } }
+    })
+  } finally {
+    await stream.stop()
+    await resumed
+  }
+})
+
+it.each([
+  ["accepted", "old-A", "succeeded", undefined, true, false],
+  ["missing", "new-B", "succeeded", undefined, true, false],
+  ["accepted", "old-A", "failed", undefined, true, false],
+  ["failed", undefined, "failed", undefined, true, false],
+  ["accepted", "old-A", "failed", "committed-guide", true, false],
+  ["accepted", "old-A", "cancelled", "committed-guide", true, false],
+  ["accepted", "old-A", "failed", "committed-guide", false, false],
+  ["accepted", "old-A", "hook-halt", "committed-guide", false, false],
+  ["accepted", "old-A", "hook-halt", "committed-guide", true, false],
+  ["missing", "new-B", "succeeded", undefined, true, true]
+] as const)("reconciles image receipt %s with frozen model %s and outcome %s (guide %s, starts compact %s, stale design %s)", async (initialStatus, modelId, terminal, guideId, startsCompact, staleDesign) => {
+  const terminalStatus = terminal === "hook-halt" ? "failed" : terminal
   const now = new Date()
   const frozen = { modelId: "old-A", mode: "workflow", message: "original prepared message" }
   const text = staleDesign ? "请基于设计快照 da802b90-28e1-4450-9f97-79451405f563 继续" : "original"
@@ -48,12 +318,36 @@ it.each([
     imageDelivery: { workspacePath: "/work", incarnation: "inc", source: "", frozen } }
   let status: string = initialStatus
   let current = queued
-  const send = vi.fn(async () => { status = "succeeded" })
+  let compact = startsCompact
+  const stream = createElectronStream({
+    threadId: "thread",
+    compactOutcomeEnabled: () => compact,
+    transport: {
+      async stream() {
+        return (async function* () {
+          if (guideId) {
+            yield { event: "custom", data: { type: "user_prompt_accepted" } }
+            yield { event: "custom", data: { type: "current_run_user_injected", messages: [{ id: guideId, content: "guide" }] } }
+            yield { event: "messages", data: [{ type: "ai", id: "partial", content: "partial after guide" }, {}] }
+            compact = true
+          }
+          status = terminalStatus
+          if (terminal === "hook-halt") {
+            yield { event: "custom", data: { type: "hook_blocked", action: "halt", reason: "test hook" } }
+            return
+          }
+          if (guideId || status === "failed") yield { event: "error", data: { error: "provider unavailable" } }
+        })()
+      }
+    }
+  })
+  const send = vi.fn(stream.submit)
   const deleted = vi.fn()
+  const recordCompactTurnOutcome = vi.fn()
   const bindings = { referencedDesignSnapshots,
     validateDesignDraft: vi.fn().mockResolvedValue("设计快照已过期，请续期后重试"),
     setRejectedDesignDraft: vi.fn(),
-    threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null,
+    threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null, compactEnabled: startsCompact,
     isBtwSubmissionBlocked: () => false,
     currentThreadIdRef: { current: "thread" }, chatViewMountedRef: { current: true }, readOnlyRef: { current: false },
     managedTurnRef: { current: null }, getQueuedMessage: () => current, stream: { submit: send },
@@ -68,10 +362,16 @@ it.each([
     imageDeliveryAction, runFrozenImageOutbox, deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(),
     imageSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
     isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(),
-    clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), currentModel: "new-B", models: [{ id: "new-B", available: true, inputModalities: ["text", "image"] }],
+    clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), recordCompactTurnOutcome,
+    currentModel: "new-B", models: [{ id: "new-B", available: true, inputModalities: ["text", "image"] }],
+    guardCoordinatorPlainText: (text: string) => text, getQueuedDisplayContent: () => queued.text,
+    appendVisibleUserMessageWithTime: vi.fn(), threadMessages: [],
     revalidateOrdinaryBotReply: vi.fn(() => { throw new Error("Unexpected first-submit quote validation") }),
     loadResolvedAgentMode: vi.fn(() => { throw new Error("Unexpected mode hydration") }) }
-  const script = ts.transpileModule("const submit = " + submission.getText(source), {
+  const script = ts.transpileModule(`
+    const reportQueuedImageFailure = ${findCallback("reportQueuedImageFailure")};
+    const submit = ${findCallback("submitQueuedMessage")};
+  `, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
   const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
@@ -83,10 +383,16 @@ it.each([
     return
   }
   await submit(queued)
-  expect(send).toHaveBeenCalledOnce()
-  expect(send).toHaveBeenCalledWith({ messages: [{ type: "human", content: frozen.message }] },
-    expect.objectContaining({ config: { configurable: { thread_id: "thread", hook_turn_id: queued.id,
-      model_id: modelId, agent_mode: "workflow", chat_images: queued.chatImages } } }))
+  if (modelId) {
+    expect(send).toHaveBeenCalledOnce()
+    expect(send).toHaveBeenCalledWith({ messages: [{ type: "human", content: frozen.message }] },
+      expect.objectContaining({ config: { configurable: { thread_id: "thread", hook_turn_id: queued.id,
+        model_id: modelId, agent_mode: "workflow", chat_images: queued.chatImages } } }))
+  } else expect(send).not.toHaveBeenCalled()
+  if (terminalStatus === "failed") {
+    expect(recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(guideId ?? queued.id, "failed")
+    expect(bindings.setError).toHaveBeenCalledWith("图片消息已接纳，但本次运行失败，请查看会话记录。")
+  } else expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
   expect(bindings.revalidateOrdinaryBotReply).not.toHaveBeenCalled()
   expect(bindings.loadResolvedAgentMode).not.toHaveBeenCalled()
   expect(deleted).toHaveBeenCalledWith(queued.id)
@@ -333,6 +639,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     "btwAvailable",
     "isBtwInput",
     "slash",
+    "desktopImageSurface",
     "allowWorkspaceImages",
     "atFileMentions"
   ]
@@ -399,6 +706,7 @@ function bindSideReceipt(keepDesignDraft = false) {
   const setError = vi.fn()
   const bindings = {
     input,
+    compactEnabled: keepDesignDraft,
     sideComposer: !keepDesignDraft,
     deferredUserMessageId: "message-id",
     keepDesignDraft,
@@ -445,7 +753,10 @@ function bindSideReceipt(keepDesignDraft = false) {
   return { ...bindings, submit, draft, references }
 }
 
-function bindQueuedReceipt(sideComposer = true, useDesign = false) {
+function bindQueuedReceipt(
+  sideComposer = true,
+  { useDesign = false, compactStopRestorePending = false } = {}
+) {
   let submit = ""
   let recovery = ""
   let pump = ""
@@ -473,6 +784,12 @@ function bindQueuedReceipt(sideComposer = true, useDesign = false) {
   const bindings = {
     next,
     sideComposer,
+    compactEnabled: compactStopRestorePending,
+    projectedCompactTurnOutcomes: new Map<string, "failed" | "interrupted">(),
+    forgetCompactStopBeforeGuideReply: vi.fn<() => string[]>().mockReturnValue([]),
+    recordCompactTurnOutcome: vi.fn(),
+    setRestoredCompactStops: vi.fn(),
+    compactStopRestorePending,
     threadId: "side-id",
     stream: { submit: vi.fn<(_value: unknown, options: {
       onPromptAccepted?: () => void
@@ -513,6 +830,66 @@ function bindQueuedReceipt(sideComposer = true, useDesign = false) {
   const drain = new Function(...Object.keys(bindings), code)(...Object.values(bindings)) as () => Promise<void>
   return { ...bindings, drain, reconcile, state }
 }
+
+it.each([false, true])("resumes the main queue after leaving fullscreen preview (compact: %s)", async compactEnabled => {
+  const app = ts.createSourceFile("App.tsx", readFileSync(new URL("../App.tsx", import.meta.url), "utf8"),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let mainMount: ts.Expression | undefined
+  function findMainMount(node: ts.Node): void {
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(app) === "TabbedPanel") {
+      const condition = ts.findAncestor(node, ancestor => ts.isBinaryExpression(ancestor) &&
+        ancestor.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+        ancestor.left.getText(app).includes("previewFullscreen"))
+      if (condition && ts.isBinaryExpression(condition)) mainMount = condition.left
+    }
+    if (!mainMount) ts.forEachChild(node, findMainMount)
+  }
+  findMainMount(app)
+  if (!mainMount) throw new Error("Main chat's fullscreen mount condition was not found")
+  const isMounted = new Function("isAgentFocusActive", "previewFullscreen", "renderedMainView",
+    `return ${mainMount.getText(app)}`) as (agentFocus: boolean, fullscreen: boolean, view: string) => boolean
+
+  let effect: ts.ArrowFunction | undefined
+  function findQueueDrain(node: ts.Node): void {
+    if (ts.isCallExpression(node) && node.expression.getText(source) === "useEffect") {
+      const callback = node.arguments[0]
+      if (ts.isArrowFunction(callback) && callback.getText(source).includes("const recoverQueuedSubmission")) {
+        effect = callback
+      }
+    }
+    if (!effect) ts.forEachChild(node, findQueueDrain)
+  }
+  findQueueDrain(source)
+  if (!effect) throw new Error("Ordinary queue drain effect was not found")
+  const draft = { id: "queued-draft", text: "Write the follow-up file" }
+  const submitQueuedMessage = vi.fn(async () => true)
+  const submitInFlightRef = { current: new Set<string>() }
+  const bindings = {
+    compactEnabled, submitQueuedMessage, submitInFlightRef, tryAcquireSubmitInFlightLock,
+    releaseSubmitInFlightLock, nextOrdinaryQueuedMessage, isBtwSubmissionBlocked: () => false,
+    threadId: "main", stream: {}, queuedMessages: [draft], imageSendPhases: new Map(),
+    managedTurn: undefined, sideRestoring: false, queueAutoDrainSuppressed: false,
+    pendingApproval: undefined, threadError: null, historyLoading: false, readOnly: false,
+    contextReminderPending: false, bizRetryPending: false, hasActiveGoalRunning: false,
+    activeImageReceipt: false, imageReceiptCheckPending: false, parkingImageIds: new Set(), editingImageIds: new Set()
+  }
+  const code = ts.transpileModule(`const run = (isLoading: boolean) => (${effect.getText(source)})();`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const drain = new Function(...Object.keys(bindings), `${code}\nreturn run`)(...Object.values(bindings)) as
+    (isLoading: boolean) => void
+  const updateChat = (fullscreen: boolean, isLoading: boolean): void => {
+    if (isMounted(false, fullscreen, "thread")) drain(isLoading)
+  }
+
+  updateChat(false, true)
+  updateChat(true, true)
+  updateChat(true, false)
+  expect(submitQueuedMessage).not.toHaveBeenCalled()
+  updateChat(false, false)
+  expect(submitQueuedMessage).toHaveBeenCalledExactlyOnceWith(draft)
+  await vi.waitFor(() => expect(submitInFlightRef.current.size).toBe(0))
+})
 
 describe("Chat composer rendered decision guards", () => {
   it("keeps the existing decision guards when a Bot adds its composer callbacks", () => {
@@ -759,6 +1136,9 @@ describe("Chat composer rendered decision guards", () => {
       options.onSubmitError?.()
     })
     await composer.submit()
+    expect(composer.stream.submit).toHaveBeenCalledWith(
+      expect.anything(), expect.objectContaining({ trackCompactOutcome: true })
+    )
     if (accepted) {
       expect(composer.clearRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(composer.input)
       expect(composer.setRejectedDesignDraft).not.toHaveBeenCalled()
@@ -772,7 +1152,7 @@ describe("Chat composer rendered decision guards", () => {
   })
 
   it.each([false, true])("offers queue recovery only when a design send was unaccepted (accepted: %s)", async accepted => {
-    const queue = bindQueuedReceipt(false, true)
+    const queue = bindQueuedReceipt(false, { useDesign: true, compactStopRestorePending: true })
     queue.stream.submit.mockImplementation(async (_input, options) => {
       if (accepted) options.onPromptAccepted?.()
       options.onSubmitError?.()
@@ -782,7 +1162,9 @@ describe("Chat composer rendered decision guards", () => {
       expect(queue.clearRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(queue.next.text, queue.next.id)
       expect(queue.setRejectedDesignDraft).not.toHaveBeenCalled()
       expect(queue.deleteQueuedMessage).toHaveBeenCalledExactlyOnceWith(queue.next.id)
+      expect(queue.recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(queue.next.id, "retried")
     } else {
+      expect(queue.recordCompactTurnOutcome).not.toHaveBeenCalled()
       expect(queue.setRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         threadId: "side-id", queuedId: queue.next.id
       }))
@@ -813,6 +1195,93 @@ describe("Chat composer rendered decision guards", () => {
     await ordinary.drain()
     expect(side.reconcile).not.toHaveBeenCalled()
     expect(ordinary.reconcile).not.toHaveBeenCalled()
+  })
+
+  it.each(["failed", "interrupted"] as const)(
+    "clears the previous %s state only when the retried draft is accepted",
+    async (outcome) => {
+      const queue = bindQueuedReceipt(false)
+      queue.projectedCompactTurnOutcomes.set(queue.next.id, outcome)
+      await queue.drain()
+      expect(queue.recordCompactTurnOutcome).not.toHaveBeenCalled()
+      queue.stream.submit.mockImplementation(async (_input, options) => options.onPromptAccepted?.())
+      await queue.drain()
+      expect(queue.recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(queue.next.id, "retried")
+      const [update] = queue.setRestoredCompactStops.mock.calls[0]
+      expect(update({ threadId: queue.threadId, userMessageIds: [queue.next.id, "sibling"] })).toEqual({
+        threadId: queue.threadId,
+        userMessageIds: ["sibling"]
+      })
+    }
+  )
+
+  it("suppresses an unresolved historical stop once the draft has been accepted", async () => {
+    const queue = bindQueuedReceipt(false, { compactStopRestorePending: true })
+    queue.stream.submit.mockImplementation(async (_input, options) => options.onPromptAccepted?.())
+    await queue.drain()
+    expect(queue.recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(queue.next.id, "retried")
+  })
+
+  it("clears a stopped guide when its original queued prompt is accepted again", async () => {
+    const queue = bindQueuedReceipt(false)
+    queue.forgetCompactStopBeforeGuideReply.mockReturnValue(["first-guide"])
+    await queue.drain()
+    expect(queue.forgetCompactStopBeforeGuideReply).not.toHaveBeenCalled()
+    expect(queue.recordCompactTurnOutcome).not.toHaveBeenCalled()
+    queue.stream.submit.mockImplementation(async (_input, options) => options.onPromptAccepted?.())
+    await queue.drain()
+    expect(queue.recordCompactTurnOutcome.mock.calls).toEqual([
+      [queue.next.id, "retried"], ["first-guide", "retried"]
+    ])
+    const [update] = queue.setRestoredCompactStops.mock.calls[0]
+    expect(update({ threadId: queue.threadId, userMessageIds: ["first-guide", "sibling"] })).toEqual({
+      threadId: queue.threadId, userMessageIds: ["sibling"]
+    })
+  })
+
+  it.each([[true, true], [true, false], [false, true]] as const)(
+    "uses the appropriate Stop path for compact=%s and cancelled=%s", async (compactEnabled, cancelled) => {
+    const text = source.getFullText()
+    const start = text.indexOf("  const handleCancel = async")
+    const end = text.indexOf("  const cancelFocusedTurn", start)
+    const code = ts.transpileModule(text.slice(start, end), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText
+    const main = Promise.withResolvers<boolean>()
+    const browser = Promise.withResolvers<string>()
+    const bindings = {
+      managedTurn: undefined,
+      scheduledTaskLoading: false,
+      threadId: "thread",
+      threadContext: { suppressCoordinatorNotificationAutoRun: vi.fn() },
+      setQueueAutoDrainSuppressed: vi.fn(),
+      compactEnabled,
+      stream: { getActiveUserMessageId: () => undefined, stop: vi.fn(async () => {}), stopWithOutcome: vi.fn(() => browser.promise) },
+      window: { api: { agent: { cancel: vi.fn(() => main.promise) } } },
+      isManagedRunSessionActive: false,
+      goalUi: {},
+      recordCompactTurnOutcome: vi.fn()
+    }
+    const cancel = new Function(...Object.keys(bindings), `${code}\nreturn handleCancel;`)(
+      ...Object.values(bindings)
+    ) as (event: { preventDefault: () => void; stopPropagation: () => void }) => Promise<void>
+    const stopping = cancel({ preventDefault: vi.fn(), stopPropagation: vi.fn() })
+    expect(bindings.setQueueAutoDrainSuppressed).toHaveBeenCalledWith(true)
+    expect(bindings.window.api.agent.cancel).toHaveBeenCalledWith(
+      "thread", compactEnabled ? { reportForeground: true } : undefined
+    )
+    expect(bindings.stream.stop).toHaveBeenCalledTimes(compactEnabled ? 0 : 1)
+    expect(bindings.stream.stopWithOutcome).toHaveBeenCalledTimes(compactEnabled ? 1 : 0)
+    main.resolve(cancelled)
+    await Promise.resolve()
+    expect(bindings.recordCompactTurnOutcome).not.toHaveBeenCalled()
+    if (compactEnabled) browser.resolve("committed-guide")
+    await stopping
+    if (compactEnabled && cancelled) {
+      expect(bindings.recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith("committed-guide", "interrupted")
+    } else {
+      expect(bindings.recordCompactTurnOutcome).not.toHaveBeenCalled()
+    }
   })
 
   function bindSideOpen(openBtw: (parentId: string, modelId: string, first?: { text: string }) => Promise<string>) {

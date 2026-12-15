@@ -80,6 +80,10 @@ import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
 import {
+  MODEL_RETRY_SETTINGS_GET_CHANNEL,
+  MODEL_RETRY_SETTINGS_SET_CHANNEL
+} from "../shared/model-retry-settings"
+import {
   closePromptActionToBehavior,
   isCloseToTrayPromptResponse,
   isWindowCloseBehavior,
@@ -338,7 +342,8 @@ import {
   hasPendingApprovalForThread,
   isActiveAgentRunAborting,
   registerAgentHandlers,
-  shutdownAllAgentTasks
+  shutdownAllAgentTasks,
+  waitForLiveToolResultForPreview
 } from "./ipc/agent"
 import { registerWorkflowHandlers } from "./ipc/workflows"
 import { registerThreadHandlers } from "./ipc/threads"
@@ -486,6 +491,7 @@ import {
   getStartupView,
   getStoredAgentGraphRecursionLimit,
   getStoredAgentToolStrategy,
+  getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
   getWindowCloseBehavior,
@@ -494,6 +500,7 @@ import {
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
+  setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
   setKeepAwakeEnabled,
@@ -1228,10 +1235,6 @@ if (browserNativeMessagingHostLaunch) {
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
     let designCapabilities: DesignCapabilityService | undefined
     registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
-    registerWorkflowHandlers(ipcMain)
-    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, getChatWindow)
-    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
-    registerThreadSearchHandlers(ipcMain)
     // A locally built desktop can load the bundled file without a dev server.
     const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
@@ -1244,15 +1247,23 @@ if (browserNativeMessagingHostLaunch) {
         isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
         isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
     }
+    const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
+      trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
+    registerWorkflowHandlers(ipcMain, canReadThreadHistory)
+    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, canReadThreadHistory, getChatWindow)
+    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
+    registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
       ipcMain,
-      (event, thread) => trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread),
+      canReadThreadHistory,
       thread => hasActiveAgentRun(thread) || hasPendingApprovalForThread(thread),
-      thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined
+      thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined,
+      waitForLiveToolResultForPreview,
+      trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, () => designCapabilities)
-    registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
+    registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
     registerSkillsHandlers(ipcMain)
@@ -1381,6 +1392,20 @@ if (browserNativeMessagingHostLaunch) {
       }
       if (typeof enabled !== "boolean") throw new Error("Invalid Git change notice setting")
       return setGitChangeNoticeEnabled(enabled)
+    })
+
+    ipcMain.handle(MODEL_RETRY_SETTINGS_GET_CHANNEL, (event) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("Model retry settings are only available to the main window")
+      }
+      return getStoredModelRetrySettings(true)
+    })
+
+    ipcMain.handle(MODEL_RETRY_SETTINGS_SET_CHANNEL, (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("Model retry settings are only available to the main window")
+      }
+      return setStoredModelRetrySettings(value)
     })
 
     ipcMain.handle(AGENT_RUNTIME_SETTINGS_GET_CHANNEL, (event): AgentRuntimeSettings => {

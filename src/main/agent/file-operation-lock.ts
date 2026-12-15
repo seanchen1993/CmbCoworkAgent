@@ -111,14 +111,13 @@ class WorkspaceLock {
 const fileLocks = new Map<string, Entry>()
 const workspaceLocks = new Map<string, { lock: WorkspaceLock; users: number }>()
 
-async function resourceKey(target: string, linkDepth = 0): Promise<string> {
+async function resolveResourcePath(target: string, linkDepth = 0): Promise<string> {
   if (linkDepth >= 40) throw new Error("Too many symbolic links while resolving resource")
   let ancestor = path.resolve(target)
   const suffix: string[] = []
   for (;;) {
     try {
-      const canonical = path.join(await fs.realpath(ancestor), ...suffix)
-      return process.platform === "win32" ? canonical.toLowerCase() : canonical
+      return path.join(await fs.realpath(ancestor), ...suffix)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
       // realpath also reports ENOENT for a dangling link. Resolve its target
@@ -130,7 +129,7 @@ async function resourceKey(target: string, linkDepth = 0): Promise<string> {
             await fs.readlink(ancestor),
             ...suffix
           )
-          return resourceKey(target, linkDepth + 1)
+          return resolveResourcePath(target, linkDepth + 1)
         }
       } catch (linkError) {
         if ((linkError as NodeJS.ErrnoException).code !== "ENOENT") throw linkError
@@ -143,25 +142,30 @@ async function resourceKey(target: string, linkDepth = 0): Promise<string> {
   }
 }
 
-export function getWorkspaceExecutionKey(workspace: string): Promise<string> {
-  return resourceKey(workspace)
+function resourceKey(physicalPath: string): string {
+  return process.platform === "win32" ? physicalPath.toLowerCase() : physicalPath
 }
 
-type FileResource = { canonical: string; inode?: string; linkedInode?: string }
+export async function getWorkspaceExecutionKey(workspace: string): Promise<string> {
+  return resourceKey(await resolveResourcePath(workspace))
+}
+
+type FileResource = { canonical: string; physicalPath: string; inode?: string; linkedInode?: string }
 const FILE_PATH_CHANGED = "File path changed while waiting for access; retry the operation."
 
 async function fileResource(target: string): Promise<FileResource> {
-  const canonical = await resourceKey(target)
+  const physicalPath = await resolveResourcePath(target)
+  const canonical = resourceKey(physicalPath)
   try {
     const stat = await fs.stat(target, { bigint: true })
     if (stat.isFile() && stat.ino !== 0n) {
       const inode = `inode:${stat.dev}:${stat.ino}`
-      return { canonical, inode, linkedInode: stat.nlink > 1n ? inode : undefined }
+      return { canonical, physicalPath, inode, linkedInode: stat.nlink > 1n ? inode : undefined }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
   }
-  return { canonical }
+  return { canonical, physicalPath }
 }
 
 async function withLock<T>(
@@ -302,7 +306,7 @@ export async function withFileOperation<T>(
   workspace: string,
   filePath: string,
   access: Access,
-  operation: (canonicalPath: string) => Promise<T>,
+  operation: (canonicalPath: string, physicalPath: string) => Promise<T>,
   signal?: AbortSignal
 ): Promise<T> {
   return withWorkspaceAccess(
@@ -323,7 +327,7 @@ export async function withFileOperation<T>(
             throw new Error(FILE_PATH_CHANGED)
           }
           signal?.throwIfAborted()
-          if (!current.linkedInode) return operation(current.canonical)
+          if (!current.linkedInode) return operation(current.canonical, current.physicalPath)
           // A rewind can briefly publish two links to one inode. Hold the path
           // lock throughout, and use the inode lock to coordinate distinct aliases.
           return withLock(
@@ -336,7 +340,7 @@ export async function withFileOperation<T>(
                 throw new Error(FILE_PATH_CHANGED)
               }
               signal?.throwIfAborted()
-              return operation(latest.canonical)
+              return operation(latest.canonical, latest.physicalPath)
             },
             signal
           )

@@ -120,6 +120,79 @@ describe("renderer file read authorization", () => {
     await expect(read(file)).rejects.toMatchObject({ reason: "access-denied" })
   })
 
+  it("authorizes a selected knowledge folder without exposing adjacent directories", async () => {
+    const knowledgeRoot = path.join(dataRoot, "knowledge")
+    const repository = path.join(knowledgeRoot, "shared", "read")
+    const selected = path.join(repository, "guides")
+    const privateFolder = path.join(dataRoot, "knowledge-private", "guides")
+    const external = path.join(root, "external")
+    for (const directory of [selected, privateFolder, external]) {
+      mkdirSync(directory, { recursive: true })
+    }
+    const guide = path.join(selected, "guide.md")
+    const sibling = path.join(repository, "notes.md")
+    const env = path.join(selected, ".env")
+    const settings = path.join(dataRoot, "settings.json")
+    const retired = path.join(dataRoot, "renderer-file-grants.v2.json")
+    const privateFile = path.join(privateFolder, "private.md")
+    for (const file of [
+      guide,
+      sibling,
+      env,
+      settings,
+      retired,
+      privateFile,
+      path.join(external, "external.md")
+    ]) {
+      writeFileSync(file, file === guide ? "guide" : "private")
+    }
+    const privateEscape = path.join(selected, "private-escape")
+    const externalEscape = path.join(selected, "external-escape")
+    symlinkSync(privateFolder, privateEscape, "junction")
+    symlinkSync(external, externalEscape, "junction")
+    mkdirSync(path.join(external, "subdir"))
+    mkdirSync(path.join(privateFolder, "subdir"))
+
+    for (const directory of [
+      dataRoot,
+      knowledgeRoot,
+      privateFolder,
+      path.join(privateEscape, "subdir"),
+      path.join(externalEscape, "subdir")
+    ]) {
+      await expect(preparePickedDirectoryGrant(directory)).rejects.toThrow()
+    }
+    await expect(preparePickedDirectoryGrant(repository)).resolves.toMatchObject({
+      path: realpathSync(repository)
+    })
+    const prepared = await preparePickedDirectoryGrant(selected)
+    expect(prepared.path).toBe(realpathSync(selected))
+    expect(await doesPickedPathCoverTarget(prepared, guide)).toBe(true)
+    expect(await doesPickedPathCoverTarget(prepared, sibling)).toBe(false)
+    await expect(read(guide)).rejects.toMatchObject({ reason: "access-denied" })
+
+    const configuredRoots = [selected, external].map((directory) => ({
+      path: directory,
+      canonicalPath: realpathSync(directory)
+    }))
+    grant(prepared)
+    for (const scopes of [{ senderId: 99, configuredRoots }, {}]) {
+      await expect(read(guide, scopes)).resolves.toMatchObject({ buffer: Buffer.from("guide") })
+      await expect(read(sibling, scopes)).rejects.toMatchObject({ reason: "access-denied" })
+      for (const blocked of [
+        env,
+        settings,
+        retired,
+        privateFile,
+        path.join(privateEscape, "private.md"),
+        path.join(externalEscape, "external.md")
+      ]) {
+        await expect(read(blocked, scopes)).rejects.toMatchObject({ reason: "protected" })
+      }
+    }
+    expect(readFileSync(retired, "utf8")).toBe("private")
+  })
+
   it("revokes session grants at document and renderer lifecycle boundaries", async () => {
     const file = path.join(root, "notes.txt")
     writeFileSync(file, "note")

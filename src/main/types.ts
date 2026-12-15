@@ -68,6 +68,7 @@ export interface AgentInterruptParams {
 export interface AgentCancelParams {
   threadId: string
   cancelWorkers?: boolean
+  reportForeground?: boolean
 }
 
 // Thread IPC

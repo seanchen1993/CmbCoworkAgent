@@ -81,7 +81,10 @@ async function collectAncestorIdentities(targetPath: string): Promise<FileIdenti
   }
 }
 
-async function isProtectedDirectory(candidatePath: string): Promise<boolean> {
+async function isProtectedDirectory(
+  candidatePath: string,
+  requestedPath = candidatePath
+): Promise<boolean> {
   if (!isValidPathSyntax(candidatePath)) return true
   const resolved = path.resolve(candidatePath)
   if (resolved === path.parse(resolved).root) return true
@@ -90,7 +93,7 @@ async function isProtectedDirectory(candidatePath: string): Promise<boolean> {
   }
 
   const dataRoot = path.resolve(getCmbCoworkAgentDataRoot())
-  if (isPathInside(resolved, dataRoot) || isPathInside(dataRoot, resolved)) {
+  if (isPathInside(resolved, dataRoot)) {
     return true
   }
 
@@ -112,8 +115,11 @@ async function isProtectedDirectory(candidatePath: string): Promise<boolean> {
   if (candidateId && dataRootAncestors.some((ancestor) => sameIdentity(candidateId, ancestor))) {
     return true
   }
-  if (dataRootId && candidateAncestors.some((ancestor) => sameIdentity(dataRootId, ancestor))) {
-    return true
+  if (
+    isPathInside(dataRoot, resolved) ||
+    (dataRootId && candidateAncestors.some((ancestor) => sameIdentity(dataRootId, ancestor)))
+  ) {
+    return !(await permitsKnowledgePath(dataRoot, requestedPath, resolved))
   }
   // If dataRoot does not exist yet on disk, still block aliases of dataRoot itself
   // (e.g. /System/Volumes/Data/Users/<user>/.cmbcoworkagent) by checking its parent's inode.
@@ -132,7 +138,12 @@ async function isProtectedDirectory(candidatePath: string): Promise<boolean> {
     }
   }
 
-  return false
+  // An external directory reached through an app-data symlink is still protected.
+  return (
+    normalizePathKey(requestedPath) !== normalizePathKey(resolved) &&
+    (await isInsideDataRoot(requestedPath)) &&
+    !(await permitsKnowledgePath(dataRoot, requestedPath, resolved))
+  )
 }
 
 function isSensitiveFile(filePath: string): boolean {
@@ -147,6 +158,40 @@ async function isInsideDataRoot(filePath: string): Promise<boolean> {
   return (await collectAncestorIdentities(path.dirname(filePath))).some((ancestor) =>
     sameIdentity(identity, ancestor)
   )
+}
+
+function isKnowledgeDescendant(dataRoot: string, candidate: string): boolean {
+  const knowledgeRoot = path.join(dataRoot, "knowledge")
+  return (
+    normalizePathKey(candidate) !== normalizePathKey(knowledgeRoot) &&
+    isPathInside(knowledgeRoot, candidate)
+  )
+}
+
+async function permitsKnowledgePath(
+  dataRoot: string,
+  requestedPath: string,
+  canonicalPath: string
+): Promise<boolean> {
+  const realDataRoot = await realpath(dataRoot).catch(() => null)
+  if (!realDataRoot || !isKnowledgeDescendant(realDataRoot, canonicalPath)) return false
+  // Both the configured and physical spellings can appear on macOS.
+  return [dataRoot, realDataRoot].every(
+    (root) => !isPathInside(root, requestedPath) || isKnowledgeDescendant(root, requestedPath)
+  )
+}
+
+async function isProtectedDataRootPath(
+  requestedPath: string,
+  canonicalPath: string
+): Promise<boolean> {
+  if (
+    !(await isInsideDataRoot(requestedPath)) &&
+    (normalizePathKey(requestedPath) === normalizePathKey(canonicalPath) ||
+      !(await isInsideDataRoot(canonicalPath)))
+  )
+    return false
+  return !(await permitsKnowledgePath(getCmbCoworkAgentDataRoot(), requestedPath, canonicalPath))
 }
 
 async function pinDirectory(
@@ -211,7 +256,7 @@ export async function preparePickedDirectoryGrant(
   if (
     isProtectedPath(directoryPath) ||
     findProtectedMarketRoot(directoryPath) ||
-    (await isProtectedDirectory(canonicalPath))
+    (await isProtectedDirectory(canonicalPath, directoryPath))
   ) {
     throw new Error("出于安全限制，该受保护目录不可授权读取")
   }
@@ -322,7 +367,12 @@ export async function doesPickedPathCoverTarget(
 ): Promise<boolean> {
   if (!isValidPathSyntax(targetPath) || isSensitiveFile(targetPath)) return false
   const candidate = await resolveCandidate(path.resolve(targetPath))
-  if (!candidate || isSensitiveFile(candidate) || (await isInsideDataRoot(candidate))) return false
+  if (
+    !candidate ||
+    isSensitiveFile(candidate) ||
+    (await isProtectedDataRootPath(targetPath, candidate))
+  )
+    return false
   if (grant.kind === "file") {
     const entry = await lstat(targetPath).catch(() => null)
     return Boolean(entry?.isFile() && normalizePathKey(grant.path) === normalizePathKey(candidate))
@@ -354,7 +404,7 @@ async function matchConfiguredDirectory(
   try {
     if (
       normalizePathKey(await realpath(root.path)) !== normalizePathKey(root.canonicalPath) ||
-      (await isProtectedDirectory(root.canonicalPath))
+      (await isProtectedDirectory(root.canonicalPath, root.path))
     )
       return null
     const directory = {
@@ -417,8 +467,7 @@ export async function readAuthorizedRendererFile(params: {
   const appManaged = Boolean(matched)
   let sessionGrant: PickerGrant | undefined
   if (!matched) {
-    if ((await isInsideDataRoot(resolved)) || (await isInsideDataRoot(candidate)))
-      throw protectedError()
+    if (await isProtectedDataRootPath(resolved, candidate)) throw protectedError()
     const grants = grantsBySender.get(params.senderId)
     const pickedFile = grants?.files.get(normalizePathKey(candidate))
     if (
@@ -473,7 +522,7 @@ export async function readAuthorizedRendererFile(params: {
   try {
     if (
       isSensitiveFile(opened.filePath) ||
-      (!appManaged && (await isInsideDataRoot(opened.filePath)))
+      (!appManaged && (await isProtectedDataRootPath(resolved, opened.filePath)))
     ) {
       throw protectedError()
     }

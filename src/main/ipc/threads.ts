@@ -17,7 +17,11 @@ import {
   verifyWorkConversationThread
 } from "../bots/conversation-link-authority"
 import { cancelSearchBackfill, registerSearchBackfillBusyCheck } from "../thread-search/coverage"
-import { getCapturedSubagentSession, subagentExportKey } from "../services/subagent-session-capture"
+import {
+  getCapturedSubagentSession,
+  getCapturedWorkflowReplaySession,
+  subagentExportKey
+} from "../services/subagent-session-capture"
 import type { SubagentExportTarget as ExportScope } from "../../shared/subagent-session-export"
 import { formatHookDateTime } from "../../shared/hook-time"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
@@ -89,16 +93,14 @@ import {
   retireThreadCheckpointers,
   pendingApprovals
 } from "../agent/runtime"
-import {
-  clearTrustedToolFilePreviewSourcesForThread,
-  collectTrustedToolFilePreviewScopeKeysForThread
-} from "../services/trusted-tool-file-preview"
+import { clearTrustedToolFilePreviewSourcesForThread } from "../services/trusted-tool-file-preview"
 import {
   cancelAndWaitForAgentThreadRun,
   disposeAgentThreadState,
   disposeDeletedAgentThreadRuntime,
   forgetCoordinatorThreadState,
   getActiveAgentRunSettlement,
+  getAbortingForegroundSettlement,
   getActiveAgentUserMessageId,
   hasActiveAgentRun,
   isActiveAgentRunAborting,
@@ -121,6 +123,7 @@ import {
   deleteWorkflowRunsForThread,
   isWorkflowThreadMarkedDisposed,
   countUnresolvedWorkflowWorktreesAsync,
+  loadWorkflowRunAsync,
   markWorkflowThreadDisposed,
   rollbackWorkflowThreadDisposal
 } from "../agent/workflow/run-store"
@@ -190,6 +193,7 @@ import {
   truncateCheckpointMessagesAfter,
   type CheckpointAuthorityTranscriptMessage
 } from "../../shared/checkpoint-transcript"
+import { isMaodouSwitchNotice } from "../../shared/model-switch-notice"
 import {
   prepareToolTranscriptReplayMerge,
   readLegacyImportedCheckpointReplayEvidence,
@@ -274,6 +278,7 @@ import {
   bootstrapLegacyCheckpointTranscriptInWorker,
   cancelLegacyCheckpointTranscriptBootstrap,
   isCheckpointRuntimeProjectionCancelled,
+  readCheckpointInterruptedTurnUserIdsInWorker,
   readLatestCheckpointRuntimeTupleInWorker,
   readLatestCheckpointTupleInWorker
 } from "../checkpointer/runtime-projection-client"
@@ -912,6 +917,7 @@ function stringifyThreadMessageContent(content: Message["content"]): string {
 
 function isForkVisiblePersistedMessage(message: Message): boolean {
   return (
+    !isMaodouSwitchNotice(message) &&
     !isImRemoteControlTranscriptMessageId(message.id) &&
     !isWorkflowPlumbingTranscriptContent(stringifyThreadMessageContent(message.content))
   )
@@ -1720,11 +1726,10 @@ async function cleanupFailedFork(
   }
   if (options.rowCreated) {
     try {
-      const previewScopeKeys = collectTrustedToolFilePreviewScopeKeysForThread(targetThreadId)
       const cleanImages = captureImageScopeCleanup(targetThreadId)
       dbDeleteThread(targetThreadId)
       await cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
-      clearTrustedToolFilePreviewSourcesForThread(targetThreadId, previewScopeKeys)
+      clearTrustedToolFilePreviewSourcesForThread(targetThreadId)
     } catch (error) {
       console.warn("[Threads] Failed to cleanup fork thread row:", error)
     }
@@ -2507,6 +2512,32 @@ function toIsoString(value: number | Date): string {
   return new Date(value).toISOString()
 }
 
+async function readCapturedWorkflowReplaySession(
+  workspacePath: string,
+  target: Extract<ExportScope, { kind: "workflow" }>
+) {
+  const { threadId, runId, runStartedAtMs, agentIndex } = target
+  if (typeof runId !== "string" || runStartedAtMs === undefined) return null
+  const active = workflowRunManager.activeRunReference(threadId)
+  if (active?.runId === runId) {
+    if (Date.parse(active.startedAt) !== runStartedAtMs) return null
+    const key = workflowRunManager.getActiveCachedAgentToolStreamKey(active, agentIndex)
+    return key ? getCapturedWorkflowReplaySession({ ...target, runStartedAtMs }, key) : null
+  }
+  const readFailedRun = () => {
+    const failed = workflowRunManager.getFlushFailedRun(runId)
+    return failed?.threadId === threadId ? failed : undefined
+  }
+  const observed = readFailedRun() ?? await loadWorkflowRunAsync(workspacePath, threadId, runId)
+  const run = readFailedRun() ?? observed
+  const activeAfterRead = workflowRunManager.activeRunReference(threadId)
+  if (activeAfterRead?.runId === runId && Date.parse(activeAfterRead.startedAt) !== runStartedAtMs) return null
+  if (!run || Date.parse(run.startedAt) !== runStartedAtMs) return null
+  const agent = run.agents.find((candidate) => candidate.index === agentIndex)
+  if (agent?.status !== "cached" || !agent.toolStreamKey) return null
+  return getCapturedWorkflowReplaySession({ ...target, runStartedAtMs }, agent.toolStreamKey)
+}
+
 function getCheckpointMessageClassName(msg: CheckpointMessage): string {
   if (!Array.isArray(msg.id)) return ""
   const last = msg.id[msg.id.length - 1]
@@ -3166,6 +3197,7 @@ export function registerThreadHandlers(
   ipcMain: IpcMain,
   designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
     "listSnapshots" | "inspectAttachments" | "renewSnapshot" | "revokeSnapshot" | "revokeThread" | "onThreadWorkspaceCommitted"> | undefined,
+  canReadThreadHistory: (event: IpcMainInvokeEvent, threadId: string) => boolean = () => false,
   getChatWindow?: () => BrowserWindow | null
 ): ThreadDeletionService {
   const checkpointHydrations = new Map<number, AbortController>()
@@ -3521,11 +3553,11 @@ export function registerThreadHandlers(
 
   // Create a new thread
   ipcMain.handle("threads:create", async (_event, metadata?: Record<string, unknown>, initialProject?: unknown) => {
-    if (initialProject == null) return createThreadService(metadata)
+    if (initialProject == null) return createThreadService(metadata, { preferMaodou: true })
     const project = projectInput(initialProject)
     const path = metadata?.workspacePath
     if (!project || typeof path !== "string" || !path.trim()) throw new Error("新增工作区需要项目编码和目录")
-    const thread = await createThreadService(metadata, { newWorkspaceProject: project })
+    const thread = await createThreadService(metadata, { newWorkspaceProject: project, preferMaodou: true })
     publishChatProject({ kind: "workspace", path, project })
     notifyChatProjectEdit()
     return thread
@@ -3602,8 +3634,13 @@ export function registerThreadHandlers(
 
   ipcMain.handle(
     "threads:patchMetadata",
-    async (_event, { threadId, patch }: ThreadMetadataPatchParams) => {
-      validateRendererThreadMetadataPatch(patch)
+    async (_event, { threadId, patch: requestedPatch }: ThreadMetadataPatchParams) => {
+      validateRendererThreadMetadataPatch(requestedPatch)
+      const modelSelectionChanged = Object.hasOwn(requestedPatch.set ?? {}, "model") ||
+        requestedPatch.remove?.includes("model")
+      const patch = modelSelectionChanged
+        ? { ...requestedPatch, remove: [...(requestedPatch.remove ?? []), "preferMaodou"] }
+        : requestedPatch
       const entryThread = getThreadCore(threadId)
       if (!entryThread) throw new Error("Thread not found")
       const expectedThreadIncarnation = captureThreadIncarnation(entryThread)
@@ -4319,7 +4356,6 @@ export function registerThreadHandlers(
       assertCanCommitDeletion()
       // Delete from our metadata store — the point of no return.
       const cleanImages = captureImageScopeCleanup(threadId)
-      const previewScopeKeys = collectTrustedToolFilePreviewScopeKeysForThread(threadId)
       if (getThreadMessageCount(threadId) >= 1_000) {
         getDb().withoutAutomaticCheckpoint(() => dbDeleteThread(threadId))
         deletionCheckpoint = checkpointWalInBackground(getDbPath())
@@ -4331,7 +4367,7 @@ export function registerThreadHandlers(
       void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)
-      clearTrustedToolFilePreviewSourcesForThread(threadId, previewScopeKeys)
+      clearTrustedToolFilePreviewSourcesForThread(threadId)
       void cancelSearchBackfill(threadId)
       forgetLegacySubagentTranscriptMigration(threadId)
       // Detach the deleted task from its shared physical workspace watcher so
@@ -4775,6 +4811,50 @@ export function registerThreadHandlers(
     }
   })
 
+  const interruptedTurnReads = new Map<string, AbortController>()
+  ipcMain.handle("threads:interrupted-turn-user-ids", async (event, threadId: unknown) => {
+    if (typeof threadId !== "string") throw new Error("Invalid checkpoint thread ID")
+    const id = assertValidCheckpointThreadId(threadId)
+    if (!canReadThreadHistory(event, id)) return []
+    const lifetime = getThreadRowLifetime(id)
+    if (lifetime === null) return []
+    const owner = `compact-stop:${event.sender.id}:${getBtwParentId(id) ? "side" : "main"}`
+    const controller = new AbortController()
+    interruptedTurnReads.get(owner)?.abort()
+    interruptedTurnReads.set(owner, controller)
+    const { signal } = controller
+    const isCurrent = () => !signal.aborted && canReadThreadHistory(event, id) && getThreadRowLifetime(id) === lifetime
+    try {
+      const stopping = getAbortingForegroundSettlement(id)
+      if (stopping) {
+        // Allow the marker to commit without keeping a closed view's stop wait alive.
+        const cancelled = Promise.withResolvers<void>()
+        const cancel = () => cancelled.resolve()
+        let timer: NodeJS.Timeout | undefined
+        signal.addEventListener("abort", cancel, { once: true })
+        try {
+          await Promise.race([stopping, cancelled.promise, new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2000)
+            timer.unref()
+          })])
+        } finally {
+          signal.removeEventListener("abort", cancel)
+          clearTimeout(timer)
+        }
+      }
+      if (!isCurrent()) return []
+      const userMessageIds = await readCheckpointInterruptedTurnUserIdsInWorker(
+        peekThreadCheckpointPath(id), id, getDbPath(), owner, signal
+      )
+      return isCurrent() ? userMessageIds : []
+    } catch (error) {
+      if (isCheckpointRuntimeProjectionCancelled(error)) return []
+      throw error
+    } finally {
+      if (interruptedTurnReads.get(owner) === controller) interruptedTurnReads.delete(owner)
+    }
+  })
+
   // Renderer hydration needs only small runtime channels (todos, interrupts,
   // etc.). Keep the full latest-checkpoint API above for worker/fork callers
   // that intentionally need channel_values.messages.
@@ -4876,11 +4956,21 @@ export function registerThreadHandlers(
       if (!row) return { success: false, error: "Thread not found" }
       if (
         target &&
-        (target.threadId !== threadId || !["multi", "workflow", "worker"].includes(target.kind))
+        (target.threadId !== threadId || !["multi", "workflow", "worker"].includes(target.kind) ||
+          (target.kind === "workflow" && target.runStartedAtMs !== undefined &&
+            !Number.isSafeInteger(target.runStartedAtMs)))
       ) {
         return { success: false, error: "无效的子代理导出目标" }
       }
-      const captured = target ? getCapturedSubagentSession(target) : null
+      const metadata = parseJsonObject(row.metadata)
+      const workspacePath =
+        typeof metadata?.workspacePath === "string" && metadata.workspacePath.trim()
+          ? metadata.workspacePath
+          : null
+      let captured = target ? getCapturedSubagentSession(target) : null
+      if (!captured && target?.kind === "workflow" && workspacePath && target.runStartedAtMs !== undefined) {
+        captured = await readCapturedWorkflowReplaySession(workspacePath, target)
+      }
       if (target && !captured) {
         return { success: false, error: "该子代理会话已不在内存中，无法导出" }
       }
@@ -4904,11 +4994,6 @@ export function registerThreadHandlers(
         return { success: false, error: "暂无可导出的消息" }
       }
 
-      const metadata = parseJsonObject(row.metadata)
-      const workspacePath =
-        typeof metadata?.workspacePath === "string" && metadata.workspacePath.trim()
-          ? metadata.workspacePath
-          : null
       const title =
         captured?.title ||
         row.title ||

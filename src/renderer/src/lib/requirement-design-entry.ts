@@ -112,6 +112,7 @@ function reportDesignEvent(
     properties: {
       schemaVersion: 1,
       requirementId: entry.requirementId,
+      ...(entry.source === "space" ? { requirementName: entry.requirementName } : {}),
       requirementOrigin: entry.source === "space" ? "space" : "local",
       entrySurface: entry.source === "space" ? "requirement_space" : "local_requirement",
       ...properties

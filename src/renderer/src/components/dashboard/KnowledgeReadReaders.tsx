@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import { useCallback, useMemo, useState } from "react"
 import { ChevronLeft, ChevronRight, Loader2, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -11,24 +12,28 @@ import { KnowledgeReadTimeHeader, KnowledgeReadTimeValue } from "./KnowledgeRead
 
 export function KnowledgeReadReaders({
   file,
-  rooms
+  rooms,
+  selectedGroups
 }: {
   file: KnowledgeReadFileRef
+  selectedGroups?: ProjectMetricGroup[]
   rooms: string[]
 }): React.JSX.Element {
   const request = useCallback(
     (scope: string[]) =>
       window.api.dashboard.knowledgeReadReaders(
         { filePath: file.filePath, pluginId: file.pluginId, pluginName: file.pluginName },
-        { upperOrgLv1: scope }
+        { upperOrgLv1: scope, ...(selectedGroups?.length ? { selectedGroups } : {}) }
       ),
-    [file.filePath, file.pluginId, file.pluginName]
+    [file.filePath, file.pluginId, file.pluginName, selectedGroups]
   )
   const { data, error, loading, retry } = useKnowledgeDetails<KnowledgeFileReaders>(
     true,
     rooms,
     "dashboard:knowledgeReadReaders",
-    request
+    request,
+    0,
+    selectedGroups
   )
   const [keyword, setKeyword] = useState("")
   const [page, setPage] = useState(1)

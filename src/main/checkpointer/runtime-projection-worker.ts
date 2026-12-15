@@ -13,6 +13,7 @@ import {
   bootstrapLegacyCheckpointTranscript,
   ensureCheckpointRuntimeProjection,
   hasVisibleCheckpointTranscript,
+  readCheckpointInterruptedTurnUserIds,
   readLatestCheckpointRuntimeTuple,
   readLatestCheckpointTuple
 } from "./runtime-projection-store"
@@ -35,7 +36,9 @@ function failureResponse(
             ? "bootstrap-legacy-transcript-result"
             : request.type === "inspect-transcript-presence"
               ? "inspect-transcript-presence-result"
-              : "ensure-runtime-projection-result",
+              : request.type === "read-interrupted-turns"
+                ? "read-interrupted-turns-result"
+                : "ensure-runtime-projection-result",
     requestId: request.requestId,
     ok: false,
     error: {
@@ -57,6 +60,17 @@ workerPort.on("message", (request: CheckpointRuntimeProjectionWorkerRequest) => 
     return
   }
   try {
+    if (request.type === "read-interrupted-turns") {
+      workerPort.postMessage({
+        type: "read-interrupted-turns-result",
+        requestId: request.requestId,
+        ok: true,
+        userMessageIds: readCheckpointInterruptedTurnUserIds(
+          request.databasePath, request.threadId, request.messageDatabasePath, request.cancellationBuffer
+        )
+      } satisfies CheckpointRuntimeProjectionWorkerResponse)
+      return
+    }
     if (request.type === "inspect-transcript-presence") {
       workerPort.postMessage({
         type: "inspect-transcript-presence-result",

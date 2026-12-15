@@ -1,3 +1,4 @@
+import { backgroundGitExecutable, findBackgroundGitExecutable } from "./background-git"
 import { execFile } from "child_process"
 import * as fs from "fs/promises"
 import * as path from "path"
@@ -72,7 +73,7 @@ async function hasGitMarker(directoryPath: string): Promise<boolean> {
 async function runGit(worktreePath: string, args: string[]): Promise<string> {
   const signal = currentGitReadSignal()
   throwIfGitReadCancelled(signal)
-  const { stdout } = await execFileAsync("git", ["-C", worktreePath, ...args], {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), ["-C", worktreePath, ...args], {
     env: GIT_BASE_ENV,
     timeout: GIT_CONTEXT_QUERY_TIMEOUT_MS,
     signal,
@@ -114,6 +115,7 @@ export async function discoverWorkspaceGitRepositories(
   options?: { maxDepth?: number; maxDirectories?: number }
 ): Promise<DiscoveredGitRepository[]> {
   throwIfGitReadCancelled()
+  if (!(await findBackgroundGitExecutable())) return []
   const workspaceRoot = path.resolve(workspacePath)
   const workspaceGitRoot = await getGitRootForPath(workspaceRoot)
   if (workspaceGitRoot) {

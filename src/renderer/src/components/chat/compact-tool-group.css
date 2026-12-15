@@ -1,0 +1,437 @@
+.compact-tools,
+.compact-worked {
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  --compact-fg: var(--foreground);
+  /* Keep secondary text readable even when the theme's primary text is already muted. */
+  --compact-subtle: oklch(from var(--compact-fg) min(0.48, calc(l + 0.22)) c h);
+  --compact-faint: color-mix(in oklab, var(--compact-fg) 40%, transparent);
+  --compact-rule: color-mix(in oklab, var(--compact-fg) 10%, transparent);
+  --compact-panel: var(--background-elevated);
+  --streaming-markdown-code-background: var(--background-elevated);
+  --compact-icon-faint: 0.4;
+  --compact-shine-soft: color-mix(in oklab, var(--compact-fg) 22%, transparent);
+  color: var(--compact-subtle);
+}
+.dark :is(.compact-tools, .compact-worked) {
+  --compact-subtle: oklch(from var(--compact-fg) max(0.73, calc(l - 0.30)) c h);
+  --compact-faint: color-mix(in oklab, var(--compact-fg) 30%, transparent);
+  --compact-icon-faint: 0.3;
+}
+:root[data-color-scheme="light"] :is(.compact-stats, .compact-diff-header) > .text-status-nominal-foreground {
+  color: oklch(from var(--status-nominal-foreground) min(l, 0.47) c h);
+}
+:root[data-color-scheme="light"] :is(.compact-stats, .compact-diff-header) > .text-status-critical-foreground {
+  color: oklch(from var(--status-critical-foreground) min(l, 0.48) c h);
+}
+:root[data-color-scheme="dark"] .compact-stats > .text-status-critical-foreground {
+  color: oklch(from var(--status-critical-foreground) max(l, 0.73) c h);
+}
+:root[data-color-scheme="dark"] .compact-diff-header > .text-status-nominal-foreground {
+  color: oklch(from var(--status-nominal-foreground) max(l, 0.79) c h);
+}
+:root[data-color-scheme="dark"] .compact-diff-header > .text-status-critical-foreground {
+  color: oklch(from var(--status-critical-foreground) max(l, 0.89) c h);
+}
+.compact-worked {
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid color-mix(in oklab, var(--compact-rule) 50%, transparent);
+}
+.compact-tools {
+  container: compact-tools / inline-size;
+}
+@container compact-tools (width < 360px) {
+  .compact-line[data-state="completed"][data-file-link] > .compact-static-label {
+    display: none;
+  }
+}
+:is(.compact-tools, .compact-worked, .compact-failure-tooltip) svg.lucide {
+  stroke-width: 1.5;
+}
+.compact-worked button,
+.compact-line,
+.compact-line button,
+.compact-line .compact-target,
+.compact-line .compact-file,
+.compact-activity,
+.compact-files,
+.compact-issue {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 0.5rem;
+}
+.compact-worked button,
+.compact-line button {
+  cursor: pointer;
+  text-align: start;
+  color: inherit;
+  border-radius: 0.25rem;
+}
+.compact-worked button:focus-visible,
+.compact-line button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.compact-line button:hover,
+.compact-line button:focus-visible,
+.compact-worked button:hover {
+  color: var(--compact-fg);
+}
+.compact-line {
+  min-height: 1.5em;
+}
+.compact-line button {
+  max-width: 100%;
+}
+.compact-line .compact-file {
+  gap: 0.375rem;
+  color: var(--compact-fg);
+}
+.compact-line button.compact-file:hover {
+  text-decoration: underline;
+}
+.compact-line .compact-target {
+  gap: 0.375rem;
+}
+.compact-activity,
+.compact-stats,
+.compact-target > span:last-child,
+.compact-file > span:last-child,
+.compact-activity-target {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.compact-entry-toggle > span:first-of-type,
+.compact-activity > span:first-child {
+  flex-shrink: 0;
+}
+.compact-leading-icon,
+.compact-chevron,
+.compact-worked-chevron {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+.compact-summary-toggle .compact-chevron,
+.compact-worked-chevron {
+  transition-duration: 150ms;
+}
+/* Apply the alpha after drawing each Lucide glyph so overlapping paths retain the
+   same stroke tone as the rest of the icon. */
+.compact-leading-icon,
+.compact-chevron,
+.compact-worked-chevron {
+  stroke: rgb(from currentColor r g b / 1);
+}
+.compact-leading-icon {
+  filter: opacity(0.6);
+}
+.compact-line button:hover > .compact-leading-icon {
+  filter: none;
+}
+.compact-chevron,
+.compact-worked-chevron {
+  filter: opacity(var(--compact-icon-faint));
+}
+.compact-chevron,
+.compact-worked-chevron {
+  transition:
+    transform 200ms ease-out,
+    opacity 200ms ease-out;
+}
+.compact-chevron {
+  opacity: 0;
+}
+.compact-file-disclosure {
+  flex-shrink: 0;
+  min-height: 1.5em;
+}
+.compact-line[data-edit-disclosure] {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+}
+.compact-line[data-edit-disclosure]:hover > .compact-static-label {
+  color: var(--compact-fg);
+}
+.compact-line[data-edit-disclosure]:hover > .compact-leading-icon {
+  filter: none;
+}
+.compact-line:hover > .compact-file-disclosure > .compact-chevron {
+  opacity: 1;
+}
+.compact-line button:hover > .compact-chevron,
+.compact-line button:focus-visible > .compact-chevron,
+.compact-entry-toggle[aria-expanded="true"] > .compact-chevron {
+  opacity: 1;
+}
+[aria-expanded="true"] > .compact-chevron,
+[aria-expanded="true"] > .compact-worked-chevron {
+  transform: rotate(90deg);
+}
+.compact-details {
+  overflow: hidden;
+}
+.compact-details[data-opening] {
+  animation: compact-details-in 300ms ease-in-out;
+}
+.compact-details > .compact-item-list {
+  margin-top: 0.5rem;
+}
+.compact-item-list {
+  --compact-list-maximum: calc(16lh + 7.5rem);
+  max-height: var(--compact-list-maximum);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.compact-group-child {
+  margin-inline-start: 0.5rem;
+  padding-inline-start: 1rem;
+  box-shadow: inset 1px 0 var(--compact-rule);
+  padding-block: 0 0.5rem;
+}
+.compact-entry-detail {
+  margin: 0.35rem 0 0.25rem;
+  color: var(--compact-fg);
+}
+.compact-issue {
+  font-size: 0.75rem;
+  color: var(--destructive);
+  white-space: nowrap;
+}
+.compact-line > .compact-issue {
+  flex-shrink: 0;
+}
+.compact-issue svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+.compact-activity-window {
+  display: inline-flex;
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+.compact-activity-window[data-rolling] > .compact-activity {
+  animation: compact-activity-in 300ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.compact-activity-window[data-rolling] > [data-leaving] {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
+  max-width: 100%;
+  animation: compact-activity-out 300ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+@keyframes compact-activity-out {
+  to {
+    transform: translateY(-0.8em);
+    opacity: 0;
+  }
+}
+@keyframes compact-activity-in {
+  from {
+    transform: translateY(0.8em);
+    opacity: 0;
+  }
+}
+@keyframes compact-details-in {
+  from {
+    height: 0;
+    opacity: 0;
+  }
+  to {
+    height: calc-size(auto, size);
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .compact-details,
+  .compact-activity {
+    animation: none;
+  }
+  .compact-chevron,
+  .compact-worked-chevron {
+    transition: none;
+  }
+}
+.compact-reasoning-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.compact-reasoning-body {
+  --compact-mask-top: black;
+  --compact-mask-bottom: black;
+  max-height: 15rem;
+  overflow: auto;
+  color: var(--compact-subtle);
+  --compact-mask-size: 1.5rem;
+}
+.compact-entry-detail:has(> .compact-reasoning-body) {
+  margin-top: 0.75rem;
+}
+.compact-group-child .compact-entry-detail:has(> .compact-reasoning-body) {
+  margin-top: 0.25rem;
+}
+.compact-command-output {
+  max-height: 5lh;
+  overflow: auto;
+  --compact-mask-size: 1.5rem;
+  --compact-mask-top: black;
+  --compact-mask-bottom: black;
+}
+:is(.compact-item-list, .compact-command-output, .compact-reasoning-body):is([data-fade-top], [data-fade-bottom]) {
+  mask-image: linear-gradient(
+    to bottom,
+    var(--compact-mask-top, black),
+    black var(--compact-mask-size, 0.5rem),
+    black calc(100% - var(--compact-mask-size, 0.5rem)),
+    var(--compact-mask-bottom, black)
+  );
+}
+:is(.compact-item-list, .compact-command-output, .compact-reasoning-body)[data-fade-top] {
+  --compact-mask-top: transparent;
+}
+:is(.compact-item-list, .compact-command-output, .compact-reasoning-body)[data-fade-bottom] {
+  --compact-mask-bottom: transparent;
+}
+.compact-item-list > div > .compact-group-child:last-child {
+  padding-bottom: 0;
+}
+
+.compact-files {
+  flex: 1;
+}
+.compact-files > * {
+  flex-shrink: 0;
+}
+.compact-details[data-closing] {
+  animation: compact-details-out 300ms ease-in-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .compact-details[data-opening],
+  .compact-details[data-closing] {
+    animation-duration: 1ms;
+  }
+}
+
+@keyframes compact-details-out {
+  from {
+    height: calc-size(auto, size);
+    opacity: 1;
+  }
+  to {
+    height: 0;
+    opacity: 0;
+  }
+}
+
+.compact-static-label {
+  flex-shrink: 0;
+}
+.compact-file-icon {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+.compact-chevron,
+.compact-worked-chevron {
+  color: var(--compact-faint);
+}
+.compact-worked-chevron {
+  opacity: 0.7;
+}
+.compact-entry-toggle .compact-target,
+.compact-activity-target {
+  color: var(--compact-subtle);
+}
+.compact-activity-issue {
+  flex-shrink: 0;
+}
+.compact-failure-trigger {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
+}
+.compact-issue {
+  font-size: inherit;
+  color: var(--compact-subtle);
+}
+
+/* Work entries share the transcript's left edge. File cards and message actions keep
+   their usual 8px spacing, including when they follow the last work entry. */
+.compact-message-flow,
+.compact-message-tools {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.compact-message-flow > * + * {
+  margin-block-start: 0.5rem;
+}
+.compact-message-tools {
+  gap: 1rem;
+}
+.compact-message-flow
+  > :where(.compact-tools, .compact-message-tools, [data-message-body])
+  + :where(.compact-tools, .compact-message-tools, [data-message-body]) {
+  margin-block-start: 1rem;
+}
+.compact-message-flow > .compact-worked + *,
+.compact-message-flow > * + [data-compact-final-body],
+.compact-message-flow > [data-compact-final-body] + .compact-message-tools {
+  margin-block-start: 1.25rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .compact-activity .compact-static-label,
+  .compact-tools > .compact-entry > .compact-change-heading > .compact-line[data-state="running"] .compact-static-label,
+  .compact-tools > .compact-entry > .compact-line[data-state="running"] .compact-static-label,
+  .compact-tools
+    > .compact-entry
+    > .compact-line[data-state="running"]
+    .compact-entry-toggle
+    > span:first-of-type {
+    background: linear-gradient(
+        90deg,
+        var(--compact-fg) 0 34%,
+        var(--compact-shine-soft) 50%,
+        var(--compact-fg) 66% 100%
+      )
+      0% 50% / 300% 100%;
+    background-clip: text;
+    color: transparent;
+    animation: compact-label-shine 4s linear infinite;
+  }
+}
+@keyframes compact-label-shine {
+  from {
+    background-position: 100% 0;
+  }
+  50%,
+  to {
+    background-position: 0% 0;
+  }
+}
+
+.compact-tools .compact-reasoning-tail {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.compact-reasoning-tail > span {
+  flex: none;
+}
+
+/* The virtualized code viewer needs a bounded viewport. Short scripts size to
+   the rendered lines, including wrapping when the inspector narrows. */
+.compact-workflow-script { height: 20rem; }
+.compact-workflow-script:has([data-radix-scroll-area-viewport]) { height: auto; }
+.compact-workflow-script [data-radix-scroll-area-viewport] { max-height: 20rem; }

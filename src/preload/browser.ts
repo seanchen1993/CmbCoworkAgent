@@ -11,6 +11,7 @@ import {
   type BrowserCdpConfig,
   type BrowserDownloadsChangedPayload,
   type BrowserNavigateOptions,
+  type BrowserPanelCloseRequest,
   type BrowserPanelRequest,
   type BrowserProfileImportOptions,
   type BrowserProfileImportResult,
@@ -143,8 +144,8 @@ export function createBrowserApi() {
         ipcRenderer.removeListener(BROWSER_PANEL_REQUEST_CHANNEL, handler)
       }
     },
-    onPanelCloseRequest: (callback: () => void) => {
-      const handler = (): void => callback()
+    onPanelCloseRequest: (callback: (request?: BrowserPanelCloseRequest) => void) => {
+      const handler = (_: unknown, request?: BrowserPanelCloseRequest): void => callback(request)
       ipcRenderer.on(BROWSER_PANEL_CLOSE_REQUEST_CHANNEL, handler)
       return () => {
         ipcRenderer.removeListener(BROWSER_PANEL_CLOSE_REQUEST_CHANNEL, handler)

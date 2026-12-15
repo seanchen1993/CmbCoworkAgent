@@ -27,7 +27,8 @@ const cloud = (idKey: string) => ({
   ownerName: "",
   repoUrl: "https://example.com/repo.git",
   sshUrl: null,
-  gitRef: "main"
+  gitRef: "main",
+  knowledgeType: 0 as const
 })
 
 describe("knowledge cloud state", () => {
@@ -94,10 +95,27 @@ describe("knowledge cloud state", () => {
     expect(() => parseCloudKnowledgeItems([cloud("one"), cloud("one")])).toThrow("重复")
   })
 
+  it("defaults missing types to code and preserves the archive type across refresh and disk reads", async () => {
+    const { knowledgeType: _knowledgeType, ...legacy } = cloud("one")
+    expect(parseCloudKnowledgeItems([legacy])[0].knowledgeType).toBe(0)
+
+    const state = mergeCloudKnowledgeState(null, parseCloudKnowledgeItems([legacy]))
+    state.knowledgeBases[0].workspaces[0].status = "success"
+    await writeKnowledgeState(
+      mergeCloudKnowledgeState(state, parseCloudKnowledgeItems([{ ...legacy, knowledgeType: 1 }]))
+    )
+    expect((await readKnowledgeState())?.knowledgeBases[0]).toMatchObject({
+      knowledgeType: 1,
+      workspaces: [{ role: "read", status: "success" }, { role: "write", status: "not_downloaded" }]
+    })
+  })
+
   it.each([
     { name: " name " },
     { name: "" },
     { gitRef: 42 },
+    { knowledgeType: "1" },
+    { knowledgeType: 2 },
     { sshUrl: {} },
     { description: 42 },
     { repoUrl: "--invalid-source" },
