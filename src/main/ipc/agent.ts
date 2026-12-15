@@ -1,4 +1,5 @@
 import { waitForAbort } from "../utils/wait-for-abort"
+import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import type { SubmittedChatImage } from "../../shared/file-attachment"
@@ -71,6 +72,7 @@ import {
   runMemoryNamespacesSequentially,
   shouldSchedulePostRunMemoryMaintenance
 } from "../agent/post-run-memory-maintenance"
+import { referencedDesignSnapshotIdsSchema } from "../../shared/design-capability"
 import { resolveAgentStreamRequestChannel } from "../../shared/agent-stream-channel"
 import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
 // The renderer composer emits this richer variant (description, when_to_use,
@@ -160,7 +162,12 @@ import {
 import { matchesAgentPublicationContext } from "../services/agent-publication-context"
 import { canRunSideThread, getSideThreadLifetimeSignal } from "./btw-chat"
 import { isBtwThreadId } from "../../shared/btw-chat"
-import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
+import {
+  captureThreadIncarnation,
+  matchesThreadIncarnation,
+  type ThreadIncarnation
+} from "../services/thread-incarnation"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import {
   isThreadMetadataHydrationWorkerUnavailable,
   readThreadWorkspacePathInWorker
@@ -6131,7 +6138,15 @@ async function autoProposeSKill(
   await runSkillProposalFlow(threadId, context, mode, worthinessReason, canResetSession)
 }
 
-export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => BrowserWindow | null): void {
+export function registerAgentHandlers(
+  ipcMain: IpcMain,
+  getChatWindow: () => BrowserWindow | null,
+  getDesignCapabilities?: () => DesignCapabilityService | undefined
+): void {
+  const designAccessForThread = (threadId: string, incarnation: ThreadIncarnation | null) => {
+    const service = incarnation && getDesignCapabilities?.()
+    return service && incarnation ? { service, caller: { threadId, incarnation } } : undefined
+  }
   currentChatWindow = getChatWindow
   console.log("[Agent] Registering agent handlers...")
   LocalSandbox.onBackgroundShellChange((change) => {
@@ -6767,7 +6782,20 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // mode/workspace commit (mirrors the UAT initial snapshot).
       const messageControlsEnabled = runExecutionContext.remotePolicy?.disableMessageControls !== true
       const initialInvokeThread = getThreadCore(threadId)
+      const invokeDesignAccess = runExecutionContext.source === "desktop" && initialInvokeThread
+        ? designAccessForThread(threadId, captureThreadIncarnation(initialInvokeThread))
+        : undefined
       const goalControlsEnabled = messageControlsEnabled && !isBtwThreadId(threadId)
+      const validateDesignReferences = async () => {
+        if (runExecutionContext.source !== "desktop" || request.referencedDesignSnapshotIds === undefined) return
+        const parsed = referencedDesignSnapshotIdsSchema.safeParse(request.referencedDesignSnapshotIds)
+        if (!parsed.success) throw new Error("设计快照引用无效，请移除引用后重试。")
+        if (!parsed.data.length) return
+        runExecutionContext.validateChatDocument?.()
+        if (!invokeDesignAccess) throw new Error("暂时无法确认设计快照权限，请重试。")
+        await invokeDesignAccess.service.validateReferences(invokeDesignAccess.caller, [...new Set(parsed.data)])
+        runExecutionContext.validateChatDocument?.()
+      }
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
@@ -6785,6 +6813,18 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // id / isDestroyed / webContents.send / webContents.isDestroyed exist on
       // it. See AgentRunDelivery.window before using anything else.
       const window = delivery.window
+      if (request.referencedDesignSnapshotIds !== undefined && runExecutionContext.source === "desktop") {
+        try {
+          await validateDesignReferences()
+        } catch (error) {
+          const channel = resolveAgentStreamRequestChannel(baseChannel, streamRequestId)
+          safeSendToWindow(window, channel, {
+            type: "error", error: error instanceof Error ? error.message : "设计快照不可用"
+          })
+          safeSendToWindow(window, channel, { type: "done" })
+          return
+        }
+      }
 
       console.log("[Agent] Received invoke request:", {
         threadId,
@@ -7263,6 +7303,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               )
             ) {
               return { threadContextChanged: true as const }
+            }
+            if (request.referencedDesignSnapshotIds !== undefined && runExecutionContext.source === "desktop") {
+              await validateDesignReferences()
             }
             const initialController = activeRuns.get(threadId)
             if (initialController && isTrustedCoordinatorNotificationInvoke) {
@@ -8113,6 +8156,16 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               console.warn("[Agent] Failed to parse thread metadata, using empty object")
           })
           metadata = parsedThreadMetadata.metadata
+          // 需求会话在创建时把允许使用的技能（含所选技能的子技能）写入线程 metadata。
+          // 这里仅为需求会话读取该名单；旧会话没有保存名单时使用需求模块定义的默认技能，
+          // 旧会话保存的空数组也使用默认技能；格式无效的名单会报错。
+          // 写入现有 remotePolicy 后，后续的用户消息技能校验和 Agent 运行时都会复用同一份
+          // allowedSkillNames，避免在通用执行流程中另建一套技能加载规则。
+          const allowedSkillNames = getRequirementAllowedSkillNames(metadata)
+          if (allowedSkillNames) runExecutionContext.remotePolicy = {
+            ...runExecutionContext.remotePolicy,
+            allowedSkillNames
+          }
           assertBotMockThreadEntry(metadata, runExecutionContext)
           console.log("[Agent] Thread metadata:", metadata)
 
@@ -9302,6 +9355,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
+            designAccess: invokeDesignAccess,
             runLease: {
               owner: runExecutionContext.localRunLease?.owner ?? "desktop",
               runId: runToken
@@ -12278,6 +12332,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           turnState.fileChangeTurnId = fileOwner.value
           const resumeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
+            designAccess: designAccessForThread(threadId, resumeThreadIncarnation),
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
@@ -12884,6 +12939,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
 
     // Get workspace path from thread metadata - REQUIRED
     const thread = getThread(threadId)
+    const interruptDesignAccess = designAccessForThread(
+      threadId,
+      thread ? captureThreadIncarnation(thread) : null
+    )
     const parsedThreadMetadata = parseStandardThreadMetadata(thread?.metadata, {
       onParseError: () =>
         console.warn("[Agent] Failed to parse thread metadata, using empty object")
@@ -13439,6 +13498,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           turnState.fileChangeTurnId = fileOwner.value
           const interruptRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
+            designAccess: interruptDesignAccess,
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: interruptSubagentLifecycle.callbacks,

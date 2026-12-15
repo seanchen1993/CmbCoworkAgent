@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import type { RequirementRecord } from "./requirement-data"
+import { isCanvasPrototypeFile } from "./requirement-data"
 import { REQUIREMENT_ACTION_HINTS, RequirementActionButton } from "./RequirementActionButton"
 import { RequirementMarkdownEditorAndPreview } from "./RequirementMarkdownEditorAndPreview"
 
@@ -70,7 +71,7 @@ export function RequirementFunctionWorkspace({
   syncScopeRef.current = syncScope
 
   const syncPrototypeToMarkdown = async (): Promise<void> => {
-    if (!prototypeHtmlFile || markdownEditing || syncInFlightRef.current) return
+    if (!prototypeHtmlFile || isCanvasPrototypeFile(prototypeHtmlFile) || markdownEditing || syncInFlightRef.current) return
     const requestScope = syncScope
     syncInFlightRef.current = true
     setSyncing(true)
@@ -160,11 +161,11 @@ export function RequirementFunctionWorkspace({
         />
 
         <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background-elevated transition-colors duration-200 hover:border-primary/70">
-          <header className="flex h-10 shrink-0 items-center justify-between border-b border-border/80 bg-background-interactive px-3.5">
+          <header className="flex h-10 shrink-0 items-center justify-between border-b border-border/80 bg-slate-100/80 px-3.5 dark:bg-background-interactive">
             <span className="text-xs font-semibold text-foreground/75">原型预览</span>
             {prototypeGenerated ? (
               <div className="flex items-center gap-1">
-                {prototypeHtmlFile ? (
+                {prototypeHtmlFile && !isCanvasPrototypeFile(prototypeHtmlFile) ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -203,8 +204,13 @@ export function RequirementFunctionWorkspace({
               </div>
             ) : null}
           </header>
-          <div className="relative min-h-0 flex-1 bg-background-secondary">
-            {prototypeGenerated && prototypePreview ? (
+          <div className="relative min-h-0 flex-1 bg-slate-50 dark:bg-background-secondary">
+            {prototypeGenerated && isCanvasPrototypeFile(prototypeHtmlFile) ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                <p>画布原型请前往设计模式预览</p>
+                {onRequestPrototypeDesign && <Button size="sm" onClick={onRequestPrototypeDesign}>前往设计模式</Button>}
+              </div>
+            ) : prototypeGenerated && prototypePreview ? (
               prototypePreview
             ) : (
               <div className="flex h-full flex-col items-center justify-center px-6 text-center">

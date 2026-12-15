@@ -132,6 +132,19 @@ export interface AttachmentBytesParseRequest {
   maxLength?: number
 }
 
+export type AttachmentPickerKind = "all" | "document" | "image"
+
+export interface SelectedDocumentGrantParseRequest extends SelectedAttachmentFileGrant {
+  maxLength?: number
+}
+
+export function skippedDocumentImagesNotice(attachment: FileAttachment): string | undefined {
+  return [
+    attachment.embeddedImageCount ? "已附加正文，文档内嵌图片已跳过" : undefined,
+    attachment.visualNotice
+  ].filter(Boolean).join("。") || undefined
+}
+
 export interface SelectedImageGrantParseRequest {
   grant: string
   filePath: string

@@ -209,3 +209,33 @@ export function compareDesignPatchLayouts(
   }
   return [...issues, ...after.expectations].slice(0, 12)
 }
+
+
+export interface DesignImageCheck {
+  nodeId?: string
+  relativeSrc: string
+  decodeOnly?: boolean
+}
+
+export async function inspectDesignPageImages(
+  browser: Pick<DesignStyleBrowser, "executeJavaScript">, checks: DesignImageCheck[]
+): Promise<string[]> {
+  return (await browser.executeJavaScript(`(${async function (checks: DesignImageCheck[]) {
+    return (await Promise.all(checks.map(async ({ nodeId, relativeSrc, decodeOnly }) => {
+      const url = new URL(relativeSrc, document.URL).href
+      let image = Array.from(document.images).find((candidate) =>
+        (!nodeId || candidate.dataset.designNode === nodeId) && candidate.src === url)
+      if (!image && decodeOnly) {
+        image = new Image()
+        image.src = url
+      }
+      if (!image) return `找不到页面图片：${relativeSrc}`
+      image.loading = "eager"
+      try {
+        await image.decode()
+        if (image.currentSrc === url && image.complete && image.naturalWidth > 0) return null
+      } catch { /* Report the path without returning image contents. */ }
+      return `无法加载页面图片：${relativeSrc}`
+    }))).filter((message) => message !== null)
+  }.toString()})(${JSON.stringify(checks)})`)) as string[]
+}

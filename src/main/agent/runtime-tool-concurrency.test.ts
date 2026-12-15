@@ -3,6 +3,7 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
 import { classifyCommandConcurrency } from "./exec-policy"
+import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 
 interface ToolRequest {
   toolCall: { id: string; name: string }
@@ -53,17 +54,29 @@ function createHarness() {
     "createMiddleware",
     "classifyCommandConcurrency",
     "workflowRunManager",
-    `${compiled}\nreturn createGradedToolConcurrencyMiddleware`
+    "DESIGN_CAPABILITY_TOOL_NAMES",
+    `${compiled}\nreturn { create: createGradedToolConcurrencyMiddleware, classifyToolConcurrency }`
   )
-  const create = load(
+  const { create, classifyToolConcurrency } = load(
     AsyncRWLock,
     AsyncSemaphore,
     (middleware: ConcurrencyMiddleware) => middleware,
     classifyCommandConcurrency,
-    { isActive: (queueId: string) => activeWorkflows.has(queueId) }
-  ) as (queueId: string) => ConcurrencyMiddleware
-  return { create, activeWorkflows }
+    { isActive: (queueId: string) => activeWorkflows.has(queueId) },
+    DESIGN_CAPABILITY_TOOL_NAMES
+  ) as {
+    create: (queueId: string) => ConcurrencyMiddleware
+    classifyToolConcurrency: (call: ToolRequest["toolCall"]) => string
+  }
+  return { create, activeWorkflows, classifyToolConcurrency }
 }
+
+it("classifies all read-only design capability tools as shared", () => {
+  const { classifyToolConcurrency } = createHarness()
+  for (const name of DESIGN_CAPABILITY_TOOL_NAMES) {
+    expect(classifyToolConcurrency(request(name).toolCall), name).toBe("shared")
+  }
+})
 
 describe("graded tool concurrency cancellation", () => {
   it("lets a task child acquire its parent's queue without holding a parent read lock", async () => {

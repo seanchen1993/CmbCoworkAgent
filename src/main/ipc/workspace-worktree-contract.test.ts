@@ -154,9 +154,13 @@ describe("workspace worktree concurrency contract", () => {
       const threadPostWatcher = source.slice(watcherSettled + "await watcherStart".length, threadBranchEnd)
       expect(threadBranchEnd).toBeGreaterThan(watcherSettled)
       expect(threadPostWatcher).not.toContain("await ")
-      expect(source.indexOf("recordDurableRendererApprovedDirectory(")).toBeLessThan(
-        source.indexOf("workflowRunManager.withThreadTransitionLease(")
-      )
+      const prepareGrant = source.indexOf("preparePickedDirectoryGrant(")
+      const lease = source.indexOf("workflowRunManager.withThreadTransitionLease(")
+      const publishGrant = source.indexOf("commitRendererPickerGrant(", response)
+      expect(prepareGrant).toBeGreaterThanOrEqual(0)
+      expect(lease).toBeGreaterThan(prepareGrant)
+      expect(publishGrant).toBeGreaterThan(response)
+      expect(publishGrant).toBeLessThan(threadBranchEnd)
     }
   })
 

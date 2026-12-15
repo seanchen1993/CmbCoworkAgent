@@ -39,12 +39,6 @@ if (browserCdpPort !== null) {
   )
 }
 
-// Fix Linux sandbox error: "The setuid sandbox is not running as root"
-// On Linux the chrome-sandbox binary often lacks setuid permissions in packaged apps.
-if (process.platform === "linux") {
-  app.commandLine.appendSwitch("no-sandbox")
-}
-
 import { join } from "path"
 import { pathToFileURL } from "url"
 import { existsSync, rmSync } from "fs"
@@ -132,6 +126,7 @@ const CLOSE_TO_TRAY_PROMPT_TIMEOUT_MS = 15_000
 const nativeClosePrompt = createNativeClosePrompt()
 const mainLogForwardingGate = createMainLogForwardingGate()
 let mainWindow: BrowserWindow | null = null
+let shutdownDesignCanvas = () => Promise.resolve()
 let mainWindowStartupReady = false
 let mainWindowUnresponsive = false
 const trustedMainRendererUrl = resolveTrustedRendererUrl(
@@ -394,6 +389,12 @@ import { registerCodeExecToolsHandlers } from "./ipc/code-exec-tools"
 import { registerRoutingHandlers } from "./ipc/routing"
 import { registerDashboardHandlers } from "./ipc/dashboard"
 import { registerDesignHandlers } from "./ipc/design"
+import type { DesignCapabilityService } from "./services/design/capabilities/service"
+import { DESIGN_CANVAS_CAPTURE_SCHEME, DESIGN_CANVAS_SCHEME } from "../shared/design-canvas"
+import {
+  disposeDesignCanvasEditorHost,
+  getDesignCanvasEditorHost
+} from "./services/design/canvas/editor-host"
 import { registerRequirementHandlers } from "./ipc/requirements"
 import { closeDashboardEsWorker } from "./services/dashboard-es-client"
 import { registerAdoptionTraceHandlers } from "./ipc/adoption-trace"
@@ -521,10 +522,14 @@ import {
 // Custom schemes must be declared before app readiness. The handler itself is
 // installed after readiness, together with the IPC endpoints below.
 protocol.registerSchemesAsPrivileged(
-  [WORKSPACE_FILE_PREVIEW_SCHEME, DESIGN_ASSET_SCHEME].map((scheme) => ({
-    scheme,
-    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
-  }))
+  [
+    ...[WORKSPACE_FILE_PREVIEW_SCHEME, DESIGN_ASSET_SCHEME].map((scheme) => ({
+      scheme,
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+    })),
+    { scheme: DESIGN_CANVAS_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+    { scheme: DESIGN_CANVAS_CAPTURE_SCHEME, privileges: { standard: true, secure: true } }
+  ]
 )
 
 let loginWindow: BrowserWindow | null = null
@@ -782,6 +787,12 @@ function createWindow(): void {
   mainWindow.on("ready-to-show", () => {
     mainWindow?.show()
     applyMacDockIcon()
+    // Explicit launch entry for testing the built app before the Design UI is wired.
+    if (mainWindow && app.commandLine.hasSwitch("design-canvas-poc")) {
+      void getDesignCanvasEditorHost().attach(mainWindow).catch((error) => {
+        console.error("[Design Canvas] Could not start the PoC editor", error)
+      })
+    }
   })
 
   mainWindow.on("focus", clearAppAttention)
@@ -1222,7 +1233,8 @@ if (browserNativeMessagingHostLaunch) {
         pathToFileURL(join(__dirname, "../renderer/index.html")).href
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
-    registerAgentHandlers(ipcMain, getChatWindow)
+    let designCapabilities: DesignCapabilityService | undefined
+    registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
     // A locally built desktop can load the bundled file without a dev server.
     const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
@@ -1238,7 +1250,7 @@ if (browserNativeMessagingHostLaunch) {
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
-    const deleteThread = registerThreadHandlers(ipcMain, canReadThreadHistory)
+    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, canReadThreadHistory, getChatWindow)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
@@ -1250,7 +1262,7 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, () => designCapabilities)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
@@ -1272,7 +1284,9 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain, getChatWindow)
-    registerDesignHandlers()
+    const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
+    designCapabilities = design.capabilities
+    shutdownDesignCanvas = design.shutdownCanvas
     registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
@@ -1954,6 +1968,7 @@ if (browserNativeMessagingHostLaunch) {
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
       Promise.resolve().then(() => closeDesignAssetProtocol()),
+      shutdownDesignCanvas().finally(disposeDesignCanvasEditorHost),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
     ]).finally(async () => {
       await disposeBuiltinBrowserAfterAppCleanup()

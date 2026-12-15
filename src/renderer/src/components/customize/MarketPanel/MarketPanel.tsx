@@ -52,6 +52,7 @@ import { MarketDetailView } from "./MarketDetailView"
 import { MarketSkillShortcutAction } from "./MarketSkillShortcutAction"
 import { SkillDetail } from "../SkillsPanel"
 import { MCPConnectorDetail } from "../MCPConnectorDetail"
+import { parseMcpImportConfig } from "../../../../../main/mcp/config-import"
 import { PluginDetailPanel } from "../PluginsPanel"
 import {
   buildMarketInstalledFlags,
@@ -1882,40 +1883,20 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
       if (activeTab === "mcp") {
         const text = await installFile.blob.text()
-        const parsed = JSON.parse(text)
-        const mcpServerConfig = parsed?.mcpServers
-          ? Object.values(parsed.mcpServers)[0]
-          : parsed?.url
-            ? parsed
-            : null
-
-        if (!mcpServerConfig || typeof mcpServerConfig !== "object") {
-          throw new Error("MCP 文件内容不合法，无法解析连接器信息")
+        const parsed = parseMcpImportConfig({ rawJson: text, autoEnable: false })
+        const config = parsed.connectors[0]?.connector
+        if (!config) {
+          throw new Error(parsed.errors[0] || "MCP 文件内容不合法，无法解析连接器信息")
         }
-
-        const config = mcpServerConfig as Record<string, unknown>
-        const isStdio = typeof config.command === "string" && config.command.trim().length > 0
-        const url = typeof config.url === "string" ? config.url : ""
         setMcpDetailConnector({
           id: item.name,
-          name: typeof config.name === "string" ? config.name : item.name,
-          kind: isStdio ? "stdio" : "remote",
-          url: isStdio ? undefined : url,
-          command: isStdio ? (config.command as string) : undefined,
-          args:
-            isStdio &&
-            Array.isArray(config.args) &&
-            config.args.every((arg): arg is string => typeof arg === "string")
-              ? config.args
-              : undefined,
-          env:
-            isStdio && config.env && typeof config.env === "object" && !Array.isArray(config.env)
-              ? Object.fromEntries(
-                  Object.entries(config.env as Record<string, unknown>).filter(
-                    (entry): entry is [string, string] => typeof entry[1] === "string"
-                  )
-                )
-              : undefined,
+          name: config.name,
+          kind: config.kind,
+          url: config.url,
+          command: config.command,
+          args: config.args,
+          env: config.env,
+          advanced: config.advanced,
           enabled: false,
           lazyLoad: false,
           createdAt: item.created_at,
@@ -2954,14 +2935,17 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                               {` · 筛选结果 ${visibleMarketData.length} 个 · 当前页 ${paginatedMarketData.length} 个`}
                             </span>
                             {visibleMarketData.length > 0 ? (
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <span className="tabular-nums">
+                              <nav
+                                aria-label="市场列表分页"
+                                className="flex shrink-0 items-center gap-2 rounded-lg border border-border bg-background-elevated px-2 py-1 shadow-sm"
+                              >
+                                <span className="px-1 text-xs font-medium tabular-nums text-foreground">
                                   第 {safeMarketPageNum} / {marketTotalPages} 页
                                 </span>
                                 <Button
                                   variant="outline"
                                   size="sm"
-                                  className="h-7 rounded-lg border-border bg-background-elevated px-2.5 text-[11px] text-muted-foreground hover:bg-background-interactive"
+                                  className="h-8 rounded-md border-border bg-background px-3 text-xs font-medium text-foreground hover:bg-background-interactive disabled:opacity-40"
                                   aria-label="上一页"
                                   onClick={() => setActiveMarketPage(safeMarketPageNum - 1)}
                                   disabled={!hasPreviousMarketPage}
@@ -2969,16 +2953,16 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                                   上一页
                                 </Button>
                                 <Button
-                                  variant="outline"
+                                  variant="default"
                                   size="sm"
-                                  className="h-7 rounded-lg border-border bg-background-elevated px-2.5 text-[11px] text-muted-foreground hover:bg-background-interactive"
+                                  className="h-8 rounded-md px-3 text-xs font-medium shadow-sm disabled:opacity-40"
                                   aria-label="下一页"
                                   onClick={() => setActiveMarketPage(safeMarketPageNum + 1)}
                                   disabled={!hasNextMarketPage}
                                 >
                                   下一页
                                 </Button>
-                              </div>
+                              </nav>
                             ) : null}
                           </div>
                           {activeTab === "skill" ? (

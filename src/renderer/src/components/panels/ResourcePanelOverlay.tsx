@@ -1,3 +1,4 @@
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { RightPanel } from "@/components/panels/RightPanel"
 import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
@@ -86,6 +87,7 @@ export function ResourcePanelOverlay({
   const detachBrowser = useCallback(() => {
     if (!ownsBrowserRef.current) return
     ownsBrowserRef.current = false
+    getBrowserPageConfirmation()?.onCancel({ closeDrawer: false })
     const detach = window.api?.browser?.detach
     if (typeof detach !== "function") return
     void detach().catch((error) => {
@@ -138,8 +140,12 @@ export function ResourcePanelOverlay({
   const canDockPreview = restoreThreadPreview && renderedMainView === "thread" && Boolean(activeThreadId) &&
     !isAgentFocusActive && !btwTabsVisible
   const dockFilePreview = canDockPreview && previewsMainFile
+  useDesignCanvasOcclusion(drawerVisible)
   const overlayThreadId = drawerFromSide ? btwThreadId : (filePreviewThreadId ?? activeThreadId)
   const preview = drawerFromSide ? sidePreview : parentPreview
+  const { clear: clearParentPreview } = parentPreview
+  const { clear: clearSidePreview } = sidePreview
+  const { clear: clearPreview } = preview
 
   const close = useCallback(() => {
     setOpen(false)
@@ -149,8 +155,8 @@ export function ResourcePanelOverlay({
     setInlinePreview(null)
     setFilePreview(null)
     setFilePreviewThreadId(null)
-    parentPreview.clear()
-    sidePreview.clear()
+    clearParentPreview()
+    clearSidePreview()
     detachBrowser()
   }, [detachBrowser, parentPreview.clear, sidePreview.clear])
   const closeFromUser = useCallback(() => {
@@ -184,14 +190,15 @@ export function ResourcePanelOverlay({
     // request, but clearing the parent request here can race with mounting the
     // panel for a different thread (notably from the requirement design page),
     // leaving an open drawer with its empty preview state.
-    preview.clear()
-  }, [preview.clear])
+    clearPreview()
+  }, [clearPreview])
 
   useEffect(
     () =>
       onCloseResourcePanelOverlay((requestedMode) => {
         if (requestedMode === "browser" && closeWorkflowBrowser()) return
-        if (requestedMode && requestedMode !== mode) return
+        if (requestedMode && requestedMode !== mode &&
+            !(requestedMode === "browser" && ownsBrowserRef.current)) return
         if (mode === "preview") closeFromUser()
         else close()
       }),
@@ -212,9 +219,9 @@ export function ResourcePanelOverlay({
     () =>
       onDestroyOpenBrowserResourcePanel(() => {
         if (!open || mode !== "browser") return
-        closeFromUser()
+        close()
       }),
-    [closeFromUser, mode, open]
+    [close, mode, open]
   )
 
   useLayoutEffect(() => {

@@ -1,8 +1,19 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const fs = require("fs")
 const path = require("path")
+const { verifyDesignCanvasResources } = require("./design-canvas-manifest.cjs")
 
 module.exports = async function (context) {
+  const platform = context?.electronPlatformName || process.platform
+  const appOutDir = context?.appOutDir || process.env.APP_OUT_DIR
+  const productName = context?.packager?.appInfo?.productFilename || "CMBDevClaw"
+  if (appOutDir && ["win32", "darwin", "linux"].includes(platform)) {
+    const resourcesDir =
+      platform === "darwin"
+        ? path.join(appOutDir, `${productName}.app`, "Contents", "Resources")
+        : path.join(appOutDir, "resources")
+    verifyDesignCanvasResources(resourcesDir)
+  }
   if (context?.electronPlatformName === "win32") {
     const { Arch } = require("builder-util")
     const { installTaskCommitGit } = await import("./prepare-task-commit-git.mjs")
@@ -115,8 +126,7 @@ module.exports = async function (context) {
       fs.chmodSync(packageBinPath, 0o755)
     }
 
-    // 3. 用同名 shell 脚本替代原来的二进制入口，自动加 --no-sandbox
-    //    脚本权限设为 0o755，与原二进制一致，双击文件管理器可直接运行
+    // Match the Linux desktop entry and updater on hosts without Chromium sandbox support.
     const wrapperContent = `#!/usr/bin/env bash
 DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
@@ -130,7 +140,7 @@ exit 1
 `
     fs.writeFileSync(launcherPath, wrapperContent, { mode: 0o755 })
     fs.chmodSync(launcherPath, 0o755)
-    console.log(`after-pack: created no-sandbox wrapper as ${productName}`)
+    console.log(`after-pack: created Linux launcher as ${productName}`)
   } catch (e) {
     console.warn("after-pack: unexpected error", e && e.stack)
   }

@@ -5,19 +5,9 @@ import type { RequirementsApi } from "./requirements-api-types"
 
 export const requirementsApi = {
   list: (): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list"),
-  getToken: () =>
-    ipcRenderer.invoke("requirements:get-token") as Promise<{
-      success: boolean
-      token: string
-      error?: string
-    }>,
-  saveToken: (token: string) =>
-    ipcRenderer.invoke("requirements:save-token", token) as Promise<{
-      success: boolean
-      error?: string
-    }>,
   create: (payload: {
     systemId: string
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
     title: string
     workDir: string
     source: {
@@ -98,7 +88,7 @@ export const requirementsApi = {
       requirement?: RequirementRuntimeItem
       error?: string
     }>,
-  updateSystem: (payload: { reqId: string; systemId: string }) =>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string } }) =>
     ipcRenderer.invoke("requirements:update-system", payload) as Promise<{
       success: boolean
       requirement?: RequirementRuntimeItem

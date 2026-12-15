@@ -3,6 +3,7 @@ import type { BrowserDeviceSize, BrowserDeviceViewport } from "../../../../share
 import type { BrowserDeviceSettings } from "./BrowserDeviceToolbar"
 
 const DEVICE_PREVIEW_PADDING = 12
+const DEFAULT_DEVICE_VIEWPORT = { width: 1920, height: 1080 }
 
 export interface BrowserDevicePreviewLayout {
   displayHeight: number
@@ -23,15 +24,14 @@ export function useBrowserDevicePreview(onClose: () => void): {
   updateSettings: (settings: BrowserDeviceSettings) => void
 } {
   const deviceFrameRef = useRef<HTMLDivElement>(null)
-  const settingsRef = useRef<BrowserDeviceSettings>({ open: false, width: 0, height: 0 })
+  const settingsRef = useRef<BrowserDeviceSettings>({ open: false, ...DEFAULT_DEVICE_VIEWPORT })
   const lastDeviceFrameRef = useRef("")
   const lastDevicePreviewOpenRef = useRef(false)
   const lastViewportSizeRef = useRef<{ width: number; height: number } | null>(null)
   const scaleRef = useRef(1)
   const [settings, setSettings] = useState<BrowserDeviceSettings>({
     open: false,
-    width: 0,
-    height: 0
+    ...DEFAULT_DEVICE_VIEWPORT
   })
   const [scale, setScale] = useState(1)
 
@@ -64,7 +64,7 @@ export function useBrowserDevicePreview(onClose: () => void): {
 
   const reset = useCallback(() => {
     scaleRef.current = 1
-    settingsRef.current = { open: false, width: 0, height: 0 }
+    settingsRef.current = { open: false, ...DEFAULT_DEVICE_VIEWPORT }
     setScale(1)
     setSettings(settingsRef.current)
   }, [])

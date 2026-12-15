@@ -6,6 +6,7 @@ import {
   LockKeyhole,
   PenTool,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
   UserPlus
@@ -29,6 +30,7 @@ import {
 import { HtmlThumbnailPreview } from "@/components/ui/html-thumbnail-preview"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import { findRequirementDesignEntry } from "@/lib/requirement-design-entry"
+import { isCanvasPrototypeFile } from "./requirement-data"
 import type { RequirementRecord } from "./requirement-data"
 import { RequirementDevelopmentActions } from "./RequirementDevelopmentActions"
 import { isRequirementDevelopmentUnavailable } from "./requirement-persona"
@@ -39,6 +41,7 @@ import {
 } from "@/lib/requirement-rich-component-cache"
 import { REQUIREMENT_ACTION_HINTS, RequirementActionButton } from "./RequirementActionButton"
 import { RequirementSpaceStatusTag } from "./RequirementSpaceStatusTag"
+import { RequirementSpacePeople } from "./RequirementSpacePeople"
 
 function isPermissionDeniedError(reason: unknown): boolean {
   if ((reason as { code?: unknown })?.code === "LRDFA02") return true
@@ -130,7 +133,8 @@ export function RequirementSpaceDetailView({
   useEffect(() => {
     let cancelled = false
     const htmlFile = designBinding?.htmlFile?.trim()
-    if (!htmlFile) {
+    if (!htmlFile || !/\.html?$/i.test(htmlFile)) {
+      setPrototypeHtml("")
       setPrototypeAccessDenied(false)
       return
     }
@@ -152,6 +156,7 @@ export function RequirementSpaceDetailView({
   useEffect(() => {
     let cancelled = false
     const code = requirement.sourceName.trim()
+    setDetail(null)
     void Promise.allSettled([
       leanstarRequirementsApi.getRequirementDetail(code),
       leanstarRequirementsApi.getRequirementDocumentContent(code)
@@ -240,7 +245,7 @@ export function RequirementSpaceDetailView({
           type="button"
           variant="outline"
           size="sm"
-          className="h-7 gap-1 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
           hint={
             isUploadedHtml
               ? "仅解除所选 HTML 文件与当前需求的关联，不会删除原始文件。"
@@ -248,8 +253,8 @@ export function RequirementSpaceDetailView({
           }
           onClick={() => setDesignResetOpen(true)}
         >
-          <Trash2 className="size-3" />
-          重置原型
+          <RotateCcw className="size-3" />
+          重置
         </RequirementActionButton>
       ) : null}
       {!isUploadedHtml ? (
@@ -307,7 +312,7 @@ export function RequirementSpaceDetailView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background-elevated">
-      <header className="flex h-8 shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-5">
+      <header className="flex min-h-12 shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-5 py-1">
         <Button
           type="button"
           variant="ghost"
@@ -318,19 +323,20 @@ export function RequirementSpaceDetailView({
         >
           <ArrowLeft className="size-4" />
         </Button>
-        <div className="min-w-0 flex gap-2 items-center">
+        <div className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
+          <span className="shrink-0 rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+            需求空间3.0
+          </span>
           <h2 className="truncate text-sm font-semibold text-foreground">{title}</h2>
           {requirement.status ? <RequirementSpaceStatusTag status={requirement.status} /> : null}
-          <p className="text-[11px] text-muted-foreground">
-            需求空间3.0 · {requirement.sourceName}
-          </p>
+          <RequirementSpacePeople detail={detail} />
           {requirement.owner ? (
-            <p className="text-[11px] text-muted-foreground">
+            <span className="text-[11px] text-muted-foreground">
               需求用户：{requirement.owner.name} / {requirement.owner.id}
-            </p>
+            </span>
           ) : null}
         </div>
-        <div className="ml-auto">
+        <div className="shrink-0">
           <RequirementDevelopmentActions
             requirement={requirement}
             onStartDevelopment={onStartDevelopment}
@@ -458,7 +464,12 @@ export function RequirementSpaceDetailView({
                 <div className="ml-auto flex items-center gap-2">{prototypeActions}</div>
               ) : null}
             </div>
-            {prototypeHtml && designBinding?.htmlFile ? (
+            {isCanvasPrototypeFile(designBinding?.htmlFile) ? (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                <p>画布原型请前往设计模式预览</p>
+                {prototypeActions}
+              </div>
+            ) : prototypeHtml && designBinding?.htmlFile ? (
               <HtmlThumbnailPreview
                 html={prototypeHtml}
                 title={`原型预览 ${designBinding.htmlFile}`}
