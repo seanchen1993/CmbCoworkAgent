@@ -74,6 +74,8 @@ export function workspaceCandidateInput(filePath: string, scope: FileJobScope): 
 function inputName(input: ComposerFileInput) {
   if (input.kind === "clipboard-request") return "剪贴板图片"
   if (input.kind === "clipboard") return input.filename
+  if (input.kind === "selected" && input.filePath.startsWith("/") && window.electron?.process?.platform !== "win32")
+    return input.filePath.slice(input.filePath.lastIndexOf("/") + 1)
   return input.kind === "file" ? input.file.name : input.filePath.split(/[\\/]/).pop() || input.filePath
 }
 function forgetPaste(inputs: readonly ComposerFileInput[]) {

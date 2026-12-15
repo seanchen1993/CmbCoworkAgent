@@ -253,7 +253,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         } else if (source?.kind !== "bytes") throw new Error("无效的附件来源")
         const filename = snap?.filename ?? (source.kind === "bytes" ? source.filename : "")
         const size = snap?.size ?? (source.kind === "bytes" ? source.size : -1)
-        if (!filename || typeof filename !== "string" || filename.length > 512 || /[\\/\0]/.test(filename) ||
+        // Only a native picker grant supplies a host-verified basename with literal POSIX backslashes.
+        const nativePick = source.kind === "selected" && process.platform !== "win32"
+        if (!filename || typeof filename !== "string" || filename.length > 512 || /[/\0]/.test(filename) ||
+            (!nativePick && filename.includes("\\")) ||
             !Number.isSafeInteger(size) || size < 0 || size > MAX_ATTACHMENT_FILE_BYTES ||
             (scope.kind === "thread" && source.kind !== "workspace" &&
               !chatUploadExtensions.includes(path.extname(filename).toLowerCase()))) throw new Error("附件格式或大小无效")

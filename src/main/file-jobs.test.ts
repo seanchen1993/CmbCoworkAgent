@@ -237,6 +237,36 @@ describe("file job IPC with native selection and workspace adapters", () => {
     await call("cancel", retry)
   })
 
+  it.skipIf(process.platform === "win32")("passes POSIX picker names unchanged to the Bot adapter", async () => {
+    const names = ["报告\\.txt", "报告.txt\\"]
+    const filePaths = names.map(name => path.join(root, name))
+    await Promise.all(filePaths.map((file, i) => writeFile(file, "report" + i)))
+    select.mockResolvedValue({ canceled: false, filePaths })
+    const { files } = await call("select", scope) as { files: { filePath: string; grant: string }[] }
+    const items = files.map((file, i) => ({
+      attachmentId: "picked" + i, attempt: 1, source: { kind: "selected", ...file }
+    }))
+    const tickets = await call("reserve", scope, items, initial) as FileJobTicket[]
+    expect(tickets).toHaveLength(names.length)
+    for (const [i, ticket] of tickets.entries()) {
+      await call("activate", ticket)
+      await expect(call("run", ticket)).resolves.toMatchObject({
+        filename: names[i], content: "report" + i
+      })
+      await call("accept", ticket)
+    }
+  })
+
+  it.each(["报告\\.txt", "报告.txt\\", "../file.txt", "file\0.txt"])(
+    "rejects an untrusted byte name %j before running the adapter",
+    async filename => {
+      const source = { kind: "bytes", filename, size: 1 }
+      const item = { attachmentId: "bytes", attempt: 1, source }
+      await expect(call("reserve", scope, [item], initial)).rejects.toThrow("附件格式或大小无效")
+      expect(run).not.toHaveBeenCalled()
+    }
+  )
+
   it("pins the selected file, binds its grant to one draft, and consumes it once", async () => {
     const filePath = path.join(root, "picked.txt")
     await writeFile(filePath, "old")

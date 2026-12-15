@@ -306,6 +306,18 @@ describe("ordered composer file jobs", () => {
     expect(files()[0].filename).toBe("replacement.txt")
   })
 
+  it.each(["报告\\.txt", "报告.txt\\"])("restores only the POSIX picker basename %s", async filename => {
+    const { jobs, api } = fixture()
+    api.reserveJobs.mockRejectedValueOnce(new Error("cancelled"))
+    await jobs.add([{ kind: "selected", filePath: "/private/" + filename, grant: "secret" }])
+    expect(jobs.snapshot()[0].filename).toBe(filename)
+    jobs.dispose()
+    const restored = new ComposerFileJobs("current")
+    expect(restored.snapshot()[0].filename).toBe(filename)
+    expect(localStorage.getItem("attachment-jobs:v1:current")).not.toMatch(/private|secret/)
+    restored.dispose()
+  })
+
   it("releases late tickets after owner change and restores only a reselectable label", async () => {
     const { jobs, api } = fixture()
     const wait = deferred<FileJobTicket[]>()
