@@ -4761,9 +4761,12 @@ export function createRetryingFetch(
         observed = true
         observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
 
-        // The SDK owns successful streams after headers. For a 485 we still
-        // own the body while checking the gateway error, so keep it abortable.
-        if (res.status !== 485) cleanup()
+        // Keep the timer active while a buffered success body is consumed.
+        // The SDK owns streaming successes after headers; a 485 remains
+        // abortable while its gateway error body is inspected.
+        const bufferedSuccess = deadlineAt !== undefined && res.status < 400 && Boolean(res.body) &&
+          !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")
+        if (res.status !== 485 && !bufferedSuccess) cleanup()
         if (retryTimeExpired()) {
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
@@ -4784,8 +4787,7 @@ export function createRetryingFetch(
           let response = res
           // Streaming successes go straight to the SDK. A buffered completion
           // only succeeds once all its bytes arrive within the retry budget.
-          if (deadlineAt !== undefined && res.body &&
-              !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")) {
+          if (bufferedSuccess && res.body) {
             const body = res.body.pipeThrough(new TransformStream(), { signal: attemptCtrl.signal })
             const bytes = await new Response(body).arrayBuffer()
             if (retryTimeExpired()) return retryTimeoutResponse()
