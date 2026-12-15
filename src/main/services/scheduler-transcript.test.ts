@@ -68,8 +68,7 @@ vi.mock("../pet", () => ({ showPetCompletedTaskNotice: vi.fn() }))
 vi.mock("../app-attention-events", () => ({ emitAppAttention: vi.fn() }))
 vi.mock("./im/inbox-scheduler", () => ({ executeImInboxScheduledTask: vi.fn() }))
 vi.mock("./trusted-tool-file-preview", () => ({
-  clearTrustedToolFilePreviewSourcesForThread: vi.fn(),
-  collectTrustedToolFilePreviewScopeKeysForThread: () => []
+  clearTrustedToolFilePreviewSourcesForThread: vi.fn()
 }))
 
 import * as db from "../db"

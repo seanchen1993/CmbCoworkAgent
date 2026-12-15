@@ -4,12 +4,14 @@ import { join } from "path"
 import { promisify } from "util"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { withoutGitRepositoryOverrides } from "./git-environment"
+import { resolvePrivateGitExecutable } from "./git-push-executable"
 import type { KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
 import { knowledgeDirectory } from "./knowledge-base-state"
 
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 120_000
-const HTTPS_TIMEOUT_MS = 20_000
+const HTTPS_REMOTE_CHECK_TIMEOUT_MS = 20_000
+const HTTPS_CLONE_TIMEOUT_MS = 240_000
 const BRANCH_VALIDATION_TIMEOUT_MS = 10_000
 
 export interface KnowledgeRepositorySource {
@@ -70,22 +72,47 @@ function normalizeSource(
   return { idKey, role: source.role, url, ref, ...(sshUrl ? { sshUrl } : {}) }
 }
 
+async function attachKnowledgeGit(
+  error: Error,
+  info: {
+    operation: string
+    cwd: string
+    startedAt: number
+    timeoutMs: number
+    code?: string | number | null
+    killed?: boolean
+    signal?: string
+  }
+): Promise<void> {
+  const elapsedMs = Math.round(performance.now() - info.startedAt)
+  const gitPathFromPath = await resolvePrivateGitExecutable(info.cwd).catch(() => null)
+  Object.assign(error, {
+    knowledgeGit: {
+      operation: info.operation,
+      gitPathFromPath,
+      elapsedMs,
+      timeoutMs: info.timeoutMs,
+      code: info.code,
+      killed: info.killed,
+      signal: info.signal
+    }
+  })
+}
+
 async function git(
   args: string[],
   cwd: string,
   signal?: AbortSignal,
-  timeout = GIT_TIMEOUT_MS
+  timeout = GIT_TIMEOUT_MS,
+  options?: { useExecTimeout?: boolean; onSettled?: () => void }
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "git",
-    [
-      "-c",
-      `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
-      "-c",
-      "core.askPass=",
-      ...args
-    ],
-    {
+  const windows = process.platform === "win32"
+  const gitConfig = ["-c", `core.hooksPath=${windows ? "NUL" : "/dev/null"}`, "-c", "core.askPass="]
+  if (windows) gitConfig.push("-c", "core.longpaths=true")
+
+  const startedAt = performance.now()
+  try {
+    const { stdout } = await execFileAsync("git", [...gitConfig, ...args], {
       cwd,
       env: {
         ...withoutGitRepositoryOverrides(process.env),
@@ -95,17 +122,46 @@ async function git(
         SSH_ASKPASS: "",
         SSH_ASKPASS_REQUIRE: "never"
       },
-      timeout,
+      ...(options?.useExecTimeout === false ? {} : { timeout }),
       maxBuffer: 1024 * 1024,
       windowsHide: true,
       signal
+    })
+    options?.onSettled?.()
+    return stdout.trim()
+  } catch (error) {
+    const aborted = isAborted(error, signal)
+    options?.onSettled?.()
+    if (error instanceof Error && !aborted) {
+      const failure = error as NodeJS.ErrnoException & {
+        code?: string | number | null
+        killed?: boolean
+        signal?: string
+      }
+      await attachKnowledgeGit(error, {
+        operation: args[0],
+        cwd,
+        startedAt,
+        timeoutMs: timeout,
+        code: failure.code,
+        killed: failure.killed,
+        signal: failure.signal
+      })
     }
+    throw error
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    Boolean(error) &&
+    typeof error === "object" &&
+    (error as { name?: unknown }).name === "AbortError"
   )
-  return stdout.trim()
 }
 
 function isAborted(error: unknown, signal?: AbortSignal): boolean {
-  return signal?.aborted === true || (error as Error).name === "AbortError"
+  return signal?.aborted === true || isAbortError(error)
 }
 
 async function withPreferredRemote<T>(
@@ -116,7 +172,8 @@ async function withPreferredRemote<T>(
   prepareFallback?: () => Promise<void>
 ): Promise<T> {
   const https = source.url.toLowerCase().startsWith("https://")
-  const primaryTimeout = https ? HTTPS_TIMEOUT_MS : GIT_TIMEOUT_MS
+  const httpsTimeout = operation === "克隆" ? HTTPS_CLONE_TIMEOUT_MS : HTTPS_REMOTE_CHECK_TIMEOUT_MS
+  const primaryTimeout = https ? httpsTimeout : GIT_TIMEOUT_MS
   if (!source.sshUrl || source.sshUrl === source.url) return run(source.url, primaryTimeout)
 
   try {
@@ -148,17 +205,33 @@ export async function validateKnowledgeRepositorySource(
   signal?: AbortSignal
 ): Promise<KnowledgeRepositorySource & { ref: string }> {
   const normalized = normalizeSource(source)
+  const cwd = process.cwd()
+  const startedAt = performance.now()
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), BRANCH_VALIDATION_TIMEOUT_MS)
   try {
     await git(
       ["check-ref-format", "--branch", normalized.ref],
-      process.cwd(),
-      signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+      cwd,
+      signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      BRANCH_VALIDATION_TIMEOUT_MS,
+      { useExecTimeout: false, onSettled: () => clearTimeout(timeout) }
     )
     return normalized
   } catch (error) {
-    if (controller.signal.aborted) throw new Error("Git 分支配置检查超时（10 秒）")
+    if (controller.signal.aborted && isAbortError(error)) {
+      const timeoutError = Object.assign(new Error("Git 分支配置检查超时（10 秒）"), {
+        name: "TimeoutError"
+      })
+      await attachKnowledgeGit(timeoutError, {
+        operation: "check-ref-format",
+        cwd,
+        startedAt,
+        timeoutMs: BRANCH_VALIDATION_TIMEOUT_MS,
+        killed: true
+      })
+      throw timeoutError
+    }
     throw error
   } finally {
     clearTimeout(timeout)

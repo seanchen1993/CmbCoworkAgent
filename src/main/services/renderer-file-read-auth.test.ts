@@ -367,6 +367,57 @@ describe("renderer-file-read-auth", () => {
     rmSync(backup, { recursive: true, force: true })
   })
 
+  it("authorizes a selected knowledge folder without exposing adjacent directories", async () => {
+    const dataRoot = process.env.CMB_COWORK_AGENT_HOME!
+    const knowledgeRoot = path.join(dataRoot, "knowledge")
+    const repository = path.join(knowledgeRoot, "shared", "read")
+    const selected = path.join(repository, "guides")
+    const privateFolder = path.join(dataRoot, "knowledge-private", "guides")
+    mkdirSync(selected, { recursive: true })
+    mkdirSync(privateFolder, { recursive: true })
+    const filePath = path.join(selected, "guide.md")
+    const siblingFile = path.join(repository, "notes.md")
+    const protectedFile = path.join(selected, ".env")
+    writeFileSync(filePath, "guide", "utf8")
+    writeFileSync(siblingFile, "outside the selected folder", "utf8")
+    writeFileSync(protectedFile, "protected", "utf8")
+    const escaped = path.join(repository, "escaped")
+    symlinkSync(path.dirname(privateFolder), escaped, "junction")
+
+    for (const directory of [
+      dataRoot,
+      knowledgeRoot,
+      privateFolder,
+      path.join(escaped, "guides")
+    ]) {
+      await expect(recordDurableRendererApprovedDirectory(directory)).resolves.toMatchObject({
+        ok: false
+      })
+    }
+    await expect(recordDurableRendererApprovedDirectory(selected)).resolves.toEqual({
+      ok: true,
+      path: realpathSync(selected)
+    })
+
+    const grants = await getDurableRendererFileGrants()
+    const readOptions = {
+      senderId: nextSenderId++,
+      maxBytes: 1024,
+      authorizedRoots: [],
+      durableDirectoryGrants: grants.directories
+    }
+    const result = await readAuthorizedRendererFile({ ...readOptions, filePath })
+    expect(result.buffer.toString("utf8")).toBe("guide")
+    for (const blockedFile of [siblingFile, protectedFile]) {
+      await expect(
+        readAuthorizedRendererFile({ ...readOptions, filePath: blockedFile })
+      ).rejects.toThrow(/Access denied/)
+    }
+    await expect(recordDurableRendererApprovedDirectory(repository)).resolves.toMatchObject({
+      ok: true
+    })
+  })
+
   it("blocks protected roots, macOS aliases, hardlink grant-store aliases, and never clobbers invalid stores", async () => {
     const grantDir = makeRoot("cmb-grant-store-")
     const grantStorePath = path.join(grantDir, "renderer-file-grants.v2.json")

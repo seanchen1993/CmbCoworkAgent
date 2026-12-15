@@ -85,6 +85,28 @@ export function findProtectedMarketRoot(filePath: string): string | null {
   }
 }
 
+export function* marketContentAncestors(paths: readonly string[], visited = new Set<string>()) {
+  for (const start of paths) {
+    let current = start
+    while (!visited.has(current)) {
+      visited.add(current)
+      yield current
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+  }
+}
+
+function missingMarketPath(error: NodeJS.ErrnoException): null {
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null
+  throw error
+}
+
+export function hasMarketContentMarker(directory: string) {
+  return access(join(directory, MARKET_CONTENT_MARKER)).then(() => true, missingMarketPath)
+}
+
 /** File history checks both spellings without blocking the main process or revisiting common ancestors. */
 export async function findProtectedMarketRootAsync(
   filePath: string,
@@ -93,21 +115,10 @@ export async function findProtectedMarketRootAsync(
   read: <T>(lookup: () => Promise<T>) => Promise<T> = lookup => lookup()
 ): Promise<string | null> {
   const visited = new Set<string>()
-  function missing(error: NodeJS.ErrnoException): null {
-    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null
-    throw error
-  }
   async function findFrom(start: string): Promise<string | null> {
-    let current = start
-    while (!visited.has(current)) {
+    for (const current of marketContentAncestors([start], visited)) {
       signal?.throwIfAborted()
-      visited.add(current)
-      if (await read(() => access(join(current, MARKET_CONTENT_MARKER)).then(() => true, missing))) {
-        return current
-      }
-      const parent = dirname(current)
-      if (parent === current) break
-      current = parent
+      if (await read(() => hasMarketContentMarker(current))) return current
     }
     return null
   }
@@ -119,7 +130,7 @@ export async function findProtectedMarketRootAsync(
   let existing = lexicalPath
   for (;;) {
     signal?.throwIfAborted()
-    const physical = await read(() => realpath(existing).catch(missing))
+    const physical = await read(() => realpath(existing).catch(missingMarketPath))
     if (physical) return findFrom(physical)
     const parent = dirname(existing)
     if (parent === existing) return null

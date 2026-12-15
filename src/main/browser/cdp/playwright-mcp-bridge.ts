@@ -22,7 +22,7 @@ interface PlaywrightBrowserTargetService {
     restoreDefaultPanelWidth?: boolean,
     deviceViewport?: BrowserDeviceSize
   ): void
-  requestPanelClose?(): void
+  requestPanelClose?(threadId?: string): void
 }
 
 const BROWSER_TARGET_READY_TIMEOUT_MS = 5_000
@@ -125,6 +125,7 @@ function shouldAutoSelectPlaywrightInAppBrowserTab(
 }
 
 export async function preparePlaywrightInAppBrowser(options: {
+  toolName?: string
   workspacePath: string
   threadId?: string
   signal?: AbortSignal
@@ -140,14 +141,18 @@ export async function preparePlaywrightInAppBrowser(options: {
     throw new Error("Browser CDP endpoint is not configured")
   }
 
-  // The frontend can defer showing the panel when another conversation has focus.
-  service.requestPanel(options.threadId)
+  const targetOptions: BrowserAttachOptions = { visible: false }
+  // Closing uses the current target and leaves its workspace and panel owner intact.
+  if (options.toolName !== "browser_close") {
+    targetOptions.workspacePath = options.workspacePath
+    service.requestPanel(options.threadId)
+  }
 
   let timeout: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
   try {
     await Promise.race([
-      service.prepareTarget({ workspacePath: options.workspacePath, visible: false }),
+      service.prepareTarget(targetOptions),
       new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
           reject(new Error("内置浏览器未及时就绪，请稍后重试。"))
@@ -199,6 +204,7 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
   const signal = inAppBrowser ? options.signal : undefined
   if (options.prepareBeforeInvoke !== false && inAppBrowser) {
     await preparePlaywrightInAppBrowser({
+      toolName: options.tool.toolName,
       workspacePath: options.workspacePath,
       threadId: options.threadId,
       signal,
@@ -251,7 +257,7 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
     if (!result.isError && !result.fallbackCapabilityId) {
       const service =
         options.browserService === undefined ? getGlobalBrowserService() : options.browserService
-      service?.requestPanelClose?.()
+      service?.requestPanelClose?.(options.threadId)
     }
   } else {
     requestPlaywrightInAppBrowserPanelAfterInvoke({
@@ -264,6 +270,7 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
   return result
 }
 
+/** Report whether the target was prepared even when no tab could be selected. */
 export async function autoSelectPlaywrightInAppBrowserTab(options: {
   tool: McpCapabilityTool
   tabsTool: McpCapabilityTool | null
@@ -272,27 +279,34 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
   threadId?: string
   signal?: AbortSignal
   browserService?: PlaywrightBrowserTargetService | null
-}): Promise<void> {
-  if (!shouldPreparePlaywrightInAppBrowser(options.tool)) return
+}): Promise<boolean> {
+  if (!shouldAutoSelectPlaywrightInAppBrowserTab(options.tool)) return false
 
   const { capabilityService, signal, tabsTool } = options
   signal?.throwIfAborted()
   const browserService =
     options.browserService === undefined ? getGlobalBrowserService() : options.browserService
-  if (!browserService) throw new Error("In-app browser service is unavailable")
+  if (!browserService) {
+    console.warn(
+      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select because Browser service is unavailable.`
+    )
+    return false
+  }
+  if (!tabsTool) {
+    console.warn(
+      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select for ${options.tool.toolId} because browser_tabs is unavailable.`
+    )
+    return false
+  }
+
   await preparePlaywrightInAppBrowser({
+    toolName: options.tool.toolName,
     workspacePath: options.workspacePath,
     threadId: options.threadId,
     signal,
     service: browserService
   })
-  if (options.tool.toolName === "browser_tabs" || options.tool.toolName === "browser_resize") return
-  if (!tabsTool) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select for ${options.tool.toolId} because browser_tabs is unavailable.`
-    )
-    return
-  }
+  if (options.tool.toolName === "browser_tabs" || options.tool.toolName === "browser_resize") return true
 
   signal?.throwIfAborted()
   const state = browserService.getState()
@@ -306,7 +320,7 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
     console.warn(
       `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Failed to list Playwright tabs for ${BROWSER_SESSION_ID}; result=${listResult.text || "(empty)"}.`
     )
-    return
+    return true
   }
 
   const tabs = parsePlaywrightTabs(listResult)
@@ -317,11 +331,11 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
     console.warn(
       `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} No matching Playwright tab found for ${BROWSER_SESSION_ID}; BrowserView url=${formatUrlForLog(state.url)} title=${state.title || "(empty)"}.`
     )
-    return
+    return true
   }
 
   if (currentTab?.index === matchingTab.index) {
-    return
+    return true
   }
 
   const selectResult = await invokeTabs({
@@ -333,6 +347,7 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
     console.warn(
       `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Failed to select Playwright tab ${matchingTab.index} for ${BROWSER_SESSION_ID}; result=${selectResult.text || "(empty)"}.`
     )
-    return
   }
+
+  return true
 }

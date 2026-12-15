@@ -18,6 +18,7 @@ import {
   captureTaskCommitPreviewTree,
   executeTaskBoundGitCommit,
   recoverTaskBoundCommitIndex,
+  selectCommitPathspecTransport,
   supportsTaskGitOperation,
   type TaskCommitCandidate
 } from "./task-bound-git-commit"
@@ -36,6 +37,14 @@ it.each([
   expect(supportsTaskGitOperation(output, "update-ref")).toBe(refs)
   expect(supportsTaskGitOperation(output, "hook")).toBe(hooks)
 })
+it.each(["linux", "darwin", "win32"] as const)("selects the long commit path transport on %s", (platform) => {
+  for (const version of ["2.21.0", "2.24.4"]) {
+    expect(selectCommitPathspecTransport("git version " + version, platform))
+      .toBe(platform === "win32" ? "bundled-file" : "native-argv")
+  }
+  expect(selectCommitPathspecTransport("git version 2.25.0", platform)).toBe("native-file")
+})
+
 let root: string
 let beforeCommit: string
 const file = (name: string): string => path.join(root, name)

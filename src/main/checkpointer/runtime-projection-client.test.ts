@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, renameSync, rmSync } from "node:fs"
+import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync, utimesSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { tmpdir } from "node:os"
@@ -35,6 +35,7 @@ import { selectStreamTranscriptValueSnapshots } from "../ipc/stream-transcript-v
 import { projectChatSearchPlan } from "../../shared/chat-search-index"
 import { createThreadSearchMessagePlan } from "../../shared/thread-search-projection"
 import { normalizeMessageContent } from "../../shared/thread-message-content"
+import { FORK_DURABLE_TAIL_KEY } from "../../shared/checkpoint-forkability"
 import {
   CHECKPOINT_RUNTIME_PROJECTION_CANCELLED,
   CHECKPOINT_RUNTIME_PROJECTION_FOREGROUND_REQUIRED,
@@ -257,6 +258,233 @@ function rejectLargeDeserialization(
 }
 
 describe("checkpoint runtime projection worker", () => {
+  it("restores only the latest settled root interruption for an exact user turn", async () => {
+    const threadId = "compact-stop"
+    const directory = mkdtempSync(join(tmpdir(), "cmb-compact-stop-markers-"))
+    temporaryDirectories.push(directory)
+    const databasePath = join(directory, "thread.sqlite")
+    const database = new DatabaseSync(databasePath)
+    database.exec(`
+      CREATE TABLE checkpoints (
+        thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, fork_boundary_marker INTEGER,
+        type TEXT, metadata BLOB
+      );
+      CREATE INDEX idx_checkpoints_fork_scan
+        ON checkpoints (thread_id, checkpoint_ns, fork_boundary_marker, checkpoint_id);
+    `)
+    const insert = database.prepare("INSERT INTO checkpoints VALUES (?, ?, ?, ?, 'json', ?)")
+    const marker = (
+      checkpointId: string,
+      turnId: string,
+      outcome: "interrupted" | "completed",
+      turnUserMessageId?: string,
+      lastVisibleMessageId?: string
+    ) => {
+      insert.run(threadId, "", checkpointId, 1, Buffer.from(JSON.stringify({
+        cmb_fork_boundary: {
+          kind: "turn_complete", turnId, outcome, turnUserMessageId, lastVisibleMessageId,
+          source: outcome === "interrupted" ? "agent_run_interrupted" : "agent_run_complete"
+        }
+      })))
+    }
+    marker("01", "first", "interrupted")
+    marker("02", "retry", "interrupted")
+    marker("03", "retry", "completed")
+    marker("04", "second", "completed")
+    marker("05", "second", "interrupted")
+    marker("06", "resume:compact-stop:7", "interrupted", "resolved")
+    marker("07", "resume:compact-stop:8", "interrupted")
+    marker("08", "unrelated", "completed")
+    insert.run(threadId, "", "09", 1, "corrupt")
+    insert.run(threadId, "worker", "10", 1, JSON.stringify({
+      cmb_fork_boundary: { kind: "turn_complete", turnId: "worker", outcome: "interrupted" }
+    }))
+    insert.run(threadId, "", "11", 0, JSON.stringify({
+      cmb_fork_boundary: { kind: "turn_complete", turnId: "live", outcome: "interrupted" }
+    }))
+    marker("12", "guided", "interrupted", "guided", "guide-tool-result")
+    marker("13", "later-user", "interrupted", "later-user", "unrelated-answer")
+    marker("14", "past-reply", "interrupted", "past-reply", "original-reply")
+    marker("15", "twice-guided", "interrupted", "twice-guided", "first-guided-reply")
+    database.close()
+
+    const messageDatabasePath = join(directory, "messages.sqlite")
+    const messages = new DatabaseSync(messageDatabasePath)
+    messages.exec(`
+      CREATE TABLE turn_file_guidance (
+        thread TEXT, turn TEXT, last_guide TEXT, PRIMARY KEY (thread, turn)
+      ) WITHOUT ROWID;
+      CREATE TABLE thread_messages (
+        thread_id TEXT, message_id TEXT, role TEXT, ordinal INTEGER, PRIMARY KEY (thread_id, message_id)
+      );
+      CREATE INDEX idx_thread_messages_role_order ON thread_messages (thread_id, role, ordinal);
+    `)
+    const addMessage = messages.prepare("INSERT INTO thread_messages VALUES (?, ?, ?, ?)")
+    const addGuide = messages.prepare("INSERT INTO turn_file_guidance VALUES (?, ?, ?)")
+    addMessage.run(threadId, "guided", "user", 0)
+    addMessage.run(threadId, "guide", "user", 2)
+    addMessage.run(threadId, "guide-tool-result", "tool", 3)
+    addGuide.run(threadId, "guided", "guide")
+    addMessage.run(threadId, "later-user", "user", 4)
+    addMessage.run(threadId, "later-guide", "user", 6)
+    addMessage.run(threadId, "unrelated-followup", "user", 8)
+    addMessage.run(threadId, "unrelated-answer", "assistant", 10)
+    addGuide.run(threadId, "later-user", "later-guide")
+    addMessage.run(threadId, "past-reply", "user", 12)
+    addMessage.run(threadId, "original-reply", "assistant", 13)
+    addMessage.run(threadId, "next-guide", "user", 14)
+    addGuide.run(threadId, "past-reply", "next-guide")
+    addMessage.run(threadId, "twice-guided", "user", 15)
+    addMessage.run(threadId, "first-guide", "user", 16)
+    addMessage.run(threadId, "first-guided-reply", "assistant", 17)
+    addMessage.run(threadId, "unanswered-guide", "user", 18)
+    addGuide.run(threadId, "twice-guided", "unanswered-guide")
+    messages.close()
+
+    const client = createClient()
+    expect(await client.readInterruptedTurnUserIds(databasePath, threadId, messageDatabasePath)).toEqual([
+      "first-guide", "past-reply", "later-user", "guide", "resolved", "second", "first"
+    ])
+    expect(await client.readInterruptedTurnUserIds(databasePath, threadId)).toContain("guided")
+    expect(await client.readInterruptedTurnUserIds(databasePath, "other-thread")).toEqual([])
+  })
+
+  it("restores a saved stop when its durable reply references exceed 64 KiB", async () => {
+    const threadId = "compact-stop-large-durable-tail"
+    const userId = "stopped-user"
+    const directory = mkdtempSync(join(tmpdir(), "cmb-compact-stop-durable-tail-"))
+    temporaryDirectories.push(directory)
+    const databasePath = join(directory, "thread.sqlite")
+    const saver = new SqlJsSaver(databasePath)
+    const durableTail = Array.from({ length: 800 }, (_, index) => ({
+      id: `982efb60-1246-4400-9510-${index.toString(16).padStart(12, "0")}`,
+      key: index.toString(16).padStart(32, "0")
+    }))
+    const checkpointId = "01"
+    try {
+      const savedConfig = await saver.put(config(threadId), {
+        v: 1,
+        id: checkpointId,
+        ts: new Date().toISOString(),
+        channel_values: { messages: [new HumanMessage({ id: userId, content: "Continue" })] },
+        channel_versions: { messages: 1 },
+        versions_seen: {}
+      }, { source: "loop", step: 1, parents: {} })
+      await saver.updateCheckpointMetadata(savedConfig, (current) => ({
+        ...current,
+        [FORK_DURABLE_TAIL_KEY]: durableTail,
+        cmb_fork_boundary: {
+          version: 1,
+          kind: "turn_complete",
+          boundaryId: `turn_interrupted:${threadId}:${checkpointId}`,
+          turnId: userId,
+          turnUserMessageId: userId,
+          checkpointId,
+          checkpointNs: "",
+          completedAt: new Date().toISOString(),
+          source: "agent_run_interrupted",
+          outcome: "interrupted",
+          lastVisibleMessageId: durableTail.at(-1)?.id
+        }
+      }))
+    } finally {
+      await saver.close()
+    }
+
+    const database = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const row = database.prepare(`SELECT type, typeof(metadata) AS storage, length(metadata) AS bytes,
+        fork_boundary_marker FROM checkpoints WHERE thread_id = ?`).get(threadId)
+      expect(row).toMatchObject({ type: "json", storage: "blob", fork_boundary_marker: 1 })
+      expect(row?.bytes).toBeGreaterThan(64 * 1024)
+    } finally {
+      database.close()
+    }
+
+    await expect(createClient().readInterruptedTurnUserIds(databasePath, threadId)).resolves.toEqual([userId])
+  })
+
+  it("bounds recovery probes without limiting indexed stop reads on a healthy live file", async () => {
+    const threadId = "compact-stop-large-live"
+    const directory = mkdtempSync(join(tmpdir(), "cmb-compact-stop-recovery-"))
+    temporaryDirectories.push(directory)
+    const databasePath = join(directory, "thread.sqlite")
+    const database = new DatabaseSync(databasePath)
+    database.exec(`
+      CREATE TABLE checkpoints (
+        thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, fork_boundary_marker INTEGER,
+        type TEXT, metadata BLOB
+      );
+      CREATE INDEX idx_checkpoints_fork_scan
+        ON checkpoints (thread_id, checkpoint_ns, fork_boundary_marker, checkpoint_id);
+      CREATE TABLE transcript (body BLOB);
+      INSERT INTO transcript VALUES (zeroblob(9 * 1024 * 1024));
+    `)
+    database.prepare("INSERT INTO checkpoints VALUES (?, '', '01', 1, 'json', ?)").run(
+      threadId,
+      JSON.stringify({ cmb_fork_boundary: {
+        kind: "turn_complete", turnId: "stopped-user", outcome: "interrupted"
+      } })
+    )
+    database.close()
+    const oldBackup = databasePath + ".bak"
+    copyFileSync(databasePath, oldBackup)
+    utimesSync(oldBackup, 10, 10)
+
+    const client = createClient()
+    await expect(client.readInterruptedTurnUserIds(databasePath, threadId)).resolves.toEqual(["stopped-user"])
+
+    const newerTemp = databasePath + ".tmp"
+    copyFileSync(databasePath, newerTemp)
+    utimesSync(databasePath, 20, 20)
+    utimesSync(newerTemp, 30, 30)
+    await expect(client.readInterruptedTurnUserIds(databasePath, threadId))
+      .rejects.toThrow("Checkpoint recovery source exceeds background search budget")
+  })
+
+  it("defers an optional stop read when the live checkpoint is locked and a backup is older", async () => {
+    const threadId = "compact-stop-locked"
+    const directory = mkdtempSync(join(tmpdir(), "cmb-compact-stop-locked-"))
+    temporaryDirectories.push(directory)
+    const databasePath = join(directory, "thread.sqlite")
+    const database = new DatabaseSync(databasePath)
+    const client = createClient()
+    try {
+      database.exec(`
+        PRAGMA journal_mode = DELETE;
+        CREATE TABLE checkpoints (
+          thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, fork_boundary_marker INTEGER,
+          type TEXT, metadata BLOB
+        );
+        CREATE INDEX idx_checkpoints_fork_scan
+          ON checkpoints (thread_id, checkpoint_ns, fork_boundary_marker, checkpoint_id);
+      `)
+      const insert = database.prepare("INSERT INTO checkpoints VALUES (?, '', ?, 1, 'json', ?)")
+      const recordStop = (id: string, checkpointId: string) => insert.run(
+        threadId,
+        checkpointId,
+        JSON.stringify({ cmb_fork_boundary: { kind: "turn_complete", turnId: id, outcome: "interrupted" } })
+      )
+      recordStop("older-stop", "01")
+      const backup = databasePath + ".bak"
+      copyFileSync(databasePath, backup)
+      recordStop("latest-stop", "02")
+
+      database.exec("BEGIN EXCLUSIVE")
+      try {
+        await expect(client.readInterruptedTurnUserIds(databasePath, threadId)).rejects.toThrow("database is locked")
+      } finally {
+        database.exec("ROLLBACK")
+      }
+      await expect(client.readInterruptedTurnUserIds(databasePath, threadId))
+        .resolves.toEqual(["latest-stop", "older-stop"])
+    } finally {
+      database.close()
+    }
+    renameSync(databasePath, databasePath + ".retired")
+    await expect(client.readInterruptedTurnUserIds(databasePath, threadId)).resolves.toEqual(["older-stop"])
+  })
+
   it("returns an authoritative empty result when the checkpoint database is absent", async () => {
     const directory = mkdtempSync(join(tmpdir(), "cmb-runtime-projection-absent-"))
     temporaryDirectories.push(directory)

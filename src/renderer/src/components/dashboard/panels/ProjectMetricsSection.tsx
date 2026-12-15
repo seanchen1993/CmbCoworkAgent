@@ -8,7 +8,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  Info,
   Loader2,
   Search
 } from "lucide-react"
@@ -30,8 +29,14 @@ import {
 } from "../efficiency-filter-styles"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { MetricHint } from "./MetricHint"
 import { ProjectMetricOverview } from "./ProjectMetricOverview"
-import { PROJECT_CALENDAR_NOTE } from "../../../../../shared/project-metric-calendar"
+import { ProjectDateMetric } from "./ProjectDateMetric"
+import {
+  formatProjectWorkingDays as formatDays,
+  isFutureProjectRange,
+  PROJECT_CALENDAR_NOTE
+} from "../../../../../shared/project-metric-calendar"
 import {
   PROJECT_METRIC_BY_KEY,
   PROJECT_METRIC_INDICATORS
@@ -93,42 +98,6 @@ function formatCompact(value: number | null): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`
   return String(Math.round(value))
-}
-
-function formatDays(value: number | null): string {
-  const metric = formatMetric(value)
-  return metric === "—" ? metric : `${metric} 工作日`
-}
-
-function formatSourceDateTime(value: string | null): string {
-  return value ? value.replace("T", " ").replace(/\.\d+$/, "") : "—"
-}
-
-function MetricHint({
-  label,
-  children
-}: {
-  label: string
-  children: React.ReactNode
-}): React.JSX.Element {
-  return (
-    <TooltipProvider delayDuration={150}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            className="shrink-0 text-muted-foreground hover:text-foreground"
-            aria-label={`查看${label}口径`}
-          >
-            <Info className="size-3.5" />
-          </button>
-        </TooltipTrigger>
-        <TooltipContent className="max-w-[360px] text-xs leading-relaxed">
-          {children}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
 }
 
 function summaryGroup(
@@ -662,43 +631,6 @@ function SortableProjectMetricTh({
   )
 }
 
-function ProjectDateMetric({
-  value,
-  label,
-  dates
-}: {
-  value: number | null
-  label: string
-  dates: Array<{ label: string; value: string | null }>
-}): React.JSX.Element {
-  return (
-    <TooltipProvider delayDuration={150}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            aria-label={`查看${label}时间明细`}
-            className="cursor-help border-b border-dashed border-muted-foreground/40 tabular-nums hover:border-foreground/60 hover:text-foreground"
-          >
-            {formatDays(value)}
-          </button>
-        </TooltipTrigger>
-        <TooltipContent className="min-w-64 text-xs">
-          <div className="mb-1.5 font-medium text-foreground">{label}</div>
-          <dl className="space-y-1">
-            {dates.map((item) => (
-              <div key={item.label} className="flex items-center justify-between gap-5">
-                <dt className="text-muted-foreground">{item.label}</dt>
-                <dd className="font-mono tabular-nums">{formatSourceDateTime(item.value)}</dd>
-              </div>
-            ))}
-          </dl>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
-}
-
 function ProjectFeatureCell({
   features
 }: {
@@ -875,6 +807,7 @@ export function ProjectMetricsSection({
   refreshKey: number
   dateBasis: NonNullable<ProjectMetricFilters["dateBasis"]>
 }): React.JSX.Element {
+  const emptyRange = isFutureProjectRange(range)
   const [percentile, setPercentile] = useState<ProjectMetricPercentile | null>(null)
   const [indicatorExporting, setIndicatorExporting] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -989,6 +922,7 @@ export function ProjectMetricsSection({
   )
 
   useEffect(() => {
+    if (emptyRange) return
     const requestId = ++summaryRequestId.current
     async function loadSummary(): Promise<void> {
       setSummaryLoading(true)
@@ -1009,9 +943,10 @@ export function ProjectMetricsSection({
     return () => {
       summaryRequestId.current = requestId + 1
     }
-  }, [filters, refreshKey, retry])
+  }, [emptyRange, filters, refreshKey, retry])
 
   useEffect(() => {
+    if (emptyRange) return
     const requestId = ++projectsRequestId.current
     async function loadProjects(): Promise<void> {
       setProjectsLoading(true)
@@ -1037,7 +972,7 @@ export function ProjectMetricsSection({
     return () => {
       projectsRequestId.current = requestId + 1
     }
-  }, [filters, listOptions, refreshKey, retry])
+  }, [emptyRange, filters, listOptions, refreshKey, retry])
 
   const totalPages = Math.max(1, Math.ceil((projects?.total ?? 0) / pageSize))
   const clearSample = (): void => {
@@ -1108,6 +1043,17 @@ export function ProjectMetricsSection({
     }
     setSortBy("deliveryDays")
     setSortOrder("desc")
+  }
+
+  if (emptyRange) {
+    return (
+      <section className="rounded-lg border border-border bg-card p-4">
+        <h2 className="text-sm font-semibold text-foreground">研发智能化应用广度与先进性</h2>
+        <p role="status" className="py-8 text-center text-xs text-muted-foreground">
+          当前范围内暂无项目数据
+        </p>
+      </section>
+    )
   }
 
   return (

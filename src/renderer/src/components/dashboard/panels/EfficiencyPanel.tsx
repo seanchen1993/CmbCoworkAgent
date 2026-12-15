@@ -37,8 +37,11 @@ import type {
 import { ProjectMetricsSection } from "./ProjectMetricsSection"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PersonalEfficiencySection } from "./PersonalEfficiencySection"
+import { FeatureDeliverySection } from "./FeatureDeliverySection"
 import { ProjectMetricDateBasisSelect } from "./ProjectMetricDateBasisSelect"
 import type { ProjectMetricFilters } from "../../../../../shared/project-metrics"
+
+export type EfficiencyView = "organization" | "feature" | "personal"
 
 // ─────────────────────────────────────────────────────────
 // 目标线
@@ -835,6 +838,8 @@ function ComputeSection({
 // ─────────────────────────────────────────────────────────
 
 export function EfficiencyPanel({
+  view,
+  onViewChange,
   data,
   loading,
   error,
@@ -843,10 +848,13 @@ export function EfficiencyPanel({
   range,
   upperOrgLv1,
   selectedGroups,
+  featureGroups,
   dateBasis,
   onDateBasisChange,
   projectMetricRefreshKey
 }: {
+  view: EfficiencyView
+  onViewChange: (view: EfficiencyView) => void
   data: DashboardEfficiencyData | null
   loading: boolean
   error: string | null
@@ -855,28 +863,42 @@ export function EfficiencyPanel({
   range: { from: string; to: string }
   upperOrgLv1: string[]
   selectedGroups: NonNullable<ProjectMetricFilters["selectedGroups"]>
+  featureGroups: NonNullable<ProjectMetricFilters["selectedGroups"]>
   dateBasis: NonNullable<ProjectMetricFilters["dateBasis"]>
   onDateBasisChange: (value: NonNullable<ProjectMetricFilters["dateBasis"]>) => void
   projectMetricRefreshKey: number
 }): React.JSX.Element {
-  const [view, setView] = useState<"organization" | "personal">("organization")
   const [personalVisited, setPersonalVisited] = useState(false)
+  const featureFilters = useMemo(
+    () => ({
+      range,
+      upperOrgLv1,
+      selectedGroups: featureGroups,
+      factRefreshKey: projectMetricRefreshKey
+    }),
+    [range, upperOrgLv1, featureGroups, projectMetricRefreshKey]
+  )
   return (
     <div className="px-6 py-4">
       <Tabs
         value={view}
         onValueChange={(value) => {
-          if (value !== "organization" && value !== "personal") return
-          setView(value)
+          if (value !== "organization" && value !== "feature" && value !== "personal") return
+          onViewChange(value)
           if (value === "personal") setPersonalVisited(true)
         }}
       >
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <TabsList aria-label="研发效能视图">
             <TabsTrigger value="organization">组织效能</TabsTrigger>
+            <TabsTrigger value="feature">特性跟踪</TabsTrigger>
             <TabsTrigger value="personal">个人效能</TabsTrigger>
           </TabsList>
-          <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
+          {view === "feature" ? (
+            <ProjectMetricDateBasisSelect featureTracking />
+          ) : (
+            <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
+          )}
         </div>
         <TabsContent
           value="organization"
@@ -884,15 +906,17 @@ export function EfficiencyPanel({
           hidden={view !== "organization"}
           className="space-y-4"
         >
-          <ProjectMetricsSection
-            range={range}
-            upperOrgLv1={upperOrgLv1}
-            selectedGroups={selectedGroups}
-            refreshKey={projectMetricRefreshKey}
-            dateBasis={dateBasis}
-          />
+          {view !== "feature" ? (
+            <ProjectMetricsSection
+              range={range}
+              upperOrgLv1={upperOrgLv1}
+              selectedGroups={selectedGroups}
+              refreshKey={projectMetricRefreshKey}
+              dateBasis={dateBasis}
+            />
+          ) : null}
 
-          {loading && !data ? (
+          {view === "feature" ? null : loading && !data ? (
             <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
               <Loader2 className="mr-2 size-4 animate-spin" />
               加载现有研发效能指标
@@ -931,6 +955,9 @@ export function EfficiencyPanel({
               />
             </>
           )}
+        </TabsContent>
+        <TabsContent value="feature">
+          <FeatureDeliverySection filters={featureFilters} />
         </TabsContent>
         {personalVisited ? (
           <TabsContent value="personal" forceMount hidden={view !== "personal"}>

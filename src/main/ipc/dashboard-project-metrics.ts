@@ -64,6 +64,7 @@ import {
   peekCachedProjectMetricFacts,
   readCachedProjectMetricFacts
 } from "./project-metric-fact-cache"
+import { DEFAULT_FEATURE_IMPL_INDEX } from "../../shared/feature-delivery"
 
 type RecordValue = Record<string, unknown>
 type Query = (
@@ -117,6 +118,7 @@ interface Response {
   hits?: { hits?: Hit[]; total?: number | { value: number; relation?: string } }
   aggregations?: RecordValue
 }
+export const FEATURE_IMPL_SORT_FIELDS = ["featureCode", "featureDevGroupCode", "prjCode"]
 const PAGE_SIZE = 500
 const TERMS_BATCH_SIZE = 1000
 const SNAPSHOT_CACHE_TTL_MS = 5 * 60 * 1000
@@ -188,7 +190,7 @@ function failure(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 async function query(
-  deps: ProjectMetricDependencies,
+  deps: Pick<ProjectMetricDependencies, "query">,
   name: string,
   index: string,
   body: RecordValue
@@ -201,12 +203,12 @@ async function query(
   return raw
 }
 /** 项目编号是事实文档的唯一业务主键；完整分页，不受 ES from/size 窗口限制。 */
-async function facts(
-  deps: ProjectMetricDependencies,
+export async function facts(
+  deps: Pick<ProjectMetricDependencies, "query" | "factIndex">,
   filters: RecordValue[],
   fields = FACT_FIELDS,
   index = deps.factIndex,
-  key = "prjCode"
+  key: string | string[] = "prjCode"
 ): Promise<RecordValue[]> {
   const result: RecordValue[] = []
   let after: unknown[] | undefined
@@ -217,7 +219,7 @@ async function facts(
       size: PAGE_SIZE,
       track_total_hits: true,
       query: { bool: { filter: filters } },
-      sort: [{ [key]: "asc" }],
+      sort: (Array.isArray(key) ? key : [key]).map((field) => ({ [field]: "asc" })),
       _source: { includes: fields },
       ...(after ? { search_after: after } : {})
     })
@@ -560,6 +562,35 @@ function parseFact(source: RecordValue, state: Snapshot): ProjectMetricProjectIt
     tokensPerAdoptedLine: null
   }
 }
+async function readFeatureMetadata(
+  codes: string[],
+  deps: ProjectMetricDependencies
+): Promise<Map<string, RecordValue>> {
+  const result = new Map<string, RecordValue>()
+  for (const batch of chunks(codes)) {
+    const rows = await facts(
+      deps,
+      [{ terms: { featureCode: batch } }],
+      ["featureCode", "featureName", "approvedDate", "syncBatchNo", "syncedAt"],
+      deps.featureIndex ?? DEFAULT_FEATURE_IMPL_INDEX,
+      FEATURE_IMPL_SORT_FIELDS
+    )
+    for (const row of rows) {
+      const code = string(row.featureCode)
+      if (!code) continue
+      const previous = result.get(code)
+      const latest = !previous || string(row.syncedAt) > string(previous.syncedAt) ? row : previous
+      const other = latest === row ? previous : row
+      result.set(code, {
+        ...latest,
+        featureName: string(latest.featureName) || string(other?.featureName),
+        approvedDate: string(latest.approvedDate) || string(other?.approvedDate)
+      })
+    }
+  }
+  return result
+}
+
 async function fillProjectFeatureNames(
   selected: ProjectMetricProjectItem[],
   deps: ProjectMetricDependencies,
@@ -567,21 +598,14 @@ async function fillProjectFeatureNames(
 ): Promise<void> {
   if (selected.some((p) => p.featureCodes.length)) {
     try {
-      const names = new Map<string, string>()
-      for (const batch of chunks(strings(selected.flatMap((p) => p.featureCodes)))) {
-        const raw = await facts(
-          deps,
-          [{ terms: { featureCode: batch } }],
-          ["featureCode", "featureName"],
-          deps.featureIndex ?? "devclaw_feature_info",
-          "featureCode"
-        )
-        for (const f of raw) names.set(string(f.featureCode), string(f.featureName))
-      }
+      const names = await readFeatureMetadata(
+        strings(selected.flatMap((p) => p.featureCodes)),
+        deps
+      )
       for (const p of selected)
         p.features = p.featureCodes.map((featureCode) => ({
           featureCode,
-          featureName: names.get(featureCode) || null
+          featureName: string(names.get(featureCode)?.featureName) || null
         }))
     } catch (error) {
       warnings.push(`特性名称暂不可用：${failure(error)}`)
@@ -1360,7 +1384,6 @@ export async function fetchProjectMetricIndicatorExport(
         factAvailable: false,
         eligibleBindingCount: bindingCount(ctx.snapshot, code)
       })
-  const featureRecords = new Map<string, RecordValue>()
   const featureProjects = new Map<string, string[]>()
   for (const { project } of projects.values())
     for (const featureCode of project.featureCodes) {
@@ -1382,16 +1405,7 @@ export async function fetchProjectMetricIndicatorExport(
       )
   const visibleByCode = new Map(visibleProjects.map(({ project }) => [project.prjCode, project]))
   const featureCodes = strings(visibleProjects.flatMap(({ project }) => project.featureCodes))
-  for (const batch of chunks(featureCodes)) {
-    for (const raw of await facts(
-      deps,
-      [{ terms: { featureCode: batch } }],
-      ["featureCode", "featureName", "approvedDate", "syncBatchNo", "syncedAt"],
-      deps.featureIndex ?? "devclaw_feature_info",
-      "featureCode"
-    ))
-      featureRecords.set(string(raw.featureCode), raw)
-  }
+  const featureRecords = await readFeatureMetadata(featureCodes, deps)
   for (const { project } of visibleProjects)
     project.features = project.featureCodes.map((featureCode) => ({
       featureCode,

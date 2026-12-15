@@ -104,7 +104,7 @@ return result === null ? "PROVISIONING_BLOCKED" : "UNEXPECTED_AGENT_RESULT"`
           throw new Error("the subagent runtime must not start when provisioning fails")
         },
         cleanupThread: async () => undefined,
-        isRetryableApiError: () => false
+        isResumableStreamFailure: () => false
       }
     })
 
@@ -150,7 +150,7 @@ return await agent("must not start")`
           throw new Error("the subagent runtime must not start before script persistence")
         },
         cleanupThread: async () => undefined,
-        isRetryableApiError: () => false
+        isResumableStreamFailure: () => false
       }
     })
 
@@ -183,7 +183,7 @@ return await agent("must not start")`
           throw new Error("unused")
         }),
         cleanupThread: async () => {},
-        isRetryableApiError: () => false
+        isResumableStreamFailure: () => false
       }
     }
     await workflowRunManager.prepareLaunch(repo, threadId)

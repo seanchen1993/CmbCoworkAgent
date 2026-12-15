@@ -2,11 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { getDb } from "../db"
+import { TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH, TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES } from "./turn-file-schema"
 import type { NativeSqliteAdapter, NativeSqliteValue } from "../db/native-sqlite-adapter"
 import {
   EXTERNAL_FILE_READ_GRANT_TTL_MS,
   issueExternalFileReadGrant,
-  revokeExternalFileReadGrantsForScopes
+  revokeExternalFileReadGrantsForThread
 } from "./external-file-read-tokens"
 
 export type TrustedToolFilePreviewOperation = "read" | "write" | "edit"
@@ -32,13 +33,11 @@ export type TrustedToolFilePreviewAuthorizationResult =
   | { success: true; external: true; filePath: string; grant: string; expiresAt: number }
   | { success: false; error: string }
 
-const TRUSTED_TOOL_FILE_PREVIEW_SOURCE_TTL_MS = 24 * 60 * 60 * 1000
-const TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES = 5_000
+export const TRUSTED_TOOL_FILE_PREVIEW_SOURCE_TTL_MS = 24 * 60 * 60 * 1000
 const TRUSTED_TOOL_FILE_PREVIEW_MAX_THREAD_GENERATIONS = 5_000
 const TRUSTED_TOOL_FILE_PREVIEW_PERSISTED_PRUNE_INTERVAL_MS = 10 * 60 * 1000
 const TRUSTED_TOOL_FILE_PREVIEW_MAX_THREAD_ID_LENGTH = 256
 const TRUSTED_TOOL_FILE_PREVIEW_MAX_TOOL_CALL_ID_LENGTH = 1_024
-const TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH = 32_768
 const FILE_TOOL_NAMES = new Set(["read_file", "write_file", "edit_file"])
 
 interface ActiveTrustedToolFilePreviewContext extends TrustedToolFilePreviewContext {
@@ -184,7 +183,7 @@ function prunePersistedSources(database: NativeSqliteAdapter, now: number): void
     `DELETE FROM trusted_tool_file_preview_sources
      WHERE rowid IN (
        SELECT rowid FROM trusted_tool_file_preview_sources
-       ORDER BY updated_at DESC
+       ORDER BY updated_at DESC, rowid DESC
        LIMIT -1 OFFSET ?
      )`,
     [TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES]
@@ -232,14 +231,27 @@ function readPersistedSources(
   const database = availableDatabase()
   if (!database) return []
   try {
-    prunePersistedSources(database, now)
+    const oldestUpdatedAt = now - TRUSTED_TOOL_FILE_PREVIEW_SOURCE_TTL_MS
+    // History reads can run while a capture owns the WAL writer. Apply due
+    // retention within the same read snapshot so they never wait to delete rows.
+    const retentionDue = now >= nextPersistedPruneAt
+    const bindings = retentionDue
+      ? [oldestUpdatedAt, TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES - 1, threadId, toolCallId, oldestUpdatedAt]
+      : [threadId, toolCallId, oldestUpdatedAt]
     const result = database.exec(
-      `SELECT thread_id, tool_call_id, source_id, tool_name, operation, file_path, updated_at
-       FROM trusted_tool_file_preview_sources
-       WHERE thread_id = ? AND tool_call_id = ? AND updated_at >= ?
+      `${retentionDue ? `WITH cutoff AS MATERIALIZED (
+         SELECT updated_at, rowid FROM trusted_tool_file_preview_sources
+         WHERE updated_at >= ? ORDER BY updated_at DESC, rowid DESC LIMIT 1 OFFSET ?
+       )` : ""}
+       SELECT thread_id, tool_call_id, source_id, tool_name, operation, file_path, updated_at
+       FROM trusted_tool_file_preview_sources AS source
+       WHERE source.thread_id = ? AND source.tool_call_id = ? AND source.updated_at >= ?
+       ${retentionDue ? `AND NOT EXISTS (
+         SELECT 1 FROM cutoff WHERE (source.updated_at, source.rowid) < (cutoff.updated_at, cutoff.rowid)
+       )` : ""}
        ORDER BY updated_at DESC
        LIMIT 2`,
-      [threadId, toolCallId, now - TRUSTED_TOOL_FILE_PREVIEW_SOURCE_TTL_MS]
+      bindings
     )[0]
     if (!result) return []
     const sources: TrustedToolFilePreviewSource[] = []
@@ -349,7 +361,8 @@ export function recordTrustedToolFilePreviewSource(
 
 export function resolveTrustedToolFilePreviewSource(
   threadId: string,
-  toolCallId: string
+  toolCallId: string,
+  options?: { cache?: false }
 ): TrustedToolFilePreviewSource | null {
   if (
     !validIdentityPart(threadId, TRUSTED_TOOL_FILE_PREVIEW_MAX_THREAD_ID_LENGTH) ||
@@ -369,7 +382,7 @@ export function resolveTrustedToolFilePreviewSource(
     const persisted = readPersistedSources(threadId, toolCallId, now)
     if (persisted && persisted.length > 0) {
       sources = new Map(persisted.map((source) => [filePathKey(source.filePath), source]))
-      sourcesByToolCall.set(key, sources)
+      if (options?.cache !== false) sourcesByToolCall.set(key, sources)
     }
   }
   if (!sources || sources.size !== 1) return null
@@ -396,7 +409,8 @@ export function issueTrustedToolFilePreviewGrant(
     path.dirname(source.filePath),
     senderId,
     [path.basename(source.filePath)],
-    `tool-file-preview:${source.id}`
+    `tool-file-preview:${source.id}`,
+    { ownerThreadId: threadId }
   )
   if ("error" in issued) return { success: false, error: issued.error }
   return {
@@ -432,53 +446,7 @@ export function authorizeTrustedToolFilePreview(
   return issueTrustedToolFilePreviewGrant(threadId, toolCallId, senderId)
 }
 
-export function collectTrustedToolFilePreviewScopeKeysForThread(
-  threadId: string
-): Set<string> {
-  const prefix = `${threadId}\u0000`
-  const scopeKeys = new Set<string>()
-  for (const [key, sources] of sourcesByToolCall) {
-    if (!key.startsWith(prefix)) continue
-    for (const source of sources.values()) scopeKeys.add(`tool-file-preview:${source.id}`)
-  }
-  const database = availableDatabase()
-  if (database) {
-    try {
-      const result = database.exec(
-        "SELECT source_id FROM trusted_tool_file_preview_sources WHERE thread_id = ?",
-        [threadId]
-      )[0]
-      if (result) {
-        const sourceIdIndex = result.columns.indexOf("source_id")
-        if (sourceIdIndex >= 0) {
-          for (const row of result.values) {
-            const sourceId = row[sourceIdIndex]
-            if (typeof sourceId === "string" && validIdentityPart(sourceId, 128)) {
-              scopeKeys.add(`tool-file-preview:${sourceId}`)
-            }
-          }
-        }
-      }
-    } catch (error) {
-      console.warn("[ToolFilePreview] Failed to collect trusted sources for thread:", error)
-    }
-  }
-  return scopeKeys
-}
-
-/**
- * Complete thread teardown after the durable delete succeeds. Callers that
- * delete the DB row first must capture scope keys before that delete and pass
- * them here so already-issued grants cannot outlive an evicted source row.
- */
-export function clearTrustedToolFilePreviewSourcesForThread(
-  threadId: string,
-  capturedScopeKeys?: ReadonlySet<string>
-): void {
-  const scopeKeys = collectTrustedToolFilePreviewScopeKeysForThread(threadId)
-  if (capturedScopeKeys) {
-    for (const scopeKey of capturedScopeKeys) scopeKeys.add(scopeKey)
-  }
+export function clearTrustedToolFilePreviewSourcesForThread(threadId: string): void {
   invalidateThreadGeneration(threadId)
   const prefix = `${threadId}\u0000`
   for (const key of sourcesByToolCall.keys()) {
@@ -490,7 +458,7 @@ export function clearTrustedToolFilePreviewSourcesForThread(
   } catch (error) {
     console.warn("[ToolFilePreview] Failed to clear trusted sources for thread:", error)
   }
-  revokeExternalFileReadGrantsForScopes(scopeKeys)
+  revokeExternalFileReadGrantsForThread(threadId)
 }
 
 export function clearTrustedToolFilePreviewSourcesForTests(): void {

@@ -13,7 +13,8 @@ import {
 import { agentToolStreamPath, readAgentToolStream } from "../../../main/agent/workflow/run-store"
 import type { Message } from "../types"
 import { ElectronIPCTransport } from "./electron-transport"
-import { createWorkflowAgentMessageProjector } from "./workflow-agent-message-projection"
+import { createWorkflowAgentMessageProjector, workflowAgentLayoutMessages } from "./workflow-agent-message-projection"
+import { buildStreamPanelMessageWindow, extendWindowForToolResults } from "./stream-panel-message-window"
 import { buildToolResultAssociations, getWorkerToolUiKey } from "./worker-tool-result-key"
 
 function message(index: number, overrides: Partial<Message> = {}): Message {
@@ -26,7 +27,60 @@ function message(index: number, overrides: Partial<Message> = {}): Message {
   }
 }
 
+describe("compact agent reply layout", () => {
+  const history = message(0, { role: "user" })
+  const reply = message(1, { reasoning: "checked the inputs", content: "if (x < y)" })
+  const previous = [history, reply]
+
+  it("keeps a visible reply's layout as text streams after reasoning or a comparison sign", () => {
+    const current = [history, { ...reply, content: "if (x < y) return x" }]
+    expect(workflowAgentLayoutMessages(previous, current, true)).toBe(previous)
+    expect(workflowAgentLayoutMessages(previous, current, false)).toBe(current)
+    expect(workflowAgentLayoutMessages(previous, previous.slice(), false)).toBe(previous)
+  })
+
+  it("refreshes the layout for structural changes, reasoning changes and historical corrections", () => {
+    for (const change of [
+      { reasoning: "new reasoning" }, { content: "   " }, { content: "<THINK>hidden</THINK>" },
+      { end_at: new Date(99) }, { tool_calls: [{ id: "read", name: "read_file", args: {} }] }
+    ]) {
+      const current = [history, { ...reply, ...change }]
+      expect(workflowAgentLayoutMessages(previous, current, true)).toBe(current)
+    }
+    const corrected = [{ ...history, content: "corrected prompt" }, reply]
+    expect(workflowAgentLayoutMessages(previous, corrected, true)).toBe(corrected)
+  })
+})
+
 describe("workflow complete snapshot projection", () => {
+  it("keeps a detached page stable while refreshing historical content and cross-page receipts", () => {
+    const project = createWorkflowAgentMessageProjector()
+    const rows = Array.from({ length: 320 }, (_, index) => message(index))
+    rows[238] = message(238, { role: "user" })
+    rows[239] = message(239, { tool_calls: [{ id: "cmd", name: "execute", args: {} }] })
+    rows[240] = message(240, { role: "tool", tool_call_id: "cmd", content: "ok" })
+    rows[241] = message(241, { role: "user" })
+    const pageEnd = 240
+    const initial = project(rows, "agent", pageEnd)
+    for (let frame = 1; frame <= 6; frame++) {
+      rows[319] = message(319, { content: `token ${frame}` })
+      expect(project(rows, "agent", pageEnd)).toBe(initial)
+    }
+
+    rows[240] = { ...rows[240], content: "denied", is_error: true }
+    const corrected = project(rows, "agent", pageEnd)
+    expect(corrected).not.toBe(initial)
+    const page = buildStreamPanelMessageWindow(corrected, pageEnd)
+    const key = getWorkerToolUiKey(rows[239].id, "cmd", 0)
+    expect(buildToolResultAssociations(page.messages).has(key)).toBe(false)
+    expect(buildToolResultAssociations(extendWindowForToolResults(corrected, page).messages).get(key))
+      .toMatchObject({ content: "denied", is_error: true })
+
+    rows[2] = message(2, { content: "revised history" })
+    expect(project(rows, "agent", pageEnd)[2].content).toBe("revised history")
+    expect(project(rows, "agent").at(-1)?.content).toBe("token 6")
+  })
+
   it("distinguishes omitted calls, cleared calls and completed calls on snapshot aliases", () => {
     const call = (id: string) => ({ id, name: "read_file", args: { path: `${id}.txt` } })
     const metadata = (source: string) => ({

@@ -29,6 +29,7 @@
  *   Retention: 14 days / 100 MB hard cap.
  */
 
+import { backgroundGitExecutable } from "./background-git"
 import { appendFile, readdir, readFile, stat, unlink, rename } from "fs/promises"
 import { existsSync, mkdirSync, statSync } from "fs"
 import {
@@ -2490,7 +2491,7 @@ export async function captureStagedSnapshotsForCommit(
     let gitRoot = workingDir
     try {
       gitRoot = (
-        await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+        await execFileAsync(await backgroundGitExecutable(), ["rev-parse", "--show-toplevel"], {
           encoding: "utf-8",
           cwd: workingDir,
           timeout: 5000,
@@ -2503,7 +2504,7 @@ export async function captureStagedSnapshotsForCommit(
     }
 
     const raw = (
-      await execFileAsync("git", ["diff", "--cached", "--name-status", "-z"], {
+      await execFileAsync(await backgroundGitExecutable(), ["diff", "--cached", "--name-status", "-z"], {
         encoding: "utf-8",
         cwd: workingDir,
         timeout: 5000,
@@ -2563,7 +2564,7 @@ export async function captureStagedSnapshotsForCommit(
       }
       try {
         const stagedContent = (
-          await execFileAsync("git", ["show", `:${entry.relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `:${entry.relPath}`], {
             encoding: "buffer",
             cwd: workingDir,
             timeout: 5000,
@@ -2635,7 +2636,7 @@ interface ResolvedCommitIdentity {
 }
 
 async function gitIdentityOutput(cwd: string, args: string[], timeout = 5000): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
     cwd,
     encoding: "utf-8",
     timeout,
@@ -2733,7 +2734,7 @@ export async function getCommitMeasurementStatus(
 async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnapshot[]> {
   const raw = (
     await execFileAsync(
-      "git",
+      await backgroundGitExecutable(),
       ["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "-m", job.commit_sha],
       {
         cwd: job.repo_path,
@@ -2774,7 +2775,7 @@ async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnap
       return
     }
     const content = (
-      await execFileAsync("git", ["show", `${job.commit_sha}:${entry.relPath}`], {
+      await execFileAsync(await backgroundGitExecutable(), ["show", `${job.commit_sha}:${entry.relPath}`], {
         cwd: job.repo_path,
         encoding: "buffer",
         timeout: 10_000,
@@ -3218,7 +3219,7 @@ async function runCommitJob(
           .length
       ) {
         content = (
-          await execFileAsync("git", ["show", `${job.commit_sha}:${relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `${job.commit_sha}:${relPath}`], {
             cwd,
             encoding: "buffer",
             timeout: 10000,
@@ -3749,7 +3750,7 @@ export async function readLocalCommitAdoptionLines(
       let gitRoot: string
       try {
         gitRoot = (
-          await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+          await execFileAsync(await backgroundGitExecutable(), ["rev-parse", "--show-toplevel"], {
             encoding: "utf-8",
             cwd: dirname(absPath),
             timeout: 5000,
@@ -3765,7 +3766,7 @@ export async function readLocalCommitAdoptionLines(
       let blob: Buffer
       try {
         blob = (
-          await execFileAsync("git", ["show", `${sha}:${relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `${sha}:${relPath}`], {
             encoding: "buffer",
             cwd: gitRoot,
             timeout: 5000,

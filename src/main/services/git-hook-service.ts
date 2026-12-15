@@ -1,3 +1,4 @@
+import { backgroundGitExecutable, findBackgroundGitExecutable } from "./background-git"
 import { execFile } from "child_process"
 import { createHash, randomUUID } from "crypto"
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
@@ -153,7 +154,7 @@ interface HookPushIntent {
   records?: HookPushRecord[]
 }
 
-type GitHookSyncResult = "synced" | "busy" | "unavailable"
+type GitHookSyncResult = "synced" | "busy" | "unavailable" | "git-missing"
 
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const syncInFlight = new Set<string>()
@@ -335,7 +336,7 @@ async function runGit(
   args: string[],
   options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }
 ): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
     cwd,
     encoding: "utf-8",
     timeout: options?.timeoutMs ?? GIT_EXEC_TIMEOUT_MS,
@@ -678,7 +679,7 @@ ${HOOK_END_MARKER}
 `
 }
 
-function buildHookHelperScript(): string {
+function buildHookHelperScript(installedGit: string | null): string {
   return `#!/usr/bin/env node
 /* eslint-disable no-console */
 const fs = require("fs")
@@ -709,8 +710,35 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true })
 }
 
+// Git normally supplies its own exec directory to hooks. GUI clients may use a
+// different PATH, so fall back to the executable resolved by the app at install.
+function hookGitExecutable() {
+  if (process.platform !== "darwin") return "git"
+  const execDir = process.env.GIT_EXEC_PATH
+  const candidates = [
+    execDir && path.isAbsolute(execDir) && path.join(execDir, "git"),
+    ${JSON.stringify(installedGit)}
+  ]
+  let launcher
+  try { launcher = fs.statSync("/usr/bin/git", { bigint: true }) } catch {}
+  for (const candidate of candidates) {
+    if (!candidate || !path.isAbsolute(candidate)) continue
+    try {
+      const file = fs.realpathSync(candidate)
+      const info = fs.statSync(file, { bigint: true })
+      if (!info.isFile() || file === "/usr/bin/git" ||
+          (launcher && info.dev === launcher.dev && info.ino === launcher.ino)) continue
+      fs.accessSync(file, fs.constants.X_OK)
+      return file
+    } catch {}
+  }
+  return null
+}
+
+const gitExecutable = hookGitExecutable()
 function runGit(args, options = {}) {
-  return childProcess.execFileSync("git", args, {
+  if (!gitExecutable) throw new Error("Git unavailable for hook collection")
+  return childProcess.execFileSync(gitExecutable, args, {
     cwd: options.cwd || process.cwd(),
     encoding: options.encoding || "utf8",
     maxBuffer: options.maxBuffer || 20 * 1024 * 1024,
@@ -982,7 +1010,7 @@ const HELPER_WRITE_RETRY_CODES = ["EACCES", "EBUSY", "EPERM"]
 
 async function ensureHookHelper(): Promise<string> {
   const helperPath = getHookHelperPath()
-  const script = buildHookHelperScript()
+  const script = buildHookHelperScript(await findBackgroundGitExecutable())
 
   // Don't touch the file when it is already this build's. Every install and the
   // startup refresh land here, so on Windows — where replacing a file another
@@ -1767,7 +1795,7 @@ async function runGitBuffer(
   args: string[],
   options?: { timeoutMs?: number }
 ): Promise<Buffer> {
-  const { stdout } = await execFileAsync("git", args, {
+  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
     cwd,
     encoding: "buffer",
     timeout: options?.timeoutMs ?? GIT_EXEC_TIMEOUT_MS,
@@ -2293,6 +2321,7 @@ async function reconcilePushesForRepo(gitRoot: string): Promise<void> {
 }
 
 export async function syncGitHookEvents(workspacePath: string): Promise<GitHookSyncResult> {
+  if (!(await findBackgroundGitExecutable())) return "git-missing"
   const gitRoot = await resolveGitRoot(workspacePath)
 
   // A registered root whose directory is gone — the usual end state of a

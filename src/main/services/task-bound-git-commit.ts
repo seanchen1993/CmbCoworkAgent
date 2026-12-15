@@ -142,7 +142,7 @@ async function gitPath(cwd: string, ...args: string[]): Promise<string> {
   return path.resolve(cwd, value)
 }
 
-type GitOperation = "update-ref" | "hook"
+type GitOperation = "update-ref" | "hook" | "commit-pathspec-file"
 let nativeGitVersion: Promise<string> | undefined
 
 export function supportsTaskGitOperation(version: string, operation: GitOperation): boolean {
@@ -152,19 +152,20 @@ export function supportsTaskGitOperation(version: string, operation: GitOperatio
   const minor = Number(match[2])
   if (major !== 2) return major > 2
   if (operation === "hook") return minor >= 36
+  if (operation === "commit-pathspec-file") return minor >= 25
   // 2.33.1 backported the interactive update-ref stdout flush.
   return minor > 33 || (minor === 33 && Number(match[3] ?? 0) >= 1)
 }
 
-// Keep the user's Git for repository discovery, staging, filters, signing and commit-tree.
-// Only the interactive ref transaction and git hook run need newer Git commands.
-async function transactionGit(root: string, operation: GitOperation): Promise<string> {
-  if (process.platform !== "win32") return "git"
+function readNativeGitVersion(root: string): Promise<string> {
   nativeGitVersion ??= git(root, ["--version"]).catch((error) => {
     nativeGitVersion = undefined
     throw error
   })
-  if (supportsTaskGitOperation(await nativeGitVersion, operation)) return "git"
+  return nativeGitVersion
+}
+
+async function bundledTransactionGit(): Promise<string> {
   const helper = path.join("task-commit-git", "cmd", "git.exe")
   const roots = process.resourcesPath ? [process.resourcesPath] : []
   if (process.defaultApp || !process.versions.electron) {
@@ -180,6 +181,28 @@ async function transactionGit(root: string, operation: GitOperation): Promise<st
   throw new Error(
     "当前应用缺少旧版 Git 的提交兼容组件。请安装新版应用；开发环境可运行 npm run prepare:task-commit-git。"
   )
+}
+
+async function transactionGit(root: string, operation: "update-ref" | "hook"): Promise<string> {
+  if (process.platform !== "win32" || supportsTaskGitOperation(await readNativeGitVersion(root), operation)) {
+    return "git"
+  }
+  return bundledTransactionGit()
+}
+
+export function selectCommitPathspecTransport(
+  version: string, platform: NodeJS.Platform
+): "native-file" | "bundled-file" | "native-argv" {
+  if (supportsTaskGitOperation(version, "commit-pathspec-file")) return "native-file"
+  return platform === "win32" ? "bundled-file" : "native-argv"
+}
+
+// Old POSIX Git has no pathspec-file support. Keep all literal arguments in one
+// commit and let the host enforce its actual argv limit.
+export async function gitForCommitPathspecFile(root: string): Promise<string | null> {
+  const transport = selectCommitPathspecTransport(await readNativeGitVersion(root), process.platform)
+  if (transport === "native-argv") return null
+  return transport === "native-file" ? "git" : bundledTransactionGit()
 }
 
 async function exists(filePath: string): Promise<boolean> {

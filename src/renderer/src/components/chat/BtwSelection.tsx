@@ -2,18 +2,36 @@ import { useEffect, useState, type RefObject } from "react"
 import { MessageSquareText } from "lucide-react"
 import type { BtwReference } from "@/lib/btw-references"
 
+function sourceId(row: HTMLElement) {
+  return row.dataset.compactSourceMessageId ?? row.dataset.chatMessageId
+}
+
 function selectedRow(root: HTMLElement) {
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || !selection.rangeCount) return
-  const rowAt = (node: Node | null) => {
+  const rowAt = (node: Node | null, endpoint = true) => {
     const element = node instanceof Element ? node : node?.parentElement
-    if (!element || element.closest("button, input, textarea, [role=button], time, [role=dialog]")) return
-    return element.closest<HTMLElement>("[data-chat-message-id]")
+    if (!element || (endpoint && element.closest("button, input, textarea, [role=button], time, [role=dialog]"))) return
+    return element.closest<HTMLElement>("[data-compact-source-message-id], [data-chat-message-id]")
   }
   const row = rowAt(selection.anchorNode)
-  if (!row || row !== rowAt(selection.focusNode) || !root.contains(row)) return
-  const fileCard = row.querySelector("[data-turn-file-card]")
-  if (fileCard && selection.getRangeAt(0).intersectsNode(fileCard)) return
+  const end = rowAt(selection.focusNode)
+  if (!row || !end || !root.contains(row) || !root.contains(end)) return
+  const container = row.closest<HTMLElement>("[data-chat-message-id]") ?? row
+  if (row !== end && sourceId(row) !== sourceId(end)) return
+  const range = selection.getRangeAt(0)
+  if (!container.contains(end)) {
+    // A compact group can display the start of this message in the preceding row.
+    const texts = document.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT)
+    texts.currentNode = range.startContainer
+    for (let node: Node | null = texts.currentNode; node && range.comparePoint(node, 0) <= 0; node = texts.nextNode()) {
+      if (node.nodeType !== Node.TEXT_NODE || !range.intersectsNode(node) || !node.textContent?.trim()) continue
+      const owner = rowAt(node, false)
+      if (!owner || sourceId(owner) !== sourceId(row) || node.parentElement?.closest("[data-turn-file-card]")) return
+    }
+  }
+  const fileCard = container.querySelector("[data-turn-file-card]")
+  if (fileCard && range.intersectsNode(fileCard)) return
   const text = selection.toString()
   return text.trim() ? { selection, row, text } : undefined
 }
@@ -54,7 +72,9 @@ export function BtwSelection({ root, parentId, onAddToSide }: {
     setPosition(null)
     const target = root.current && selectedRow(root.current)
     if (!target) return
-    onAddToSide({ parentId, rowId: target.row.dataset.chatMessageId!, role: target.row.dataset.messageRole || "assistant", text: target.text })
+    const rowId = sourceId(target.row)
+    if (!rowId) return
+    onAddToSide({ parentId, rowId, role: target.row.dataset.messageRole || "assistant", text: target.text })
     target.selection.removeAllRanges()
   }
 

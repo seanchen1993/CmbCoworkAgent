@@ -9,6 +9,10 @@ import {
   advanceMessageAttempts,
   publishMessageDiscard
 } from "../../src/renderer/src/lib/message-discard-events"
+import { WorkflowCompactCard } from "../../src/renderer/src/components/chat/WorkflowRunPanel"
+import { createCompactToolProjector } from "../../src/renderer/src/lib/compact-tool-projection"
+import { getWorkerToolUiKey } from "../../src/renderer/src/lib/worker-tool-result-key"
+import { projectWorkflowCards } from "../../src/renderer/src/lib/workflow-run-view"
 
 const noop = () => {}
 const viewport = document.getElementById("viewport") as HTMLDivElement
@@ -74,7 +78,44 @@ const props: ChatMessageVirtualListProps = {
 function render() {
   flushSync(() => root.render(<ChatMessageVirtualList {...props} messages={messages} />))
 }
+const workflowDate = new Date(2026, 8, 14)
+const workflowMessages: Message[] = [
+  { id: "workflow-question", role: "user", content: "运行工作流", created_at: workflowDate },
+  {
+    id: "workflow-launch", role: "assistant", content: "", created_at: workflowDate,
+    tool_calls: [{ id: "launch", name: "workflow", args: {} }]
+  },
+  { id: "workflow-answer", role: "assistant", content: "已启动工作流。", created_at: workflowDate },
+  { id: "workflow-followup", role: "user", content: "接下来呢？", created_at: workflowDate }
+]
+const workflowIndexes = workflowMessages.map((_, index) => index)
+const workflowProjection = createCompactToolProjector()({
+  enabled: true, threadId: "workflow-layout", messages: workflowMessages,
+  visibleMessageIndexes: workflowIndexes, changedMessages: [], structureVersion: 1, isLoading: false
+})
+const workflowResults = new Map([[getWorkerToolUiKey("workflow-launch", "launch", 0), {
+  content: JSON.stringify({ status: "launched", runId: "layout-run", name: "布局工作流" })
+}]])
+const workflowCards = projectWorkflowCards(workflowProjection?.workflowSites, workflowResults).cards
+const workflowCompactViews = { CompactToolGroup: () => null, CompactWorkedHeader: () => null, WorkflowCompactCard }
 const fixture = {
+  workflowCard(compact: boolean, restorationClass: string) {
+    viewport.className = compact ? restorationClass : ""
+    flushSync(() => root.render(
+      <ChatMessageVirtualList
+        {...props}
+        threadId="workflow-layout"
+        messages={workflowMessages}
+        visibleMessageIndexes={workflowIndexes}
+        lastUserMessageIndex={3}
+        toolResults={workflowResults}
+        compactProjection={compact ? workflowProjection : undefined}
+        compactViews={compact ? workflowCompactViews : undefined}
+        workflowCards={compact ? workflowCards : undefined}
+        onOpenWorkflowDetails={compact ? noop : undefined}
+      />
+    ))
+  },
   seek(index: number) {
     following = false
     props.virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: "auto" })

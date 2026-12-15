@@ -20,6 +20,7 @@ import {
   serializeSubagentTranscripts
 } from "../src/renderer/src/lib/subagent-transcripts"
 import type { Message } from "../src/renderer/src/types"
+import { createSubagentWindowReconciler } from "../src/renderer/src/lib/subagent-panel-transcript"
 import { mergeSubagentSnapshotWithHistory } from "../src/renderer/src/lib/subagent-state"
 import { buildMessageSameRoleDuplicateId } from "../src/shared/message-role-collision"
 import { SUBAGENT_TRANSCRIPT_INLINE_BYTES } from "../src/shared/subagent-transcript-storage"
@@ -703,6 +704,27 @@ async function testToolCallIdsReconcileWithFollowingResults(): Promise<void> {
     reconciled[0]?.tool_calls?.[0]?.id === "real-tool-call-1",
     "transcript display should align streamed placeholder tool-call ids to the actual tool result id"
   )
+
+  const reconcileWindow = createSubagentWindowReconciler()
+  const reply = assistantMessage({ id: "answer", content: "A" })
+  const first = reconcileWindow([...messages, reply])
+  const updatedReply = { ...reply, content: "AB" }
+  const next = reconcileWindow([...messages, updatedReply])
+  assert(
+    next[0].tool_calls?.[0].id === "real-tool-call-1" &&
+      next[0] === first[0] && next[2] === updatedReply && first[2] === reply,
+    "reply tokens should reuse repaired history and preserve each frame's own reply"
+  )
+  const corrected = reconcileWindow([messages[0], { ...messages[1], tool_call_id: "corrected" }, updatedReply])
+  assert(corrected[0].tool_calls?.[0].id === "corrected", "a historical receipt correction must update the call")
+
+  const pending = reconcileWindow([messages[0], reply])
+  const received = reconcileWindow(messages)
+  assert(
+    pending[0] === messages[0] && received[0].tool_calls?.[0].id === "real-tool-call-1",
+    "a receipt replacing the reply must reconcile the preceding call"
+  )
+  assert(reconcileWindow([messages[0], reply])[0] === messages[0], "removing the receipt must undo its repair")
 }
 
 async function testToolCallReconcileKeepsMultipleToolResultsDistinct(): Promise<void> {

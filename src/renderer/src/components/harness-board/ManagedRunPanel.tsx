@@ -277,11 +277,7 @@ export function ManagedRunPanel({
     )
   }
 
-  const sessionLabel = currentSessionActive
-    ? "活跃会话"
-    : run.nextRetryAt
-      ? "待重试会话"
-      : "最近会话"
+  const sessionLabel = currentSessionActive ? "活跃会话" : "最近会话"
 
   return (
     <section className="rounded-xl border border-border/80 bg-background-elevated/80 p-3 shadow-xs">
@@ -289,9 +285,7 @@ export function ManagedRunPanel({
         托管模式信息
       </div>
       <div className={cn("mt-1 text-sm font-semibold", statusTone(run.status))}>
-        {run.status === "running" && run.nextRetryAt
-          ? "托管等待模型服务重试中"
-          : MANAGED_RUN_STATUS_LABELS[run.status]}
+        {MANAGED_RUN_STATUS_LABELS[run.status]}
       </div>
 
       <div className="mt-3 rounded-lg border border-border/70 bg-background/70 px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -310,12 +304,6 @@ export function ManagedRunPanel({
         )}
       </div>
 
-      {run.status === "running" && run.nextRetryAt && (
-        <div className="mt-2 rounded-lg border border-status-info/25 bg-status-info/5 px-2.5 py-2 text-[11px] text-status-info">
-          将进行第 {run.providerRetryCount + 1}/{MAX_MANAGED_PROVIDER_RETRIES} 次模型服务重试 ·{" "}
-          {run.nextRetryAt}
-        </div>
-      )}
       {run.status === "corrupt" && (
         <div className="mt-2 rounded-lg border border-status-warning/25 bg-status-warning/5 px-2.5 py-2 text-[11px] text-status-warning">
           损坏记录已隔离；重新开始将创建新的托管 Run，不会读取该记录的状态。

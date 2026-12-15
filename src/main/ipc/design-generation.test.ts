@@ -13,6 +13,7 @@ import type {
 } from "../../shared/managed-design-session"
 import { createDesignState } from "../../shared/managed-design-session"
 import type { DesignPackageStageResult } from "../../shared/design-package"
+import * as storage from "../storage"
 import { getModelInstance, type createAgentRuntime } from "../agent/runtime"
 import { LocalSandbox } from "../agent/local-sandbox"
 import { DesignPatchScopeError } from "../services/design/patch-context"
@@ -610,6 +611,30 @@ async function sendAgentFixture(options: RuntimeOptions, checkpoint: BaseMessage
     return new AIMessage("")
   })
 }
+
+it.each(["initial", "stream"] as const)("honors zero HTTP retries on a %s design failure", async phase => {
+  const settings = vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+    maxRetries: 0, statusOverrides: {}, unlimitedTimeoutMinutes: null
+  })
+  const send = vi.fn(async () => Response.json({ error: { message: "rate limit" } }, { status: 429 }))
+  vi.stubGlobal("fetch", send)
+  mocks.runtime.mockImplementation(async (options: RuntimeOptions) => ({
+    stream: async () => {
+      const invoke = () => getModelInstance(modelConfig, options.retryHooks).invoke("hello")
+      if (phase === "initial") await invoke()
+      return (async function* () {
+        await invoke()
+        yield ["values", { messages: [new AIMessage("done")] }]
+      })()
+    }
+  }))
+  try {
+    expect(await run()).toContainEqual(expect.objectContaining({ type: "error" }))
+    expect(send).toHaveBeenCalledOnce()
+  } finally {
+    settings.mockRestore()
+  }
+})
 
 describe("design screenshot delivery", () => {
   it("identifies the selected endpoint after an upstream 400 without retrying or disclosing the response", async () => {

@@ -9,6 +9,8 @@ import { z } from "zod"
 import {
   clearTurnCompletionGateState,
   createTurnCompletionGateMiddleware,
+  NESTED_COMPLETION_RUN,
+  openNestedCompletionRun,
   readTurnCompletionGateReport
 } from "./turn-completion-integrity"
 
@@ -125,14 +127,14 @@ describe("turn completion gate inside the real agent graph", () => {
       scriptedAi("Truncated draft", { finish_reason: "length" }),
       scriptedAi("Recovered answer", { finish_reason: "stop" })
     ])
-    const notice = { type: "model_retry", retryKind: "completion_gate" }
     const agent = createAgent({
       model,
       tools: [],
       middleware: [
         createTurnCompletionGateMiddleware({
           ownerRunToken: RUN,
-          onRecovery: (_input, writeToStream) => writeToStream?.(notice)
+          onRecovery: ({ attempt, maxAttempts }, writeToStream) =>
+            writeToStream?.({ type: "model_retry", retryKind: "completion_gate", attempt, maxAttempts })
         })
       ]
     })
@@ -147,7 +149,23 @@ describe("turn completion gate inside the real agent graph", () => {
         observed.push(data[0].content)
       }
     }
-    expect(observed).toEqual(["Truncated draft", notice, "Recovered answer"])
+    expect(observed).toEqual([
+      "Truncated draft",
+      { type: "model_retry", retryKind: "completion_gate", attempt: 1, maxAttempts: 1 },
+      "Recovered answer"
+    ])
+  })
+
+  it("ends incomplete after a second length cutoff without a third model call", async () => {
+    const { model } = await runGraph([
+      scriptedAi("First part", { finish_reason: "length" }),
+      scriptedAi("Second part", { finish_reason: "length" })
+    ])
+    expect(model.calls).toHaveLength(2)
+    expect(String(model.calls[1].at(-1)?.content)).toContain("1/1")
+    expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
+      retriesUsed: 1, unresolved: { defect: "length_truncated" }
+    })
   })
 
   it("recovers a leaked DSML tail and executes only the subsequent structured tool call", async () => {
@@ -168,13 +186,45 @@ describe("turn completion gate inside the real agent graph", () => {
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved).toBeNull()
   })
 
-  it("records persistent DSML leakage as incomplete after two recovery attempts", async () => {
+  it("records persistent DSML leakage as incomplete after five recovery attempts", async () => {
     const leaked = "</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
     const { model } = await runGraph(
-      Array.from({ length: 3 }, () => scriptedAi(leaked, { finish_reason: "stop" }))
+      Array.from({ length: 6 }, () => scriptedAi(leaked, { finish_reason: "stop" }))
     )
-    expect(model.calls).toHaveLength(3)
+    expect(model.calls).toHaveLength(6)
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved?.defect).toBe("textual_tool_call")
+  })
+
+  it("recovers from think-only output before completing the parent turn", async () => {
+    const { model, final } = await runGraph([
+      scriptedAi("<think>working</think>", { finish_reason: "stop" }),
+      scriptedAi("完成", { finish_reason: "stop" })
+    ])
+    expect(model.calls).toHaveLength(2)
+    expect(final).toBe("完成")
+  })
+
+  it("isolates nested run budgets on a shared thread and rejects exhausted child results", async () => {
+    async function runChild(reply: string) {
+      const scope = openNestedCompletionRun()
+      try {
+        const model = new ScriptedChatModel([scriptedAi("<think>pending", { finish_reason: "stop" }), scriptedAi(reply, { finish_reason: "stop" })])
+        const agent = createAgent({
+          model, tools: [readFile],
+          middleware: [createTurnCompletionGateMiddleware({ maxRetries: 1 })]
+        })
+        const result = await agent.invoke({ messages: [new HumanMessage("检查")] }, {
+          configurable: { thread_id: THREAD, [NESTED_COMPLETION_RUN]: scope.token }
+        })
+        return result.messages.at(-1)?.content
+      } finally {
+        scope.close()
+      }
+    }
+    const [invalid, valid] = await Promise.allSettled([runChild("<think>still pending"), runChild("完成")])
+    expect(invalid).toMatchObject({ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("未完成") }) })
+    expect(valid).toEqual({ status: "fulfilled", value: "完成" })
+    expect(readTurnCompletionGateReport(THREAD, RUN)).toBeNull()
   })
 
   it("does not end the turn on an empty reply after a tool result", async () => {
@@ -202,16 +252,14 @@ describe("turn completion gate inside the real agent graph", () => {
   })
 
   it("gives up after the retry budget and leaves the defect on record", async () => {
-    const { model } = await runGraph([
-      scriptedAi("", { finish_reason: "stop" }),
-      scriptedAi("", { finish_reason: "stop" }),
-      scriptedAi("", { finish_reason: "stop" })
-    ])
+    const { model } = await runGraph(
+      Array.from({ length: 6 }, () => scriptedAi("", { finish_reason: "stop" }))
+    )
 
-    // 1 original + 2 retries, then the graph is allowed to end.
-    expect(model.calls).toHaveLength(3)
+    // One initial reply followed by at most five recovery attempts.
+    expect(model.calls).toHaveLength(6)
     const report = readTurnCompletionGateReport(THREAD, RUN)!
-    expect(report.retriesUsed).toBe(2)
+    expect(report.retriesUsed).toBe(5)
     expect(report.unresolved?.defect).toBe("empty_response")
   })
 

@@ -6,6 +6,7 @@ import {
   MARKET_CONTENT_DENIED
 } from "../services/market-content"
 import { getCustomSkillsDir, getPlugins } from "../storage"
+import { findWindowsReservedName } from "../../shared/windows-device-path"
 import { foregroundCommandCall, observedProcessExits } from "./foreground-command-evidence"
 /**
  * LocalSandbox: Execute shell commands locally on the host machine.
@@ -54,6 +55,7 @@ import {
   isSameMarkdownDocumentPath,
   renderPluginSkillMarkdownPlaceholders
 } from "./markdown-placeholders"
+import { findBashNullRedirect, mayRedirectToNul, resolveMsysBash } from "./windows-shell-null-redirect"
 import { replace } from "./replace"
 import { withFileOperation, withWorkspaceExecution } from "./file-operation-lock"
 import { AUTO_COMMIT_FEATURE_ENABLED, registerWorkspaceShell } from "./shell-auto-commit-lock"
@@ -547,7 +549,7 @@ interface ExecuteRawOptions {
  * because it hit BACKGROUND_ABSOLUTE_MAX_MS — distinct from a foreground
  * timeout so it does NOT trigger the sandbox-escape retry path.
  */
-type LocalExecuteResponse = ExecuteResponse & { capReached?: boolean; cancelled?: true }
+type LocalExecuteResponse = ExecuteResponse & { capReached?: boolean; cancelled?: true; notExecuted?: true }
 
 interface ShellTaskScope {
   threadId: string
@@ -4692,6 +4694,22 @@ export class LocalSandbox
     else await closing
   }
 
+  private static async deferredWindowsFileIdentity(
+    fd: Awaited<ReturnType<typeof fs.open>>,
+    pending: Promise<BigIntStats>,
+    size: number
+  ): Promise<FileIdentity | undefined> {
+    try {
+      const [stat] = await Promise.all([pending, fd.close()])
+      if (stat.isFile() && stat.nlink === 1n && stat.ino !== 0n && stat.size === BigInt(size)) {
+        return evidenceIdentity(stat)
+      }
+    } catch {
+      // Optional history evidence can fail after the actual file write succeeds.
+    }
+    return undefined
+  }
+
   private static async readFileHandleBuffer(
     fd: Awaited<ReturnType<typeof fs.open>>,
     filePath: string,
@@ -4727,7 +4745,7 @@ export class LocalSandbox
    */
   private async withFileLock<T>(
     resolvedPath: string,
-    fn: (canonicalPath: string) => Promise<T>
+    fn: (canonicalPath: string, physicalPath: string) => Promise<T>
   ): Promise<T> {
     return withFileOperation(this.workingDir, resolvedPath, "write", fn, this.abortSignal)
   }
@@ -4864,13 +4882,17 @@ export class LocalSandbox
       if (!capture) return {}
       const after = before ? await this.sampleTurnFileHandle(fd, deferClose) : undefined
       const identity = after?.size === BigInt(encoded.length) ? evidenceIdentity(after) : undefined
+      let pendingIdentity: Promise<FileIdentity | undefined> | undefined
       if (process.platform === "win32" && identity) {
         // Windows can publish the final write timestamp when the handle closes.
         closed = true
         await fd.close()
+      } else if (process.platform === "win32" && before && deferredStat) {
+        closed = true
+        pendingIdentity = LocalSandbox.deferredWindowsFileIdentity(fd, deferredStat, encoded.length)
       }
       return {
-        evidence: capture.complete(before, encoded, identity, original?.identity, original?.encoding),
+        evidence: capture.complete(before, encoded, identity ?? pendingIdentity, original?.identity, original?.encoding),
         deferredWrite: LocalSandbox.deferredWriteEvidence(encoded, deferredStat)
       }
     } catch (error) {
@@ -4923,7 +4945,8 @@ export class LocalSandbox
         content.length <= MAX_IMAGE_BYTES && Buffer.byteLength(content, "utf8") <= MAX_IMAGE_BYTES
       const capture = await observer.begin(resolvedPath, snapshotAvailable, this.abortSignal, {
         marketChecked: true,
-        firstCreatedParent
+        firstCreatedParent,
+        edit: true
       })
       if (this.isAborted) {
         await capture?.cancel()
@@ -4953,11 +4976,15 @@ export class LocalSandbox
           await fd.writeFile(buffer)
           const after = await this.sampleTurnFileHandle(fd, pending => { deferredStat = pending })
           const identity = after?.size === BigInt(buffer.length) ? evidenceIdentity(after) : undefined
+          let pendingIdentity: Promise<FileIdentity | undefined> | undefined
           if (process.platform === "win32" && identity) {
             closed = true
             await fd.close()
+          } else if (process.platform === "win32" && deferredStat) {
+            closed = true
+            pendingIdentity = LocalSandbox.deferredWindowsFileIdentity(fd, deferredStat, buffer.length)
           }
-          evidence = capture.complete(null, buffer, identity, undefined, "utf-8")
+          evidence = capture.complete(null, buffer, identity ?? pendingIdentity, undefined, "utf-8")
           deferredWrite = LocalSandbox.deferredWriteEvidence(buffer, deferredStat)
         } else {
           await fd.writeFile(content, "utf8")
@@ -5152,7 +5179,19 @@ export class LocalSandbox
       : null
   }
 
+  private windowsWritePathError(filePath: string): string | undefined {
+    if (process.platform !== "win32") return undefined
+    try {
+      const name =
+        findWindowsReservedName(filePath) ?? findWindowsReservedName(this._resolvePath(filePath))
+      return name ? `Invalid Windows file path: ${name} is a reserved device name.` : undefined
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }
+
   private async validateInternalArtifactPath(filePath: string): Promise<string | null> {
+    if (this.windowsWritePathError(filePath)) return null
     const resolvedPath = this.resolveInternalArtifactPath(filePath)
     if (!resolvedPath) return null
 
@@ -5248,6 +5287,8 @@ export class LocalSandbox
    * Override write to enforce readonly sandbox restrictions.
    */
   async write(filePath: string, content: string): Promise<WriteResult> {
+    const pathError = this.windowsWritePathError(filePath)
+    if (pathError) return { error: pathError }
     if (findProtectedMarketRoot(this._resolvePath(filePath)))
       return { error: MARKET_CONTENT_DENIED }
     // DeepAgents' automatic result eviction writes to this reserved logical
@@ -5291,6 +5332,8 @@ export class LocalSandbox
         ? updatedArgs.filePath
         : filePath
     const effectiveContent = typeof updatedArgs.content === "string" ? updatedArgs.content : content
+    const effectivePathError = this.windowsWritePathError(effectiveFilePath)
+    if (effectivePathError) return { error: effectivePathError }
     const domainError = this._validateFileWrite?.(this._resolvePath(effectiveFilePath), effectiveContent)
     if (domainError) return { error: domainError }
     if (this.isBlockedBySandbox(effectiveFilePath)) {
@@ -5421,18 +5464,21 @@ export class LocalSandbox
     const denied: FileOperationError = "permission_denied"
     if (!this.worktreeIsolation) {
       const indexed = await Promise.all(
-        files.map(async ([filePath, content], i) => ({
-          filePath,
-          content,
-          i,
-          sandboxBlocked: this.isBlockedBySandbox(filePath),
-          memoryBlocked: this.isMemoryStorageWritePath(filePath),
-          writeBlocked: await this.isWriteBlocked(filePath)
-        }))
+        files.map(async ([filePath, content], i) => {
+          let error: FileOperationError | null = null
+          if (this.windowsWritePathError(filePath)) {
+            error = "invalid_path"
+          } else if (
+            this.isBlockedBySandbox(filePath) ||
+            this.isMemoryStorageWritePath(filePath) ||
+            (await this.isWriteBlocked(filePath))
+          ) {
+            error = denied
+          }
+          return { filePath, content, i, error }
+        })
       )
-      const allowed = indexed.filter(
-        (entry) => !entry.sandboxBlocked && !entry.memoryBlocked && !entry.writeBlocked
-      )
+      const allowed = indexed.filter((entry) => !entry.error)
       const allowedResults =
         allowed.length > 0
           ? await super.uploadFiles(
@@ -5442,8 +5488,8 @@ export class LocalSandbox
       const results: FileUploadResponse[] = new Array(files.length)
       let allowedIndex = 0
       for (const entry of indexed) {
-        if (entry.sandboxBlocked || entry.memoryBlocked || entry.writeBlocked) {
-          results[entry.i] = { path: entry.filePath, error: denied }
+        if (entry.error) {
+          results[entry.i] = { path: entry.filePath, error: entry.error }
         } else {
           const response = allowedResults[allowedIndex++]
           results[entry.i] = response
@@ -5454,6 +5500,9 @@ export class LocalSandbox
     }
     return Promise.all(
       files.map(async ([filePath, content]) => {
+        if (this.windowsWritePathError(filePath)) {
+          return { path: filePath, error: "invalid_path" }
+        }
         if (
           this.isBlockedBySandbox(filePath) ||
           this.isMemoryStorageWritePath(filePath) ||
@@ -5504,6 +5553,8 @@ export class LocalSandbox
     newString: string,
     replaceAll = false
   ): Promise<EditResult> {
+    const pathError = this.windowsWritePathError(filePath)
+    if (pathError) return { error: pathError }
     if (this.isBlockedBySandbox(filePath)) {
       return { error: `Access denied — '${filePath}' is restricted by sandbox policy.` }
     }
@@ -5545,6 +5596,8 @@ export class LocalSandbox
       typeof updatedArgs.newString === "string" ? updatedArgs.newString : newString
     const effectiveReplaceAll =
       typeof updatedArgs.replaceAll === "boolean" ? updatedArgs.replaceAll : replaceAll
+    const effectivePathError = this.windowsWritePathError(effectiveFilePath)
+    if (effectivePathError) return { error: effectivePathError }
     if (this.isBlockedBySandbox(effectiveFilePath)) {
       return {
         error: `Access denied — '${effectiveFilePath}' is restricted by sandbox policy.`
@@ -5586,7 +5639,7 @@ export class LocalSandbox
       }
       let harnessStage: HarnessStageAttribution | undefined
       const managedWorkflowScriptEdit = managedWorkflowScriptPath !== null
-      const result = await this.withFileLock(resolvedPath, async (canonicalPath) => {
+      const result = await this.withFileLock(resolvedPath, async (canonicalPath, physicalPath) => {
         if (this.isAborted) {
           return { error: "文件编辑已取消。" }
         }
@@ -5633,6 +5686,11 @@ export class LocalSandbox
           const observer = managedWorkflowScriptEdit
             ? undefined
             : this.eligibleTurnFileObserver(effectiveFilePath, resolvedPath, canonicalPath)
+          const pendingWrite = observer?.waitForPendingWrite?.(physicalPath, this.abortSignal)
+          if (pendingWrite) {
+            await pendingWrite
+            if (this.isAborted) return { error: "文件编辑已取消。" }
+          }
           const snapshot = managedCapability
             ? { buffer: await LocalSandbox.readFileHandleBuffer(managedCapability.handle, effectiveFilePath) }
             : await this.readResolvedFileBuffer(resolvedPath, effectiveFilePath, undefined, !!observer)
@@ -5692,7 +5750,7 @@ export class LocalSandbox
                     resolvedPath,
                     buffer.length <= MAX_IMAGE_BYTES && encoded.length <= MAX_IMAGE_BYTES,
                     this.abortSignal,
-                    { marketChecked: true }
+                    { marketChecked: true, edit: true }
                   )
                 : undefined
               if (this.isAborted) {
@@ -6309,6 +6367,40 @@ export class LocalSandbox
         LocalSandbox._resolvedShellPromise = null
       }
     }
+  }
+
+  private async nullRedirectFailure(
+    command: string,
+    mode: WindowsSandboxMode,
+    cwd: string
+  ): Promise<LocalExecuteResponse | undefined> {
+    // Restricted Windows execution picks PowerShell/cmd. A retry outside the
+    // sandbox enters this check again with the interpreter for that attempt.
+    if (process.platform !== "win32" || mode !== "none" || !mayRedirectToNul(command)) return
+    const shell = await LocalSandbox.resolveShell()
+    if (!await resolveMsysBash(shell, cwd, this.env)) return
+    return LocalSandbox.checkMsysCommand(command)
+  }
+
+  private static async checkMsysCommand(command: string): Promise<LocalExecuteResponse | undefined> {
+    const redirect = await findBashNullRedirect(command)
+    if (!redirect) return
+    return {
+      output: `Command was not started: this Git Bash input contains a possible redirection to the Windows reserved name NUL. ${redirect.advice}`,
+      exitCode: 1,
+      truncated: false,
+      notExecuted: true
+    }
+  }
+
+  private async checkHookNullRedirect(command: string, cwd: string, preResult: HookResult | null) {
+    if (process.platform !== "win32" || this.windowsSandbox !== "none") return
+    const updated = LocalSandbox.mergeUpdatedInput({ command, cwd }, preResult?.updatedInput)
+    const effective = typeof updated.command === "string" && updated.command.trim() ? updated.command : command
+    if (!mayRedirectToNul(effective)) return
+    const effectiveCwd = updated.cwd !== cwd && typeof updated.cwd === "string" && updated.cwd.trim()
+      ? this.resolveExecutionCwd(updated.cwd) : cwd
+    return this.nullRedirectFailure(effective, this.windowsSandbox, effectiveCwd)
   }
 
   private static async resolveCommandShellSyntax(
@@ -7543,6 +7635,8 @@ export class LocalSandbox
     if (preResult?.blocked || preResult?.decision === "block") {
       return `[Hook blocked] ${preResult.stdout || preResult.reason || "execute was blocked by a hook"}`
     }
+    const invalid = await this.checkHookNullRedirect(command, requestedCwd, preResult)
+    if (invalid) return invalid.output
     const humanGateLease = await this.requestHumanGateForExecute(
       preResult,
       taskAbortController.signal
@@ -8419,6 +8513,8 @@ export class LocalSandbox
         truncated: false
       }
     }
+    const invalid = await this.checkHookNullRedirect(command, requestedCwd, preResult)
+    if (invalid) return invalid
     const humanGateLease = await this.requestHumanGateForExecute(preResult, signal)
     if (
       (this.foregroundCommandLifecycle ?? this.backgroundCommandLifecycle) &&
@@ -8995,9 +9091,18 @@ export class LocalSandbox
           truncated: false
         }
       }
+      let launchShell = shell
+      if (isWindows && isBashLikeShell && mayRedirectToNul(command)) {
+        const msys = await resolveMsysBash(shell, effectiveCwd, executionEnv)
+        if (msys) {
+          const invalid = await LocalSandbox.checkMsysCommand(command)
+          if (invalid) return invalid
+          launchShell = msys
+        }
+      }
       const result = await this.executeOnce(
         effectiveCommand,
-        shell,
+        launchShell,
         isWindows,
         effectiveTimeout,
         overrideAbortSignal,
@@ -9045,6 +9150,8 @@ export class LocalSandbox
       }
     }
 
+    const invalid = await this.nullRedirectFailure(command, effectiveSandboxMode, effectiveCwd)
+    if (invalid) return invalid
     const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(effectiveSandboxMode)
     const worktreeViolation = this.worktreeIsolation
       ? getWorktreeShellIsolationViolation(
@@ -9176,10 +9283,13 @@ export class LocalSandbox
     if (!capture) return run()
     // Stage at command start, like write/edit capture it right before mutating.
     const harnessStage = this.captureHarnessStageForShellEdit()
+    let result: LocalExecuteResponse | undefined
     try {
-      return await run()
+      result = await run()
+      return result
     } finally {
-      await this.applyShellFileCapture(capture, harnessStage)
+      if (result?.notExecuted) capture.discard()
+      else await this.applyShellFileCapture(capture, harnessStage)
     }
   }
 

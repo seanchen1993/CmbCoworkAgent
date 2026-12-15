@@ -30,7 +30,7 @@ it("keeps a completed capture available when its temporary marker survives", asy
     const event = "483d4155-65b4-4746-9dc2-7f65c366ca64"
     const marker = await reserveIncompleteCapture("thread", "turn", "1", event)
     marker.keep()
-    db.prepare("INSERT INTO turn_file_capture_events VALUES ('thread','turn',?,'recorded')").run(event)
+    db.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('thread','turn',?,'recorded')").run(event)
     const adapter = new NativeSqliteAdapter(db)
     writer.exec("BEGIN IMMEDIATE")
     expect(fallbackIncompleteTurns(() => adapter, "thread", ["turn"])).toEqual([])
@@ -251,8 +251,8 @@ it("coalesces recovered gaps and leaves a live cancellation and committed record
       await writeFile(path.join(directory, `${prefix}-${event(number)}`), "")
     }
     for (const id of [recorded, admitted]) await writeFile(path.join(directory, `${prefix}-${id}`), "")
-    database.prepare("INSERT INTO turn_file_capture_events VALUES ('thread','turn',?,'recorded')").run(recorded)
-    database.prepare("INSERT INTO turn_file_capture_events VALUES ('thread','turn',?,'pending')").run(admitted)
+    database.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('thread','turn',?,'recorded')").run(recorded)
+    database.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('thread','turn',?,'pending')").run(admitted)
     await initializeTurnFileCaptureSidecars(file)
     const cancelled = await reserveIncompleteCapture("thread", "turn", "1", event(522))
 

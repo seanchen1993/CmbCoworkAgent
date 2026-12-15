@@ -10,7 +10,7 @@ const state = vi.hoisted(() => ({
   ]
 }))
 vi.mock("../storage", () => ({ getGlobalRoutingMode: () => "auto",
-  DEFAULT_MAX_TOKENS: 128000, DEFAULT_TOP_P: 0.95, DEFAULT_TOP_K: 40 }))
+  DEFAULT_MAX_TOKENS: 128000 }))
 vi.mock("../models/registry", () => ({
   getAvailableModelConfigOrDefault: () => state.models[0],
   getModelByTier: (tier: string) => state.models.find((model) => model.tier === tier),
@@ -45,14 +45,16 @@ function visit(node: ts.Node): void {
 visit(source)
 if (!routingInput) throw new Error("Agent invocation routing entry not found")
 const inputFor = new Function("runExecutionContext", "getGlobalRoutingMode", "requestedModelId",
-  "routingDecisionMessage", "effectiveMessage", "threadId", `const managedExecution = false; return (${routingInput})`) as
+  "routingDecisionMessage", "effectiveMessage", "threadId", "metadata", `const managedExecution = false; return (${routingInput})`) as
   (context: Partial<AgentRunExecutionContext>, globalMode: () => string, model: string,
-    routingMessage: string, message: string, thread: string) => StandardTurnRoutingInput
+    routingMessage: string, message: string, thread: string, metadata?: Record<string, unknown>) => StandardTurnRoutingInput
 
 beforeEach(() => { state.models[0].apiKey = "fixture" })
 it.each(["bot", "desktop", "im"] as const)("retains global auto routing without an opt-in (%s)", async (source) => {
-  const result = await resolveStandardTurnRouting(inputFor({ source }, () => "auto",
-    "custom:bot-choice", "你好", "你好", "thread"))
+  const metadata = { model: "custom:bot-choice" }
+  const input = inputFor({ source }, () => "auto", metadata.model, "你好", "你好", "thread", metadata)
+  expect(input.threadMetadata).toBe(source === "desktop" ? metadata : undefined)
+  const result = await resolveStandardTurnRouting(input)
   expect(result.effectiveModelId).toBe("custom:auto-choice")
 })
 it("keeps the explicit Bot model as the only candidate under global auto routing", async () => {

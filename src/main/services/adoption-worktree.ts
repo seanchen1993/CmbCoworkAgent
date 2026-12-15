@@ -1,3 +1,4 @@
+import { backgroundGitExecutable } from "./background-git"
 import { execFile, type ExecFileException } from "child_process"
 import { readFile, realpath, stat } from "fs/promises"
 import { dirname, join, resolve } from "path"
@@ -64,7 +65,8 @@ export class AdoptionWorktrees {
     this.activeGitProbes++
     const startedAt = Date.now()
     try {
-      const { stdout } = await exec("git", ["rev-parse", "--is-inside-work-tree"], {
+      const executable = await backgroundGitExecutable()
+      const { stdout } = await exec(executable, ["rev-parse", "--is-inside-work-tree"], {
         cwd: dir,
         timeout: 5000,
         killSignal: "SIGKILL",

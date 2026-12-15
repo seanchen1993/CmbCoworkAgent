@@ -108,8 +108,16 @@ export interface HarnessCatalogShutdownRequest {
   type: "shutdown"
 }
 
+export interface SidebarFeatureTimesRequest {
+  type: "read-sidebar-feature-times"
+  requestId: number
+  featureBindingStorePath: string
+  cancelBuffer: SharedArrayBuffer
+}
+
 export type HarnessCatalogWorkerRequest =
   | HarnessCatalogReadRequest
+  | SidebarFeatureTimesRequest
   | HarnessProjectContextReadRequest
   | HarnessDialogTipsReadRequest
   | HarnessLeanTokenReadRequest
@@ -123,7 +131,7 @@ export interface HarnessCatalogReadSuccess {
 }
 
 export interface HarnessCatalogReadFailure {
-  type: "read-page-result"
+  type: "read-page-result" | "read-sidebar-feature-times-result"
   requestId: number
   ok: false
   error: { message: string; stack?: string; code?: string }
@@ -177,6 +185,12 @@ export interface HarnessCatalogShutdownComplete {
 
 export type HarnessCatalogWorkerResponse =
   | HarnessCatalogReadSuccess
+  | {
+      type: "read-sidebar-feature-times-result"
+      requestId: number
+      ok: true
+      result: Record<string, number>
+    }
   | HarnessCatalogReadFailure
   | HarnessProjectContextReadSuccess
   | HarnessProjectContextReadFailure
