@@ -250,17 +250,37 @@ it("reports partial success and persists write blockage without affecting read",
   await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toHaveLength(1)
 })
 
-it("continues after a read failure, rejects failed read content, and allows valid write deposition", async () => {
+it("continues after a read failure, keeps valid local read content usable for read-only flows, and rejects missing read content", async () => {
   await seed(true)
   mocks.syncKnowledgeRepository.mockRejectedValueOnce(new Error("network failed"))
   const result = await syncKnowledgeBase(item.idKey)
   expect(result.status).toBe("partial")
   expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(2)
-  await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toEqual([])
-  await expect(assertSelectableKnowledgeBaseIds([item.idKey])).rejects.toThrow("当前不可用")
+  await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toEqual([
+    { id: item.idKey, name: item.name, path: knowledgeDirectory(item.idKey, "read") }
+  ])
+  await expect(assertSelectableKnowledgeBaseIds([item.idKey])).resolves.toEqual([item.idKey])
   await expect(prepareKnowledgeDeposition([item.idKey])).resolves.toEqual({
     path: knowledgeDirectory(item.idKey, "write")
   })
+  await rm(knowledgeDirectory(item.idKey, "read"), { recursive: true, force: true })
+  await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toEqual([])
+  await expect(assertSelectableKnowledgeBaseIds([item.idKey])).rejects.toThrow("当前不可用")
+})
+
+it("still requires successful read status for artifact archive knowledge bases", async () => {
+  const archive = { ...item, idKey: "kb-archive", knowledgeType: 1 as const }
+  const saved = mergeCloudKnowledgeState(null, [archive])
+  saved.knowledgeBases[0].workspaces = [
+    { role: "read", status: "success", lastError: null },
+    { role: "write", status: "success", lastError: null }
+  ]
+  await mkdir(join(knowledgeDirectory(archive.idKey, "read"), ".git"), { recursive: true })
+  await mkdir(join(knowledgeDirectory(archive.idKey, "write"), ".git"), { recursive: true })
+  await writeKnowledgeState(saved)
+  mocks.syncKnowledgeRepository.mockRejectedValueOnce(new Error("network failed"))
+  await syncKnowledgeBase(archive.idKey)
+  await expect(resolveArtifactArchiveWorkspace(archive.idKey)).rejects.toThrow("当前不可用")
 })
 
 it("preserves unchanged project bindings and allows explicit clearing", async () => {
