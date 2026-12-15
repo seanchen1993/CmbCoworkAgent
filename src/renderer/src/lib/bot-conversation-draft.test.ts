@@ -586,9 +586,10 @@ describe("drafts that remain with an unlinked native thread", () => {
     stop()
   })
 
-  it("links a POSIX picker name as a path-free excerpt without modifying the original", async () => {
+  it.each(["\\", "\r", "\n"])("links a POSIX name containing %j as a path-free excerpt", async separator => {
     const { botDraftExcerpts, parseBotExcerpts } = await import("../../../shared/bots/attachment-excerpts")
-    const original = { ...file, filename: "报告\\.txt", filePath: "/private/报告\\.txt", mimeType: "text/plain" }
+    const filename = "报告" + separator + ".txt"
+    const original = { ...file, filename, filePath: "/private/" + filename, mimeType: "text/plain" }
     const source = fixture()
     source.publish({ draftInput: "inspect", draftAttachments: [original] })
     preserveLinkComposerDraft(source.context, ref)
@@ -600,7 +601,7 @@ describe("drafts that remain with an unlinked native thread", () => {
       expect(excerpts).toMatchObject([{ filename: "报告_.txt", content: original.content }])
       expect(excerpts![0]).not.toHaveProperty("filePath")
       expect(parseBotExcerpts(excerpts)).toEqual({ excerpts })
-      expect(original.filename).toBe("报告\\.txt")
+      expect(original.filename).toBe(filename)
       expect(() => parseBotExcerpts([{ ...excerpts![0], filename: original.filename }])).toThrow("摘要")
     } finally {
       stop()

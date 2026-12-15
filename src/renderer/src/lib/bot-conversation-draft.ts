@@ -369,8 +369,10 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
   const attachments = draft.attachments.some(file => !file.botInputId && !file.originalUnavailable)
     ? draft.attachments.map(file => {
         if (file.botInputId || file.originalUnavailable) return file
-        // A POSIX picker basename may contain backslashes. An excerpt has no native grant.
-        const excerpt = { ...file, filename: file.filename.replaceAll("\\", "_"), originalUnavailable: true as const }
+        // POSIX names can contain backslashes or line breaks. Excerpts require a single path-free label.
+        const excerpt = {
+          ...file, filename: file.filename.replace(/[\\\r\n]/g, "_"), originalUnavailable: true as const
+        }
         if (!file.embeddedImageCount) return excerpt
         return { ...excerpt, embeddedImageCount: undefined,
           visualNotice: "草稿只转入了文档文字，请在 Bot 会话中重新上传原件以读取图片。" }
