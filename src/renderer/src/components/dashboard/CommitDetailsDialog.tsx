@@ -26,6 +26,7 @@ import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { TraceExplorer } from "./TraceHistoryDialog"
+import { CommitShaButton } from "./CopyIdButton"
 import { DrilldownArrow } from "./DrilldownArrow"
 import { CommitAdoptionTraceDialog } from "./CommitAdoptionTraceDialog"
 import { UncommittedCodeAnalysisPanel, type UncommittedScope } from "./UncommittedCodeDialog"
@@ -163,6 +164,11 @@ function CommitRow({
             {displayRepo}
           </span>
         )}
+        {item.commitSha ? (
+          <div className="-ml-1 mt-0.5">
+            <CommitShaButton sha={item.commitSha} />
+          </div>
+        ) : null}
       </td>
       <td className="max-w-[150px] px-3 py-2 text-xs">
         <span className="block truncate font-mono text-muted-foreground" title={item.branch}>

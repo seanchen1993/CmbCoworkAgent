@@ -1186,6 +1186,18 @@ export function insertGenEvent(row: GenIndexRow): boolean {
   }
 }
 
+/** The commit gate only needs existence. Avoid fetching source and hash blobs. */
+export function hasPendingGenForFile(
+  filePath: string,
+  minCreatedAt: number,
+  maxCreatedAt?: number
+): boolean {
+  return !!db?.exec(
+    "SELECT 1 FROM gen_events WHERE file_path=? AND measured=0 AND created_at BETWEEN ? AND ? LIMIT 1",
+    [filePath, minCreatedAt, maxCreatedAt ?? Number.MAX_SAFE_INTEGER]
+  )[0]?.values.length
+}
+
 /**
  * Find all unmeasured gen events for a file within the retention window,
  * newest first. Returns an empty array when none exists.

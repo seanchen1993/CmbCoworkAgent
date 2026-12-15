@@ -48,13 +48,9 @@ vi.mock("./git-panel", async (load) => ({
   ...(await load<typeof import("./git-panel")>()),
   recordGitCommitHistoryAsync: mock.history
 }))
-vi.mock("../services/adoption-tracker", async (load) => ({
-  ...(await load<typeof import("../services/adoption-tracker")>()),
-  measureForCommit: mock.adoption
-}))
 vi.mock("../services/git-hook-service", async (load) => ({
   ...(await load<typeof import("../services/git-hook-service")>()),
-  markInAppCommitProcessed: vi.fn()
+  recordInAppCommitForAdoption: mock.adoption
 }))
 
 const container = realpathSync(mkdtempSync(path.join(tmpdir(), "task-commit-preview-")))
@@ -1507,7 +1503,7 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
       expect.stringContaining("DELETE FROM task_commit_edits"),
       expect.arrayContaining(["task", "v1"])
     )
-    expect(mock.adoption).toHaveBeenCalledWith([], sha, expect.any(Number), target)
+    expect(mock.adoption).toHaveBeenCalledWith(target, sha, expect.any(Number))
     expect(mock.history).toHaveBeenCalledWith(
       expect.objectContaining({ workspacePath: target, commitSha: sha })
     )

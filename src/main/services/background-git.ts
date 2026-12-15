@@ -4,6 +4,10 @@ import { access, realpath, stat } from "node:fs/promises"
 import { posix as path } from "node:path"
 import { promisify } from "node:util"
 
+// Background collection on managed Windows desktops can spend several seconds
+// just starting Git. Interactive edit capture has a separate, shorter budget.
+export const ADOPTION_GIT_TIMEOUT_MS = 20_000
+
 const exec = promisify(execFile)
 const appleShim = "/usr/bin/git"
 const cacheMs = 60_000

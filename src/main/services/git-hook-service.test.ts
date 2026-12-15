@@ -48,6 +48,7 @@ vi.mock("./adoption-tracker", () => ({
   getCommitMeasurementStatus: vi.fn(async (): Promise<string | null> => null),
   hasPendingGenerationsForCommit: vi.fn(() => false),
   isCodeFile: vi.fn(() => true),
+  queuePublishedCommit: vi.fn(() => true),
   measureForCommit: vi.fn(async () => true)
 }))
 vi.mock("./code-adoption-push-updater", () => ({
@@ -79,6 +80,7 @@ import {
   getWorktreeTransferPathsForCommit,
   getCommitMeasurementStatus,
   hasPendingGenerationsForCommit,
+  queuePublishedCommit,
   measureForCommit
 } from "./adoption-tracker"
 import { trackEvent } from "./event-reporter"
@@ -86,6 +88,7 @@ import {
   getGitHookStatus,
   installGitHooks,
   markInAppCommitProcessed,
+  recordInAppCommitForAdoption,
   scheduleAutoInstallGitHooksForPath,
   syncGitHookEvents,
   syncRegisteredGitHookEvents
@@ -222,6 +225,96 @@ describe("reconcile backstop vs in-app commits", () => {
       .mock.calls.filter(([eventName]) => eventName === "git.commit.created")
       .map(([, , properties]) => properties as Record<string, unknown>)
   }
+
+  it("does not suppress fallback collection until an app commit is durable", async () => {
+    const { repoRoot, sha } = makeRepo()
+    const root = git(repoRoot, "rev-parse", "--show-toplevel")
+    const key = createHash("sha1").update(root.toLowerCase()).digest("hex")
+    const time = Date.now()
+    vi.mocked(queuePublishedCommit).mockReturnValueOnce(false)
+    await recordInAppCommitForAdoption(root, sha, time)
+    expect(existsSync(join(eventsDir, key, "processed-commits.json"))).toBe(false)
+    await recordInAppCommitForAdoption(root, sha, time)
+    expect(queuePublishedCommit).toHaveBeenCalledWith(root, sha, time)
+    expect(await readProcessedSet(key)).toEqual([sha])
+  })
+
+  it.each([false, true])(
+    "avoids a second event if the app publishes mid-sweep (job persisted: %s)",
+    async (persisted) => {
+      vi.mocked(trackEvent).mockClear()
+      const { repoRoot } = makeRepo()
+      const root = git(repoRoot, "rev-parse", "--show-toplevel")
+      const key = createHash("sha1").update(root.toLowerCase()).digest("hex")
+      await syncGitHookEvents(repoRoot)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      const sha = commitChange(repoRoot, "export const duringSweep = true\n")
+      vi.mocked(hasPendingGenerationsForCommit).mockReturnValueOnce(true)
+      vi.mocked(queuePublishedCommit).mockReturnValueOnce(persisted)
+      vi.mocked(measureForCommit).mockImplementationOnce(async () => {
+        await recordInAppCommitForAdoption(root, sha, Date.now())
+        return true
+      })
+      await syncGitHookEvents(repoRoot)
+      expect(await readProcessedSet(key)).toContain(sha)
+      expect(commitEvents()).toEqual([])
+    }
+  )
+
+  it("retries a timed-out measurement on unchanged HEAD once, without hot polling", async () => {
+    vi.mocked(trackEvent).mockClear()
+    const { repoRoot } = makeRepo()
+    const root = git(repoRoot, "rev-parse", "--show-toplevel")
+    const key = createHash("sha1").update(root.toLowerCase()).digest("hex")
+    const checkpoint = () =>
+      JSON.parse(readFileSync(join(eventsDir, key, "commit-cursor.json"), "utf8"))
+    await syncGitHookEvents(repoRoot)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const sha = commitChange(repoRoot, "export const retry = 1\n")
+    vi.mocked(hasPendingGenerationsForCommit).mockReturnValueOnce(true)
+    vi.mocked(measureForCommit).mockResolvedValueOnce(false)
+    await syncGitHookEvents(repoRoot)
+    expect(checkpoint().pending).toMatchObject([{ sha, attempts: 1 }])
+    const calls = vi.mocked(measureForCommit).mock.calls.length
+    await syncGitHookEvents(repoRoot)
+    expect(vi.mocked(measureForCommit).mock.calls).toHaveLength(calls)
+    expect(commitEvents()).toHaveLength(0)
+    const clock = vi.spyOn(Date, "now").mockReturnValue(checkpoint().pending[0].retryAt + 1)
+    try {
+      vi.mocked(getCommitMeasurementStatus).mockResolvedValueOnce("completed")
+      await syncGitHookEvents(repoRoot)
+      await syncGitHookEvents(repoRoot)
+      expect(commitEvents().map((e) => e.commitSha)).toEqual([sha])
+      expect(checkpoint().pending).toEqual([])
+      expect(await readProcessedSet(key)).toContain(sha)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("resumes the saved SHA after a restart and branch switch", async () => {
+    vi.mocked(trackEvent).mockClear()
+    const { repoRoot, sha: original } = makeRepo()
+    const root = git(repoRoot, "rev-parse", "--show-toplevel")
+    const key = createHash("sha1").update(root.toLowerCase()).digest("hex")
+    const sha = commitChange(repoRoot, "export const beforeSwitch = 1\n")
+    const time = Number(git(repoRoot, "show", "-s", "--format=%ct", sha)) * 1000
+    git(repoRoot, "checkout", "--quiet", "--detach", original)
+    mkdirSync(join(eventsDir, key), { recursive: true })
+    writeFileSync(
+      join(eventsDir, key, "commit-cursor.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        headSha: sha,
+        reflogMtimeMs: 0,
+        pending: [{ sha, commitTimeMs: time, attempts: 1, retryAt: 0 }]
+      })
+    )
+    vi.mocked(hasPendingGenerationsForCommit).mockReturnValueOnce(true)
+    await syncGitHookEvents(repoRoot)
+    expect(measureForCommit).toHaveBeenCalledWith(expect.any(Array), sha, time, root)
+    expect(commitEvents().map((e) => e.commitSha)).toEqual([sha])
+  })
 
   it("re-emits an unmarked commit with a durable job (recovered backstop commit)", async () => {
     vi.mocked(trackEvent).mockClear()
