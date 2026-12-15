@@ -16,6 +16,7 @@ export function deliveryReceiptLabel(status?: AttachmentReceiptStatus) {
 /** A detached work draft owns its extracted text, never the Bot's file capability. */
 export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
   if (!file.botInputId) return file
+  if (file.fileInfoOnly) return { ...file, filePath: "", botInputId: undefined }
   if (attachmentVisualCount(file))
     throw new Error("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
   const { attachmentId, filename, content, mimeType, size, truncated } = withoutOriginalReference(file)
@@ -52,7 +53,9 @@ export function describeRecipientDelivery(recipient: BotAttachmentRecipient, nam
   const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${describeDelivery(recipient.scope)}`]
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${file.filename}`
-    if (file.excerptOnly) {
+    if (file.mode === "info") {
+      lines.push(`${label} — 仅文件信息，未提取正文`)
+    } else if (file.excerptOnly) {
       lines.push(`${label} — 仅发送已保存的文字摘要（无原件）`)
     } else if (file.mode === "images") {
       lines.push(`${label} — ${file.kind === "image" ? "发送独立图片" : `发送文档内容和 ${file.imageCount} 张图`}`)

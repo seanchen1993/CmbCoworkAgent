@@ -8,7 +8,7 @@ import path from "node:path"
 import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { FileJobManager, missingFigureBytes, validateFileJobBudget, type ObservedFileJobBudget, type PreparedFileJob } from "./file-job-manager"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../shared/file-jobs"
-import { attachmentImages, chatUploadExtensions, isChatImagePath, attachmentFileLimitError, DEFAULT_ATTACHMENT_TOTAL_CHARS,
+import { attachmentImages, isChatImagePath, attachmentFileLimitError, DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES, type FileAttachment, type AttachmentFileSelectionResult } from "../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded, type StableFileHandle } from "./services/stable-file-handle"
 import { assertChatAttachmentWindow } from "./ipc/chat-attachment-window"
@@ -107,11 +107,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
         result = await stageChatImage(threadId, filename, bytes, options)
       } else {
         const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
-        const parseName = source.kind === "workspace" && !chatUploadExtensions.includes(path.extname(filename).toLowerCase())
-          ? filename + ".txt" : filename
-        if (parseName !== filename && new Uint8Array(bytes).subarray(0, 8192).includes(0))
-          throw new Error("工作区文件无法作为文本读取")
-        const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: parseName, bytes,
+        const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: filename, bytes, chatFile: true,
           ...(source.kind === "workspace" ? { allowHtmlSource: true as const } : {}) }, maxLength || 1,
           "file-job:" + randomUUID(), true, signal)
         assertCurrent()
@@ -119,7 +115,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
           throw new Error("没有剩余的附件正文额度，请减少附件或切换模型后重试")
         const fitted = textLimitWithImages && parsed.embeddedImageCount
           ? fitDocumentExcerpt(parsed, await textLimitWithImages(parsed.embeddedImageCount)) : parsed
-        result = await stageOrdinaryDocument(threadId, { ...fitted, filename, filePath }, {
+        result = await stageOrdinaryDocument(threadId, { ...fitted, filename, filePath: fitted.fileInfoOnly ? "" : filePath }, {
           ...draft, assertCurrent: () => { assertCurrent(); return draft.assertCurrent() }
         }, maxLength, signal, jobToken)
       }
@@ -219,8 +215,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     watch(event)
     const owner = event.sender.id, draft = scopeKey(owner, scope)
     const adapter = await captureAdapter(scope, event, () => { win(event) })
-    const selection = await dialog.showOpenDialog(window, { title: "选择附件", properties: ["openFile", "multiSelections"],
-      ...(scope.kind === "thread" ? { filters: [{ name: "支持的文件", extensions: chatUploadExtensions.map(ext => ext.slice(1)) }] } : {}) })
+    const selection = await dialog.showOpenDialog(window, { title: "选择附件", properties: ["openFile", "multiSelections"] })
     if (selection.canceled) return { canceled: true, files: [] }
     if (selection.filePaths.length > MAX_ATTACHMENT_PICKER_FILES || picks.size + selection.filePaths.length > 512)
       throw new Error("文件选择数量超过上限")
@@ -289,9 +284,8 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         // Only a native picker grant supplies a host-verified basename with literal POSIX backslashes.
         const nativePick = source.kind === "selected" && process.platform !== "win32"
         if (!filename || typeof filename !== "string" || filename.length > 512 || /[/\0]/.test(filename) ||
-            (!nativePick && filename.includes("\\")) ||
-            (scope.kind === "thread" && source.kind !== "workspace" &&
-              !chatUploadExtensions.includes(path.extname(filename).toLowerCase()))) throw new Error("附件格式或大小无效")
+            (!nativePick && filename.includes("\\")) || /[\r\n]/.test(filename) ||
+            filename === "." || filename === ".." || !filename.trim()) throw new Error("附件名称无效")
         const sizeError = attachmentFileLimitError(filename, size)
         if (sizeError) throw new Error(sizeError)
         const saved = snap

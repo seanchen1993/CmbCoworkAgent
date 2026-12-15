@@ -2,7 +2,7 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, labelId, validateNewChatFiles, newChatFileLabels,
+import { newChatInfoNotice, addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, labelId, validateNewChatFiles, newChatFileLabels,
   newChatFileText, rollbackRecordedNewChatHandoff, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
@@ -298,4 +298,12 @@ it("rejects a large complete source selection before reading any File or calling
     "owner", undefined, files, [], () => true)).rejects.toThrow("100 MiB")
   expect(arrayBuffer).not.toHaveBeenCalled()
   expect(attachFileBytes).not.toHaveBeenCalled()
+})
+
+it("requires a first-send notice for private and group metadata receipts, regardless of name", () => {
+  const ordinary = retained("same.ts")
+  const info = { ...ordinary, fileInfoOnly: true as const, content: "", filePath: "" }
+  expect(newChatInfoNotice([ordinary])).toBeUndefined()
+  expect(newChatInfoNotice([ordinary, info])).toContain("仅发送文件名和大小")
+  expect(newChatInfoNotice([info, info])?.split("\n").slice(1)).toEqual(["same.ts", "same.ts"])
 })

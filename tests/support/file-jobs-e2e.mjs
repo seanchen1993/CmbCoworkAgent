@@ -478,7 +478,13 @@ async function verifyJobLifetime({ page, app, workspacePath }) {
   console.log("Host rejected the used grant, replaced original, full budget, old workspace and pre-reload ticket")
 }
 
-export async function verifyProjectJobs({ page, workspacePath, requests, png, large = false }) {
+function checkFormats(body, marker) {
+  const text = JSON.stringify(body)
+  assert.ok(text.includes(marker) && text.includes("payload.pdf") && text.includes("仅文件信息"), marker)
+  assert.doesNotMatch(text, /BINARY_SENTINEL/)
+}
+
+export async function verifyProjectJobs({ page, workspacePath, requests, png, large = false, formats = false }) {
   const threads = await page.evaluate(async workspacePath => {
     const threads = []
     for (const [kind, metadata] of [
@@ -511,6 +517,11 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     await editor.fill(question + " ")
     await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
     await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
+    if (formats) {
+      await dispatchFiles(page, editor, [["payload.pdf", "BINARY_SENTINEL"], ["settings.toml", "D2_PROJECT_CONFIG"]])
+      await chat.getByRole("button", { name: "移除附件 settings.toml" }).waitFor()
+      await chat.getByRole("status").filter({ hasText: "payload.pdf — 仅文件信息" }).first().waitFor()
+    }
     if (large) {
       await dispatchFiles(page, editor, [["project.txt", { largeExcerpt: "D1_PROJECT" }]])
       await chat.getByRole("status").filter({ hasText: "project.txt — 发送文字和可读附件内容" }).first().waitFor()
@@ -523,6 +534,7 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     const image = content.findIndex(part => part.type === "image_url")
     const beforeImage = JSON.stringify(content.slice(0, image))
     assert.ok(beforeImage.includes(question) && beforeImage.includes("Row 1"))
+    if (formats) checkFormats(content, "D2_PROJECT_CONFIG")
     if (large) assert.ok(JSON.stringify(content).includes("D1_LONG_BODY"))
     assert.ok(JSON.stringify(content.slice(image + 1)).includes(after))
   }
@@ -548,7 +560,7 @@ async function verifyLiteralCopy(page, row, button, literal) {
   }
 }
 
-export async function verifyBotJobs({ page, png, requests, baseUrl, large = false, releasePrivate, stopQuestion, botStopEarly }) {
+export async function verifyBotJobs({ page, png, requests, baseUrl, large = false, formats = false, releasePrivate, stopQuestion, botStopEarly }) {
   const groupTitle = "B file job group"
   const privateTitle = "B file job visual"
   const privateThread = await page.evaluate(async ({ baseUrl, groupTitle, privateTitle }) => {
@@ -574,12 +586,18 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await privateEditor.click()
   await dispatchFiles(page, privateEditor, [["b-private.txt", large ? { largeExcerpt: "PRIVATE_SOURCE_318" } : "PRIVATE_SOURCE_318", "text/plain"]], privateQuestion, true)
   await privateChat.getByRole("button", { name: "移除附件 b-private.txt" }).waitFor()
+  if (formats) {
+    await dispatchFiles(page, privateEditor, [["payload.pdf", "BINARY_SENTINEL"], ["build.rs", "D2_PRIVATE_SOURCE"]])
+    await privateChat.getByRole("button", { name: "移除附件 build.rs" }).waitFor()
+    await privateChat.getByRole("button", { name: "移除附件 payload.pdf" }).waitFor()
+  }
   await privateEditor.press("End")
   await page.keyboard.insertText(" private trailing question")
   await privateEditor.press("Enter")
   const privateBody = JSON.stringify(await waitForCall(requests, privateQuestion, "image-history"))
   assert.match(privateBody, /B private pasted content[\s\S]*PRIVATE_SOURCE_318[\s\S]*private trailing question/)
   assert.doesNotMatch(privateBody, /<attachment filename=/)
+  if (formats) checkFormats(privateBody, "D2_PRIVATE_SOURCE")
   if (large) assert.ok(privateBody.includes("D1_LONG_BODY"))
   const literal = '[附件 1] <attachment filename="typed-only.txt">LITERAL_BOT_1207</attachment>'
   await privateChat.locator('[data-chat-message-row][data-message-role="assistant"]').getByText("Image history fixture completed.", { exact: true }).nth(1).waitFor()
@@ -619,6 +637,11 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await group.getByRole("textbox").press("End")
   await dispatchFiles(page, group, [["b-group.docx", Array.from(visualDocx([png]))]])
   await group.getByRole("status").filter({ hasText: "仅发送正文和表格，省略 1 张图" }).first().waitFor()
+  if (formats) {
+    await dispatchFiles(page, group, [["payload.pdf", "BINARY_SENTINEL"], ["main.go", "D2_GROUP_SOURCE"]])
+    await group.getByRole("button", { name: "移除附件 main.go" }).waitFor()
+    await group.getByRole("status").filter({ hasText: "payload.pdf — 仅文件信息" }).first().waitFor()
+  }
   if (large) {
     await dispatchFiles(page, group, [["group.txt", { largeExcerpt: "D1_GROUP" }]])
     await group.getByRole("status").filter({ hasText: "group.txt — 发送文字和可读附件内容" }).first().waitFor()
@@ -636,6 +659,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   const text = await waitForCall(requests, groupQuestion, "b-job-text")
   assert.match(JSON.stringify(text), /Row 1/)
   assert.doesNotMatch(JSON.stringify(text), /image_url|data:image/)
+  if (formats) for (const body of [visual, text]) checkFormats(body, "D2_GROUP_SOURCE")
   if (large) {
     assert.ok(JSON.stringify(visual).includes("D1_LONG_BODY"))
     assert.ok(JSON.stringify(text).includes("D1_LONG_BODY"))

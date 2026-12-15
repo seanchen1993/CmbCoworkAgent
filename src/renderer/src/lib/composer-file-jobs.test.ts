@@ -385,7 +385,7 @@ describe("one paste gesture", () => {
     expect(await paste.inputs).toEqual([{ kind: "file", file: image }])
     expect(api.clipboardImage).not.toHaveBeenCalled()
   })
-  it.each([true, false])("retains unsupported entries in a mixed paste (file list=%s)", async listed => {
+  it.each([true, false])("retains arbitrary files in a mixed paste (file list=%s)", async listed => {
     const { api, jobs } = fixture()
     const files = [upload("first.txt").file, upload("legacy.doc").file, upload("last.png").file]
     const items = files.map(file => ({ kind: "file", getAsFile: () => file }))
@@ -395,24 +395,20 @@ describe("one paste gesture", () => {
     expect(api.clipboardImage).not.toHaveBeenCalled()
     const read = vi.spyOn(files[1], "arrayBuffer")
     const ids = await jobs.add(await paste.inputs)
-    expect(jobs.snapshot().map(row => row.state)).toEqual(["ready", "failed", "ready"])
-    expect(jobs.snapshot()[1]).toMatchObject({ canRetry: false, error: expect.stringContaining("docx") })
-    expect(read).not.toHaveBeenCalled()
-    expect(api.reserveJobs.mock.calls[0][1].map(item => item.attachmentId)).toEqual([ids[0], ids[2]])
-    expect(jobs.hasUnresolved()).toBe(true)
-    await jobs.reselect(ids[1], upload("legacy.docx"))
+    expect(jobs.snapshot().map(row => row.state)).toEqual(["ready", "ready", "ready"])
+    expect(read).toHaveBeenCalledOnce()
+    expect(api.reserveJobs.mock.calls[0][1].map(item => item.attachmentId)).toEqual(ids)
     expect(jobs.hasUnresolved()).toBe(false)
     expect(jobs.snapshot().map(row => row.id)).toEqual(ids)
   })
-  it("falls back from an unsupported file list to the bitmap once, retaining accompanying text", async () => {
+  it("prefers an arbitrary file list over another bitmap, retaining accompanying text", async () => {
     const { api } = fixture()
     const unknown = upload("shortcut.url").file, picture = upload("shot.png").file
     const data = event([unknown], [{ kind: "file", getAsFile: () => picture }], ["Files", "image/png"], "注释")
     const paste = readComposerPaste(data, true)
-    expect(await paste.inputs).toEqual([{ kind: "file", file: picture }])
+    expect(await paste.inputs).toEqual([{ kind: "file", file: unknown }])
     expect(paste.text).toBe("注释")
     expect(api.clipboardImage).not.toHaveBeenCalled()
-    expect(await readComposerPaste(data, true, true).inputs).toEqual([{ kind: "file", file: unknown }])
   })
   it("blocks send while a system bitmap is being claimed and releases an abandoned claim", async () => {
     const { api, jobs } = fixture()

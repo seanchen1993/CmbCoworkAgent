@@ -269,7 +269,7 @@ export function BotNewChat({
           onChange={(event) => onDraft(event.target.value)}
           onPaste={event => {
             if (busy) return
-            const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted, true)
+            const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted)
             if (!paste.handled) return
             event.preventDefault()
             if (paste.text) {

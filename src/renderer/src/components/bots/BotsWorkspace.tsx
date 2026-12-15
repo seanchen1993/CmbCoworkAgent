@@ -70,7 +70,7 @@ import {
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "@/lib/bot-conversation-draft"
-import { isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, rollbackNewChatHandoff,
+import { newChatInfoNotice, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, rollbackNewChatHandoff,
   pendingNewChatHandoff, finishNewChatHandoff, finishAcceptedNewChatHandoff, remainingNewChatFiles,
   NewChatHandoffPendingError, newChatFileText, rollbackRecordedNewChatHandoff, type NewChatHandoff,
   type NewChatFile } from "@/lib/bot-new-chat-files"
@@ -1211,6 +1211,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       throw error
     }
     consumeNewChatFiles(files, handoff)
+    return newChatInfoNotice(staged.attachments)
   }
   function consumeTransferredText(record: NewChatHandoff) {
     const text = record.edit?.sourceText
@@ -1336,14 +1337,14 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       if (value.startsWith("group:")) {
         const group = createdGroup ?? snapshot?.groups.find((item) => item.id === value.slice(6))
         if (!group) throw new Error("群聊已不可用")
-        await carryGroupDraft(
+        const needsReview = await carryGroupDraft(
           group,
           () => attempt === newChatAttempt.current,
           preparedGroup,
           preparedMembers
         )
         if (attempt !== newChatAttempt.current) return
-        if (send) {
+        if (send && (!needsReview || window.confirm(needsReview))) {
           // Ownership passes to the existing persistent group draft before any network call.
           clearNewChatDraft()
           const label = (id: string) => (preparedMembers ?? snapshot?.bots)?.find(bot => bot.id === id)?.name ?? id
@@ -1399,6 +1400,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         if (attachments.some(file => file.truncated)) toast.warning("部分附件正文超出可用额度，仅发送已截取的部分。")
         const actions = threadContext.getThreadActions(bot.threadId)
         if (send) {
+          const infoNotice = newChatInfoNotice(attachments)
+          if (infoNotice && !text.trim() && attachments.every(file => file.fileInfoOnly))
+            throw new Error("附件仅含文件信息，请输入问题后发送。")
+          if (infoNotice && !window.confirm(infoNotice)) return
           if (
             threadContext.getThreadState(bot.threadId).queuedMessages.length >=
             BOT_REQUEST_RECEIPT_LIMIT
@@ -1408,7 +1413,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const literalError = !writeV2 && legacyLiteralAttachmentError(text)
           if (literalError) throw new Error(literalError)
           const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
-          const delivery = parts || attachments.some(attachmentVisualCount)
+          const delivery = parts || attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file))
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
                 botId: bot.id, inputIds: botPreflightFiles(attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
                 userText: text.trim(), allowTextOnly

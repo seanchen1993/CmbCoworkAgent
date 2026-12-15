@@ -22,6 +22,7 @@ const stopEarly = process.argv.includes("--stop-early")
 const stopCards = stopEarly || process.argv.includes("--stop-cards")
 const stopQuestion = "STOP_AFTER_SEND 能看到吗"
 const cardsOnly = stopCards || process.argv.includes("--cards")
+const formats = process.argv.includes("--formats")
 const largeFiles = process.argv.includes("--large-files")
 const onlyFileJobs = process.argv.includes("--file-jobs")
 const matrixOnly = process.argv.includes("--attachment-matrix")
@@ -75,7 +76,7 @@ try {
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
-  if (cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
+  if (formats || cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
   else await verifyAllAttachments(page, bytes)
 } finally {
   try {
@@ -317,6 +318,15 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     if (cardsOnly) {
       await configureTextEndpoint(page, server.address().port)
       await verifyAttachmentCards(page, workspacePath, bytes, modelRequests)
+      return
+    }
+    if (formats) {
+      const { verifyChatFormats } = await import("./support/large-attachment-e2e.mjs")
+      const context = { app, page, workspacePath, png: bytes, requests: modelRequests, formats,
+        baseUrl: "http://127.0.0.1:" + server.address().port + "/v1" }
+      await verifyChatFormats(context)
+      await verifyProjectJobs(context)
+      await verifyBotJobs(context)
       return
     }
     if (largeFiles) {

@@ -36,6 +36,7 @@ export function isVisualDocumentPath(filename: string): boolean {
 
 /** Display-only inspection of an authorized reference. No staged image IDs or file grants. */
 export interface WorkspaceMentionInspection {
+  fileInfoOnly?: true
   filename: string
   mimeType: string
   size: number
@@ -188,8 +189,18 @@ export interface ParsedInlineImage {
   size: number
 }
 
-/** Text extraction plus the retained original file's identity. */
+export function attachmentDisplayName(file: FileAttachment): string {
+  return file.fileInfoOnly ? "仅文件信息 · " + file.filename : file.filename
+}
+
+export function fileInfoDescription(size: number): string {
+  return "仅文件信息（" + size + " 字节），未提取正文。"
+}
+
+/** Text extraction plus the retained original file identity. */
 export interface FileAttachment {
+  /** D2 chat receipt. Generated descriptions never establish authored content or a tool grant. */
+  fileInfoOnly?: true
   /** Local selection identity, independent of display name and retained bytes. */
   attachmentId?: string
   image?: ChatImageRef
@@ -236,7 +247,7 @@ export function submittedAttachmentImages(files: readonly FileAttachment[]): Sub
 
 /** A pure visual turn already has a payload; the UI must preserve the user's empty text. */
 export function attachmentFallbackText(files: readonly FileAttachment[]): string {
-  const hasDocument = files.some(file => !file.image &&
+  const hasDocument = files.some(file => !file.fileInfoOnly && !file.image &&
     !(file.botInputId && ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)))
   return hasDocument ? "请分析以下文件内容。" : ""
 }

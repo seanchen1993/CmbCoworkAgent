@@ -1,5 +1,4 @@
 import { isBinaryFile } from "@/lib/file-types"
-import { isChatImagePath, isVisualDocumentPath } from "../../../../shared/file-attachment"
 import type { FileInfo } from "@/types"
 
 export interface AtFileSuggestion {
@@ -65,7 +64,7 @@ function basename(displayPath: string): string {
 }
 
 export function isSupportedWorkspaceMentionFilePath(filePath: string, allowImages = false): boolean {
-  return (allowImages && (isChatImagePath(filePath) || isVisualDocumentPath(filePath))) ||
+  return allowImages ||
     !isBinaryFile(basename(filePath.replace(/\\/g, "/")))
 }
 

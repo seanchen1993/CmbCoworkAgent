@@ -448,3 +448,62 @@ describe("document visuals", () => {
     expect(truncated.documentImages).toHaveLength(1)
   })
 })
+
+describe("desktop chat file detection", () => {
+  const chat = (name: string, data: ArrayBuffer, limit = 200, check?: () => void) =>
+    parseFileBytes(name, data, limit, false, false, check, { chatFile: true })
+
+  it.each(["source.ts", "Dockerfile", ".editorconfig", "new.unknown", "notes.SQL"])(
+    "accepts plain text from %s without changing the legacy parser", async name => {
+      expect(await chat(name, bytes(" 中文😀tail"), 4)).toMatchObject({
+        filename: name, content: " 中文", mimeType: "text/plain", truncated: true,
+        textSource: { firstAuthorOffset: 1 }
+      })
+      expect(isSupportedFile(name)).toBe(false)
+    })
+
+  it("validates split scalars and recognizes both UTF-16 byte orders", async () => {
+    const text = "x".repeat(32767) + "中😀ok"
+    expect((await chat("unknown", bytes(text), text.length)).content).toBe(text)
+    for (const encoding of ["utf16le", "utf16be"]) {
+      const data = Uint8Array.from(encode("\ufeff中文", encoding)).buffer
+      expect((await chat("unknown", data)).content).toBe("中文")
+    }
+  })
+
+  it.each([
+    ["deck.pptx", "secret"], ["paper.pdf", "secret"], ["blank", ""],
+    ["renamed.js", "%PDF-1.7 secret"], ["rename.txt", "PK\x03\x04secret"],
+    ["bad.src", "hello\u0004"], ["end.txt", "a".repeat(65536) + "\0"],
+    ["end", "a".repeat(65536) + "\0"]
+  ])("does not publish content or a path for %s", async (name, source) => {
+    expect(await chat(name, bytes(source), 3)).toMatchObject({
+      fileInfoOnly: true, content: "", filePath: "", mimeType: "application/octet-stream",
+      textSource: { firstAuthorOffset: null }, truncated: false
+    })
+  })
+  it.each(["fake.html", "fake.htm", "fake.xls"])("rejects mismatched PDF before permissive %s parsing", async name => {
+    await expect(chat(name, bytes("%PDF-1.7\0HEADERSECRET"))).rejects.toThrow(/扩展名/)
+    await expect(chat(name, bytes("HEAD\0TAIL"))).rejects.toThrow(/扩展名/)
+    await expect(chat(name, bytes("x".repeat(70000) + "\0END"))).rejects.toThrow(/扩展名/)
+    if (name !== "fake.xls") await expect(chat(name, bytes("PK\x03\x04SECRET"))).rejects.toThrow(/扩展名/)
+  })
+
+  it("keeps declared legacy HTML, UTF-16 and a legitimate ZIP workbook readable", async () => {
+    const html = '<meta charset="gbk"><p>中文摘要</p>'
+    for (const data of [encode(html, "gbk"), encode("\ufeff" + html, "utf16le")])
+      expect((await chat("notes.html", Uint8Array.from(data).buffer)).content).toContain("中文摘要")
+    const book = visualXlsx(Buffer.from([1, 2, 3]))
+    expect((await chat("report.xls", Uint8Array.from(book).buffer)).content).toContain("Code,147")
+  })
+
+  it("fails closed on invalid UTF-8, preserves dedicated validators and honours cancellation", async () => {
+    expect((await chat("code", new Uint8Array([0xc3, 0x28]).buffer)).fileInfoOnly).toBe(true)
+    await expect(chat("broken.docx", bytes("not an archive"))).rejects.toThrow()
+    let checks = 0
+    await expect(chat("Dockerfile", bytes("x".repeat(200000)), 4, () => {
+      if (++checks === 4) throw new Error("stop")
+    })).rejects.toThrow("stop")
+    expect((await chat("Dockerfile", bytes("ok"))).content).toBe("ok")
+  })
+})

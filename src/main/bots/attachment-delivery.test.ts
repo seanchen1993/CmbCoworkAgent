@@ -798,3 +798,85 @@ it("checks V1 private and group text after deduplication using the actual recipi
     db.close()
   }
 })
+
+describe("information-only cards", () => {
+  const opaque: FileAttachment = { filename: "sample.pdf", mimeType: "application/octet-stream",
+    size: 156, content: "", filePath: "", truncated: false, fileInfoOnly: true,
+    textSource: { firstAuthorOffset: null } }
+
+  it.each([true, false])("never grants private original access (ordered=%s)", async ordered => {
+    const { db, store, a } = fixture()
+    try {
+      const { compileBotParts } = await import("./input-images")
+      const path = join(tmpdir(), ".bot-deliveries", "d".repeat(64), "sample.pdf")
+      const file = store.retainInputFile(a.id, opaque, path)
+      const id = file.botInputId!
+      const input = { botId: a.id, inputIds: [id] }
+      expect(() => store.preflightAttachments({ ...input, userText: "" })).toThrow(/输入问题/)
+      const userText = "which file?"
+      const recipients = store.preflightAttachments({ ...input, userText })
+      expect(recipients[0].fileSummaries?.[0].mode).toBe("info")
+      const parts = [{ type: "attachment" as const, attachmentId: id }, { type: "text" as const, text: userText }]
+      const message = userText + (ordered ? "" : buildAttachmentMessageParts([file]).attachmentModelBlocks)
+      const task = store.enqueue({ botId: a.id, requestId: "opaque", inputFileIds: [id],
+        message, attachmentSubmission: { userText, recipients, ...(ordered ? { parts } : {}) } })
+      const files = store.inputFiles(a.id, [id])
+      const compiled = compileBotParts(task, parts, files)
+      const actual = ordered ? compiled.message : projectTextBotAttachments(task, files)
+      expect(actual).toContain("156 字节")
+      expect(actual).not.toContain(path)
+      expect(compiled.toolReferences.resolve("document-1")).not.toBe(id)
+      store.transition(task.id, "running")
+      store.recordPreparedInput(task.id, actual)
+      expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [] })
+      expect(store.acceptedDesktopInputFile(task.id, id)).toBeUndefined()
+      expect(store.acceptedDesktopInputFile(task.id, path)).toBeUndefined()
+      expect(() => store.workInputFiles(task.id, [id])).toThrow()
+    } finally { db.close() }
+  })
+
+  it("forwards metadata but never grants a skill the opaque original", () => {
+    const { db, store, a } = fixture()
+    try {
+      const privateFile = store.retainInputFile(a.id, opaque, "/private/opaque.pdf")
+      const ids = [privateFile.botInputId!], userText = "Review"
+      const recipients = store.preflightAttachments({ botId: a.id, userText, inputIds: ids })
+      const parent = store.enqueue({ botId: a.id, requestId: "private", inputFileIds: ids,
+        explicitSkill: { name: "review", path: "/skills/review" }, attachmentSubmission: { userText, recipients },
+        message: userText + buildAttachmentMessageParts([privateFile]).attachmentModelBlocks })
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      const body = projectTextBotAttachments(parent, store.inputFiles(a.id, ids), true)
+      expect(body).toContain("156 字节")
+      store.recordPreparedInput(parent.id, body)
+      expect(store.getTask(parent.id).origin).toMatchObject({ allowedInputFileIds: [] })
+      expect(() => store.workInputFiles(parent.id, ids)).toThrow()
+      const { task } = store.createWork({ botId: a.id, operationId: "delegate", title: "Notes",
+        goal: "Inspect notes", inputFileIds: [] }, { taskId: parent.id, callId: "delegate", key: "skill:private" })
+      expect(task.message).toContain("156 字节")
+      expect(task.message).not.toContain("/private/")
+    } finally { db.close() }
+  })
+
+  it("keeps the legacy grant for the same name and MIME but denies the new card for every recipient", () => {
+    const f = fixture()
+    try {
+      const legacy = { ...opaque, fileInfoOnly: undefined }
+      const files = [opaque, legacy].map((file, i) => f.store.retainGroupImage(f.group.id, file, "/private/" + i))
+      const inputIds = files.map(file => file.botInputId!)
+      const userText = "compare"
+      const recipients = f.store.preflightAttachments({ ...f.input, inputIds, userText })
+      const text = userText + buildAttachmentMessageParts(files).attachmentModelBlocks
+      expect(f.store.sendGroup({ ...f.request, text, inputImageIds: inputIds, attachmentSubmission: { userText, recipients } })).toBe(true)
+      for (const bot of [f.a, f.b]) {
+        const [task] = f.tasks(bot.id)
+        const body = projectTextBotAttachments(task, f.store.groupImagesForTask(task))
+        f.store.recordGroupInputAccess(task, body)
+        const current = f.store.getTask(task.id)
+        expect(() => f.store.groupOriginalForTask(current, inputIds[0])).toThrow()
+        expect(f.store.groupOriginalForTask(current, inputIds[1]).id).toBe(inputIds[1])
+      }
+      expect(f.store.groupImagesForTask(f.tasks(f.c.id)[0])).toEqual([])
+    } finally { f.db.close() }
+  })
+})

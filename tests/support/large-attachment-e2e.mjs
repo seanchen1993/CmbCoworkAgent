@@ -9,8 +9,7 @@ import { visualDocx } from "./document-attachment-fixtures.mjs"
 const mib = 1024 * 1024
 
 /** Synthetic local files and the loopback model from chat-attachment-e2e.spec.mjs. */
-export async function verifyLargeFileJobs({ app, page, workspacePath, requests }) {
-  const title = "D1 large file allocations"
+async function setupChatFiles({ app, page, workspacePath }, title) {
   const scope = await page.evaluate(async ({ title, workspacePath }) => {
     const api = window.api
     const thread = await api.threads.create({ title, workspacePath, model: "custom:image-history" })
@@ -25,18 +24,91 @@ export async function verifyLargeFileJobs({ app, page, workspacePath, requests }
   const select = async names => {
     await app.evaluate(({ dialog }, paths) => {
       const original = dialog.showOpenDialog
-      dialog.showOpenDialog = async () => {
+      dialog.showOpenDialog = async (...args) => {
         dialog.showOpenDialog = original
+        if (args.at(-1).filters?.length) throw new Error("Chat file picker is still filtered")
         return { canceled: false, filePaths: paths }
       }
     }, names.map(name => join(workspacePath, name)))
   }
+  return { chat, editor, scope, select }
+}
+
+export async function verifyChatFormats(context) {
+  const { page, workspacePath, requests } = context
+  await page.setViewportSize({ width: 1360, height: 768 })
+  const { chat, editor, scope, select } = await setupChatFiles(context, "D2 chat files")
+  const add = async names => {
+    await select(names)
+    await chat.getByRole("button", { name: "添加文件", exact: true }).click()
+    for (const name of names)
+      await chat.getByRole("button", { name: "移除附件 " + name, exact: true }).waitFor({ timeout: 12000 })
+  }
+  for (const name of ["deck.pptx", "reader.pdf", "opaque.dat"]) {
+    await writeFile(join(workspacePath, name), "BINARY_SECRET_336" + "\0")
+  }
+  await writeFile(join(workspacePath, "Dockerfile"), "FROM D2_BUILD_IMAGE")
+  await writeFile(join(workspacePath, "demo.ts"), "let D2_SOURCE = true")
+  const inspection = await page.evaluate(async scope => {
+    const api = window.api.file
+    const request = { threadId: scope.threadId, workspacePath: scope.workspacePath, filePath: "reader.pdf" }
+    const preview = await api.inspectMentionAttachment(request, "custom:image-history")
+    const [ticket] = await api.reserveJobs(scope, [{ attachmentId: crypto.randomUUID(), attempt: 1,
+      source: { kind: "workspace", filePath: request.filePath } }], { bytes: 0, count: 0, images: 0, chars: 0 })
+    try {
+      await api.activateJob(ticket)
+      const saved = await api.runJob(ticket, undefined, 100)
+      return [preview.fileInfoOnly, preview.chars, saved.fileInfoOnly, saved.content, saved.filePath]
+    } finally { await api.cancelJob(ticket) }
+  }, scope)
+  assert.deepEqual(inspection, [true, 0, true, "", ""])
+  await add(["reader.pdf", "deck.pptx", "opaque.dat"])
+  const warnings = chat.locator("[data-draft-attachment]").filter({ hasText: "仅文件信息" })
+  await warnings.nth(2).waitFor()
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText("D2 chat files", { exact: true }).first().click()
+  await warnings.nth(2).waitFor({ timeout: 10000 })
+  await editor.press("Enter")
+  await chat.getByText(/附件仅含文件信息/).first().waitFor({ timeout: 5000 })
+  assert.equal(await warnings.count(), 3)
+  assert.equal(requests.length, 0)
+  await add(["Dockerfile", "demo.ts"])
+  const question = "D2_CHECK_FORMATS"
+  await editor.fill(question)
+  await chat.getByRole("status").filter({ hasText: "deck.pptx — 仅文件信息" }).first().waitFor()
+  await page.getByText(/附件仅含文件信息/).first().waitFor({ state: "hidden", timeout: 8000 })
+  if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
+    path: join(process.env.ATTACHMENT_SCREENSHOTS, "formats.png")
+  })
+  await editor.press("Enter")
+  await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor({ timeout: 15000 })
+  const turns = requests.map(r => r.messages.filter(m => m.role === "user").at(-1)?.content)
+    .map(body => typeof body === "string" ? body : JSON.stringify(body)).filter(body => body?.includes(question))
+  assert.equal(turns.length, 1)
+  for (const term of ["D2_BUILD_IMAGE", "D2_SOURCE", "deck.pptx", "reader.pdf", "opaque.dat", "18 字节"])
+    assert.ok(turns[0].includes(term), term)
+  assert.doesNotMatch(turns[0], /BINARY_SECRET|image_url|\.bot-deliveries/)
+  assert.ok(!turns[0].includes(workspacePath))
+  const bubble = chat.locator('[data-message-bubble="user"]').filter({ hasText: question }).last()
+  await bubble.locator("[data-file-card]").nth(4).waitFor()
+  assert.equal(await bubble.locator("[data-file-card]").filter({ hasText: "仅文件信息" }).count(), 3)
+  assert.doesNotMatch(await bubble.innerText(), /D2_BUILD_IMAGE|BINARY_SECRET|D2_SOURCE/)
+  await page.setViewportSize({ width: 1024, height: 600 })
+  console.log("D2 picker, empty question, mixed files and HTTP passed", turns[0].length)
+}
+
+export async function verifyLargeFileJobs(context) {
+  const { app, page, workspacePath, requests } = context
+  const { chat, editor, scope, select } = await setupChatFiles(context, "D1 large file allocations")
   const doc = Buffer.alloc(50 * mib, "x")
   doc.write("D1_START")
   doc.write("D1_AFTER_24K", 30000)
   doc.write("D1_PAST_EXCERPT", 60000)
   await writeFile(join(workspacePath, "exact.txt"), doc)
   await writeFile(join(workspacePath, "other.txt"), doc)
+  await writeFile(join(workspacePath, "Dockerfile"), doc)
+  doc[doc.length - 1] = 0
+  await writeFile(join(workspacePath, "tail.unknown"), doc)
   const png = await sharp({ create: { width: 2600, height: 2600, channels: 3, background: "blue" } })
     .png({ compressionLevel: 0 }).toBuffer()
   assert.ok(png.length > 19 * mib && png.length <= 20 * mib)
@@ -62,8 +134,8 @@ export async function verifyLargeFileJobs({ app, page, workspacePath, requests }
   const started = Date.now()
   try {
     const batchTimes = []
-    for (let i = 0; i < 3; i++) {
-      await select(["exact.txt", "other.txt"])
+    for (let i = 0; i < 4; i++) {
+      await select(i === 3 ? ["Dockerfile", "tail.unknown"] : ["exact.txt", "other.txt"])
       const batch = await page.evaluate(async scope => {
         const api = window.api.file
         const { files } = await api.select(scope)
@@ -84,15 +156,16 @@ export async function verifyLargeFileJobs({ app, page, workspacePath, requests }
           if (!rejected) throw new Error("Additional byte admitted after two 50 MiB reservations")
           const files = await Promise.all(tickets.map(ticket => api.runJob(ticket, undefined, 16000)))
           return { ms: Math.round(performance.now() - start),
-            sizes: files.map(f => [f.size, f.content.length, f.truncated]) }
+            sizes: files.map(f => [f.size, f.content.length, f.truncated, !!f.fileInfoOnly]) }
         } finally {
           await Promise.all(tickets.map(ticket => api.cancelJob(ticket)))
         }
       }, scope)
-      assert.deepEqual(batch.sizes, [[50 * mib, 16000, true], [50 * mib, 16000, true]])
+      const full = [50 * mib, 16000, true, false]
+      assert.deepEqual(batch.sizes, [full, i === 3 ? [50 * mib, 0, false, true] : full])
       batchTimes.push(batch.ms)
     }
-    console.log("D1 batch read and parse", { batchTimes })
+    console.log("D1 batch read and parse", { batchTimes: batchTimes.slice(0, 3), d2TailCheckMs: batchTimes[3] })
     // The long text can finish before the photo in the same picker batch.
     const importTimes = []
     for (const names of [["large.docx"], ["exact.txt", "large.png"]]) {

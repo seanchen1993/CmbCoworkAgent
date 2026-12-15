@@ -11,7 +11,7 @@ import { discardChatDraftImage, stageChatImage } from "./chat-images"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "./services/thread-incarnation"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import { resolveWorkspacePreviewCandidate } from "./workspace-file-preview/reader"
-import { isChatImagePath, isVisualDocumentPath, attachmentFileByteLimit, attachmentFileLimitError, attachmentSourceBudgetError, MAX_ATTACHMENT_TOTAL_CHARS, DEFAULT_ATTACHMENT_TOTAL_CHARS,
+import { isChatImagePath, isVisualDocumentPath, attachmentFileByteLimit, attachmentFileLimitError, attachmentSourceBudgetError, MAX_ATTACHMENT_TOTAL_CHARS,
   type WorkspaceChatImageRequest } from "../shared/file-attachment"
 import { isSameGitWorkspacePath, normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { getProjectThreadSearchRoute } from "../shared/thread-search-scope"
@@ -139,22 +139,15 @@ export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest
     // The mention preview uses this endpoint only if the whole draft contains images.
     const endpoint = resolveEndpoint?.(true)
     assertCurrent()
-    if (endpoint && !isVisualDocumentPath(candidate) && !isChatImagePath(candidate)) {
-      const { readRetainedWorkspaceText } = await import("./workspace-mention-inspection")
-      const parsed = await readRetainedWorkspaceText(threadId, root, candidate, request.maxLength ?? DEFAULT_ATTACHMENT_TOTAL_CHARS, AbortSignal.timeout(3000))
-      assertCurrent()
-      return { filename: basename(candidate), mimeType: parsed.mimeType, size: opened.size,
-        chars: parsed.content.length, firstAuthorOffset: parsed.textSource.firstAuthorOffset, imageCount: 0, endpoint }
-    }
     const bytes = await readStableFileHandleBounded(opened, attachmentFileByteLimit(candidate))
     assertCurrent()
-    if (isVisualDocumentPath(candidate)) {
+    if (isVisualDocumentPath(candidate) || (endpoint && !isChatImagePath(candidate))) {
       const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
       const parsed = await getFileAttachmentParserClient(inspect ? "preview" : undefined).parse({
-        kind: "bytes", fileName: basename(candidate), bytes: Uint8Array.from(bytes).buffer, allowHtmlSource: true
+        kind: "bytes", fileName: basename(candidate), chatFile: true, bytes: Uint8Array.from(bytes).buffer, allowHtmlSource: true
       }, request.maxLength === 0 ? 1 : request.maxLength, "workspace-document:" + randomUUID(), !inspect)
       assertCurrent()
-      if (endpoint) return { filename: parsed.filename, mimeType: parsed.mimeType, size: parsed.size,
+      if (endpoint) return { ...(parsed.fileInfoOnly ? { fileInfoOnly: true as const } : {}), filename: parsed.filename, mimeType: parsed.mimeType, size: parsed.size,
         chars: request.maxLength === 0 ? 0 : parsed.content.length,
         firstAuthorOffset: request.maxLength === 0 ? null : parsed.textSource?.firstAuthorOffset ?? null,
         imageCount: parsed.embeddedImageCount ?? 0, endpoint }

@@ -74,7 +74,7 @@ export async function parseFileBytes(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions
+  legacy?: LegacyDocumentOptions & { chatFile?: true }
 ): Promise<ParsedDocument> {
   if (
     typeof fileName !== "string" ||
@@ -97,7 +97,7 @@ async function parseAttachmentBuffer(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions
+  legacy?: LegacyDocumentOptions & { chatFile?: true }
 ): Promise<ParsedDocument> {
   checkCancelled?.()
   if (
@@ -110,7 +110,26 @@ async function parseAttachmentBuffer(
   if (limitError) throw new Error(limitError)
   const limit = Math.min(maxLength ?? DEFAULT_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TEXT_LENGTH)
   const ext = path.extname(filename).toLowerCase()
-  if (!SUPPORTED_EXTENSIONS.has(ext)) {
+  const known = SUPPORTED_EXTENSIONS.has(ext)
+  if (legacy?.chatFile && [".htm", ".html", ".xls"].includes(ext)) {
+    const { assertTextOrWorkbook } = await import("./chat-document")
+    assertTextOrWorkbook(buffer, ext, checkCancelled)
+  }
+  if (legacy?.chatFile && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
+    const { readChatDocument } = await import("./chat-document")
+    const text = readChatDocument(buffer, ext, known, limit, checkCancelled)
+    if (text === null) return {
+      filename, filePath: "", mimeType: "application/octet-stream", size: buffer.byteLength,
+      fileInfoOnly: true, textSource: { firstAuthorOffset: null }, content: "", truncated: false
+    }
+    if (text !== undefined) {
+      const excerpt = truncateContent(text, [".csv", ".jsonl", ".log", ".tsv"].includes(ext), limit)
+      const first = excerpt.content.search(/\S/u)
+      return { filename, filePath, size: buffer.byteLength, mimeType: attachmentMimeTypes[ext] ?? "text/plain",
+        ...excerpt, textSource: { firstAuthorOffset: first < 0 ? null : first } }
+    }
+  }
+  if (!known) {
     throw new Error(`不支持的文件类型: ${ext}，仅支持 ${attachmentFormatLabel}`)
   }
   const officeZip = ext === ".docx" || ext === ".xlsx" ||

@@ -5,14 +5,14 @@ import type { BotInputFile } from "../../shared/bots/input-files"
 import { excerptFile, withBotExcerpts, type BotAttachmentExcerpt } from "../../shared/bots/attachment-excerpts"
 import { hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
 import { compileTextAttachmentParts, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentEndpoint } from "../../shared/attachment-delivery"
-import { BOT_EXCERPT_NOTICE, buildAttachmentMessageParts, withoutOriginalReference } from "../../shared/attachment-message-parts"
+import { BOT_FILE_INFO_NOTICE, BOT_EXCERPT_NOTICE, buildAttachmentMessageParts, withoutOriginalReference } from "../../shared/attachment-message-parts"
 import { userAttachmentSpans } from "../../shared/user-attachment-display"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { inputAttachmentHash, inputFileSnapshot, taskInputAttachment } from "./input-files"
 import { createHash } from "node:crypto"
-import { MAX_ATTACHMENT_DOCUMENT_BYTES, isVisualDocumentPath } from "../../shared/file-attachment"
+import { fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, isVisualDocumentPath } from "../../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
 export { withoutOriginalReference }
@@ -87,7 +87,7 @@ export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   const unquoted = parseBotMessageReply(prefix)?.message ?? prefix
   const question = (unquoted.startsWith(BOT_BROWSER_PROMPT_PREFIX)
     ? unquoted.slice(BOT_BROWSER_PROMPT_PREFIX.length) : unquoted).trim()
-  if (submission.excerpts?.length || body.includes(BOT_EXCERPT_NOTICE)) {
+  if (submission.excerpts?.length || body.includes(BOT_EXCERPT_NOTICE) || body.includes(BOT_FILE_INFO_NOTICE)) {
     assertPreparedBotExcerpts(submission, body)
     if (submission.excerpts?.length && !body.endsWith(buildAttachmentMessageParts(ordered, true).attachmentModelBlocks.trimStart()))
       throw new BotError("CONFLICT", "仅正文附件与已声明的摘要不一致，请重新核对")
@@ -108,7 +108,8 @@ export function assertPreparedBotExcerpts(submission: BotAttachmentSubmission, b
   const withoutBrowser = unquoted.startsWith(BOT_BROWSER_PROMPT_PREFIX) ? unquoted.slice(BOT_BROWSER_PROMPT_PREFIX.length) : unquoted
   const attachments = withoutBrowser.startsWith(submission.userText) ? withoutBrowser.slice(submission.userText.length) : withoutBrowser
   const observed = [...userAttachmentSpans(attachments)].filter(span => !span.selfClosing &&
-    !/ (?:input_id|path)="/.test(span.attrs) && attachments.startsWith("\n" + BOT_EXCERPT_NOTICE + "\n\n", span.openingEnd + 1))
+    !/ (?:input_id|path)="/.test(span.attrs) && [BOT_EXCERPT_NOTICE, BOT_FILE_INFO_NOTICE].some(
+      notice => attachments.startsWith("\n" + notice + "\n\n", span.openingEnd + 1)))
     .map(span => attachments.slice(span.start, span.end))
   const expected = (submission.excerpts ?? []).map(e => buildAttachmentMessageParts([excerptFile(e)], true).attachmentModelBlocks.trim())
   if (observed.length !== expected.length || expected.some((block, i) => observed[i] !== block))
@@ -127,12 +128,13 @@ export function botFrozenScope(task: Pick<BotTask, "origin">) {
 
 /** A text-only delivery cannot grant the embedded pixels through the document's original bytes. */
 export function canReadGroupOriginal(task: BotTask, file: BotInputFile) {
-  return task.origin.kind === "group" && !isBotImageInput(file) &&
+  return task.origin.kind === "group" && !file.attachment?.fileInfoOnly && !isBotImageInput(file) &&
     (!hasBotInputImages(file) || task.origin.attachmentDelivery?.mode === "images")
 }
 
 export function botSkillAttachmentLabel(file: BotInputFile) {
-  return "📎 " + JSON.stringify([file.file.filename, file.id])
+  const label = "📎 " + JSON.stringify([file.file.filename, file.id])
+  return file.attachment?.fileInfoOnly ? label + " " + fileInfoDescription(file.file.size) : label
 }
 
 export function textBotFileBlock(file: BotInputFile, projected = verified(file)) {

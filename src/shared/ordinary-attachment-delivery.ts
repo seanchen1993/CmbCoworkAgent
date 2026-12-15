@@ -66,6 +66,9 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
         (typeof file.sourceSeal !== "string" || !/^[a-f0-9]{64}$/.test(file.sourceSeal))) ||
       (file.figureAnchors !== undefined && (!Array.isArray(file.figureAnchors) ||
         file.figureAnchors.length > MAX_CHAT_IMAGE_REFERENCES)) ||
+      (file.fileInfoOnly !== undefined && (file.fileInfoOnly !== true || file.mimeType !== "application/octet-stream" ||
+        file.content !== "" || file.image || file.embeddedImages || file.figureAnchors || file.sourceSeal ||
+        file.textSource?.firstAuthorOffset !== null)) ||
       file.botInputId ||
       (file.image &&
         (file.embeddedImages?.length || file.content || !isChatImagePath(file.filename))) ||

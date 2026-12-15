@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
-  attachmentImages, attachmentSourceBudgetError, chatUploadExtensions, isChatImagePath } from "../../../shared/file-attachment"
+  attachmentImages, attachmentSourceBudgetError, isChatImagePath } from "../../../shared/file-attachment"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { readFileJobBytes } from "../../../shared/read-file-job"
@@ -20,11 +20,6 @@ export function browserFileBudgetError(files: readonly { name: string; size: num
     if (limit) return `文件“${file.name}”${limit}`
   }
   return undefined
-}
-
-function supportsThreadUpload(file: File) {
-  const dot = file.name.lastIndexOf(".")
-  return dot > 0 && chatUploadExtensions.includes(file.name.slice(dot).toLowerCase())
 }
 
 type ClipboardImage = { filename: string; token: string; size: number }
@@ -331,16 +326,6 @@ export class ComposerFileJobs {
     const reservable: ComposerFileRow[] = []
     for (const row of rows) {
       const input = this.inputs.get(row.id)
-      // A single unsupported File would otherwise reject the whole reservation.
-      // Keep its position for reselection without reading or retaining its bytes.
-      if (scope.kind === "thread" && input?.kind === "file" && !supportsThreadUpload(input.file)) {
-        if (this.current(row.id, row.attempt)) {
-          this.inputs.delete(row.id)
-          this.fail(row.id, new Error(/\.doc$/i.test(input.file.name)
-            ? "请将原文件另存为 docx 格式后重新选择。" : "不支持此文件格式，请重新选择或移除。"))
-        }
-        continue
-      }
       if (input?.kind === "clipboard-request") {
         try {
           const image = await input.metadata
@@ -513,24 +498,23 @@ export function useComposerFileJobs(options: JobOptions) {
     add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, reselect: controller.reselect }
 }
 
-export function readComposerPaste(data: DataTransfer, trusted: boolean, allowAllFiles = false) {
+export function readComposerPaste(data: DataTransfer, trusted: boolean) {
   // Match the textarea's LF value before computing any offsets or folding text.
   const text = data.getData("text/plain").replace(/\r\n?/g, "\n")
   const list = Array.from(data.files ?? [])
-  const supported = (file: File) => allowAllFiles || supportsThreadUpload(file)
   // Choose one clipboard representation, then give every file in it a job.
   // Filtering individual entries could silently send only part of the batch.
-  const useList = list.some(supported)
+  const useList = list.length > 0
   const itemFiles = useList ? [] : Array.from(data.items ?? []).flatMap(item => {
     const file = item.kind === "file" ? item.getAsFile() : null
     return file ? [file] : []
   })
   const files = useList ? list : itemFiles
-  if (useList || files.some(supported))
+  if (files.length)
     return { handled: true, inputs: Promise.resolve(files.map(file => ({ kind: "file" as const, file }))), text }
   const types = Array.from(data.types ?? [])
   const bitmap = trusted && (types.some(type => /^image\//i.test(type)) || (!text && !types.length))
   const inputs: ComposerFileInput[] = bitmap ? [{ kind: "clipboard-request", metadata: window.api.file.clipboardImage() }] :
-    (list.length ? list : itemFiles).map(file => ({ kind: "file", file }))
+    []
   return { handled: inputs.length > 0, inputs: Promise.resolve(inputs), text }
 }

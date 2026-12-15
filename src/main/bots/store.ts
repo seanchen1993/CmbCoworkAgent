@@ -4300,12 +4300,15 @@ export class BotStore {
         throw new BotError("CONFLICT", "输入处理改变了冻结的附件摘要，请核对后重新发送")
     }
     const routing = origin.kind === "user" && origin.attachmentDelivery && selectedMainBotSkill(task)
-    const allowedInputFileIds = routing ? files.filter(file => {
+    const admitted = routing ? files.filter(file => {
       const label = botSkillAttachmentLabel(file), at = body?.indexOf(label) ?? -1
       if (at < 0 || body!.indexOf(label, at + label.length) >= 0)
         throw new BotError("CONFLICT", "技能分派输入处理改变了冻结附件，请核对后重新发送")
       return origin.attachmentDelivery!.mode === "images" || !hasBotInputImages(file)
     }).map(file => file.id) : botV2InputIds(task, files, body ?? "", compiledBody) ?? retainedInputFileIds(files, body ?? "", task)
+    // Submission identity survives for display and retry. It does not grant access to opaque bytes.
+    const infoIds = new Set(files.filter(file => file.attachment?.fileInfoOnly).map(file => file.id))
+    const allowedInputFileIds = admitted.filter(id => !infoIds.has(id))
     this.transaction(() => {
       this.db.run("UPDATE bot_tasks SET origin_json=?,work_review_prepared=? WHERE id=?",
         [JSON.stringify({ ...origin, allowedInputFileIds,
@@ -4621,7 +4624,7 @@ export class BotStore {
     const scope = router?.attachmentDelivery
     const originalFiles = scope ? this.inputFiles(parent.botId, router.inputFileIds ?? []) : files
     if (scope) {
-      const authorized = originalFiles.filter(file => scope.mode === "images" || !hasBotInputImages(file)).map(file => file.id)
+      const authorized = originalFiles.filter(file => !file.attachment?.fileInfoOnly && (scope.mode === "images" || !hasBotInputImages(file))).map(file => file.id)
       if (!router.allowedInputFileIds || JSON.stringify(ids) !== JSON.stringify(authorized) ||
           JSON.stringify(router.allowedInputFileIds) !== JSON.stringify(authorized) || router.attachmentTargetTaskId)
         throw new BotError("CONFLICT", "技能分派的原附件范围已变化或已经转交")

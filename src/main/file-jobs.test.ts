@@ -257,12 +257,12 @@ describe("file job IPC with native selection and workspace adapters", () => {
     }
   })
 
-  it.each(["报告\\.txt", "报告.txt\\", "../file.txt", "file\0.txt"])(
+  it.each(["报告\\.txt", "报告.txt\\", "../file.txt", "file\0.txt", "file\n.txt", " ", ".", ".."])(
     "rejects an untrusted byte name %j before running the adapter",
     async filename => {
       const source = { kind: "bytes", filename, size: 1 }
       const item = { attachmentId: "bytes", attempt: 1, source }
-      await expect(call("reserve", scope, [item], initial)).rejects.toThrow("附件格式或大小无效")
+      await expect(call("reserve", scope, [item], initial)).rejects.toThrow("附件名称无效")
       expect(run).not.toHaveBeenCalled()
     }
   )

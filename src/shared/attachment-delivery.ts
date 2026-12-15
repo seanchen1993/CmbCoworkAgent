@@ -28,6 +28,7 @@ export function attachmentVisualCount(file: PlannableFile): number {
 }
 
 export function hasAuthoredAttachmentText(file: PlannableFile): boolean {
+  if (file.fileInfoOnly) return false
   if (inspectedMention in file) return file.firstAuthorOffset !== null && file.firstAuthorOffset < file.chars
   if (file.image || ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)) return false
   const offset = file.textSource?.firstAuthorOffset
@@ -42,7 +43,7 @@ export interface AttachmentFileSummary {
   position: number
   filename: string
   kind: "image" | "document"
-  mode: "images" | "text" | "omitted"
+  mode: "images" | "text" | "omitted" | "info"
   imageCount: number
   excerptOnly?: true
 }
@@ -52,7 +53,7 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
     const imageCount = attachmentVisualCount(file)
     const directImage = inspectedMention in file ? /^image\//.test(file.mimeType) : Boolean(file.image) || Boolean(file.botInputId &&
       ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
-    const mode = !imageCount ? "text" : scope.mode === "images" ? "images" :
+    const mode = file.fileInfoOnly ? "info" : !imageCount ? "text" : scope.mode === "images" ? "images" :
       hasAuthoredAttachmentText(file) ? "text" : "omitted"
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
       ...("originalUnavailable" in file && file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
@@ -68,6 +69,8 @@ export function planAttachmentDelivery(files: readonly PlannableFile[], userText
   if (visual || !files.length) return scope
   if (files.some(file => attachmentVisualCount(file) && isVisualDocumentPath(file.filename) && !(inspectedMention in file) && !file.textSource))
     throw new Error("旧附件缺少正文来源，请重新选择文档后发送")
+  if (!userText.trim() && files.every(file => file.fileInfoOnly))
+    throw new Error("附件仅含文件信息，请输入问题后发送。")
   if (!userText.trim() && !files.some(hasAuthoredAttachmentText))
     throw new Error("没有可发送的正文或表格，草稿已保留。请添加问题或更换视觉模型。")
   if (!count) return scope

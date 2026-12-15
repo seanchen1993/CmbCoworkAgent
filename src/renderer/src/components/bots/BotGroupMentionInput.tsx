@@ -178,7 +178,7 @@ function BotMentionInput<M extends Mention>({
           }
         }
         if (!onPasteInputs || !event.clipboardData) return pasteBotEditorFiles(view, event, current.current.onPasteFiles)
-        const paste = readComposerPaste(event.clipboardData, event.isTrusted, true)
+        const paste = readComposerPaste(event.clipboardData, event.isTrusted)
         if (!paste.handled) return false
         event.preventDefault()
         // A mixed paste must never undo the preceding keystroke with its files.

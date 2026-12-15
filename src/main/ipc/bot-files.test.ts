@@ -387,12 +387,12 @@ it("keeps picker, mixed group selection and unreferenced original cleanup in the
 it.skipIf(process.platform === "win32")("preserves literal backslashes when checking picked attachment names", async () => {
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/报告\\.txt", "/selected/报告.txt\\"] })
   const [text, other] = await register()("attach", "a", 2, 1000, "g") as FileAttachment[]
-  expect(fixture.parse).toHaveBeenCalledTimes(1)
+  expect(fixture.parse).toHaveBeenCalledTimes(2)
   expect(fixture.parse).toHaveBeenCalledWith(
     expect.objectContaining({ fileName: "报告\\.txt" }), expect.any(Number), "bot-attachment:1"
   )
   expect(text.content).toContain("# parsed report")
-  expect(other.content).not.toContain("# parsed report")
+  expect(other.content).toContain("# parsed report")
 })
 
 it("retains group document images outside the shared workspace through the picker and drop", async () => {
@@ -1003,7 +1003,8 @@ describe("Bot file IPC group scope", () => {
     fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/archive.zip"] })
     await expect(call("attach", "a", 1, 500)).resolves.toHaveLength(1)
     expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md", undefined, MAX_ATTACHMENT_DOCUMENT_BYTES)
-    expect(fixture.parse).not.toHaveBeenCalled()
+    expect(fixture.parse).toHaveBeenCalledWith(expect.objectContaining({ fileName: "archive.zip", chatFile: true }),
+      expect.any(Number), "bot-attachment:1")
   })
 
   it("closes the stable file on parse failure and refuses a revoked Bot before returning attachment text", async () => {
@@ -1122,7 +1123,7 @@ describe("Bot file IPC group scope", () => {
       500
     )) as Array<{ content: string; filePath: string }>
     expect(fixture.parse).toHaveBeenCalledWith(
-      { kind: "bytes", fileName: "copy.md", bytes: expect.any(ArrayBuffer) },
+      { kind: "bytes", fileName: "copy.md", bytes: expect.any(ArrayBuffer), chatFile: true },
       expect.any(Number),
       "bot-attachment:1"
     )
@@ -1311,4 +1312,34 @@ it("refuses an over-budget Bot workspace mention before reading any document byt
   }
   expect(fixture.stableRead).not.toHaveBeenCalled()
   expect(fixture.stableClose).toHaveBeenCalledOnce()
+})
+
+it("classifies desktop replacement picks before publishing a workspace copy or issuing a tool path", async () => {
+  await useRealFileStorage()
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "bot-chat-replacement-")))
+  try {
+    const workspace = join(dir, "workspace")
+    await mkdir(workspace)
+    fixture.prepare.mockReturnValue(workspace)
+    fixture.dataRoot.mockReturnValue(dir)
+    const { parseFileBytes } = await import("../file-parser")
+    fixture.parse.mockImplementation(async (source, limit) =>
+      parseFileBytes(source.fileName, source.bytes, limit, false, false, undefined, source))
+    const pick = async (name: string, body: string) => {
+      const path = join(dir, name)
+      await writeFile(path, body)
+      fixture.open.mockResolvedValue({ canceled: false, filePaths: [path] })
+      return await register()("attach", "a", 1, 500) as FileAttachment[]
+    }
+    const [pdf] = await pick("archive.pdf", "%PDF-1.7 SECRET")
+    expect(pdf).toMatchObject({ fileInfoOnly: true, content: "", filePath: "" })
+    expect(fixture.retainImageSelection.mock.calls.at(-1)?.[3][0].path).toContain("bot-image-inputs")
+    expect(fixture.publishEditable).not.toHaveBeenCalled()
+    for (const name of ["bad.html", "bad.xls"]) {
+      await expect(pick(name, "%PDF-1.7 SECRET")).rejects.toThrow("扩展名")
+    }
+    expect(fixture.publishEditable).not.toHaveBeenCalled()
+    const [code] = await pick("source.ts", "const test = 3")
+    expect(code.content).toContain("const test = 3")
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

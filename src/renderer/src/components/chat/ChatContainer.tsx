@@ -284,7 +284,6 @@ import {
   MAX_CHAT_IMAGE_REFERENCES,
   isChatImagePath,
   isVisualDocumentPath,
-  chatUploadLabel,
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
   attachmentSourceBudgetError,
   MAX_ATTACHMENT_TOTAL_CHARS,
@@ -1210,7 +1209,7 @@ const THINKING_MESSAGES = [
 
 const ATTACH_FILE_POPOVER_CONTENT = (
   <div className="space-y-1">
-    <div>1. 添加文件 ({chatUploadLabel})</div>
+    <div>1. 添加文件（任意格式）</div>
     <div>2. doc文件：不要直接改后缀，在文件系统“另存为”docx之后，再选择上传。</div>
   </div>
 )
@@ -3137,7 +3136,7 @@ export function ChatContainer({
           uploadDraftRef.current !== uploadDraft) throw new Error("草稿已更改，请重新选择文件。")
       const imageCount = attachmentVisualCount(file)
       if (surface === "btw" && imageCount) throw new Error("请在主对话发送图片或含图片的文档。")
-      if (!managedUpload && !imageCount && !file.content.trim()) {
+      if (!managedUpload && !imageCount && !file.fileInfoOnly && !file.content.trim()) {
         throw new Error(file.filename.toLowerCase().endsWith(".docx") ?
           `文件“${file.filename}”内容为空；若原始文件为 doc，请${DOC_SAVE_AS_DOCX_HINT}` : `文件“${file.filename}”内容为空`)
       }
@@ -6856,9 +6855,9 @@ export function ChatContainer({
     const userText = authorPresent ? "?" : ""
     if (!inspectMentionFiles) return preflightFiles(attachments, userText, allow, true)
     const inspected = await inspectMentionFiles()
-    if (!inspected.length) return attachments.some(attachmentVisualCount) ? preflightFiles(attachments, userText, allow, true) : []
+    if (!inspected.length) return attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file)) ? preflightFiles(attachments, userText, allow, true) : []
     const files = [...attachments, ...inspected.map(mentionForDisplay)]
-    if (!files.some(attachmentVisualCount)) return []
+    if (!files.some(file => file.fileInfoOnly || attachmentVisualCount(file))) return []
     const scope = planAttachmentDelivery(files, userText, inspected[0].endpoint, allow)
     return [{ botId: recipientId, scope, fileSummaries: summarizeAttachmentFiles(files, scope) }]
   }, [preflightFiles, attachments, authorPresent, inspectMentionFiles, recipientId, draftEndpointPolicy])
@@ -7873,7 +7872,7 @@ export function ChatContainer({
           extractAtFileMentions(trimmedInput).some(path => isChatImagePath(path) || isVisualDocumentPath(path))))
       // A V1 write can also fail the current model's excerpt budget after a switch.
       const retainTextFiles = inlineEnabled && !submissionParts &&
-        (claimedAttachments.some(file => file.content.length) ||
+        (claimedAttachments.some(file => file.content.length || file.fileInfoOnly) ||
           mentionedFiles.length > 0 || trimmedInput.includes("@"))
       const keepComposerDraft = keepImageDraft || retainTextFiles || Boolean(submissionParts &&
         (claimedAttachments.length || mentionedFiles.length || trimmedInput.includes("@") || /<\/?attachment\b/i.test(trimmedInput)))
@@ -8083,6 +8082,10 @@ export function ChatContainer({
       if (!rawMessage && resolvedAttachments.length === 0 && !skill && !browser) return
 
       const attachmentPayload = resolvedAttachments.length > 0 ? resolvedAttachments : undefined
+      if (attachmentPayload?.every(file => file.fileInfoOnly) && !legacyInput.trim()) {
+        toast.warning("附件仅含文件信息，请输入问题后发送。")
+        return
+      }
       const fallbackUserText = attachmentPayload && !skill ? attachmentFallbackText(attachmentPayload) : ""
       const visibleUserText = resolveBuiltinBrowserVisibleUserText({
         browserSelected: browser,
@@ -8097,6 +8100,7 @@ export function ChatContainer({
       // instruction will tell the model what to do with the attachment, and a
       // generic "请分析以下文件内容" would compete with it.
       const hasVisualFiles = resolvedAttachments.some(attachmentVisualCount)
+      const hasInfoFiles = resolvedAttachments.some(file => file.fileInfoOnly)
       const userText = botParts ? authoredInput || "📎 附件" : rawMessage || (attachmentPayload && !hasVisualFiles && !keepImageDraft && !skill ? "请分析以下文件内容。" : "")
       if (browser && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepComposerDraft)
         setSelectedBuiltinBrowser(false)
@@ -8149,7 +8153,7 @@ export function ChatContainer({
       const inputFileIds = surface === "bot" ? botInputFileIds(attachmentPayload ?? []) : []
       let deliveryPlan: Awaited<ReturnType<typeof authorizeAttachmentDelivery>> | undefined
       const checkTextBudget = inlineEnabled && !hasVisualFiles &&
-        resolvedAttachments.some(file => file.content.length)
+        (hasInfoFiles || resolvedAttachments.some(file => file.content.length))
       if (checkTextBudget) {
         // Check available context without pinning a route or creating an image receipt.
         try {
@@ -8158,7 +8162,7 @@ export function ChatContainer({
           setError(error instanceof Error ? error.message : "附件正文额度无法核实，草稿已保留。")
           return
         }
-      } else if (hasVisualFiles || botParts || (botPreflight && resolvedAttachments.some(file => file.originalUnavailable))) {
+      } else if (hasVisualFiles || botParts || (botPreflight && (hasInfoFiles || resolvedAttachments.some(file => file.originalUnavailable)))) {
         try {
           deliveryPlan = await authorizeAttachmentDelivery(
             // Keep selected mentions in ordered text, but never count just an address as a question.
@@ -9244,7 +9248,7 @@ export function ChatContainer({
         return
       }
       if (!scope && queued.attachmentInputs &&
-          queued.attachmentInputs.files.some(file => file.content.length)) {
+          queued.attachmentInputs.files.some(file => file.content.length || file.fileInfoOnly)) {
         try {
           await window.api.file.preflightAttachmentDelivery({
             ...queued.attachmentInputs, threadId, workspacePath, modelId: queuedModelId,
@@ -11951,7 +11955,7 @@ export function ChatContainer({
                 />
                 <div className="flex flex-col gap-2">
                   {composerNotice}
-                  {draftHasVisuals && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}
+                  {(draftHasVisuals || attachments.some(file => file.fileInfoOnly)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}
                     models={models} selectedModel={surface === "bot" ? undefined : currentModel} />}
                   {botReplyActions && draftBotReplyTo && (
                     <div className="bot-group-reply-draft">
@@ -12777,7 +12781,7 @@ export function ChatContainer({
                             toast.info("附件正在保存到草稿，请稍后再替换。")
                             return
                           }
-                          const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted, Boolean(managedTurn))
+                          const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted)
                           const pasted = paste.text
                           const fold = inlineEnabled && pasted.length > 1000 && pasteCharacterCount(pasted) > 1000
                           const editingInline = inlineEnabled && Boolean(pasted && inline.semanticParts(el.value))

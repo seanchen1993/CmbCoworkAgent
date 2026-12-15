@@ -84,7 +84,7 @@ describe("bounded @file attachment reads", () => {
     )).map(file => file.filename)
     expect(await names(false)).toEqual(["report.md"])
     expect(await names(true)).toEqual(expect.arrayContaining(["chart.PNG", "report.md"]))
-    expect(await names(true)).not.toContain("other.gif")
+    expect(await names(true)).toContain("other.gif")
 
     const readWorkspaceFile = vi.fn()
     const readWorkspaceImage = vi.fn(async () => ({

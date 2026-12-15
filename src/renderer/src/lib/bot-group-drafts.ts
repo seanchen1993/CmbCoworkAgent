@@ -238,7 +238,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     }))
     const inputImageIds = draft.attachments.flatMap(file => file.botInputId ? [file.botInputId] : [])
     let attachmentSubmission: SendBotGroupMessageInput["attachmentSubmission"]
-    if (visual || parts) {
+    if (visual || parts || draft.attachments.some(file => file.fileInfoOnly)) {
       try {
         const userText = draft.text.trim()
         const check = (allowTextOnly: boolean) => client.preflightAttachments({

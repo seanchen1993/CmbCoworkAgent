@@ -1,7 +1,7 @@
 import type { JSONContent } from "@tiptap/core"
 import { botEditorParts, mentionEditorContent, mentionEditorDraft } from "./bot-editor-document"
 import type { BotGroupMention, BotMessageMention } from "../../../shared/bots/contracts"
-import type { FileAttachment } from "../../../shared/file-attachment"
+import { attachmentDisplayName, type FileAttachment } from "../../../shared/file-attachment"
 import type { AttachmentPartV2 } from "../../../shared/attachment-message-v2"
 import type { AtFileEdit } from "../features/mentions/atFileAttachments"
 import { replaceSubmissionText, resolveSubmissionParts } from "./ordered-submission"
@@ -85,7 +85,7 @@ export function botPreflightFiles(files: FileAttachment[], parts?: readonly Atta
 }
 
 export function botAttachmentLabels(files: readonly FileAttachment[]) {
-  return Object.fromEntries(files.map((f, i) => [f.botInputId ?? "excerpt-" + (i + 1), f.filename]))
+  return Object.fromEntries(files.map((f, i) => [f.botInputId ?? "excerpt-" + (i + 1), attachmentDisplayName(f)]))
 }
 
 /** Move selection positions together with the exact files accepted by the destination. */

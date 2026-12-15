@@ -205,6 +205,12 @@ export function isNewChatVisualFile(file: NewChatFile): boolean {
   return isChatImagePath(retainedName) || isVisualDocumentPath(retainedName)
 }
 
+/** Only the parsed receipt knows whether a new chat can send the content. */
+export function newChatInfoNotice(files: readonly FileAttachment[]) {
+  const names = files.filter(file => file.fileInfoOnly).map(file => file.filename)
+  return names.length ? "以下文件仅发送文件名和大小，未提取正文。确认发送？\n" + names.join("\n") : undefined
+}
+
 export function validateNewChatFiles(files: readonly NewChatFile[], existingCount = 0, existingBytes = 0): void {
   if (files.length + existingCount > MAX_ATTACHMENT_PICKER_FILES)
     throw new Error(`一次最多添加 ${MAX_ATTACHMENT_PICKER_FILES} 个附件。`)

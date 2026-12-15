@@ -1,5 +1,5 @@
 import type { FileAttachment, SubmittedChatImage } from "./file-attachment"
-import { submittedAttachmentImages, MAX_CHAT_IMAGE_REFERENCES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "./file-attachment"
+import { attachmentDisplayName, fileInfoDescription, submittedAttachmentImages, MAX_CHAT_IMAGE_REFERENCES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "./file-attachment"
 
 import { declaredAttachmentClosingStart } from "./user-attachment-display"
 
@@ -59,6 +59,7 @@ export function chatAttachmentBudgetError(message: string, images: number | read
 }
 
 /** Extracted from the original composer; queued, private and group sends share the same wire format. */
+export const BOT_FILE_INFO_NOTICE = "Only file metadata is available. No original file or text is attached."
 export const BOT_EXCERPT_NOTICE = "Only extracted text is available. The original file version was not retained."
 
 export function buildAttachmentMessageParts(attachments: readonly FileAttachment[], forBot = false, preserveLiteralXml?: boolean): {
@@ -75,16 +76,16 @@ export function buildAttachmentMessageParts(attachments: readonly FileAttachment
           "\n" + chatImageMarker(refs[imageIndex++])).join("")
         const originalUnavailable = forBot && att.originalUnavailable && !att.botInputId
         const truncAttr = att.truncated ? ' truncated="true"' : ""
-        const pathAttr = !originalUnavailable && att.filePath ? ` path="${escXml(att.filePath)}"` : ""
+        const pathAttr = !att.fileInfoOnly && !originalUnavailable && att.filePath ? ` path="${escXml(att.filePath)}"` : ""
         const inputAttr = att.botInputId ? ` input_id="${escXml(att.botInputId)}"` : ""
-        const notice = originalUnavailable ? BOT_EXCERPT_NOTICE + "\n\n" : ""
+        const notice = originalUnavailable ? (att.fileInfoOnly ? BOT_FILE_INFO_NOTICE : BOT_EXCERPT_NOTICE) + "\n\n" : ""
         // Retained legacy Bot inputs authenticate the exact bytes produced before source tracking.
         const literalXml = (preserveLiteralXml ?? (att.textSource !== undefined && !att.legacyBotEnvelope)) && /<\/attachment>/i.test(att.content)
-        const body = notice + (literalXml ? att.content : att.content.replace(/<\/attachment>/gi, "< /attachment>")) + imageBlocks
+        const body = notice + (att.fileInfoOnly ? fileInfoDescription(att.size) : (literalXml ? att.content : att.content.replace(/<\/attachment>/gi, "< /attachment>")) + imageBlocks)
         const length = literalXml ? ` body_chars="${body.length}"` : ""
         return `\n\n<attachment filename="${escXml(att.filename)}"${inputAttr}${pathAttr} type="${att.mimeType}" size="${att.size}"${truncAttr}${length}>\n${body}\n</attachment>`
       })
       .join(""),
-    attachmentDisplayPrefix: attachments.map((att) => `📎 ${att.filename}`).join("\n")
+    attachmentDisplayPrefix: attachments.map((att) => `📎 ${attachmentDisplayName(att)}`).join("\n")
   }
 }

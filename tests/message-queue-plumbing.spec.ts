@@ -2070,7 +2070,9 @@ function testRetryReusesStableMessageId(): void {
 function testAtFileWarningsDoNotBlockQueuePump(): void {
   const warningStart = chat.indexOf("if (mentionCountLimitHit) {")
   assert(warningStart >= 0, "@file warning branch not found")
-  const warningBody = chat.slice(warningStart, warningStart + 900)
+  const warningEnd = chat.indexOf("const attachmentPayload =", warningStart)
+  assert(warningEnd > warningStart, "@file warning boundary not found")
+  const warningBody = chat.slice(warningStart, warningEnd)
   assertOccurrences(
     warningBody,
     "toast.warning(",

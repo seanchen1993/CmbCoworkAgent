@@ -1,6 +1,6 @@
 import { attachmentVisualCount, hasAuthoredAttachmentText } from "./attachment-delivery"
 import { BOT_EXCERPT_NOTICE, chatImageMarker } from "./attachment-message-parts"
-import { submittedAttachmentImages, type FileAttachment, type SubmittedChatImage } from "./file-attachment"
+import { attachmentDisplayName, fileInfoDescription, submittedAttachmentImages, type FileAttachment, type SubmittedChatImage } from "./file-attachment"
 
 export type AttachmentPartV2 =
   | { type: "text"; text: string }
@@ -47,7 +47,7 @@ export function attachmentLabelRanges(visible: string, inputs?: {
     if (part.type === "text") body += part.text
     else {
       const start = body.length
-      body += "📎 " + files[ranges.length].filename
+      body += "📎 " + attachmentDisplayName(files[ranges.length])
       ranges.push([start, body.length])
     }
   }
@@ -73,7 +73,7 @@ export function compileAttachmentMessageV2(
     const visualCount = attachmentVisualCount(file)
     const refs = chatImages.slice(slot, slot + (file.image ? 1 : file.embeddedImages?.length ?? 0))
     slot += refs.length
-    display.push(`📎 ${file.filename}`)
+    display.push(`📎 ${attachmentDisplayName(file)}`)
     if (textOnly) omitted += visualCount
     if (file.image) {
       if (!textOnly) body.push(chatImageMarker(refs[0]))
@@ -81,6 +81,10 @@ export function compileAttachmentMessageV2(
     }
     if (textOnly && visualCount && !hasAuthoredAttachmentText(file)) continue
     body.push("\n\n", file.filename, "\n")
+    if (file.fileInfoOnly) {
+      body.push(fileInfoDescription(file.size), "\n\n")
+      continue
+    }
     if (file.originalUnavailable) body.push(BOT_EXCERPT_NOTICE, "\n")
     let cursor = 0
     const placed = new Set<number>()

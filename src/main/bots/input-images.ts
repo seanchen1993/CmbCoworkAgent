@@ -79,7 +79,7 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
     const withheld = textOnly && hasBotInputImages(file)
     if (withheld && (isBotImageInput(file) || !hasAuthoredAttachmentText(inputs[index]))) continue
     const selector = isBotImageInput(file) ? "photo-" + ++photos : "document-" + ++documents
-    if (!withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
+    if (!file.attachment?.fileInfoOnly && !withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
       selectors.set(selector, file.id)
   }
   // Match the private runtime's literal projection before binding the post-Hook

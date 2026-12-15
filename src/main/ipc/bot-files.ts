@@ -44,7 +44,6 @@ import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttach
 import { parseBotDeliveredFileSource, readDesktopBotDelivery, revalidateDesktopBotDelivery } from "../bots/delivery-receipt"
 import { EXTERNAL_FILE_READ_GRANT_TTL_MS, issueExternalFileReadGrant, revokeExternalFileReadGrantsForOwner } from "../services/external-file-read-tokens"
 import { isThreadMutationLeaseCurrent, requireThreadMutationLease, withThreadMutationLeaseLock, type ThreadMutationLease } from "./thread-run-mutation-lock"
-import { readRetainedWorkspaceText } from "../workspace-mention-inspection"
 import {
   cancelWorkspaceFileScan,
   cancelWorkspaceFileScansForOwner,
@@ -86,7 +85,7 @@ type StagedAttachment = {
   editablePath?: string
   snapshotPath?: string
   snapshotReference?: boolean
-
+  privateBytes?: ArrayBuffer
 }
 
 function finalSnapshotReference(attachment: FileAttachment, filePath: string, managed: boolean) {
@@ -108,7 +107,7 @@ function checkChatSource(filename: string, size: number) {
   if (error) throw new BotError("INVALID_INPUT", error)
 }
 
-type AttachmentText = Pick<FileAttachment, "content" | "mimeType" | "truncated" |
+type AttachmentText = Pick<FileAttachment, "fileInfoOnly" | "content" | "mimeType" | "truncated" |
   "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice" | "textSource" | "figureAnchors">
 
 function visualOnlyBudgetError() {
@@ -151,19 +150,22 @@ async function retainedAttachment(input: {
   }
   const budget = Math.max(0, input.maxChars - prefix.length)
   checkChatSource(input.filename, input.size)
-  const canParse = isSupportedAttachmentExtension(extname(input.filename))
+  const chatFile = Boolean(input.assertVisualInput)
+  const canParse = chatFile || isSupportedAttachmentExtension(extname(input.filename))
   const discoverVisual = Boolean(input.assertVisualInput && canParse && isVisualDocumentPath(input.filename))
-  if (!imageMime && (discoverVisual || (budget > 0 && ("readText" in input || canParse)))) {
+  if (!imageMime && (chatFile || (budget > 0 && ("readText" in input || canParse)))) {
     let parsed: AttachmentText
     if ("readText" in input) parsed = await input.readText(budget)
     else {
       const client = getFileAttachmentParserClient()
-      const source = { kind: "bytes" as const, fileName: input.filename, bytes: await input.readBytes() }
+      const source = { kind: "bytes" as const, fileName: input.filename, bytes: await input.readBytes(),
+        ...(chatFile ? { chatFile: true as const } : {}) }
       const lane = input.lane ?? "bot-attachment:" + input.owner
-      // Exhausting the text excerpt does not remove this file's visual sidecar.
+      // Always classify a desktop selection, even if the path prefix used up its text budget.
+      const limit = Math.max(1, budget)
       const request = input.signal
-        ? client.parse(source, discoverVisual ? Math.max(1, budget) : budget, lane, discoverVisual, input.signal)
-        : discoverVisual ? client.parse(source, Math.max(1, budget), lane, true) : client.parse(source, budget, lane)
+        ? client.parse(source, limit, lane, discoverVisual, input.signal)
+        : discoverVisual ? client.parse(source, limit, lane, true) : client.parse(source, limit, lane)
       const { documentImages, ...document } = await request
       if (discoverVisual && (document.embeddedImageCount ?? 0) !== (documentImages?.length ?? 0))
         throw new Error("文档内嵌图片读取不完整，请重新添加。")
@@ -181,6 +183,9 @@ async function retainedAttachment(input: {
       }
       parsed = documentImages?.length ? { ...document,
         embeddedImageSources: documentImages.map(image => image.sourceIndex), previewImageBytes } : document
+    }
+    if (parsed.fileInfoOnly) return {
+      ...attachment, fileInfoOnly: true, filePath: "", content: "", mimeType: "application/octet-stream"
     }
     attachment = {
       ...parsed,
@@ -232,18 +237,28 @@ async function stageSelectedAttachment(input: {
     ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : target.id
   const opened = await openStableFileHandle(batch.staging, snapshot?.attachmentPath ?? target.path)
   let attachment: FileAttachment
+  let privateBytes: ArrayBuffer | undefined
 
   try {
     attachment = await retainedAttachment({
       target: { id: path, path }, filename, size: opened.size, maxChars: input.maxChars,
       owner: input.owner, managed: batch.managed, visualOnly: input.visualOnly, privateGroupInput: input.group,
       assertVisualInput: input.assertVisualInput,
-      readBytes: async () => Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
+      readBytes: async () => {
+        const raw = Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
+        if (!input.retain || isVisualDocumentPath(filename) || /\.xls$/i.test(filename)) return raw
+        privateBytes = raw
+        return raw.slice(0)
+      }
     })
   } finally {
     await opened.handle.close().catch(() => undefined)
   }
   input.assertCurrent()
+  if (attachment.fileInfoOnly) {
+    if (!privateBytes) throw new Error("无法核对文件信息，请重新选择")
+    return { index: input.index, attachment, privateBytes }
+  }
   if (input.group) return { index: input.index, snapshotPath: snapshot!.attachmentPath,
     attachment: { ...attachment, filePath: "" } }
 
@@ -329,7 +344,11 @@ export function registerBotFileHandlers(
           undoEditableCopies.push(await publishStagedBotImport(batch.storage, batch.staging, item.editablePath))
       }
       return await withBotDeliverySnapshotBatch(batch.storage, async publication => {
-        for (const { index, attachment, snapshotPath, snapshotReference } of staged) {
+        for (const { index, attachment, snapshotPath, snapshotReference, privateBytes } of staged) {
+          if (privateBytes) {
+            await images.addManaged(index, attachment, privateBytes)
+            continue
+          }
           if (!snapshotPath) {
             attachments.push(attachment)
             continue
@@ -559,14 +578,14 @@ export function registerBotFileHandlers(
           "0".repeat(64), filename) : join(workspace, id)
         const prefix = retainedAttachmentReference(path, managed)
         const budget = Math.max(0, maxChars - prefix.length - 2)
-        const visual = isVisualDocumentPath(id)
-        const parsed: AttachmentText | undefined = visual ? await getFileAttachmentParserClient("preview").parse({
-          kind: "bytes", fileName: filename, bytes: Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
+        const parsed = await getFileAttachmentParserClient("preview").parse({
+          kind: "bytes", fileName: filename, chatFile: true,
+          bytes: Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
         }, Math.max(1, budget), "bot-mention-preview:" + randomUUID(), false)
-          : budget ? await readRetainedWorkspaceText(threadId, workspace, source, budget, AbortSignal.timeout(30_000))
-          : undefined
         validateInspection()
         if (maxChars === 0 && !parsed?.embeddedImageCount) throw visualOnlyBudgetError()
+        if (parsed.fileInfoOnly) return { filename, size, mimeType: parsed.mimeType, fileInfoOnly: true,
+          chars: 0, firstAuthorOffset: null, imageCount: 0, endpoint }
         const offset = parsed?.textSource?.firstAuthorOffset
         return { filename, mimeType: parsed?.mimeType ?? "application/octet-stream", size,
           chars: Math.min(maxChars, budget ? prefix.length + 2 + (parsed?.content.length ?? 0) : prefix.length),
@@ -599,23 +618,24 @@ export function registerBotFileHandlers(
         const snapshot = await snapshotBotDeliveryFile(root, source, signal, workspace,
           MAX_ATTACHMENT_DOCUMENT_BYTES)
         const path = work ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : join(workspace, id)
+        const opened = await openStableFileHandle(root, snapshot.attachmentPath)
+        const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES, signal)
+          .finally(() => opened.handle.close())
         const attachment = await retainedAttachment({
           target: { id: path, path }, filename: basename(id), size: snapshot.size, maxChars,
-          owner: event.sender.id, managed: batch.managed,
+          owner: event.sender.id, managed: batch.managed, signal,
           assertVisualInput: () => imageWindow(event), visualOnly: maxChars === 0,
-          ...(isVisualDocumentPath(id) ? {
-            readBytes: async () => {
-              const opened = await openStableFileHandle(root, snapshot.attachmentPath)
-              try {
-                return Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
-              } finally {
-                await opened.handle.close()
-              }
-            }
-          } : {
-            readText: budget => readRetainedWorkspaceText(threadId, root, snapshot.attachmentPath, budget, signal)
-          })
+          readBytes: async () => Uint8Array.from(bytes).buffer
         })
+        if (attachment.fileInfoOnly) {
+          const images = new BotImageImportBatch()
+          try {
+            await images.addManaged(0, attachment, Uint8Array.from(bytes).buffer)
+            signal.throwIfAborted()
+            if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
+            return images.commit([], inputs => host.retainImageSelection(bot.id, undefined, work?.id, inputs))[0]
+          } finally { await images.close() }
+        }
         if (attachment.embeddedImageCount) imageWindow(event)
         signal.throwIfAborted()
         if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
@@ -776,7 +796,15 @@ export function registerBotFileHandlers(
         checkChatSource(filename, bytes.byteLength)
         assertCanAttachWithoutText(maxLength, [filename], true)
         const directImage = !!botImageMime(filename, 1)
-        const privateInput = directImage || !!group
+        // Classify before choosing storage. A metadata-only receipt must never create
+        // a workspace copy. The parser takes ownership of its transfer buffer.
+        const document = !directImage && !isVisualDocumentPath(filename) && !/\.xls$/i.test(filename)
+          ? await getFileAttachmentParserClient().parse({
+              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true
+            }, maxLength, "bot-file-job:" + jobToken, false, signal)
+          : undefined
+        check()
+        const privateInput = directImage || !!group || !!document?.fileInfoOnly
         const locked = <T>(op: () => Promise<T>): Promise<T> => work
           ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
         const managed = usesManagedWorkAttachmentStorage(work)
@@ -787,7 +815,9 @@ export function registerBotFileHandlers(
         const reference = privateInput ? "" : work ? prepared.snapshot : item.source.kind === "workspace"
           ? join(workspace, item.source.filePath) : prepared.editableId
         let attachment: FileAttachment
-        if (directImage) {
+        if (document?.fileInfoOnly) {
+          attachment = { ...document, filename, filePath: "" }
+        } else if (directImage) {
           check()
           imageWindow(event)
           const mimeType = botImageMime(filename, bytes.byteLength)
@@ -800,8 +830,8 @@ export function registerBotFileHandlers(
             target: { id: reference, path: prepared.path }, filename, size: prepared.size, maxChars: maxLength,
             owner: event.sender.id, signal, lane: "bot-file-job:" + jobToken, managed, privateGroupInput: privateInput,
             visualOnly: maxLength === 0, assertVisualInput: () => { check(); imageWindow(event) },
-            ...(item.source.kind === "workspace" && !isVisualDocumentPath(filename) && !privateInput
-              ? { readText: (budget: number) => readRetainedWorkspaceText(threadId, prepared.staging, prepared.path, budget, signal) }
+            ...(document
+              ? { readText: async (budget: number) => fitDocumentExcerpt(document, budget) }
               : { readBytes: async () => bytes })
           })
           if (textLimitWithImages && attachment.embeddedImageCount) {

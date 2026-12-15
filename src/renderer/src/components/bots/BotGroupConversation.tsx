@@ -1281,7 +1281,7 @@ function GroupComposer({
           </button>
         </div>
       )}
-      {!retrying && draft.attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
+      {!retrying && draft.attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       {(draft.attachments.length > 0 || jobs.blocked) && (
         <ul

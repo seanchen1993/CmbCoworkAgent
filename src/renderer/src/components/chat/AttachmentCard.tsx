@@ -10,10 +10,12 @@ export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect
   onReselect?: () => void
   reselectDisabled?: boolean
 }) {
-  const excerpt = file.originalUnavailable && !file.botInputId
+  const excerpt = !file.fileInfoOnly && file.originalUnavailable && !file.botInputId
   const warning = [file.visualNotice, file.truncated && "正文已截取", excerpt && "仅文本"].filter(Boolean).join(" · ")
   return <li data-draft-attachment className="group/file relative flex max-w-full shrink-0 flex-col gap-1 text-xs">
     <AttachmentImagePreview attachment={file} read={read} />
+    {file.fileInfoOnly && <span className="absolute inset-x-0 top-[60px] text-center text-xs text-muted-foreground"
+      title="模型只能收到文件名和大小，未提取正文">仅文件信息</span>}
     <button type="button" onClick={onRemove} disabled={disabled}
       aria-label={"移除附件 " + file.filename} title="移除附件"
       className="absolute right-1 top-1 grid size-6 place-items-center rounded-full border border-border bg-background text-foreground opacity-0 shadow-sm transition-opacity hover:bg-muted focus-visible:opacity-100 group-hover/file:opacity-100 group-focus-within/file:opacity-100 disabled:opacity-50 [@media(hover:none)]:opacity-100">
