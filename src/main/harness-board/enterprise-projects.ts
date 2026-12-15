@@ -16,6 +16,10 @@ import type {
   HarnessPipelineQueryInput,
   HarnessPipelineQueryItem,
   HarnessPipelineQueryResult,
+  HarnessProjectRequirementCandidateItem,
+  HarnessProjectRequirementCandidatesInput,
+  HarnessProjectRequirementCandidatesResult,
+  HarnessProjectRequirementCandidateType,
   HarnessProjectReviewInput,
   HarnessProjectReviewResult
 } from "../../shared/harness-board-types"
@@ -221,6 +225,16 @@ interface PipelineLabelQueryResponse {
   body?: unknown[]
 }
 
+interface ProjectRequirementCandidatesResponse {
+  returnCode?: string
+  errorMsg?: string | null
+  body?: {
+    projectCode?: string | null
+    prs?: unknown[]
+    frs?: unknown[]
+  } | null
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -316,6 +330,15 @@ function isKnowledgeMockEnabled(): boolean {
 
 function isProjectReviewEmptyMockEnabled(): boolean {
   const value = (import.meta.env.VITE_ENTERPRISE_PROJECT_REVIEW_MOCK_EMPTY as string | undefined)
+    ?.trim()
+    .toLowerCase()
+  return value === "1" || value === "true" || value === "yes" || value === "on"
+}
+
+function isProjectRequirementCandidatesMockEnabled(): boolean {
+  const value = (
+    import.meta.env.VITE_PROJECT_REQUIREMENT_CANDIDATES_MOCK as string | undefined
+  )
     ?.trim()
     .toLowerCase()
   return value === "1" || value === "true" || value === "yes" || value === "on"
@@ -467,6 +490,42 @@ function normalizePipelineLabelQueryResponse(
     .filter((item): item is HarnessPipelineLabelItem => item !== null)
 
   return { labels }
+}
+
+function normalizeProjectRequirementCandidateItem(
+  value: unknown,
+  type: HarnessProjectRequirementCandidateType
+): HarnessProjectRequirementCandidateItem | null {
+  if (!isObject(value)) return null
+  const code = normalizeText(value.code)
+  const title = normalizeText(value.title)
+  if (!code && !title) return null
+  return {
+    type,
+    code,
+    title,
+    creatorSapId: normalizeText(value.creatorSapId),
+    creatorName: normalizeText(value.creatorName)
+  }
+}
+
+export function normalizeProjectRequirementCandidatesResponse(
+  response: ProjectRequirementCandidatesResponse
+): HarnessProjectRequirementCandidateItem[] {
+  if (response.returnCode !== ENTERPRISE_PROJECT_SUCCESS_CODE || !isObject(response.body)) {
+    return []
+  }
+  const frs = Array.isArray(response.body.frs)
+    ? response.body.frs
+        .map((item) => normalizeProjectRequirementCandidateItem(item, "fr"))
+        .filter((item): item is HarnessProjectRequirementCandidateItem => item !== null)
+    : []
+  const prs = Array.isArray(response.body.prs)
+    ? response.body.prs
+        .map((item) => normalizeProjectRequirementCandidateItem(item, "pr"))
+        .filter((item): item is HarnessProjectRequirementCandidateItem => item !== null)
+    : []
+  return [...frs, ...prs]
 }
 
 function makeMockEnterpriseProjectSearchResult(): HarnessEnterpriseProjectSearchResult {
@@ -657,6 +716,102 @@ function makeMockProjectReviewResult(projectCode: string): HarnessProjectReviewR
         members: "张明, 李娜, 陈晨"
       }
     ]
+  }
+}
+
+const DEV_MOCK_PROJECT_REQUIREMENT_CANDIDATES_RESPONSE: ProjectRequirementCandidatesResponse = {
+  returnCode: "SUC0000",
+  errorMsg: null,
+  body: {
+    projectCode: null,
+    prs: [
+      {
+        id: 100001,
+        code: "P2601-1001",
+        title: "订单批量查询与导出能力建设",
+        type: "BUSINESS",
+        ownerSapId: "10000001",
+        ownerName: "张明",
+        creatorSapId: "10000001",
+        creatorName: "张明",
+        priority: "MEDIUM",
+        status: "RELEASED"
+      },
+      {
+        id: 100002,
+        code: "P2601-1002",
+        title: "客户通知中心消息模板配置需求",
+        type: "BUSINESS",
+        ownerSapId: "10000002",
+        ownerName: "李娜",
+        creatorSapId: "10000002",
+        creatorName: "李娜",
+        priority: "HIGH",
+        status: "DEVELOPING"
+      },
+      {
+        id: 100003,
+        code: "P2601-1003",
+        title: "运营看板数据统计与筛选优化",
+        type: "BUSINESS",
+        ownerSapId: "10000003",
+        ownerName: "王磊",
+        creatorSapId: "10000003",
+        creatorName: "王磊",
+        priority: "MEDIUM",
+        status: "DEVELOPING"
+      }
+    ],
+    frs: [
+      {
+        code: "F2601-20001",
+        title: "订单管理-批量查询优化（支持分页与条件筛选）",
+        implementGroupDevopsOrgId: "100001",
+        productRequirementCode: "P2601-1001",
+        type: "ADD",
+        ownerSapId: "10000001",
+        ownerName: "张明",
+        creatorSapId: "10000001",
+        creatorName: "张明",
+        priority: "MEDIUM",
+        status: "RELEASED"
+      },
+      {
+        code: "F2601-20002",
+        title: "通知服务-新增消息模板预览与校验接口",
+        implementGroupDevopsOrgId: "100002",
+        productRequirementCode: "P2601-1002",
+        type: "ADD",
+        ownerSapId: "10000002",
+        ownerName: "李娜",
+        creatorSapId: "10000002",
+        creatorName: "李娜",
+        priority: "HIGH",
+        status: "DEVELOPING"
+      },
+      {
+        code: "F2601-20003",
+        title: "数据看板-按时间范围聚合指标查询",
+        implementGroupDevopsOrgId: "100003",
+        productRequirementCode: "P2601-1003",
+        type: "MODIFY",
+        ownerSapId: "10000003",
+        ownerName: "王磊",
+        creatorSapId: "10000003",
+        creatorName: "王磊",
+        priority: "MEDIUM",
+        status: "DEVELOPING"
+      }
+    ]
+  }
+}
+
+function makeMockProjectRequirementCandidatesResult(): HarnessProjectRequirementCandidatesResult {
+  return {
+    tokenConfigured: true,
+    items: normalizeProjectRequirementCandidatesResponse(
+      DEV_MOCK_PROJECT_REQUIREMENT_CANDIDATES_RESPONSE
+    )
   }
 }
 
@@ -949,6 +1104,78 @@ export async function queryPipelineLabels(
       throw new Error("流水线标签查询超时")
     }
     throw error
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+export async function getProjectRequirementCandidates(
+  input: HarnessProjectRequirementCandidatesInput,
+  options: HarnessEnterpriseRequestOptions = {}
+): Promise<HarnessProjectRequirementCandidatesResult> {
+  const projectCode =
+    typeof input.projectCode === "string"
+      ? input.projectCode.slice(0, ENTERPRISE_PROJECT_CODE_MAX_LENGTH).trim()
+      : ""
+  if (!projectCode) {
+    return { tokenConfigured: true, items: [] }
+  }
+
+  if (isProjectRequirementCandidatesMockEnabled()) {
+    return makeMockProjectRequirementCandidatesResult()
+  }
+
+  const tokenScope = `${normalizedRequestScope(options.scope) || `enterprise-unscoped:${nextUnscopedRequestId++}`}:lean-token`
+  let token = ""
+  try {
+    token = (await readHarnessLeanTokenInWorker(tokenScope)).leanToken.trim()
+  } catch {
+    return { tokenConfigured: false, items: [] }
+  }
+  if (!token) {
+    return { tokenConfigured: false, items: [] }
+  }
+
+  const gatewayUrl = getLeanstarReviewGatewayUrl().replace(/\/+$/, "")
+  if (!gatewayUrl) {
+    return { tokenConfigured: true, items: [] }
+  }
+
+  const requestUrl = new URL(`${gatewayUrl}/api/delivery/project-requirements/pr-frs`)
+  requestUrl.searchParams.set("projectCode", projectCode)
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), LEANSTAR_REVIEW_REQUEST_TIMEOUT_MS)
+  timeout.unref()
+
+  try {
+    logHarnessHttpRequest(
+      "project_requirement_candidates",
+      "GET",
+      requestUrl.toString(),
+      `projectCode=${projectCode}`
+    )
+    const response = await fetch(requestUrl, {
+      method: "GET",
+      headers: {
+        "Ls-Access-Token": token,
+        "Content-Type": "application/json"
+      },
+      signal: controller.signal
+    })
+
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined)
+      return { tokenConfigured: true, items: [] }
+    }
+
+    const json = (await response.json()) as ProjectRequirementCandidatesResponse
+    return {
+      tokenConfigured: true,
+      items: normalizeProjectRequirementCandidatesResponse(json)
+    }
+  } catch (error) {
+    console.warn("[HarnessBoard] [project_requirement_candidates] failed:", error)
+    return { tokenConfigured: true, items: [] }
   } finally {
     clearTimeout(timeout)
   }

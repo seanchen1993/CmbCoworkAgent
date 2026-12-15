@@ -239,6 +239,8 @@ import type {
   HarnessKnowledgePreviewResult,
   HarnessProjectReviewInput,
   HarnessProjectReviewResult,
+  HarnessProjectRequirementCandidatesInput,
+  HarnessProjectRequirementCandidatesResult,
   HarnessFeatureCreateInput,
   HarnessFeatureCreateResult,
   HarnessFeatureDeployUnitBinding,
@@ -4784,6 +4786,13 @@ const api = {
         "harnessBoard:getProjectReviews",
         input
       ) as Promise<HarnessProjectReviewResult>,
+    getProjectRequirementCandidates: (
+      input: HarnessProjectRequirementCandidatesInput
+    ): Promise<HarnessProjectRequirementCandidatesResult> =>
+      ipcRenderer.invoke(
+        "harnessBoard:getProjectRequirementCandidates",
+        input
+      ) as Promise<HarnessProjectRequirementCandidatesResult>,
     cancelEnterpriseRequests: (
       requestScope: "board-batch" | "selected-project" | "reviews"
     ): Promise<void> =>

@@ -193,6 +193,8 @@ import type {
   HarnessKnowledgePreviewResult,
   HarnessProjectReviewInput,
   HarnessProjectReviewResult,
+  HarnessProjectRequirementCandidatesInput,
+  HarnessProjectRequirementCandidatesResult,
   HarnessFeatureCreateInput,
   HarnessFeatureCreateResult,
   HarnessFeatureDeployUnitBinding,
@@ -3476,6 +3478,9 @@ interface CustomAPI {
       input: HarnessEnterpriseProjectDetailInput
     ) => Promise<HarnessEnterpriseProjectDetailResult>
     getProjectReviews: (input: HarnessProjectReviewInput) => Promise<HarnessProjectReviewResult>
+    getProjectRequirementCandidates: (
+      input: HarnessProjectRequirementCandidatesInput
+    ) => Promise<HarnessProjectRequirementCandidatesResult>
     cancelEnterpriseRequests: (
       requestScope: "board-batch" | "selected-project" | "reviews"
     ) => Promise<void>
