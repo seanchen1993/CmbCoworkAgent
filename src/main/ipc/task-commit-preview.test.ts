@@ -11,7 +11,7 @@ import { prepareGitPanelWrite } from "../services/git-worktree-write-gate"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import * as recovery from "../services/git-push-recovery"
 import * as gitProcess from "../services/git-graph-process"
-import { ApprovalDecisionBroker } from "../agent/approval-decision-broker"
+import { ApprovalDecisionBroker, approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ApprovalRequest } from "../types"
 import { resolveGitOperationPath } from "../services/git-repository-discovery"
 
@@ -1205,6 +1205,21 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
 })
 
 describe("task-bound commit review", { timeout: 30_000 }, () => {
+  function openCommitApproval(id: string) {
+    approvalDecisionBroker.register({
+      threadId: "task",
+      runtimeThreadId: "task",
+      request: {
+        id, operation: "git_commit", cwd: target, safety_level: "needs_approval",
+        tool_call: { id, name: "execute", args: {} },
+        allowed_decisions: ["approve", "reject"], allowed_approval_types: ["approve", "reject"]
+      },
+      resolve: vi.fn()
+    })
+    onTestFinished(() => approvalDecisionBroker.unregister(id))
+    return { agentInitiated: true, approvalRequestId: id }
+  }
+
   it("reads only the registered worktree's changed files from a non-Git conversation", async () => {
     const list = await buildGitPanelDiffState("task", context, { ...options, includeDiffs: false })
     expect(list).toMatchObject({ success: true, changedFiles: ["same.txt"] })
@@ -1478,7 +1493,7 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
       filePaths: ["same.txt"],
       options: {
         ...options,
-        agentInitiated: true,
+        ...openCommitApproval("reviewed-commit"),
         commitPreviewRevision: preview.commitPreviewRevision
       }
     }
@@ -1497,8 +1512,10 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
     expect(await commit()).toMatchObject({ success: false })
     writeFileSync(path.join(target, "unrelated.txt"), "pre-staged\n")
     git(target, "add", "unrelated.txt")
-    expect(await commit()).toMatchObject({ success: true })
+    const result = await commit()
     const sha = git(target, "rev-parse", "HEAD")
+    expect(result).toMatchObject({ success: true, commitSha: sha })
+    expect(approvalDecisionBroker.get("reviewed-commit")).toBeNull()
     expect(sha).not.toBe(original)
     expect(git(target, "show", "--pretty=format:", "--name-only", sha)).toBe("same.txt")
     expect(git(target, "diff", "--cached", "--name-only")).toBe("unrelated.txt")
@@ -1536,11 +1553,11 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
       filePaths: ["same.txt"],
       options: {
         ...options,
-        agentInitiated: true,
+        ...openCommitApproval("hook-rejected-commit"),
         commitPreviewRevision: preview.commitPreviewRevision
       }
     })
-    expect(result.success).toBe(false)
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("pre-commit") })
     expect(git(target, "write-tree")).toBe(stagedTree)
     expect(git(target, "rev-parse", "HEAD")).toBe(original)
   })

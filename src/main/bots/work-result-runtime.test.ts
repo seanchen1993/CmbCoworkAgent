@@ -252,6 +252,26 @@ describe("Bot work result runtime", () => {
     }]])
   })
 
+  it("keeps the saved result on the work when the original group grant has been revoked", async () => {
+    const origin = { ...task.origin, groupReplySource: {
+      transport: "im" as const, bindingId: "old", grantVersion: 1, conversationId: "conversation",
+      audienceKey: "im:old", eventId: "event", messageId: "request", senderId: "sender"
+    } }
+    const acknowledge = vi.fn(() => true)
+    const host = {
+      workResultPublication: () => ({ workId: work.id, workThreadId: work.threadId, incarnation: incarnation() }),
+      groupReplyAllowed: () => false, getWork: () => work, acknowledgeWorkResultPublication: acknowledge
+    } as unknown as LocalBotHost
+    const prepare = vi.fn()
+    claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+    await publishWorkResult(host, bot, { ...task, origin }, new AbortController().signal, prepare)
+    expect(acknowledge).toHaveBeenCalledWith(task.id)
+    expect(prepare).not.toHaveBeenCalled()
+    expect(f.read).not.toHaveBeenCalled()
+    expect(f.write).not.toHaveBeenCalled()
+    expect(f.invoke).not.toHaveBeenCalled()
+  })
+
   it.each(["ready", "reported"])("publishes %s once without treating an unverified report as an error", async kind => {
     const pub = {
       id: "stable-result",

@@ -1,4 +1,11 @@
-import { BotEditor } from "./BotEditor"
+import { lazy, Suspense } from "react"
+import { BotImChannelDialog } from "./BotImChannelDialog"
+import { BotRecentActivity } from "./BotRecentActivity"
+import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
+import { configurablePublicationMode } from "@/lib/bot-group-publication"
+import type { ReferenceWork } from "./BotWorkReference"
+import type { BotWorkReference } from "../../../../shared/bots/work-reference"
+import { BotShareWorkResult } from "./BotShareWorkResult"
 import { BotConversation } from "./BotConversation"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -12,16 +19,17 @@ import {
   Brain,
   CircleAlert,
   ChevronRight,
-  History,
   Loader2,
   MessageCircle,
   MoreHorizontal,
+  PanelLeftOpen,
   PanelRight,
   Pin,
   PinOff,
   Plus,
   Search,
   Settings2,
+  Share2,
   Trash2,
   UsersRound,
   X
@@ -37,6 +45,7 @@ import {
   DialogTitle
 } from "@/components/ui/dialog"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Close as PopoverClose } from "@radix-ui/react-popover"
 import {
   Select,
   SelectContent,
@@ -50,7 +59,6 @@ import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { useThreadContext, useThreadStateSummaries } from "@/lib/thread-context"
 import {
   privateBotTasksByBot,
-  botTaskPreview,
   botConversationState,
   botFileRefreshKey
 } from "@/lib/bot-task-view"
@@ -64,9 +72,10 @@ import {
   type BotSidebarDrag,
   type BotSidebarDrop
 } from "@/lib/bot-sidebar-view"
-import { groupDraftKey, sendGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
+import { groupDraftKey, imDraftKey, sendGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import {
   restoreBotConversationDraft,
+  referenceBotConversationDraft,
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "@/lib/bot-conversation-draft"
@@ -87,7 +96,7 @@ import type {
   BotGroup,
   CreateBotInput
 } from "../../../../shared/bots/contracts"
-import type { BotWorkApproval } from "../../../../shared/bots/work"
+import { botWorkBrowserScope, type BotWorkApproval } from "../../../../shared/bots/work"
 import { BotAvatar } from "./BotAvatar"
 import { BotRuntimeAvatar } from "./BotRuntimeAvatar"
 import { botActiveTaskCreatedAt } from "@/lib/bot-avatar-mood"
@@ -129,7 +138,6 @@ import {
   BotWorkPreview,
   isWorkDeletionPending
 } from "./BotWorkPreview"
-import { BotImChannelDialog } from "./BotImChannelDialog"
 import { BotImConversation, BotImConversationDetails } from "./BotImConversation"
 import { BotImConversationRows, SidebarTime } from "./BotImConversationRows"
 import { useHeldSidebarUnread, useStableSidebarOrder } from "./use-bot-sidebar-order"
@@ -144,6 +152,10 @@ import {
   createBotNewChatDraft
 } from "./view-store"
 import "./bots.css"
+
+const BotEditor = lazy(() => import("./BotEditor").then(m => ({ default: m.BotEditor })))
+const BotTemplateShare = lazy(() => import("./BotTemplates").then(m => ({ default: m.BotTemplateShare })))
+const openingDialog = <span role="status" className="sr-only">正在打开设置…</span>
 
 const PENDING_NEW_CHAT_RECIPIENT =
   "这位 Bot 正在创建，请等待原创建结果后再重试。文字和附件仍可编辑。"
@@ -181,12 +193,13 @@ export function restoreBotWorkPreviewPosition(
 }
 
 function GroupDetails({
-  group, bots, client, groupLabels, tasks, tab, onTabChange, onSettings, onOpenMember
+  group, bots, client, groupLabels, tasks, schedules, tab, onTabChange, onSettings, onOpenMember
 }: {
   group: BotGroup
   bots: BotDefinition[]
   client: BotClient
   groupLabels: ReadonlyMap<string, string>
+  schedules: BotSnapshot["schedules"]
   tasks: BotTask[]
   tab: typeof DEFAULT_BOT_VIEW.groupDetailTab
   onTabChange(tab: typeof DEFAULT_BOT_VIEW.groupDetailTab): void
@@ -234,6 +247,8 @@ function GroupDetails({
               description="成员共享记忆与本群记忆" onClick={() => setMemoryOpen(true)} />}
           </BotDetailCard>
         )}
+        {!memoryOpen && member && schedules.length > 0 && <BotSchedulePanel
+          botId={member.id} client={client} schedules={schedules} allowCreate={false} />}
       </TabsContent>
       <TabsContent value="files" className="mt-0">
         <GroupFiles group={group} bots={bots} client={client} tasks={tasks} />
@@ -442,6 +457,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       (keyword) => keyword.includes(groupActionQuery)
     )
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const searchTriggerRef = useRef<HTMLButtonElement>(null)
   const [newChat, setNewChat] = useState(false)
   const [initialNewChatDraft] = useState(
     () => useBotViewStore.getState().newChatDrafts[client.hostId] ?? createBotNewChatDraft()
@@ -560,6 +576,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const [renamingGroup, setRenamingGroup] = useState<BotGroup | null>(null)
   const [renaming, setRenaming] = useState<BotDefinition | null>(null)
   const [editor, setEditor] = useState<BotDefinition | "new" | null>(null)
+  const [shareTarget, setShareTarget] = useState<{ bot: BotDefinition; trigger: HTMLElement | null } | null>(null)
   const [newBotName, setNewBotName] = useState("")
   const [imEntry, setImEntry] = useState<{ botId: string; groupId?: string } | null>(null)
   const imBot = imEntry && snapshot?.bots.find(bot => bot.id === imEntry.botId)
@@ -758,6 +775,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     title: string
     audience: string
     fromWorkId: string | null
+    showProgress: boolean
   } | null>(null)
   const workPreviewReturn = useRef<BotWorkPreviewReturn | null>(null)
   // Keep an identity even with no open preview so dismissing a newer preview invalidates older navigation.
@@ -794,18 +812,19 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   useEffect(() => {
     if (workPreview && !preview) dismissWorkPreview()
   }, [workPreview, preview, dismissWorkPreview])
+  const groupScopeId = selectedIm ? selectedIm.groupScopeId ?? selectedIm.id : selected?.threadContext?.groupScopeId
+  const conversationAudience = groupScopeId ? `im:${groupScopeId}` : "desktop"
   const works = useBotWorks(
     client,
     selected?.id,
     activeWorkId ?? preview?.workId ?? null,
     snapshot?.revision ?? 0,
     selectedIm?.id ?? "desktop",
-    activeWorkId && preview?.workId !== activeWorkId ? preview?.workId : undefined
+    activeWorkId && preview?.workId !== activeWorkId ? preview?.workId : undefined,
+    conversationAudience
   )
   const loadedWork = activeWorkId && works.selected?.id === activeWorkId ? works.selected : null
   const workDeletionPending = isWorkDeletionPending(loadedWork)
-  const groupScopeId = selectedIm ? selectedIm.groupScopeId ?? selectedIm.id : selected?.threadContext?.groupScopeId
-  const conversationAudience = groupScopeId ? `im:${groupScopeId}` : "desktop"
   const previewDetail = works.preview ?? works.selected
   const previewWork = preview && previewDetail?.id === preview.workId &&
     previewDetail.audienceKey === conversationAudience ? previewDetail : null
@@ -909,7 +928,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       })
     else updateView({ activeWorkIdByBot: { ...prefs?.activeWorkIdByBot, [currentBotId]: id } })
   }, [client.hostId, currentBotId, currentImId, updateView, dismissWorkPreview])
-  const openWorkPreview = useCallback((workId: string, trigger: HTMLButtonElement | null, title: string) => {
+  const openWorkPreview = useCallback((workId: string, trigger: HTMLButtonElement | null, title: string, showProgress = false) => {
     // Creation may finish while Settings covers the still-mounted Bots workspace.
     const { mainView, showCustomizeView } = useAppStore.getState()
     if (!canPreviewWork || !currentBotId || mainView !== "bots" || showCustomizeView) return
@@ -924,7 +943,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       trigger,
       scroll: previous?.scroll ?? (container ? { container, top: container.scrollTop } : undefined)
     }
-    setWorkPreview({ hostId: client.hostId, botId: currentBotId, workId, title, audience: currentImId ?? "desktop", fromWorkId: activeWorkId })
+    setWorkPreview({ hostId: client.hostId, botId: currentBotId, workId, title, audience: currentImId ?? "desktop",
+      fromWorkId: activeWorkId, showProgress })
   }, [canPreviewWork, client.hostId, currentBotId, currentImId, activeWorkId, detailOpen])
   const openWork = useCallback((workId: string | null) => {
     if (!workId || !canPreviewWork || activeWorkId) { selectWork(workId); return }
@@ -934,13 +954,17 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const closeWorkPreview = () => {
     const previous = workPreviewReturn.current
     dismissWorkPreview()
+    const navigation = workPreviewNavigation.current
     requestAnimationFrame(() => {
-      if (!workPreviewReturn.current) restoreBotWorkPreviewPosition(previous, detailTriggerRef.current)
+      // A fast quote or another navigation can focus the composer before this frame.
+      if (workPreviewNavigation.current !== navigation || workPreviewReturn.current ||
+          (document.activeElement && document.activeElement !== document.body)) return
+      restoreBotWorkPreviewPosition(previous, detailTriggerRef.current)
     })
   }
   const openPreviewConversation = async () => {
     if (!preview || !previewWork || workPreviewNavigation.current.preview === preview) return
-    if (selectedIm) { selectWork(previewWork.id); return }
+    if (groupScopeId) { selectWork(previewWork.id); return }
     const intent = { preview }
     workPreviewNavigation.current = intent
     const isCurrent = () => workPreviewNavigation.current === intent &&
@@ -1018,7 +1042,64 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     }
   }
   const tasks = selected ? (tasksByThread.get(selectedThreadId) ?? []) : []
-  const recentTasks = tasks.slice(-6).reverse()
+  const referenceGroup = selectedIm ?? (groupScopeId ? snapshot?.imConversations?.find(group =>
+    group.botId === selected?.id && group.state === "active" && group.contextMode === "connect_current" &&
+    group.threadId === selected.threadId && (group.groupScopeId ?? group.id) === groupScopeId) : undefined)
+  const parentThreadId = selectedIm ? selectedIm.threadId : selected?.threadId
+  const referenceWork: ReferenceWork | undefined = selected && parentThreadId && !selected.archived &&
+    !selected.deleting && client.hostId === "local" && selected.threadContext?.mode !== "reuse_bot_thread" &&
+    (!groupScopeId || (referenceGroup?.state === "active" && referenceGroup.bindingVersion &&
+      referenceGroup.contextMode !== "reuse_bot_thread"  && client.im?.sendConversation))
+    ? work => {
+      if (work.botId !== selected.id || work.parentThreadId !== parentThreadId) {
+        toast.error("任务所属对话已变化，请重新选择。")
+        return
+      }
+      const reference: BotWorkReference = {
+        botId: selected.id, workId: work.id, title: work.title, threadId: work.threadId, parentThreadId,
+        ...(referenceGroup ? { group: { id: referenceGroup.id, version: referenceGroup.bindingVersion! } } : {})
+      }
+      if (referenceGroup) {
+        const intent = selectedIm && !client.im?.setPublicationMode ? "group"
+          : referenceGroup.publicationMode === "sync_conversation" ? "sync" : "app"
+        const key = imDraftKey(client.hostId, referenceGroup.id, intent)
+        const drafts = useBotGroupDrafts.getState()
+        drafts.restore(key)
+        const current = useBotGroupDrafts.getState().drafts[key]
+        if (current?.sending || (current?.request && current.request.revision === current.revision)) {
+          toast.error("请先处理上一条待确认的群消息。")
+          return
+        }
+        drafts.edit(key, { workReference: reference })
+        const error = useBotGroupDrafts.getState().drafts[key]?.storageError
+        if (error) { toast.error(error); return }
+      } else {
+        const error = referenceBotConversationDraft(threadContext, client.hostId, reference)
+        if (error) { toast.error(error); return }
+      }
+      if (activeWorkId || preview) selectWork(null)
+      else workPreviewNavigation.current = { preview: null }
+      if (window.matchMedia("(max-width: 760px)").matches) setDetailOpen(false)
+    } : undefined
+  const previewBrowser = previewWork?.execution?.waitingFor.find(item => item.kind === "browser")
+  const canJumpToParent = !selectedIm || view.showExecutionDetails ||
+    (selected && !selected.archived && !selected.deleting && client.im?.sendConversation &&
+      (selectedIm.threadId !== selected.threadId || selectedIm.contextMode === "connect_current") &&
+      configurablePublicationMode(selectedIm, !!client.im.setPublicationMode))
+  const jumpToParent = previewWork && previewWork.parentThreadId === parentThreadId && canJumpToParent
+    ? (messageId: string) => {
+        useChatSourceNavigation.getState().request({ threadId: previewWork.parentThreadId, messageId, ordinal: 0 })
+        selectWork(null)
+        if (window.matchMedia("(max-width: 760px)").matches) setDetailOpen(false)
+      } : undefined
+  const recentActivity = selected && parentThreadId && detailOpen ? (
+    <BotRecentActivity key={JSON.stringify([client.hostId, selected.id, parentThreadId, conversationAudience, selectedIm?.id])}
+      client={client} botId={selected.id} threadId={parentThreadId} groupId={selectedIm?.id}
+      audience={conversationAudience} tasks={snapshot?.tasks ?? []} revision={snapshot?.revision ?? 0}
+      directory={works}
+      onReference={referenceWork} onOpen={(work, trigger) => canPreviewWork
+        ? openWorkPreview(work.id, trigger, work.title, true) : selectWork(work.id)} />
+  ) : null
   const selectedState = botConversationState(
     tasks,
     selected ? threadSummaries[selectedThreadId] : undefined,
@@ -1429,6 +1510,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       editorTrigger.current = trigger
       setRenaming(bot)
     },
+    onShareTemplate: client.templates ? (trigger: HTMLElement | null) => setShareTarget({ bot, trigger }) : undefined,
     onArchive: () => {
       void archive(bot)
     },
@@ -1802,6 +1884,23 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   }
   const sidebarCollapsed = clampBotPanelWidth("sidebar", view.sidebarWidth) < 180
   const returnToWorkbench = () => useAppStore.getState().setMainView("thread")
+  const hubSearchOpen = searchOpen
+  const expandSidebar = () => updateView({ sidebarWidth: 264 })
+  const expandSearch = () => {
+    if (sidebarCollapsed) expandSidebar()
+    setSearchOpen(true)
+    requestAnimationFrame(() => searchInputRef.current?.focus())
+  }
+  const exitSearch = () => {
+    setQuery("")
+    setSearchOpen(false)
+    requestAnimationFrame(() => searchTriggerRef.current?.focus())
+  }
+  const toolbarAction = hubSearchOpen
+    ? { label: "退出搜索", Icon: ArrowLeft, onClick: exitSearch }
+    : sidebarCollapsed
+      ? { label: "展开侧栏", Icon: PanelLeftOpen, onClick: expandSidebar }
+      : { label: "返回工作台", Icon: ArrowLeft, onClick: returnToWorkbench }
   const footerActions = [
     <BotWorkspaceMenu
       key="account"
@@ -1904,10 +2003,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                 <button
                   type="button"
                   className="bot-icon-button bot-toolbar-action bot-toolbar-back"
-                  aria-label="返回工作台"
-                  onClick={returnToWorkbench}
+                  aria-label={toolbarAction.label}
+                  onClick={toolbarAction.onClick}
                 >
-                  <ArrowLeft size={19} aria-hidden="true" />
+                  <toolbarAction.Icon size={19} aria-hidden="true" />
                 </button>
               </TooltipTrigger>
               <TooltipContent
@@ -1916,25 +2015,58 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                 hideWhenDetached
                 className="bot-control-tooltip rounded-xl"
               >
-                返回工作台
+                {toolbarAction.label}
               </TooltipContent>
             </Tooltip>
-            <button
-              className="bot-icon-button bot-toolbar-action bot-toolbar-search"
-              aria-label="搜索 Bot"
-              onClick={() => {
-                if (view.sidebarWidth < 180) updateView({ sidebarWidth: 264 })
-                setSearchOpen((value) => !value)
-              }}
-            >
-              <Search size={19} />
-            </button>
+            {!hubSearchOpen || sidebarCollapsed ? (
+              <button
+                ref={searchTriggerRef}
+                type="button"
+                className="bot-icon-button bot-toolbar-action bot-toolbar-search"
+                aria-label={sidebarCollapsed ? "展开搜索 Bot" : "搜索 Bot"}
+                title="搜索 Bot"
+                onClick={expandSearch}
+              >
+                <Search size={19} />
+              </button>
+            ) : (
+              <div className="bot-hub-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  ref={searchInputRef}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                      event.stopPropagation()
+                      exitSearch()
+                    }
+                  }}
+                  placeholder="搜索 Bot"
+                  aria-label="搜索 Bot"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="bot-icon-button"
+                    aria-label="清空搜索"
+                    onClick={() => {
+                      setQuery("")
+                      searchInputRef.current?.focus()
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+            )}
             <ContextMenu onOpenChange={setSidebarMenuOpen}>
               <ContextMenuTrigger asChild>
                 <button
                   ref={newConversationTrigger}
-                  className="bot-icon-button bot-toolbar-action"
+                  className="bot-icon-button bot-toolbar-action bot-toolbar-create"
                   aria-label="新建 Bot"
+                  title="新建 Bot"
                   disabled={newChatBusy}
                   onClick={(event) => openNewBot("", event.currentTarget)}
                 >
@@ -1972,31 +2104,6 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               </ContextMenuContent>
             </ContextMenu>
           </div>
-          {searchOpen && (
-            <label className="bot-search">
-              <button
-                type="button"
-                className="bot-search-expand bot-icon-button"
-                aria-label="展开搜索 Bot"
-                onClick={(event) => {
-                  event.preventDefault()
-                  updateView({ sidebarWidth: 264 })
-                  requestAnimationFrame(() => searchInputRef.current?.focus())
-                }}
-              >
-                <Search size={17} />
-              </button>
-              <Search className="bot-search-icon" size={16} />
-              <input
-                ref={searchInputRef}
-                autoFocus
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索 Bot"
-                aria-label="搜索 Bot"
-              />
-            </label>
-          )}
           {showCreateGroupAction && (
             <button
               type="button"
@@ -2483,6 +2590,11 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               {!activeWorkId && <BotWorkQuestions key={selected.id} client={client} botId={selected.id}
                 tasks={snapshot?.tasks ?? []} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
                 onWork={id => selectWork(id)} onOpenApproval={openWorkApproval} />}
+              {selectedWork &&
+                (selectedIm || selectedWork.threadContext?.groupScopeId) && selectedIm?.state !== "revoked" &&
+                !tasksByThread.get(selectedWork.threadId)?.some(task => task.state === "waiting_user") &&
+                <BotWorkQuestions key={selectedWork.id} client={client} botId={selected.id} workId={selectedWork.id}
+                  groupId={selectedIm?.id} tasks={tasks} checkSavedQuestion />}
               {activeWorkId && !selectedWork ? (
                 <div className="bot-empty" role="status">
                   {workDeletionPending ? (
@@ -2505,6 +2617,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                   onOpenWork={openWork}
                   captureWorkNavigation={captureWorkNavigation}
                   onOpenWorkConversation={selectWork}
+                  onPreviewWork={canPreviewWork ? openWorkPreview : undefined}
                   onOpenBot={openPrivateMain}
                   groups={snapshot?.groups ?? []}
                   imGroups={snapshot?.imConversations ?? []}
@@ -2558,11 +2671,20 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                 <BotWorkPreview
                   client={client}
                   foreground={foreground}
-                  key={JSON.stringify([preview.hostId, preview.botId, preview.audience, preview.workId])}
+                  key={JSON.stringify([preview.hostId, preview.botId, preview.audience, preview.workId, preview.showProgress])}
                   title={preview.title}
+                  timeline={{ startOpen: preview.showProgress, tasks: snapshot?.tasks ?? [],
+                    schedules: snapshot?.schedules ?? [], onSource: jumpToParent }}
+                  onReference={referenceWork}
+                  shareResult={previewWork && <BotShareWorkResult key={previewWork.resultPublicationId} client={client} work={previewWork} groups={snapshot?.imConversations ?? []} />}
                   pendingQuestion={previewWork && !previewWork.deletionPending && !previewWork.deletionCommitted &&
-                    selectedIm?.state !== "revoked" && <BotWorkQuestions client={client} botId={selected.id}
-                      tasks={snapshot?.tasks ?? []} groupId={selectedIm?.id} workId={preview.workId} />}
+                    selectedIm?.state !== "revoked" && <>
+                      <BotWorkQuestions client={client} botId={selected.id}
+                        checkSavedQuestion={Boolean(previewWork.threadContext?.groupScopeId)}
+                        tasks={snapshot?.tasks ?? []} groupId={selectedIm?.id} workId={preview.workId} />
+                      {previewBrowser && <BotBrowserHelpCard client={client}
+                        scopeId={botWorkBrowserScope(previewWork.id, selected.id)} instruction={previewBrowser.instruction} />}
+                    </>}
                   work={previewWork?.deletionCommitted ? null : previewWork}
                   activeTask={previewWork ? tasksByThread.get(previewWork.threadId)?.findLast((task) =>
                     !task.injectedInto && (task.state === "running" || task.state === "waiting_user")) : undefined}
@@ -2570,12 +2692,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                   backLabel={detailOpen && detailTab === "details" ? "返回任务列表" : "关闭任务预览"}
                   onBack={closeWorkPreview}
                   onOpen={() => void openPreviewConversation()}
-                  onOpenMain={selectedIm ? () => selectWork(null) : previewWork?.parentThreadId === selected.threadId ? () => {
-                    dismissWorkPreview()
-                    if (previewWork.resultPublicationId) useChatSourceNavigation.getState().request({
-                      threadId: selected.threadId, messageId: previewWork.resultPublicationId, ordinal: 0
-                    })
-                    openBotMain(selected.id)
+                  onOpenMain={previewWork && previewWork.parentThreadId === parentThreadId ? () => {
+                    if (previewWork.resultPublicationId && jumpToParent) jumpToParent(previewWork.resultPublicationId)
+                    else selectWork(null)
                   } : undefined}
                   onRetry={() => { void works.refresh() }}
                 />
@@ -2603,6 +2722,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                 onMain={() => openPrivateMain(selected.id)}
                 onWork={selectWork}
                 controller={works}
+                recentActivity={recentActivity}
+                onReference={referenceWork}
                 captureWorkNavigation={captureWorkNavigation}
                 onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
                 selectedWork={selectedWork}
@@ -2656,6 +2777,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               <GroupDetails key={selectedGroup.id}
                 group={selectedGroup} bots={snapshot?.bots ?? []} client={client}
                 groupLabels={memoryGroupLabels}
+                schedules={(snapshot?.schedules ?? []).filter(s => s.audienceKey === `group:${selectedGroup.id}`)}
                 tasks={selectedGroup.memberIds.flatMap(id =>
                   tasksByThread.get(`group-${selectedGroup.id}-${id}`) ?? [])}
                 tab={view.groupDetailTab ?? "details"}
@@ -2693,6 +2815,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                     data-bot-popup
                     align="end"
                     className="bot-workspace-menu rounded-xl p-1.5"
+                    onCloseAutoFocus={event => { if (shareTarget) event.preventDefault() }}
                   >
                     {!selected.archived && (
                       <button
@@ -2722,6 +2845,19 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                         <MessageCircle className="mr-2 size-4" aria-hidden="true" />
                         招乎接入
                       </button>
+                    )}
+                    {client.templates && (
+                      <PopoverClose asChild>
+                        <button
+                          type="button"
+                          className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent disabled:opacity-50"
+                          disabled={selected.deleting}
+                          onClick={() => setShareTarget({ bot: selected, trigger: profileMenuTrigger.current })}
+                        >
+                          <Share2 className="mr-2 size-4" />
+                          分享到Bots市场
+                        </button>
+                      </PopoverClose>
                     )}
                     <button
                       className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
@@ -2857,6 +2993,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                         {client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
                           onClick={() => setImEntry({ botId: selected.id })} />}
                       </BotDetailCard>
+                      {recentActivity}
                       <BotWorkPanel
                         key={`${client.hostId}:${selected.id}`}
                         client={client}
@@ -2864,6 +3001,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                         controller={works}
                         selected={selectedWork}
                         onSelect={selectWork}
+                        onReference={referenceWork}
                         captureWorkNavigation={captureWorkNavigation}
                         onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
                         disabled={Boolean(selected.archived || selected.deleting)}
@@ -2896,20 +3034,6 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                               item.workMonitor?.workId === desktopScheduleWork.id)
                         )}
                       />
-                      {tasks.length > 0 && <details className="bot-detail-card bot-detail-activity">
-                        <summary className="bot-detail-row">
-                          <History size={16} aria-hidden="true" />
-                          <span className="bot-detail-row-copy"><span>最近活动{recentTasks.some(task => task.error) && <small className="bot-detail-activity-error"> · 有异常</small>}</span></span>
-                          <ChevronRight size={14} aria-hidden="true" />
-                        </summary>
-                        {recentTasks.map((task) => (
-                          <details className="bot-detail-activity-item" key={task.id}>
-                            <summary><span>{STATE_LABELS[task.state]}</span><span>{botTaskPreview(task).replace(/\s+/g, " ").slice(0, 100)}</span></summary>
-                            <p>{botTaskPreview(task)}</p>
-                            {task.error && <small role="alert">{task.error}</small>}
-                          </details>
-                        ))}
-                      </details>}
                     </div>
                   )}
                 </TabsContent>
@@ -3025,6 +3149,15 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             }}
           />
         )}
+        {shareTarget && client.templates && <Suspense fallback={openingDialog}>
+          <BotTemplateShare key={shareTarget.bot.id} bot={shareTarget.bot} api={client.templates}
+            returnFocusTo={shareTarget.trigger} onClose={() => setShareTarget(null)}
+            onViewMarket={item => {
+              setShareTarget(null)
+              useAppStore.setState({ marketInitialTab: "bot", marketInitialBotTemplate: item })
+              useAppStore.getState().setMainView("market")
+            }} />
+        </Suspense>}
         {renaming && (
           <BotEditor
             key={renaming.id}

@@ -78,13 +78,13 @@ async function fixture(
     })
   }, concurrency)
   cleanup.push(async () => { await host.stop(); db.close(); await rm(root, { recursive: true, force: true }) })
-  const pick = async (name: string, content: string, storage = root) => {
+  const pick = async (name: string, content: string, storage = root, mimeType = "text/plain") => {
     const source = join(root, name)
     await writeFile(source, content)
     const snapshot = await snapshotBotDeliveryFile(storage, source, new AbortController().signal, root)
     return store.retainInputFile(bot.id, { filename: name, filePath: source,
       content: `Original file retained in your workspace: ${JSON.stringify(source)}.\n\n${content}`,
-      mimeType: "text/plain", size: Buffer.byteLength(content), truncated: false }, snapshot.attachmentPath)
+      mimeType, size: Buffer.byteLength(content), truncated: false }, snapshot.attachmentPath)
   }
   return { root, project, db, store, bot, host, pick, finishes }
 }
@@ -159,6 +159,52 @@ it("passes the selected immutable versions through real work tools, with replay 
   const resent = JSON.parse((await send.invoke({ type: "tool_call", id: "send-retry", name: send.name, args: sendArgs }) as { content: string }).content).receipt
   expect(resent.id).toBe(sent.id)
   expect(f.store.recentTasks().filter(task => task.workId === created.work.id)).toHaveLength(2)
+})
+
+it("corrects a missing visual selection before create or send and preserves explicit text-only handoffs", async () => {
+  const f = await fixture()
+  const image = await f.pick("detail.png", "pixels for handoff", f.root, "image/png")
+  const privateImage = await f.pick("private.png", "excluded by hook", f.root, "image/png")
+  const note = await f.pick("note.txt", "reference only")
+  const approved = "检查截图" + buildAttachmentMessageParts([image, note]).attachmentModelBlocks
+  const source = f.host.send({ botId: f.bot.id, requestId: "visual-request",
+    message: approved + buildAttachmentMessageParts([privateImage]).attachmentModelBlocks,
+    inputFileIds: [image.botInputId!, note.botInputId!, privateImage.botInputId!] })
+  await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+  f.host.recordPreparedInput(source.id, source.id, approved)
+  f.host.acceptDesktopImageInput(source.id)
+  const tools = createBotWorkTools(source, () => f.host, new AbortController().signal)
+  const invoke = async (name: string, id: string, args: Record<string, unknown>) => {
+    const result = await tools.find(entry => entry.name === name)!.invoke({ type: "tool_call", name, id, args }) as { content: string }
+    return JSON.parse(result.content)
+  }
+  const correction = { executed: false, reason: "work_image_selection_required",
+    attachments: [{ input_id: image.botInputId, filename: "detail.png" }] }
+  const create = { requestKey: "picture", title: "读图", goal: "阅读截图里的错误编号" }
+  for (const [index, choice] of [{}, { inputFileIds: [] }, { inputFileIds: [note.botInputId] }].entries()) {
+    expect(await invoke("bot_work_create", "try-" + index, { ...create, ...choice })).toMatchObject(correction)
+  }
+  expect(f.store.listWorks(f.bot.id).items).toHaveLength(0)
+  const corrected = { ...create, inputFileIds: [image.botInputId] }
+  const created = (await invoke("bot_work_create", "with-image", corrected)).receipt
+  expect((await invoke("bot_work_create", "replay", corrected)).receipt.work.id).toBe(created.work.id)
+  expect(f.host.inputFilesForTask(created.task.id).map(file => file.file.filename)).toEqual(["detail.png"])
+  const send = { workId: created.work.id, requestKey: "supplement", message: "再核对截图中的编号" }
+  expect(await invoke("bot_work_send", "send-missing", send)).toMatchObject(correction)
+  const withImage = { ...send, inputFileIds: [image.botInputId] }
+  const sent = (await invoke("bot_work_send", "send-fixed", withImage)).receipt
+  expect((await invoke("bot_work_send", "send-replay", withImage)).receipt.id).toBe(sent.id)
+  expect(f.host.inputFilesForTask(sent.id).map(file => file.file.filename)).toEqual(["detail.png"])
+  expect(f.store.recentTasks().filter(task => task.workId === created.work.id)).toHaveLength(2)
+  const text = (await invoke("bot_work_send", "text", { ...send, requestKey: "text",
+    message: "只整理文字要求", inputFileIds: [] })).receipt
+  expect(f.host.inputFilesForTask(text.id)).toEqual([])
+  const local = (await invoke("bot_work_send", "workspace", { ...send, requestKey: "workspace",
+    message: "检查工作目录里的截图", inputFileIds: [] })).receipt
+  expect(f.host.inputFilesForTask(local.id)).toEqual([])
+  f.host.recordPreparedInput(source.id, source.id, "新的纯文字要求")
+  const afterHook = await invoke("bot_work_create", "after-hook", { requestKey: "new", title: "文字任务" })
+  expect(f.host.inputFilesForTask(afterHook.receipt.task.id)).toEqual([])
 })
 
 it("does not forward an unselected attachment at the beginning of the admitted source", async () => {

@@ -7,10 +7,17 @@ import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 /** Display metadata from a trusted origin; never sent as a same-thread reply ID. */
 export type ChatQuotedReply = BotMessageReply & { sourceThreadId?: string }
 
+type ChatWorkTopic = {
+  reference: import("../../../../shared/bots/work-reference").BotWorkReference
+  open(trigger: HTMLButtonElement): void
+}
+
 /** Host-resolved Bot references. */
 export const ChatReplySourceContext = createContext<{
+  replyInComposer?(messageId: string): void
   resolve(messageId: string): Promise<BotMessageReply>
   quoteFor(message: Message): ChatQuotedReply | undefined
+  workTopicFor?(messageId: string): ChatWorkTopic | undefined
   skillFor?(messageId: string): BotSkillSelection | undefined
   editReady?: boolean
 } | null>(null)
@@ -20,11 +27,13 @@ export const ChatReplyActionsContext = createContext<{
   reply(messageId: string): void
   setDraftReply(reply: BotMessageReply | null): void
   quoteFor(message: Message): ChatQuotedReply | undefined
+  workTopicFor?(messageId: string): ChatWorkTopic | undefined
   jump(reply: BotMessageReply): void
 } | null>(null)
 
 /** Presentation only. The existing message store and runtime remain the owners of turns. */
 export const ChatPresentationContext = createContext<"default" | "bot">("default")
+export const ChatShareBotReplyContext = createContext<((id: string) => void) | null>(null)
 export const ChatDesktopWorkIdContext = createContext<string | undefined>(undefined)
 
 /** The ordinary workbench always keeps its existing execution presentation. */

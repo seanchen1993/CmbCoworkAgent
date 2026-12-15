@@ -6,6 +6,7 @@ import { useBotRuntimeMood } from "./BotRuntimeAvatar"
 
 const labels: Record<BotAvatarMood, string> = {
   idle: "正在准备",
+  retry: "正在重试连接",
   think: "正在思考",
   work: "正在处理",
   read: "处理阅读请求",

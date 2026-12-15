@@ -7,6 +7,12 @@ import { FakeListChatModel } from "@langchain/core/utils/testing"
 import { MemorySaver } from "@langchain/langgraph"
 import { createMiddleware, FakeToolCallingModel } from "langchain"
 import ts from "typescript"
+import { createFilesystemMiddleware } from "deepagents"
+
+vi.mock("deepagents", async original => {
+  const actual = await original<typeof import("deepagents")>()
+  return { ...actual, createFilesystemMiddleware: vi.fn(actual.createFilesystemMiddleware) }
+})
 
 const catalog = vi.hoisted(() => ({ roots: [] as string[], disabled: [] as string[] }))
 vi.mock("../storage", async (original) => ({
@@ -43,6 +49,20 @@ beforeEach(() => {
   catalog.disabled = []
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+it("does not build filesystem tools for disabled task subagents", () => {
+  const filesystem = vi.mocked(createFilesystemMiddleware)
+  filesystem.mockClear()
+  const options = {
+    model: new FakeToolCallingModel({ toolCalls: [[]] }),
+    mainFilesystemEnabled: false,
+    mainTodosEnabled: false
+  }
+  createDeepAgent({ ...options, mainSubagentsEnabled: false })
+  expect(filesystem).not.toHaveBeenCalled()
+  createDeepAgent({ ...options, mainSubagentsEnabled: true })
+  expect(filesystem).toHaveBeenCalledOnce()
+})
 
 it("filters registered file reads, catalog downloads, aliases, and exact explicit activation", async () => {
   const backend = new LocalSandbox({ rootDir: root, windowsSandbox: "none" })

@@ -50,10 +50,16 @@ export function canonicalBotMessageInput(
   message: string,
   mentions?: readonly BotMessageMention[],
   inputFileIds?: readonly string[],
-  explicitSkill?: import("./skill-selection").BotSkillSelection
+  explicitSkill?: import("./skill-selection").BotSkillSelection,
+  reference?: import("./work-reference").BotWorkReference
 ): string {
   const selected = parseBotMessageMentions(message, mentions)
   const files = parseBotInputFileIds(inputFileIds)
+  // A rename must not break reconciliation. Another quoted task is a different request.
+  if (reference) return "\0bot-reference-v1:" + JSON.stringify([
+    message, selected, files, explicitSkill?.name, explicitSkill?.path, reference.workId,
+    reference.threadId, reference.parentThreadId, reference.group?.id, reference.group?.version
+  ])
   if (explicitSkill) return "\0bot-skill-v1:" + JSON.stringify([message, selected, files, explicitSkill.name, explicitSkill.path])
   // NUL is forbidden in a real message, so literal JSON prose cannot alias a
   // structured attachment request. Preserve the pre-existing no-file bytes.

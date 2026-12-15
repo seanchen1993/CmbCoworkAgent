@@ -9,6 +9,8 @@ import {
   upgradeMarkedMarketDirectories,
   MARKET_CONTENT_DENIED
 } from "../services/market-content"
+import { createHash } from "node:crypto"
+import type { PluginRequirement } from "../bots/template-package"
 import AdmZip from "adm-zip"
 import { IpcMain, dialog } from "electron"
 import * as fs from "fs/promises"
@@ -283,7 +285,8 @@ async function installPluginFromDir(
   origin?: "market" | "local",
   versionOverride?: string,
   marketplace?: PluginMetadata["marketplace"],
-  sourceAccess?: PluginMetadata["sourceAccess"]
+  sourceAccess?: PluginMetadata["sourceAccess"],
+  artifactDigest?: string
 ): Promise<{ success: boolean; pluginName?: string; error?: string }> {
   try {
     assertOriginalDirectory(dirPath)
@@ -422,6 +425,7 @@ async function installPluginFromDir(
       author: formatAuthor(parsed.manifest?.author),
       path: destDir,
       enabled: true,
+      ...(artifactDigest ? { artifactDigest } : {}),
       skillCount: parsed.skillNames.length,
       mcpServerCount: Object.keys(parsed.mcpConfigs).length,
       hookCount: parsed.hookCount,
@@ -718,7 +722,7 @@ async function installPluginFromZip(
 
       // Parse and install (the real copy lands in getPluginsDir() via installPluginFromDir)
       return await installPluginFromDir(
-        pluginRoot, fallbackName, origin, versionOverride, marketplace, sourceAccess
+        pluginRoot, fallbackName, origin, versionOverride, marketplace, sourceAccess, createHash("sha256").update(new Uint8Array(buffer)).digest("hex")
       )
     } finally {
       // Clean up temp directory regardless of install outcome
@@ -750,6 +754,47 @@ export async function exportPluginForMarketZip(
   }
 }
 
+const pluginMutex = createAsyncMutex()
+
+// Shares the lock with settings and the ordinary marketplace installer.
+export async function ensureTemplatePlugin(
+  dep: PluginRequirement,
+  bytes: Buffer | undefined,
+  checkSession: () => void,
+  consent: { install: boolean; enable: boolean }
+) {
+  if (bytes && createHash("sha256").update(bytes).digest("hex") !== dep.sha256)
+    throw new Error("插件制品已变化：" + dep.name)
+  const buffer = bytes ? Uint8Array.from(bytes).buffer : undefined
+  const declaredName = buffer ? (await inspectPluginZip(buffer)).manifest?.name : undefined
+  if (buffer && !declaredName) throw new Error("插件缺少可识别的清单：" + dep.name)
+  const sourceAccess = buffer ? await resolveMarketSourceAccess("plugin", dep, buffer) : undefined
+  await pluginMutex.acquire()
+  try {
+    checkSession()
+    const existing = getPlugins().filter(p => p.marketplace?.id === dep.id || p.marketplace?.name === dep.name || p.name === (declaredName ?? dep.name))
+    if (existing.length) {
+      const p = existing[0]
+      if (existing.length !== 1 || p.marketplace?.id !== dep.id || p.marketplace?.name !== dep.name ||
+          p.version !== dep.version || p.artifactDigest !== dep.sha256)
+        throw new Error("已有插件的身份或版本不匹配：" + dep.name)
+      if (!p.enabled) {
+        if (!consent.enable) throw new Error("插件状态已变化，请重新确认启用 " + dep.name)
+        setPluginEnabled(p.id, true)
+        invalidateEnabledSkillsCache()
+        await invalidateGlobalMcpCapabilityService("plugin:setEnabled")
+        notifyHooksChanged("plugin-enabled-changed")
+        return "enabled" as const
+      }
+      return "reused" as const
+    }
+    if (!buffer || !consent.install) throw new Error("插件状态已变化，请重新确认安装 " + dep.name)
+    const result = await installPluginFromZip(buffer, dep.name + ".zip", "market", dep.version, { id:dep.id, name:dep.name }, sourceAccess)
+    if (!result.success) throw new Error(result.error || "插件安装失败")
+    return "installed" as const
+  } finally { pluginMutex.release() }
+}
+
 export function registerPluginHandlers(ipcMain: IpcMain): void {
   ipcMain.handle("plugins:marketSourceAccess", async (_event, payload: unknown) => {
     if (!payload || typeof payload !== "object") return undefined
@@ -765,7 +810,7 @@ export function registerPluginHandlers(ipcMain: IpcMain): void {
     invalidateEnabledSkillsCache()
   }
   console.log("[Plugins] Registering plugin handlers...")
-  const pluginMutex = createAsyncMutex()
+
 
   ipcMain.handle("plugins:list", async (): Promise<PluginMetadata[]> => {
     return getPlugins()

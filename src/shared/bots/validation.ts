@@ -1,3 +1,4 @@
+import { botWorkReferenceSchema } from "./work-reference"
 import {
   BotError,
   BOT_AVATAR_SHAPES,
@@ -201,6 +202,10 @@ export function parseSendBotMessage(input: unknown): SendBotMessageInput {
   const mentions = parseBotMessageMentions(message, item.mentions, leading)
   const inputFileIds = parseBotInputFileIds(item.inputFileIds)
   const explicitSkill = item.explicitSkill === undefined ? undefined : parseBotSkillSelection(item.explicitSkill)
+  const reference = item.workReference === undefined ? undefined : botWorkReferenceSchema.safeParse(item.workReference)
+  if (reference && (!reference.success || reference.data.botId !== item.botId || reference.data.group ||
+      item.workId != null || item.skillDraftFromMain !== undefined || item.supplementRunId != null))
+    throw new BotError("INVALID_INPUT", "引用的任务无效，请重新选择。")
   if ((item.skillDraftFromMain !== undefined || item.skillDraftSourceThreadId !== undefined) &&
       (item.skillDraftFromMain !== true || !explicitSkill || !item.workId ||
         !isBotThreadMessageId(item.skillDraftSourceThreadId) || item.skillDraftSourceThreadId.length > 256))
@@ -208,6 +213,7 @@ export function parseSendBotMessage(input: unknown): SendBotMessageInput {
   return {
     botId: botIdentifier(item.botId),
     requestId: botIdentifier(item.requestId),
+    ...(reference?.success ? { workReference: reference.data } : {}),
     ...(item.supplementRunId == null ? {} : { supplementRunId: botIdentifier(item.supplementRunId) }),
     message,
     ...(item.workId == null ? {} : { workId: botIdentifier(item.workId) }),

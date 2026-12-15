@@ -262,6 +262,7 @@ export function OverviewPanel({
         />
       </div>
 
+
       {/* Skill & Tool Top rankings */}
       <div className="grid grid-cols-2 gap-3">
         <SkillRankingPanel

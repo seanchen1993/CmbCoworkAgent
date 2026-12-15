@@ -82,6 +82,29 @@ export function projectModeMainAgentConversationFilter(): Record<string, unknown
   }
 }
 
+/** Count each eligible root once. Bot ownership and Feature membership can overlap. */
+export function conversationRoundsAggregation() {
+  const bot = { exists: { field: "botId" } }
+  const project = { bool: { should: [
+    { term: { conversationMode: "project" } },
+    { exists: { field: "harnessProjectId" } },
+    { exists: { field: "harnessFeatureSlug" } }
+  ], minimum_should_match: 1 } }
+
+  const feature = { bool: { filter: [project, { exists: { field: "harnessFeatureSlug" } }] } }
+  return {
+    filter: projectModeMainAgentConversationFilter(),
+    aggs: {
+      ordinary: { filter: { bool: { must_not: [project, bot] } } },
+      project: { filter: project },
+      bot_chat: { filter: { bool: { filter: [bot], must_not: [project] } } },
+      bot: { filter: bot },
+      feature: { filter: feature },
+      bot_feature: { filter: { bool: { filter: [feature, bot] } } }
+    }
+  }
+}
+
 /** 承载主 Agent 口径子聚合的 agg 键。只有本模块拼它，调用方不碰。 */
 const MAIN_AGENT_AGG_KEY = "main_agent_conversations"
 

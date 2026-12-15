@@ -1,8 +1,10 @@
 import { z } from "zod"
+import type { BotWorkReference } from "../../../shared/bots/work-reference"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGES } from "../../../shared/file-attachment"
 import { BOT_INPUT_FILE_ID_PATTERN } from "../../../shared/bots/input-files"
 
 export const BOT_CONVERSATION_DRAFT_PREFIX = "cmb-bot-conversation-draft-v1:"
+export const BOT_GROUP_DRAFT_PREFIX = "cmb-bot-group-draft-v1:"
 export const ORDINARY_IMAGE_DRAFT_PREFIX = "cmb-ordinary-image-draft-v1:"
 
 export function clearOrdinaryImageDrafts(threadId: string): void {
@@ -88,6 +90,54 @@ export function loadBotDraftRecord<T>(
   }
 }
 
+// The normal composer key is authoritative. Inactive drafts use separate keys so
+// typing never serializes other tasks' attachments. Keep the existing owner prefix
+// for pruning and fence drafts across relinks, thread replacement and send modes.
+export function switchReferencedDraft<T extends { workReference?: BotWorkReference }>(
+  activeKey: string, schema: z.ZodType<T>, current: T, empty: T, hasContent: boolean, target: BotWorkReference
+): { draft: T; replace: boolean; error?: never } | { error: string; draft?: never } {
+  const slot = (ref: BotWorkReference) => {
+    const identity = ["topic", ref.botId, ref.workId, ref.parentThreadId, ref.threadId, ref.group?.id, ref.group?.version]
+    return activeKey.slice(0, -1) + "," + JSON.stringify(identity).slice(1)
+  }
+  const previous = current.workReference
+  const key = slot(target)
+  if (previous && slot(previous) === key) return { draft: { ...current, workReference: target }, replace: false }
+  const stored = loadBotDraftRecord(key, schema)
+  if (stored.error) return { error: stored.error }
+  if (stored.draft && (!stored.draft.workReference || slot(stored.draft.workReference) !== key))
+    return { error: "草稿与当前任务不匹配，请重新选择。" }
+  if (!previous && hasContent && stored.draft)
+    return { error: "这个任务已有草稿，请先处理输入框里的内容。" }
+  if (previous) {
+    if (!globalThis.localStorage && hasContent) return { error: "无法暂存当前草稿，请稍后重试。" }
+    const error = saveBotDraftRecord(slot(previous), current, schema, !hasContent)
+    if (error) return { error }
+  }
+  const draft = { ...(stored.draft ?? (previous ? empty : current)), workReference: target }
+  const error = saveBotDraftRecord(activeKey, draft, schema, false)
+  if (error) {
+    // The old draft is still active. Do not leave a second copy that could reappear after sending.
+    if (previous && hasContent) saveBotDraftRecord(slot(previous), current, schema, true)
+    return { error }
+  }
+  if (stored.draft) saveBotDraftRecord(key, draft, schema, true)
+  return { draft, replace: !!previous || !!stored.draft }
+}
+
+export function clearBotWorkDrafts(hostId: string, botId: string, workId: string): void {
+  const storage = globalThis.localStorage
+  if (!storage) return
+  storage.removeItem(botConversationDraftKey(hostId, botId, workId))
+  const owner = JSON.stringify([hostId]).slice(0, -1) + ","
+  const topic = JSON.stringify(["topic", botId, workId]).slice(1, -1)
+  for (let i = storage.length - 1; i >= 0; i--) {
+    const key = storage.key(i)
+    if ((key?.startsWith(BOT_CONVERSATION_DRAFT_PREFIX + owner) || key?.startsWith(BOT_GROUP_DRAFT_PREFIX + owner)) &&
+        key.includes("," + topic + ",")) storage.removeItem(key)
+  }
+}
+
 export function pruneBotDraftRecords(prefix: string, hostId: string, ids: readonly string[]): void {
   const storage = globalThis.localStorage
   if (!storage) return
@@ -102,7 +152,7 @@ export function pruneBotDraftRecords(prefix: string, hostId: string, ids: readon
         const identity = JSON.parse(key.slice(prefix.length))
         ownsWork =
           Array.isArray(identity) &&
-          identity.length === 3 &&
+          (identity.length === 3 || identity[2] === "topic") &&
           identity[0] === hostId &&
           ids.includes(identity[1]) &&
           typeof identity[2] === "string"

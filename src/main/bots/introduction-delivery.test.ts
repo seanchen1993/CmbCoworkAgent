@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_COMPLETION_RETRIES } from "../agent/turn-completion-integrity"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import type { ChatResult } from "@langchain/core/outputs"
@@ -80,10 +81,10 @@ describe("Bot introduction choice delivery", () => {
           { messages: [begin, call(), receipt()] },
           { configurable: { thread_id: task.threadId } }
         )
-        expect(model.calls).toBe(finish === "stop" ? 1 : 3)
+        expect(model.calls).toBe(finish === "stop" ? 1 : 2)
         expect(result.messages.filter((message) => ToolMessage.isInstance(message))).toHaveLength(1)
         const report = readTurnCompletionGateReport(task.threadId, runId)
-        expect(report?.retriesUsed).toBe(finish === "stop" ? 0 : 2)
+        expect(report?.retriesUsed).toBe(finish === "stop" ? 0 : 1)
         if (finish === "stop") expect(report?.unresolved).toBeNull()
         else expect(report?.unresolved).toMatchObject({ defect: "missing_delivery" })
       } finally {
@@ -236,7 +237,7 @@ describe("Bot introduction choice delivery", () => {
     }
   })
 
-  it("uses only the original two completion retries when the model keeps omitting the choice", async () => {
+  it("uses the configured completion retry budget when the model keeps omitting the choice", async () => {
     class GreetingOnlyModel extends BaseChatModel {
       calls = 0
       _llmType() {
@@ -265,9 +266,9 @@ describe("Bot introduction choice delivery", () => {
     })
     try {
       await agent.invoke({ messages: [begin] }, { configurable: { thread_id: task.threadId } })
-      expect(model.calls).toBe(3)
+      expect(model.calls).toBe(1 + DEFAULT_MAX_COMPLETION_RETRIES)
       expect(readTurnCompletionGateReport(task.threadId, runId)).toMatchObject({
-        retriesUsed: 2,
+        retriesUsed: DEFAULT_MAX_COMPLETION_RETRIES,
         unresolved: { defect: "missing_delivery" }
       })
     } finally {

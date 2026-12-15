@@ -1,4 +1,5 @@
 import { UserGenerationDistribution } from "./UserGenerationDistribution"
+import type { DashboardThreadTraceScope } from "../../../../shared/dashboard-thread-trace-scope"
 import type { ProjectMetricFilters, ProjectMetricGroup } from "../../../../shared/project-metrics"
 import type { FeatureDeliveryOrgOptions } from "../../../../shared/feature-delivery"
 import { EfficiencyGroupFilter } from "./EfficiencyGroupFilter"
@@ -95,8 +96,8 @@ import { ModelPanel } from "./panels/ModelPanel"
 import { UserPanel } from "./panels/UserPanel"
 import { ProductivityPanel } from "./panels/ProductivityPanel"
 import { AdvancedFeaturesPanel } from "./panels/AdvancedFeaturesPanel"
+import { threadCategoryLabels } from "../../../../shared/dashboard-thread-trace-scope"
 import { TraceExplorer, TraceHistoryDialog, TraceTriggerScopeToggle } from "./TraceHistoryDialog"
-import { unwrapThreadTracesResponse } from "./thread-traces-response"
 import { CommitDetailsDialog } from "./CommitDetailsDialog"
 import { UncommittedCodeDialog } from "./UncommittedCodeDialog"
 import { marketApi, type MarketItem } from "../../api/market"
@@ -516,7 +517,6 @@ const USER_LIST_EXPORT_MAX_PAGES = 100
 const USER_TRACE_PAGE_SIZE = 10
 const SKILL_TRACE_PAGE_SIZE = 10
 const PROJECT_TRACE_PAGE_SIZE = 10
-const PROJECT_TRACE_TRIGGER_SCOPE: DashboardTraceTriggerScope = "all"
 
 type DashboardSubPage =
   | { kind: "main" }
@@ -1117,13 +1117,14 @@ function UserDetailPage({
   traceTriggerScope,
   projectMode = false,
   onBack,
+  onRetry,
   onTracePrevious,
   onTraceNext,
   onTraceViewModeChange,
   onTraceTriggerScopeChange,
   onExportPage,
   exporting,
-  loadThreadTraces
+  queryScope
 }: {
   range: TimeRange
   data: DashboardUserDetail | null
@@ -1134,13 +1135,14 @@ function UserDetailPage({
   traceTriggerScope: DashboardTraceTriggerScope
   projectMode?: boolean
   onBack: () => void
+  onRetry: () => void
   onTracePrevious: () => void
   onTraceNext: () => void
   onTraceViewModeChange: (mode: DashboardTraceViewMode) => void
   onTraceTriggerScopeChange: (scope: DashboardTraceTriggerScope) => void
   onExportPage: () => void
   exporting: boolean
-  loadThreadTraces?: (threadId: string) => Promise<DashboardTraceDetail[]>
+  queryScope?: DashboardThreadTraceScope
 }): React.JSX.Element {
   const tracePageSize = data?.tracePageSize ?? USER_TRACE_PAGE_SIZE
   // 列表翻页总数按当前视图模式：thread → 会话数；trace → trace 总数。
@@ -1153,7 +1155,13 @@ function UserDetailPage({
       : `Trace 记录（第 ${tracePage} 页）`
   const traceSubtitle =
     traceViewMode === "thread"
-      ? `共 ${formatNumber(total)} 个会话，选择记录定位到对话`
+      ? [
+          `共 ${formatNumber(total)} 个会话`,
+          ...Object.entries(threadCategoryLabels).map(([key, label]) => {
+            const count = data?.threadCategories?.counts[key as keyof typeof threadCategoryLabels]
+            return count === undefined ? "" : `${label} ${formatNumber(count)}`
+          }).filter(Boolean)
+        ].join(" · ")
       : `共 ${formatNumber(total)} 条，选择记录定位到对话`
 
   return (
@@ -1173,20 +1181,12 @@ function UserDetailPage({
             ) : null}
           </h2>
           <p className="text-xs text-muted-foreground">
-            {data ? `${data.userName || data.sapId} · ${data.sapId}` : "加载用户信息中"}
+            {data ? `${data.userName || data.sapId} · ${data.sapId}` : queryScope?.sapId || "加载用户信息中"}
           </p>
         </div>
       </div>
 
-      {loading && !data ? (
-        <div className="flex h-64 items-center justify-center">
-          <Loader2 className="size-6 animate-spin text-muted-foreground" />
-        </div>
-      ) : error ? (
-        <div className="rounded-xl border border-destructive/50 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-          {error}
-        </div>
-      ) : data ? (
+      {data && !error && (
         <div className="space-y-4">
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="flex items-start gap-3">
@@ -1345,66 +1345,68 @@ function UserDetailPage({
               </div>
             </div>
           </div>
-
-          <div className="overflow-hidden rounded-xl border border-border bg-card">
-            <TraceExplorer
-              traces={data.traces}
-              loading={loading}
-              title={traceTitle}
-              subtitle={traceSubtitle}
-              viewMode={traceViewMode}
-              onViewModeChange={onTraceViewModeChange}
-              loadThreadTraces={loadThreadTraces}
-              headerRight={
-                <div className="flex items-center gap-2">
-                  <TraceTriggerScopeToggle
-                    value={traceTriggerScope}
-                    onChange={onTraceTriggerScopeChange}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="gap-1"
-                    onClick={onExportPage}
-                    disabled={exporting || loading || data.traces.length === 0}
-                  >
-                    {exporting ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Download className="size-3.5" />
-                    )}
-                    导出本页
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={onTracePrevious}
-                    disabled={!canTracePrevious}
-                  >
-                    上一页
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="gap-1"
-                    onClick={onTraceNext}
-                    disabled={!canTraceNext}
-                  >
-                    下一页
-                    <ChevronRight className="size-3.5" />
-                  </Button>
-                </div>
-              }
-              emptyText="当前时间范围内没有该用户的 trace"
-              showCodeStats={false}
-              className="h-[560px]"
-            />
-          </div>
         </div>
-      ) : null}
+      )}
+      <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
+        <TraceExplorer
+          traces={data?.traces ?? []}
+          threadCategories={data?.threadCategories?.byThread}
+          loading={loading}
+          error={error}
+          onRetry={onRetry}
+          title={traceTitle}
+          subtitle={traceSubtitle}
+          viewMode={traceViewMode}
+          onViewModeChange={onTraceViewModeChange}
+          queryScope={queryScope}
+          headerRight={
+            <div className="flex flex-wrap items-center gap-2">
+              <TraceTriggerScopeToggle
+                value={traceTriggerScope}
+                onChange={onTraceTriggerScopeChange}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1"
+                onClick={onExportPage}
+                disabled={exporting || loading || Boolean(error) || !data?.traces.length}
+              >
+                {exporting ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Download className="size-3.5" />
+                )}
+                导出本页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onTracePrevious}
+                disabled={!canTracePrevious}
+              >
+                上一页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1"
+                onClick={onTraceNext}
+                disabled={!canTraceNext}
+              >
+                下一页
+                <ChevronRight className="size-3.5" />
+              </Button>
+            </div>
+          }
+          emptyText="当前时间范围内没有该用户的 trace"
+          showCodeStats={false}
+          className="h-[560px]"
+        />
+      </div>
     </div>
   )
 }
@@ -2348,6 +2350,8 @@ function DashboardContent({
     null
   )
   const [projectTracePage, setProjectTracePage] = useState(1)
+  const [projectTraceRetry, setProjectTraceRetry] = useState(0)
+  const [projectTraceTriggerScope, setProjectTraceTriggerScope] = useState<DashboardTraceTriggerScope>("all")
   const [projectTraceViewMode, setProjectTraceViewMode] = useState<DashboardTraceViewMode>("thread")
   const [projectTracesLoading, setProjectTracesLoading] = useState(false)
   const [projectTracesError, setProjectTracesError] = useState<string | null>(null)
@@ -3132,6 +3136,7 @@ function DashboardContent({
     }
   }, [])
 
+  const skillDetailRequest = useRef(0)
   const loadSkillDetailPage = useCallback(
     async (
       skill: string,
@@ -3139,6 +3144,7 @@ function DashboardContent({
       traceViewMode = skillTraceViewMode,
       triggerScope = skillTraceTriggerScope
     ) => {
+      const request = ++skillDetailRequest.current
       setSelectedSkill(skill)
       setSkillDialogOpen(true)
       setSkillTracePage(page)
@@ -3157,12 +3163,13 @@ function DashboardContent({
           mode: traceViewMode,
           triggerScope
         })
+        if (request !== skillDetailRequest.current) return
         if (!result.success) throw new Error(result.error ?? "获取 Skill 详情失败")
         setSkillDetail(result.data ?? EMPTY_SKILL_DETAIL)
       } catch (e) {
-        setSkillTracesError(e instanceof Error ? e.message : String(e))
+        if (request === skillDetailRequest.current) setSkillTracesError(e instanceof Error ? e.message : String(e))
       } finally {
-        setSkillTracesLoading(false)
+        if (request === skillDetailRequest.current) setSkillTracesLoading(false)
       }
     },
     [
@@ -3326,6 +3333,7 @@ function DashboardContent({
       status?: string,
       stageBucket?: StageBucket
     ) => {
+      setProjectTraceTriggerScope("all")
       setProjectTraceProject(project)
       setProjectTraceFeature(feature ?? null)
       setProjectTraceNode(node ?? null)
@@ -3438,7 +3446,7 @@ function DashboardContent({
           tracePage: projectTracePage,
           tracePageSize: PROJECT_TRACE_PAGE_SIZE,
           mode: projectTraceViewMode,
-          triggerScope: PROJECT_TRACE_TRIGGER_SCOPE,
+          triggerScope: projectTraceTriggerScope,
           ...(currentFeature?.slug ? { featureSlug: currentFeature.slug } : {}),
           ...(currentNode?.nodeName ? { nodeName: currentNode.nodeName } : {}),
           ...(currentStatus ? { nodeStatus: currentStatus } : {}),
@@ -3453,7 +3461,7 @@ function DashboardContent({
               tracePageSize: PROJECT_TRACE_PAGE_SIZE,
               total: rawData.length,
               traceViewMode: projectTraceViewMode,
-              traceTriggerScope: PROJECT_TRACE_TRIGGER_SCOPE
+              traceTriggerScope: projectTraceTriggerScope
             }
           : (rawData ?? {
               traces: [],
@@ -3461,7 +3469,7 @@ function DashboardContent({
               tracePageSize: PROJECT_TRACE_PAGE_SIZE,
               total: 0,
               traceViewMode: projectTraceViewMode,
-              traceTriggerScope: PROJECT_TRACE_TRIGGER_SCOPE
+              traceTriggerScope: projectTraceTriggerScope
             })
         if (!cancelled) setProjectTraceData(data)
       } catch (e) {
@@ -3483,8 +3491,10 @@ function DashboardContent({
     selectedGroups,
     selectedOrgLv1List,
     projectTracePage,
+    projectTraceRetry,
     projectTraceProject,
-    projectTraceViewMode
+    projectTraceViewMode,
+    projectTraceTriggerScope
   ])
 
   useEffect(() => {
@@ -3626,6 +3636,7 @@ function DashboardContent({
     [range, userListDepartmentFilter, selectedGroups]
   )
 
+  const userDetailRequest = useRef(0)
   const loadUserDetail = useCallback(
     async (
       sapId: string,
@@ -3634,6 +3645,7 @@ function DashboardContent({
       triggerScope: DashboardTraceTriggerScope = "active",
       projectMode = false
     ) => {
+      const request = ++userDetailRequest.current
       setUserDetailLoading(true)
       setUserDetailError(null)
       try {
@@ -3644,12 +3656,13 @@ function DashboardContent({
           triggerScope,
           projectMode
         })
+        if (request !== userDetailRequest.current) return
         if (!result.success) throw new Error(result.error ?? "获取用户详情失败")
         setUserDetail(result.data ?? null)
       } catch (e) {
-        setUserDetailError(e instanceof Error ? e.message : String(e))
+        if (request === userDetailRequest.current) setUserDetailError(e instanceof Error ? e.message : String(e))
       } finally {
-        setUserDetailLoading(false)
+        if (request === userDetailRequest.current) setUserDetailLoading(false)
       }
     },
     [range]
@@ -3805,11 +3818,13 @@ function DashboardContent({
   }, [userDetail])
 
   const handleUserTraceViewModeChange = useCallback((mode: DashboardTraceViewMode) => {
+    setUserDetailLoading(true)
     setUserDetailTraceViewMode(mode)
     setUserDetailTracePage(1)
   }, [])
 
   const handleUserTraceTriggerScopeChange = useCallback((scope: DashboardTraceTriggerScope) => {
+    setUserDetailLoading(true)
     setUserDetailTraceTriggerScope(scope)
     setUserDetailTracePage(1)
   }, [])
@@ -3859,55 +3874,19 @@ function DashboardContent({
     setProjectTracePage(1)
   }, [])
 
-  const loadProjectUserThreadTraces = useCallback(
-    async (threadId: string): Promise<DashboardTraceDetail[]> =>
-      unwrapThreadTracesResponse(
-        await window.api.dashboard.threadTraces(threadId, {
-          scope: "project",
-          range,
-          triggerScope: userDetailTraceTriggerScope
-        })
-      ),
-    [range, userDetailTraceTriggerScope]
-  )
-  const loadProjectSkillThreadTraces = useCallback(
-    async (threadId: string): Promise<DashboardTraceDetail[]> =>
-      unwrapThreadTracesResponse(
-        await window.api.dashboard.threadTraces(threadId, {
-          scope: "project",
-          range,
-          triggerScope: skillTraceTriggerScope
-        })
-      ),
-    [range, skillTraceTriggerScope]
-  )
-  const loadProjectThreadTraces = useCallback(
-    async (threadId: string): Promise<DashboardTraceDetail[]> => {
-      if (!projectTraceProject) return []
-      return unwrapThreadTracesResponse(
-        await window.api.dashboard.threadTraces(threadId, {
-          scope: "project",
-          projectId: projectTraceProject.projectId,
-          featureSlug: projectTraceFeature?.slug,
-          nodeName: projectTraceNode?.nodeName,
-          nodeStatus: projectTraceStatus ?? undefined,
-          stageBucket: projectTraceStageBucket ?? undefined,
-          triggerScope: PROJECT_TRACE_TRIGGER_SCOPE
-        })
-      )
-    },
-    [
-      projectTraceProject,
-      projectTraceFeature,
-      projectTraceNode,
-      projectTraceStatus,
-      projectTraceStageBucket
-    ]
-  )
-
-  const subPageDetailSapId = subPage.kind === "user-detail" ? subPage.sapId : null
-  const subPageDetailProjectMode =
-    subPage.kind === "user-detail" ? Boolean(subPage.projectMode) : false
+  const detailSapId = subPage.kind === "user-detail" ? subPage.sapId : undefined
+  const userProjectMode = subPage.kind === "user-detail" && subPage.projectMode
+  const userTraceScope = useMemo<DashboardThreadTraceScope>(() => ({
+    scope: userProjectMode ? "project" : "platform", range, sapId: detailSapId, triggerScope: userDetailTraceTriggerScope
+  }), [userProjectMode, range, detailSapId, userDetailTraceTriggerScope])
+  const skillTraceScope = useMemo<DashboardThreadTraceScope>(() => ({
+    scope: activeMainTab === "project-mode" ? "project" : "platform", range, skill: selectedSkill || undefined, triggerScope: skillTraceTriggerScope
+  }), [activeMainTab, range, selectedSkill, skillTraceTriggerScope])
+  const projectScope = useMemo<DashboardThreadTraceScope>(() => ({
+    scope: "project", projectId: projectTraceProject?.projectId, featureSlug: projectTraceFeature?.slug,
+    nodeName: projectTraceNode?.nodeName, nodeStatus: projectTraceStatus ?? undefined,
+    stageBucket: projectTraceStageBucket ?? undefined, triggerScope: projectTraceTriggerScope
+  }), [projectTraceProject, projectTraceFeature, projectTraceNode, projectTraceStatus, projectTraceStageBucket, projectTraceTriggerScope])
 
   useEffect(() => {
     if (subPage.kind === "user-list") {
@@ -3915,20 +3894,20 @@ function DashboardContent({
       if (!userList || userListScopeRef.current !== currentScope) {
         void loadUserList(undefined, [], userListSearchKeyword, userListDepartmentFilter)
       }
-    } else if (subPageDetailSapId) {
+    } else if (detailSapId) {
       void loadUserDetail(
-        subPageDetailSapId,
+        detailSapId,
         userDetailTracePage,
         userDetailTraceViewMode,
         userDetailTraceTriggerScope,
-        subPageDetailProjectMode
+        userProjectMode
       )
     }
   }, [
     range,
     subPage.kind,
-    subPageDetailSapId,
-    subPageDetailProjectMode,
+    detailSapId,
+    userProjectMode,
     loadUserList,
     loadUserDetail,
     userList,
@@ -4207,6 +4186,15 @@ function DashboardContent({
           header: ["指标", "值"],
           rows: [
             ["调用总次数", overview.totalCalls],
+            ...(overview.conversationRounds ? [
+              ["对话总轮次", overview.conversationRounds.total],
+              ["普通对话", overview.conversationRounds.ordinary],
+              ["项目模式", overview.conversationRounds.project],
+              ["非项目 Bot 对话", overview.conversationRounds.botChat],
+              ["其中 Bot 处理", overview.conversationRounds.bot],
+              ["其中项目 Feature", overview.conversationRounds.feature],
+              ["其中 Bot 处理的项目 Feature", overview.conversationRounds.botFeature]
+            ] : []),
             ["活跃用户数", overview.activeUsers],
             ["平均耗时", formatDuration(overview.avgDurationMs)],
             ["输入 Token", overview.inputTokens],
@@ -4857,17 +4845,18 @@ function DashboardContent({
             loading={userDetailLoading}
             error={userDetailError}
             tracePage={userDetailTracePage}
-            traceViewMode={userDetail?.traceViewMode ?? userDetailTraceViewMode}
-            traceTriggerScope={userDetail?.traceTriggerScope ?? userDetailTraceTriggerScope}
+            traceViewMode={userDetailTraceViewMode}
+            traceTriggerScope={userDetailTraceTriggerScope}
             projectMode={subPage.kind === "user-detail" ? Boolean(subPage.projectMode) : false}
             onBack={handleUserDetailBack}
+            onRetry={() => void loadUserDetail(subPage.sapId, userDetailTracePage, userDetailTraceViewMode, userDetailTraceTriggerScope, Boolean(subPage.projectMode))}
             onTracePrevious={handleUserTracePrevious}
             onTraceNext={handleUserTraceNext}
             onTraceViewModeChange={handleUserTraceViewModeChange}
             onTraceTriggerScopeChange={handleUserTraceTriggerScopeChange}
             onExportPage={handleUserTraceExport}
             exporting={userDetailTraceExporting}
-            loadThreadTraces={subPage.projectMode ? loadProjectUserThreadTraces : undefined}
+            queryScope={userTraceScope}
           />
         </ScrollArea>
       ) : (
@@ -5141,16 +5130,14 @@ function DashboardContent({
           if (!open) setSkillTracePage(1)
         }}
         skill={selectedSkill}
-        loadThreadTraces={
-          activeMainTab === "project-mode" ? loadProjectSkillThreadTraces : undefined
-        }
+        queryScope={skillTraceScope}
         traces={skillDetail?.traces ?? []}
         codeStats={skillDetail?.stats ?? null}
         tracePage={skillTracePage}
         tracePageSize={skillDetail?.tracePageSize ?? SKILL_TRACE_PAGE_SIZE}
         totalTraces={skillDetail?.totalTraces ?? skillDetail?.traces.length}
-        traceViewMode={skillDetail?.traceViewMode ?? skillTraceViewMode}
-        traceTriggerScope={skillDetail?.traceTriggerScope ?? skillTraceTriggerScope}
+        traceViewMode={skillTraceViewMode}
+        traceTriggerScope={skillTraceTriggerScope}
         onTraceViewModeChange={handleSkillTraceViewModeChange}
         onTraceTriggerScopeChange={handleSkillTraceTriggerScopeChange}
         onTracePrevious={handleSkillTracePrevious}
@@ -5160,6 +5147,7 @@ function DashboardContent({
         loading={skillTracesLoading}
         error={skillTracesError}
         onPageChange={handleSkillTracePageChange}
+        onRetry={() => selectedSkill && void loadSkillDetailPage(selectedSkill, skillTracePage, skillTraceViewMode, skillTraceTriggerScope)}
       />
       <Dialog
         open={Boolean(skillEvalTraceRun)}
@@ -5226,13 +5214,19 @@ function DashboardContent({
               traces={projectTraces}
               loading={projectTracesLoading}
               error={projectTracesError}
+              onRetry={() => setProjectTraceRetry(value => value + 1)}
               title={projectTraceTitle}
               subtitle={projectTraceSubtitle}
               viewMode={projectTraceViewMode}
               onViewModeChange={handleProjectTraceViewModeChange}
-              loadThreadTraces={loadProjectThreadTraces}
+              queryScope={projectScope}
               headerRight={
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <TraceTriggerScopeToggle value={projectTraceTriggerScope} onChange={(scope) => {
+                    setProjectTracePage(1)
+                    setProjectTraceData(null)
+                    setProjectTraceTriggerScope(scope)
+                  }} />
                   <Button
                     type="button"
                     variant="outline"

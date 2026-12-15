@@ -191,6 +191,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   private syncCommandId: string | null = null
   /** Set by this connection's WELCOME only; every new connection starts at text. */
   private markdownReplies = false
+  private quitNotice = false
   private botChannel = false
   private botCards = false
   private parallelBotFiles = false
@@ -270,6 +271,17 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         reject(error)
       }
     })
+  }
+
+  supportsWorkRestart(): boolean {
+    return this.supportsBotChannel() && this.quitNotice
+  }
+
+  announceAppQuit(bindings: () => { id: string; version: number; running: number }[]): void {
+    if (!this.quitNotice || !this.supportsBotChannel()) return
+    this.quitNotice = false
+    const targets = bindings()
+    if (targets.length) this.sendCommand("BOT_BINDING_COMMAND", { action: "app_quit", targets })
   }
 
   supportsBotChannel(): boolean {
@@ -771,7 +783,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         protocolExtensions: [
           DEFAULT_ROUTE_SYNC_EXTENSION,
           IM_MARKDOWN_REPLY_EXTENSION,
-          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
+          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
         ]
       })
     })
@@ -930,6 +942,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           Array.isArray(extensions) &&
           extensions.includes(BOT_IM_EXTENSION)
         )
+        this.quitNotice = this.botChannel && Array.isArray(extensions) && extensions.includes("bot-quit-v1")
         this.parallelBotFiles = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_PARALLEL_EXTENSION)
         this.botFileReceipts = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_RECEIPTS_EXTENSION)
         this.botFiles = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_EXTENSION)

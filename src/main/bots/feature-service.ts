@@ -1,3 +1,4 @@
+import { botTraceForTask } from "./trace-attribution"
 import { botImCardRoute } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
@@ -532,7 +533,7 @@ export function recoverFeatureOperations(host: LocalBotHost, operations: Feature
       if (op.runId) {
         const { owner } = executionOwner(host, op)
         const run = nativeRun(owner, op.runId)
-        if (run?.botOperationId === op.id) {
+        if (run && run.botOperationId === op.id) {
           observeDecisions()
           if (run.status !== "running") publishFeatureRun(run)
           else if (op.decisionId && harnessNotifications.get(op.decisionId)?.status !== "pending")
@@ -712,6 +713,7 @@ export async function startFeatureTurn(
     handle = await startAgentRun(request, delivery, {
       ...base,
       source: "desktop",
+      botTrace: botTraceForTask(task),
       signal,
       ...(registered ? { allowDeferredUserInputRenderer: true } : {}),
       ...(source && !source.personal

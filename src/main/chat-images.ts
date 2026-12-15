@@ -180,6 +180,8 @@ export interface ChatImageReceipt {
   images: SubmittedChatImage[]
   preparedText?: string
   source?: "bot"
+  /** Prior Bot submission whose approved pixels are referenced by this follow-up. */
+  recalledFrom?: string
   submissionId?: string
 }
 
@@ -605,10 +607,11 @@ export async function hasReadableDesktopChatImages(threadId: string, messageIds:
 }
 
 export function bindBotChatImages(threadId: string, messageId: string, original: string,
-  preparedText: string, images: SubmittedChatImage[]) {
-  const fingerprint = submissionDigest([messageId, original, images.map(item => [item.id, item.slot, item.filename])])
+  preparedText: string, images: SubmittedChatImage[], recalledFrom?: string) {
+  const fingerprint = submissionDigest([messageId, original, images.map(item => [item.id, item.slot, item.filename]),
+    ...(recalledFrom ? [recalledFrom] : [])])
   return writeImageReceipt(threadId, messageId, "bot:" + fingerprint, {
-    images, preparedText, source: "bot"
+    images, preparedText, source: "bot", ...(recalledFrom ? { recalledFrom } : {})
   })
 }
 

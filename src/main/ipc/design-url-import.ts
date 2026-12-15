@@ -12,9 +12,15 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
   let recordingOwner: number | undefined
+  let releaseRecording: (() => void) | undefined
+  const endRecording = () => {
+    releaseRecording?.()
+    releaseRecording = undefined
+    recordingOwner = undefined
+  }
   const clearRecording = (owner: number) => {
     if (recordingOwner !== owner) return
-    recordingOwner = undefined
+    endRecording()
     const contents = getGlobalBrowserService()?.getWebContents()
     if (contents) void controlDesignFrameInteractionRecording(contents, "clear").catch(() => {})
   }
@@ -63,17 +69,34 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
     watch(event.sender)
     if ((action === "stop" || action === "clear") && recordingOwner !== event.sender.id)
       return { recording: false, count: 0 }
-    const contents = getGlobalBrowserService()?.getWebContents()
-    if (!contents || !/^https?:\/\//i.test(contents.getURL())) {
+    const browser = getGlobalBrowserService()
+    const contents = browser?.getWebContents()
+    if (!browser || !contents || !/^https?:\/\//i.test(contents.getURL())) {
+      if (action === "clear") endRecording()
       if (action === "clear" || action === "status") return { recording: false, count: 0 }
       throw new Error("请先在内置浏览器打开目标页面")
     }
-    if (action === "start") recordingOwner = event.sender.id
-    if (action === "clear") recordingOwner = undefined
-    return controlDesignFrameInteractionRecording(
-      contents,
-      action as "start" | "stop" | "clear" | "status"
-    )
+    // Stopping keeps the recording in the page until the user imports or clears it.
+    if (action === "start" || action === "clear") endRecording()
+    if (action === "start") {
+      recordingOwner = event.sender.id
+      const finish = browser.beginAutomation()
+      const release = () => {
+        contents.off("destroyed", endRecording)
+        contents.off("did-navigate", endRecording)
+        finish()
+      }
+      releaseRecording = release
+      contents.once("destroyed", endRecording)
+      contents.once("did-navigate", endRecording)
+      try {
+        return await controlDesignFrameInteractionRecording(contents, "start")
+      } catch (error) {
+        if (releaseRecording === release) endRecording()
+        throw error
+      }
+    }
+    return controlDesignFrameInteractionRecording(contents, action as "stop" | "clear" | "status")
   })
   ipcMain.handle("design:finish-url-import", (event, requestId: string, keep: boolean) =>
     service.finish(event.sender.id, requestId, keep === true)

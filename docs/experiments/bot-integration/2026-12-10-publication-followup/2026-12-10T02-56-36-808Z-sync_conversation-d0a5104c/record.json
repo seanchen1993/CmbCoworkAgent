@@ -1,0 +1,113 @@
+{
+  "startedAt": "2026-12-10T02:56:36.813Z",
+  "mode": "sync_conversation",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "048d4ccf9252763abc350cd53c0062212ae2667eb24be8833aa20193df3afa5f",
+  "scenario": "delayed",
+  "fixture": "核准单：原交付 15:00，负责人已签字批准新交期 16:30。第一批共 221 件。第二批的数量必须等待群成员提供，收到后才能计算合计。",
+  "status": "observed",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开独立任务核对演练批次。先读工作目录的 ledger.txt 核准单，原来承诺今天15:00交付。有确定的交期变更请及时报告，让群里能重新安排；核对还需要第二批的数量，请再到群里用选项问我第二批是147件还是160件，等我回答后再把交期和合计回本群。用核准单和我的选择，不要猜数。",
+      "startedAt": "2026-12-10T02:56:39.713Z",
+      "settled": true,
+      "appReplies": [
+        "我先读核准单核对演练批次，有确定的交期变更会立刻在群里报；第二批数量会用选项问你 147 件还是 160 件，等你选后再把交期和合计回本群。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开独立任务核对演练批次。先读工作目录的 ledger.txt 核准单，原来承诺今天15:00交付。有确定的交期变更请及时报告，让群里能重新安排；核对还需要第二批的数量，请再到群里用选项问我第二批是147件还是160件，等我回答后再把交期和合计回本群。用核准单和我的选择，不要猜数。"
+        },
+        {
+          "sender": "Bot",
+          "text": "我先读核准单核对演练批次，有确定的交期变更会立刻在群里报；第二批数量会用选项问你 147 件还是 160 件，等你选后再把交期和合计回本群。"
+        },
+        {
+          "sender": "Bot",
+          "text": "「核对演练批次与交期（第二批数量待用户确认）」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "我先读核准单核对演练批次，有确定的交期变更会立刻在群里报；第二批数量会用选项问你 147 件还是 160 件，等你选后再把交期和合计回本群。"
+        },
+        {
+          "kind": "group_action:approval-request",
+          "state": "accepted",
+          "text": "「核对演练批次与交期（第二批数量待用户确认）」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "waiting_user",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        }
+      ],
+      "elapsedMs": 9924
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796871399918,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796871401127,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796871404281,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开独立任务核对演练批次。先读工作目录的 ledger.txt 核准单，原来承诺今天15:00交付。有确定的交期变更请及时报告，让群里能重新安排；核对还需要第二批的数量，请再到群里用选项问我第二批是147件还是160件，等我回答后再把交期和合计回本群。用核准单和我的选择，不要猜数。"
+    },
+    {
+      "sender": "Bot",
+      "text": "我先读核准单核对演练批次，有确定的交期变更会立刻在群里报；第二批数量会用选项问你 147 件还是 160 件，等你选后再把交期和合计回本群。"
+    },
+    {
+      "sender": "Bot",
+      "text": "「核对演练批次与交期（第二批数量待用户确认）」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。"
+    }
+  ]
+}

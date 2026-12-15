@@ -77,11 +77,14 @@ export async function captureDesignPage(
   let frames: CaptureFrameTree | undefined
   let window: BrowserWindow | null = null
   let contents: WebContents
+  let releaseBrowser: (() => void) | undefined
   if (request.source === "current-browser") {
-    const current = getGlobalBrowserService()?.getWebContents()
-    if (!current || !/^https?:\/\//i.test(current.getURL()))
+    const browser = getGlobalBrowserService()
+    const current = browser?.getWebContents()
+    if (!browser || !current || !/^https?:\/\//i.test(current.getURL()))
       throw new Error("请先在内置浏览器中打开要还原的网页")
     contents = current
+    releaseBrowser = browser.beginAutomation()
   } else {
     window = new BrowserWindow({
       show: false,
@@ -121,6 +124,7 @@ export async function captureDesignPage(
   const dispose = () => {
     if (disposed) return
     disposed = true
+    releaseBrowser?.()
     frames?.dispose()
     contents.removeListener("did-start-navigation", onNavigation)
     contents.removeListener("did-navigate", onNavigated)

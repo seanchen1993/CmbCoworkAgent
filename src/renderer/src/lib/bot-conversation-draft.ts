@@ -1,3 +1,4 @@
+import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
 import { z } from "zod"
 import { LOCAL_BOT_HOST_ID, type BotMessageMention } from "../../../shared/bots/contracts"
 import type { BotWorkConversationResolution } from "../../../shared/bots/conversation"
@@ -20,6 +21,7 @@ import {
   draftImageRef,
   loadBotDraftRecord,
   saveBotDraftRecord,
+  switchReferencedDraft,
   pruneBotDraftRecords
 } from "./bot-draft-storage"
 
@@ -28,6 +30,7 @@ type DraftContext = Pick<
   "initializeThread" | "getThreadState" | "getThreadActions" | "subscribeToThreadState"
 >
 const draftFields = botDraftContentSchema.extend({
+  workReference: botWorkReferenceSchema.optional(),
   version: z.union([z.literal(1), z.literal(2)]),
   mentions: z.array(z.custom<BotMessageMention>()).optional(),
   skill: z.object({
@@ -262,7 +265,7 @@ function restoreDraft(context: DraftContext, threadId: string, load: () => Retur
   context.initializeThread(threadId)
   const current = context.getThreadState(threadId)
   if (
-    current.draftInput || current.draftAttachments.length || current.draftBotReplyTo ||
+    current.draftBotWorkReference || current.draftInput || current.draftAttachments.length || current.draftBotReplyTo ||
     current.draftMentionedWorkspaceFiles.length || current.draftSkill || current.draftBuiltinBrowser
   ) return null
   const saved = load()
@@ -274,12 +277,40 @@ function restoreDraft(context: DraftContext, threadId: string, load: () => Retur
     else actions.setDraftInput(saved.draft.text)
     actions.setDraftAttachments(saved.draft.attachments)
     if (saved.draft.replyTo) actions.setDraftBotReplyTo(saved.draft.replyTo)
+    if (saved.draft.workReference && !current.draftBotWorkReference)
+      actions.setDraftBotWorkReference(saved.draft.workReference)
     if (saved.draft.workspaceFiles?.length) {
       actions.setDraftMentionedWorkspaceFiles(saved.draft.workspaceFiles)
     }
     if (saved.draft.skill) actions.setDraftSkill({ ...saved.draft.skill, restored: true })
     else if (saved.draft.builtinBrowser) actions.setDraftBuiltinBrowser(true)
   }
+  return null
+}
+
+export function referenceBotConversationDraft(
+  context: DraftContext, hostId: string, ref: BotWorkReference
+): string | null {
+  const { botId, parentThreadId } = ref
+  if (isThreadRetired(parentThreadId)) return "原对话已不可用。"
+  const error = restoreBotConversationDraft(context, hostId, botId, parentThreadId)
+  if (error) return error
+  const { draft, hasContent } = composerDraft(context, parentThreadId)
+  const switched = switchReferencedDraft<z.infer<typeof schema>>(
+    botConversationDraftKey(hostId, botId), schema, draft, { version: 2, text: "", attachments: [] }, hasContent, ref
+  )
+  if (!switched.draft) return switched.error
+  const next = switched.draft
+  // Adding a first reference keeps the live skill object and file identities.
+  context.getThreadActions(parentThreadId).setDraftBotWorkReference(ref, switched.replace ? {
+    draftInput: next.text,
+    draftBotMentions: next.mentions,
+    draftBotReplyTo: next.replyTo ?? null,
+    draftAttachments: next.attachments,
+    draftMentionedWorkspaceFiles: next.workspaceFiles ?? [],
+    draftSkill: next.skill ? { ...next.skill, restored: true } : null,
+    draftBuiltinBrowser: !!next.builtinBrowser
+  } : undefined)
   return null
 }
 
@@ -306,6 +337,8 @@ function composerDraft(context: DraftContext, threadId: string) {
   const skill = current.draftSkill
   // Selecting a skill updates the two chips in sequence. Persist only the new selection.
   const builtinBrowser = current.draftBuiltinBrowser && !skill
+  const hasContent = Boolean(current.draftInput || current.draftAttachments.length || current.draftBotReplyTo ||
+    workspaceFiles.length || skill || builtinBrowser)
   return {
     draft: {
       version: 2 as const,
@@ -315,10 +348,11 @@ function composerDraft(context: DraftContext, threadId: string) {
       ...(builtinBrowser ? { builtinBrowser } : {}),
       text: current.draftInput,
       attachments: current.draftAttachments,
+      ...(current.draftBotWorkReference ? { workReference: current.draftBotWorkReference } : {}),
       replyTo: current.draftBotReplyTo ?? null
     },
-    empty: !current.draftInput && !current.draftAttachments.length && !current.draftBotReplyTo &&
-      !workspaceFiles.length && !skill && !builtinBrowser
+    hasContent,
+    empty: !current.draftBotWorkReference && !hasContent
   }
 }
 
@@ -355,6 +389,7 @@ function bindDraft(
     draftInput: previousText,
     draftAttachments: previousAttachments,
     draftMentionedWorkspaceFiles: previousWorkspaceFiles,
+    draftBotWorkReference: previousWorkReference,
     draftBotReplyTo: previousReply,
     draftBotMentions: previousMentions,
     draftSkill: previousSkill,
@@ -369,6 +404,7 @@ function bindDraft(
       current.draftInput === previousText &&
       current.draftAttachments === previousAttachments &&
       current.draftMentionedWorkspaceFiles === previousWorkspaceFiles &&
+      current.draftBotWorkReference === previousWorkReference &&
       current.draftBotReplyTo === previousReply &&
       current.draftBotMentions === previousMentions &&
       current.draftSkill === previousSkill &&
@@ -378,6 +414,7 @@ function bindDraft(
     previousText = current.draftInput
     previousAttachments = current.draftAttachments
     previousWorkspaceFiles = current.draftMentionedWorkspaceFiles
+    previousWorkReference = current.draftBotWorkReference
     previousReply = current.draftBotReplyTo
     previousMentions = current.draftBotMentions
     previousSkill = current.draftSkill

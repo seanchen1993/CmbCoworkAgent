@@ -46,6 +46,11 @@ describe("dashboard worker view-model projection", () => {
     const trace = projectDashboardEsResponse(
       {
         aggregations: {
+          conversation_rounds: {
+            doc_count: 7, ordinary: { doc_count: 1 }, project: { doc_count: 4 },
+            bot_chat: { doc_count: 1 }, bot: { doc_count: 2 },
+            feature: { doc_count: 3 }, bot_feature: { doc_count: 1 }
+          },
           total_calls: { value: 12 },
           active_users: { value: 3 },
           avg_duration: { value: 45 },
@@ -78,6 +83,9 @@ describe("dashboard worker view-model projection", () => {
     const traceRecord = record(trace)
     expect(traceRecord).not.toHaveProperty("aggregations")
     expect(traceRecord).not.toHaveProperty("ignored")
+    expect(traceRecord.conversationRounds).toEqual({
+      total: 7, ordinary: 1, project: 4, botChat: 1, unknown: 1, bot: 2, feature: 3, botFeature: 1
+    })
     expect(traceRecord.totalCalls).toBe(12)
     expect(traceRecord.bySkillAll).toEqual([
       expect.objectContaining({ id: "review-v1.0.0", count: 6 }),

@@ -140,8 +140,10 @@ const state=window.reactionFixture={calls:[],reads:[],copiedTexts:[],replies:[],
       window.reactionFixture.failRead = true
     })
     await missingSmile.click()
-    await missing.getByRole("alert").waitFor()
-    assert.match(await missing.getByRole("alert").innerText(), /host拒绝读取/)
+    const loadNotice = page.getByRole("status").filter({ hasText: "暂时无法加载表情回应" })
+    await loadNotice.waitFor()
+    assert.equal(await loadNotice.count(), 1)
+    assert.equal(await page.locator("article [role=alert]").count(), 0)
     assert.equal(
       await unconfirmedChoice.isDisabled(),
       true,
@@ -149,6 +151,8 @@ const state=window.reactionFixture={calls:[],reads:[],copiedTexts:[],replies:[],
     )
     await page.keyboard.press("Escape")
 
+    await loadNotice.getByRole("button", { name: "重新读取回应" }).click()
+    await loadNotice.waitFor({ state: "detached" })
     const beforeReadyRead = await page.evaluate(() => window.reactionFixture.reads.length)
     await page.evaluate(() => {
       window.reactionFixture.missingReady = true
@@ -400,9 +404,10 @@ const state=window.reactionFixture={calls:[],reads:[],copiedTexts:[],replies:[],
       disabledReads,
       "disabled source work never subscribes or reads"
     )
-    assert.equal(await smile.isDisabled(), true)
+    assert.equal(await smile.count(), 0)
+    assert.equal(await page.evaluate(() => window.reactionFixture.listenerCount), 0)
     const withoutProviderWrites = await page.evaluate(() => window.reactionFixture.calls.length)
-    await smile.evaluate((button) => (button as HTMLButtonElement).click())
+    assert.equal(await middle.getByRole("button", { name: "回复消息" }).count(), 1)
     assert.equal(await page.evaluate(() => window.reactionFixture.reads.length), disabledReads)
     assert.equal(
       await page.evaluate(() => window.reactionFixture.calls.length),

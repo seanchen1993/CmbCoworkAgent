@@ -25,6 +25,7 @@ import { openToolFilePreview } from "@/lib/resource-preview-events"
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChatReplyActionsContext,
+  ChatShareBotReplyContext,
   ChatPresentationContext,
   ChatDesktopWorkIdContext,
   ChatActivityPresentationContext,
@@ -43,7 +44,9 @@ import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-result-status"
 import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
+  CornerDownRight,
   Reply,
+  Share2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -424,6 +427,7 @@ function MessageBubbleImpl({
   const foldedToolCalls = useContext(ChatFoldedToolCallsContext)
   const presentTool = useContext(ChatToolPresentationContext)
   const presentMessage = useContext(ChatMessagePresentationContext)
+  const shareBotReply = useContext(ChatShareBotReplyContext)
   const presentUserImages = useContext(ChatUserImagePresentationContext)
   const presentUserText = useContext(ChatUserTextPresentationContext)
   const [collapsedTools, setCollapsedTools] = useState<Set<string>>(new Set())
@@ -977,9 +981,18 @@ function MessageBubbleImpl({
     )
 
   if (isUser) {
+    const topic = replyActions?.workTopicFor?.(message.id)
     return withReplyMenu(
       <div data-message-bubble="user" className="group flex justify-end overflow-hidden py-4">
         <div className="flex min-w-0 max-w-[80%] flex-col items-end gap-1">
+          {topic && (
+            <button type="button" className="bot-message-work-topic"
+              title={topic.reference.title} aria-label={`预览引用任务：${topic.reference.title}`}
+              onClick={event => topic.open(event.currentTarget)}>
+              <CornerDownRight size={14} aria-hidden="true" />
+              <span>{topic.reference.title}</span>
+            </button>
+          )}
           <div
             data-message-body
             className={cn(
@@ -1184,6 +1197,11 @@ function MessageBubbleImpl({
             >
               {copySuccess ? <Check className="size-3" /> : <Copy className="size-3" />}
             </button>
+            {shareBotReply && content && plainTextForCopy.trim() && !message.subagent_tool_call_id && !message.is_error &&
+              (!isStreaming || message.ordinal !== undefined) && (
+              <button type="button" aria-label="发到群" title="发到群" className="rounded p-1 hover:bg-accent"
+                onClick={() => shareBotReply(message.id)}><Share2 className="size-3" /></button>
+            )}
             {canForkFromMessage && (
               <button
                 type="button"
@@ -1368,6 +1386,7 @@ function MessageBubbleImpl({
                 )
               }
 
+              if (showExecutionDetails && foldedToolCalls.has(toolId)) return null
               const presented =
                 presentation === "bot" &&
                 !showExecutionDetails &&

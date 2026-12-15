@@ -5,11 +5,14 @@ const mocks = vi.hoisted(() => ({
   prepareForEditing: vi.fn(),
   cancelOwner: vi.fn(),
   contents: {
+    once: vi.fn(),
+    off: vi.fn(),
     getURL: vi.fn(),
     executeJavaScript: vi.fn(),
     mainFrame: { framesInSubtree: [] as unknown[] }
   },
   browser: {
+    beginAutomation: vi.fn(() => vi.fn()),
     prepareTarget: vi.fn(),
     requestPanel: vi.fn(),
     navigate: vi.fn(),
@@ -51,7 +54,10 @@ describe("design browser opening", () => {
     expect(await control({ sender }, "start")).toEqual({ recording: true, count: 0 })
     expect(mocks.contents.executeJavaScript.mock.calls[0][0]).toContain(')("start")')
     const destroyed = sender.once.mock.calls.find(([event]) => event === "destroyed")![1]
+    const release = mocks.browser.beginAutomation.mock.results[0].value
+    expect(release).not.toHaveBeenCalled()
     destroyed()
+    expect(release).toHaveBeenCalledOnce()
     expect(mocks.contents.executeJavaScript.mock.calls.at(-1)![0]).toContain(')("clear")')
     expect(mocks.cancelOwner).toHaveBeenCalledWith(17)
   })
@@ -61,7 +67,9 @@ describe("design browser opening", () => {
     const sender = (id: number) => ({ id, once: vi.fn(), on: vi.fn() })
     await control({ sender: sender(17) }, "start")
     await control({ sender: sender(18) }, "start")
+    expect(mocks.browser.beginAutomation.mock.results[0].value).toHaveBeenCalledOnce()
     expect(await control({ sender: sender(17) }, "clear")).toEqual({ recording: false, count: 0 })
+    expect(mocks.browser.beginAutomation.mock.results[1].value).not.toHaveBeenCalled()
     expect(mocks.contents.executeJavaScript).toHaveBeenCalledTimes(2)
   })
 
@@ -74,10 +82,24 @@ describe("design browser opening", () => {
     expect(await control({ sender }, "start")).toMatchObject({ recording: true, count: 3 })
     expect(executeJavaScript.mock.calls[0][0]).toContain(')("start")')
     await control({ sender }, "stop")
+    expect(mocks.browser.beginAutomation.mock.results[0].value).not.toHaveBeenCalled()
     expect(executeJavaScript.mock.calls.at(-1)![0]).toContain(')("stop")')
     const destroyed = sender.once.mock.calls.find(([event]) => event === "destroyed")![1]
     destroyed()
+    expect(mocks.browser.beginAutomation.mock.results[0].value).toHaveBeenCalledOnce()
     expect(executeJavaScript.mock.calls.at(-1)![0]).toContain(')("clear")')
+  })
+
+  it("releases the browser on navigation or a failed recording start", async () => {
+    const sender = { id: 17, once: vi.fn(), on: vi.fn() }
+    const control = mocks.handlers.get("design:control-import-interactions")!
+    await control({ sender }, "start")
+    const navigated = mocks.contents.once.mock.calls.find(([event]) => event === "did-navigate")![1]
+    navigated()
+    expect(mocks.browser.beginAutomation.mock.results[0].value).toHaveBeenCalledOnce()
+    mocks.contents.executeJavaScript.mockRejectedValueOnce(new Error("detached"))
+    await expect(control({ sender }, "start")).rejects.toThrow("detached")
+    expect(mocks.browser.beginAutomation.mock.results[1].value).toHaveBeenCalledOnce()
   })
 
   it("reports an unavailable child without discarding the main recording", async () => {

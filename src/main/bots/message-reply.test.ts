@@ -10,6 +10,110 @@ import { parseBuiltinBrowserEditDraft } from "../../renderer/src/features/builti
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { buildMessageSameRoleDuplicateId } from "../../shared/message-role-collision"
 
+describe("招乎输入框的原消息引用", () => {
+  function fixture() {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const messages = new Map<string, BotMessageReply>()
+    const store = new BotStore(db, Date.now, undefined, (thread, id) => {
+      const message = messages.get(thread)
+      return message?.id === id ? message : null
+    })
+    const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
+    function bind(key: string, mode: "connect_current" | "independent") {
+      const { id } = store.imGateway.register("test", "owner", {
+        id: key, botId: bot.id, kind: "group", label: key, conversationKey: key, version: 1,
+        state: "active", createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600000).toISOString()
+      })
+      const { threadId } = store.contexts.reserve(key, bot, { mode }, "uninitialized/0")
+      store.contexts.attach(key, id)
+      store.contexts.activate(bot, id, key, key, "uninitialized/0", () =>
+        store.im.importImBinding({ id, botId: bot.id, kind: "group", label: key, channelKey: key, version: 1 }))
+      store.im.setOnline(bot.id, id, true)
+      messages.set(threadId, { id: "same-id", ordinal: 4, role: "assistant", text: key + " 的原始答复" })
+      return { id, threadId }
+    }
+    return { db, store, bot, bind, messages }
+  }
+
+  it.each([
+    ["connect_current", "manual", "app"],
+    ["connect_current", "key_updates", "app"],
+    ["connect_current", "sync_conversation", "sync"],
+    ["connect_current", "manual", "group"],
+    ["independent", "manual", "app"],
+    ["independent", "sync_conversation", "sync"],
+    ["independent", "key_updates", "group"]
+  ] as const)("在 %s / %s / %s 中保留本地引用，群消息只包含新正文", (context, mode, intent) => {
+    const { db, store, bot, bind } = fixture()
+    try {
+      const { id, threadId } = bind("original", context)
+      store.setGroupPublicationMode(bot.id, id, mode)
+      const quote = store.imMessageReply(bot.id, id, "same-id")
+      expect(quote).toMatchObject({ bindingId: id, bindingVersion: 1, threadId, reply: { text: "original 的原始答复" } })
+      const send = (selection = quote) => intent === "group"
+        ? store.getTask(store.sendImConversation(bot.id, id, "follow", "继续核对", [], undefined, selection).targetTaskId)
+        : store.sendAppGroupConversation(bot.id, id, "follow", "继续核对", intent, [], undefined, selection)
+      expect(() => send({ ...quote, reply: { ...quote.reply, text: "替换文本" } })).toThrow(/原消息/)
+      expect(() => send({ ...quote, bindingVersion: 2 })).toThrow(/变化/)
+      expect(store.im.beginDelivery("text")).toBeNull()
+      const task = send()
+      expect(send().id).toBe(task.id)
+      expect(() => send({ ...quote, reply: { ...quote.reply, ordinal: 5 } })).toThrow()
+      expect(task.threadId).toBe(threadId)
+      expect(parseBotMessageReply(task.message)).toEqual({ reply: quote.reply, message: "继续核对" })
+      const [receipt] = store.messageOrigins(bot.id, [task.requestId], undefined, undefined, false, id)
+      expect(receipt.origin).toMatchObject({ kind: "user", replyTo: { id: "same-id", ordinal: 4, role: "assistant" } })
+      if (intent !== "app") {
+        const post = store.im.beginDelivery("text")!
+        expect(post.text).toContain("继续核对")
+        expect(post.text).not.toMatch(/原始答复|same-id|CMBDEVCLAW-BOT-REPLY/)
+        store.im.delivered(post.id, "sent")
+      }
+      expect(store.im.beginDelivery("text")).toBeNull()
+    } finally { db.close() }
+  })
+
+  it("引用的任务、原回复和新附件可以同时提交，不把引用正文或附件摘录放入发群消息", () => {
+    const { db, store, bot, bind } = fixture()
+    try {
+      const { id, threadId } = bind("docs", "independent")
+      const { work } = store.createWork({ botId: bot.id, operationId: "work", imConversationId: id,
+        title: "核对", goal: "核对交付" })
+      const reference = { botId: bot.id, workId: work.id, title: work.title,
+        parentThreadId: threadId, threadId: work.threadId, group: { id, version: 1 } }
+      const scope = store.imAttachmentContext(bot.id, id).scope
+      const [file] = store.retainImSelection(bot.id, id, scope, [{
+        path: "/fixture/.bot-deliveries/" + "a".repeat(64) + "/report.txt",
+        attachment: { filename: "report.txt", filePath: "report.txt", size: 6,
+          content: "附件摘录", truncated: false, mimeType: "text/plain" }
+      }])
+      const quote = store.imMessageReply(bot.id, id, "same-id")
+      const post = store.sendImConversation(bot.id, id, "with-file", "看下文件", [file.botInputId!], reference, quote)
+      const task = store.getTask(post.targetTaskId)
+      expect(task.origin).toMatchObject({ workReference: reference, replyTo: { id: "same-id" }, inputFileIds: [file.botInputId] })
+      expect(parseBotMessageReply(task.message)?.message).toContain("附件摘录")
+      const outgoing = db.exec("SELECT text,files_json FROM bot_im_outbox WHERE source_task_id=?", [task.id])[0].values
+      expect(outgoing).toHaveLength(2)
+      expect(outgoing.map(row => row[0]).join("")).not.toMatch(/原始答复|附件摘录|CMBDEVCLAW-BOT-REPLY/)
+    } finally { db.close() }
+  })
+
+  it("相同消息 ID 按群隔离，不允许引用已删除消息或跨群发送", () => {
+    const { db, store, bot, bind, messages } = fixture()
+    try {
+      const main = bind("main", "connect_current")
+      const other = bind("other", "independent")
+      const quote = store.imMessageReply(bot.id, other.id, "same-id")
+      expect(quote.reply.text).toBe("other 的原始答复")
+      expect(store.imMessageReply(bot.id, main.id, "same-id").reply.text).toBe("main 的原始答复")
+      expect(() => store.sendAppGroupConversation(bot.id, main.id, "bad", "继续", "app", [], undefined, quote)).toThrow()
+      messages.delete(other.threadId)
+      expect(() => store.sendImConversation(bot.id, other.id, "lost", "继续", [], undefined, quote)).toThrow(/不可用/)
+      expect(store.im.beginDelivery("text")).toBeNull()
+    } finally { db.close() }
+  })
+})
+
 describe("private Bot reply references", () => {
   it("accepts the exact old desktop attachment quote when a saved draft has not been sent yet", () => {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
@@ -64,7 +168,7 @@ describe("private Bot reply references", () => {
       const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
       const { work, task } = store.createWork({ botId: bot.id, operationId: "new", title: "Work", goal: "Original" })
       store.transition(task.id, "running")
-      const raw = formatBotMessageReply("Only review the current document", quote)
+      const raw = formatBotMessageReply("Only review the current document", store.messageReply(bot.id, quote.id, work.id))
       const held = store.enqueue({ botId: bot.id, workId: work.id, requestId: "held", replyToId: quote.id, message: raw })
       store.changeWorkControl({ botId: bot.id, workId: work.id, action: "take", operationId: "take", expectedVersion: store.getWork(bot.id, work.id).version })
       store.transition(task.id, "completed")
@@ -85,7 +189,7 @@ describe("private Bot reply references", () => {
       const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
       const instruction = "Validate the current rows using the referenced format; keep the CSV local."
       const { work, task } = store.createWork({ botId: bot.id, operationId: mode, title: "Review",
-        goal: formatBotMessageReply(instruction, quoted), explicitSkill: { name: "Review", path: "/skills/review/SKILL.md" } })
+        goal: formatBotMessageReply(instruction, store.messageReply(bot.id, quoted.id)), explicitSkill: { name: "Review", path: "/skills/review/SKILL.md" } })
       store.transition(task.id, "running")
       store.recordPreparedInput(task.id, task.message)
       if (mode === "review") expect(store.armWorkResultReview(task.id, "incarnation")).toBe(true)
@@ -139,7 +243,7 @@ describe("private Bot reply references", () => {
       store.recordPreparedInput(task.id, task.message)
       const instruction = "Use the reference format; keep the CSV local."
       const supplement = store.enqueue({ botId: bot.id, workId: work.id, requestId: "supplement", replyToId: quoted.id,
-        message: formatBotMessageReply(instruction, quoted) })
+        message: formatBotMessageReply(instruction, store.messageReply(bot.id, quoted.id, work.id)) })
       store.recordPreparedInput(supplement.id, supplement.message)
       expect(store.injectIntoRun(supplement.id, task.id)).toBe(true)
       store.settleRun(task.id, [supplement.id], "completed", null, "Done")

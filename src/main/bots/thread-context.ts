@@ -64,6 +64,8 @@ export function readBotThreadContext(
 ): BotThreadContext | undefined {
   if (json === null || json === undefined) return undefined
   const item = JSON.parse(String(json)) as BotThreadContext
+  // Existing group contexts can predate project selection.
+  if (item && typeof item === "object" && item.projectId === undefined) item.projectId = null
   if (
     !item ||
     item.threadId !== threadId ||

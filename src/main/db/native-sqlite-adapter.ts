@@ -97,22 +97,33 @@ function runStatement(
   }
 }
 
-/**
- * Compatibility wrapper for the small sql.js surface used by the main database.
- * Statements are owned by DatabaseSync, so free() only releases adapter references.
- */
+// A cached native statement can retain its last bound values. Keep large text and
+// binary payloads out of the idle pool even when the SQL itself is frequently used.
+function smallBindings(bindings: NativeSqliteValue[] | Record<string, NativeSqliteValue>): boolean {
+  let characters = 0
+  for (const value of Array.isArray(bindings) ? bindings : Object.values(bindings)) {
+    if (value instanceof Uint8Array) return false
+    if (typeof value === "string") characters += value.length
+    if (characters > 32_768) return false
+  }
+  return true
+}
+
+/** Compatibility wrapper for the small sql.js surface used by the main database. */
 export class NativeSqliteStatement {
   private bindings: NativeSqliteValue[] | Record<string, NativeSqliteValue> = []
   private iterator: Iterator<Record<string, NativeSqliteValue>> | null = null
   private currentRow: Record<string, NativeSqliteValue> | null = null
   private freed = false
+  private reusable = true
 
-  constructor(private readonly statement: StatementSync) {}
+  constructor(private readonly statement: StatementSync, private readonly recycle?: () => void) {}
 
   bind(bindings: NativeSqliteBindings): boolean {
     this.assertUsable()
     this.releaseIterator()
     this.bindings = normalizeBindings(bindings)
+    if (this.recycle && this.reusable) this.reusable = smallBindings(this.bindings)
     this.currentRow = null
     return true
   }
@@ -139,6 +150,8 @@ export class NativeSqliteStatement {
   free(): boolean {
     this.releaseIterator()
     this.currentRow = null
+    this.bindings = []
+    if (!this.freed && this.reusable) this.recycle?.()
     this.freed = true
     return true
   }
@@ -161,6 +174,28 @@ export class NativeSqliteAdapter {
   private closed = false
   private lastRowsModified = 0
   private transactionOwned = false
+  private idleStatements?: Map<string, StatementSync>
+  private changesStatement?: StatementSync
+
+  /** Dedicated high-throughput databases may reuse their bounded working set of queries. */
+  enableStatementReuse(): void {
+    this.idleStatements ??= new Map()
+  }
+
+  private acquireStatement(sql: string): StatementSync {
+    const idle = this.idleStatements?.get(sql)
+    if (!idle) return this.native.prepare(sql)
+    this.idleStatements!.delete(sql)
+    return idle
+  }
+
+  private releaseStatement(sql: string, statement: StatementSync): void {
+    const idle = this.idleStatements
+    if (!idle || idle.has(sql) || sql.length > 65_536 ||
+        !/^\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) return
+    if (idle.size >= 128) idle.delete(idle.keys().next().value!)
+    idle.set(sql, statement)
+  }
 
   constructor(private readonly native: DatabaseSync) {}
 
@@ -175,7 +210,10 @@ export class NativeSqliteAdapter {
     if (bindings === undefined) {
       this.native.exec(sql)
     } else {
-      runStatement(this.native.prepare(sql), normalizeBindings(bindings))
+      const statement = this.acquireStatement(sql)
+      const values = normalizeBindings(bindings)
+      runStatement(statement, values)
+      if (this.idleStatements && smallBindings(values)) this.releaseStatement(sql, statement)
     }
     this.lastRowsModified = this.readChanges()
     return this
@@ -224,7 +262,9 @@ export class NativeSqliteAdapter {
   }
 
   private readChanges(): number {
-    const row = this.native.prepare("SELECT changes() AS changed_rows").get()
+    const sql = "SELECT changes() AS changed_rows"
+    const statement = this.idleStatements ? this.changesStatement ??= this.native.prepare(sql) : this.native.prepare(sql)
+    const row = statement.get()
     const value = row?.changed_rows
     if (typeof value === "bigint") return Number(value) || 0
     return Number(value ?? 0) || 0
@@ -263,7 +303,9 @@ export class NativeSqliteAdapter {
 
   prepare(sql: string, bindings?: NativeSqliteBindings): NativeSqliteStatement {
     this.assertOpen()
-    const statement = new NativeSqliteStatement(this.native.prepare(sql))
+    const native = this.acquireStatement(sql)
+    const statement = new NativeSqliteStatement(native, this.idleStatements
+      ? () => this.releaseStatement(sql, native) : undefined)
     if (bindings !== undefined) statement.bind(bindings)
     return statement
   }
@@ -299,6 +341,8 @@ export class NativeSqliteAdapter {
     try {
       if (options.checkpoint !== false) this.flush("TRUNCATE")
     } finally {
+      this.idleStatements = undefined
+      this.changesStatement = undefined
       this.native.close()
       this.closed = true
     }

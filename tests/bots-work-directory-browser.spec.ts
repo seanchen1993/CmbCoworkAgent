@@ -120,6 +120,28 @@ async function main() {
       s.refresh()
     })
     await page.locator('output[data-selected="w0"]').waitFor()
+    // Stay in the App main conversation while its shared group's task finishes.
+    const taskRow = page.locator('[data-work-id="w44"]')
+    await page.evaluate(() => {
+      const s = (window as any).m05Directory
+      s.rows[44].executionState = "running"
+      s.workChanged("im:shared-group", "w44")
+    })
+    await taskRow.getByText("正在处理", { exact: true }).waitFor()
+    await page.evaluate(() => {
+      const s = (window as any).m05Directory
+      s.rows[44].executionState = "completed"
+      s.workChanged("im:shared-group", "w44")
+    })
+    await taskRow.getByText("本轮已结束", { exact: true }).waitFor()
+    const unrelatedReads = await page.evaluate(async () => {
+      const s = (window as any).m05Directory
+      const before = s.calls
+      s.workChanged("im:other-group", "w44")
+      await new Promise(resolve => setTimeout(resolve, 250))
+      return s.calls - before
+    })
+    assert.equal(unrelatedReads, 0)
     console.log(
       "PASS: 45 Work metadata pagination/expanded refresh; 7 without cursor; late/failing selection; batch<=40",
       await page.evaluate(() => ({

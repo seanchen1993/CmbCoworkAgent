@@ -25,6 +25,40 @@ afterEach(() => {
 })
 
 describe("NativeSqliteAdapter", () => {
+  it("reuses idle Bot queries without sharing active iterators, parameters or schema snapshots", () => {
+    const { database } = openNativeSqliteDatabase(temporaryDatabasePath("reuse.sqlite"), "Bot")
+    database.enableStatementReuse()
+    try {
+      database.run("CREATE TABLE samples (n INTEGER PRIMARY KEY)")
+      database.run("INSERT INTO samples VALUES (?)", [1])
+      database.run("INSERT INTO samples VALUES (?)", [2])
+      const sql = "SELECT *, ? AS label FROM samples ORDER BY n"
+      const first = database.prepare(sql, ["first"])
+      expect(first.step()).toBe(true)
+      const second = database.prepare(sql, ["second"])
+      expect(second.step()).toBe(true)
+      expect(second.getAsObject()).toMatchObject({ n: 1, label: "second" })
+      second.free()
+      expect(first.step()).toBe(true)
+      expect(first.getAsObject()).toMatchObject({ n: 2, label: "first" })
+      first.free()
+      expect(() => first.step()).toThrow("freed")
+      database.run("ALTER TABLE samples ADD COLUMN extra INTEGER DEFAULT 7")
+      const upgraded = database.prepare(sql)
+      expect(upgraded.step()).toBe(true)
+      expect(upgraded.getAsObject()).toEqual({ n: 1, label: null, extra: 7 })
+      upgraded.free()
+      expect(() => database.withImmediateWriteTransaction(() => {
+        database.run("INSERT INTO samples VALUES (?, ?)", [3, 9])
+        throw new Error("rollback")
+      })).toThrow("rollback")
+      expect(database.exec("SELECT n FROM samples")[0].values).toEqual([[1], [2]])
+    } finally {
+      database.close()
+    }
+    expect(() => database.prepare("SELECT 1")).toThrow("closed")
+  })
+
   it("ignores a stale over-budget backup when the small live source is valid", () => {
     const path = temporaryDatabasePath("live.sqlite")
     const live = new DatabaseSync(path)

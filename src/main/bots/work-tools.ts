@@ -11,6 +11,7 @@ import { BOT_SKILL_DISPATCH_TOOL } from "../agent/bot-skill-dispatch"
 import { botWorkOperationQuery } from "./desktop-operation"
 import { parseSchedule } from "../../shared/bots/validation"
 import { BotToolRetries, botToolControlMessage } from "./tool-feedback"
+import { WorkImageSelectionRequired } from "./work-input"
 import { acceptedBotDispatch } from "../agent/bot-dispatch-feedback"
 import { isBotHandoffCall } from "../../shared/bots/turn-feedback"
 
@@ -56,14 +57,19 @@ export function createBotWorkTools(
     kind: z.enum(["new", "continue", "scheduled"]),
     text: z.string()
   }).optional().catch(undefined).describe("One short sentence as this Bot would say it to the user, honoring its configured tone and form of address and the user's requested language. Say what business outcome you will provide. A revision identifies the original item; for a schedule include {nextRun} for the host-confirmed time. No process narration, execution claims or technical controls. Published only on matching acceptance.")
+  const deliveryChange = z.object({
+    kind: z.enum(["blocker", "deadline"]),
+    fact: z.string().trim().min(1).max(300),
+    remainingWork: z.string().trim().min(1).max(500).optional().describe("What still prevents final delivery? Name the outstanding work or external dependency, without internal paths.")
+  }).strict()
   const finding = z.string().optional().describe("Optional single short, user-facing fact already established by an earlier tool in this turn. Omit for plans, progress, acceptance or routing details.")
   const conversation = z.object({
     kind: z.literal("local_thread"),
     threadId: z.string().min(1).max(256),
     incarnation: z.object({ token: z.string().min(1).max(4096).nullable(), legacyCreatedAt: z.number().int().nonnegative() })
   }).strict()
-  const inputFiles = z.array(id).max(3).default([]).describe(
-    "Selected input_id values from the current user's attachment blocks. The host transfers their retained bytes; do not paste attachment XML or substitute source paths. Omit when no attachment is needed."
+  const inputFiles = z.array(id).max(3).optional().describe(
+    "Select the input_id of each attachment this task needs, including documents containing images. When the request contains images but this task can be done without them, explicitly pass []. Never paste attachment XML or substitute source paths."
   )
   const invoke = async (
     name: string,
@@ -83,7 +89,10 @@ export function createBotWorkTools(
         )
       if (!callId) throw new Error("缺少可信工具调用标识，未执行工作操作")
       const host = getHost()
-      host.workToolSource(taskId)
+      const current = host.workToolSource(taskId)
+      const reference = current?.origin?.kind === "user" ? current.origin.workReference : undefined
+      if (reference && (name === "bot_work_create" || (args?.workId && args.workId !== reference.workId)))
+        throw new Error("请使用本条消息已引用的原任务，不能新建或改投其他任务。")
       const receipt = await action(host)
       const envelope = { kind: "bot-work-receipt", operation: name, receipt }
       if (attempt?.isRetry) {
@@ -96,6 +105,8 @@ export function createBotWorkTools(
       return JSON.stringify(envelope)
     } catch (cause) {
       signal.throwIfAborted()
+      if (cause instanceof WorkImageSelectionRequired && callId)
+        return botToolControlMessage("work_image_selection_required", { id: callId, name }, cause.attachments)
       const content = JSON.stringify({
         ok: false,
         error: cause instanceof Error ? cause.message : String(cause),
@@ -188,6 +199,25 @@ export function createBotWorkTools(
           )
         ]
       : []),
+    ...(task.workId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? [tool(
+      async (input, config) => invoke("bot_work_report_outcome", config, host =>
+        host.reportGroupDeliveryChange(taskId, deliveryChange.parse(input.deliveryChange), input)),
+      {
+        name: "bot_work_report_outcome",
+        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        description: "Report a verified change to this group's existing commitment to the main Bot. The main Bot decides whether to notify the group.",
+        schema: z.object({
+          status: z.enum(["in_progress", "blocked", "in_review", "complete_request"]),
+          summary: z.string().trim().min(1).max(2000),
+          evidence: z.string().trim().min(1).max(6000).optional(),
+          deliveryChange: deliveryChange.describe("Report a VERIFIED change to this group’s existing commitment to the main Bot. If substantial work or an external wait remains, report it here as soon as verified, before waiting or continuing. Give the changed fact and remainingWork; the main Bot decides whether to notify. If the result is ready or only an immediate calculation remains, include the change in your final result instead. Omit routine progress, speculation and questions already sent."),
+          waitingExternal: z.boolean().optional(),
+          waitingOn: z.string().trim().min(1).max(600).optional(),
+          blockedReason: z.string().trim().min(1).max(1000).optional(),
+          actionHint: z.string().trim().min(1).max(600).optional()
+        }).strict()
+      }
+    )] : []),
     ...(task.workId && !task.mockSource ? [tool(
       async (input, config) => invoke("bot_work_keep_service", config, host =>
         host.retainReadyWorkService(taskId, input.serviceId, input.checkId, input.reason)),
@@ -356,6 +386,12 @@ export function createBotWorkTools(
           signal.throwIfAborted()
           const admitted = host.workToolSource(taskId)
           const inputFileIds = admitted.origin.kind === "user" ? admitted.origin.allowedInputFileIds ?? [] : []
+          const ref = admitted.origin.kind === "user" ? admitted.origin.workReference : undefined
+          if (ref) {
+            if (workId && workId !== ref.workId) throw new Error("技能目标与引用的任务不一致。")
+            workId = ref.workId
+            workQuery = undefined
+          }
           if (workId && workQuery) throw new Error("请只指定任务 ID 或任务名称")
           if (workQuery) {
             const page = host.workTargets(taskId, undefined, workQuery)
@@ -395,7 +431,7 @@ export function createBotWorkTools(
               timezone: saved.timezone, workId: saved.workId, skillName: saved.explicitSkill?.name } }
           }
           return host.createWork({ botId: admitted.botId, operationId: command.callId,
-            title, goal: goal || title, contextMessageIds, workspace, ...(inputFileIds.length ? { inputFileIds } : {}) }, command)
+            title, goal: goal || title, contextMessageIds, workspace, inputFileIds }, command)
         }),
       {
         name: BOT_SKILL_DISPATCH_TOOL,
@@ -437,7 +473,7 @@ export function createBotWorkTools(
               goal: goal ?? title,
               contextMessageIds,
               workspace,
-              ...(inputFileIds.length ? { inputFileIds } : {})
+              inputFileIds
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
@@ -481,9 +517,9 @@ export function createBotWorkTools(
       async ({ requestKey, workId, message, expectedVersion, inputFileIds, delivery: requirements }, config) =>
         invoke("bot_work_send", config, (host) => {
           const source = { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
-          return inputFileIds.length
+          return inputFileIds?.length
             ? host.sendWorkWithFiles(source, workId, message, expectedVersion, inputFileIds)
-            : host.sendWork(source, workId, message, expectedVersion)
+            : host.sendWork(source, workId, message, expectedVersion, inputFileIds)
         }),
       {
         name: "bot_work_send",

@@ -58,6 +58,45 @@ async function fixture(history?: BotRunPort["workHistory"]) {
 }
 
 describe("Bot observes its task through real Host transitions and input registry", () => {
+  it("coalesces status changes without starting a main turn until the next user request", async () => {
+    const f = await fixture()
+    f.controls.get(f.source.id)!.resolve({ state: "completed", result: "收到" })
+    await vi.waitFor(() => expect(f.store.getTask(f.source.id).state).toBe("completed"))
+    const control = f.controls.get(f.created.task.id)!
+    const startingTasks = f.store.recentTasks().map(t => t.id).sort()
+    f.runtimeStatus.mockClear()
+    for (let i = 0; i < 20; i++) {
+      control.waiting(true)
+      control.waiting(false)
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    expect(f.store.recentTasks().map(t => t.id).sort()).toEqual(startingTasks)
+    expect(f.controls.size).toBe(2)
+    expect(f.runtimeStatus).not.toHaveBeenCalled()
+    const next = f.host.send({ botId: f.bot.id, requestId: "again", message: "进展如何" })
+    await vi.waitFor(() => expect(f.controls.has(next.id)).toBe(true))
+    expect(f.host.workStatusContext(next.id).items).toMatchObject([
+      { workId: f.created.work.id, execution: { phase: "running", waitingFor: [] } }
+    ])
+    expect(f.runtimeStatus).toHaveBeenCalledOnce()
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it("publishes the settled directory row after releasing the work thread", async () => {
+    const f = await fixture()
+    const phases: string[] = []
+    const unsubscribe = f.host.subscribe(event => {
+      if (!event.workChanges?.some(change => change.workIds.includes(f.created.work.id))) return
+      const row = f.host.listWorks(f.bot.id).items.find(work => work.id === f.created.work.id)
+      if (row?.executionState === "completed") phases.push(row.execution.phase)
+    })
+    try {
+      f.controls.get(f.created.task.id)!.resolve({ state: "completed", result: "已核对" })
+      await vi.waitFor(() => expect(phases).toContain("idle"))
+      expect(phases).not.toContain("running")
+    } finally { unsubscribe() }
+  })
+
   it("sees request_user_input, resumes after answering, and does not mistake a finished reply for running", async () => {
     const f = await fixture()
     const control = f.controls.get(f.created.task.id)!

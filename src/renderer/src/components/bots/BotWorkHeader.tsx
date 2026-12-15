@@ -36,11 +36,11 @@ export function BotWorkHeader({
     work.pendingPeers > 0 ||
     work.execution?.runActive === true ||
     Boolean(work.execution && Object.values(work.execution.background).some(Boolean))
+  const entrance = controller.current.current.audience
   const current = () =>
     controller.current.current.botId === work.botId &&
     controller.current.current.selectedId === work.id &&
-    controller.current.current.audience ===
-      (work.source && !work.source.personal ? work.source.bindingId : "desktop")
+    controller.current.current.audience === entrance
   const openConversation = async () => {
     if (saving || !client.conversations) return
     const isNavigationCurrent = captureWorkNavigation?.()

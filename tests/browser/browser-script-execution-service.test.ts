@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const cdpMocks = vi.hoisted(() => ({
-  getCurrentBrowserCdpPort: vi.fn()
+  getCurrentBrowserCdpPort: vi.fn(),
+  workbenchCdpUrl: (port: number) => `ws://127.0.0.1:${port}/workbench`
 }))
 
 const registryMocks = vi.hoisted(() => ({
@@ -28,6 +29,22 @@ import {
   onBrowserScriptExecutionStateChange
 } from "../../src/main/browser/record/common/browser-script-execution-service"
 
+function mockConnection<T extends { contexts(): Array<{ pages(): object[] }> }>(browser: T, panel?: object) {
+  const contexts = browser.contexts().map(context => {
+    const pages = context.pages()
+    const cdpContext = {
+      ...context, pages: () => pages,
+      newCDPSession: async (page: object) => ({
+        send: async () => ({ targetInfo: { targetId: page === (panel ?? pages[0]) ? "panel" : "other" } }),
+        detach: async () => {}
+      })
+    }
+    for (const page of pages) Object.assign(page, { context: () => cdpContext })
+    return cdpContext
+  })
+  playwrightMocks.connectOverCDP.mockResolvedValue({ ...browser, contexts: () => contexts })
+}
+
 describe("browser script execution service", () => {
   let nextCdpPort = 38127
   let currentCdpPort = nextCdpPort
@@ -37,6 +54,7 @@ describe("browser script execution service", () => {
     currentCdpPort = nextCdpPort++
     cdpMocks.getCurrentBrowserCdpPort.mockReturnValue(currentCdpPort)
     registryMocks.getGlobalBrowserService.mockReturnValue({
+      getAutomationTargetId: async () => "panel",
       requestPanel: vi.fn(),
       waitForDeviceViewport: vi.fn(async () => undefined),
       prepareTarget: vi.fn(async () => ({
@@ -57,6 +75,7 @@ describe("browser script execution service", () => {
   it("does not connect if playback stops while Playwright loads", async () => {
     const ready = Promise.withResolvers<{ url: string; title: string }>()
     registryMocks.getGlobalBrowserService.mockReturnValue({
+      getAutomationTargetId: async () => "panel",
       requestPanel: vi.fn(),
       prepareTarget: () => ready.promise
     })
@@ -77,7 +96,7 @@ describe("browser script execution service", () => {
     const assertions = Promise.withResolvers<void>()
     const goto = vi.fn(async () => undefined)
     const disconnect = vi.fn()
-    playwrightMocks.connectOverCDP.mockResolvedValue({
+    mockConnection({
       contexts: () => [{ pages: () => [{ goto, url: () => "https://example.com" }] }],
       disconnect
     })
@@ -124,7 +143,7 @@ describe("browser script execution service", () => {
       once: vi.fn(),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     const input = {
       script: `import { test } from "@playwright/test";
@@ -164,7 +183,7 @@ test("recorded script flow", async ({ page }) => {
       once: vi.fn(),
       close
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     await executeRecordingScriptInBuiltinBrowser({ script: "await page.title();" })
     const firstDisposal = disposeSharedBrowserScriptExecutionConnection()
@@ -206,7 +225,7 @@ test("recorded script flow", async ({ page }) => {
       once: vi.fn(),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     await executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";
@@ -230,7 +249,7 @@ test("recorded script flow", async ({ page }) => {
     ).toHaveBeenCalledWith("thread-1", undefined, true, { width: 390, height: 844 })
     expect(cdpMocks.getCurrentBrowserCdpPort).toHaveBeenCalledOnce()
     expect(playwrightMocks.connectOverCDP).toHaveBeenCalledWith(
-      `http://127.0.0.1:${currentCdpPort}`
+      `ws://127.0.0.1:${currentCdpPort}/workbench`
     )
     expect(goto).toHaveBeenCalledWith("https://example.com")
     expect(getByRole).toHaveBeenCalledWith("button", { name: "Save" })
@@ -279,7 +298,7 @@ test("recorded script flow", async ({ page }) => {
       contexts: vi.fn(() => [context]),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     await executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";
@@ -298,8 +317,8 @@ test("recorded script flow", async ({ page }) => {
   it("selects the BrowserPanel target instead of the first Electron page", async () => {
     const appPage = {
       getByRole: vi.fn(),
-      title: vi.fn(async () => "CmbCoworkAgent"),
-      url: vi.fn(() => "http://localhost:5173")
+      title: vi.fn(async () => "Example"),
+      url: vi.fn(() => "https://example.com")
     }
     const click = vi.fn(async () => undefined)
     const browserPanelPage = {
@@ -317,7 +336,7 @@ test("recorded script flow", async ({ page }) => {
       contexts: vi.fn(() => [appContext, browserPanelContext]),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser, browserPanelPage)
 
     await executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";
@@ -347,7 +366,7 @@ test("recorded script flow", async ({ page }) => {
       contexts: vi.fn(() => [browserPanelContext]),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     await executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";
@@ -383,7 +402,7 @@ test("recorded script flow", async ({ page }) => {
       contexts: vi.fn(() => [context]),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     await executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";
@@ -423,7 +442,7 @@ test("recorded script flow", async ({ page }) => {
       contexts: vi.fn(() => [browserPanelContext]),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     const executionPromise = executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";
@@ -464,7 +483,7 @@ test("recorded script flow", async ({ page }) => {
       contexts: vi.fn(() => [context]),
       disconnect: vi.fn()
     }
-    playwrightMocks.connectOverCDP.mockResolvedValue(browser)
+    mockConnection(browser)
 
     await executeRecordingScriptInBuiltinBrowser({
       script: `import { test } from "@playwright/test";

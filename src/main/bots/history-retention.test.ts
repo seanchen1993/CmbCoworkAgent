@@ -349,6 +349,29 @@ describe("Bot control history retention", () => {
     expect(f.native.prepare("SELECT COUNT(*) AS n FROM bot_task_receipts").get()?.n).toBe(0)
   })
 
+  it("retains interrupted review inputs until the review closes", () => {
+    const f = fixture()
+    const authority = f.complete("review-authority")
+    const source = f.complete("review-source")
+    const execution = f.complete("review-execution")
+    const unrelated = f.complete("unrelated")
+    const { work } = f.store.createWork({
+      botId: f.bot.id, operationId: "review", title: "Review", goal: "Check the result"
+    })
+    const setReview = f.native.prepare("UPDATE bot_work_items SET work_review_json=? WHERE id=?")
+    setReview.run(JSON.stringify({
+      phase: "interrupted", authorityTaskId: authority.id,
+      sourceTaskIds: [source.id], executionIds: [execution.id]
+    }), work.id)
+    f.fillTail()
+    expect(f.store.pruneTaskHistory()).toBe(1)
+    expect(() => f.store.getTask(unrelated.id)).toThrow("不存在")
+    for (const retained of [authority, source, execution])
+      expect(f.store.getTask(retained.id).state).toBe("completed")
+    setReview.run(null, work.id)
+    expect(f.store.pruneTaskHistory()).toBe(3)
+  })
+
   it("looks up settlements only for a bounded expired page and advances past retained results", () => {
     const f = fixture()
     const works = Array.from({ length: 100 }, (_, i) => {
@@ -383,7 +406,7 @@ describe("Bot control history retention", () => {
 
     const run = f.adapter.run.bind(f.adapter)
     const fault = vi.spyOn(f.adapter, "run").mockImplementation((sql, args) => {
-      if (sql === "DELETE FROM bot_tasks WHERE id=?") throw new Error("disk failure")
+      if (sql.startsWith("DELETE FROM bot_tasks WHERE id IN")) throw new Error("disk failure")
       return run(sql, args)
     })
     try {
@@ -484,7 +507,7 @@ describe("Bot control history retention", () => {
     f.fillTail()
     const run = f.adapter.run.bind(f.adapter)
     const fault = vi.spyOn(f.adapter, "run").mockImplementation((sql, args) => {
-      if (sql === "DELETE FROM bot_tasks WHERE id=?") throw new Error("disk failure")
+      if (sql.startsWith("DELETE FROM bot_tasks WHERE id IN")) throw new Error("disk failure")
       return run(sql, args)
     })
     expect(() => f.store.pruneTaskHistory()).toThrow("disk failure")

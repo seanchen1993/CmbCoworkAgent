@@ -20,6 +20,7 @@ import { botDirectory } from "../bots/paths"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import type { LocalBotHost } from "../bots/host"
 import { BotError } from "../../shared/bots/contracts"
+import { botImExternalId } from "../../shared/bots/im-channel"
 import { botIdentifier } from "../../shared/bots/validation"
 import { getThreadCore } from "../db"
 import { verifyWorkConversationThread } from "../bots/conversation-link-authority"
@@ -30,7 +31,7 @@ import {
   MAX_BOT_IMPORT_FILE_BYTES, publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
   withBotDeliverySnapshotBatch
 } from "../bots/file-copy"
-import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
+import { botSnapshotSourceRoot, usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
 import { parseBotDeliveredFileSource, readDesktopBotDelivery, revalidateDesktopBotDelivery } from "../bots/delivery-receipt"
 import { EXTERNAL_FILE_READ_GRANT_TTL_MS, issueExternalFileReadGrant, revokeExternalFileReadGrantsForOwner } from "../services/external-file-read-tokens"
 import { requireThreadMutationLease, withThreadMutationLeaseLock, type ThreadMutationLease } from "./thread-run-mutation-lock"
@@ -415,7 +416,8 @@ export function registerBotFileHandlers(
     maxFiles: unknown,
     asAttachments: boolean,
     maxChars: unknown = 24_000,
-    workId?: unknown
+    workId?: unknown,
+    imBindingId?: string
   ): Promise<string[] | FileAttachment[]> => {
     const limit = maxFiles === undefined ? 20 : maxFiles
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 20)
@@ -427,7 +429,17 @@ export function registerBotFileHandlers(
       maxChars > 24_000
     )
       throw new BotError("INVALID_INPUT", "附件字符预算无效")
-    const { host, bot, workspace, group, work, validate } = context(hostId, botId, groupId, workId)
+    const host = hostFor(hostId), id = botIdentifier(botId)
+    const im = imBindingId ? host.imAttachmentContext(id, imBindingId) : undefined
+    const { bot, workspace, group, work, validate } = im && imBindingId ? {
+      bot: host.getBot(id), group: undefined, work: undefined,
+      workspace: botDirectory(join(getCmbCoworkAgentDataRoot(), "bots"), "workspaces", im.workspaceId),
+      validate: () => {
+        if (host.imAttachmentContext(id, imBindingId).scope !== im.scope)
+          throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
+        return host.getBot(id)
+      }
+    } : context(hostId, botId, groupId, workId)
     if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) throw new Error("操作窗口已关闭")
@@ -471,7 +483,7 @@ export function registerBotFileHandlers(
           assertCurrent()
           const item = await stageSelectedAttachment({
             batch, index, name: source, maxChars: remainingChars, visualOnly: maxChars === 0,
-            owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(work && retain),
+            owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(im || work && retain),
             assertCurrent, assertVisualInput: work?.source ? undefined : () => imageWindow(event),
             source: { path: source }
           })
@@ -481,11 +493,18 @@ export function registerBotFileHandlers(
         return publishSelection(batch, staged, images, validate, inputs => {
           if (inputs.some(({ attachment }) => attachment.embeddedImageCount ||
               botImageMime(attachment.filename, attachment.size))) imageWindow(event)
-          return host.retainImageSelection(bot.id, group, work?.id, inputs)
+          return im && imBindingId ? host.retainImSelection(id, imBindingId, im.scope, inputs)
+            : host.retainImageSelection(bot.id, group, work?.id, inputs)
         })
       })
     } finally { await images.close() }
   }
+  ipcMain.handle("bots:im:attach-files", (event, hostId, botId, bindingId, count, chars) => {
+    desktopWindow(event)
+    if (!Number.isInteger(count) || count < 1 || count > MAX_ATTACHMENT_PICKER_FILES)
+      throw new BotError("INVALID_INPUT", "每条消息最多添加 3 个文件。")
+    return importFiles(event, hostId, botId, undefined, count, true, chars, undefined, botIdentifier(bindingId))
+  })
   ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId) =>
     importFiles(event, hostId, botId, groupId, maxFiles, false, 24_000, workId)
   )
@@ -774,6 +793,29 @@ export function registerBotFileHandlers(
     await exportBotFile(receipt.root, receipt.path, destination.filePath, undefined, {
       digest: receipt.digest, size: receipt.file.size, beforeCommit
     })
+    return true
+  })
+  ipcMain.handle("bots:files:export-im-delivery", async (event, hostId, botId, bindingId, receiptId, snapshot) => {
+    const window = desktopWindow(event)
+    const host = hostFor(hostId)
+    const bot = botIdentifier(botId), binding = botIdentifier(bindingId), receipt = botImExternalId(receiptId)
+    const path = fileId(snapshot)
+    const read = () => host.imDeliveredFile(bot, binding, receipt, path)
+    const file = read()
+    const digest = basename(dirname(path)), directory = dirname(dirname(path))
+    if (basename(directory) !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest))
+      throw new BotError("CONFLICT", "此附件没有可验证的交付副本。")
+    const root = botSnapshotSourceRoot(file, dirname(directory))
+    const destination = await dialog.showSaveDialog(window, { title: "保存工作成果", defaultPath: basename(path) })
+    if (destination.canceled || !destination.filePath) return false
+    const beforeCommit = () => {
+      desktopWindow(event)
+      const current = read()
+      if (current.size !== file.size || botSnapshotSourceRoot(current, dirname(directory)) !== root)
+        throw new BotError("CONFLICT", "附件已变化，请重新打开。")
+    }
+    beforeCommit()
+    await exportBotFile(root, path, destination.filePath, undefined, { digest, size: file.size, beforeCommit })
     return true
   })
   const groupContext = (hostId: unknown, groupId: unknown) => {

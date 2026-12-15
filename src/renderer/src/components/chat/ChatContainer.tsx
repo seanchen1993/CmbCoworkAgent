@@ -1,3 +1,4 @@
+import { isBotSkill } from "../../../../shared/bots/skill-selection"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { prepareBtwComposerFocus } from "@/lib/btw-composer-focus"
@@ -1040,9 +1041,11 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
 export interface ManagedChatTurn {
   independentWork?: boolean
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
+  templateSkills?: Array<{name:string;path:string}>
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
+  workReference?: import("../../../../shared/bots/work-reference").BotWorkReference
   userOwnsComposer?: boolean
   controlColor?: string
   /** Bot-owned task details keep the original draft while hiding all compose controls. */
@@ -2058,10 +2061,14 @@ export function ChatContainer({
   )
   const skills = useMemo(() => {
     const allowed = managedTurn?.allowedSkillNames
-    if (allowed == null) return catalogSkills
+    const scoped = managedTurn?.templateSkills?.length
+      ? [...catalogSkills.filter(s=>!managedTurn.templateSkills!.some(t=>t.name===s.name)),...managedTurn.templateSkills.map(s=>({...s,description:"Bot 模板技能",version:"",source:"user" as const}))]
+      : catalogSkills
+    const available = surface === "bot" ? scoped.filter(isBotSkill) : scoped
+    if (allowed == null) return available
     const names = new Set(allowed)
-    return catalogSkills.filter((skill) => names.has(skill.name))
-  }, [catalogSkills, managedTurn?.allowedSkillNames])
+    return available.filter((skill) => names.has(skill.name))
+  }, [catalogSkills, managedTurn?.allowedSkillNames, managedTurn?.templateSkills, surface])
   const [skillsLoading, setSkillsLoading] = useState(initialSkillCatalogState.loading)
   const [skillsHarnessProjectId, setSkillsHarnessProjectId] = useState<string | null>(
     initialSkillCatalogState.resolvedProjectId
@@ -3159,6 +3166,7 @@ export function ChatContainer({
     ) => {
       if (managedAttachmentPendingRef.current || attachmentLoading) return
       const originalDraft = replacement ? threadContext.getThreadState(threadId) : undefined
+      const originalTopic = managedTurnRef.current?.workReference
       const originalAttachments = originalDraft?.draftAttachments ?? attachmentsRef.current
       if (replacement && !originalAttachments.includes(replacement)) return
       const existingAttachments = replacement
@@ -3181,6 +3189,10 @@ export function ChatContainer({
       try {
         const files = await collect(replacement ? 1 : maxFiles, Math.max(0, maxChars))
         if (!chatViewMountedRef.current) return
+        if (originalTopic !== managedTurnRef.current?.workReference) {
+          if (files.length) setError("引用已变化，请在目标任务中重新添加文件。")
+          return
+        }
         if (replacement && (currentThreadIdRef.current !== threadId ||
           !managedTurnRef.current?.attachFiles || managedTurnRef.current.composerReadOnlyReason)) return
         if (normalizeWorkspacePathKey(workspacePathRef.current) !== originalWorkspace) {
@@ -4010,7 +4022,7 @@ export function ChatContainer({
     surface === "bot" &&
     !readOnly &&
     !composerReadOnly &&
-    managedTurn?.canReplyToQuestionsInComposer === true &&
+    !managedTurn?.workReference && managedTurn?.canReplyToQuestionsInComposer === true &&
     pendingUserInput?.questions.length === 1 &&
     inlineQuestion?.isMain === true
   const presentInlineQuestion = useCallback(
@@ -4262,7 +4274,7 @@ export function ChatContainer({
 
   const { hiddenMessages: foldedMessageIds, foldedTools } = useMemo(
     () =>
-      surface === "bot" && !showExecutionDetails
+      surface === "bot"
         ? projectBotExecution(
             replayAliases.size ? displayMessages.filter((message) => !replayAliases.has(message.id)) : displayMessages,
             isLoading,
@@ -4270,7 +4282,7 @@ export function ChatContainer({
             inlineQuestionCallId,
             toolCallDisplayStates,
             desktopWorkId,
-            { results: toolResults, approvalKeys: pendingApprovalToolCallKeys }
+            { results: toolResults, approvalKeys: pendingApprovalToolCallKeys, showExecutionDetails }
           )
         : { hiddenMessages: new Set<string>(), foldedTools: new Set<string>() },
     [
@@ -5826,20 +5838,23 @@ export function ChatContainer({
     useChatSourceNavigation.getState().clear()
     jumpToBotReply({ id: historySourceTarget.messageId, ordinal: historySourceTarget.ordinal })
   }, [historySourceTarget, threadId, historyLoading, scrollParent, jumpToBotReply])
+  const replyInComposer = !historyOnly && allowUserInputInReadOnly ? replySource?.replyInComposer : undefined
   const botReplyActions = useMemo(
     () =>
       surface !== "bot" || !replySource
         ? null
         : {
-            canReply: !readOnly && !composerReadOnly,
+            canReply: Boolean(replyInComposer) || (!readOnly && !composerReadOnly),
             editReady: replySource.editReady,
             quoteFor: replySource.quoteFor,
+            workTopicFor: replySource.workTopicFor,
             setDraftReply: (reply) => {
               if (managedTurnRef.current?.composerReadOnlyReason) return
               setDraftBotReplyTo(reply)
             },
             jump: jumpToBotReply,
             reply: (messageId: string) => {
+              if (replyInComposer) return replyInComposer(messageId)
               if (readOnly || managedTurnRef.current?.composerReadOnlyReason) return
               const selection = ++replySelection.current
               void replySource
@@ -5860,7 +5875,7 @@ export function ChatContainer({
                 })
             }
           },
-    [surface, replySource, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
+    [surface, replySource, replyInComposer, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
   )
   const handleScrollToQuestion = useCallback((): void => {
     cancelWidthAnchorRef.current?.(true)
@@ -7866,6 +7881,7 @@ export function ChatContainer({
           ? { contextLabel: "requirement-workbench" as const }
           : {}),
         ...(selectedBotMentions.length ? { botMentions: parseBotMessageMentions(userText, selectedBotMentions) } : {}),
+        ...(managedTurn?.workReference ? { botWorkReference: managedTurn.workReference } : {}),
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
         chatImages: submittedAttachmentImages(attachmentPayload ?? []),
@@ -7913,6 +7929,10 @@ export function ChatContainer({
         // Preparation can span a control handoff. Keep the original composer
         // untouched if the task became managed again while reading attachments.
         if (managedTurnRef.current?.composerReadOnlyReason) return
+        if (managedTurn.workReference !== managedTurnRef.current?.workReference) {
+          setError("引用的任务已变化，请核对后发送。")
+          return
+        }
         const validationError = managedTurn.validateDraft?.(composedDraft)
         if (validationError) {
           setError(validationError)
@@ -7927,6 +7947,8 @@ export function ChatContainer({
           setError(storageError)
           return
         }
+        if (composedDraft.botWorkReference)
+          threadContext.getThreadActions(threadId).setDraftBotWorkReference(null)
         clearClaimedDraft()
         // The Host, rather than the native queue pump, serializes execution.
         // Dispatch now even during an approval or another Bot task.
@@ -8606,7 +8628,7 @@ export function ChatContainer({
         await managedTurn.submitDraft(queued)
         return
       }
-      if (queued.botHandoffTarget || queued.botExplicitSkill) {
+      if (queued.botHandoffTarget || queued.botExplicitSkill || queued.botWorkReference) {
         setError(
           "此草稿曾交给 Bot 任务，请先核对原任务记录。不要重复发送；确认后可删除旧草稿并明确发送新消息。"
         )
@@ -10003,6 +10025,17 @@ export function ChatContainer({
       const skillParsed = parseSkillUseBlock(original)
       // Bot sends keep the selected skill in their Host-verified origin instead
       // of the visible body. Ordinary chats retain their existing marker path.
+      if (surface === "bot" && replySource?.workTopicFor) {
+        const ref = replySource.workTopicFor(message.id)?.reference ?? null
+        const draft = threadContext.getThreadState(threadId)
+        if (draft.draftBotWorkReference?.workId !== ref?.workId &&
+            (draft.draftInput || draft.draftAttachments.length || draft.draftMentionedWorkspaceFiles.length ||
+             draft.draftBotReplyTo || draft.draftSkill || draft.draftBuiltinBrowser)) {
+          toast.info("切换任务前，请先处理当前草稿。")
+          return
+        }
+        threadContext.getThreadActions(threadId).setDraftBotWorkReference(ref)
+      }
       const originSkill = replySource?.skillFor?.(message.id) ?? (surface === "default" ? message.botHistoryInputOrigin?.explicitSkill : undefined)
       if (surface === "default" && message.botHistoryInputOrigin?.replyTo) setDraftBotReplyTo(null)
       const bodyAfterSkill = skillParsed ? skillParsed.rest : original
@@ -10066,6 +10099,8 @@ export function ChatContainer({
       setSelectedBuiltinBrowser,
       skills,
       replySource,
+      threadContext,
+      threadId,
       surface,
       setDraftBotReplyTo,
       setSelectedSkill
@@ -10435,13 +10470,13 @@ export function ChatContainer({
       data-chat-message-footer
       className="space-y-4 pt-4 pb-4"
     >
-      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
+      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} surface={surface === "bot" ? "bot" : "chat"} />}
       {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
           <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
           <span>{modelRetry.reason}</span>
         </div>
-      ) : <ModelRetryProgress retry={modelRetry} />)}
+      ) : <ModelRetryProgress retry={modelRetry} surface={surface === "bot" ? "bot" : "chat"} />)}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
           key={pendingUserInput?.requestId ?? "idle"}
@@ -11642,6 +11677,7 @@ export function ChatContainer({
                                     </button>
                                   ) : <CornerDownRight className="size-4 shrink-0 text-muted-foreground/70" />}
                                   <div className="min-w-0 flex-1 truncate text-sm text-foreground/80">
+                                    {queued.botWorkReference && <span className="font-medium">「{queued.botWorkReference.title}」</span>}
                                     {sideQueuePreviews?.get(queued.id) ?? getQueuedPreview(queued)}
                                   </div>
                                   {canResumeParked && (
@@ -11703,7 +11739,7 @@ export function ChatContainer({
                                               : "queued"
                                         : undefined
                                     }
-                                    onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && managedTurn?.chooseSkillTarget
+                                    onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && !queued.botWorkReference && managedTurn?.chooseSkillTarget
                                       ? () => managedTurn.chooseSkillTarget!(queued) : undefined}
                                     onEdit={() => startEditingQueuedMessage(queued)}
                                     onDelete={() => handleDeleteQueuedMessage(queued)}

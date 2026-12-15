@@ -1,13 +1,10 @@
 import type {
-  McpCapabilityService,
   McpCapabilityTool,
   McpInvocationResult
 } from "../../mcp/capability-types"
 import { getCurrentBrowserCdpPort } from "./browser-cdp"
 import { getGlobalBrowserService } from "../core/browser-service-registry"
 import {
-  BUILTIN_BROWSER_LOG_PREFIX,
-  BROWSER_SESSION_ID,
   type BrowserAttachOptions,
   type BrowserState
 } from "../../../shared/browser-types"
@@ -20,71 +17,8 @@ interface PlaywrightBrowserTargetService {
 }
 
 const BROWSER_TARGET_READY_TIMEOUT_MS = 5_000
-const PLAYWRIGHT_TAB_LINE_PATTERN = /^\s*-\s*(\d+):\s*(\(current\)\s*)?\[(.*?)\]\((.*?)\)\s*$/
-const PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[PlaywrightMcpBridge]`
-
-interface PlaywrightTabEntry {
-  index: number
-  current: boolean
-  title: string
-  url: string
-}
-
 function normalizeProviderName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "")
-}
-
-function formatUrlForLog(value: string): string {
-  return value || "(empty)"
-}
-
-function parsePlaywrightTabs(result: McpInvocationResult): PlaywrightTabEntry[] {
-  const tabs: PlaywrightTabEntry[] = []
-  for (const line of result.text.split(/\r?\n/u)) {
-    const match = PLAYWRIGHT_TAB_LINE_PATTERN.exec(line)
-    if (!match) continue
-    tabs.push({
-      index: Number(match[1]),
-      current: Boolean(match[2]),
-      title: match[3] ?? "",
-      url: match[4] ?? ""
-    })
-  }
-  return tabs
-}
-
-function findLastMatchingTab(
-  tabs: PlaywrightTabEntry[],
-  predicate: (tab: PlaywrightTabEntry) => boolean
-): PlaywrightTabEntry | null {
-  const matches = tabs.filter(predicate)
-  if (matches.length === 0) return null
-  return matches.reduce((best, current) => (current.index > best.index ? current : best))
-}
-
-function pickPlaywrightTabForBrowserState(
-  tabs: PlaywrightTabEntry[],
-  state: BrowserState
-): PlaywrightTabEntry | null {
-  const normalizedUrl = state.url.trim()
-  const normalizedTitle = state.title.trim()
-
-  if (normalizedUrl) {
-    const exactUrlMatch = findLastMatchingTab(tabs, (tab) => tab.url === normalizedUrl)
-    if (exactUrlMatch) return exactUrlMatch
-  }
-
-  if (normalizedTitle) {
-    const exactTitleMatch = findLastMatchingTab(tabs, (tab) => tab.title === normalizedTitle)
-    if (exactTitleMatch) return exactTitleMatch
-  }
-
-  if (!normalizedUrl || normalizedUrl === "about:blank") {
-    const blankMatch = findLastMatchingTab(tabs, (tab) => tab.url === "about:blank")
-    if (blankMatch) return blankMatch
-  }
-
-  return null
 }
 
 export function shouldPreparePlaywrightInAppBrowser(
@@ -101,7 +35,7 @@ export function shouldPreparePlaywrightInAppBrowser(
   )
 }
 
-function shouldAutoSelectPlaywrightInAppBrowserTab(
+function shouldRevealWorkbenchPanel(
   tool: McpCapabilityTool,
   cdpPort: number | null = getCurrentBrowserCdpPort()
 ): boolean {
@@ -161,7 +95,7 @@ export function requestPlaywrightInAppBrowserPanelAfterInvoke(options: {
   threadId?: string
   browserService?: PlaywrightBrowserTargetService | null
 }): void {
-  if (!shouldAutoSelectPlaywrightInAppBrowserTab(options.tool)) return
+  if (!shouldRevealWorkbenchPanel(options.tool)) return
   if (options.result.isError || options.result.fallbackCapabilityId) return
 
   const browserService =
@@ -214,85 +148,4 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
     })
   }
   return result
-}
-
-/** Report whether the target was prepared even when no tab could be selected. */
-export async function autoSelectPlaywrightInAppBrowserTab(options: {
-  tool: McpCapabilityTool
-  tabsTool: McpCapabilityTool | null
-  capabilityService: Pick<McpCapabilityService, "invoke">
-  workspacePath: string
-  threadId?: string
-  signal?: AbortSignal
-  browserService?: PlaywrightBrowserTargetService | null
-}): Promise<boolean> {
-  if (!shouldAutoSelectPlaywrightInAppBrowserTab(options.tool)) return false
-
-  const { capabilityService, signal, tabsTool } = options
-  signal?.throwIfAborted()
-  const browserService =
-    options.browserService === undefined ? getGlobalBrowserService() : options.browserService
-  if (!browserService) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select because Browser service is unavailable.`
-    )
-    return false
-  }
-  if (!tabsTool) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select for ${options.tool.toolId} because browser_tabs is unavailable.`
-    )
-    return false
-  }
-
-  await preparePlaywrightInAppBrowser({
-    toolName: options.tool.toolName,
-    workspacePath: options.workspacePath,
-    threadId: options.threadId,
-    signal,
-    service: browserService
-  })
-
-  signal?.throwIfAborted()
-  const state = browserService.getState()
-  const invokeTabs = (args: Record<string, unknown>) =>
-    signal
-      ? capabilityService.invoke(tabsTool.capabilityId, args, signal)
-      : capabilityService.invoke(tabsTool.capabilityId, args)
-  const listResult = await invokeTabs({ action: "list" })
-  signal?.throwIfAborted()
-  if (listResult.isError) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Failed to list Playwright tabs for ${BROWSER_SESSION_ID}; result=${listResult.text || "(empty)"}.`
-    )
-    return true
-  }
-
-  const tabs = parsePlaywrightTabs(listResult)
-  const currentTab = tabs.find((tab) => tab.current) ?? null
-  const matchingTab = pickPlaywrightTabForBrowserState(tabs, state)
-
-  if (!matchingTab) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} No matching Playwright tab found for ${BROWSER_SESSION_ID}; BrowserView url=${formatUrlForLog(state.url)} title=${state.title || "(empty)"}.`
-    )
-    return true
-  }
-
-  if (currentTab?.index === matchingTab.index) {
-    return true
-  }
-
-  const selectResult = await invokeTabs({
-    action: "select",
-    index: matchingTab.index
-  })
-  signal?.throwIfAborted()
-  if (selectResult.isError) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Failed to select Playwright tab ${matchingTab.index} for ${BROWSER_SESSION_ID}; result=${selectResult.text || "(empty)"}.`
-    )
-  }
-
-  return true
 }

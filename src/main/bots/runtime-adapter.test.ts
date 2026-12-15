@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import * as chatImages from "../chat-images"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { StreamConverter } from "../agent/stream-converter"
@@ -82,6 +83,9 @@ const fixture = vi.hoisted(() => ({
   steer: vi.fn(),
   activeLease: vi.fn<() => LocalThreadRunLease | undefined>(),
   pendingQuestion: vi.fn<() => UserInputRequest | null>(),
+  requestUserInput: vi.fn<typeof import("../services/user-input").requestUserInput>(),
+  sendGroupInteraction: vi.fn((_taskId: string, _id: string, _text: string) => true),
+  resolveResultConfirmation: vi.fn(),
   answerQuestion: vi.fn(),
   subscribeQuestion: vi.fn(),
   unsubscribeQuestion: vi.fn(),
@@ -99,7 +103,7 @@ const fixture = vi.hoisted(() => ({
   release: vi.fn(),
   summary: vi.fn(),
   preparedInput: vi.fn(),
-  workStatusContext: vi.fn(() => ({ items: [], hasMore: false })),
+  workStatusContext: vi.fn<LocalBotHost["workStatusContext"]>(() => ({ items: [], hasMore: false })),
   workRecall: vi.fn(),
   beginInputPreparation: vi.fn(),
   armResultReview: vi.fn(() => true),
@@ -117,6 +121,7 @@ const fixture = vi.hoisted(() => ({
   restore: vi.fn(),
   hasNotifications: vi.fn(),
   workflowActive: vi.fn(() => false),
+  startupWorkflow: vi.fn(async (_workspace: string, _threadId: string) => false),
   workflowPending: vi.fn(async () => false),
   workerActive: vi.fn(() => false),
   workerPersisting: vi.fn(() => false),
@@ -258,6 +263,7 @@ vi.mock("../agent/thread-run-lease", () => ({
   onLocalThreadRunLeaseReleased: () => () => {}
 }))
 vi.mock("../services/user-input", () => ({
+  requestUserInput: fixture.requestUserInput,
   getPendingUserInputForThread: fixture.pendingQuestion,
   submitUserInputResponse: fixture.answerQuestion,
   subscribePendingUserInput: fixture.subscribeQuestion
@@ -293,6 +299,7 @@ vi.mock("../agent/workflow/run-manager", () => ({
     waitForRunLifecycle: fixture.workflowWait,
     cancel: fixture.cancelWorkflow,
     isActive: fixture.workflowActive,
+    createStartupRecoveryProbe: () => fixture.startupWorkflow,
     hasDeliverablePendingNotificationAsync: fixture.workflowPending
   }
 }))
@@ -408,7 +415,7 @@ function port(
     { editVersion: () => 7, forPrompt: fixture.memorySnapshot } as unknown as BotMemoryService,
     () =>
       ({
-        imGateway,
+        imGateway: { publicationMode: () => "key_updates", ...imGateway },
         imChannel: { openingReply: fixture.imOpening },
         threadContexts: { pinTaskProject: fixture.pinProject },
         browserHelpNotice: fixture.browserHelpNotice,
@@ -433,6 +440,12 @@ function port(
         getWork: () => linked,
         workPromptGoal: promptGoal,
         mockExecution: () => mock,
+        groupReplyAllowed: () => true,
+        groupQuestionDelivered: () => {},
+        sendGroupInteraction: fixture.sendGroupInteraction,
+        pendingResultConfirmation: () => linked && ({ incarnation: verifiedWorkResultThread(linked).incarnation, attachments: [] }),
+        resolveResultConfirmation: fixture.resolveResultConfirmation,
+        closeGroupInteraction: () => {},
         initializeMockThread: () => {},
         refreshWorkflows: fixture.refreshWorkflows,
         acceptWorkflow: fixture.acceptWorkflow,
@@ -544,6 +557,7 @@ beforeEach(() => {
   fixture.workflowMarked.mockReset().mockResolvedValue(true)
   fixture.workflowWait.mockReset().mockResolvedValue(undefined)
   fixture.cancelWorkflow.mockReset().mockReturnValue(false)
+  fixture.startupWorkflow.mockReset().mockResolvedValue(false)
   fixture.workflowActive.mockReturnValue(false)
   fixture.workflowPending.mockResolvedValue(false)
   fixture.workerActive.mockReturnValue(false)
@@ -585,6 +599,27 @@ beforeEach(() => {
   )
 })
 describe("Bot Runtime integration", () => {
+  it("keeps completion attention quiet only while the main turn ends on a dispatch receipt", async () => {
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      const receipt = { requestMessageId: "request", acknowledgement: "我来整理，结果发回这里。", hadOpening: true }
+      context.onBotDispatchFeedback!(receipt)
+      expect(context.shouldRaiseCompletionAttention!()).toBe(false)
+      context.onBotDispatchFeedback!({ ...receipt, followup: "已找到缺失的配置。" })
+      expect(context.shouldRaiseCompletionAttention!()).toBe(true)
+      context.onBotDispatchFeedback!(undefined)
+      expect(context.shouldRaiseCompletionAttention!()).toBe(true)
+      context.onBotDispatchFeedback!(receipt)
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, task)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({
+        state: "completed", result: "我来整理，结果发回这里。", dispatchAcknowledged: true
+      })
+    } finally { lease.release() }
+  })
+
   it("retains the shared main workspace and scopes the owner's runtime to group memory and task tools", async () => {
     const scope = {
       threadId: bot.threadId,
@@ -605,6 +640,7 @@ describe("Bot Runtime integration", () => {
     try {
       await lease.execute(new AbortController().signal, vi.fn())
       const options = fixture.start.mock.calls[0][2]
+      expect(options.botTrace).toMatchObject({ botId: current.botId, botTaskId: current.id })
       expect(options.remotePolicy).toMatchObject({
         sharedTaskContext: true,
         disableMemoryInjection: true
@@ -932,8 +968,16 @@ describe("Bot Runtime integration", () => {
     fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
       expect(context.resumeCheckpointId).toBe("original-checkpoint")
       expect(context.resumeBotChatImageMessageId).toBe(current.requestId)
-      fixture.imagesForRunningTask.mockImplementationOnce(() => { throw new Error("membership revoked") })
-      expect(context.validateBotChatImageAccess).toThrow("membership revoked")
+      const receipt = vi.spyOn(chatImages, "boundChatImageReceipt").mockReturnValueOnce({
+        source: "bot", images: [{ id: "admitted-image", filename: file.filename, slot: 0 }]
+      })
+      try {
+        fixture.imagesForRunningTask.mockImplementationOnce(() => { throw new Error("membership revoked") })
+        expect(context.validateBotChatImageAccess).toThrow("membership revoked")
+        expect(receipt).toHaveBeenCalledWith(current.threadId, current.requestId)
+      } finally {
+        receipt.mockRestore()
+      }
       resumed = true
       return { completion: Promise.resolve() }
     })
@@ -1570,6 +1614,130 @@ describe("Bot Runtime integration", () => {
     expect(fixture.browserTools).not.toHaveBeenCalled()
   })
 
+  it.each(["current", "copied", "mismatched", "confirmation"] as const)(
+    "routes a group work turn with its original authority (%s)",
+    async (kind) => {
+      const bindingId = "stable-group"
+      const proof = {
+        transport: "im" as const,
+        bindingId,
+        grantVersion: 1,
+        conversationId: "conversation",
+        audienceKey: `im:${bindingId}`,
+        eventId: "admitted-event",
+        messageId: "original-inbound",
+        senderId: "requester"
+      }
+      const context = {
+        threadId: "bot-work-local-supplement",
+        revision: 1,
+        mode: "independent" as const,
+        groupScopeId: bindingId, projectId: null,
+        nativeConversationId: proof.conversationId
+      }
+      const work = {
+        id: "group-work",
+        botId: bot.id,
+        threadId: "bot-work-local-supplement",
+        parentThreadId: "parent",
+        source: proof,
+        threadContext: context,
+        audienceKey: proof.audienceKey,
+        title: "核对账单",
+        state: "active",
+        workspace: { kind: "directory", path: metadata().workspacePath }
+      } as BotWorkItem
+      fixture.thread.mockReturnValue({
+        metadata: JSON.stringify({
+          ...metadata(),
+          botWorkId: work.id,
+          botAudienceKey: work.audienceKey,
+          botMockTransport: "im",
+          botMockBindingId: bindingId,
+          botMockGrantVersion: 1,
+          botMockConversationId: proof.conversationId
+        })
+      })
+      const run: BotTask = {
+        ...task,
+        workId: work.id,
+        threadId: work.threadId,
+        threadContext: context,
+        ...(kind === "confirmation" ? { mockSource: proof } : {}),
+        origin: kind === "confirmation" ? { kind: "work_result", workId: work.id, workThreadId: work.threadId,
+          workTitle: work.title, executionTaskId: "execution", executionState: "completed", review: { phase: "confirm", requestTaskId: "request" } } : {
+          kind: "user" as const,
+          appGroupBindingId: kind === "mismatched" ? "other" : bindingId,
+          ...(kind === "current" ? { groupReplySource: proof } : {})
+        }
+      }
+      const release = botInteractionRoutes.setTransport(() => kind !== "confirmation")
+      const gateway = {
+        binding: vi.fn(() => ({
+          id: bindingId,
+          realm: "realm",
+          principal: "owner",
+          binding: {
+            id: "external-group",
+            kind: "group",
+            version: 1,
+            state: "active",
+            conversationKey: "original-group"
+          }
+        })),
+        event: vi.fn(() => ({
+          payload: { route: { senderId: "requester" }, event: { eventId: "original-event" } }
+        })),
+        personalBinding: vi.fn()
+      }
+      const lease = port(work, undefined, gateway as unknown as LocalBotHost["imGateway"]).acquire(
+        bot,
+        run,
+        work
+      )!
+      try {
+        if (kind === "confirmation") {
+          fixture.requestUserInput.mockImplementation(async params => {
+            expect(params).toMatchObject({ threadId: work.threadId, kind: "bot_result_confirmation", originalGroupSenderOnly: true })
+            const route = botInteractionRoutes.queuedGroup(params.threadId)
+            expect(route).toMatchObject({ workId: work.id, durableBindingId: bindingId, conversationKey: "original-group", senderId: "requester" })
+            expect(await route?.sendQuestionText?.("user-input-request:confirm-result:0", "确认发送")).toBe(true)
+            return { requestId: "confirm-result", answers: { publish: { type: "option", questionId: "publish", optionIndex: 0,
+              ...params.questions[0].options[0] } } }
+          })
+        }
+        const outcome = lease.execute(new AbortController().signal, vi.fn())
+        if (kind === "confirmation") {
+          await expect(outcome).resolves.toMatchObject({ state: "completed" })
+          expect(fixture.sendGroupInteraction).toHaveBeenCalledExactlyOnceWith(run.id, "user-input-request:confirm-result:0", "确认发送")
+          expect(fixture.resolveResultConfirmation).toHaveBeenCalledExactlyOnceWith(run.id, true)
+          expect(fixture.start).not.toHaveBeenCalled()
+        } else if (kind === "mismatched") {
+          await expect(outcome).rejects.toThrow(/来源证明/)
+          expect(fixture.start).not.toHaveBeenCalled()
+        } else {
+          await expect(outcome).resolves.toMatchObject({ state: "completed" })
+          const route = botInteractionRoutes.get(work.threadId)
+          if (kind === "current")
+            expect(route).toMatchObject({
+              conversationKey: "original-group",
+              senderId: "requester",
+              workId: work.id,
+              durableBindingId: bindingId,
+              sendQuestionText: expect.any(Function),
+              sendAppApprovalNotice: expect.any(Function)
+            })
+          else expect(route).toBeNull()
+        }
+        expect(gateway.personalBinding).not.toHaveBeenCalled()
+      } finally {
+        fixture.requestUserInput.mockReset()
+        lease.release()
+        release()
+      }
+    }
+  )
+
   it("exposes the existing question tool only with a negotiated, live Bot route", async () => {
     const source = {
       transport: "im" as const,
@@ -2147,6 +2315,46 @@ describe("Bot Runtime integration", () => {
       expect(fixture.start).not.toHaveBeenCalled()
     }
   )
+  it.each(["independent", "connect_current", "return"] as const)(
+    "reads the authorised input from the group delegation's actual sender directory (%s)", async mode => {
+      const { mkdtemp, mkdir, readFile, writeFile, rm } = await import("node:fs/promises")
+      const { tmpdir } = await import("node:os")
+      const { join } = await import("node:path")
+      const root = await mkdtemp(join(tmpdir(), "bot-group-peer-file-"))
+      const group = "original-group"
+      const scope = { threadId: "original", projectId: null, groupScopeId: group, nativeConversationId: "native-group", revision: 1 }
+      const current: BotTask = {
+        ...task, threadId: "app-peer-root-a", message: "请读取此次交办的 report.md",
+        threadContext: { ...scope, threadId: "app-peer-root-a", mode: "independent" },
+        origin: { kind: "bot", fromBotId: "b", rootTaskId: "root", sourceTaskId: "root", depth: 1,
+          expectsReply: mode !== "return", appGroupBindingId: group }
+      }
+      try {
+        for (const [id, value] of [["b", "原 Bot 的目录"], [`mock-${group}`, "本群目录"], ["a", "协作者的个人目录"]]) {
+          await mkdir(join(root, id))
+          await writeFile(join(root, id, "report.md"), value)
+        }
+        fixture.directory.mockImplementation((_root, _kind, id) => join(root, id))
+        fixture.thread.mockReturnValue(undefined)
+        fixture.getBot.mockImplementation(id => ({ ...bot, id, threadId: "original",
+          threadContext: { ...scope, mode: mode === "independent" ? "independent" : "connect_current" } }))
+        await port().acquire(bot, current)!.execute(new AbortController().signal, vi.fn())
+        const config = fixture.start.mock.calls[0][2] as AgentRunExecutionContext
+        const base = config.extraSystemPrompt!.match(/Host-confirmed sender workspace \(path base only, not permission to scan or use other files\): ("[^"\n]+")/)
+        expect(base).not.toBeNull()
+        expect(await readFile(join(JSON.parse(base![1]), "report.md"), "utf8"))
+          .toBe(mode === "connect_current" ? "原 Bot 的目录" : "本群目录")
+        expect(fixture.create.mock.calls[0][1]).toMatchObject({
+          botId: bot.id, workspacePath: join(root, `mock-${group}`), botMockBindingId: group
+        })
+        expect(config.remotePolicy).toMatchObject({ sharedTaskContext: true, disableMemoryInjection: true })
+        expect(config.additionalTools).toContain("collaboration")
+        expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: group })
+        expect(fixture.browserTools.mock.calls[0][4]).toBe(`im-${group}--a--a--${current.threadId}`)
+      } finally { await rm(root, { recursive: true, force: true }) }
+    }
+  )
+
   it("retains an archived sender's existing path base", async () => {
     fixture.getBot.mockImplementation((id) => ({ ...bot, id, archived: true }))
     await port()
@@ -3417,7 +3625,8 @@ describe("Bot Runtime integration", () => {
       ).toBe("/chosen/project")
       expect(fixture.create).toHaveBeenCalledWith(
         "work-thread",
-        expect.objectContaining({ workspacePath: "/chosen/project" })
+        expect.objectContaining({ workspacePath: "/chosen/project" }),
+        { inheritWorkspaceProject: true }
       )
       expect(fixture.threadsChanged).toHaveBeenCalledTimes(1)
       const original = {
@@ -4405,7 +4614,8 @@ describe("Bot Runtime integration", () => {
     prepareBotThread({ ...bot, modelRef: null })
     expect(fixture.create).toHaveBeenCalledWith(
       bot.threadId,
-      expect.objectContaining({ model: "custom:available-default" })
+      expect.objectContaining({ model: "custom:available-default" }),
+      { inheritWorkspaceProject: false }
     )
     fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata()) })
     await port()
@@ -5180,6 +5390,36 @@ describe("Bot Runtime integration", () => {
     lease.release()
     expect(fixture.release).toHaveBeenCalledWith("t", "bot", "task")
   })
+  it("defers passive state to the input checkpoint but always includes explicitly quoted work", async () => {
+    const row = {
+      workId: "w", title: "采购进度", version: 1,
+      execution: {
+        observedAt: 1, phase: "running", label: "正在执行", businessState: "active",
+        runActive: true, waitingFor: [], pendingPeers: 0, lastExecution: null,
+        background: { commands: false, workflow: false, workers: false, pendingResults: false }
+      }
+    } satisfies ReturnType<LocalBotHost["workStatusContext"]>["items"][number]
+    fixture.workStatusContext.mockReturnValueOnce({ items: [row], hasMore: false })
+      .mockReturnValueOnce({ referencedWorkId: "w", items: [row], hasMore: false })
+    const workReference = {
+      botId: task.botId, parentThreadId: task.threadId, threadId: "worker", workId: row.workId, title: row.title
+    }
+    for (const origin of [task.origin, { kind: "user", workReference } as const]) {
+      const lease = port().acquire(bot, { ...task, origin })!
+      await lease.execute(new AbortController().signal, vi.fn())
+      lease.release()
+    }
+    const [plain, quoted] = fixture.start.mock.calls.map(call => call[2])
+    expect(plain.extraSystemPrompt).toEqual(quoted.extraSystemPrompt)
+    expect(plain.extraSystemPrompt).not.toContain(row.title)
+    expect(plain.botTurnContext?.text).not.toContain(row.title)
+    expect(plain.botTurnContext?.passiveWork).toMatchObject({
+      scope: JSON.stringify([task.botId, task.threadId, "desktop"]), snapshot: { items: [row] }
+    })
+    expect(quoted.botTurnContext?.text).toContain('"referencedWorkId":"w"')
+    expect(quoted.botTurnContext?.passiveWork).toBeNull()
+    expect(fixture.workStatusContext).toHaveBeenCalledTimes(2)
+  })
   it("passes named matches in the current Bot turn only after input admission", async () => {
     const { formatBotMessageReply } = await import("../../shared/bots/message-reply")
     const reply = { id: "earlier-result", ordinal: 1, role: "assistant" as const, text: "旧的采购任务" }
@@ -5888,6 +6128,12 @@ describe("Bot Runtime integration", () => {
     fixture.check.mockClear()
     await port().recover!(["workflow"], abort.signal, new Set(["workflow"]))
     expect(fixture.check).not.toHaveBeenCalled()
+  })
+  it("checks an unregistered historical workflow while skipping conversations without any workflow storage", async () => {
+    fixture.thread.mockImplementation(() => ({ metadata: JSON.stringify(metadata()) }))
+    fixture.startupWorkflow.mockImplementation(async (_workspace, id) => id === "legacy")
+    await port().recover!(["empty", "legacy"], new AbortController().signal, new Set())
+    expect(fixture.check.mock.calls).toEqual([["legacy"]])
   })
   it("reports a provider failure even when the original runtime resolves its completion promise", async () => {
     fixture.start.mockImplementation(async (_request, _delivery, context) => {
@@ -8445,6 +8691,7 @@ it("queries existing Team runtime states synchronously for archive without chang
 })
 
 it("recovery discovers later threads without waiting for a queued notification summary", async () => {
+  fixture.startupWorkflow.mockResolvedValue(true)
   fixture.check.mockImplementationOnce(() => new Promise(() => {}))
   await port().recover!(["first", "second"], new AbortController().signal, new Set())
   expect(fixture.refreshWorkflows).not.toHaveBeenCalled()

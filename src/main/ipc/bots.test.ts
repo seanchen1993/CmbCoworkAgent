@@ -221,7 +221,7 @@ it("validates a selected skill workspace without creating work, only from the de
       goal: "Check the sample", explicitSkill: { name: "review", path: "/skills/review/SKILL.md" },
       workspace: target }
     const original = await call("bots:work:create", "local", input) as Awaited<ReturnType<LocalBotHost["createWork"]>>
-    expect(validateSkillSelection).toHaveBeenCalledExactlyOnceWith(input.explicitSkill)
+    expect(validateSkillSelection).toHaveBeenCalledExactlyOnceWith(input.explicitSkill, expect.objectContaining({ id: bot.id }))
     validateSkillSelection.mockRejectedValue(new Error("原技能已不可用"))
     await expect(call("bots:work:create", "local", input)).resolves.toEqual(original)
     expect(validateSkillSelection).toHaveBeenCalledTimes(1)
@@ -386,7 +386,10 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.answerWorkQuestion).not.toHaveBeenCalled()
     call("bots:work:pending-questions", "local", "bot")
     call("bots:work:answer-question", "local", "bot", "task", response)
-    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot", undefined)
+    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot", undefined, undefined)
+    expect(() => call("bots:work:pending-questions", "local", "bot", "group", "../other")).toThrow("标识")
+    call("bots:work:pending-questions", "local", "bot", "group", "work")
+    expect(fixture.pendingWorkQuestions).toHaveBeenLastCalledWith("bot", "group", "work")
     expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response, undefined)
     call("bots:work:answer-question", "local", "bot", "task", response, "group")
     expect(fixture.answerWorkQuestion).toHaveBeenLastCalledWith("bot", "task", response, "group")
@@ -762,6 +765,11 @@ describe("Bot IPC boundaries", () => {
         expect(() => call("bots:im:conversation-send", "remote", bot.id, localId, "post", "hello")).toThrow("本机")
         expect(() => call("bots:im:conversation-send", "local", other.id, localId, "post", "hello")).toThrow("不存在")
         expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad:id", "hello")).toThrow("标识")
+        expect(() => call("bots:im:message-reply", "remote", bot.id, localId, "msg")).toThrow("本机")
+        expect(() => call("bots:im:message-reply", "local", bot.id, localId, "")).toThrow("消息标识")
+        expect(() => call("bots:im:message-reply", "local", other.id, localId, "msg")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad-quote", "hello",
+          "group", undefined, undefined, { bindingId: localId, reply: { id: "x" } })).toThrow("引用的消息")
         expect(() => call("bots:im:conversation-stop", "remote", bot.id, localId)).toThrow("本机")
         expect(() => call("bots:im:conversation-stop", "local", other.id, localId)).toThrow(
           "不存在"
@@ -1479,6 +1487,8 @@ it.each([false, true])("accepts real IM browser scopes through every IPC (tool-c
     for (const scope of scopes) {
       invoke("bots:browser:preview", "local", scope, "page")
       expect(fixture.preview).toHaveBeenLastCalledWith(scope, "page")
+      invoke("bots:browser:preview", "local", scope, undefined, "list")
+      expect(fixture.preview).toHaveBeenLastCalledWith(scope, undefined, "list")
       invoke("bots:browser:takeover", "local", scope, "page")
       expect(fixture.takeOver).toHaveBeenLastCalledWith(scope, "page")
       invoke("bots:browser:give-back", "local", scope, 2)
@@ -1497,6 +1507,7 @@ it.each([false, true])("accepts real IM browser scopes through every IPC (tool-c
       `${scopes[0]}--${owner.id}--im-peer-root-${owner.id}--extra`
     ]) expect(() => invoke("bots:browser:preview", "local", invalid)).toThrow()
     expect(() => invoke("bots:browser:preview", "local", scopes[0], "p".repeat(129))).toThrow()
+    expect(() => invoke("bots:browser:preview", "local", scopes[0], "page", "list")).toThrow()
     expect(fixture.preview).toHaveBeenCalledTimes(calls)
   } finally { await host.stop(); db.close() }
 })

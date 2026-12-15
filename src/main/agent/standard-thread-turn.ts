@@ -1,3 +1,6 @@
+import { templateSkills, templateSkillFilter } from "../bots/template-scope"
+import type { TraceConversation } from "./trace/types"
+import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
 import { isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 import { eligibleChatImageModels } from "../models/image-candidates"
@@ -190,6 +193,14 @@ async function resolveHarnessCurrentStageForContext(
     harnessNodeName: currentStage.nodeName,
     ...(currentStage.nodeStatus ? { harnessNodeStatus: currentStage.nodeStatus } : {})
   }
+}
+
+export function traceConversationForThread(metadata: unknown): TraceConversation | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined
+  const route = getProjectThreadSearchRoute(metadata)
+  if (route && route.kind !== "ordinary") return { mode: "project", projectId: route.projectId }
+  if ("harnessProjectSession" in metadata || "harnessFeature" in metadata) return undefined
+  return { mode: "chat" }
 }
 
 export async function resolveHarnessFeatureBindingContext(
@@ -394,12 +405,12 @@ async function buildSkillLifecycleRegistryForHooks(
   allowedSkillNames?: readonly string[]
 ): Promise<SkillLifecycleRegistry | null> {
   if (allowedSkillNames?.length === 0) return null
-  const rootSources = await getEnabledSkillsSources()
+  const rootSources = [...await getEnabledSkillsSources(), ...templateSkills()]
   const pluginSources = getEnabledPluginSkillSourceMetadata().filter(
     (source) => !visibilityScope || isSkillVisibleForProjectMode(source, visibilityScope)
   )
   const sources = [...rootSources, ...pluginSources]
-  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames) : null
+  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames, templateSkillFilter()) : null
 }
 
 export async function validateExplicitSkillReference(

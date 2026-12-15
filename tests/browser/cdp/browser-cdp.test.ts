@@ -14,6 +14,7 @@ import {
   syncPlaywrightMcpConnectorForBrowserCdpConfig
 } from "../../../src/main/browser/cdp/browser-playwright-mcp-connector"
 import {
+  workbenchCdpUrl,
   BROWSER_CDP_PORT_MAX,
   BROWSER_CDP_PORT_MIN,
   configureBrowserCdpEndpoint,
@@ -23,7 +24,7 @@ import {
 function bundledMcpArgs(port: number | null): string[] {
   return [
     resolveBundledPlaywrightMcpCliPath(),
-    ...(port === null ? [] : [`--cdp-endpoint=http://127.0.0.1:${port}`])
+    ...(port === null ? [] : [`--cdp-endpoint=${workbenchCdpUrl(port)}`])
   ]
 }
 
@@ -45,8 +46,8 @@ describe("browser CDP configuration", () => {
 
     expect(port).toBeGreaterThanOrEqual(BROWSER_CDP_PORT_MIN)
     expect(port).toBeLessThanOrEqual(BROWSER_CDP_PORT_MAX)
-    expect(appendSwitch).toHaveBeenCalledOnce()
-    expect(appendSwitch).toHaveBeenCalledWith("remote-debugging-port", String(port))
+    expect(appendSwitch).not.toHaveBeenCalled()
+    expect(new URL(workbenchCdpUrl(port!)).pathname.length).toBeGreaterThan(32)
   })
 
   it("stays disabled when the persisted config turns CDP off", () => {
@@ -164,7 +165,7 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
       name: "In-app-browser",
       kind: "stdio",
       command: process.execPath,
-      args: bundledMcpArgs(55001),
+      args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:55001"],
       env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: false,
       lazyLoad: false
@@ -297,7 +298,7 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
       name: "In-app-browser",
       kind: "stdio",
       command: process.execPath,
-      args: bundledMcpArgs(runtimePort),
+      args: [resolveBundledPlaywrightMcpCliPath(), `--cdp-endpoint=http://127.0.0.1:${runtimePort}`],
       env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: false,
       lazyLoad: false

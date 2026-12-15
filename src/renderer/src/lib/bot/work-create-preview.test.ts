@@ -50,7 +50,7 @@ function workspaceFixture() {
   const view = { detailTab: "details", detailOpen: true }
   const workspace = (name: string, dependencies: Record<string, unknown> = {}) =>
     handler("BotsWorkspace.tsx", "BotWorkspaceForHost", name, {
-      canPreviewWork: true, activeWorkId: null, currentBotId: "bot", currentImId: null, selectedIm: null, client: { hostId: "local" }, detailOpen: false,
+      canPreviewWork: true, activeWorkId: null, currentBotId: "bot", currentImId: null, selectedIm: null, groupScopeId: undefined, client: { hostId: "local" }, detailOpen: false,
       useAppStore: { getState: () => appState }, useCallback: (fn: unknown) => fn,
       workPreviewReturn, workPreviewNavigation, approvalNavigation, setWorkPreview,
       view, updateView: (patch: Partial<typeof view>) => Object.assign(view, patch),
@@ -196,6 +196,17 @@ async function skillFixture(target: NonNullable<QueuedMessage["botSkillTarget"]>
 }
 
 describe("task creation and skill assignment keep the main Bot chat", () => {
+  it("opens an adopted desktop task from the connected Bot preview in the current group", async () => {
+    const { workspace } = workspaceFixture()
+    const selectWork = vi.fn()
+    const open = workspace("openPreviewConversation", {
+      preview: { workId: "existing" }, previewWork: { id: "existing" },
+      groupScopeId: "group-A", selectedIm: null, selectWork
+    })
+    await open()
+    expect(selectWork).toHaveBeenCalledExactlyOnceWith("existing")
+  })
+
   it.each([
     { mainView: "bots", showCustomizeView: false, previews: true },
     { mainView: "bots", showCustomizeView: true, previews: false },
@@ -208,12 +219,32 @@ describe("task creation and skill assignment keep the main Bot chat", () => {
 
     if (arrival.previews) {
       expect(setWorkPreview).toHaveBeenCalledExactlyOnceWith({
-        hostId: "local", botId: "bot", audience: "desktop", fromWorkId: null, workId: "created", title: "新任务"
+        hostId: "local", botId: "bot", audience: "desktop", fromWorkId: null, workId: "created", title: "新任务",
+        showProgress: false
       })
     } else {
       expect(setWorkPreview).not.toHaveBeenCalled()
     }
     expect(scope.setEditing).toHaveBeenCalledWith(false)
+  })
+
+  it("does not steal focus back from a composer activated while a preview is closing", () => {
+    const { workspace } = workspaceFixture()
+    const restore = vi.fn()
+    const doc: { activeElement: object | null; body: object } = { activeElement: null, body: {} }
+    const nextFrame = vi.fn<(callback: () => void) => void>()
+    const close = workspace("closeWorkPreview", {
+      document: doc, restoreBotWorkPreviewPosition: restore, detailTriggerRef: { current: null },
+      dismissWorkPreview: workspace("dismissWorkPreview"), requestAnimationFrame: nextFrame
+    })
+    close()
+    doc.activeElement = { tagName: "TEXTAREA" }
+    nextFrame.mock.calls[0][0]()
+    expect(restore).not.toHaveBeenCalled()
+    close()
+    doc.activeElement = doc.body
+    nextFrame.mock.calls[1][0]()
+    expect(restore).toHaveBeenCalledOnce()
   })
 
   it("settles a late creation without replacing another task preview", async () => {

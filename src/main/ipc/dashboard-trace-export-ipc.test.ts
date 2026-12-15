@@ -2,13 +2,29 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runInNewContext } from "node:vm"
-import { createSourceFile, isFunctionDeclaration, ScriptTarget, transpileModule } from "typescript"
+import {
+  createSourceFile,
+  isCallExpression,
+  isExpressionStatement,
+  isFunctionDeclaration,
+  isStringLiteral,
+  ScriptTarget,
+  transpileModule
+} from "typescript"
 import AdmZip from "adm-zip"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { loadTraceExportDetails } from "./dashboard-trace-export"
-import { buildThreadTraceScopeFilters } from "./dashboard-trace-thread-list"
+import {
+  buildThreadTraceScopeFilters,
+  threadListPreviewSourceIncludes
+} from "./dashboard-trace-thread-list"
+import {
+  assertDashboardTraceSearchComplete,
+  readDashboardTraceBatch
+} from "./dashboard-trace-pages"
 import { redactTraceDetailForDisplay } from "../agent/trace/display-redaction"
 import { isDashboardEsResponseTooLarge } from "../services/dashboard-es-client"
+import { BOT_TRACE_FIELDS } from "../../shared/bots/telemetry"
 
 // Exercise the actual IPC handlers and Markdown/JSON formatters, with only ES,
 // authentication and native dialogs replaced. Electron must not boot in Vitest.
@@ -38,6 +54,9 @@ const names = [
   "normalizeTraceExportPayload",
   "normalizeUserTraceExportPayload",
   "fetchTraceExportDetails",
+  "fetchThreadTraces",
+  "scopedThreadFilters",
+  "dashboardTraceSummarySourceIncludes",
   "dashboardTraceSourceIncludes",
   "appendOptionalFilter"
 ]
@@ -49,11 +68,19 @@ const register = source.statements.find(
   (node) => isFunctionDeclaration(node) && node.name?.text === "registerDashboardHandlers"
 )!
 const registrations = isFunctionDeclaration(register)
-  ? register.body!.statements.filter((node) =>
-      /^_ipcMain\.handle\("dashboard:export(?:Skill|User)Traces",/.test(node.getText(source))
-    )
+  ? register.body!.statements.filter((node) => {
+      if (!isExpressionStatement(node) || !isCallExpression(node.expression)) return false
+      const call = node.expression
+      const channel = call.arguments[1]
+      return (
+        call.expression.getText(source) === "registerScopedDashboardHandler" &&
+        channel &&
+        isStringLiteral(channel) &&
+        /^dashboard:(export(?:Skill|User)Traces|threadTraces)$/.test(channel.text)
+      )
+    })
   : []
-expect(registrations).toHaveLength(2)
+expect(registrations).toHaveLength(3)
 const compiled = transpileModule(
   [...functions, ...registrations]
     .map((node) => node.getText(source))
@@ -64,8 +91,9 @@ const compiled = transpileModule(
 const directories: string[] = []
 type ExportHandler = (
   event: unknown,
-  payload: unknown
-) => Promise<{ success: boolean; canceled?: boolean; error?: string }>
+  payload: unknown,
+  ...args: unknown[]
+) => Promise<{ success: boolean; canceled?: boolean; error?: string; data?: unknown[] }>
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
@@ -77,6 +105,16 @@ function fixture() {
   const registrations = new Map<string, ExportHandler>()
   const details = Array.from({ length: 3 }, (_, index) => ({
     traceId: `trace-${index}`,
+    ...(index === 0 &&
+      ({
+        botId: "test-bot",
+        botTaskId: "dispatch-2",
+        botWorkId: "work-1",
+        botParentTaskId: "dispatch-1",
+        botChannel: "zhaohu_group",
+        botRunKind: "work",
+        botControlMode: "automatic"
+      } as const)),
     threadId: index === 1 ? "worker-thread" : "root-thread",
     rootThreadId: "root-thread",
     traceKind: index === 1 ? "subagent" : "root",
@@ -114,12 +152,17 @@ function fixture() {
       bool: { filter: Array<{ bool?: { should: Array<{ terms: Record<string, string[]> }> } }> }
     }
     const selection = query.bool.filter.at(-1)!.bool!.should
-    const chosen = details.filter((trace) =>
-      selection.some(({ terms }) =>
-        Object.entries(terms).some(([field, ids]) =>
-          ids.includes(String((trace as Record<string, unknown>)[field]))
+    const botOnly = query.bool.filter.some(
+      (clause) => "exists" in clause && (clause.exists as { field?: string }).field === "botId"
+    )
+    const chosen = details.filter(
+      (trace) =>
+        (!botOnly || trace.botId) &&
+        selection.some(({ terms }) =>
+          Object.entries(terms).some(([field, ids]) =>
+            ids.includes(String((trace as Record<string, unknown>)[field]))
+          )
         )
-      )
     )
     return {
       hits: {
@@ -134,15 +177,19 @@ function fixture() {
   const platformAccess = vi.fn(() => ({ upperOrgLv1: "平台本室" }))
   const projectAccess = vi.fn(() => ({ upperOrgLv1: "项目本室" }))
   const context = {
-    _ipcMain: {
-      handle: (channel: string, handler: ExportHandler) => registrations.set(channel, handler)
-    },
+    _ipcMain: {},
+    registerScopedDashboardHandler: (_ipc: unknown, channel: string, handler: ExportHandler) =>
+      registrations.set(channel, handler),
+    BOT_TRACE_FIELDS,
     AdmZip,
     Buffer,
     console: { error: vi.fn(), warn: vi.fn() },
     Error,
     loadTraceExportDetails,
     buildThreadTraceScopeFilters,
+    assertDashboardTraceSearchComplete,
+    readDashboardTraceBatch,
+    threadListPreviewSourceIncludes,
     redactTraceDetailForDisplay,
     isDashboardEsResponseTooLarge,
     esQuery,
@@ -190,8 +237,97 @@ function fixture() {
   }
   const invoke = (kind: "Skill" | "User", value: unknown = payload) =>
     registrations.get(`dashboard:export${kind}Traces`)!({ sender: {} }, value)
-  return { path, payload, details, invoke, esQuery, save, platformAccess, projectAccess, context }
+  const thread = (scope: unknown, page?: unknown) =>
+    registrations.get("dashboard:threadTraces")!({}, "root-thread", scope, page)
+  return {
+    path,
+    payload,
+    details,
+    invoke,
+    thread,
+    esQuery,
+    save,
+    platformAccess,
+    projectAccess,
+    context
+  }
 }
+
+describe("scoped Bot conversation reads", () => {
+  const scope = {
+    scope: "project",
+    triggerScope: "bot",
+    projectId: "proj",
+    sapId: "owner",
+    range: { from: "a", to: "b" }
+  }
+
+  it("reads a single transcript without starting the full thread and skills queries", async () => {
+    const { thread, esQuery, details } = fixture()
+    esQuery.mockResolvedValue({
+      hits: { hits: [{ _source: { detail: details[0] }, sort: ["now", "trace-0"] }] }
+    })
+    expect(await thread({ ...scope, traceId: "trace-0" })).toMatchObject({
+      success: true,
+      data: [{ traceId: "trace-0" }]
+    })
+    expect(esQuery).toHaveBeenCalledTimes(1)
+    expect(esQuery.mock.calls[0][1]).toMatchObject({
+      size: 1,
+      _source: { includes: expect.arrayContaining(["_raw"]) },
+      query: {
+        bool: {
+          filter: expect.arrayContaining([
+            { term: { traceId: "trace-0" } },
+            { term: { harnessProjectId: "proj" } },
+            { exists: { field: "botId" } },
+            { term: { sapId: "owner" } },
+            { term: { upperOrgLv1: "项目本室" } },
+            { range: { startedAt: { gte: "a", lte: "b" } } }
+          ])
+        }
+      }
+    })
+  })
+
+  it("pages older summaries in reverse order and full conversation pages in chronological order", async () => {
+    const { thread, esQuery, projectAccess } = fixture()
+    esQuery.mockResolvedValue({ hits: { hits: [] } })
+    for (const summary of [true, false]) {
+      const after = [132, "trace-32"]
+      expect(await thread(scope, { after, ...(summary && { content: "summary" }) })).toMatchObject({
+        success: true,
+        data: []
+      })
+      const q = esQuery.mock.lastCall![1]
+      expect(q).toMatchObject({
+        search_after: after,
+        size: summary ? 21 : 9,
+        sort: [
+          { startedAt: { order: summary ? "desc" : "asc" } },
+          { traceId: { order: summary ? "desc" : "asc" } }
+        ]
+      })
+      expect((q._source as { includes: string[] }).includes.includes("_raw")).toBe(!summary)
+      expect(q.query).toMatchObject({
+        bool: {
+          filter: expect.arrayContaining([
+            { term: { sapId: "owner" } },
+            { term: { upperOrgLv1: "项目本室" } },
+            { term: { harnessProjectId: "proj" } },
+            { exists: { field: "botId" } }
+          ])
+        }
+      })
+      if (summary) expect(JSON.stringify(q.query)).toContain('"rootThreadId":"root-thread"')
+    }
+    projectAccess.mockImplementation(() => {
+      throw new Error("无权查看")
+    })
+    expect(await thread(scope, {})).toMatchObject({ success: false, error: "无权查看" })
+    expect(esQuery).toHaveBeenCalledTimes(2)
+  })
+})
 
 describe("real dashboard ZIP export", () => {
   it.each(["Skill", "User"] as const)(
@@ -229,6 +365,28 @@ describe("real dashboard ZIP export", () => {
     expect(query).toContain("2026-10-01")
     expect(query).toContain("triggerSource")
   })
+
+  it.each(["Skill", "User"] as const)(
+    "exports only Bot turns within the %s list scope",
+    async (kind) => {
+      const { invoke, payload, path, esQuery } = fixture()
+      expect(await invoke(kind, { ...payload, triggerScope: "bot" })).toMatchObject({
+        success: true
+      })
+      const query = JSON.stringify(esQuery.mock.calls[0][1].query)
+      expect(query).toContain('"field":"botId"')
+      expect(query).toContain("平台本室")
+      expect(query).toContain(payload.range.from)
+      expect(query).toContain(kind === "User" ? '"sapId":"user"' : "skill")
+      const zip = new AdmZip(path)
+      const base = kind === "Skill" ? "traces" : "threads"
+      const data = JSON.parse(zip.readAsText(`${base}.json`))
+      const traces = kind === "Skill" ? data.traces : data.threads[0].traces
+      expect(traces).toHaveLength(1)
+      expect(traces[0]).toMatchObject({ botId: "test-bot", botParentTaskId: "dispatch-1" })
+      expect(zip.readAsText(`${base}.md`)).toContain("dispatch-1")
+    }
+  )
 
   it.each(["Skill", "User"] as const)(
     "keeps %s trace-mode export limited to the selected trace",

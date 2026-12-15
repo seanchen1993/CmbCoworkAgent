@@ -4,6 +4,24 @@ import type { BotConversationTransitionRequest } from "../shared/bots/conversati
 
 /** Narrow named operations only; no generic IPC invocation is exposed to renderer code. */
 export const localBotsApi: BotClient = {
+  templates: {
+    choices: (id) => ipcRenderer.invoke("bots:templates:choices", LOCAL_BOT_HOST_ID, id),
+    catalog: (id) => ipcRenderer.invoke("bots:templates:catalog", LOCAL_BOT_HOST_ID, id),
+    chooseAssets: () => ipcRenderer.invoke("bots:templates:chooseAssets", LOCAL_BOT_HOST_ID),
+    reviewExport: (input) => ipcRenderer.invoke("bots:templates:reviewExport", LOCAL_BOT_HOST_ID, input),
+    exportZip: (input) => ipcRenderer.invoke("bots:templates:exportZip", LOCAL_BOT_HOST_ID, input),
+    chooseZip: () => ipcRenderer.invoke("bots:templates:chooseZip", LOCAL_BOT_HOST_ID),
+    configure: (id, selections) => ipcRenderer.invoke("bots:templates:configure", LOCAL_BOT_HOST_ID, id, selections),
+    refreshPreview: (id) => ipcRenderer.invoke("bots:templates:refreshPreview", LOCAL_BOT_HOST_ID, id),
+    releasePreview: (id) => ipcRenderer.invoke("bots:templates:releasePreview", LOCAL_BOT_HOST_ID, id),
+    pending: () => ipcRenderer.invoke("bots:templates:pending", LOCAL_BOT_HOST_ID),
+    discard: (id) => ipcRenderer.invoke("bots:templates:discard", LOCAL_BOT_HOST_ID, id),
+    install: (id, connections, changes) => ipcRenderer.invoke("bots:templates:install", LOCAL_BOT_HOST_ID, id, connections, changes),
+    list: () => ipcRenderer.invoke("bots:templates:list", LOCAL_BOT_HOST_ID),
+    download: (item) => ipcRenderer.invoke("bots:templates:download", LOCAL_BOT_HOST_ID, item),
+    publish: (input, update) => ipcRenderer.invoke("bots:templates:publish", LOCAL_BOT_HOST_ID, input, update),
+    remove: (item) => ipcRenderer.invoke("bots:templates:remove", LOCAL_BOT_HOST_ID, item),
+  },
   features: {
     targets: (feature) => ipcRenderer.invoke("bots:feature:targets", LOCAL_BOT_HOST_ID, feature),
     projectPage: (botId, group, input) =>
@@ -73,11 +91,29 @@ export const localBotsApi: BotClient = {
   },
   im: {
     fileStatuses: (botId, threadId, callId) => ipcRenderer.invoke("bots:im:file-statuses", LOCAL_BOT_HOST_ID, botId, threadId, callId),
-    retryFile: (botId, id) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id),
+    retryFile: (botId, id, bindingId) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id, bindingId),
+    retryGroupText: (botId, bindingId, id) => ipcRenderer.invoke("bots:im:group-text-retry", LOCAL_BOT_HOST_ID, botId, bindingId, id),
+    exportDeliveredFile: (botId, bindingId, receiptId, snapshot) =>
+      ipcRenderer.invoke("bots:files:export-im-delivery", LOCAL_BOT_HOST_ID, botId, bindingId, receiptId, snapshot),
     exportFile: (botId, id, fileId, workId, suggestedName) =>
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
-    sendConversation: (botId, id, requestId, text) =>
-      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text),
+    attachFiles: (botId, id, count, chars) =>
+      ipcRenderer.invoke("bots:im:attach-files", LOCAL_BOT_HOST_ID, botId, id, count, chars),
+    messageReply: (botId, id, messageId) =>
+      ipcRenderer.invoke("bots:im:message-reply", LOCAL_BOT_HOST_ID, botId, id, messageId),
+    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference, quote) =>
+      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds,
+        ...(quote ? [reference, quote] : reference ? [reference] : [])),
+    setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
+    dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
+    questionGroupShare: (taskId, requestId, send) =>
+      ipcRenderer.invoke("bots:im:question-group-share", LOCAL_BOT_HOST_ID, taskId, requestId, send),
+    stageDetails: (botId, source) => ipcRenderer.invoke("bots:im:stage-details", LOCAL_BOT_HOST_ID, botId, source),
+    shareStage: (botId, source, bindingId, version, fingerprint) =>
+      ipcRenderer.invoke("bots:im:share-stage", LOCAL_BOT_HOST_ID, botId, source, bindingId, version, fingerprint),
+    shareDetails: (botId, workId, messageId) => ipcRenderer.invoke("bots:im:share-details", LOCAL_BOT_HOST_ID, botId, workId, messageId),
+    shareWorkResult: (botId, workId, messageId, bindingId, indexes, expectedVersion) =>
+      ipcRenderer.invoke("bots:im:share-result", LOCAL_BOT_HOST_ID, botId, workId, messageId, bindingId, indexes, expectedVersion),
     stopConversation: (botId, id) => ipcRenderer.invoke("bots:im:conversation-stop", LOCAL_BOT_HOST_ID, botId, id),
     conversationWorks: (botId, id, cursor, query) =>
       ipcRenderer.invoke("bots:im:conversation-works", LOCAL_BOT_HOST_ID, botId, id, cursor, query),
@@ -99,8 +135,10 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:revoke", LOCAL_BOT_HOST_ID, botId, bindingId, version, conversationId)
   },
   works: {
+    activityPage: (botId, groupId, cursor) =>
+      ipcRenderer.invoke("bots:work:activity-page", LOCAL_BOT_HOST_ID, botId, groupId, cursor),
     recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
-    pendingQuestions: (botId, groupId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId),
+    pendingQuestions: (botId, groupId, workId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId, workId),
     answerQuestion: (botId, taskId, response, groupId) =>
       ipcRenderer.invoke("bots:work:answer-question", LOCAL_BOT_HOST_ID, botId, taskId, response, groupId),
     control: (input) => ipcRenderer.invoke("bots:work:control", LOCAL_BOT_HOST_ID, input),
@@ -180,8 +218,8 @@ export const localBotsApi: BotClient = {
       groupId,
       workId
     ),
-  browserPreview: (botId, pageId) =>
-    ipcRenderer.invoke("bots:browser:preview", LOCAL_BOT_HOST_ID, botId, pageId),
+  browserPreview: (botId, pageId, mode) =>
+    ipcRenderer.invoke("bots:browser:preview", LOCAL_BOT_HOST_ID, botId, pageId, mode),
   takeOverBrowser: (botId, pageId) =>
     ipcRenderer.invoke("bots:browser:takeover", LOCAL_BOT_HOST_ID, botId, pageId),
   giveBackBrowser: (botId, expectedGeneration, outcome) =>
@@ -231,8 +269,9 @@ export const localBotsApi: BotClient = {
   hasUnread: () => ipcRenderer.invoke("bots:has-unread", LOCAL_BOT_HOST_ID),
   exchange: (botId, taskId, groupId, workId, imConversationId) =>
     ipcRenderer.invoke("bots:exchange", LOCAL_BOT_HOST_ID, botId, taskId, groupId, workId, imConversationId),
-  messageOrigins: (botId, ids, groupId, workId) =>
-    ipcRenderer.invoke("bots:message-origins", LOCAL_BOT_HOST_ID, botId, ids, groupId, workId),
+  messageOrigins: (botId, ids, groupId, workId, imConversationId) =>
+    ipcRenderer.invoke("bots:message-origins", LOCAL_BOT_HOST_ID, botId, ids, groupId, workId,
+      ...(imConversationId ? [imConversationId] : [])),
   messageReply: (botId, messageId, workId) =>
     ipcRenderer.invoke("bots:message-reply", LOCAL_BOT_HOST_ID, botId, messageId, workId),
   messageReactions: (target, messageIds) =>

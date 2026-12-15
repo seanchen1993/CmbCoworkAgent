@@ -46,6 +46,8 @@ export function BotDeliveredFile({
     setSaving(true)
     try {
       if (source && client.exportDeliveredFile) await client.exportDeliveredFile(source)
+      else if (imConversationId && botId && delivery && attachmentPath && client.im?.exportDeliveredFile)
+        await client.im.exportDeliveredFile(botId, imConversationId, delivery.id, attachmentPath)
       else if (imConversationId && botId) {
         if (!client.im?.exportFile) throw new Error("当前主机不支持 IM 文件导出")
         await client.im.exportFile(botId, imConversationId, openedPath, workId, name)
@@ -139,7 +141,7 @@ export function BotDeliveredFile({
           onClick={async () => {
             setRetrying(true)
             try {
-              await client.im!.retryFile!(botId, delivery.id)
+              await client.im!.retryFile!(botId, delivery.id, imConversationId)
             } catch (error) {
               toast.error(botErrorMessage(error, "重试失败，请检查招乎连接"))
             } finally {

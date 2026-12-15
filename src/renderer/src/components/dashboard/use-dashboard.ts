@@ -1,3 +1,5 @@
+import { readConversationRounds, type ConversationRounds } from "../../../../shared/dashboard-conversation-rounds"
+import type { BotTraceAttribution } from "../../../../shared/bots/telemetry"
 import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import type {
   EfficiencyDevComputeResult,
@@ -27,7 +29,7 @@ import type { DashboardKnowledgeCommitRate } from "../../../../shared/dashboard-
 
 export type Granularity = "day" | "week" | "month" | "custom"
 export type DashboardTraceViewMode = "thread" | "trace"
-export type DashboardTraceTriggerScope = "active" | "all"
+export type DashboardTraceTriggerScope = import("../../../../shared/dashboard-thread-trace-scope").DashboardTraceTriggerScope
 
 export interface TimeRange {
   from: string
@@ -35,6 +37,7 @@ export interface TimeRange {
 }
 
 export interface OverviewData {
+  conversationRounds?: ConversationRounds
   toolUsageCoverage?: DashboardToolUsageCoverage
   totalCalls: number
   activeUsers: number
@@ -144,7 +147,7 @@ export interface DashboardTraceNode {
   metadata?: Record<string, unknown>
 }
 
-export interface DashboardTraceDetail {
+export interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   threadSkillUsage?: import("../../../../shared/dashboard-thread-skills").DashboardThreadSkill[]
   threadSkillUsageError?: string
   traceId: string
@@ -413,6 +416,7 @@ export interface DashboardUserListData {
 }
 
 export interface DashboardUserDetail {
+  threadCategories?: import("../../../../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -1554,6 +1558,7 @@ function parseOverview(raw: any, granularity: Granularity): OverviewData {
   const toolUsage = parseToolUsageAggs(aggs)
 
   return {
+    conversationRounds: readConversationRounds(aggs.conversation_rounds),
     totalCalls,
     activeUsers,
     avgDurationMs,

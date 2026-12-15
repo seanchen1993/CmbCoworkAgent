@@ -1,3 +1,6 @@
+import { WorkReferenceChip } from "./BotWorkReference"
+import { BotShareWorkResult } from "./BotShareWorkResult"
+import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CircleAlert, Loader2, X } from "lucide-react"
@@ -23,8 +26,8 @@ import {
   type BotTask
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import type { BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
-import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
+import { supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import { isBotSkill, type BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botTaskPreview } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
@@ -36,6 +39,7 @@ import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
 import { ImGroupComposer } from "./ImGroupComposer"
+import type { ImComposerTarget } from "./use-im-group-reply"
 import { BotContextBanner } from "./BotContextProject"
 
 export function BotConversation({
@@ -94,17 +98,31 @@ export function BotConversation({
           description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
     ]
   }, [groups, imGroups, bots, bot.hostId, bot.id])
-  const directGroup = !work && bot.threadContext?.mode === "connect_current"
-  const destination = directGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
-    group.contextMode === "connect_current" && group.state === "active") : undefined
+  const ordinaryGroup = !work && bot.threadContext?.mode === "connect_current"
+  const directGroup = ordinaryGroup
+  const destination = (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
+    group.contextMode === "connect_current" && group.state === "active") : undefined)
   const threadId = work?.threadId ?? bot.threadId
+  const imComposer: ImComposerTarget | undefined = directGroup && destination && !bot.archived && !bot.deleting
+    ? {
+        conversation: destination,
+        intent: ordinaryGroup ? destination.publicationMode === "sync_conversation" ? "sync" : "app" : "group"
+      }
+    : undefined
+  const sendMessage = useCallback<BotClient["send"]>(async input => {
+    const reference = input.workReference
+    if (reference && (work || directGroup || reference.parentThreadId !== threadId || reference.botId !== bot.id))
+      throw new Error("这条引用属于其他对话，请返回原对话。")
+    return client.send(input)
+  }, [client, threadId, bot.id, directGroup, work?.id])
   const source = work?.source
   const schedulesReadOnly = Boolean(bot.archived || bot.deleting || (
     source?.transport === "im" && !source.personal &&
     !imGroups.some(group => group.id === source.bindingId && group.botId === bot.id && group.state === "active")
   ))
+  const reactionsEnabled = (!work || supportsBotWorkReactions(work))
   const reactionIdsKey = useThreadStateSelector(threadId, (state) =>
-    JSON.stringify(
+    reactionsEnabled && JSON.stringify(
       state.messages
         .filter((message) => message.role === "user" || message.role === "assistant")
         .map((message) => message.id)
@@ -112,7 +130,7 @@ export function BotConversation({
   )
   // The host rejects unpersisted rows; task completion refreshes the same IDs.
   const reactionIds = useMemo(
-    () => JSON.parse(reactionIdsKey ?? "[]") as string[],
+    () => JSON.parse(reactionIdsKey || "[]") as string[],
     [reactionIdsKey]
   )
   const [ready, setReady] = useState(false)
@@ -153,6 +171,11 @@ export function BotConversation({
     return () => { mounted.current = false }
   }, [])
   const queue = useMemo(() => threadContext.getThreadActions(threadId), [threadContext, threadId])
+  const draftReference = useThreadStateSelector(threadId, state => state.draftBotWorkReference)
+  const workReference = !work && !directGroup ? draftReference ?? undefined : undefined
+  useEffect(() => {
+    if (workReference) setControlFocusRequest(previous => ({ id: (previous?.id ?? 0) + 1, target: "composer" }))
+  }, [workReference])
   const sender = useMemo(
     () =>
       new BotDraftSender(
@@ -162,11 +185,30 @@ export function BotConversation({
         setError,
         () => setSendingRevision((revision) => revision + 1),
         Date.now,
-        work ? { botId: bot.id, workId: work.id } : undefined
+        work ? { botId: bot.id, workId: work.id } : undefined,
+        undefined, sendMessage
       ),
-    [client, bot.id, queue, work?.id]
+    [client, bot.id, queue, work?.id, sendMessage]
   )
+  const [templateCatalog, setTemplateCatalog] = useState<BotSkillSelection[]>([])
+  useEffect(() => {
+    let live = true
+    setTemplateCatalog(old => old.length ? [] : old)
+    if (bot.templateSource && client.templates) {
+      void client.templates.catalog(bot.id).then(
+        list => { if (live) setTemplateCatalog(list) },
+        () => { /* The Host validates the selection again when sending. */ }
+      )
+    }
+    return () => { live = false }
+  }, [bot.id, bot.templateSource?.digest, client.templates])
   const validateSkill = useCallback(async (selection: BotSkillSelection): Promise<boolean> => {
+    if (!isBotSkill(selection)) throw new Error("浏览网页请直接告诉 Bot，它会交给独立任务处理。")
+    if (bot.templateSource && client.templates) {
+      const own = await client.templates.catalog(bot.id)
+      if (own.some(s => s.path === selection.path && s.name === selection.name))
+        return bot.allowedSkillNames == null || bot.allowedSkillNames.includes(selection.name)
+    }
     const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion).catch(() => {
       throw new Error("暂时无法核对原技能，草稿已保留，请重试。")
     })
@@ -177,7 +219,7 @@ export function BotConversation({
     if (!findEnabledSkillSelection(selection, skills, disabledSkillIds))
       throw new Error("原技能已不可用，草稿已保留。")
     return true
-  }, [])
+  }, [bot.id, bot.templateSource, bot.allowedSkillNames, client.templates])
   const dispatchSkill = useCallback(async (draft: QueuedMessage) => {
     const target = draft.botSkillTarget
     if (!target || target.kind === "main") return sender.send(draft, validateSkill)
@@ -350,7 +392,7 @@ export function BotConversation({
         const summary = receipt?.threadSummary
         // Older hosts do not include a summary. A changed incarnation also needs an authoritative refresh.
         const directory = useAppStore.getState()
-        if (client.hostId !== "local" || summary?.thread_id !== threadId || !directory.adoptThreadSummary(summary))
+        if (client.hostId !== "local" || !summary || summary.thread_id !== threadId || !directory.adoptThreadSummary(summary))
           await directory.loadThreads()
         if (!disposed && work?.conversation?.state === "bound" && client.hostId === "local") {
           await ensureBotWorkThreadSummary(threadId, () => !disposed)
@@ -444,13 +486,13 @@ export function BotConversation({
       const requestId = typeof visibleId === "string" ? visibleId : crypto.randomUUID()
       setError(null)
       try {
-        await client.send({ botId: bot.id, requestId, message })
+        await sendMessage({ botId: bot.id, requestId, message })
       } catch (cause) {
         setError(botErrorMessage(cause))
         throw cause
       }
     },
-    [bot.id, threadId, client, threadContext]
+    [bot.id, threadId, sendMessage, threadContext]
   )
   const cancelConversation = useCallback(async () => {
     sender.stopPreparing()
@@ -478,10 +520,19 @@ export function BotConversation({
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       independentWork: Boolean(work),
+      ...(!work ? { controlFocusRequest } : {}),
+      ...(workReference ? {
+        workReference,
+        composerHeader: <WorkReferenceChip reference={workReference} onClear={() => {
+          queue.setDraftBotWorkReference(null)
+          setControlFocusRequest(previous => ({ id: (previous?.id ?? 0) + 1, target: "composer" }))
+        }} />
+      } : {}),
+      templateSkills: templateCatalog,
       allowedSkillNames: bot.allowedSkillNames,
       ...(work?.source && work.source.transport !== "im"
-        ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
-        : {}),
+          ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
+          : {}),
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
       ...(work && !work.source ? {
         composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
@@ -539,7 +590,7 @@ export function BotConversation({
       ...((!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
-      placeholder: `给 ${bot.name} 发消息…`
+      placeholder: workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
     }),
     [
       submit,
@@ -549,6 +600,7 @@ export function BotConversation({
       work,
       bot.hostId,
       bot.allowedSkillNames,
+      templateCatalog,
       reconcileDrafts,
       work?.source,
       work?.conversation?.state,
@@ -557,6 +609,8 @@ export function BotConversation({
       sender,
       sendingRevision,
       workRevision,
+      workReference,
+      queue,
       controlFocusRequest,
       tasks,
       visualAdmissions,
@@ -586,7 +640,9 @@ export function BotConversation({
     )
   return (
     <>
-      {!work && <BotContextBanner bot={bot}/>}
+      {ordinaryGroup && destination && <BotGroupPublicationNotice key={destination.id} client={client} group={destination} />}
+      {!work && <BotContextBanner bot={bot} sync={destination?.publicationMode === "sync_conversation"} />}
+      {work?.resultPublicationId && <BotShareWorkResult key={work.resultPublicationId} client={client} work={work} groups={imGroups} />}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
         <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}
@@ -627,11 +683,13 @@ export function BotConversation({
         client={client}
         target={{ kind: "bot", botId: bot.id, ...(work ? { workId: work.id } : {}) }}
         messageIds={reactionIds}
-        enabled={!work?.source}
+        enabled={reactionsEnabled}
         readOnly={workReactionsReadOnly}
         refreshKey={`${running?.id ?? ""}:${running?.state ?? "idle"}:${workReactionsReadOnly}`}
       >
         <BotConversationTools
+          publicationGroups={imGroups}
+          publicationWorkId={work?.id}
           client={client}
           botId={bot.id}
           conversationThreadId={threadId}
@@ -641,6 +699,7 @@ export function BotConversation({
           onPreviewWork={onPreviewWork}
           scheduleAudience={work?.audienceKey}
           schedulesReadOnly={schedulesReadOnly}
+          imComposer={imComposer}
           onOpenBot={onOpenBot}
           onOpenGroup={onOpenGroup}
           groups={mentionGroups}
@@ -653,8 +712,9 @@ export function BotConversation({
             surface="bot"
             allowUserInputInReadOnly={directGroup}
             managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
-              composerHeader: destination && !bot.archived && !bot.deleting
-                ? <ImGroupComposer client={client} conversation={destination} />
+              composerHeader: imComposer
+                ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
+                    client={client} botName={bot.name} {...imComposer} />
                 : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
               {!work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
@@ -680,11 +740,10 @@ export function BotConversation({
               )}
             </>}
             readOnlyReason={
-              directGroup ? "当前消息会发到招乎群。" : bot.archived
-                ? "Bot 已归档，恢复后可以继续对话。"
-                : work?.state === "completed"
-                  ? "任务已完成。打开任务菜单，选择「继续处理」。"
-                  : null
+              directGroup ? "请使用上方输入框。"
+                : bot.archived ? "Bot 已归档，恢复后可以继续对话。"
+                : work?.state === "completed" ? "任务已完成。打开任务菜单，选择「继续处理」。"
+                : null
             }
           />
         </BotConversationTools>

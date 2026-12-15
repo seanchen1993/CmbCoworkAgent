@@ -29,7 +29,7 @@ import {configureAppCatalogLoaders,invalidateSkillCatalog} from "./src/renderer/
 const f=window.fixture={saved:null,creates:[],updates:[],fail:false,failCatalog:false,invalidate:invalidateSkillCatalog};
 const skill=name=>({name,id:name,path:"/synthetic/"+name+"/SKILL.md",description:name+" fixture"});
 configureAppCatalogLoaders({skills:async()=>{if(f.failCatalog)throw new Error("offline");return {
- localSkills:[skill("review"),skill("deploy"),skill("disabled")],pluginSkills:[{...skill("review"),id:"plugin/review",pluginId:"plugin"}],disabledSkillIds:["disabled"]
+ localSkills:[skill("review"),skill("deploy"),skill("disabled"),skill("devclaw-in-app-browser")],pluginSkills:[{...skill("review"),id:"plugin/review",pluginId:"plugin"}],disabledSkillIds:["disabled"]
 }},plugins:async()=>[]});
 const client={hostId:"local",
  create:async input=>{f.creates.push(input);return {...input,id:"a",hostId:"local",threadId:"t",archived:false,version:1,createdAt:1,updatedAt:1}},
@@ -37,7 +37,7 @@ const client={hostId:"local",
 };
 function App(){const [open,setOpen]=useState(true),[bot,setBot]=useState(null),[key,setKey]=useState(0);
  const edit=()=>{setBot(f.saved);setKey(v=>v+1);setOpen(true)};
- return <><button onClick={edit}>重新编辑</button><button onClick={()=>{f.saved.allowedSkillNames=["missing-template-skill"];edit()}}>载入模板选择</button>
+ return <><button onClick={edit}>重新编辑</button><button onClick={()=>{f.saved.allowedSkillNames=["missing-template-skill","devclaw-in-app-browser"];edit()}}>载入模板选择</button>
  {open&&<BotEditor key={key} client={client} bot={bot} onClose={()=>setOpen(false)} onSaved={saved=>{f.saved=saved;setOpen(false)}}/>}</>}
 createRoot(document.getElementById("root")).render(<App/>);
 `
@@ -87,6 +87,7 @@ createRoot(document.getElementById("root")).render(<App/>);
     assert.equal(await setting.inputValue(), "all")
     await setting.selectOption("selected")
     await page.getByRole("checkbox", { name: /^review/ }).check()
+    assert.equal(await page.getByRole("checkbox", { name: /^devclaw-in-app-browser/ }).count(), 0)
     assert.equal(await page.getByRole("checkbox", { name: /^review/ }).count(), 1)
     assert.equal(await page.getByRole("checkbox", { name: /^disabled/ }).isDisabled(), true)
     await page.getByRole("button", { name: "创建", exact: true }).click()
@@ -114,6 +115,8 @@ createRoot(document.getElementById("root")).render(<App/>);
     )
     await page.getByRole("button", { name: "载入模板选择" }).click()
     await page.getByRole("checkbox", { name: /^missing-template-skill/ }).waitFor()
+    assert.equal(await page.getByRole("checkbox", { name: /^devclaw-in-app-browser/ }).count(), 0)
+    assert.ok(await page.getByText(/已选择 1 项/).isVisible())
     assert.equal(
       await page.getByRole("checkbox", { name: /^missing-template-skill/ }).isChecked(),
       true
@@ -128,7 +131,7 @@ createRoot(document.getElementById("root")).render(<App/>);
     await page.waitForFunction(() => (window as FixtureWindow).fixture.updates.length === 3)
     assert.deepEqual(
       await page.evaluate(() => (window as FixtureWindow).fixture.saved?.allowedSkillNames),
-      ["missing-template-skill"]
+      ["missing-template-skill", "devclaw-in-app-browser"]
     )
     await page.getByRole("button", { name: "重新编辑" }).click()
     await setting.selectOption("all")

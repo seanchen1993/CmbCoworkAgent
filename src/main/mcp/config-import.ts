@@ -277,7 +277,7 @@ function findExistingByName(
   return connectors.find((connector) => nameKey(connector.name) === key)
 }
 
-function makeUniqueName(baseName: string, reserved: Set<string>): string {
+export function makeUniqueName(baseName: string, reserved: Set<string>): string {
   const trimmedBase = baseName.trim() || "mcp"
   if (!reserved.has(nameKey(trimmedBase))) return trimmedBase
   for (let suffix = 2; suffix < 1000; suffix += 1) {

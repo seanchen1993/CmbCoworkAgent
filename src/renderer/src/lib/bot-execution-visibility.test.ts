@@ -108,6 +108,30 @@ describe("Bot execution presentation", () => {
     expect(failed.foldedTools.size).toBe(0)
   })
 
+  it("shows one handoff per user request in execution details and keeps mixed rows intact", () => {
+    const receipt = JSON.stringify({ kind: "bot-foreground-continuation", version: 1,
+      reason: "foreground_budget", executed: false, instruction: "dispatch" })
+    const blocked = (id: string) => result(id, false, receipt)
+    const first = call("first")
+    first.tool_calls!.push(call("parallel").tool_calls![0])
+    const messages: Message[] = [
+      first, blocked("first"), blocked("parallel"),
+      { id: "gate", role: "user", content: "[[CMB_TURN_COMPLETION_GATE_V1:retry]]", created_at },
+      call("retry"), blocked("retry"),
+      call("mixed", "execute", "已核对目录。"), blocked("mixed"),
+      { ...call("reasoning"), reasoning: "检查路径" }, blocked("reasoning"),
+      call("error"), result("error", true, receipt),
+      { id: "next", role: "user", content: "再查一次", created_at },
+      call("next-call"), blocked("next-call")
+    ]
+    const view = projectBotExecution(messages, false, new Set(), null, undefined, undefined, { showExecutionDetails: true })
+    expect([...view.foldedTools]).toEqual([
+      getWorkerToolUiKey("first", "call-parallel", 1), getWorkerToolUiKey("retry", "call-retry", 0),
+      getWorkerToolUiKey("mixed", "call-mixed", 0), getWorkerToolUiKey("reasoning", "call-reasoning", 0)
+    ])
+    expect([...view.hiddenMessages]).toEqual(["retry"])
+  })
+
   it("keeps a successful private handoff receipt visible in simple view", () => {
     const message = call("forward", "bot_send_message")
     message.tool_calls![0].args = { groupId:"room",groupSource:"zhaohu",content:"请整理清单" }

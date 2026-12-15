@@ -1,3 +1,4 @@
+import { botTaskAudience } from "../../shared/bots/contracts"
 import type { BotWorkSummary } from "../../shared/bots/work"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import type { ThreadIncarnationRow } from "../services/thread-incarnation"
@@ -24,7 +25,13 @@ export function readBotWorkRuntimeStatus(work: BotWorkSummary, read: RuntimeStat
   try {
     const row = read.thread(work.threadId)
     if (!row) return { ...empty, available: true }
-    const identity = { ...work, audienceKey: work.source?.audienceKey ?? "desktop" }
+    // Summaries omit audienceKey. App-created group work can also have no IM delivery grant.
+    const audienceKey = botTaskAudience({
+      threadContext: work.threadContext,
+      mockSource: work.source
+    })
+    if ("audienceKey" in work && work.audienceKey !== audienceKey) return empty
+    const identity = { ...work, audienceKey }
     const metadata = JSON.parse(row.metadata || "{}") as Record<string, unknown>
     if (work.conversation) {
       if (work.conversation.state !== "bound") return empty

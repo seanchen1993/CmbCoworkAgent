@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, realpath, rename, rm } from "node:fs/promises"
+import { lstat, mkdir, realpath, rename, rm, open } from "node:fs/promises"
 import { basename, join } from "node:path"
 import type { BrowserContext, Page, Locator, Dialog, Download } from "playwright"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
@@ -7,11 +7,14 @@ import {
   BotError,
   botGroupBrowserScope,
   type BotBrowserHumanAction,
+  type BotBrowserPreviewMode,
   type BotBrowserState
 } from "../../shared/bots/contracts"
 import { resolveBotWorkspaceFile } from "./workspace-file"
 import type { BotBrowserEngine } from "./browser-engine"
+import { browserResources } from "../browser/core/browser-resources"
 import { OwnedPageAutomation } from "../browser/automation/owned-page"
+import { closeReadOnlyBrowserPage, isReadOnlyBrowserPage, restorableBrowserUrl, type WorkBrowserTab, type WorkBrowserTabStorage } from "./browser-page-release"
 
 export type BotBrowserRole =
   | "button"
@@ -30,6 +33,7 @@ export interface BotBrowserAction {
     | "fill"
     | "press"
     | "scroll"
+    | "screenshot"
     | "close"
     | "upload"
     | "dialog"
@@ -40,11 +44,13 @@ export interface BotBrowserAction {
     | "fill_form"
     | "wait"
     | "evaluate"
+    | "read_page"
     | "read_wps_document"
     | "back"
   textOffset?: number
   maxTextChars?: number
   pageId?: string
+  fullPage?: boolean
   newTab?: boolean
   url?: string
   role?: BotBrowserRole
@@ -75,16 +81,42 @@ export interface BotBrowserAction {
 }
 interface OwnedPage {
   id: string
+  order: number
   botId: string
   page: Page
   automation: OwnedPageAutomation
   viewed?: boolean
   dialog?: Dialog
   pendingInput?: Promise<void>
+  keepOpen?: boolean
+  clicked?: boolean
+  pendingGet?: string
+  saved?: WorkBrowserTab
+  retainOnClose?: boolean
+  restoring?: Promise<void>
+  previewUntil?: number
+  documentVersion: number
+  frameRevision: number
+  activeDownloads: number
   downloads: Array<{ file: string; state: "saving" | "saved" | "failed" }>
 }
 
-export type BotBrowserUploadLock = (operation: () => Promise<string>) => Promise<string>
+interface DeliveredPages {
+  publicationId: string
+  pages: OwnedPage[]
+  eligible: () => boolean
+  confirmed?: boolean
+  saving?: Promise<void>
+  timer?: ReturnType<typeof setTimeout>
+  unsubscribe?: () => void
+  waitingForDownload?: boolean
+  unwatch?: () => void
+}
+
+const MAX_OPEN_PAGES_PER_SCOPE = 6
+const MAX_OPEN_BOT_PAGES = 24
+
+export type BotBrowserFileLock = (operation: () => Promise<string>) => Promise<string>
 export interface BotBrowserHelp {
   generation: number
   instruction: string
@@ -113,6 +145,10 @@ export class BotBrowserService {
   private readonly retiredBots = new Set<string>()
   private readonly retiredGroups = new Set<string>()
   private readonly pages = new Map<string, OwnedPage>()
+  private lastPageOrder = 0
+  private frameRevision = 0
+  private tabCache?: { scope: string; tabs: WorkBrowserTab[] }
+  private readonly delivered = new Map<string, DeliveredPages>()
   private starting: Promise<BrowserContext> | undefined
   private creating: Promise<OwnedPage> | undefined
   private context: BrowserContext | undefined
@@ -139,18 +175,199 @@ export class BotBrowserService {
   private withScopeLock<T>(botId: string, operation: () => Promise<T>): Promise<T> {
     // Include scopes whose first page is still being created in deletion barriers.
     this.scopeGeneration(botId)
-    return this.lock.withKey(`scope:${botId}`, operation)
+    this.cancelIdleRelease()
+    this.activeOperations++
+    return this.lock.withKey(`scope:${botId}`, operation).finally(() => {
+      this.activeOperations--
+      this.scheduleIdleRelease()
+    })
   }
   private stopping = false
+  private idleTimer?: ReturnType<typeof setTimeout>
+  private releasing?: Promise<void>
+  private activeOperations = 0
   private readonly returned = new Set<() => void>()
   private readonly downloads = new Map<Download, Promise<void>>()
   constructor(
     private readonly startEngine: () => Promise<BotBrowserEngine>,
     private readonly workspace?: (botId: string) => string,
-    private readonly personalAudience?: (viewer: string, scope: string) => boolean
+    private readonly personalAudience?: (viewer: string, scope: string) => boolean,
+    private readonly idleTimeoutMs = 30_000,
+    private readonly deliveryGraceMs = 5 * 60_000,
+    private readonly tabStorage: WorkBrowserTabStorage = new Map<string, WorkBrowserTab[]>()
   ) {}
 
+  private savedTabs(scope: string): WorkBrowserTab[] {
+    if (!scope.startsWith("work-")) return []
+    if (this.tabCache?.scope !== scope)
+      this.tabCache = { scope, tabs: this.tabStorage.get(scope) ?? [] }
+    return this.tabCache.tabs
+  }
+
+  private setSavedTabs(scope: string, tabs: WorkBrowserTab[]): void {
+    this.tabStorage.set(scope, tabs)
+    this.tabCache = { scope, tabs }
+  }
+
+  private forgetTab(scope: string, id: string): void {
+    const tabs = this.savedTabs(scope)
+    if (tabs.some(tab => tab.id === id)) this.setSavedTabs(scope, tabs.filter(tab => tab.id !== id))
+    const entry = this.pages.get(id)
+    if (entry?.botId === scope) entry.saved = undefined
+  }
+
+  private forgetDelivery(scope: string): void {
+    const delivery = this.delivered.get(scope)
+    if (!delivery) return
+    this.delivered.delete(scope)
+    clearTimeout(delivery.timer)
+    delivery.unsubscribe?.()
+    delivery.unwatch?.()
+  }
+
+  /** Snapshot only the original task's read-only tabs. Starting a later browser action or
+   * taking control immediately invalidates this delivery, including an in-flight DOM check. */
+  scheduleDeliveredPages(scope: string, publicationId: string, eligible: () => boolean,
+    onDelivered?: (start: () => void) => () => void): void {
+    if (this.stopping || !scope.startsWith("work-") || this.delivered.get(scope)?.publicationId === publicationId) return
+    this.forgetDelivery(scope)
+    if (this.human?.botId === scope) return
+    const pages = [...this.pages.values()].filter(entry => entry.botId === scope && !entry.keepOpen && !entry.clicked && !entry.page.isClosed())
+    if (!pages.length) return
+    const delivery: DeliveredPages = { publicationId, pages, eligible }
+    this.delivered.set(scope, delivery)
+    const start = () => {
+      if (this.delivered.get(scope) !== delivery || delivery.confirmed) return
+      delivery.confirmed = true
+      const confirmedAt = Date.now()
+      delivery.unwatch = browserResources.watch("delivered", async pressure => {
+        if (!delivery.timer || delivery.saving || this.delivered.get(scope) !== delivery) return
+        if (Date.now() - confirmedAt < (pressure === "critical" ? 15_000 : 60_000)) return
+        clearTimeout(delivery.timer)
+        delivery.timer = undefined
+        await this.releaseDeliveredPages(scope, delivery).catch(() => {
+          if (this.delivered.get(scope) === delivery) this.armDeliveredPages(scope, delivery, this.deliveryGraceMs)
+        })
+      })
+      this.armDeliveredPages(scope, delivery, this.deliveryGraceMs)
+      // Keep a link even if the App exits during the five-minute reading period.
+      delivery.saving = this.releaseDeliveredPages(scope, delivery, true).catch(() => {
+        console.warn("[BotBrowser] Could not save delivered web pages")
+      }).finally(() => { delivery.saving = undefined })
+    }
+    if (onDelivered) delivery.unsubscribe = onDelivered(start)
+    else start()
+  }
+
+  private armDeliveredPages(scope: string, delivery: DeliveredPages, delay: number): void {
+    if (this.delivered.get(scope) !== delivery || delivery.timer) return
+    delivery.waitingForDownload = false
+    delivery.timer = setTimeout(() => {
+      delivery.timer = undefined
+      void this.releaseDeliveredPages(scope, delivery).catch(() => {
+        if (this.delivered.get(scope) === delivery) this.forgetDelivery(scope)
+      })
+    }, delay)
+    delivery.timer.unref?.()
+  }
+
+  private async releaseDeliveredPages(scope: string, delivery: DeliveredPages, snapshotOnly = false): Promise<void> {
+    await this.withScopeLock(scope, async () => {
+      const current = () => this.delivered.get(scope) === delivery && this.human?.botId !== scope && (snapshotOnly || !this.stopping)
+      const open = (entry: OwnedPage) => this.pages.get(entry.id) === entry && !entry.keepOpen && !entry.clicked && !entry.page.isClosed()
+      if (!current()) return
+      const temporarilyBusy = (entry: OwnedPage) => entry.activeDownloads > 0 || (entry.previewUntil ?? 0) > Date.now()
+      const deferred = new Set(delivery.pages.filter(entry => open(entry) && temporarilyBusy(entry)))
+      const inspect = delivery.pages.filter(entry => open(entry) && (snapshotOnly || !deferred.has(entry)) &&
+        !entry.activeDownloads && !entry.dialog && !entry.pendingInput && restorableBrowserUrl(entry.page.url()))
+      if (inspect.length && !snapshotOnly && !delivery.eligible()) { this.forgetDelivery(scope); return }
+      const candidates = await Promise.all(inspect.map(async entry => {
+        const version = entry.documentVersion
+        const url = entry.page.url()
+        if (!await isReadOnlyBrowserPage(entry.page)) return undefined
+        const title = await this.engine!.getTitle(entry.page).catch(() => "")
+        return { entry, version, tab: { id: entry.id, url, title: title.slice(0, 512) || url, order: entry.order } }
+      }))
+      if (!current()) return
+      if (inspect.length && !snapshotOnly && !delivery.eligible()) { this.forgetDelivery(scope); return }
+      // Check every native identity again after the asynchronous probes and issue the closes
+      // in this turn, before a new lease, navigation, dialog or download can interleave.
+      const ready = candidates.flatMap(candidate => {
+        if (!candidate) return []
+        const { entry, version, tab } = candidate
+        if (!open(entry) || entry.documentVersion !== version || entry.page.url() !== tab.url ||
+            entry.pendingInput || entry.dialog) return []
+        if (!snapshotOnly && temporarilyBusy(entry)) { deferred.add(entry); return [] }
+        return entry.activeDownloads ? [] : [candidate]
+      })
+      if (ready.length) {
+        const tabs = new Map(this.savedTabs(scope).map(tab => [tab.id, tab]))
+        if (ready.some(({ tab }) => tabs.get(tab.id)?.url !== tab.url || tabs.get(tab.id)?.title !== tab.title)) {
+          for (const { tab } of ready) tabs.set(tab.id, tab)
+          this.setSavedTabs(scope, [...tabs.values()].sort((a, b) => a.order - b.order))
+        }
+        for (const { entry, tab } of ready) entry.saved = tab
+      }
+      if (snapshotOnly) return
+      const closing = ready.map(({ entry }) => {
+        entry.retainOnClose = true
+        return closeReadOnlyBrowserPage(entry.page).catch(error => {
+          entry.retainOnClose = false
+          throw error
+        })
+      })
+      delivery.pages = [...deferred].filter(open)
+      if (!delivery.pages.length) this.forgetDelivery(scope)
+      else {
+        // A visible preview renews just its page. Downloads wake us on completion.
+        const delays = delivery.pages.filter(entry => !entry.activeDownloads)
+          .map(entry => Math.max(0, (entry.previewUntil ?? 0) - Date.now()))
+        if (delays.length) this.armDeliveredPages(scope, delivery, Math.min(...delays))
+        delivery.waitingForDownload = delivery.pages.some(entry => entry.activeDownloads > 0)
+      }
+      await Promise.allSettled(closing)
+    })
+  }
+
+  private cancelIdleRelease(): void {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = undefined
+  }
+
+  private isIdle(): boolean {
+    return !!this.engine && !this.stopping && !this.starting && !this.creating &&
+      !this.activeOperations && !this.pages.size && !this.downloads.size && !this.human
+  }
+
+  private scheduleIdleRelease(): void {
+    if (this.idleTimer || !this.isIdle()) return
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (this.isIdle()) {
+        this.scopeGenerations.clear()
+        this.generation++
+        void this.releaseEngine().catch(() => console.warn("[BotBrowser] Idle browser did not shut down cleanly"))
+      }
+    }, this.idleTimeoutMs)
+    this.idleTimer.unref?.()
+  }
+
+  // Detach synchronously. A new task waits for the previous engine to flush its profile.
+  private releaseEngine(): Promise<void> {
+    const engine = this.engine
+    if (!engine) return this.releasing ?? Promise.resolve()
+    this.engine = undefined
+    this.context = undefined
+    const release = Promise.resolve().then(() => engine.close()).finally(() => {
+      if (this.releasing === release) this.releasing = undefined
+    })
+    this.releasing = release
+    return release
+  }
+
   private async start(): Promise<BrowserContext> {
+    this.cancelIdleRelease()
+    if (this.releasing) await this.releasing
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.context) return this.context
     if (this.starting) return this.starting
@@ -220,13 +437,13 @@ export class BotBrowserService {
         stopHidden()
         stopToolbar?.()
         if (this.context !== context) return
-        this.context = undefined
-        this.engine = undefined
+        this.cancelIdleRelease()
+        void this.releaseEngine().catch(() => {})
+        for (const scope of this.delivered.keys()) this.forgetDelivery(scope)
         this.pages.clear()
         this.human = null
         this.generation++
         this.scopeGenerations.clear()
-        void engine.close().catch(() => {})
         for (const wake of this.returned) wake()
       })
       context.on("page", (page) => {
@@ -237,6 +454,7 @@ export class BotBrowserService {
             if (engine.isContentPage && !(await engine.isContentPage(page))) return
             // Parent-created targets register their exact owner before the human-tab fallback.
             if (!opener) await this.creating?.catch(() => undefined)
+            if (this.context !== context) return
             if ([...this.pages.values()].some((item) => item.page === page)) return
             const owner = opener
               ? [...this.pages.values()].find((item) => item.page === opener)?.botId
@@ -253,34 +471,72 @@ export class BotBrowserService {
       return await pending
     } finally {
       if (this.starting === pending) this.starting = undefined
+      this.scheduleIdleRelease()
     }
   }
 
-  private register(botId: string, page: Page): OwnedPage {
+  private register(botId: string, page: Page, saved?: WorkBrowserTab): OwnedPage {
     if (this.isRetired(botId)) {
       void page.close().catch(() => {})
       throw new BotError("NOT_FOUND", "Bot 已删除")
     }
     const prior = [...this.pages.values()].find((item) => item.page === page)
     if (prior) return prior
-    if (
-      this.pages.size >= 24 ||
-      [...this.pages.values()].filter((item) => item.botId === botId).length >= 6
-    ) {
-      void page.close().catch(() => {})
-      throw new BotError("CONFLICT", "浏览器页面已达上限，请先关闭不用的页面")
-    }
+    this.requirePageSlot(botId, page)
+    const revision = this.engine?.documentRevision?.bind(this.engine, page)
     const entry: OwnedPage = {
-      id: randomUUID(),
+      id: saved?.id ?? randomUUID(),
+      order: saved?.order ?? (this.lastPageOrder = Math.max(Date.now(), this.lastPageOrder + 1,
+        (this.savedTabs(botId).at(-1)?.order ?? 0) + 1)),
+      saved,
       botId,
       page,
+      keepOpen: this.human?.botId === botId,
+      documentVersion: 0,
+      frameRevision: ++this.frameRevision,
+      activeDownloads: 0,
       downloads: [],
-      automation: new OwnedPageAutomation(page)
+      automation: new OwnedPageAutomation(page, revision)
     }
+    this.cancelIdleRelease()
     this.pages.set(entry.id, entry)
+    const activity = () => { entry.frameRevision = ++this.frameRevision }
+    page.on("load", activity)
+    page.on("framenavigated", activity)
+    if (botId.startsWith("work-")) {
+      const changed = () => { entry.documentVersion++ }
+      page.on("framenavigated", changed)
+      page.on("frameattached", changed)
+      page.on("framedetached", changed)
+      // A result reached by submitting a form cannot be reconstructed with a GET.
+      page.on("request", request => {
+        if (request.method() !== "GET" && request.isNavigationRequest()) entry.keepOpen = true
+      })
+      // Same-document clicks stay protected. Only a verified new GET document
+      // can release that protection. Typing, POST and takeover always stay pinned.
+      page.on("response", response => {
+        if (!entry.clicked) return
+        const request = response.request()
+        if (request.isNavigationRequest() && request.method() === "GET" &&
+            response.status() === 200 && response.frame() === page.mainFrame()) entry.pendingGet = response.url()
+      })
+      page.on("framenavigated", frame => {
+        if (frame === page.mainFrame()) {
+          if (entry.pendingGet && entry.pendingGet === page.url()) entry.clicked = false
+          entry.pendingGet = undefined
+        }
+        if (entry.saved && !entry.restoring && frame === page.mainFrame() && page.url() !== entry.saved.url)
+          this.forgetTab(botId, entry.id)
+      })
+    }
     page.on("close", () => {
       if (this.pages.get(entry.id) !== entry) return
+      if (entry.saved && !entry.retainOnClose && !this.stopping) {
+        try { this.forgetTab(botId, entry.id) }
+        catch { console.warn("[BotBrowser] Could not remove a closed tab from the task") }
+      }
       this.pages.delete(entry.id)
+      if (this.delivered.has(botId) && !this.hasOpenPages(botId)) this.forgetDelivery(botId)
       if (
         this.human?.botId === botId &&
         this.human.status === "active" &&
@@ -289,19 +545,16 @@ export class BotBrowserService {
         this.human = null
         for (const wake of this.returned) wake()
       }
+      this.scheduleIdleRelease()
     })
     page.on("popup", (popup) => {
-      if (
-        this.pages.get(entry.id) !== entry ||
-        page.isClosed() ||
-        this.pages.size >= 24 ||
-        [...this.pages.values()].filter((item) => item.botId === botId).length >= 6
-      ) {
+      if (this.pages.get(entry.id) !== entry || page.isClosed()) {
         void popup.close().catch(() => {})
         return
       }
       try {
         const child = this.register(botId, popup)
+        if (entry.keepOpen || entry.clicked) child.keepOpen = true
         if (this.human?.botId === botId && this.human.status === "active")
           void this.takeOver(botId, child.id).catch(() => {})
       } catch {
@@ -310,6 +563,10 @@ export class BotBrowserService {
     })
     page.on("dialog", (dialog) => {
       entry.dialog = dialog
+      if (entry.retainOnClose && dialog.type() === "beforeunload") {
+        entry.retainOnClose = false
+        entry.keepOpen = true
+      }
     })
     page.on("dialogclosed", (dialog) => {
       if (entry.dialog === dialog) entry.dialog = undefined
@@ -319,9 +576,14 @@ export class BotBrowserService {
         void download.cancel().catch(() => {})
         return
       }
-      const pending = this.saveDownload(entry, download).finally(() =>
+      entry.activeDownloads++
+      const pending = this.saveDownload(entry, download).finally(() => {
+        entry.activeDownloads--
         this.downloads.delete(download)
-      )
+        const delivery = this.delivered.get(botId)
+        if (delivery?.waitingForDownload) this.armDeliveredPages(botId, delivery, 0)
+        this.scheduleIdleRelease()
+      })
       this.downloads.set(download, pending)
     })
     return entry
@@ -365,36 +627,72 @@ export class BotBrowserService {
     }
   }
 
-  private async page(botId: string, pageId?: string, newTab = false): Promise<OwnedPage> {
-    // Creation stays serialized: native page events use the single `creating` promise
-    // to distinguish a Bot-created target from a manually opened human tab.
-    return this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab))
+  private requirePageSlot(scope: string, createdPage?: Page): void {
+    const owned = [...this.pages.values()].filter(entry => entry.botId === scope).length
+    let message: string
+    if (owned >= MAX_OPEN_PAGES_PER_SCOPE)
+      message = `当前同时打开的网页已达上限（${MAX_OPEN_PAGES_PER_SCOPE} 个），请先关闭一个暂时不用的网页。`
+    else if (this.pages.size >= MAX_OPEN_BOT_PAGES)
+      message = `所有 Bot 同时打开的网页已达上限（${MAX_OPEN_BOT_PAGES} 个），请先关闭一个暂时不用的网页。`
+    else return
+
+    // Popups can arrive while a requested native page is being created.
+    if (createdPage) void createdPage.close().catch(() => {})
+    throw new BotError("CONFLICT", message)
   }
 
-  private async resolvePage(botId: string, pageId?: string, newTab = false): Promise<OwnedPage> {
+  private async page(botId: string, pageId?: string, newTab = false, loadSavedUrl = true): Promise<OwnedPage> {
+    // Creation stays serialized: native page events use the single `creating` promise
+    // to distinguish a Bot-created target from a manually opened human tab.
+    const entry = await this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab, loadSavedUrl))
+    // Never hold the global creation lock while waiting for a restored site's network.
+    if (entry.restoring) {
+      try { await entry.restoring } finally { entry.restoring = undefined }
+    }
+    return entry
+  }
+
+  private async resolvePage(botId: string, pageId: string | undefined, newTab: boolean, loadSavedUrl: boolean): Promise<OwnedPage> {
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
+    let saved: WorkBrowserTab | undefined
     if (pageId) {
       const entry = this.pages.get(pageId)
-      if (!entry || entry.botId !== botId || entry.page.isClosed())
+      if (entry && entry.botId === botId && !entry.page.isClosed()) return entry
+      saved = this.savedTabs(botId).find(tab => tab.id === pageId)
+      if (!saved)
         throw new BotError(
           "CONFLICT",
           '页面已关闭或不属于此 Bot。请调用 action="observe" 并省略 pageId，之后使用返回的 pageId；不要猜测页面标识。'
         )
-      return entry
+    } else if (!newTab) {
+      const current = this.firstOpenPage(botId)
+      if (current) return current
+      // A new destination with no active tab must not overwrite a saved report.
+      if (loadSavedUrl) saved = this.savedTabs(botId)[0]
     }
-    const owned = [...this.pages.values()].filter(
-      (entry) => entry.botId === botId && !entry.page.isClosed()
-    )
-    if (!newTab && owned.length) return owned[0]
-    if (this.pages.size >= 24 || owned.length >= 6)
-      throw new BotError("CONFLICT", "浏览器页面已达上限，请先关闭不用的页面")
+    if (saved && !restorableBrowserUrl(saved.url)) throw new BotError("INVALID_INPUT", "此网页地址无法重新打开")
+    this.requirePageSlot(botId)
     await this.start()
-    const creating = this.engine!.createPage().then((page) => this.register(botId, page))
+    const creating = this.engine!.createPage().then(page => {
+      const entry = this.register(botId, page, saved)
+      if (saved && loadSavedUrl) {
+        entry.restoring = page.goto(saved.url, { waitUntil: "domcontentloaded" }).then(() => {}).catch(async cause => {
+          // Preserve the original link for a deliberate retry. Polling never retries navigation.
+          entry.retainOnClose = true
+          await page.close().catch(() => {})
+          throw cause
+        })
+        // Page creation may still be crossing the global lock when navigation rejects.
+        void entry.restoring.catch(() => {})
+      }
+      return entry
+    })
     this.creating = creating
     try {
       return await creating
     } finally {
       if (this.creating === creating) this.creating = undefined
+      this.scheduleIdleRelease()
     }
   }
 
@@ -495,11 +793,14 @@ export class BotBrowserService {
     action: BotBrowserAction,
     signal: AbortSignal,
     waiting: (active: boolean) => void = () => {},
-    withUploadFileLock?: BotBrowserUploadLock,
+    withBrowserFileLock?: BotBrowserFileLock,
     helpChanged?: (active: boolean, help: BotBrowserHelp) => void,
     resolveRetainedUpload?: BotRetainedUploadResolver
   ): Promise<string> {
     signal.throwIfAborted()
+    this.forgetDelivery(botId)
+    if (action.action === "screenshot" && !action.pageId?.trim())
+      throw new BotError("INVALID_INPUT", "请先观察要截图的任务网页，使用它的 pageId 截图")
     if (action.action === "fill" && typeof action.text !== "string")
       throw new BotError(
         "INVALID_INPUT",
@@ -541,7 +842,7 @@ export class BotBrowserService {
       // Reuse the existing abortable control wait. After return, observe instead of replaying input.
       return this.act(
         botId, { action: "observe", pageId: entry.id }, signal, waiting,
-        withUploadFileLock, helpChanged
+        withBrowserFileLock, helpChanged
       )
     }
     if (this.human?.botId === botId) {
@@ -625,21 +926,56 @@ export class BotBrowserService {
     }
     const generation = this.scopeGeneration(botId)
     this.check(signal, generation, botId)
-    if (action.action === "upload" && withUploadFileLock) {
-      // Keep file → browser lock order. Human waits return fresh evidence without uploading.
-      return withUploadFileLock(() => {
-        this.check(signal, generation, botId)
-        return this.act(botId, action, signal, waiting, undefined, helpChanged, resolveRetainedUpload)
-      })
+    if ((action.action === "upload" || action.action === "screenshot") && withBrowserFileLock) {
+      // Acquire file access before the browser for both uploads and screenshot writes.
+      this.cancelIdleRelease()
+      this.activeOperations++
+      try {
+        return await withBrowserFileLock(() => {
+          this.check(signal, generation, botId)
+          return this.act(botId, action, signal, waiting, undefined, helpChanged, resolveRetainedUpload)
+        })
+      } finally {
+        this.activeOperations--
+        this.scheduleIdleRelease()
+      }
     }
     return this.withScopeLock(botId, async () => {
       this.check(signal, generation, botId)
       const url = action.action === "navigate" ? new URL(action.url ?? "") : undefined
       if (url && (!["http:", "https:"].includes(url.protocol) || url.username || url.password))
         throw new BotError("INVALID_INPUT", "仅支持无内嵌凭据的 HTTP／HTTPS 地址")
-      const entry = await this.page(botId, action.pageId, action.newTab),
+      if (action.action === "close" && (action.pageId ? !this.pages.has(action.pageId) : !this.hasOpenPages(botId))) {
+        const saved = this.savedTabs(botId).find(tab => !action.pageId || tab.id === action.pageId)
+        if (saved) {
+          this.forgetTab(botId, saved.id)
+          return JSON.stringify({ closed: saved.id })
+        }
+      }
+      let targetId = action.pageId
+      if ((action.action === "observe" || action.action === "read_page") && !targetId && botId.startsWith("work-")) {
+        // Resolve an existing task tab by ID so observing cannot create a replacement if it closes.
+        targetId = this.firstOpenPage(botId)?.id ?? this.savedTabs(botId)[0]?.id
+        if (!targetId) return JSON.stringify({
+          pageId: null,
+          pages: [],
+          note: "This task has no open pages. Other tasks have separate tabs. Use navigate to open a page."
+        })
+      }
+      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate"),
         page = entry.page
       this.check(signal, generation, botId)
+      if (action.action !== "observe" && action.action !== "read_page")
+        entry.frameRevision = ++this.frameRevision
+      if (!["observe", "wait", "scroll", "screenshot", "read_page"].includes(action.action))
+        entry.automation.markChanged()
+      if (["click", "fill", "press", "drag", "select", "fill_form", "upload", "evaluate", "dialog"].includes(action.action)) {
+        if (action.action === "click") {
+          entry.clicked = true
+          entry.pendingGet = undefined
+        } else entry.keepOpen = true
+        if (entry.saved) this.forgetTab(botId, entry.id)
+      }
       const abort = () => {
         void page.close({ runBeforeUnload: false }).catch(() => {})
       }
@@ -674,6 +1010,37 @@ export class BotBrowserService {
             dialog: { type: entry.dialog.type(), message: entry.dialog.message() },
             note: "A dialog is blocking the page. Use dialog action only as authorized by the user's task."
           })
+        }
+        if (action.action === "screenshot") {
+          if (!this.workspace) throw new BotError("CONFLICT", "当前任务的工作目录不可用")
+          const directory = await realpath(this.workspace(botId))
+          check()
+          const url = page.url()
+          const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png")
+          check()
+          if (page.url() !== url) throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
+          if (image.length < 24 || image.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
+            throw new BotError("CONFLICT", "未取得网页 PNG，请重新截图")
+          const file = `网页截图-${randomUUID()}.png`
+          const temporary = join(directory, `.${file}.part`)
+          const destination = join(directory, file)
+          const handle = await open(temporary, "wx", 0o600)
+          let published = false
+          try {
+            try {
+              await handle.writeFile(image)
+            } finally {
+              await handle.close()
+            }
+            check()
+            await rename(temporary, destination)
+            published = true
+            check()
+            return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length })
+          } catch (error) {
+            await rm(published ? destination : temporary, { force: true }).catch(() => {})
+            throw error
+          }
         }
         if (action.action === "dialog") {
           const dialog = entry.dialog
@@ -761,6 +1128,22 @@ export class BotBrowserService {
             text: action.text,
             textGone: action.textGone
           })
+        } else if (action.action === "read_page") {
+          const offset = action.textOffset ?? 0
+          const limit = action.maxTextChars ?? 20_000
+          const version = entry.documentVersion
+          const url = page.url()
+          const title = await this.engine!.getTitle(page)
+          const result = await page.locator("body").evaluate((body, { offset, limit }) => {
+            const text = (body as HTMLElement).innerText
+            return { text: text.slice(offset, offset + limit), totalChars: text.length }
+          }, { offset, limit })
+          check()
+          if (version !== entry.documentVersion || url !== page.url())
+            throw new BotError("CONFLICT", "读取时网页已跳转，请重新读取")
+          const end = offset + result.text.length
+          return JSON.stringify({ pageId: entry.id, url, title, ...result, textOffset: offset,
+            ...(end < result.totalChars ? { nextTextOffset: end } : {}) })
         } else if (action.action === "read_wps_document") {
           let document: Awaited<ReturnType<BotBrowserEngine["readWpsDocument"]>> | undefined
           await this.input(entry, async () => {
@@ -906,61 +1289,117 @@ export class BotBrowserService {
     return page && this.inAudience(audience, page.botId) ? page.botId : audience
   }
   private async pageList(botId: string, includeDelegates = false): Promise<BotBrowserState["pages"]> {
-    return Promise.all(
+    const live = await Promise.all(
       [...this.pages.values()]
         .filter((entry) => includeDelegates ? this.inAudience(botId, entry.botId) : entry.botId === botId)
+        .filter(entry => !entry.restoring)
         .map(async (entry) => ({
-          id: entry.id,
-          url: entry.page.url(),
-          ...(await this.engine!.getPageState(entry.page).catch(() => ({ title: "页面已关闭" })))
+          order: entry.order,
+          page: {
+            id: entry.id,
+            url: entry.page.url(),
+            ...(await this.engine!.getPageState(entry.page).catch(() => ({ title: "页面已关闭" })))
+          }
         }))
     )
+    const current = live.filter(tab => this.pages.has(tab.page.id))
+    const saved = this.savedTabs(botId)
+    if (saved.length) {
+      const ids = new Set(current.map(tab => tab.page.id))
+      for (const { id, url, title, order } of saved) {
+        if (!ids.has(id)) current.push({ order, page: { id, url, title } })
+      }
+    }
+    return current.sort((a, b) => a.order - b.order).map(tab => tab.page)
   }
   private viewedPage(botId: string): OwnedPage | undefined {
     const pages = [...this.pages.values()].filter(
-      (entry) => entry.botId === botId && !entry.page.isClosed()
+      (entry) => entry.botId === botId && !entry.restoring && !entry.page.isClosed()
     )
     return pages.find((entry) => entry.viewed) ?? pages[0]
   }
+  private firstOpenPage(scope: string): OwnedPage | undefined {
+    for (const entry of this.pages.values())
+      if (entry.botId === scope && !entry.page.isClosed()) return entry
+    return undefined
+  }
   /** Exact owner only. Unlink checks must not select a target, capture pixels, or open pages. */
   hasOpenPages(scope: string): boolean {
-    return [...this.pages.values()].some(entry => entry.botId === scope && !entry.page.isClosed())
+    return this.firstOpenPage(scope) !== undefined
   }
   private rememberViewed(entry: OwnedPage): void {
     for (const page of this.pages.values())
       if (page.botId === entry.botId) page.viewed = page === entry
   }
-  async preview(botId: string, pageId?: string): Promise<BotBrowserState> {
+  async preview(botId: string, pageId?: string, mode: BotBrowserPreviewMode = false): Promise<BotBrowserState> {
     // Read-only previews must not queue behind navigation or block takeover.
     // The engine bounds and coalesces captures for each exact native target.
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
     const audience = botId
     botId = this.viewOwner(audience, pageId)
+    const requested = mode === true && pageId ? this.pages.get(pageId) : undefined
+    if (mode === true && pageId && (!requested || requested.restoring || requested.retainOnClose)) {
+      if (!this.savedTabs(botId).some(tab => tab.id === pageId))
+        throw new BotError("CONFLICT", "网页已关闭或不属于此任务")
+      await this.withScopeLock(botId, async () => {
+        if (this.stopping || this.isRetired(botId)) throw new BotError("CONFLICT", "任务网页已关闭")
+        const entry = await this.page(botId, pageId)
+        entry.previewUntil = Date.now() + this.deliveryGraceMs
+        // Only an explicitly reopened preview is eligible. Later work or takeover cancels this lease.
+        const delivery = this.delivered.get(botId)
+        if (delivery) {
+          if (!delivery.pages.includes(entry)) delivery.pages.push(entry)
+          if (delivery.confirmed) this.armDeliveredPages(botId, delivery, this.deliveryGraceMs)
+        } else {
+          const preview: DeliveredPages = { publicationId: entry.id, pages: [entry], confirmed: true, eligible: () => true }
+          this.delivered.set(botId, preview)
+          this.armDeliveredPages(botId, preview, this.deliveryGraceMs)
+        }
+      })
+    }
     const targetId = pageId ?? (this.human?.botId === botId ? this.human.pageId : undefined)
-    const selected = targetId ? this.pages.get(targetId) : this.viewedPage(botId)
+    // Returning to the list must neither capture a frame nor extend a page's reading period.
+    const selected = mode === "list" ? undefined : targetId ? this.pages.get(targetId) : this.viewedPage(botId)
     if (selected && selected.botId !== botId) throw new BotError("CONFLICT", "页面不属于此 Bot")
     // Remember selection before awaiting so a late capture cannot undo a newer selection.
-    if (selected && !selected.page.isClosed()) this.rememberViewed(selected)
+    if (selected && !selected.restoring && !selected.page.isClosed() && mode !== "status") {
+      this.rememberViewed(selected)
+      // A sidebar thumbnail must not pin a page. Only deliberate viewing renews it.
+      if (selected.botId.startsWith("work-") && mode !== "thumbnail")
+        selected.previewUntil = Date.now() + this.deliveryGraceMs
+    }
     const engine = this.engine
+    const revision = selected?.frameRevision
     const pages = await this.pageList(audience, true)
     let captureError: string | undefined
-    const image =
-      engine && selected && !selected.dialog && !selected.page.isClosed()
-        ? await engine.capturePage(selected.page).catch(() => {
-            captureError = "暂时无法获取浏览器画面，请刷新重试"
-            return null
-          })
-        : null
+    let image: Buffer | null = null
+    if (mode !== "status" && engine && selected && !selected.restoring &&
+        !selected.dialog && !selected.page.isClosed()) {
+      try {
+        image = mode === "thumbnail"
+          ? await engine.capturePage(selected.page, "thumbnail")
+          : await engine.capturePage(selected.page)
+      } catch {
+        captureError = "暂时无法获取浏览器画面，请刷新重试"
+      }
+    }
     // Capturing holds no operation lock: a target can close or be retired meanwhile.
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
     const current =
-      selected && this.pages.get(selected.id) === selected && !selected.page.isClosed()
+      selected && !selected.restoring && this.pages.get(selected.id) === selected && !selected.page.isClosed()
         ? selected
         : undefined
+    const savedIds = new Set(this.savedTabs(audience).map(tab => tab.id))
+    const delivery = this.delivered.get(botId)
     return {
-      pages: pages.filter((page) => this.pages.has(page.id)),
+      pages: pages.filter((page) => this.pages.has(page.id) || savedIds.has(page.id)),
       pageId: current?.id ?? null,
-      generation: this.human?.botId === botId ? this.human.generation : this.scopeGeneration(botId),
+      ...(current && (mode === "thumbnail" || mode === "status") ? {
+        frameRevision: revision,
+        delivered: Boolean(current.saved && delivery?.confirmed && delivery.pages.includes(current) &&
+          !current.dialog && !current.activeDownloads && !current.pendingInput && current.frameRevision === revision)
+      } : {}),
+      generation: this.human?.botId === botId ? this.human.generation : this.scopeGenerations.get(botId) ?? this.generation,
       control:
         this.human?.botId === botId
           ? this.human.status === "active"
@@ -981,6 +1420,7 @@ export class BotBrowserService {
 
   async takeOver(botId: string, pageId?: string, instruction?: string): Promise<void> {
     botId = this.viewOwner(botId, pageId)
+    this.forgetDelivery(botId)
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.human && this.human.botId !== botId)
       throw new BotError("CONFLICT", "请先归还另一 Bot 的浏览器")
@@ -995,6 +1435,7 @@ export class BotBrowserService {
         const targetId = pageId ?? claim.pageId
         if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
         const entry = await this.page(botId, targetId)
+        entry.keepOpen = true
         await this.engine!.show(entry.page, claim.generation, claim.instruction)
         if (this.stopping || this.human !== claim || claim.status !== "active")
           throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
@@ -1019,6 +1460,7 @@ export class BotBrowserService {
         if (this.stopping || this.human !== claim || claim.status !== "requesting")
           throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
         const entry = await this.page(botId, pageId ?? this.viewedPage(botId)?.id)
+        entry.keepOpen = true
         await this.engine!.show(entry.page, claim.generation, claim.instruction)
         if (this.stopping || this.human !== claim || entry.page.isClosed())
           throw new BotError("CONFLICT", "浏览器已关闭，请重新打开")
@@ -1030,6 +1472,7 @@ export class BotBrowserService {
       if (this.human === claim) {
         this.human = null
         for (const wake of this.returned) wake()
+        this.scheduleIdleRelease()
       }
       throw error
     }
@@ -1065,6 +1508,7 @@ export class BotBrowserService {
         if (entry.botId === botId) entry.automation.invalidate()
       this.scopeGenerations.set(botId, ++this.generation)
       for (const wake of this.returned) wake()
+      this.scheduleIdleRelease()
     }
   }
   async navigateAsHuman(
@@ -1090,6 +1534,7 @@ export class BotBrowserService {
       if (this.human !== claim || claim.status !== "active")
         throw new BotError("CONFLICT", "浏览器控制权已改变")
       const entry = await this.page(botId, pageId)
+      entry.keepOpen = true
       await entry.page.goto(url.href, { waitUntil: "domcontentloaded" })
       if (this.human === claim && claim.status === "active") {
         await this.engine!.show(entry.page, claim.generation, claim.instruction)
@@ -1132,6 +1577,7 @@ export class BotBrowserService {
       if (!entry || entry.botId !== botId || entry.page.isClosed())
         throw new BotError("CONFLICT", "页面已关闭或不属于此 Bot")
       check()
+      entry.keepOpen = true
       entry.automation.invalidate()
       if (action.action === "close") {
         await entry.page.close({ runBeforeUnload: false })
@@ -1140,6 +1586,7 @@ export class BotBrowserService {
         )
         if (!next) return null
         check()
+        next.keepOpen = true
         await this.engine!.show(next.page, expectedGeneration, claim!.instruction)
         check()
         claim!.pageId = next.id
@@ -1184,12 +1631,14 @@ export class BotBrowserService {
     const belongs = (scope: string) =>
       scope === botId || (!botId.startsWith("group-") && scope.split("--").slice(1).includes(botId))
     await this.clearPages(belongs)
+    if (botId.startsWith("work-")) this.setSavedTabs(botId, [])
   }
   removeGroupMember(groupId: string, botId: string): Promise<void> {
     const scope = botGroupBrowserScope(groupId, botId)
     return this.clearPages((owner) => owner === scope)
   }
   private async clearPages(belongs: (scope: string) => boolean): Promise<void> {
+    for (const scope of this.delivered.keys()) if (belongs(scope)) this.forgetDelivery(scope)
     if (this.human && belongs(this.human.botId)) {
       this.human = null
       for (const wake of this.returned) wake()
@@ -1212,6 +1661,19 @@ export class BotBrowserService {
   }
   async close(): Promise<void> {
     this.stopping = true
+    // Allow an already confirmed result to save its links on immediate quit. A slow
+    // site or an in-flight operation must not hold up application shutdown indefinitely.
+    const saving = [...this.delivered.values()].flatMap(delivery => delivery.saving ?? [])
+    if (saving.length) {
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([Promise.allSettled(saving), new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, 1800)
+        timeout.unref?.()
+      })])
+      clearTimeout(timeout)
+    }
+    for (const scope of this.delivered.keys()) this.forgetDelivery(scope)
+    this.cancelIdleRelease()
     this.generation++
     this.human = null
     for (const wake of this.returned) wake()
@@ -1219,7 +1681,7 @@ export class BotBrowserService {
     await Promise.all(
       [...this.downloads.keys()].map((download) => download.cancel().catch(() => {}))
     )
-    await this.engine?.close()
+    await this.releaseEngine()
     await Promise.allSettled(this.downloads.values())
     this.pages.clear()
   }

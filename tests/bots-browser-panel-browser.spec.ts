@@ -17,6 +17,9 @@ declare global {
       attention(): void
       openedTasks: string[]
       previewScopes: string[]
+      openedWebPages: string[]
+      savedListReads: number
+      savedPageCount: number
       mode: "refused" | "timeout" | null
       previewFailure: boolean
       controlFailure: boolean
@@ -80,7 +83,16 @@ const addListener=document.addEventListener.bind(document),removeListener=docume
 document.addEventListener=(type,listener,options)=>{if(type==='visibilitychange')visibilityListeners.add(listener);addListener(type,listener,options)};
 document.removeEventListener=(type,listener,options)=>{if(type==='visibilitychange')visibilityListeners.delete(listener);removeListener(type,listener,options)};
 Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
-window.IntersectionObserver=class {constructor(callback){this.callback=callback;observers.add(this)}observe(){this.callback([{isIntersecting:true}])}disconnect(){observers.delete(this)}};
+const NativeIntersectionObserver=window.IntersectionObserver;
+window.IntersectionObserver=class {
+  constructor(callback,options){this.callback=callback;this.native=new NativeIntersectionObserver(callback,options)}
+  observe(element){
+    if(!element.matches('.bot-browser-panel')){this.native.observe(element);return}
+    observers.add(this);this.callback([{target:element,isIntersecting:true}])
+  }
+  unobserve(element){if(element.matches('.bot-browser-panel'))observers.delete(this);else this.native.unobserve(element)}
+  disconnect(){observers.delete(this);this.native.disconnect()}
+};
 const state=window.browserPanelFixture={pages:[{id:'a',url:'https://a.example.test/form',title:'表单 A',canGoBack:true,canGoForward:false},{id:'b',url:'https://b.example.test/preview',title:'预览 B',canGoBack:false,canGoForward:false}],images:{a:image('green'),b:image('blue')},selected:'a',control:'human',generation:1,captureFailure:false,dialogPending:false,operateFailure:null,operationCalls:[],takeOverCalls:[],newPages:0,previewCalls:[],navigationCalls:[],mode:null,previewFailure:false,controlFailure:false,holdNextTakeOver:false,takeOverFailure:false,releaseTakeOver:null,giveBackCalls:0,giveBackOutcomes:[],helpInstruction:undefined,holdNextPreview:false,releasePreview:null,raceRelease:false,staleAfterFailure:false,staleReply:null,
 visible(value){for(const observer of observers)observer.callback([{isIntersecting:value}])},
 hidden(value){hidden=value;document.dispatchEvent(new Event('visibilitychange'))}};
@@ -90,8 +102,19 @@ giveBackBrowser:async(botId,generation,outcome)=>{state.giveBackCalls++;state.gi
 operateBrowser:async(botId,action,generation)=>{state.operationCalls.push({botId,action:{...action},generation});if(state.operateFailure)throw new Error(state.operateFailure);if(state.control!=='human'||generation!==state.generation)throw new Error('浏览器控制权已变化，请刷新后重试');if(action.action==='new'){if(action.pageId)throw new Error('新建不能指定旧页面');const id='new-'+(++state.newPages);state.pages.push({id,url:'about:blank',title:'新标签页',canGoBack:false,canGoForward:false});state.images[id]=image('purple');return state.selected=id}const page=state.pages.find(p=>p.id===action.pageId);if(!page)throw new Error('页面已关闭');if(action.action==='close'){state.pages=state.pages.filter(p=>p.id!==page.id);delete state.images[page.id];state.selected=state.pages[0]?.id??null;if(!state.selected){state.control='bot';state.generation++}return state.selected}if(action.action==='back'){page.url='https://a.example.test/previous';page.canGoBack=false;page.canGoForward=true}if(action.action==='forward'){page.url='https://a.example.test/form';page.canGoBack=true;page.canGoForward=false}return page.id}};
 state.previewInFlight=0;state.maxPreviewInFlight=0;state.previewScopes=[];state.openedTasks=[];Object.defineProperties(state,{observerCount:{get:()=>observers.size},visibilityListenerCount:{get:()=>visibilityListeners.size}});
 const previewTransport=client.browserPreview;client.browserPreview=(...args)=>{state.previewScopes.push(args[0]);state.previewInFlight++;state.maxPreviewInFlight=Math.max(state.maxPreviewInFlight,state.previewInFlight);return previewTransport(...args).finally(()=>state.previewInFlight--)};
+state.openedWebPages=[];state.savedListReads=0;state.savedPageCount=20;
+const savedClient={...client,browserPreview:async(scope,id,mode)=>{
+  const titles=['本周对账结果','支付业务本月各渠道的对账明细和差异汇总',...Array.from({length:18},(_,i)=>'往期报表 '+(i+1))];
+  titles[2]=titles[3]='渠道工作台';
+  const pages=titles.slice(0,state.savedPageCount).map((title,i)=>({id:'report-'+i,url:'https://example.test/'+i,title}));
+  if(mode==='list'){state.savedListReads++;return {pages,pageId:null,image:null,control:'bot',generation:1}}
+  if(mode===true && id==='report-19')throw new Error("Error invoking remote method 'bots:browser-preview': BotError: 当前同时打开的网页已达上限（6 个），请先关闭一个暂时不用的网页。");
+  if(mode===true && !state.openedWebPages.includes(id)){state.openedWebPages.push(id);await new Promise(done=>setTimeout(done,450))}
+  const pageId=state.openedWebPages.includes(id)?id:state.openedWebPages.at(-1)??null;
+  return {pages,pageId,image:pageId?image('green'):null,control:'bot',generation:1}
+}};
 const alternateClient={...client};const root=createRoot(document.getElementById('root'));const helpRoot=createRoot(document.getElementById('help'));state.showHelp=value=>helpRoot.render(value?<BotBrowserHelpCard client={client} scopeId='test-bot' instruction='同一请求首条说明'/>:null);
-state.target=(botId,alternate=false)=>root.render(<BotBrowserPanel botId={botId} client={alternate?alternateClient:client}/>);
+state.target=(botId,alternate=false)=>root.render(<BotBrowserPanel botId={botId} taskPages={botId==='work-history--bot'} client={botId==='work-history--bot'?savedClient:alternate?alternateClient:client}/>);
 state.unmount=()=>root.render(null);
 state.prepareResources=()=>{state.pages=[{id:'resource',url:'https://resource.example.test/',title:'资源回归页'}];state.images={resource:image('orange')};state.selected='resource';state.control='bot';state.helpInstruction=undefined;state.maxPreviewInFlight=0;state.target('resource-bot')};
 const works=[{id:'task-a',botId:'test-bot',title:'整理资料',state:'active',executionState:'running'}, {id:'task-b',botId:'test-bot',title:'核对报表',state:'active',executionState:'waiting_user',execution:{phase:'waiting_browser',waitingFor:[{kind:'browser',instruction:'请确认登录'}]}}, {id:'mock-text',botId:'test-bot',title:'不支持电脑的任务',state:'active',source:{transport:'mock'}}];
@@ -117,6 +140,8 @@ state.target('test-bot');`
           await Promise.all(
             [
               "src/renderer/src/components/bots/BotBrowserPanel.tsx",
+              "src/renderer/src/components/bots/BotBrowserPages.tsx",
+              "src/renderer/src/components/ui/dropdown-menu.tsx",
               "src/renderer/src/components/bots/BotBrowserHelpCard.tsx",
               "src/renderer/src/components/bots/BotTaskBrowser.tsx",
               "src/renderer/src/components/bots/BotWorkAttention.tsx",
@@ -143,7 +168,7 @@ state.target('test-bot');`
     delete env.ELECTRON_RUN_AS_NODE
     app = await _electron.launch({
       executablePath: createRequire(import.meta.url)("electron"),
-      args: [join(dir, "main.cjs")],
+      args: ["--use-mock-keychain", join(dir, "main.cjs")],
       env,
       timeout: 15000
     })
@@ -665,6 +690,7 @@ state.target('test-bot');`
     await page.waitForFunction(() => Boolean(window.browserPanelFixture.releaseTakeOver))
     await page.evaluate(() => window.browserPanelFixture.target("other-bot", true))
     await viewer.waitFor({ state: "detached" })
+    await page.waitForFunction(() => window.browserPanelFixture.previewScopes.at(-1) === "other-bot")
     // Returning to the same Bot/client still creates a new UI scope lifetime.
     await page.evaluate(() => window.browserPanelFixture.target("test-bot"))
     await preview.locator("img").waitFor()
@@ -898,6 +924,91 @@ state.target('test-bot');`
     assert.equal(await page.evaluate(() => window.browserPanelFixture.observerCount), 0,
       "main conversation attention card does not start screenshot polling")
     console.log("PASS task browser: one selected owner/poller, fixed task scope, proxied handoff/return on original lease")
+    await page.evaluate(() => window.browserPanelFixture.target("work-history--bot"))
+    const title = "支付业务本月各渠道的对账明细和差异汇总"
+    const overview = page.getByRole("button", { name: "查看网页，共 20 个" })
+    const switcher = page.getByRole("button", { name: "切换网页，共 20 个" })
+    const menu = page.getByRole("menu", { name: "任务网页" })
+    const option = (name: string) => menu.getByRole("menuitemradio", { name, exact: true })
+    await overview.waitFor()
+    for (const width of [580, 260]) {
+      await page.evaluate(width => { document.getElementById("root")!.style.width = width + "px" }, width)
+      assert.ok(await overview.evaluate(el => el.getBoundingClientRect().right <= el.parentElement!.getBoundingClientRect().right))
+      await overview.press("Enter")
+      await option(title).waitFor()
+      assert.equal(await menu.getByRole("menuitemradio").count(), 20)
+      assert.ok(await menu.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1))
+      await menu.press("Escape")
+      await menu.waitFor({ state: "hidden" })
+      assert.ok(await overview.evaluate(el => document.activeElement === el))
+    }
+    assert.deepEqual(await page.evaluate(() => window.browserPanelFixture.openedWebPages), [])
+    const capacityNotice = "当前同时打开的网页已达上限（6 个），请先关闭一个暂时不用的网页。"
+    await overview.click()
+    await option("往期报表 18").click()
+    await page.getByRole("alert").filter({ hasText: capacityNotice }).waitFor()
+    await page.getByRole("button", { name: "关闭提示", exact: true }).click()
+    await page.waitForFunction(() => window.browserPanelFixture.savedListReads > 0)
+    await overview.press("Enter")
+    await option(title).press("Enter")
+    const reportPreview = page.getByRole("button", { name: "查看" + title + "的浏览器预览", exact: true })
+    await reportPreview.waitFor()
+    assert.ok(await switcher.evaluate(el => el === document.activeElement))
+    assert.deepEqual(await page.evaluate(() => window.browserPanelFixture.openedWebPages), ["report-1"])
+    await reportPreview.click()
+    const viewerSwitcher = viewer.getByRole("button", {name: "切换网页，共 20 个"})
+    await viewerSwitcher.click()
+    await option("往期报表 18").click()
+    await viewer.getByRole("alert").filter({ hasText: capacityNotice }).waitFor()
+    await viewer.getByRole("img", { name: title + "的实时预览" }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.browserPanelFixture.openedWebPages), ["report-1"])
+    await viewerSwitcher.click()
+    await option(title).waitFor()
+    assert.equal(await menu.getByRole("menuitem").count(), 0)
+    assert.equal(await menu.getByRole("separator").count(), 0)
+    await menu.press("Escape")
+    await menu.waitFor({ state: "hidden" })
+    await viewer.press("Escape")
+    await viewer.waitFor({ state: "hidden" })
+    await reportPreview.and(page.locator(":focus")).waitFor()
+
+    await switcher.click()
+    const copies = option("渠道工作台")
+    assert.equal(await copies.count(), 2)
+    assert.equal(await menu.getByText(/^网页 \d+/).count(), 0)
+    await copies.first().click()
+    await page.getByRole("img", {name: "渠道工作台的实时预览"}).waitFor()
+    await switcher.press("Enter")
+    assert.equal(await copies.first().getAttribute("aria-checked"), "true")
+    await copies.first().press("ArrowDown")
+    await copies.last().and(page.locator(":focus")).waitFor()
+    await copies.last().press("Enter")
+    await page.waitForFunction(() => window.browserPanelFixture.openedWebPages.includes("report-3"))
+    await page.getByRole("img", {name: "渠道工作台的实时预览"}).waitFor()
+    await switcher.click()
+    assert.equal(await copies.last().getAttribute("aria-checked"), "true")
+    assert.equal(await menu.getByRole("menuitem").count(), 0)
+    assert.equal(await menu.getByRole("separator").count(), 0)
+    await menu.press("Escape")
+    await menu.waitFor({ state: "hidden" })
+    assert.deepEqual(await page.evaluate(() => window.browserPanelFixture.openedWebPages), ["report-1", "report-2", "report-3"])
+    await page.evaluate(() => {
+      window.browserPanelFixture.savedPageCount = 1
+      window.browserPanelFixture.openedWebPages = []
+      window.browserPanelFixture.visible(true)
+    })
+    const single = page.getByRole("button", {name: "打开网页：本周对账结果"})
+    await single.waitFor()
+    assert.equal(await page.getByRole("button", {name: /共 1 个/}).count(), 0)
+    await single.press("Enter")
+    const onlyPreview = page.getByRole("button", {name: "查看本周对账结果的浏览器预览"})
+    await onlyPreview.waitFor()
+    assert.equal(await page.getByRole("button", {name: /切换网页/}).count(), 0)
+    assert.ok(await onlyPreview.evaluate(el => el === document.activeElement))
+    await onlyPreview.click()
+    assert.equal(await viewer.getByRole("button", {name: /切换网页/}).count(), 0)
+    await viewer.press("Escape")
+    console.log("PASS task preview: single page, collapsed 20-page picker, duplicate titles, keyboard, narrow layouts, enlarged viewer, restore on selection and capacity errors")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: browser preview recovery, current control metadata, exact-page navigation/new/close, stale leases, frame isolation and hidden capture lifecycle"

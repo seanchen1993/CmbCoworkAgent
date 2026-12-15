@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../../shared/bots/telemetry"
 import type { BotSkillDispatch } from "./bot-skill-dispatch"
 import type { BrowserWindow } from "electron"
 import { AsyncLocalStorage } from "node:async_hooks"
@@ -134,6 +135,8 @@ export interface AgentGoalControlResult {
  * that their lease or security policy belongs to the desktop.
  */
 export interface AgentRunExecutionContext {
+  /** Assigned by the Bot host, never accepted from an invoke payload. */
+  botTrace?: BotTraceAttribution
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
   source: StandardTurnSource
@@ -233,13 +236,15 @@ export interface AgentRunExecutionContext {
     Promise<import("../../shared/file-attachment").SubmittedChatImage[]>
   /** Revalidate live ownership immediately before a provider request uses a prepared Bot image. */
   resumeBotChatImageMessageId?: string
+  recalledBotImageSource?: () => string | undefined
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */
   persistedUserInputProjections?: (messageIds: readonly string[]) => ReadonlyMap<string, string | null>
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.
    * Undefined ends that opportunity; tools, compaction and leaf models do not expose it. */
-  onModelRequestState?: (interrupt: (() => boolean) | undefined) => void
+  onModelRequestState?: (interrupt: (() => boolean) | undefined, checkpointId?: string) => void
+  restartWorkId?: string
   /** Trusted local Bot only. Resume its exact yielded model checkpoint without adding a message. */
   resumeCheckpointId?: string
   /** Trusted local Bot continuation. Keep newer completed conversation history instead of restoring its old branch. */

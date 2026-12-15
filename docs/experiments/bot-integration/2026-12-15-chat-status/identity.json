@@ -1,0 +1,48 @@
+{
+  "method": "Offline read-only identity replay. Pending question and running signals simulated. Input from synthetic SQLite rows only. No provider calls.",
+  "commit": "86e475bf118c4795a51953df1b4bb8bfd74145b3",
+  "runs": [
+    {
+      "key": "20261215021738Z-2b1fe827",
+      "kind": "offline validation of the post-run synthetic profile, no model request",
+      "utc": "2026-12-15T02:24:40.649Z",
+      "mode": "connect_current",
+      "hasSource": false,
+      "groupContextPresent": true,
+      "audienceStoredMatchesContext": true,
+      "audienceStoredMatchesThread": true,
+      "audienceOmittedFromSummary": true,
+      "runtimeFallbackIsDesktop": true,
+      "fallbackMatchesThread": false,
+      "identityCheckWithRuntimeFallback": false,
+      "identityCheckWithOriginalAudience": true,
+      "identityCheckWithWrongGroup": false,
+      "runtimeReadAvailable": false,
+      "inputRegistryReads": 0,
+      "simulatedActiveWait": "waiting_interaction",
+      "postRunState": "completed",
+      "postRunProjectionWithNoActiveRun": "unavailable"
+    },
+    {
+      "key": "20261215022735Z-02a93a81",
+      "kind": "offline validation of the post-run synthetic profile, no model request",
+      "utc": "2026-12-15T02:28:33.802Z",
+      "mode": "desktop",
+      "hasSource": false,
+      "groupContextPresent": false,
+      "audienceStoredMatchesContext": true,
+      "audienceStoredMatchesThread": true,
+      "audienceOmittedFromSummary": true,
+      "runtimeFallbackIsDesktop": true,
+      "fallbackMatchesThread": true,
+      "identityCheckWithRuntimeFallback": true,
+      "identityCheckWithOriginalAudience": true,
+      "identityCheckWithWrongGroup": false,
+      "runtimeReadAvailable": true,
+      "inputRegistryReads": 1,
+      "simulatedActiveWait": "waiting_user_input",
+      "postRunState": "completed",
+      "postRunProjectionWithNoActiveRun": "idle"
+    }
+  ]
+}

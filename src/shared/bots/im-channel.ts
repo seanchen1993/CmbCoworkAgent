@@ -1,4 +1,5 @@
 import { assertRemoteImEventV1, type RemoteImEventV1 } from "../im-gateway-contract"
+import type { BotImMessageReply } from "./message-reply"
 
 /** Persisted in the Bot control database. A channel grant identifies a request, not this scope. */
 export interface BotThreadContext {
@@ -25,6 +26,11 @@ export interface BotThreadContext {
 export function usesBotMainThread(mode: unknown): mode is "connect_current" | "reuse_bot_thread" {
   return mode === "connect_current" || mode === "reuse_bot_thread"
 }
+
+/** Local to this Bot binding. The gateway does not interpret publication preferences. */
+export type BotGroupPublicationMode = "key_updates" | "sync_conversation" | "manual"
+export type BotGroupComposerIntent = "group" | "app" | "sync"
+export type BotGroupDeliveryState = "queued" | "accepted" | "unknown" | "blocked" | "failed"
 
 export type BotGroupContextSelection =
   | { mode: "connect_current" }
@@ -102,6 +108,7 @@ export function botImCardRoute(binding: Pick<BotImBinding, "id" | "kind" | "vers
 }
 
 export type BotImCommand =
+  | { action: "resume_work"; bindingId: string; expectedVersion: number; eventId: string }
   | { action: "create"; botId: string; kind: "dm" | "group"; label: string }
   | { action: "list"; botId: string; before?: string }
   | { action: "revoke"; bindingId: string; expectedVersion: number }
@@ -115,6 +122,9 @@ export interface BotImConversation {
   id: string
   botId: string
   bindingId: string
+  bindingVersion?: number
+  publicationMode?: BotGroupPublicationMode
+  showPublicationUpgrade?: boolean
   /** Local stable scope. The visible binding id still identifies this entrance. */
   groupScopeId?: string
   /** Native execution thread after the local route becomes ready. */
@@ -234,16 +244,32 @@ export interface BotImReplacement {
   version: number
 }
 
+export interface BotQuestionGroupShare {
+  groupName: string
+  state: "ready" | "sent"
+}
+
 export interface BotImClient {
+  questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(
     botId: string,
     threadId: string,
     callId: string
   ): Promise<import("./mock-channel").BotFileDeliveryStatus[]>
-  retryFile?(botId: string, id: string): Promise<void>
+  retryFile?(botId: string, id: string, bindingId?: string): Promise<void>
+  retryGroupText?(botId: string, bindingId: string, receiptId: string): Promise<void>
+  exportDeliveredFile?(botId: string, bindingId: string, receiptId: string, snapshot: string): Promise<boolean>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
-  sendConversation?(botId: string, bindingId: string, requestId: string, text: string): Promise<void>
+  attachFiles?(botId: string, bindingId: string, count: number, chars: number): Promise<import("../file-attachment").FileAttachment[]>
+  messageReply?(botId: string, bindingId: string, messageId: string): Promise<BotImMessageReply>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference, quote?: BotImMessageReply): Promise<void>
+  setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
+  dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
+  stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>
+  shareStage?(botId: string, source: BotGroupStageSource, bindingId: string, version: number, fingerprint: string): Promise<BotGroupDeliveryState>
+  shareDetails?(botId: string, workId: string, messageId: string): Promise<{ summary: string; files: string[]; groupScopeId?: string; replyBinding?: { id: string; version: number } }>
+  shareWorkResult?(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number): Promise<BotGroupDeliveryState>
   stopConversation(botId: string, conversationId: string): Promise<void>
   conversationWorks?(
     botId: string,
@@ -262,7 +288,7 @@ export interface BotImClient {
     bindingId: string,
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
-  status(): Promise<{ connected: boolean; available: boolean; scope?: string }>
+  status(): Promise<{ connected: boolean; available: boolean; scope?: string; simulatorUrl?: string }>
   /** The local conversation identifies the original group and account, including for a reconnect receipt. */
   conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>
@@ -300,4 +326,20 @@ export interface BotGroupTarget {
   name: string
   description: string
   available: boolean
+}
+
+
+export interface BotGroupStageSource {
+  threadId: string
+  messageId: string
+  workId?: string
+}
+
+export interface BotStageShareDetails {
+  /** Only a published result can be sent with attachment indexes via shareWorkResult. */
+  workResult?: { workId: string; messageId: string; files: string[] }
+  summary: string
+  fingerprint: string
+  groupScopeId?: string
+  replyBinding?: { id: string; version: number }
 }

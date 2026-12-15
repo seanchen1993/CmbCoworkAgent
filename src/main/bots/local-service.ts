@@ -18,7 +18,6 @@ import { announceBotResultMessage, persistScheduledBotResultMessage } from "./wo
 import { BotMemoryService } from "./memory"
 import { computeNextRunAt } from "../storage"
 import { BotBrowserService } from "./browser"
-import { startElectronBotBrowser } from "./electron-browser-engine"
 import { botDirectory } from "./paths"
 import { createBotMemoryMaintainer } from "./memory-summary-adapter"
 import { isBotMemoryEnabled } from "./memory-policy"
@@ -29,7 +28,7 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
   setBotHistoryInputSource } from "./history-input-projection"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
-import { getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
+import { bindWorkUserInputResponse, getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
@@ -75,8 +74,16 @@ export function getBotGroupFileWorkspace(groupId: string): string {
 }
 
 export function getBotBrowserService(): BotBrowserService {
-  return (browser ??= new BotBrowserService(
-    () => startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile")),
+  if (!browser) getLocalBotHost()
+  return browser!
+}
+
+function createBotBrowserService(store: BotStore): BotBrowserService {
+  return new BotBrowserService(
+    async () => {
+      const { startElectronBotBrowser } = await import("./electron-browser-engine")
+      return startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile"))
+    },
     (scope) => {
       if (scope.startsWith("work-")) {
         const [workId, botId] = scope.slice(5).split("--")
@@ -117,8 +124,10 @@ export function getBotBrowserService(): BotBrowserService {
             : scope
       )
     },
-    (viewer, scope) => getLocalBotHost().hasPersonalBrowserScope(viewer, scope)
-  ))
+    (viewer, scope) => getLocalBotHost().hasPersonalBrowserScope(viewer, scope),
+    undefined, undefined,
+    { get: scope => store.getWorkBrowserTabs(scope), set: (scope, tabs) => store.setWorkBrowserTabs(scope, tabs) }
+  )
 }
 
 export function getBotMemoryService(): BotMemoryService {
@@ -314,22 +323,25 @@ export function getLocalBotHost(): LocalBotHost {
     const reclaimImageInputs = () => sweepBotImageInputs(root => store.managedImageSnapshotPaths(root))
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()
+    browser = createBotBrowserService(store)
     host = new LocalBotHost(
       store,
       {
         ...createLocalBotRunPort(
           getBotMemoryService(),
           getLocalBotHost,
-          getBotBrowserService(),
+          browser,
           summaries
         ),
         ...botWorkApprovals,
         reclaimImageInputs,
-        validateSkillSelection: async (selection) => {
+        validateSkillSelection: async (selection, bot) => {
           const { validateExplicitSkillReference } = await import("../agent/standard-thread-turn")
-          const error = await validateExplicitSkillReference(selection, undefined, undefined, true)
+          const { withBotTemplate } = await import("./template-scope")
+          const error = await withBotTemplate(bot, () => validateExplicitSkillReference(selection, undefined, bot.allowedSkillNames ?? undefined, true))
           if (error) throw new BotError("CONFLICT", error)
         },
+        bindWorkUserInputResponse,
         subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
         pendingUserInput: (task) => {
           const lease = getLocalThreadRunLease(task.threadId)
@@ -404,6 +416,7 @@ export function getLocalBotHost(): LocalBotHost {
     })
     return host
   } catch (error) {
+    browser = undefined
     database.close()
     database = undefined
     throw error

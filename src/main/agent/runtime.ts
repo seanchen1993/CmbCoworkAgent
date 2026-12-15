@@ -1,3 +1,7 @@
+import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
+import { getMcpConnectors } from "../storage"
+import { isBotSkill } from "../../shared/bots/skill-selection"
+import { isBotRuntime, templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
@@ -234,7 +238,7 @@ import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
 import {
   flushStrict,
   getLegacyImportedToolOccurrenceSources,
-  getThreadCore,
+  getThreadMetadataRow,
   getThreadMessageIdentityContext,
   getThreadMessageProviderOccurrencesBeforeUser,
   getThreadTranscriptBoundaryOrdinal,
@@ -432,7 +436,6 @@ import {
 import { createEagerMcpTool } from "../mcp/langchain-tool"
 import { waitForAbort } from "../utils/wait-for-abort"
 import {
-  autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport,
   shouldPreparePlaywrightInAppBrowser
 } from "../browser/cdp/playwright-mcp-bridge"
@@ -743,6 +746,7 @@ const BOT_BROWSER_ACTIONS = new Set([
   "fill",
   "press",
   "scroll",
+  "screenshot",
   "close",
   "upload",
   "dialog",
@@ -1399,19 +1403,12 @@ export function createEagerMcpTools(
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
         invoke: async (_idOrAlias, args) => {
-          if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
+          if (shouldPreparePlaywrightInAppBrowser(tool)) {
             return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
               requireBrowserTarget: true
             })
           }
-          return invokeMcpToolWithPlaywrightInAppBrowserSupport({
-            tool,
-            workspacePath: context.workspacePath,
-            threadId: context.threadId,
-            signal: context.inAppBrowserSignal,
-            args,
-            invoke: () => capabilityService.invoke(tool.capabilityId, args)
-          })
+          return capabilityService.invoke(tool.capabilityId, args)
         },
         invalidate: capabilityService.invalidate.bind(capabilityService),
         close: capabilityService.close.bind(capabilityService)
@@ -1771,23 +1768,6 @@ export function createScopedMcpCapabilityService(
 
       const effectiveArgs = mergeUpdatedInput(args, preResult?.updatedInput)
 
-      const tabsTool =
-        tool.toolName === "browser_tabs"
-          ? tool
-          : (snapshot.tools.find(
-              (candidate) =>
-                candidate.providerKey === tool.providerKey && candidate.toolName === "browser_tabs"
-            ) ?? null)
-
-      const targetPrepared = await autoSelectPlaywrightInAppBrowserTab({
-        tool,
-        tabsTool,
-        capabilityService: service,
-        workspacePath: baseContext.workspacePath,
-        threadId: baseContext.threadId,
-        signal
-      })
-
       signal?.throwIfAborted()
       if (pluginId) hookScope.activatePlugin(pluginId)
       const result = await invokeMcpToolWithPlaywrightInAppBrowserSupport({
@@ -1796,7 +1776,8 @@ export function createScopedMcpCapabilityService(
         threadId: baseContext.threadId,
         signal,
         args: effectiveArgs,
-        prepareBeforeInvoke: options?.requireBrowserTarget === true && !targetPrepared,
+        prepareBeforeInvoke: options?.requireBrowserTarget === true ||
+          (tool.toolName !== "browser_close" && !!getGlobalBrowserService()),
         invoke: async () => {
           try {
             return await invokeTool(tool.capabilityId, effectiveArgs)
@@ -2792,7 +2773,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       )
     })
   }
-  const subagentSummarizationOptions = {
+  const createSubagentSummarizationOptions = () => ({
     ...summarizationBaseOptions,
     stateOwnerConfigKey: SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY,
     model: configureContextCompactionModel(summarizationModel),
@@ -2802,7 +2783,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     ...(summarizationFallbackModel && {
       fallbackModel: configureContextCompactionModel(summarizationFallbackModel)
     })
-  }
+  })
 
   const shellMonitors = new WeakSet<object>()
   const shellTaskBackend = backend instanceof LocalSandbox ? backend : undefined
@@ -3181,12 +3162,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     shellMonitors,
     { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId }
   )
-  const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
-    toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
-  )
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const subagentMiddleware: any[] = [
+  const createSubagentMiddleware = (): any[] => [
     ...(soloTaskTraceManager ? [soloTaskTraceManager.middleware] : []),
     // FIRST for the same reason as the main agent: reject recovered-malformed
     // calls before any tool lifecycle (hooks/fuse/task-mmd) can observe them.
@@ -3206,10 +3184,12 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
     createTurnCompletionGateMiddleware({ todoGateEnabled: false }),
-    subagentToolConcurrencyMiddleware,
+    createGradedToolConcurrencyMiddleware(
+      toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
+    ),
     ...(toolHookMiddleware ? [toolHookMiddleware] : []),
     toolErrorMiddleware,
-    createCmbSummarizationMiddleware(subagentSummarizationOptions),
+    createCmbSummarizationMiddleware(createSubagentSummarizationOptions()),
     anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
     // Same malformed tool-call recovery as the main agent — task subagents call
     // the same OpenAI-compatible endpoint and can be handed truncated JSON too.
@@ -3467,7 +3447,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               createSubAgentMiddleware({
                 defaultModel: model,
                 defaultTools: taskDefaultTools,
-                defaultMiddleware: subagentMiddleware,
+                defaultMiddleware: createSubagentMiddleware(),
                 defaultInterruptOn: null,
                 subagents: availableSubagents,
                 generalPurposeAgent: false,
@@ -5219,7 +5199,7 @@ export interface CreateAgentRuntimeOptions {
    * Doubles as the turn-completion gate's run key (same physical run). */
   currentRunMessageQueueOwnerToken?: string
   /** Foreground model call only; not inherited by compaction, workers or subagents. */
-  onPrimaryModelRequestState?: (active: boolean) => void
+  onPrimaryModelRequestState?: (active: boolean, checkpointId?: string) => void
   /** Notice sink for turn-completion-gate recoveries (empty reply retried, …). */
   onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
   /** Trusted main-turn delivery only; not forwarded to leaf agents. */
@@ -5469,6 +5449,8 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** Only original group work may offer its owner a verified deadline before it waits. */
+  beforeGroupQuestion?(threadId: string, changedDeadline: string | null): Promise<void>
   /** The request is registered and visible to the UI. */
   onApprovalPending?(request: ApprovalRequest): void
   onWaitStart(event: RuntimeInteractionWaitEvent): void | Promise<void>
@@ -5590,7 +5572,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
 
   const runtimeThreadMetadata: Record<string, unknown> = (() => {
     try {
-      const threadRow = getThreadCore(threadId)
+      const threadRow = getThreadMetadataRow(threadId)
       return threadRow?.metadata ? (JSON.parse(threadRow.metadata) as Record<string, unknown>) : {}
     } catch {
       console.warn("[Runtime] Failed to parse thread metadata for memory settings")
@@ -6285,10 +6267,11 @@ ${subagentShellGuidance}
 - edit_file: edit a file in the filesystem
 - glob: find files matching a pattern (e.g., "**/*.py")
 - grep: search for literal text within files (NOT regex). Do NOT use "|", ".*" or other regex syntax — call grep once per term instead.
-The workspace root is: ${fileRoot}`
+The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
 
-  const skillLifecycleRootSources = await getEnabledSkillsSources()
-  const skillsSources = await getEnabledSkillMiddlewareSources()
+  const bundledRoots = templateSkills()
+  const skillLifecycleRootSources = [...await getEnabledSkillsSources(), ...bundledRoots]
+  const skillsSources = [...await getEnabledSkillMiddlewareSources(), ...bundledRoots]
   console.log(
     "[Runtime] Raw skills sources from getEnabledSkillsSources():",
     skillLifecycleRootSources
@@ -6312,16 +6295,24 @@ The workspace root is: ${fileRoot}`
 
   const allSkillsSources = combineSkillMiddlewareSources(skillsSources, pluginSkillsSources)
   const sessionAllowedSkillNames = allowedSkillNames
+  const includeTemplateSkill = templateSkillFilter()
   const allowedSkillRootDirs =
-    sessionAllowedSkillNames === undefined
+    sessionAllowedSkillNames === undefined && (!includeTemplateSkill || includeTemplateSkill === isBotSkill)
       ? undefined
-      : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames)
+      : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames, includeTemplateSkill)
   const skillLifecycleSources = [...skillLifecycleRootSources, ...pluginSkillSourceMetadata]
-  backend.setHiddenSkillDirs(getDisabledSkillDirs())
-  backend.setAllowedSkillNames(sessionAllowedSkillNames)
+  const hiddenSkillDirs = [...getDisabledSkillDirs()]
+  // Reuse the lifecycle inventory so an unrestricted Bot never needs a second disk scan.
+  const visibleSkill = includeTemplateSkill && ((skill: { name: string; rootDir: string }) => {
+    if (includeTemplateSkill(skill)) return true
+    hiddenSkillDirs.push(skill.rootDir)
+    return false
+  })
   backend.setSkillLifecycleRegistry(
-    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources) : undefined
+    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources, undefined, visibleSkill) : undefined
   )
+  backend.setHiddenSkillDirs(hiddenSkillDirs)
+  backend.setAllowedSkillNames(sessionAllowedSkillNames)
   console.log("[Runtime] All skills sources combined:", allSkillsSources)
   console.log("[Runtime] All skills sources count:", allSkillsSources.length)
   console.log("[Runtime] Skills sources:", skillsSources, "Plugin skills:", pluginSkillsSources)
@@ -6512,7 +6503,7 @@ The workspace root is: ${fileRoot}`
     console.warn("[Runtime] Failed to check LSP config:", e)
   }
 
-  if (!disableMcpTools && !isConstrainedCoordinatorWorker) {
+  if (!disableMcpTools && !isConstrainedCoordinatorWorker && !isBotRuntime() && !options.botCommunication) {
     extraTools.push(
       ...(await createInAppBrowserAgentTools(allMcpTools, {
         workspacePath,
@@ -7065,6 +7056,9 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             coordinatorWorkerRole: workerInput.role,
             coordinatorWorkerWorkload: workerInput.workload,
             harnessFeature: traceContext.harnessFeature,
+            conversation: traceContext.conversation,
+            botTrace: traceContext.botTrace,
+            triggerSource: traceContext.triggerSource,
             includeSkillEval: false
           },
           "CoordinatorWorker"

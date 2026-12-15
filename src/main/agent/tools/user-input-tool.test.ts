@@ -66,6 +66,18 @@ describe("Original user-input option normalization", () => {
       })
     ).rejects.toThrow()
   })
+  it("passes only a verified deadline to the owning Bot and always registers the original question", async () => {
+    const beforeGroupQuestion = vi.fn(async () => { throw Error("optional publication unavailable") })
+    const onWaitStart = vi.fn()
+    const tool = createRequestUserInputTool({ threadId: "group-work", enableBotQuestionOptions: true,
+      interactionWaitHooks: { beforeGroupQuestion, onWaitStart, onWaitEnd: vi.fn() } })
+    const questions = [{ id: "batch", header: "数量", question: "第二批多少件？", options: [{ label: "三件" }] }]
+    for (const changedDeadline of ["今天 16:30", null, undefined]) await tool.invoke({ questions, changedDeadline })
+    expect(beforeGroupQuestion.mock.calls).toEqual([["group-work", "今天 16:30"], ["group-work", null], ["group-work", null]])
+    expect(fixture.request).toHaveBeenCalledTimes(3)
+    expect(fixture.request.mock.calls[0][0]).toMatchObject({ requestId: onWaitStart.mock.calls[0][0].id, threadId: "group-work" })
+    expect(fixture.request.mock.calls[0][0]).not.toHaveProperty("changedDeadline")
+  })
   it.each([true, false])(
     "keeps filtering and ignored receipts with auto resolution %s",
     async (allowAutoResolution) => {

@@ -1,0 +1,601 @@
+{
+  "units": "MiB (macOS process-tree physical footprint)",
+  "recordedSampleOrder": [
+    "before-1",
+    "before-3",
+    "pilot-after-1",
+    "before-2",
+    "after-3",
+    "after-2",
+    "after-1"
+  ],
+  "comparison": [
+    {
+      "variant": "before",
+      "trial": 1,
+      "graceMs": 1000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 125.3,
+          "processes": 5,
+          "readingsMiB": [
+            125.2,
+            125.3,
+            125.4
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 494.5,
+          "processes": 11,
+          "readingsMiB": [
+            492.9,
+            494.5,
+            494.6
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 486.9,
+          "processes": 11,
+          "readingsMiB": [
+            486.8,
+            486.9,
+            486.9
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 478.1,
+          "processes": 11,
+          "readingsMiB": [
+            478.1,
+            478.1,
+            478.3
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "naturalIdle": {
+          "mib": 454.6,
+          "processes": 11,
+          "readingsMiB": [
+            454.5,
+            454.6,
+            454.6
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "manuallyClosedIdle": {
+          "mib": 179.1,
+          "processes": 5,
+          "readingsMiB": [
+            179,
+            179.1,
+            179.1
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 474,
+      "firstReleaseMs": null,
+      "lastReleaseMs": null
+    },
+    {
+      "variant": "after",
+      "trial": 1,
+      "graceMs": 1000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 126,
+          "processes": 5,
+          "readingsMiB": [
+            125.9,
+            126,
+            126
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 485.5,
+          "processes": 11,
+          "readingsMiB": [
+            484.6,
+            485.5,
+            485.6
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 331.2,
+          "processes": 8,
+          "readingsMiB": [
+            331.2,
+            331.2,
+            331.2
+          ],
+          "botPagesOpen": [
+            false,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 189.2,
+          "processes": 5,
+          "readingsMiB": [
+            189.2,
+            189.2,
+            189.2
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "naturalIdle": {
+          "mib": 176.7,
+          "processes": 5,
+          "readingsMiB": [
+            176.7,
+            176.7,
+            176.8
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 525,
+      "firstReleaseMs": 1218,
+      "lastReleaseMs": 1209
+    },
+    {
+      "variant": "before",
+      "trial": 2,
+      "graceMs": 1000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 125.2,
+          "processes": 5,
+          "readingsMiB": [
+            125.1,
+            125.2,
+            125.2
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 495,
+          "processes": 11,
+          "readingsMiB": [
+            493.9,
+            495,
+            497.7
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 487.4,
+          "processes": 11,
+          "readingsMiB": [
+            479.1,
+            487.4,
+            487.5
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 478.5,
+          "processes": 11,
+          "readingsMiB": [
+            478.5,
+            478.5,
+            478.8
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "naturalIdle": {
+          "mib": 461.6,
+          "processes": 11,
+          "readingsMiB": [
+            461.6,
+            461.6,
+            461.6
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "manuallyClosedIdle": {
+          "mib": 184.1,
+          "processes": 5,
+          "readingsMiB": [
+            184,
+            184.1,
+            184.1
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 471,
+      "firstReleaseMs": null,
+      "lastReleaseMs": null
+    },
+    {
+      "variant": "after",
+      "trial": 2,
+      "graceMs": 1000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 125.4,
+          "processes": 5,
+          "readingsMiB": [
+            125.3,
+            125.4,
+            125.5
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 483.7,
+          "processes": 11,
+          "readingsMiB": [
+            482.7,
+            483.7,
+            483.8
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 331.1,
+          "processes": 8,
+          "readingsMiB": [
+            331.1,
+            331.1,
+            339.5
+          ],
+          "botPagesOpen": [
+            false,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 188.5,
+          "processes": 5,
+          "readingsMiB": [
+            188.5,
+            188.5,
+            188.5
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "naturalIdle": {
+          "mib": 179.7,
+          "processes": 5,
+          "readingsMiB": [
+            179.6,
+            179.7,
+            179.7
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 451,
+      "firstReleaseMs": 1214,
+      "lastReleaseMs": 1300
+    },
+    {
+      "variant": "before",
+      "trial": 3,
+      "graceMs": 30000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 126,
+          "processes": 5,
+          "readingsMiB": [
+            125.9,
+            126,
+            126
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 489.1,
+          "processes": 11,
+          "readingsMiB": [
+            487.1,
+            489.1,
+            489.2
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 431.8,
+          "processes": 11,
+          "readingsMiB": [
+            431.7,
+            431.8,
+            431.8
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 426,
+          "processes": 11,
+          "readingsMiB": [
+            425.8,
+            426,
+            426
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "naturalIdle": {
+          "mib": 423,
+          "processes": 11,
+          "readingsMiB": [
+            422.8,
+            423,
+            423.1
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "manuallyClosedIdle": {
+          "mib": 156.7,
+          "processes": 5,
+          "readingsMiB": [
+            156.6,
+            156.7,
+            156.9
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 509,
+      "firstReleaseMs": null,
+      "lastReleaseMs": null
+    },
+    {
+      "variant": "after",
+      "trial": 3,
+      "graceMs": 30000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 125.7,
+          "processes": 5,
+          "readingsMiB": [
+            125.5,
+            125.7,
+            125.7
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 492.1,
+          "processes": 11,
+          "readingsMiB": [
+            492,
+            492.1,
+            492.1
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 307.8,
+          "processes": 8,
+          "readingsMiB": [
+            307.8,
+            307.8,
+            307.8
+          ],
+          "botPagesOpen": [
+            false,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 168.1,
+          "processes": 5,
+          "readingsMiB": [
+            165.5,
+            168.1,
+            168.2
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "naturalIdle": {
+          "mib": 165.2,
+          "processes": 5,
+          "readingsMiB": [
+            165,
+            165.2,
+            165.2
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 466,
+      "firstReleaseMs": 30324,
+      "lastReleaseMs": 30209
+    }
+  ],
+  "pilot": [
+    {
+      "variant": "after",
+      "trial": 1,
+      "graceMs": 1000,
+      "electron": "39.8.10",
+      "arch": "arm64",
+      "platform": "darwin",
+      "samples": {
+        "panel": {
+          "mib": 125.6,
+          "processes": 5,
+          "readingsMiB": [
+            125.5,
+            125.6,
+            125.7
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "sixActive": {
+          "mib": 495.9,
+          "processes": 11,
+          "readingsMiB": [
+            493.9,
+            495.9,
+            496
+          ],
+          "botPagesOpen": [
+            true,
+            true
+          ]
+        },
+        "firstDelivered": {
+          "mib": 341.6,
+          "processes": 8,
+          "readingsMiB": [
+            341.6,
+            341.6,
+            341.6
+          ],
+          "botPagesOpen": [
+            false,
+            true
+          ]
+        },
+        "bothDelivered": {
+          "mib": 198.3,
+          "processes": 5,
+          "readingsMiB": [
+            198.3,
+            198.3,
+            198.3
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        },
+        "naturalIdle": {
+          "mib": 189.7,
+          "processes": 5,
+          "readingsMiB": [
+            189.6,
+            189.7,
+            189.7
+          ],
+          "botPagesOpen": [
+            false,
+            false
+          ]
+        }
+      },
+      "firstBotMs": 481,
+      "firstReleaseMs": 1306,
+      "lastReleaseMs": 1244
+    }
+  ]
+}

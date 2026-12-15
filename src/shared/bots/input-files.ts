@@ -9,6 +9,7 @@ export interface BotInputFile {
   botId: string
   /** Desktop composer scope that retained this selection. */
   workId?: string
+  imScope?: string
   file: Pick<FileAttachment, "filename" | "filePath" | "mimeType" | "size">
   /** Present only on new picker receipts; older references cannot grant cross-task input. */
   attachment?: FileAttachment

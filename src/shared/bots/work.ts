@@ -1,3 +1,12 @@
+export interface BotWorkOutcomeReport {
+  status: "in_progress" | "blocked" | "in_review" | "complete_request"
+  summary: string
+  evidence?: string
+  waitingExternal?: boolean
+  waitingOn?: string
+  blockedReason?: string
+  actionHint?: string
+}
 import type { BotWorkConversationLink } from "./conversation"
 import type { BotTask, BotTaskState, BotConversationActivity, BotMessageMention } from "./contracts"
 import type { BotMockSource } from "./mock-channel"
@@ -79,6 +88,17 @@ export interface BotWorkItem extends BotWorkSummary {
   audienceKey: string
   threadInitialized: boolean
 }
+
+export function isDesktopWork(work: Pick<BotWorkItem, "source" | "audienceKey">): boolean {
+  return !work.source && work.audienceKey === "desktop"
+}
+
+
+/** Private work reactions follow the current audience, even when history came from desktop. */
+export function supportsBotWorkReactions(work: Pick<BotWorkItem, "audienceKey" | "source" | "conversation">): boolean {
+  return isDesktopWork(work) && (!work.conversation || work.conversation.state === "bound")
+}
+
 /** A channel switch preserves an existing native thread’s identity. */
 export function nativeBotWorkAudience(work: Pick<BotWorkItem, "audienceKey" | "threadContext">) {
   return work.threadContext?.nativeWorkAudience ?? work.audienceKey
@@ -95,6 +115,13 @@ export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" 
   return work.source
     ? work.source.transport === "im" && work.source.audienceKey === work.audienceKey
     : work.audienceKey === "desktop"
+}
+/** A host-admitted App request may use the original work, without an IM execution grant. */
+export function isAppGroupWorkRequest(task: BotTask, work: BotWorkItem): boolean {
+  const scope = work.threadContext?.groupScopeId
+  return !!scope && !task.mockSource && task.botId === work.botId &&
+    task.workId === work.id && task.threadId === work.threadId && task.origin.appGroupBindingId === scope &&
+    task.threadContext?.groupScopeId === scope && work.audienceKey === `im:${scope}`
 }
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
@@ -199,8 +226,9 @@ export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
 
 export interface BotWorkClient {
+  activityPage?(botId: string, groupId?: string, cursor?: string): Promise<BotWorkPage>
   recentForGroupImport?(botId: string): Promise<string[]>
-  pendingQuestions?(botId: string, groupId?: string): Promise<BotWorkInteraction[]>
+  pendingQuestions?(botId: string, groupId?: string, workId?: string): Promise<BotWorkInteraction[]>
   answerQuestion?(botId: string, taskId: string, response: UserInputResponse, groupId?: string): Promise<void>
   control?(input: BotWorkControlInput): Promise<BotWorkItem>
   controlPending?(botId: string, workId: string, taskId?: string): Promise<BotWorkControlPending>

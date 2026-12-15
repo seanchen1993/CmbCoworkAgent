@@ -332,6 +332,9 @@ function createWorkflowSubagentTrace(
       workflowPhase,
       workflowAgentLabel: request.label,
       harnessFeature: parent.harnessFeature,
+      conversation: parent.conversation,
+      botTrace: parent.botTrace,
+      triggerSource: parent.triggerSource,
       includeSkillEval: false
     },
     "Workflow"

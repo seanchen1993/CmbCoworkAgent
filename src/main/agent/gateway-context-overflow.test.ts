@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { Command } from "@langchain/langgraph"
+import { DEFAULT_MODEL_RETRY_SETTINGS } from "../../shared/model-retry-settings"
 import { configureContextCompactionModel } from "./context-compaction"
 import { contextWindowFromError } from "./context-compaction-recovery"
 import * as storage from "../storage"
@@ -350,6 +351,7 @@ function finalResponse(): Response {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] })
   vi.setSystemTime(new Date("2026-11-03T22:30:00+08:00"))
+  vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue(DEFAULT_MODEL_RETRY_SETTINGS)
   vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })
 })
 

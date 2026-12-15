@@ -833,6 +833,7 @@ export interface PluginManifest {
 }
 
 export interface PluginMetadata {
+  artifactDigest?: string
   id: string
   name: string
   version: string

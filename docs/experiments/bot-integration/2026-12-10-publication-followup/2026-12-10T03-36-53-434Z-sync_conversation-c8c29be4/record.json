@@ -1,0 +1,157 @@
+{
+  "startedAt": "2026-12-10T03:36:53.444Z",
+  "mode": "sync_conversation",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "runtimeSha256": "79036d5409e5d8c741f15722f1e185a1c9267e499f75dab43fe0223335ca05af",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "403816a62026fa1dee2ab6cf1381d5f1c591b8805f2b6ebbc3e5148a0ebbfa52",
+  "scenario": "instant",
+  "fixture": "演练批次核准单\n负责人已签字确认：今天交付从15:00改为16:30。\n三笔核准数量（件）：A=108，B=113，C=147。\n",
+  "status": "passed",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，直接用文件读取工具读取，无需运行命令或写文件。算好后用一句话给本群合计和交期。",
+      "startedAt": "2026-12-10T03:36:57.424Z",
+      "settled": true,
+      "appReplies": [
+        "正在读取 ledger.txt，稍后一句话给出三笔数量合计与核准交期。",
+        "三笔数量合计 368 件，核准交期为今天 16:30（原定 15:00，负责人已签字确认改为 16:30）。\n\n[查看原任务结果](#bot-history/fb03efc1-2a4f-4652-90e2-2c8f782b80ac/7085905a-3c59-4ee9-ba23-c74ae04fc822/ef89f1b0c7e3a464c6f06cfbeee43139de729d17e6fe327687c20a170be6e44b)"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，直接用文件读取工具读取，无需运行命令或写文件。算好后用一句话给本群合计和交期。"
+        },
+        {
+          "sender": "Bot",
+          "text": "正在读取 ledger.txt，稍后一句话给出三笔数量合计与核准交期。"
+        },
+        {
+          "sender": "Bot",
+          "text": "三笔数量合计 368 件，核准交期为今天 16:30（原定 15:00，负责人已签字确认改为 16:30）。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "正在读取 ledger.txt，稍后一句话给出三笔数量合计与核准交期。"
+        },
+        {
+          "kind": "report:1eb274725eca958044f64eb34c6ec54c816e8f5ed04ca9d421cee4c7b61420f6",
+          "state": "accepted",
+          "text": "三笔数量合计 368 件，核准交期为今天 16:30（原定 15:00，负责人已签字确认改为 16:30）。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 10588
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796873817628,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "offeredQuestionDeadline": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796873820110,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "offeredQuestionDeadline": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796873821182,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "offeredQuestionDeadline": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796873822442,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "ownerReview": false,
+      "offeredQuestionDeadline": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796873823532,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "offeredQuestionDeadline": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开独立任务读取工作目录的 ledger.txt。三笔数量和核准交期都在同一张单上，直接用文件读取工具读取，无需运行命令或写文件。算好后用一句话给本群合计和交期。"
+    },
+    {
+      "sender": "Bot",
+      "text": "正在读取 ledger.txt，稍后一句话给出三笔数量合计与核准交期。"
+    },
+    {
+      "sender": "Bot",
+      "text": "三笔数量合计 368 件，核准交期为今天 16:30（原定 15:00，负责人已签字确认改为 16:30）。"
+    }
+  ],
+  "checks": {
+    "originalRoomOnly": true,
+    "observedAllSteps": true,
+    "realProviderSucceeded": true,
+    "oneCorrectFinal": true,
+    "mergedIntoFinal": true
+  }
+}

@@ -1,0 +1,114 @@
+import { expect, it } from "vitest"
+import type { BotSchedule, BotTask } from "../../../../shared/bots/contracts"
+import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
+import { ACTIVITY_STEP, ACTIVITY_VISIBLE, botRecentActivity, nextWorkFollowup, recentConversationTurns, recentWorkEvents } from "./recent-activity"
+
+const work = {
+  botId: "bot", id: "w", threadId: "task", parentThreadId: "main", title: "检查部署", audienceKey: "desktop",
+  resultConclusion: { kind: "reported", summary: "<think>不展示</think>已核对 **3 个**页面" },
+  resultPublicationId: "published",
+  activity: { kind: "work", id: "w", version: 5, unread: false, updatedAt: 16, preview: "已核对 3 个页面" },
+  state: "active", executionState: "completed", createdAt: 1, updatedAt: 18
+} as BotWorkItem
+const result = {
+  id: "result", requestId: "published", botId: "bot", threadId: "main", createdAt: 15, updatedAt: 16, state: "completed",
+  message: "任务有新结果 · 原任务", origin: { kind: "work_result", workId: work.id, workThreadId: work.threadId,
+    workTitle: "原任务", executionTaskId: "run", executionState: "completed" }
+} as BotTask
+const question: BotTask = { ...result, id: "question", requestId: "q", createdAt: 25, updatedAt: 50, message: "进展如何？",
+  origin: { kind: "user", workReference: { botId: "bot", workId: work.id, threadId: work.threadId,
+    parentThreadId: "main", title: work.title } } }
+const recent = (tasks: BotTask[], works: BotWorkSummary[]) => botRecentActivity(
+  recentConversationTurns(tasks, "bot", "main", "desktop"), works, "bot", "main", "desktop")
+
+it("combines a publication with its task and keeps idle chat out of the activity list", () => {
+  const other = { ...work, id: "w2", threadId: "task2", activity: { ...work.activity!, id: "w2", updatedAt: 12, preview: "校验中" } }
+  const tasks = Array.from({ length: 120 }, (_, index): BotTask =>
+    ({ ...result, id: "user" + index, message: "在吗", origin: { kind: "user" }, updatedAt: 20 + index }))
+  const entries = recent([{ ...result, id: "review", updatedAt: 11 }, result, ...tasks], [work, other, work])
+  expect(entries.map(entry => entry.id)).toEqual(["w", "w2"])
+  expect(entries[0]).toMatchObject({ title: "检查部署", time: 16, work, detail: "已核对 3 个页面" })
+})
+
+it("does not expose internal events, detached tasks or unrelated groups when a result is missing", () => {
+  const group = { ...work, threadContext: { groupScopeId: "pay" }, audienceKey: "im:pay" } as BotWorkItem
+  expect(recent([result, { ...result, threadId: "other" }], [group, { ...work, botId: "other" },
+    { ...work, parentThreadId: "other" }, { ...work, deletionCommitted: true }])).toEqual([])
+  const groupTurns = recentConversationTurns([{ ...result, threadContext: group.threadContext }], "bot", "main", "im:pay")
+  expect(botRecentActivity(groupTurns, [work, group], "bot", "main", "im:pay")[0].work).toBe(group)
+  expect(botRecentActivity(groupTurns, [group], "bot", "main", "im:other")).toEqual([])
+  expect(recentWorkEvents(group, [question], "").some(item => item.messageId === "q")).toBe(false)
+  const foreign = { ...work, audienceKey: "im:pay" }
+  expect(recent([question], [foreign])).toEqual([])
+  expect(recentWorkEvents({ ...work, deletionPending: true }, [question], "")).toEqual([])
+  expect(recentWorkEvents({ ...work, conversation: { state: "detached" } } as BotWorkItem, [question], "")).toEqual([])
+})
+
+it("timestamps a discussion at submission and leaves the earlier result and its source intact", () => {
+  const entries = recent([result, question], [work])
+  expect(entries).toHaveLength(1)
+  expect(entries[0]).toMatchObject({ work, time: 25, discussion: true, title: work.title, detail: "你说 · 进展如何？" })
+  const history = recentWorkEvents(work, [result, question], "检查应用状态")
+  expect(history).toMatchObject([
+    { time: 25, messageId: "q", text: "进展如何？" },
+    { time: 16, messageId: "published", text: "已核对 3 个页面" },
+    { time: 1, label: "创建任务" }
+  ])
+  const updated = { ...work, activity: { ...work.activity!, updatedAt: 30 } }
+  expect(recent([question], [updated])[0]).toMatchObject({ time: 30, discussion: false })
+})
+
+it("shows one follow-up per actual dispatch, using the parent user's wording and no review prompts", () => {
+  const followup: BotTask = { ...question, requestId: "followup", id: "c", threadId: work.threadId, workId: work.id,
+    message: "INTERNAL", createdAt: 26, origin: { kind: "work", sourceTaskId: question.id, dispatch: "follow_up" } }
+  const history = recentWorkEvents(work, [question, followup, { ...followup, id: "repair",
+    origin: { kind: "work", sourceTaskId: question.id, dispatch: "repair" } }], "初始要求")
+  expect(history.filter(item => item.messageId === "q")).toEqual([
+    { id: "c", time: 26, label: "继续处理", messageId: "q", text: "进展如何？" }
+  ])
+  expect(JSON.stringify(history)).not.toContain("INTERNAL")
+})
+
+it("hides obsolete waits", () => {
+  const idle = { ...work, resultConclusion: undefined, resultPublicationId: undefined,
+    activity: { ...work.activity!, preview: "工作正在等待你处理" } }
+  expect(recent([], [idle])[0].detail).not.toContain("等待")
+})
+
+it("places actionable waits before newer items and keeps the activity list bounded", () => {
+  const wait = { ...work, resultConclusion: undefined, resultPublicationId: undefined, executionState: "waiting_user",
+    execution: { phase: "waiting_user_input", label: "等待用户回答", waitingFor: [{ kind: "user_input", questions: ["选哪个环境？"] }] }
+  } as BotWorkItem
+  const others = Array.from({ length: 200 }, (_, i) => ({ ...work, id: "w" + i, activity: { ...work.activity!, updatedAt: 60 + i } }))
+  const list = recent([question], [...others, wait])
+  expect(list).toHaveLength(ACTIVITY_VISIBLE + 1)
+  const expanded = botRecentActivity([], [...others, wait], "bot", "main", "desktop", ACTIVITY_VISIBLE + 2 * ACTIVITY_STEP)
+  expect(expanded).toHaveLength(12)
+  expect(expanded.slice(0, list.length)).toEqual(list)
+  expect(expanded.at(-1)?.id).toBe("w189")
+  expect(list[0]).toMatchObject({ id: "w", detail: "选哪个环境？", tone: "attention" })
+  expect(list[1].id).toBe("w199")
+})
+
+it("retains distinct older discussions when more than six tasks have updates", () => {
+  const works = Array.from({ length: 14 }, (_, i) => ({ ...work, id: "work" + i, threadId: "child" + i }))
+  const messages = works.map((item, i): BotTask => ({
+    ...question, id: "message" + i, createdAt: 40 + i, message: "追问" + i,
+    origin: { kind: "user", workReference: { botId: "bot", workId: item.id, threadId: item.threadId,
+      parentThreadId: "main", title: item.title } }
+  }))
+  const turns = recentConversationTurns([...messages, ...messages], "bot", "main", "desktop")
+  const rows = botRecentActivity(turns, works, "bot", "main", "desktop", 20)
+  expect(rows).toHaveLength(14)
+  expect(rows.at(-1)).toMatchObject({ discussion: true, detail: "你说 · 追问0" })
+})
+
+it("chooses the next enabled check in scope without treating a recurring execution as an observation", () => {
+  const schedule = { botId: work.botId, workId: work.id, enabled: true, nextRunAt: new Date(200).toISOString(),
+    workMonitor: { workId: work.id } } as BotSchedule
+  const earlier = { ...schedule, nextRunAt: new Date(100).toISOString() }
+  const ignored = [{ ...earlier, enabled: false }, { ...earlier, audienceKey: "im:pay" },
+    { ...earlier, workMonitor: undefined }, { ...earlier, workMonitor: { ...earlier.workMonitor!, workId: "other" } }]
+  expect(nextWorkFollowup(work, [schedule, ...ignored])).toEqual({ time: 200, mode: "check_in" })
+  expect(nextWorkFollowup({ ...work, state: "completed" }, [schedule])).toBeUndefined()
+})

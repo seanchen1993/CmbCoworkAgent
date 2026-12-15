@@ -70,7 +70,7 @@ export default Object.fromEntries(["main","preload","renderer"].map((name) => [
       await run(["--import", "tsx", `tests/${test}`], { BOT_TEST_APP_OUT: out })
   } else if (process.argv.includes("--browser")) {
     await run(["--import", "tsx", "tests/bot-native-browser-host.spec.ts"], {
-      BOT_TEST_APP_OUT: out
+      BOT_TEST_APP_OUT: out, BOT_TEST_BACKGROUND: process.env.BOT_TEST_BACKGROUND ?? "0"
     })
     await run(["--import", "tsx", "tests/bots-browser-preview-browser.spec.ts"])
     await run(["--import", "tsx", "tests/bots-browser-panel-browser.spec.ts"])

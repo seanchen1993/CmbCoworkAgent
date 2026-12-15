@@ -30,7 +30,7 @@ import {
 } from "../services/market-content"
 import AdmZip from "adm-zip"
 import { BrowserWindow, IpcMain, shell } from "electron"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "fs"
@@ -517,12 +517,8 @@ interface VerifiedShortcutUpload {
 }
 
 function isShortcutSourceFile(relativePath: string): boolean {
-  return (
-    path.posix
-      .basename(normalizeSkillRelativePath(relativePath))
-      .replace(/[. ]+$/, "")
-      .toLowerCase() === MARKET_SHORTCUT_SOURCE_FILE
-  )
+  const base = path.posix.basename(normalizeSkillRelativePath(relativePath)).replace(/[. ]+$/, "").toLowerCase()
+  return base === MARKET_SHORTCUT_SOURCE_FILE || base === ".cmb-bot-dependency.json"
 }
 
 async function readMarketShortcutSkill(
@@ -637,6 +633,7 @@ interface MarketplaceSkillMetadata {
 
 interface SkillUploadOptions {
   origin?: "market" | "local"
+  templateDependency?: { version?: string; skillId?: number; versionId?: number }
   marketplace?: MarketSourceIdentity
   allowNestedNameDuplicates?: boolean
 }
@@ -1713,6 +1710,15 @@ export function registerSkillsHandlers(ipcMain: IpcMain): void {
         if (shortcut && !shortcut.isCurrent()) marketShortcutChanged()
         if (options.origin === "market" && !canWriteOriginal) protectMarketDirectory(skillDir)
         else await fs.writeFile(path.join(skillDir, ORIGINAL_UPLOAD_MARKER), "{}")
+        if (options.origin === "market" && options.templateDependency) {
+          const ids = options.templateDependency
+          const sha256 = createHash("sha256").update(new Uint8Array(buffer)).digest("hex")
+          const info = ids.skillId && ids.versionId
+            ? { kind:"organization", skillId:ids.skillId, versionId:ids.versionId, sha256 }
+            : options.marketplace?.id && ids.version
+              ? { kind:"market", ...options.marketplace, version:ids.version, sha256 } : undefined
+          if (info) await fs.writeFile(path.join(skillDir, ".cmb-bot-dependency.json"), JSON.stringify(info), { flag:"wx" })
+        }
         if (sourceItemId) {
           await fs.writeFile(
             path.join(skillDir, MARKET_SHORTCUT_SOURCE_FILE),

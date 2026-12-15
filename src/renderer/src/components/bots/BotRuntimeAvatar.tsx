@@ -34,6 +34,7 @@ export function useBotRuntimeMood(
       state.coordinatorWorkers.some((worker) => worker.status === "running")
     )
       return "orbit"
+    if (state.modelRetry?.retryKind === "transport") return "retry"
     const stream = context.getStreamData(threadId)
     // Host admission precedes Runtime startup; retained tool state belongs to the previous turn.
     if (!stream.isLoading && !state.scheduledTaskLoading) return "work"

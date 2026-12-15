@@ -98,13 +98,22 @@ import {
 import { fetchCompleteProjectDevMetrics } from "./project-mode-dev-metrics"
 import { describeDashboardEsQuery } from "../services/dashboard-es-query-diagnostics"
 import { loadTraceExportDetails } from "./dashboard-trace-export"
+import { assertDashboardTraceSearchComplete, readDashboardTraceBatch } from "./dashboard-trace-pages"
 import {
   buildToolUsageAggs,
   parseToolUsageAggs,
   resolveUserInputRequestCount,
   type DashboardToolUsageCoverage
 } from "../../shared/dashboard-tool-usage"
-import type { DashboardThreadTraceScope } from "../../shared/dashboard-thread-trace-scope"
+import { loadBotTraceRelations } from "./dashboard-bot-trace-relations"
+import { BOT_TRACE_FIELDS, type BotTraceAttribution } from "../../shared/bots/telemetry"
+import type {
+  DashboardBotTracePage,
+  DashboardBotTraceTurn,
+  DashboardThreadTraceScope,
+  DashboardThreadPageRequest,
+  DashboardTraceTriggerScope
+} from "../../shared/dashboard-thread-trace-scope"
 import {
   summarizeThreadSkills,
   type DashboardThreadSkill
@@ -303,10 +312,13 @@ import {
 import { projectDashboardEsResponse } from "../services/dashboard-view-model-projection"
 import {
   buildThreadListPreviewBody,
+  createPersonalThreadPager,
+  indexPersonalThreads,
   MAX_THREAD_LIST_BUCKETS,
   orderThreadListPreviewHits,
   collectPagedThreadTraces,
   buildThreadTraceScopeFilters,
+  buildSkillUsageWildcardFilter,
   parseThreadListKeys,
   threadListBucketsNeeded,
   threadListKeysAgg,
@@ -315,8 +327,8 @@ import {
 } from "./dashboard-trace-thread-list"
 import { resolveTokenTotal } from "./dashboard-token-totals"
 import {
-  buildChatTriggeredTraceFilter,
   mainAgentConversationAggs,
+  conversationRoundsAggregation,
   parseStageBucketConversations,
   projectModeMainAgentConversationFilter,
   readMainAgentConversations,
@@ -703,7 +715,7 @@ interface DashboardAllUserItem {
   upperOrgLv1?: string
 }
 
-interface DashboardTraceDetail {
+interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   traceId: string
   /** App-only enrichment of an opened thread, never part of the ES document. */
   threadSkillUsage?: DashboardThreadSkill[]
@@ -1155,6 +1167,7 @@ interface DashboardAwardTeamBenchmarkRow {
 }
 
 interface DashboardUserDetail {
+  threadCategories?: import("../../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -1316,7 +1329,7 @@ interface UncommittedDetailData {
 }
 
 type TraceViewMode = "thread" | "trace"
-type TraceTriggerScope = "active" | "all"
+type TraceTriggerScope = DashboardTraceTriggerScope
 
 interface TracePageOptions extends DashboardOrgScope {
   projectMode?: boolean
@@ -1329,6 +1342,7 @@ interface TracePageOptions extends DashboardOrgScope {
 }
 
 interface DashboardTraceExportPayload {
+  projectMode: boolean
   skill: string
   range: TimeRange
   page: number
@@ -2091,6 +2105,12 @@ function appendTraceExportMarkdown(
       `- User: ${escapeMarkdown(trace.userName || "-")} / ${escapeMarkdown(trace.sapId || "-")} / ${escapeMarkdown(trace.ystId || "-")}`
     )
   }
+  if (trace.botId) {
+    for (const key of BOT_TRACE_FIELDS) {
+      const value = trace[key]
+      if (value) lines.push(`- ${key}: \`${escapeMarkdown(value)}\``)
+    }
+  }
   if (trace.usedSkills.length > 0) {
     lines.push(
       `- Skills: ${trace.usedSkills.map((skill) => `\`${escapeMarkdown(skill)}\``).join(", ")}`
@@ -2230,6 +2250,7 @@ function normalizeTraceExportPayload(value: unknown): DashboardTraceExportPayloa
 
   return {
     skill,
+    projectMode: payload.projectMode === true,
     range: {
       from: asString(range.from),
       to: asString(range.to)
@@ -2335,15 +2356,6 @@ function buildUserListSearchFilter(keyword: string): Record<string, unknown> | n
   }
 }
 
-/**
- * 统一构建技能命中条件：
- * 使用 prefix 兼容 `技能名-v版本` 这一类上报格式，避免宽泛 wildcard 扫描。
- */
-function buildSkillUsageWildcardFilter(skillName: string): Record<string, unknown> {
-  const [candidate] = groupAwardSkillCandidates([skillName])
-  return buildSkillUsageMatchFilter(candidate?.bases ?? [], ["usedSkills", "usedSkills.keyword"])
-}
-
 const SKILL_EVAL_STATS_PAGE_SIZE = 500
 const SKILL_EVAL_STATS_TRACE_LIMIT = 2000
 const SKILL_EVAL_RECENT_TASK_SCAN_MULTIPLIER = 12
@@ -2377,7 +2389,7 @@ function normalizeTraceViewMode(value: unknown): TraceViewMode {
 }
 
 function normalizeTraceTriggerScope(value: unknown): TraceTriggerScope {
-  return value === "all" ? "all" : "active"
+  return value === "all" || value === "bot" ? value : "active"
 }
 
 function normalizeCommitDetailsOptions(
@@ -2569,11 +2581,19 @@ function asStringArray(value: unknown): string[] {
 
 function traceObservabilityDetailFields(
   trace: Partial<AgentTrace> | undefined,
-  source: Record<string, unknown> = {}
+  source?: Record<string, unknown>
 ): Partial<DashboardTraceDetail> {
   const field = <K extends keyof AgentTrace>(key: K): unknown =>
-    trace?.[key] ?? source[key as string]
+    trace?.[key] ?? source?.[key as string]
   const result: Partial<DashboardTraceDetail> = {}
+  // Keep details consistent with the indexed fields used by lists, filters and access checks.
+  const botFields = source ?? trace
+  if (botFields?.botId) {
+    for (const key of BOT_TRACE_FIELDS) {
+      const value = asOptionalString(botFields[key])
+      if (value) (result as Record<string, unknown>)[key] = value
+    }
+  }
   const observabilitySchemaVersion = asOptionalNumber(field("observabilitySchemaVersion"))
   if (observabilitySchemaVersion !== undefined) {
     result.observabilitySchemaVersion = observabilitySchemaVersion
@@ -2872,6 +2892,7 @@ function dashboardTraceSummarySourceIncludes(): string[] {
 
 function dashboardTraceSourceIncludes(): string[] {
   return [
+    ...BOT_TRACE_FIELDS,
     "_raw",
     "traceId",
     "threadId",
@@ -2886,6 +2907,8 @@ function dashboardTraceSourceIncludes(): string[] {
     "userIp",
     "modelId",
     "modelName",
+    "modelCallCount",
+    "appVersion",
     "observabilitySchemaVersion",
     "traceKind",
     "executionMode",
@@ -3598,6 +3621,7 @@ async function fetchOverview(
       }
     },
     aggs: {
+      conversation_rounds: conversationRoundsAggregation(),
       total_calls: { value_count: { field: "traceId" } },
       active_users: { cardinality: { field: "sapId" } },
       avg_duration: { avg: { field: "durationMs" } },
@@ -4630,11 +4654,15 @@ function normalizeTermsBucketList(
 async function fetchThreadListPreviewTraces(
   threadIds: string[],
   baseFilter: unknown[],
-  accessFilter: Record<string, unknown> | null
+  accessFilter: Record<string, unknown> | null,
+  recentFirst = false,
+  includesLegacy = false
 ): Promise<DashboardTraceDetail[]> {
   if (threadIds.length === 0) return []
   const body = buildThreadListPreviewBody({
     threadIds,
+    recentFirst,
+    includesLegacy,
     baseFilter,
     accessFilter,
     sourceIncludes: dashboardTraceSummarySourceIncludes()
@@ -4645,6 +4673,8 @@ async function fetchThreadListPreviewTraces(
     normalizeTraceDetail(hit as EsSearchHit, { preview: true })
   )
 }
+
+const fetchPersonalThreadPage = createPersonalThreadPager()
 
 async function fetchUserDetail(
   sapId: string,
@@ -4658,7 +4688,7 @@ async function fetchUserDetail(
   if (!normalizedSapId) throw new Error("sapId is required")
   const traceViewMode = normalizeTraceViewMode(options?.viewMode ?? options?.mode)
   const tracePageSize = clampLimit(options?.tracePageSize ?? options?.traceLimit, 10, 50)
-  const tracePage = clampLimit(options?.tracePage, 1, 1000)
+  const tracePage = clampLimit(options?.tracePage, 1, traceViewMode === "thread" ? Number.MAX_SAFE_INTEGER : 1000)
   const triggerScope = normalizeTraceTriggerScope(options?.triggerScope)
   // 统计指标（顶层聚合）按该用户全量计算，不做组织级权限过滤；
   // 组织级权限作用于返回的会话/trace 明细（thread 模式经 thread_list 的 filter 聚合，
@@ -4669,7 +4699,7 @@ async function fetchUserDetail(
   const baseFilter = [
     timeRangeFilter("startedAt", range),
     { term: { sapId: normalizedSapId } },
-    ...(triggerScope === "active" ? [buildChatTriggeredTraceFilter()] : []),
+    ...buildThreadTraceScopeFilters({ triggerScope }),
     // 项目运营概览入口：仅统计项目模式（带 harnessProjectId）的 trace。
     ...(options?.projectMode ? [{ exists: { field: "harnessProjectId" } }] : [])
   ]
@@ -4696,20 +4726,14 @@ async function fetchUserDetail(
   }
 
   // 列表：
-  // - thread 视图：按会话分页，每页返回若干「完整会话」（与技能页共用 threadListAgg）。
+  // - thread 视图：分页和分类共用权限范围内的会话分组。
   // - trace 视图：按 trace 时间（startedAt 倒序）直接分页，一条 trace 一行。
   const body =
     traceViewMode === "thread"
       ? {
           size: 0,
           query: { bool: { filter: baseFilter } },
-          aggs: {
-            ...statsAggs,
-            thread_list: {
-              filter: traceAccessFilter ?? { match_all: {} },
-              aggs: threadListKeysAgg(threadListBucketsNeeded(tracePage, tracePageSize))
-            }
-          }
+          aggs: statsAggs
         }
       : {
           // trace 视图：按 trace 时间（startedAt 倒序）直接分页，一条 trace 一行。
@@ -4722,14 +4746,19 @@ async function fetchUserDetail(
           query: { bool: { filter: baseFilter } },
           ...(traceAccessFilter ? { post_filter: traceAccessFilter } : {}),
           aggs: statsAggs,
-          _source: { includes: dashboardTraceSourceIncludes() }
+          _source: { includes: triggerScope === "bot" ? dashboardTraceSummarySourceIncludes() : dashboardTraceSourceIncludes() }
         }
 
-  const [raw, codeStatsBySapId] = await Promise.all([
+  const [raw, codeStatsBySapId, threadPage] = await Promise.all([
     esQuery(getEsIndex("trace"), body) as Promise<EsSearchResponse>,
     fetchUserListCodeStats([normalizedSapId], range, null, {
       projectMode: options?.projectMode
-    })
+    }),
+    traceViewMode === "thread" ? fetchPersonalThreadPage(
+      JSON.stringify([getEsNodes(), getEsIndex("trace")]),
+      [...baseFilter, ...(traceAccessFilter ? [traceAccessFilter] : [])], tracePage, tracePageSize,
+      request => esQuery(getEsIndex("trace"), request)
+    ) : undefined
   ])
   const rawRecord = asRecord(raw)
   const aggs = asRecord(rawRecord.aggregations)
@@ -4748,14 +4777,14 @@ async function fetchUserDetail(
   // thread → 会话数；trace → 受权限过滤的 trace 总数（post_filter 后的 hits.total）。
   let traces: DashboardTraceDetail[]
   let total: number
-  if (traceViewMode === "thread") {
-    // 阶段 1 的会话 id 与统计聚合同批返回；阶段 2 只为当页会话补预览 trace。
-    const parsed = parseThreadListKeys(asRecord(aggs.thread_list), tracePage, tracePageSize)
-    traces = await fetchThreadListPreviewTraces(parsed.threadIds, baseFilter, traceAccessFilter)
-    total = parsed.totalThreads
+  if (threadPage) {
+    traces = await fetchThreadListPreviewTraces(
+      threadPage.threadIds, baseFilter, traceAccessFilter, triggerScope === "bot", threadPage.includesLegacy
+    )
+    total = threadPage.total
   } else {
     const hits = raw.hits?.hits ?? []
-    traces = hits.map((hit) => normalizeTraceDetail(hit))
+    traces = hits.map((hit) => normalizeTraceDetail(hit, { preview: triggerScope === "bot" }))
     total = getTotalHits(raw, hits.length)
   }
 
@@ -4786,6 +4815,7 @@ async function fetchUserDetail(
       "outcome"
     ) as DashboardUserDetail["byOutcome"],
     traces,
+    ...(threadPage && { threadCategories: threadPage.threadCategories }),
     tracePage,
     tracePageSize,
     total,
@@ -7157,7 +7187,7 @@ async function fetchSkillRecentTraces(
   page = 1,
   mode: TraceViewMode = "trace",
   triggerScope: TraceTriggerScope = "active",
-  scope?: DashboardOrgScope
+  scope?: TracePageOptions
 ): Promise<{
   traces: DashboardTraceDetail[]
   total: number
@@ -7165,19 +7195,18 @@ async function fetchSkillRecentTraces(
   pageSize: number
   mode: TraceViewMode
 }> {
-  const access = requireDashboardAccess()
+  const projectMode = scope?.projectMode === true
+  const access = projectMode ? requireDashboardProjectModeAccess() : requireDashboardAccess()
   const normalizedMode = normalizeTraceViewMode(mode)
   const normalizedTriggerScope = normalizeTraceTriggerScope(triggerScope)
   const size = clampLimit(limit, 10, normalizedMode === "thread" ? 30 : 50)
   const currentPage = clampLimit(page, 1, 1000)
   const filters = [timeRangeFilter("startedAt", range), buildSkillUsageWildcardFilter(skill)]
   // trace 聊天明细列表：按 lv1 组织做数据权限过滤。
-  appendOptionalFilter(filters, buildTraceAccessFilter(access))
+  appendOptionalFilter(filters, projectMode ? buildProjectModeAccessFilter(access) : buildTraceAccessFilter(access))
   appendOptionalFilter(filters, buildDashboardOrgFilter(scope))
-  if (normalizedTriggerScope === "active") {
-    filters.splice(1, 0, buildChatTriggeredTraceFilter())
-  }
-  const sourceIncludes = dashboardTraceSourceIncludes()
+  filters.push(...buildThreadTraceScopeFilters({ scope: projectMode ? "project" : "platform", triggerScope: normalizedTriggerScope }))
+  const sourceIncludes = normalizedTriggerScope === "bot" ? dashboardTraceSummarySourceIncludes() : dashboardTraceSourceIncludes()
 
   if (normalizedMode === "thread") {
     // 与用户页 thread 视图共用同一套「按会话分页 + 完整会话」逻辑：每页 size 个完整会话，
@@ -7193,7 +7222,7 @@ async function fetchSkillRecentTraces(
     const aggs = asRecord((raw as unknown as Record<string, unknown>).aggregations)
     // 数据权限过滤已并入 filters，阶段 2 无需再单独传 accessFilter。
     const { threadIds, totalThreads } = parseThreadListKeys(aggs, currentPage, size)
-    const traces = await fetchThreadListPreviewTraces(threadIds, filters, null)
+    const traces = await fetchThreadListPreviewTraces(threadIds, filters, null, normalizedTriggerScope === "bot")
     return {
       traces,
       total: totalThreads,
@@ -7219,7 +7248,7 @@ async function fetchSkillRecentTraces(
   }
   const raw = (await esQuery(getEsIndex("trace"), body)) as EsSearchResponse
   return {
-    traces: (raw.hits?.hits ?? []).map((hit) => normalizeTraceDetail(hit)),
+    traces: (raw.hits?.hits ?? []).map((hit) => normalizeTraceDetail(hit, { preview: normalizedTriggerScope === "bot" })),
     total: getTotalHits(raw, raw.hits?.hits?.length ?? 0),
     page: currentPage,
     pageSize: size,
@@ -7252,7 +7281,7 @@ async function fetchTraceExportDetails(
     if (payload.traces.some((trace) => trace.rawPending || !trace.rawAvailable)) {
       throw new Error("会话记录缺少完整内容，无法导出")
     }
-    return payload.traces
+    return options?.triggerScope === "bot" ? payload.traces.filter((trace) => trace.botId) : payload.traces
   }
   const filters = buildThreadTraceScopeFilters(options)
   appendOptionalFilter(
@@ -7270,31 +7299,49 @@ async function fetchTraceExportDetails(
   })
 }
 
-async function fetchThreadTraces(
-  threadId: string,
-  options?: ThreadTracesOptions
-): Promise<DashboardTraceDetail[]> {
+function scopedThreadFilters(threadId: string, options?: ThreadTracesOptions, rootOnly = false) {
   const projectScoped = options?.scope === "project"
   const access = projectScoped ? requireDashboardProjectModeAccess() : requireDashboardAccess()
   const trimmed = threadId?.trim?.() ?? ""
-  if (!trimmed) return []
+  if (!trimmed) throw new Error("缺少会话标识")
   const filters: Record<string, unknown>[] = [
-    {
-      bool: {
-        should: [
-          { term: { threadId: trimmed } },
-          { term: { rootThreadId: trimmed } },
-          { term: { parentThreadId: trimmed } }
-        ],
-        minimum_should_match: 1
-      }
-    }
+    rootOnly
+      ? { term: { rootThreadId: trimmed } }
+      : {
+          bool: {
+            should: [
+              { term: { threadId: trimmed } },
+              { term: { rootThreadId: trimmed } },
+              { term: { parentThreadId: trimmed } }
+            ],
+            minimum_should_match: 1
+          }
+        }
   ]
   filters.push(...buildThreadTraceScopeFilters(options))
   appendOptionalFilter(
     filters,
     projectScoped ? buildProjectModeAccessFilter(access) : buildTraceAccessFilter(access)
   )
+  return filters
+}
+
+async function fetchThreadTraces(
+  threadId: string,
+  options?: ThreadTracesOptions
+): Promise<DashboardTraceDetail[]> {
+  if (!threadId?.trim?.()) return []
+  const filters = scopedThreadFilters(threadId, options)
+  if (options?.traceId) {
+    const raw = (await esQuery(getEsIndex("trace"), {
+      size: 1,
+      track_total_hits: false,
+      query: { bool: { filter: filters } },
+      _source: { includes: dashboardTraceSourceIncludes() }
+    })) as EsSearchResponse
+    assertDashboardTraceSearchComplete(raw)
+    return (raw.hits?.hits ?? []).map((hit) => normalizeTraceDetail(hit))
+  }
   // 分批拉取：这条通路回带完整 `_raw`，一次 200 条就可能顶穿 6 MiB。分页与去重
   // 是纯逻辑，见 collectPagedThreadTraces（含 from/size 的取舍与边界说明）。
   const [traces, usage] = await Promise.all([
@@ -8450,6 +8497,11 @@ function makeMockOverview(range: TimeRange, opts?: OrgFilterOptions): unknown {
     {
       aggregations: {
         total_calls: { value: 1247 },
+        conversation_rounds: {
+          doc_count: 980, ordinary: { doc_count: 510 }, project: { doc_count: 320 },
+          bot_chat: { doc_count: 150 }, bot: { doc_count: 220 },
+          feature: { doc_count: 280 }, bot_feature: { doc_count: 65 }
+        },
         active_users: { value: 38 },
         avg_duration: { value: 4320 },
         total_input_tokens: { value: 2_340_000 },
@@ -9430,7 +9482,7 @@ function makeMockUserDetail(
   const user = makeMockDashboardUser(Number.isFinite(index) ? index : 0)
   const traceViewMode = normalizeTraceViewMode(options?.viewMode ?? options?.mode)
   const tracePageSize = clampLimit(options?.tracePageSize ?? options?.traceLimit, 10, 50)
-  const tracePage = clampLimit(options?.tracePage, 1, 1000)
+  const tracePage = clampLimit(options?.tracePage, 1, traceViewMode === "thread" ? Number.MAX_SAFE_INTEGER : 1000)
   const baseTraces = makeMockSkillRecentTraces("代码审查", range, 10)
   const baseTraceGroups = groupMockTraceDetailsByThread(baseTraces)
   // 列表按会话（thread）分页：每页 tracePageSize 个完整会话，每个会话内含若干 trace。
@@ -9441,7 +9493,21 @@ function makeMockUserDetail(
   )
   let traces: DashboardTraceDetail[]
   let total: number
-  if (traceViewMode === "trace") {
+  let threadCategories: DashboardUserDetail["threadCategories"]
+  if (options?.triggerScope === "bot") {
+    const page = mockBotPage({ sapId, range, scope: options.projectMode ? "project" : "platform", triggerScope: "bot" }, traceViewMode, tracePage, tracePageSize)
+    traces = page.traces
+    total = page.total
+    if (traceViewMode === "thread") {
+      const groups = groupMockTraceDetailsByThread(mockBotTraces({
+        sapId, range, scope: options.projectMode ? "project" : "platform", triggerScope: "bot"
+      }))
+      threadCategories = indexPersonalThreads(groups.map(g => ({
+        id: g.threadId, latest: Date.parse(g.latestStartedAt),
+        bot: true, project: Boolean(options.projectMode)
+      }))).page(1, groups.length).threadCategories
+    }
+  } else if (traceViewMode === "trace") {
     // trace 视图：按时间倒序的扁平 trace 分页。
     total = user.count
     const startIndex = (tracePage - 1) * tracePageSize
@@ -9463,6 +9529,15 @@ function makeMockUserDetail(
     )
   } else {
     total = totalThreads
+    const groups = Array.from({ length: totalThreads }, (_, i) => {
+      const source = baseTraceGroups[i % baseTraceGroups.length]
+      return {
+        id: `mock-thread-${sapId}-${i}-${source.threadId}`, latest: -i,
+        project: Boolean(options?.projectMode || source.traces.some(t => t.harnessProjectId || t.harnessFeatureSlug)),
+        bot: source.traces.some(t => Boolean(t.botId))
+      }
+    })
+    threadCategories = indexPersonalThreads(groups).page(tracePage, tracePageSize).threadCategories
     const startThread = (tracePage - 1) * tracePageSize
     const threadCountThisPage = Math.max(0, Math.min(tracePageSize, totalThreads - startThread))
     traces = Array.from({ length: threadCountThisPage }).flatMap((_, threadIndex) => {
@@ -9510,6 +9585,7 @@ function makeMockUserDetail(
       { outcome: "error", count: Math.floor(user.count * 0.1) },
       { outcome: "cancelled", count: Math.max(0, user.count - Math.floor(user.count * 0.96)) }
     ],
+    threadCategories,
     traces,
     tracePage,
     tracePageSize,
@@ -10453,6 +10529,10 @@ function makeMockProjectModeTraces(
   )
   const tracePage = clampLimit(options?.tracePage ?? options?.page, 1, 1000)
   const traceTriggerScope = normalizeTraceTriggerScope(options?.triggerScope)
+  if (traceTriggerScope === "bot") {
+    return { ...mockBotPage({ scope: "project", projectId, range: range ?? undefined, triggerScope: "bot" }, traceViewMode, tracePage, tracePageSize),
+      tracePage, tracePageSize, traceViewMode, traceTriggerScope }
+  }
   const traces = attributeMockProjectThreadTraces(
     namespaceMockTraceDetails(makeMockSkillRecentTraces("项目模式", range, 10), projectId),
     projectId
@@ -11430,6 +11510,126 @@ function makeMockSkillRecentTraces(
     .map((trace, index) => makeMockDashboardTraceDetail(trace, index))
 }
 
+function mockBotTraces(scope: DashboardThreadTraceScope): DashboardTraceDetail[] {
+  const end = Date.parse(scope.range?.to ?? "") || Date.now()
+  const span = Math.max(
+    0,
+    Math.min(600_000, end - (Date.parse(scope.range?.from ?? "") || end - 600_000))
+  )
+  const rows = [
+    ["request", "main", "交办", "整理本周的交付进展。", "我来整理。", "chat"],
+    ["execution", "work", "执行", "整理交付进展。", "已汇总本周进展。", "work"],
+    ["worker", "child", "执行", "核对本周变更。", "核对完成。", "work"],
+    ["report", "main", "汇报", "任务结果已就绪。", "本周的交付进展已整理完成。", "notification"]
+  ] as const
+  return rows
+    .map(([id, thread, task, prompt, summary, kind], index) => {
+      const worker = id === "worker"
+      const trace = makeMockTraceWithConversation({
+        traceId: `demo-bot-${id}`,
+        threadId: `demo-bot-${thread}`,
+        skill: scope.skill || "代码审查",
+        userIndex: 0,
+        startedAt: new Date(end - (span * (3 - index)) / 4),
+        durationMs: 1000,
+        userMessage: prompt,
+        assistantSummary: summary,
+        toolCalls: [],
+        observability: worker
+          ? {
+              traceKind: "subagent",
+              rootThreadId: "demo-bot-work",
+              rootTraceId: "demo-bot-execution",
+              parentTraceId: "demo-bot-execution",
+              parentThreadId: "demo-bot-work",
+              subagentKind: "task"
+            }
+          : { traceKind: "root" }
+      })
+      const bot: BotTraceAttribution = {
+        botId: "demo-bot",
+        botTaskId: task,
+        botChannel: "zhaohu_group",
+        botRunKind: kind,
+        botControlMode: "automatic",
+        ...(kind !== "chat" && {
+          botWorkId: "demo-work",
+          botParentTaskId: kind === "notification" ? "执行" : "交办"
+        })
+      }
+      return makeMockDashboardTraceDetail(
+        {
+          ...trace,
+          ...bot,
+          ...(scope.sapId && { sapId: scope.sapId }),
+          ...(scope.scope === "project" && {
+            harnessProjectId: scope.projectId || "demo-project",
+            harnessFeatureSlug: scope.featureSlug || "demo-feature",
+            harnessNodeName: scope.nodeName,
+            harnessNodeStatus: scope.nodeStatus
+          }),
+          triggerSource: kind === "notification" ? "internal_notification" : "chat"
+        },
+        index
+      )
+    })
+    .filter(
+      (t) =>
+        (!scope.traceId || t.traceId === scope.traceId) &&
+        (scope.triggerScope !== "active" || t.triggerSource === "chat")
+    )
+}
+
+function mockBotPage(
+  scope: DashboardThreadTraceScope,
+  mode: TraceViewMode,
+  page: number,
+  size: number
+) {
+  const records = mockBotTraces(scope).reverse()
+  const groups =
+    mode === "thread"
+      ? groupMockTraceDetailsByThread(records).map((g) => g.traces)
+      : records.map((r) => [r])
+  return { traces: groups.slice((page - 1) * size, page * size).flat(), total: groups.length }
+}
+
+function mockBotTraceRelations(
+  id: string,
+  scope: DashboardThreadTraceScope
+): DashboardBotTracePage {
+  const rows = mockBotTraces(scope)
+  const current = rows.find((t) => t.traceId === id)
+  if (!current) throw new Error("当前范围内找不到这条 Bot 记录")
+  const toTurn = (t: DashboardTraceDetail): DashboardBotTraceTurn => ({
+    traceId: t.traceId,
+    threadId: t.threadId,
+    startedAt: t.startedAt,
+    botId: t.botId!,
+    botTaskId: t.botTaskId!,
+    botRunKind: t.botRunKind!,
+    botChannel: t.botChannel!,
+    botControlMode: t.botControlMode!,
+    botParentTaskId: t.botParentTaskId,
+    botWorkId: t.botWorkId,
+    isSubagent: t.traceKind === "subagent",
+    outcome: t.outcome
+  })
+  return {
+    anchor: toTurn(current),
+    turns: rows
+      .filter(
+        (t) =>
+          t.traceId !== id &&
+          (t.botTaskId === current.botTaskId ||
+            t.botTaskId === current.botParentTaskId ||
+            t.botParentTaskId === current.botTaskId ||
+            (current.botWorkId && t.botWorkId === current.botWorkId))
+      )
+      .map(toTurn)
+  }
+}
+
 function makeMockThreadTraces(
   threadId: string,
   options?: ThreadTracesOptions
@@ -11439,6 +11639,8 @@ function makeMockThreadTraces(
     from: new Date(now - 24 * 60 * 60 * 1000).toISOString(),
     to: new Date(now).toISOString()
   }
+  if (options?.triggerScope === "bot" || threadId.startsWith("demo-bot-"))
+    return mockBotTraces(options ?? {}).filter(t => t.threadId === threadId || t.rootThreadId === threadId || t.parentThreadId === threadId)
   const base = makeMockSkillRecentTraces("auto-code-workflow-v1.0.0", range, 10)
   const groups = groupMockTraceDetailsByThread(base)
   const exactGroup = findMockThreadGroupForThreadId(groups, threadId)
@@ -11568,6 +11770,11 @@ function makeMockSkillDetail(
     traceViewMode === "thread" ? 30 : 50
   )
   const tracePage = clampLimit(pageOptions?.page, 1, 1000)
+  if (pageOptions?.triggerScope === "bot") {
+    const page = mockBotPage({ skill, range, scope: pageOptions.projectMode ? "project" : "platform", triggerScope: "bot" }, traceViewMode, tracePage, tracePageSize)
+    return { stats: makeMockSkillCodeStats(skill), traces: page.traces, totalTraces: page.total, traceViewMode,
+      traceTriggerScope: "bot", tracePage, tracePageSize }
+  }
   const totalTraces = traceViewMode === "thread" ? 30 : 64
   const startIndex = (tracePage - 1) * tracePageSize
   const baseTraces = makeMockSkillRecentTraces(skill, range, 10)
@@ -15685,7 +15892,7 @@ async function fetchProjectModeTraces(
     // the full main-Agent filter (chat-triggered *and* root) rather than the
     // trigger half alone — otherwise clicking through a bucket showing 3 opened
     // a list of 38, most of them sub-agent traces. "all" stays unscoped.
-    ...(triggerScope === "active" ? [projectModeMainAgentConversationFilter()] : [])
+    ...(triggerScope === "active" ? [projectModeMainAgentConversationFilter()] : buildThreadTraceScopeFilters({ triggerScope }))
   ]
 
   if (traceViewMode === "thread") {
@@ -15707,7 +15914,8 @@ async function fetchProjectModeTraces(
     const traces = await fetchThreadListPreviewTraces(
       parsed.threadIds,
       baseFilter,
-      traceAccessFilter
+      traceAccessFilter,
+      triggerScope === "bot"
     )
     return {
       traces,
@@ -15730,12 +15938,12 @@ async function fetchProjectModeTraces(
       bool: { filter: baseFilter }
     },
     ...(traceAccessFilter ? { post_filter: traceAccessFilter } : {}),
-    _source: { includes: dashboardTraceSourceIncludes() }
+    _source: { includes: triggerScope === "bot" ? dashboardTraceSummarySourceIncludes() : dashboardTraceSourceIncludes() }
   }
   const raw = (await esQuery(getEsIndex("trace"), body)) as EsSearchResponse
   const hits = raw.hits?.hits ?? []
   return {
-    traces: hits.map((hit) => normalizeTraceDetail(hit)),
+    traces: hits.map((hit) => normalizeTraceDetail(hit, { preview: triggerScope === "bot" })),
     tracePage,
     tracePageSize,
     // from+size 只能触达前 max_result_window 条，故按相同上限收口 total，
@@ -18373,7 +18581,7 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
       triggerScope?: TraceTriggerScope
     ) => {
       if (import.meta.env.DEV)
-        return { success: true, data: makeMockSkillRecentTraces(skill, range, limit) }
+        return { success: true, data: triggerScope === "bot" ? mockBotTraces({ range, skill: skill, triggerScope }).slice(0, limit) : makeMockSkillRecentTraces(skill, range, limit) }
       try {
         return {
           success: true,
@@ -18397,8 +18605,64 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
 
   registerScopedDashboardHandler(
     _ipcMain,
+    "dashboard:botTraceRelations",
+    async (_, traceId: string, scope: DashboardThreadTraceScope, cursor?: DashboardBotTracePage["nextCursor"]) => {
+      try {
+        if (import.meta.env.DEV) return { success: true, data: mockBotTraceRelations(traceId, scope) }
+        const project = scope?.scope === "project"
+        const access = project ? requireDashboardProjectModeAccess() : requireDashboardAccess()
+        const filters = buildThreadTraceScopeFilters(scope)
+        appendOptionalFilter(filters, project ? buildProjectModeAccessFilter(access) : buildTraceAccessFilter(access))
+        const data = await loadBotTraceRelations(traceId, filters, async (body) => (await esQuery(getEsIndex("trace"), body)) as EsSearchResponse, cursor)
+        return { success: true, data }
+      } catch (e) {
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerScopedDashboardHandler(
+    _ipcMain,
     "dashboard:threadTraces",
-    async (_, threadId: string, options?: ThreadTracesOptions) => {
+    async (
+      _,
+      threadId: string,
+      options?: ThreadTracesOptions,
+      page?: DashboardThreadPageRequest
+    ) => {
+      if (page) {
+        try {
+          if (options?.triggerScope !== "bot" || options.traceId)
+            throw new Error("缺少 Bot 会话筛选条件")
+          if (import.meta.env.DEV) {
+            const rows = makeMockThreadTraces(threadId, options)
+            return { success: true, data: rows }
+          }
+          const summary = page.content === "summary"
+          const batch = await readDashboardTraceBatch(
+            {
+              filters: scopedThreadFilters(threadId, options, summary),
+              sourceIncludes: summary
+                ? dashboardTraceSummarySourceIncludes()
+                : dashboardTraceSourceIncludes(),
+              order: summary ? "desc" : "asc",
+              query: (body) => esQuery(getEsIndex("trace"), body),
+              isResponseTooLarge: isDashboardEsResponseTooLarge
+            },
+            page.after,
+            summary ? 21 : undefined
+          )
+          return {
+            success: true,
+            data: batch.hits.map((hit) =>
+              normalizeTraceDetail(hit as EsSearchHit, { preview: summary })
+            ),
+            nextCursor: batch.nextCursor
+          }
+        } catch (error) {
+          return { success: false, error: error instanceof Error ? error.message : String(error) }
+        }
+      }
       if (import.meta.env.DEV) {
         const traces = makeMockThreadTraces(threadId, options)
         if (traces.length > 0) traces[0].threadSkillUsage = summarizeThreadSkills(traces)
@@ -18426,7 +18690,13 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
       const trimmedSkill = skill?.trim?.() ?? ""
       if (!trimmedSkill) return { success: false, error: "skill is required" }
       if (import.meta.env.DEV)
-        return { success: true, data: makeMockSkillRecentTraces(trimmedSkill, range, limit) }
+        return {
+          success: true,
+          data:
+            triggerScope === "bot"
+              ? mockBotTraces({ range, skill: trimmedSkill, triggerScope }).slice(0, limit)
+              : makeMockSkillRecentTraces(trimmedSkill, range, limit)
+        }
       try {
         return {
           success: true,
@@ -18525,7 +18795,9 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
           return { success: false, canceled: true }
         }
 
-        payload.traces = await fetchTraceExportDetails(payload)
+        payload.traces = await fetchTraceExportDetails(payload, payload.triggerScope === "bot" || payload.projectMode
+          ? { scope: payload.projectMode ? "project" : "platform", range: payload.range, skill: payload.skill, triggerScope: payload.triggerScope }
+          : undefined)
         const zip = new AdmZip()
         zip.addFile(
           "traces.md",
@@ -18571,8 +18843,8 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
 
         payload.traces = await fetchTraceExportDetails(
           payload,
-          payload.projectMode
-            ? { scope: "project", range: payload.range, triggerScope: payload.triggerScope }
+          payload.projectMode || payload.triggerScope === "bot"
+            ? { scope: payload.projectMode ? "project" : "platform", range: payload.range, sapId: payload.sapId, triggerScope: payload.triggerScope }
             : undefined
         )
         const zip = new AdmZip()

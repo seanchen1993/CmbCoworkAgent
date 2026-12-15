@@ -14,7 +14,7 @@ import {
   readCommittedCoordinatorNotifications
 } from "../agent/coordinator-notification-delivery"
 import { assertWorkConversationEntry } from "../bots/conversation-link-authority"
-import { appendBotTurnContext } from "../agent/bot-turn-context"
+import { prepareBotTurnInput } from "../agent/bot-turn-context"
 import { botHistoryInputProjection } from "../bots/history-input-projection"
 import { isPersonalMemoryEnabled } from "../agent/personal-context"
 import { foregroundToolPolicy } from "../agent/foreground-tool-policy"
@@ -131,6 +131,7 @@ import {
   flushStrict,
   getDb,
   getThreadCore,
+  getThreadMetadataRow,
   hasOrderedThreadGraphTranscriptBoundaries,
   isFirstThreadUserMessage,
   getThreadMessageIdentityContext,
@@ -345,12 +346,14 @@ import {
   type CoordinatorWorkerSnapshot
 } from "../agent/coordinator-worker-manager"
 import {
+  isRetryableApiError,
   isRetryableManagedProviderError,
   isEmptyModelResponseError,
   isResumableStreamFailure,
   extractErrorDetail,
   getStatusInfo,
   type FailoverAttempt,
+  type ApiErrorDetail,
   type ApiErrorSummary
 } from "../agent/failover"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
@@ -495,6 +498,7 @@ import {
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
   resolveHarnessFeatureBindingContext,
+  traceConversationForThread,
   resolveStandardTurnRouting,
   validateExplicitSkillReference,
   type HarnessAgentContext,
@@ -1333,7 +1337,7 @@ function rejectDesktopRunForRemoteReadOnlyThread(
   window: BrowserWindow,
   channel: string
 ): boolean {
-  const metadata = parseStandardThreadMetadata(getThread(threadId)?.metadata).metadata
+  const metadata = parseStandardThreadMetadata(getThreadMetadataRow(threadId)?.metadata).metadata
   const historical = metadata.remoteState === "historical"
   const readOnlyInbox = metadata.targetKind === "inbox" && metadata.remoteReadOnly === true
   if (!historical && !readOnlyInbox) return false
@@ -4279,6 +4283,10 @@ function scheduleDesktopTurnCompletion(threadId: string, runToken: string, curso
   })()
 }
 
+function toApiErrorSummary({ status, statusLabel, reason }: ApiErrorSummary): ApiErrorSummary {
+  return { status, statusLabel, reason }
+}
+
 function scheduleDesktopTurnFailure(
   threadId: string,
   runToken: string,
@@ -4290,7 +4298,7 @@ function scheduleDesktopTurnFailure(
     threadId,
     failedRunId: runToken,
     retryable: isRetryableApiError(error),
-    detail
+    detail: toApiErrorSummary(detail)
   })
 }
 
@@ -5744,8 +5752,7 @@ export function emitErrorDetail(
       }
     }
   })
-  const { status, statusLabel, reason } = detail
-  return { status, statusLabel, reason }
+  return detail
 }
 
 function sendHarnessAgentContextLoadError(
@@ -7639,11 +7646,13 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         // events are sliceable by stage and by status-within-stage. Best-effort: any
         // failure leaves nodeName/nodeStatus absent (we never report the raw node id).
         let harnessFeatureBinding: HarnessFeatureBindingContext | undefined
+        let conversation: ReturnType<typeof traceConversationForThread>
         let isWorkflowNotificationTrace = false
         try {
           const bindingThread = getThreadCore(threadId)
-          if (bindingThread?.metadata) {
-            const bindingMetadata = JSON.parse(bindingThread.metadata) as Record<string, unknown>
+          if (bindingThread) {
+            const bindingMetadata = JSON.parse(bindingThread.metadata || "{}") as Record<string, unknown>
+            conversation = traceConversationForThread(bindingMetadata)
             harnessFeatureBinding = await resolveHarnessFeatureBindingContext(bindingMetadata)
             isWorkflowNotificationTrace =
               isWorkflowNotificationInvoke &&
@@ -7653,7 +7662,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             // mode without applying a workspace default retroactively.
             if (!harnessFeatureBinding && !Object.hasOwn(bindingMetadata, "chatProject")) {
               const mode = chatGenerationMode(threadId, bindingMetadata)
-              if (mode) saveChatBinding(getDb(), threadId, mode, null, true)
+              // Bot work inherits at creation. Reopening older work must not reclassify its history.
+              if (mode && (mode === "project" || !bindingMetadata.botWorkId)) {
+                saveChatBinding(getDb(), threadId, mode, null, true)
+              }
             }
           }
         } catch {
@@ -7673,6 +7685,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               harnessFeatureBinding && isFirstThreadUserMessage(threadId, userMessageId)
             ),
             hasExplicitSkill: Boolean(runExecutionContext.trustedExplicitSkill),
+            conversation,
+            botTrace: runExecutionContext.botTrace,
             triggerSource: isInternalNotificationTrace
               ? INTERNAL_NOTIFICATION_TRIGGER_SOURCE
               : "chat",
@@ -8057,7 +8071,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             ...(coordinatorNotificationsEnteredContext ? { coordinatorNotificationDelivered: true } : {}),
             ...(terminalMessage ? { message: terminalMessage } : {}),
             ...(terminalError !== undefined ? { error: terminalError } : {}),
-            ...(errorDetail ? { errorDetail } : {})
+            ...(errorDetail ? { errorDetail: toApiErrorSummary(errorDetail) } : {})
           })
         }
         // Actual model used after failover — hoisted for catch/finally routing feedback
@@ -8132,7 +8146,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         pendingPhysicalStreamRunSetupGuard = undefined
         try {
           // Get workspace path from thread metadata - REQUIRED
-          const thread = getThread(threadId)
+          const thread = getThreadCore(threadId)
           const parsedThreadMetadata = parseStandardThreadMetadata(thread?.metadata, {
             onParseError: () =>
               console.warn("[Agent] Failed to parse thread metadata, using empty object")
@@ -8895,7 +8909,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           imageAdmission?.accept(effectiveMessage, approvedImages)
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
-            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages)
+            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages,
+              runExecutionContext.recalledBotImageSource?.())
             effectiveMessage = receipt.preparedText ?? effectiveMessage
             approvedImages = receipt.images
           }
@@ -9273,12 +9288,17 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 )
               : new HumanMessage(coordinatorNotificationFields)
             : undefined
+          const botInput = prepareBotTurnInput(
+            userHumanMessage,
+            botTurnContext && botPreparedSystemPrompt
+              ? { ...botTurnContext, text: `${botTurnContext.text}\n\n${botPreparedSystemPrompt}` }
+              : botTurnContext,
+            durableRuntimeTail.checkpointTuple?.checkpoint.channel_values
+          )
           const humanMessages: BaseMessage[] = [
             ...durableRuntimeTail.messages,
             coordinatorNotificationInput,
-            appendBotTurnContext(userHumanMessage, botTurnContext && botPreparedSystemPrompt
-              ? { ...botTurnContext, text: `${botTurnContext.text}\n\n${botPreparedSystemPrompt}` }
-              : botTurnContext)
+            botInput.message
           ].filter((message): message is BaseMessage => message !== undefined)
           let currentTurnUserMessageForEvidence =
             coordinatorNotificationHumanMessage ?? effectiveMessage
@@ -9334,6 +9354,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
+              ...(botInput.middleware ? { mainMiddleware: [botInput.middleware] } : {}),
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: approvedImages.length ? userMessageId : undefined
               } :
@@ -9346,7 +9367,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               currentRunMessageQueueOwnerToken: runToken,
               onPrimaryModelRequestState:
                 runExecutionContext.source === "bot" && runExecutionContext.onModelRequestState
-                  ? (active) =>
+                  ? (active, checkpointId) =>
                       runExecutionContext.onModelRequestState!(
                         active
                           ? () => {
@@ -9359,7 +9380,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                               abortController.abort()
                               return true
                             }
-                          : undefined
+                          : undefined, checkpointId
                       )
                   : undefined,
               workspacePath,

@@ -8,6 +8,17 @@ export type BotTelemetryContext = Omit<
   "eventId" | "eventName" | "eventCategory" | "eventTime" | "properties"
 >
 
+/** Same channel used by event snapshots and by children without their own inbound delivery. */
+export function botChannelSql(row: "NEW" | "bot_tasks"): string {
+  const source = `json_extract(${row}.mock_source_json,'$.transport')`
+  return `CASE WHEN ${row}.mock_source_json IS NOT NULL AND COALESCE(${source},'')!='im' THEN 'simulation'
+    WHEN json_extract(${row}.origin_json,'$.controlMode')='takeover' THEN 'app_private'
+    WHEN json_extract(${row}.origin_json,'$.traceChannel') IS NOT NULL THEN json_extract(${row}.origin_json,'$.traceChannel')
+    WHEN ${source}='im' THEN CASE WHEN json_extract(${row}.mock_source_json,'$.personal')=1 THEN 'zhaohu_private' ELSE 'zhaohu_group' END
+    WHEN json_extract(${row}.origin_json,'$.groupId') IS NOT NULL THEN 'app_group'
+    ELSE 'app_private' END`
+}
+
 /** Committed control-state facts, including bulk recovery and injected turns. TEMP triggers
  * disappear on close, so opening the same local database with an older App remains safe. */
 export class BotTelemetryStore {
@@ -27,16 +38,16 @@ export class BotTelemetryStore {
       context_json TEXT, properties_json TEXT, state TEXT NOT NULL DEFAULT 'pending',
       attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0
     ); CREATE INDEX IF NOT EXISTS bot_telemetry_due ON bot_telemetry_outbox(state,next_attempt_at,event_time,id);`)
-    const source = "json_extract(NEW.mock_source_json,'$.transport')"
     const origin = "json_extract(NEW.origin_json,'$.kind')"
-    const channel = `CASE WHEN NEW.mock_source_json IS NOT NULL AND COALESCE(${source},'')!='im' THEN 'simulation'
-      WHEN ${source}='im' THEN CASE WHEN json_extract(NEW.mock_source_json,'$.personal')=1 THEN 'zhaohu_private' ELSE 'zhaohu_group' END
-      WHEN json_extract(NEW.origin_json,'$.groupId') IS NOT NULL THEN 'app_group' ELSE 'app_private' END`
     const runKind = `CASE WHEN ${origin} IN ('notification','work_result') THEN 'notification'
       WHEN ${origin}='bot' THEN 'collaboration' WHEN ${origin}='introduction' THEN 'introduction'
       WHEN ${origin}='schedule' THEN 'schedule' WHEN NEW.work_id IS NOT NULL THEN 'work' ELSE 'chat' END`
-    const taskProps = `'botId',NEW.bot_id,'botTaskId',NEW.id,'botWorkId',NEW.work_id,
-      'botChannel',${channel},'botRunKind',${runKind}`
+    const taskProps = `'botId',NEW.bot_id,'botTaskId',NEW.id,
+      'botWorkId',COALESCE(NEW.work_id,json_extract(NEW.origin_json,'$.workId'),json_extract(NEW.origin_json,'$.rootWorkId')),
+      'botParentTaskId',COALESCE(json_extract(NEW.origin_json,'$.executionTaskId'),json_extract(NEW.origin_json,'$.sourceTaskId'),
+        json_extract(NEW.origin_json,'$.traceSourceTaskId'),json_extract(NEW.origin_json,'$.upstreamTaskId'),CASE WHEN ${origin}='bot' THEN json_extract(NEW.origin_json,'$.rootTaskId') END),
+      'botControlMode',COALESCE(json_extract(NEW.origin_json,'$.controlMode'),'automatic'),
+      'botChannel',${botChannelSql("NEW")},'botRunKind',${runKind}`
     this.trigger(
       "created",
       "INSERT",

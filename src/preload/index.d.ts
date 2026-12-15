@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../shared/bots/telemetry"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
@@ -78,7 +79,7 @@ import type {
   EfficiencyPluginFilter
 } from "../shared/dashboard-efficiency-compute"
 import type { DashboardToolUsageCoverage } from "../shared/dashboard-tool-usage"
-import type { DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
+import type { DashboardBotTracePage, DashboardTraceCursor, DashboardThreadPageRequest, DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
 import type { DashboardKnowledgeCommitRate } from "../shared/dashboard-knowledge-commit-rate"
 import type {
   AppNotification,
@@ -394,7 +395,7 @@ interface DashboardTraceNode {
   metadata?: Record<string, unknown>
 }
 
-interface DashboardTraceDetail {
+interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   threadSkillUsage?: import("../shared/dashboard-thread-skills").DashboardThreadSkill[]
   threadSkillUsageError?: string
   traceId: string
@@ -455,7 +456,7 @@ interface DashboardTraceDetail {
 }
 
 type DashboardTraceViewMode = "thread" | "trace"
-type DashboardTraceTriggerScope = "active" | "all"
+type DashboardTraceTriggerScope = import("../shared/dashboard-thread-trace-scope").DashboardTraceTriggerScope
 
 interface DashboardCommitDetail {
   eventId: string
@@ -730,6 +731,7 @@ interface DashboardUncommittedDetailData {
 }
 
 interface DashboardUserDetail {
+  threadCategories?: import("../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -1987,7 +1989,7 @@ interface CustomAPI {
     upload: (
       buffer: ArrayBuffer,
       fileName: string,
-      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; marketplace?: { name: string; id?: string } }
+      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; templateDependency?: { version?: string; skillId?: number; versionId?: number }; marketplace?: { name: string; id?: string } }
     ) => Promise<{
       success: boolean
       skillName?: string
@@ -3334,10 +3336,12 @@ interface CustomAPI {
       mode?: DashboardTraceViewMode,
       triggerScope?: DashboardTraceTriggerScope
     ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
+    botTraceRelations: (traceId: string, scope: DashboardThreadTraceScope, cursor?: DashboardBotTracePage["nextCursor"]) => Promise<{ success: boolean; data?: DashboardBotTracePage; error?: string }>
     threadTraces: (
       threadId: string,
-      options?: DashboardThreadTraceScope
-    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
+      options?: DashboardThreadTraceScope,
+      page?: DashboardThreadPageRequest
+    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; nextCursor?: DashboardTraceCursor; error?: string }>
     marketSkillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

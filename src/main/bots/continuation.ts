@@ -45,7 +45,9 @@ export function needsPendingCommitToSteer(source: BotTask, incoming: BotTask): b
 function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
   const original = source.mockSource
   const next = incoming.mockSource
-  if (!original || !next) return original === next
+  if (!original || !next) return original === next &&
+    source.origin.appGroupBindingId === incoming.origin.appGroupBindingId &&
+    JSON.stringify(source.origin.groupReplySource) === JSON.stringify(incoming.origin.groupReplySource)
   if (original.transport === "im" && next.transport === "im" && isWorkUserRevision(incoming)) {
     return (
       original.bindingId === next.bindingId &&
@@ -64,6 +66,10 @@ export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
   // Selected skills need their own destination decision. Do not inject them into
   // an old inline run, or inject unrelated input into the short dispatch turn.
   // Independent task corrections still use the existing safe-boundary queue.
+  // A quoted topic belongs to exactly one parent turn. Mixing its instructions
+  // with another user's prompt would lose or inherit the wrong task identity.
+  if ((source.origin.kind === "user" && source.origin.workReference) ||
+      (incoming.origin.kind === "user" && incoming.origin.workReference)) return false
   if (selectedMainBotSkill(source) || selectedMainBotSkill(incoming)) return false
   if (
     source.botId !== incoming.botId ||

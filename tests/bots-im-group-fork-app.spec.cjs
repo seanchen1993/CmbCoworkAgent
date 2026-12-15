@@ -1,5 +1,6 @@
 // Launch the real desktop app against a local, deterministic model and IM WebSocket.
 const assert = require("node:assert/strict")
+const { openBotChats } = require("./support/open-bot-chats.cjs")
 const { createRequire } = require("node:module")
 const { createServer } = require("node:http")
 const { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, symlink, writeFile } = require("node:fs/promises")
@@ -402,7 +403,7 @@ async function main() {
     },
     { name, proj, baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1" }
   )
-  await page.getByText("Bots", { exact: true }).first().click()
+  await openBotChats(page)
   const sidebar = page.locator(".bots-sidebar"),
     privateRow = sidebar.locator('[data-bot-row-key="bot:' + bot.id + '"]').first()
   await privateRow.click()

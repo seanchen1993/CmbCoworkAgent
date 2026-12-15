@@ -1,3 +1,5 @@
+import type { UserInputRequest, UserInputResponse } from "../../types"
+
 /** Routes exist only for a live Bot run. Transport/binding/lease checks are repeated on answer. */
 export interface BotInteractionRoute {
   principalId: string
@@ -11,6 +13,11 @@ export interface BotInteractionRoute {
   botBindingRef?: string
   senderId?: string
   isCurrent: () => boolean
+  durableBindingId?: string
+  spaceId?: string
+  onQuestionDelivered?: (requestId: string) => void
+  sendAppApprovalNotice?: (requestId: string) => boolean
+  sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
   onQuestionUndeliverable?: (requestId: string) => void
   /** Present only on a project execution delegated from this Bot conversation. */
   featureGate?: {
@@ -23,7 +30,33 @@ export interface BotInteractionRoute {
     onUndeliverable: (gateId: string) => void
   }
 }
+export type WorkInputImReference = { code: string } | { cardTag: string }
+export type WorkInputProgress = { code: string; answers: UserInputResponse["answers"] }
+export type RecoveredGroupQuestion = WorkInputProgress & { request: UserInputRequest; bindingId: string; title: string }
+
+export interface DurableImWorkInputs {
+  sendText(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean>
+  feedback(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): string | null
+  hasCode(code: string): boolean
+  hasCard?(tag: string): boolean
+  reserveReference(requestId: string, reference: WorkInputImReference, answers?: UserInputResponse["answers"]): void
+  recoverQuestion?(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): RecoveredGroupQuestion | undefined
+  answerRecovered?(response: UserInputResponse, principalId: string, conversationKey: string): boolean
+}
 class BotInteractionRoutes {
+  private bindingListeners = new Set<(bindingId: string, spaceId?: string) => void>()
+  onBindingInvalidated(listener: (bindingId: string, spaceId?: string) => void): () => void {
+    this.bindingListeners.add(listener)
+    return () => this.bindingListeners.delete(listener)
+  }
+  invalidateBinding(bindingId: string, spaceId?: string): void {
+    for (const listener of this.bindingListeners) listener(bindingId, spaceId)
+  }
+  workInputs?: DurableImWorkInputs
+  setWorkInputs(handler: DurableImWorkInputs): () => void {
+    this.workInputs = handler
+    return () => { if (this.workInputs === handler) this.workInputs = undefined }
+  }
   private routes = new Map<string, BotInteractionRoute>()
   private connected: ((realm: string, principal: string) => boolean) | null = null
   setTransport(check: (realm: string, principal: string) => boolean): () => void {
@@ -58,6 +91,12 @@ class BotInteractionRoutes {
   has(threadId: string): boolean {
     return this.registered(threadId) !== undefined
   }
+  /** A frozen Bot group can enqueue a text question offline. Never use this as approval authority. */
+  queuedGroup(threadId: string): BotInteractionRoute | null {
+    const route = this.registered(threadId)
+    if (route?.kind !== "group" || route.spaceId || !route.sendAppApprovalNotice) return null
+    try { return route.isCurrent() ? route : null } catch { return null }
+  }
   get(threadId: string): BotInteractionRoute | null {
     const route = this.registered(threadId)
     if (!route || !this.available(route)) return null
@@ -76,6 +115,9 @@ class BotFeatureDecisionRoutes {
   private routes = new Map<string, BotInteractionRoute>()
   register(id: string, route: BotInteractionRoute): void {
     this.routes.set(id, route)
+  }
+  clear(): void {
+    this.routes.clear()
   }
   remove(id: string): void {
     this.routes.delete(id)

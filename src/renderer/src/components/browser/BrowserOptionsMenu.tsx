@@ -21,6 +21,8 @@ interface BrowserOptionsMenuProps {
   browserCreated: boolean
   compact?: boolean
   zoomFactor: number
+  isCapturing: boolean
+  onCaptureFullPage: () => void
   onZoomChange: (zoomFactor: number) => void
 }
 
@@ -68,6 +70,8 @@ export function BrowserOptionsMenu({
   browserCreated,
   compact = false,
   zoomFactor,
+  isCapturing,
+  onCaptureFullPage,
   onZoomChange
 }: BrowserOptionsMenuProps): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false)
@@ -188,6 +192,17 @@ export function BrowserOptionsMenu({
             </button>
           </div>
           <div className="my-1 h-px bg-border" />
+          <button
+            type="button"
+            className="flex w-full items-center rounded-md px-2 py-2 text-sm text-foreground hover:bg-muted disabled:opacity-40"
+            disabled={!browserCreated || isCapturing}
+            onClick={() => {
+              setMenuOpen(false)
+              onCaptureFullPage()
+            }}
+          >
+            截取整页
+          </button>
           <button
             type="button"
             className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-sm text-foreground hover:bg-muted"

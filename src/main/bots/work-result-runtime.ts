@@ -348,6 +348,14 @@ export async function publishWorkResult(
   try {
     const pending = host.workResultPublication(task.id)
     if (!pending) throw new BotError("CONFLICT", "原结果交付身份已变化。")
+    if (task.origin.groupReplySource && !host.groupReplyAllowed(task)) {
+      const original = host.getWork(bot.id, pending.workId)
+      if (original.threadId !== pending.workThreadId || verifiedWorkResultThread(original).incarnation !== pending.incarnation)
+        throw new BotError("CONFLICT", "原任务会话已变化，无法保存成果。")
+      // The saved packet stays on its original work. The parent chat may now serve a different group.
+      host.acknowledgeWorkResultPublication(task.id)
+      return
+    }
     written = getThreadMessagesByIds(task.threadId, [pending.responseMessageId ?? task.requestId])[0] ?? null
     // A normal reply exists before publication. Refresh dependencies only while
     // it still contains the original text, never after links have been committed.

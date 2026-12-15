@@ -14,6 +14,7 @@ export type BotAvatarMood =
   | "orbit"
   | "stream"
   | "blocked"
+  | "retry"
 
 type ActivityMessage = LiveStreamMessage & { role?: string; created_at?: Date }
 

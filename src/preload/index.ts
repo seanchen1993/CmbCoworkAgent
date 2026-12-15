@@ -82,7 +82,7 @@ import type {
 } from "../shared/dashboard-knowledge-overview"
 import type { EfficiencyPluginFilter } from "../shared/dashboard-efficiency-compute"
 import type { ProjectCodeTraceRequest } from "../shared/project-code-trace"
-import type { DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
+import type { DashboardBotTracePage, DashboardTraceCursor, DashboardThreadPageRequest, DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
 import type {
   AppNotification,
   AppDecisionInput,
@@ -2513,7 +2513,7 @@ const api = {
     upload: (
       buffer: ArrayBuffer,
       fileName: string,
-      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; marketplace?: { name: string; id?: string } }
+      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; templateDependency?: { version?: string; skillId?: number; versionId?: number }; marketplace?: { name: string; id?: string } }
     ): Promise<{
       success: boolean
       skillName?: string
@@ -4291,7 +4291,7 @@ const api = {
         tracePageSize?: number
         mode?: "thread" | "trace"
         viewMode?: "thread" | "trace"
-        triggerScope?: "active" | "all"
+        triggerScope?: DashboardThreadTraceScope["triggerScope"]
         featureSlug?: string
         nodeName?: string
         nodeStatus?: string
@@ -4424,7 +4424,7 @@ const api = {
         tracePageSize?: number
         mode?: "thread" | "trace"
         viewMode?: "thread" | "trace"
-        triggerScope?: "active" | "all"
+        triggerScope?: DashboardThreadTraceScope["triggerScope"]
         projectMode?: boolean
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
@@ -4541,20 +4541,23 @@ const api = {
       range: { from: string; to: string },
       limit?: number,
       mode?: "thread" | "trace",
-      triggerScope?: "active" | "all"
+      triggerScope?: DashboardThreadTraceScope["triggerScope"]
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:skillRecentTraces", skill, range, limit, mode, triggerScope),
+    botTraceRelations: (traceId: string, scope: DashboardThreadTraceScope, cursor?: DashboardBotTracePage["nextCursor"]): Promise<{ success: boolean; data?: DashboardBotTracePage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:botTraceRelations", traceId, scope, cursor),
     threadTraces: (
       threadId: string,
-      options?: DashboardThreadTraceScope
-    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:threadTraces", threadId, options),
+      options?: DashboardThreadTraceScope,
+      page?: DashboardThreadPageRequest
+    ): Promise<{ success: boolean; data?: unknown; nextCursor?: DashboardTraceCursor; error?: string }> =>
+      ipcRenderer.invoke("dashboard:threadTraces", threadId, options, page),
     marketSkillRecentTraces: (
       skill: string,
       range: { from: string; to: string },
       limit?: number,
       mode?: "thread" | "trace",
-      triggerScope?: "active" | "all"
+      triggerScope?: DashboardThreadTraceScope["triggerScope"]
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke(
         "dashboard:marketSkillRecentTraces",
@@ -4578,7 +4581,7 @@ const api = {
             limit?: number
             mode?: "thread" | "trace"
             viewMode?: "thread" | "trace"
-            triggerScope?: "active" | "all"
+            triggerScope?: DashboardThreadTraceScope["triggerScope"]
           }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:skillDetail", skill, range, options),
@@ -4623,7 +4626,7 @@ const api = {
       pageSize: number
       totalTraces: number
       viewMode?: "thread" | "trace"
-      triggerScope?: "active" | "all"
+      triggerScope?: DashboardThreadTraceScope["triggerScope"]
       traces: unknown[]
     }): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("dashboard:exportSkillTraces", payload),
@@ -4636,7 +4639,7 @@ const api = {
       pageSize: number
       totalItems: number
       viewMode: "thread" | "trace"
-      triggerScope: "active" | "all"
+      triggerScope: NonNullable<DashboardThreadTraceScope["triggerScope"]>
       projectMode: boolean
       traces: unknown[]
     }): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>

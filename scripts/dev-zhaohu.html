@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>模拟招乎</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font:
+        15px/1.55 system-ui,
+        sans-serif;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: Canvas;
+      color: CanvasText;
+    }
+    main {
+      max-width: 640px;
+      margin: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      gap: 12px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0;
+    }
+    select,
+    textarea,
+    button {
+      font: inherit;
+      color: inherit;
+      border: 1px solid #8888;
+      border-radius: 8px;
+      background: Canvas;
+      padding: 7px 10px;
+    }
+    section {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      border-block: 1px solid #8885;
+      padding: 12px 0;
+    }
+    article {
+      margin-bottom: 12px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    small {
+      display: block;
+      color: GrayText;
+    }
+    p {
+      margin: 0;
+    }
+    form {
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+    }
+    textarea {
+      flex: 1;
+      width: 0;
+      resize: vertical;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.5;
+    }
+  </style>
+  <main>
+    <header>
+      <h1>模拟招乎</h1>
+      <select aria-label="测试会话" id="room">
+        <option value="payments">支付协作群 · 模拟</option>
+        <option value="operations">运营协作群 · 模拟</option>
+        <option value="dm">本人私聊</option>
+      </select>
+    </header>
+    <p id="status" role="status"></p>
+    <section aria-label="最近消息" id="history"></section>
+    <form>
+      <textarea
+        aria-label="消息"
+        rows="2"
+        placeholder="粘贴接入指令，或向 Bot 提问"
+        maxlength="4000"
+        required
+      ></textarea
+      ><button>发送</button>
+    </form>
+    <p role="alert" id="error"></p>
+  </main>
+  <script>
+    const room = document.querySelector("select"),
+      historyPane = document.querySelector("section"),
+      input = document.querySelector("textarea"),
+      form = document.querySelector("form"),
+      feedback = document.querySelector("#error")
+    let generation = 0,
+      previous = "",
+      sending = false
+    async function refresh(post) {
+      const current = ++generation,
+        target = room.value
+      try {
+        const response = await fetch(
+          "messages?room=" + encodeURIComponent(target),
+          post ? { method: "POST", body: post } : undefined
+        )
+        if (!response.ok) throw Error((await response.text()) || "请重新打开模拟招乎")
+        const value = await response.json()
+        if (room.value !== target || generation !== current) return
+        document.querySelector("#status").textContent = !value.connected
+          ? "App 已离线"
+          : value.bot
+            ? "已连接 · " + value.bot
+            : "请在 App 的「招乎接入」复制指令，然后粘贴到这里。"
+        if (post) {
+          input.value = ""
+          feedback.textContent = ""
+        }
+        const snapshot = JSON.stringify([target, value.messages])
+        if (previous !== snapshot) {
+          const atEnd =
+            historyPane.scrollHeight - historyPane.clientHeight - historyPane.scrollTop < 24
+          historyPane.replaceChildren(
+            ...value.messages.map((message) => {
+              const item = document.createElement("article"),
+                sender = document.createElement("small")
+              sender.textContent = message.sender
+              item.append(sender)
+              if (message.fileId) {
+                const link = document.createElement("a")
+                link.href = "file?" + new URLSearchParams({ room: target, id: message.fileId })
+                link.download = message.text
+                link.textContent = message.text
+                item.append(link)
+              } else item.append(document.createTextNode(message.text))
+              return item
+            })
+          )
+          if (atEnd || post) historyPane.scrollTop = historyPane.scrollHeight
+          previous = snapshot
+        }
+      } catch (e) {
+        if (current === generation) feedback.textContent = e.message
+      }
+    }
+    function openFromApp() {
+      if (!location.hash) return
+      const args = new URLSearchParams(location.hash.slice(1))
+      if ([...room.options].some((option) => option.value === args.get("room")))
+        room.value = args.get("room")
+      if (args.get("kind") === "dm") room.value = "dm"
+      input.value = args.get("command") || ""
+      feedback.textContent = ""
+      window.history.replaceState(null, "", location.pathname)
+    }
+    openFromApp()
+    window.addEventListener("hashchange", () => {
+      openFromApp()
+      refresh()
+    })
+    form.onsubmit = async (event) => {
+      event.preventDefault()
+      if (sending || !input.value.trim()) return
+      sending = true
+      form.querySelector("button").disabled = true
+      room.disabled = true
+      try {
+        await refresh(input.value.trim())
+      } finally {
+        sending = false
+        room.disabled = false
+        form.querySelector("button").disabled = false
+      }
+    }
+    room.onchange = () => {
+      if (!input.value.startsWith("/绑定Bot ")) input.value = ""
+      feedback.textContent = ""
+      refresh()
+    }
+    refresh()
+    setInterval(() => {
+      if (!document.hidden && !sending) refresh()
+    }, 1500)
+  </script>
+</html>

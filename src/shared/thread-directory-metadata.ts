@@ -12,6 +12,7 @@ export const THREAD_LIST_PRIORITY_KEYS = [
   "botId",
   "botHostId",
   "botWorkId",
+  "botSpaceId",
   "botAudienceKey",
   "botLocalConversation",
   "botWorkOrigin",

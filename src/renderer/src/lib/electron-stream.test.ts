@@ -16,6 +16,7 @@ import {
 } from "./live-stream-messages"
 
 type Event = { event: string; data: unknown }
+type StreamMessage = Message & Pick<LiveStreamMessage, "reasoning">
 const ai = (id: string, content: string): Extract<Message, { type: "ai" }> => ({
   id,
   type: "ai",
@@ -27,8 +28,8 @@ const tool = (id: string): Message => ({
   content: id,
   tool_call_id: `call-${id}`
 })
-const chunk = (message: Message): Event => ({ event: "messages", data: [message, {}] })
-const values = (messages: Message[]): Event => ({ event: "values", data: { messages } })
+const chunk = (message: StreamMessage): Event => ({ event: "messages", data: [message, {}] })
+const values = (messages: StreamMessage[]): Event => ({ event: "values", data: { messages } })
 
 async function run(events: Event[]) {
   const frames: Message[][] = []

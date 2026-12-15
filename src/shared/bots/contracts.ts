@@ -61,6 +61,7 @@ export interface BotHostInfo {
 }
 
 export interface BotDefinition {
+  templateSource?: import("./templates").BotTemplateSource
   id: string
   hostId: string
   threadId: string
@@ -141,6 +142,13 @@ export function botTaskAudience(task: Pick<BotTask, "threadContext" | "mockSourc
   return task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : task.mockSource?.audienceKey ?? "desktop"
 }
 
+/** Only a public turn carries a grant for posting interactive questions back to its group. */
+export function isBotGroupInteraction(task: Pick<BotTask, "workId" | "origin" | "mockSource">): boolean {
+  const source = task.mockSource ?? (task.workId ? task.origin.groupReplySource : undefined)
+  return source?.transport === "im" && !source.personal &&
+    Boolean(task.workId || task.origin.kind === "mock" || task.origin.kind === "user")
+}
+
 /** Interactive turn capability only; this does not grant profile or memory-write authority. */
 export function botTaskAcceptsUserInput(task: Pick<BotTask, "origin" | "workId">): boolean {
   return (
@@ -184,10 +192,23 @@ export function botTaskStateLabel(state: BotTaskState): string {
   }[state]
 }
 
-export type BotTaskOrigin =
+export type BotTaskOrigin = {
+  /** Host-selected App working entrance. Never authorizes a post to IM. */
+  appGroupBindingId?: string
+  /** Binding generation at admission, used to fence a later cross-Bot return. */
+  appGroupGrantVersion?: number
+  /** Frozen reply destination of an outstanding group request. Never an execution permit. */
+  groupReplySource?: BotMockSource
+  /** Host-only lineage for telemetry. Never a delivery or authorization grant. */
+  traceChannel?: import("./telemetry").BotTraceAttribution["botChannel"]
+  traceSourceTaskId?: string
+} & (
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
       kind: "user"
+      controlMode?: "takeover"
+      /** Verified selection for this parent turn, also retained for transcript rendering. */
+      workReference?: import("./work-reference").BotWorkReference
       replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role"> & {
         /** Host-validated quote transferred from another thread; never a local jump target. */
         sourceThreadId?: string
@@ -217,6 +238,11 @@ export type BotTaskOrigin =
       sourceMessageIds?: string[]
       /** New dispatches opt in to original-input delivery. Older tasks keep their original contract. */
       sourceContext?: { version: 1; references: BotMessageReply[]; routingNoteLength?: number; namedSkill?: import("./work").BotNamedSkill }
+      resumedUserInput?: {
+        requestId: string
+        payload: import("../../main/types").UserInputRequest
+        response: import("../../main/types").UserInputResponse
+      }
       /** Legacy forwarded turns kept the Bot's brief separate from the user message. */
       instructionSummary?: string
     }
@@ -234,6 +260,8 @@ export type BotTaskOrigin =
   | {
       kind: "bot"
       fromBotId: string
+      /** Exact routine authorized at the direct user turn; never inherited by children. */
+      requestedRoutine?: BotScheduleInput
       /** Captured by the host at delivery, never supplied by the receiving model. */
       fromBotName?: string
       rootTaskId: string
@@ -281,6 +309,7 @@ export type BotTaskOrigin =
   | {
       kind: "schedule"
       scheduleId: string
+      groupId?: string
       sourceTaskId?: string
       /** Snapshot of the skill selected when this occurrence was scheduled. */
       explicitSkill?: import("./skill-selection").BotSkillSelection
@@ -290,6 +319,7 @@ export type BotTaskOrigin =
     }
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
   | { kind: "group"; groupId: string; messageId: string }
+)
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
   return (
@@ -304,6 +334,7 @@ export function botTaskGroupId(task: Pick<BotTask, "origin">): string | undefine
   return task.origin.kind === "group" ||
     task.origin.kind === "discussion" ||
     task.origin.kind === "notification" ||
+    task.origin.kind === "schedule" ||
     task.origin.kind === "bot"
     ? task.origin.groupId
     : undefined
@@ -429,6 +460,8 @@ export interface BotSchedule extends BotScheduleInput {
 }
 
 export interface SendBotMessageInput {
+  /** A task the user is discussing in the main conversation. Mutually exclusive with workId. */
+  workReference?: import("./work-reference").BotWorkReference
   /** Older desktop drafts retained this run ID. Never replay them as new task turns. */
   supplementRunId?: string
   botId: string
@@ -541,6 +574,9 @@ export interface BotBrowserHumanAction {
   pageId?: string
 }
 
+/** true opens the selected saved tab; "list" reads page metadata without viewing a page. */
+export type BotBrowserPreviewMode = boolean | "list" | "thumbnail" | "status"
+
 export interface BotBrowserState {
   pages: Array<{
     id: string
@@ -553,6 +589,9 @@ export interface BotBrowserState {
   generation: number
   control: "bot" | "requesting" | "human" | "other-human"
   image: string | null
+  /** Only a confirmed result may switch to metadata polling after a stable frame. */
+  delivered?: boolean
+  frameRevision?: number
   /** Capture failed for this live target; control and page metadata remain current. */
   captureError?: string
   /** A JavaScript dialog on the selected page currently prevents page capture. */
@@ -588,6 +627,7 @@ export type BotGroupHistoryCursor = number | { targetMessageId: string }
 
 export interface BotClient {
   changeThreadProject?(botId: string, version: number, projectIds: string[] | string | null, threadId?: string): Promise<BotDefinition>
+  templates?: import("./templates").BotTemplateClient
   im?: BotImClient
   readonly hostId: string
   readonly filePreview: BotFilePreviewTransport
@@ -649,7 +689,7 @@ export interface BotClient {
     workId?: string
   ): Promise<string>
   /** Browser methods accept a Bot ID or a host-validated botGroupBrowserScope. */
-  browserPreview(botId: string, pageId?: string): Promise<BotBrowserState>
+  browserPreview(botId: string, pageId?: string, mode?: BotBrowserPreviewMode): Promise<BotBrowserState>
   takeOverBrowser(botId: string, pageId?: string): Promise<void>
   giveBackBrowser(botId: string, expectedGeneration?: number, outcome?: "skipped"): Promise<void>
   navigateBrowser(botId: string, pageId: string, url: string): Promise<void>
@@ -667,7 +707,8 @@ export interface BotClient {
     botId: string,
     messageIds: string[],
     groupId?: string,
-    workId?: string
+    workId?: string,
+    imConversationId?: string
   ): Promise<BotMessageOrigin[]>
   messageReply(botId: string, messageId: string, workId?: string): Promise<BotMessageReply>
   messageReactions(target: BotReactionTarget, messageIds: string[]): Promise<BotMessageReactions>

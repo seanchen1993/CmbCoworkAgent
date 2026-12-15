@@ -19,7 +19,7 @@ afterEach(() =>
     .forEach((cleanup) => cleanup())
 )
 
-function setup(cardAccepted = true, enabled = true, desktop = false, workId?: string) {
+function setup(cardAccepted = true, enabled = true, desktop = false, workId?: string, sendAppApprovalNotice?: (id: string) => boolean) {
   const broker = new ApprovalDecisionBroker()
   let current = true
   const resolve = vi.fn()
@@ -47,6 +47,7 @@ function setup(cardAccepted = true, enabled = true, desktop = false, workId?: st
   const releaseRoute = botInteractionRoutes.register({
     threadId: "stage",
     workId,
+    sendAppApprovalNotice,
     realm: "realm",
     principalId: "owner",
     conversationKey: "group",
@@ -162,6 +163,18 @@ it("keeps an old gateway's rejected group card on desktop without exposing actio
   expect(ctx.broker.get("request")).not.toBeNull()
   expect(await ctx.click()).toContain("不存在")
   expect(ctx.resolve).not.toHaveBeenCalled()
+})
+
+it.each(["disabled", "old gateway", "desktop-only"])("notifies the original group to finish ordinary work approvals in App (%s)", async reason => {
+  const notice = vi.fn(() => true)
+  const ctx = setup(reason !== "old gateway", reason !== "disabled", false, "work", notice)
+  const request = reason === "desktop-only" ? { ...ctx.request, operation: "git_commit" as const } : ctx.request
+  ctx.broker.register({ request, threadId: "stage", runtimeThreadId: "stage", resolve: ctx.resolve })
+  await vi.waitFor(() => expect(notice).toHaveBeenCalledExactlyOnceWith(request.id))
+  expect(ctx.enqueue).not.toHaveBeenCalled()
+  expect(ctx.cards.publish).toHaveBeenCalledTimes(reason === "old gateway" ? 1 : 0)
+  expect(ctx.resolve).not.toHaveBeenCalled()
+  expect(ctx.broker.get(request.id)).not.toBeNull()
 })
 
 it("preserves the remote approval setting", () => {

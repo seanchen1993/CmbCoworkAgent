@@ -1,3 +1,8 @@
+/** Workbench recordings and browser settings belong to ordinary App conversations. */
+export function isBotSkill(skill: { name: string }): boolean {
+  return skill.name !== "devclaw-in-app-browser"
+}
+
 /** The desktop chooser supplies identity only. The target resolves actual skill metadata. */
 export interface BotSkillSelection {
   name: string

@@ -54,7 +54,7 @@ describe("Bot work outside the sidebar first page", () => {
   })
 
   it("refreshes an unbound cached row only with the original task's bound metadata", async () => {
-    const work = { id: "work", botId: "bot", threadId: "older", conversation: {
+    const work = { id: "work", botId: "bot", audienceKey: "desktop", threadId: "older", conversation: {
       origin: "created", state: "bound", ref: {
         kind: "local_thread", threadId: "older", incarnation: { token: "incarnation", legacyCreatedAt: 1 }
       }
@@ -173,6 +173,25 @@ describe("resolving the existing ordinary conversation for Bot work", () => {
     await expect(resolveBotWorkThreadForNavigation(client, boundWork, () => true))
       .rejects.toThrow("原任务关联已变化")
     expect(fixture.add).not.toHaveBeenCalled()
+  })
+
+  it("opens a bound desktop thread from its group and rejects a change to its current group", async () => {
+    const adopted: BotWorkItem = { ...boundWork, audienceKey: "im:A", threadContext: {
+      threadId: boundWork.threadId, projectId: null, revision: 2, mode: "connect_current", groupScopeId: "A",
+      nativeWorkAudience: "desktop", nativeConversationId: "channel-A"
+    } }
+    const { client, expose } = navigationClient(adopted)
+    const resolve = vi.fn().mockResolvedValue({ work: adopted })
+    client.conversations!.resolve = resolve
+    fixture.get.mockResolvedValueOnce(boundThread)
+    await expect(resolveBotWorkThreadForNavigation(client, adopted, () => true)).resolves.toBe(boundWork.threadId)
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(boundWork.threadId)
+    expect(expose).not.toHaveBeenCalled()
+
+    resolve.mockResolvedValueOnce({ work: { ...adopted, audienceKey: "desktop" } })
+    await expect(resolveBotWorkThreadForNavigation(client, adopted, () => true)).rejects.toThrow("原会话身份已变化")
+    await expect(resolveBotWorkThreadForNavigation(client, { ...adopted, audienceKey: "im:B" }, () => true))
+      .rejects.toThrow("此任务没有可打开的本机会话")
   })
 
   it("rejects a different thread in the exposure receipt", async () => {

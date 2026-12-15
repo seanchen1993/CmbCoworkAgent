@@ -11,7 +11,8 @@ import { botBrowserHelpHistory } from "./bot-browser-help-history"
 import { delegatedTaskReceipt } from "./bot-exchange-view"
 import { parseBotWorkReceipt } from "./bot-work-receipt"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../../shared/bots/file-delivery"
-import { isBotToolControlError } from "../../../shared/bots/turn-feedback"
+import { isBotContinuationReceipt, isBotToolControlError } from "../../../shared/bots/turn-feedback"
+import { isWorkflowPlumbingTranscriptContent } from "../../../shared/transcript-visibility"
 
 export function visibleBotDelivery(content: unknown, scope: Message["botHistoryDeliveryScope"], desktopWorkId?: string) {
   return desktopWorkId ? parseBotHistoryFileDelivery(content, scope, desktopWorkId) : parseBotFileDelivery(content)
@@ -53,13 +54,35 @@ export function projectBotExecution(
   pendingQuestionCallId: string | null = null,
   liveToolStates?: ReadonlyMap<string, Pick<ToolCallState, "status">>,
   desktopWorkId?: string,
-  { results = buildToolResultAssociations(messages), approvalKeys }: {
+  { results = buildToolResultAssociations(messages), approvalKeys, showExecutionDetails = false }: {
     results?: ReadonlyMap<string, ToolResultAssociation>
     approvalKeys?: ReadonlySet<string>
+    showExecutionDetails?: boolean
   } = {}
 ): { hiddenMessages: Set<string>; foldedTools: Set<string> } {
   const hidden = new Set<string>()
   const foldedTools = new Set<string>()
+  if (showExecutionDetails) {
+    // Every blocked call gets a receipt, but all calls in this turn describe one handoff.
+    let preparingHandoff = false
+    for (const message of messages) {
+      if (message.role === "user" && !isWorkflowPlumbingTranscriptContent(message.content)) preparingHandoff = false
+      if (message.role !== "assistant" || !message.tool_calls?.length) continue
+      let duplicates = 0
+      for (const [index, tool] of message.tool_calls.entries()) {
+        const key = getWorkerToolUiKey(message.id, tool.id, index)
+        if (cardCallIds.has(tool.id) || approvalKeys?.has(key) || !isBotContinuationReceipt(results.get(key))) continue
+        if (preparingHandoff) {
+          foldedTools.add(key)
+          duplicates++
+        }
+        preparingHandoff = true
+      }
+      if (duplicates === message.tool_calls.length && !message.content.length && !message.reasoning && !message.content_preview_notice)
+        hidden.add(message.id)
+    }
+    return { hiddenMessages: hidden, foldedTools }
+  }
   const recovered = new Map<string, number>()
   for (const { botReceipt, is_error } of results.values()) {
     if (botReceipt?.kind === "recovery" && !is_error)
