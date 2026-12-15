@@ -20,6 +20,32 @@ afterEach(() => {
 })
 
 describe("DesignPackageService & lifecycle", () => {
+  it("copies a staged page only for its owner and workspace, and preserves the stage for retry", async () => {
+    const workspace = makeTempDir()
+    const elsewhere = makeTempDir()
+    const scratch = makeTempDir()
+    const input = path.join(workspace, "test.htm")
+    fs.writeFileSync(input, '<link rel="stylesheet" href="./style.css"><h1>Selected page</h1>')
+    fs.writeFileSync(path.join(workspace, "style.css"), "h1 { color: red }")
+    const packages = new DesignPackageService()
+    const { stageId } = await packages.stageImport(1, input, workspace)
+    const signal = new AbortController().signal
+    const copy = (owner: number, root: string, entryPath = "test.htm") =>
+      packages.copyStagedEntry(owner, stageId, entryPath, root, scratch, signal)
+    await expect(copy(2, workspace)).rejects.toThrow("已过期")
+    await expect(copy(1, elsewhere)).rejects.toThrow("工作目录")
+    await expect(copy(1, workspace, "../test.htm")).rejects.toThrow("入口")
+    const copying = copy(1, workspace)
+    await expect(packages.commitStage(1, {
+      stageId, entryPath: "test.htm", sessionId: "ds_target", workspacePath: workspace
+    })).rejects.toThrow("正在读取")
+    expect((await copying).files).toEqual(expect.arrayContaining(["test.htm", "style.css"]))
+    expect(fs.readFileSync(path.join(scratch, "style.css"), "utf8")).toBe("h1 { color: red }")
+    await expect(packages.commitStage(1, {
+      stageId, entryPath: "test.htm", sessionId: "ds_target", workspacePath: workspace
+    })).resolves.toMatchObject({ html: expect.stringContaining("Selected page") })
+  })
+
   it("stages single HTML with transitive local deps and reports missing/out-of-scope assets", async () => {
     const root = makeTempDir()
     const siteDir = path.join(root, "site")
@@ -242,30 +268,41 @@ describe("DesignPackageService & lifecycle", () => {
     expect(fs.readFileSync(source, "utf8")).toBe("<h1>Alias</h1>")
   })
 
-  it("saves Pixso prototype screenshots as independent image files instead of Base64", async () => {
-    const root = makeTempDir()
-    const workspace = path.join(root, "ws")
-    fs.mkdirSync(workspace, { recursive: true })
-    const pixsoZip = path.join(root, "proto.zip")
-
-    // Minimal valid 1x1 PNG header + body
-    const pngBytes = Buffer.from(
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-      "base64"
-    )
-    const zip = new AdmZip()
-    zip.addFile("frames/Home.png", pngBytes)
-    zip.addFile(
-      "meta.json",
-      Buffer.from(JSON.stringify([{ id: "home", name: "首页", image: "frames/Home.png", width: 390, height: 844 }]))
-    )
-    zip.writeZip(pixsoZip)
-
-    const svc = new DesignPackageService()
-    const result = await svc.stageAndBuildPixsoPackage(pixsoZip, "ds_pixso", workspace)
-    expect(result.imageCount).toBe(1)
-    expect(result.html).not.toContain("data:image/")
-    expect(result.html).toContain("./screens/screen-001.png")
-    expect(fs.existsSync(path.join(result.packageRoot, "screens/screen-001.png"))).toBe(true)
+  it("resolves a historical Pixso screenshot package from its saved metadata", () => {
+    const workspace = makeTempDir()
+    const artifact = path.join(workspace, ".cmb-design", "ds_pixso_design-main")
+    const packageRoot = path.join(artifact, "packages", "pkg_pixso", "files")
+    fs.mkdirSync(path.join(packageRoot, "screens"), { recursive: true })
+    const html = '<img src="./screens/screen-001.png" alt="历史截图">'
+    fs.writeFileSync(path.join(packageRoot, "index.html"), html)
+    fs.writeFileSync(path.join(packageRoot, "screens", "screen-001.png"), "saved image")
+    const artifactPackage = { version: "pkg_pixso", entryPath: "index.html", assetCount: 1, sourceKind: "prototype_zip" }
+    fs.writeFileSync(path.join(artifact, "artifact.json"), JSON.stringify({ artifactPackage }))
+    const resolved = resolveDesignArtifactLayout({ sessionId: "ds_pixso", workspacePath: workspace, fallbackRootDir: workspace })
+    expect(resolved.packageRef).toEqual(artifactPackage)
+    expect(fs.readFileSync(resolved.entryFilePath, "utf8")).toBe(html)
+    expect(fs.readFileSync(path.join(resolved.packageRoot, "screens/screen-001.png"), "utf8")).toBe("saved image")
   })
+})
+
+it("archives only the flat entry dependency closure for both ZIP writers", async () => {
+  const { collectDesignEntryDependencies } = await import("./package-dependencies")
+  const { createDesignArtifactZip, writeDesignArtifactZipToFile } = await import("./artifact-package")
+  const root = makeTempDir()
+  const entry = path.join(root, "index.html")
+  for (const name of [".host/page-assets/flat.json", "versions/copy.html", "drafts/draft.html", "artifact.json",
+    "assets/user/unbound.png", "assets/user/bound.png", "css/site.css", "index.html"]) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true })
+    fs.writeFileSync(path.join(root, name), name === "css/site.css" ? 'body{background:url(../assets/user/bound.png)}' : name)
+  }
+  const html = '<link rel="stylesheet" href="css/site.css"><script src=".host/page-assets/flat.json"></script><img src="./versions/copy.html"><img src="./drafts/draft.html"><img src="./artifact.json">'
+  const allowed = collectDesignEntryDependencies(root, "index.html", html)
+  const expected = ["assets/user/bound.png", "css/site.css", "index.html"]
+  expect([...allowed].sort()).toEqual(expected)
+  const output = path.join(makeTempDir(), "design.zip")
+  await writeDesignArtifactZipToFile(root, entry, output, html, allowed)
+  for (const zip of [new AdmZip(createDesignArtifactZip(root, entry, html, allowed)), new AdmZip(output)]) {
+    expect(zip.getEntries().filter((item) => !item.isDirectory).map((item) => item.entryName).sort()).toEqual(expected)
+    expect(zip.readAsText("index.html")).toBe(html)
+  }
 })

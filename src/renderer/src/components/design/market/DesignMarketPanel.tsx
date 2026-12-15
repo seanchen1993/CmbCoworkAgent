@@ -480,7 +480,7 @@ export function DesignMarketPanel({
                 className={cn(
                   "border-b-2 pb-1 transition-colors",
                   topTab === "home"
-                    ? "border-primary font-semibold text-primary"
+                    ? "border-primary font-semibold text-foreground"
                     : "border-transparent text-muted-foreground hover:text-foreground"
                 )}
               >
@@ -496,7 +496,7 @@ export function DesignMarketPanel({
                 className={cn(
                   "border-b-2 pb-1 transition-colors",
                   topTab === "my_uploads"
-                    ? "border-primary font-semibold text-primary"
+                    ? "border-primary font-semibold text-foreground"
                     : "border-transparent text-muted-foreground hover:text-foreground"
                 )}
               >
@@ -512,7 +512,7 @@ export function DesignMarketPanel({
                 className={cn(
                   "border-b-2 pb-1 transition-colors",
                   topTab === "downloaded"
-                    ? "border-primary font-semibold text-primary"
+                    ? "border-primary font-semibold text-foreground"
                     : "border-transparent text-muted-foreground hover:text-foreground"
                 )}
               >
@@ -547,9 +547,9 @@ export function DesignMarketPanel({
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 lg:px-8">
         <div className="mx-auto w-full max-w-[1280px] space-y-4">
           {catalog && !catalog.online && route.view !== "downloaded" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warning/40 bg-background px-4 py-2.5 text-xs text-foreground">
               <div className="flex items-center gap-2">
-                <WifiOff className="size-4 shrink-0" />
+                <WifiOff aria-hidden="true" className="size-4 shrink-0 text-status-warning" />
                 <span>{catalog.offlineReason || "当前处于离线或未登录状态，仅可使用「已下载」本地资产。"}</span>
               </div>
               <Button
@@ -621,10 +621,10 @@ export function DesignMarketPanel({
           {banner && (
             <div
               role="status"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-900"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-nominal/35 bg-background px-4 py-2.5 text-xs text-foreground"
             >
               <span className="flex items-center gap-2 font-medium">
-                <CheckCircle2 className="size-4 text-emerald-600" />
+                <CheckCircle2 aria-hidden="true" className="size-4 text-status-nominal" />
                 {banner.message}
               </span>
               <div className="flex items-center gap-2">
@@ -982,7 +982,7 @@ export function DesignMarketPanel({
                 onChange={(event) =>
                   void openLocalPreview(localPreview.localTemplateId, event.target.value)
                 }
-                className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
+                className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground"
               >
                 {localPreview.pages.map((page) => (
                   <option key={page} value={page}>
@@ -992,7 +992,7 @@ export function DesignMarketPanel({
               </select>
             )}
           </DialogHeader>
-          <div className="min-h-0 flex-1 bg-white">
+          <div className="min-h-0 flex-1 bg-background-secondary">
             {localPreview?.previewUrl && (
               <iframe
                 title="本地模板沙箱预览"
@@ -1000,7 +1000,7 @@ export function DesignMarketPanel({
                 src={localPreview.previewUrl}
                 sandbox="allow-scripts allow-forms allow-modals"
                 referrerPolicy="no-referrer"
-                className="h-full w-full border-0 bg-white"
+                className="h-full w-full border-0 html-preview-light-canvas"
               />
             )}
           </div>

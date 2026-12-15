@@ -20,6 +20,7 @@ export function ProductModeNavigation({
   onTabChange: (tab: "requirements" | "design") => void
 }): React.JSX.Element {
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
+  const showSystemSelect = useRequirementStore((state) => state.listSourceFilter === "local")
   const requirementSystemOptions = useRequirementStore((state) => state.requirementSystemOptions)
   const setListSystemFilterId = useRequirementStore((state) => state.setListSystemFilterId)
   const [systemSelectOpen, setSystemSelectOpen] = useState(false)
@@ -39,6 +40,16 @@ export function ProductModeNavigation({
   useEffect(() => {
     if (activeTab === "requirements") setListSystemFilterId(null)
   }, [activeTab, setListSystemFilterId])
+
+  useEffect(
+    () =>
+      useRequirementStore.subscribe((state, previous) => {
+        if (previous.listSourceFilter !== "local" || state.listSourceFilter === "local") return
+        setSystemSelectOpen(false)
+        setSystemQuery("")
+      }),
+    []
+  )
 
   const selectedSystemName =
     requirementSystemOptions.find((system) => system.id === listSystemFilterId)?.name ?? "全部系统"
@@ -68,7 +79,7 @@ export function ProductModeNavigation({
             className={cn(
               "relative -mb-px flex h-8 items-center border-b-2 px-0.5 text-xs font-semibold transition-colors",
               activeTab === tab.value
-                ? "border-primary text-primary"
+                ? "border-primary text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             )}
           >
@@ -76,7 +87,7 @@ export function ProductModeNavigation({
           </button>
         ))}
       </div>
-      {activeTab === "requirements" && (
+      {activeTab === "requirements" && showSystemSelect && (
         <Popover
           open={systemSelectOpen}
           onOpenChange={(open) => {

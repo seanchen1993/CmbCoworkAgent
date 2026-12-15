@@ -94,22 +94,23 @@ export function CodeModal({
     vue: "#41b883",
     html: "#e34c26",
     json: "#a0522d",
-    md: "#555",
+    md: "var(--muted-foreground)",
   }
-  const getColor = (name: string) => extColor[name.split(".").pop() ?? ""] ?? "var(--muted-foreground)"
+  const getColor = (name: string) => extColor[name.split(".").pop()?.toLowerCase() ?? ""] ?? "var(--muted-foreground)"
   const confirmedFiles = files.filter((f) => f.content.trim())
 
   return (
     <div
       data-cmb-modal-dialog="true"
-      style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}
+      className="bg-black/40"
+      style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}
       onClick={onClose}
       onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => { e.preventDefault(); setDragging(false); handleDrop(e) }}
     >
       <div
-        style={{ background: "var(--background-secondary)", borderRadius: 16, width: 820, height: 580, display: "flex", flexDirection: "column", boxShadow: "0 12px 48px rgba(0,0,0,0.22)", border: dragging ? "2px dashed var(--primary)" : "2px solid transparent", overflow: "hidden" }}
+        style={{ background: "var(--background-secondary)", borderRadius: 16, width: 820, height: 580, display: "flex", flexDirection: "column", boxShadow: "0 12px 48px rgba(0,0,0,0.22)", border: dragging ? "2px dashed var(--primary)" : "2px solid var(--border)", overflow: "hidden" }}
         onClick={(e) => e.stopPropagation()}
         onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
         onDragLeave={(e) => { e.stopPropagation(); setDragging(false) }}
@@ -152,15 +153,16 @@ export function CodeModal({
                   onClick={() => { setSelectedIdx(i); setEditingName(false) }}
                   style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", cursor: "pointer", background: i === selectedIdx ? "var(--background-secondary)" : "transparent", borderLeft: i === selectedIdx ? "3px solid var(--foreground)" : "3px solid transparent" }}
                 >
-                  <span style={{ fontSize: 10, fontWeight: 700, color: getColor(f.filename), background: getColor(f.filename) + "18", borderRadius: 3, padding: "1px 4px", flexShrink: 0, textTransform: "uppercase" }}>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-background px-1 py-px text-[10px] font-bold uppercase text-foreground">
+                    <span aria-hidden="true" className="size-1.5 rounded-full" style={{ backgroundColor: getColor(f.filename) }} />
                     {f.filename.split(".").pop()?.slice(0, 4) ?? "txt"}
                   </span>
                   <span style={{ fontSize: 12, color: "var(--foreground)", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={f.filename}>{f.filename}</span>
                   <button
+                    type="button"
+                    aria-label={`移除 ${f.filename}`}
+                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-sm leading-none text-foreground transition-colors hover:bg-background-interactive focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-foreground"
                     onClick={(e) => { e.stopPropagation(); removeFile(i) }}
-                    style={{ background: "none", border: "none", cursor: "pointer", color: "var(--muted-foreground)", fontSize: 14, lineHeight: 1, padding: 0, flexShrink: 0, opacity: 0, transition: "opacity 0.1s" }}
-                    onMouseEnter={(e) => { e.currentTarget.style.opacity = "1" }}
-                    onMouseLeave={(e) => { e.currentTarget.style.opacity = "0" }}
                   >
                     ×
                   </button>
@@ -179,7 +181,7 @@ export function CodeModal({
                     onChange={(e) => updateFilename(e.target.value)}
                     onBlur={() => setEditingName(false)}
                     onKeyDown={(e) => { if (e.key === "Enter") setEditingName(false) }}
-                    style={{ flex: 1, border: "1px solid var(--primary)", borderRadius: 6, padding: "4px 8px", fontSize: 13, fontFamily: "monospace", outline: "none", background: "var(--background-elevated)" }}
+                    style={{ flex: 1, border: "1px solid var(--primary)", borderRadius: 6, padding: "4px 8px", fontSize: 13, fontFamily: "monospace", outline: "none", background: "var(--background-elevated)", color: "var(--foreground)" }}
                   />
                 ) : (
                   <span
@@ -222,7 +224,7 @@ export function CodeModal({
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 20px", borderTop: "1px solid var(--border)", background: "var(--background-elevated)" }}>
           <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>支持 .ts .tsx .js .jsx .css .py .vue .html 等</span>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={onClose} style={{ padding: "8px 18px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--background-elevated)", fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>取消</button>
+            <button onClick={onClose} style={{ padding: "8px 18px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--background-elevated)", color: "var(--foreground)", fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>取消</button>
             <button
               onClick={() => onConfirm(confirmedFiles)}
               disabled={confirmedFiles.length === 0}

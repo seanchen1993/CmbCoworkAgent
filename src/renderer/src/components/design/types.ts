@@ -1,3 +1,6 @@
+import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
+import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
+import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import type { FileAttachment as BaseFileAttachment } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
 import type { DesignDraftPreview, DesignGenerationMetrics } from "../../../../shared/design-progressive"
@@ -39,6 +42,7 @@ export interface Message {
   isIteration?: boolean
   imageUrl?: string
   executionEvents?: DesignExecutionEvent[]
+  errorCode?: string
   modelRetry?: DesignModelRetryState | null
 }
 
@@ -66,12 +70,13 @@ export type GenerationState =
   | "error"
   | "cancelled"
   | "interrupted"
-export type DesignSessionKind = "prompt" | "import_url" | "import_html" | "prototype_zip"
+export type DesignSessionKind = "prompt" | "import_url" | "import_html" | "prototype_zip" | "canvas"
 export type AnswerValue = string | string[]
 
 /** Structured selection values emitted by the standalone design creation page. */
 export interface DesignCreationSelection {
   method: DesignSessionKind
+  outputMode?: DesignOutputMode
   workspacePath: string | null
   template: {
     mode: "select" | "upload" | "none"
@@ -137,6 +142,7 @@ export interface AnchoredDrawPoint {
 }
 
 export interface CommentItem {
+  pageAssets?: DesignPageAssetRef[]
   id: string
   pageX: number
   pageY: number
@@ -202,6 +208,14 @@ export interface DraftDrawNote {
 }
 
 export interface ElementStyles {
+  backgroundColor?: string
+  backgroundImage?: string
+  backgroundClip?: string
+  borderColor?: string
+  borderImage?: string
+  borderImageSource?: string
+  webkitBackgroundClip?: string
+  webkitTextFillColor?: string
   fontFamily: string
   fontSize: number
   fontWeight: string
@@ -256,7 +270,7 @@ export interface FloatingPanelPosition {
 }
 
 export interface DesignSourceInfo {
-  kind: Exclude<DesignSessionKind, "prompt">
+  kind: "import_url" | "import_html" | "prototype_zip"
   label: string
   detail?: string
 }
@@ -281,6 +295,7 @@ export interface DirectionCard {
 }
 
 export interface DesignArtifactMetadata {
+  assetBackedPreview?: boolean
   templatePackage?: DesignTemplateReference
   artifactPackage?: DesignArtifactPackageRef | null
   tweaks?: DesignTweaksState | null
@@ -341,6 +356,13 @@ export interface DesignApprovalRequest {
 }
 
 export interface TabState {
+  outputMode?: DesignOutputMode
+  brief?: DesignBrief
+  canvas?: CanvasSessionMeta
+  canvasRun?: CanvasRunProgress
+  canvasPreferences?: string[]
+  canvasViewport?: CanvasViewportState
+  assetBackedPreview?: boolean
   singleVariant?: boolean
   creationSelection?: DesignCreationSelection | null
   artifactRevision?: number
@@ -372,6 +394,7 @@ export interface TabState {
   comments: CommentItem[]
   annotationHistory?: DesignAnnotationHistoryEntry[]
   draftComment: {
+    pageAssets?: DesignPageAssetRef[]
     pageX: number
     pageY: number
     elementDesc: string
@@ -389,6 +412,8 @@ export interface TabState {
   iframeContentHeight: number
   editModeAvailable: boolean
   selectedElement: { edId: string; tagName: string; styles: ElementStyles } | null
+  attachedPageAssets?: DesignPageAssetRef[]
+  attachedCanvasImages?: CanvasImageRef[]
   attachedImage: { base64: string; mimeType: string; previewUrl: string } | null
   reloadKey: number
   selectedSkill: SkillInfo | null
@@ -410,11 +435,13 @@ export interface TabState {
 }
 
 export interface SessionMeta {
+  canvas?: CanvasSessionMeta
   generationState?: GenerationState | "waiting_approval"
   unread?: boolean
   lastActivitySeq?: number
   id: string
   title: string
+  titleOverride?: string
   createdAt: number
   updatedAt: number
   /** List order changes only when the user creates or submits a design task. */

@@ -9,6 +9,7 @@ import { basename, join, resolve } from "node:path"
 import process from "node:process"
 import asar from "@electron/asar"
 import { _electron } from "playwright"
+import canvasManifest from "./design-canvas-manifest.cjs"
 
 const marker = "CMB_MACOS_PTY_OK"
 
@@ -407,6 +408,7 @@ async function main() {
     "out/main/index.js",
     "out/main/code-exec-helper.js",
     "out/preload/index.js",
+    "out/preload/design-canvas-codegen.js",
     "out/renderer/index.html",
     "out/skills"
   ]) {
@@ -415,6 +417,8 @@ async function main() {
   for (const directory of ["design-systems", "design-templates", "pets"]) {
     assert.ok(readdirSync(join(resources, directory)).length > 0, `Empty packaged ${directory}`)
   }
+  const canvas = canvasManifest.verifyDesignCanvasResources(resources)
+  assert.ok(canvas.has("export-codegen.html"))
   console.log("PASS packaged ASAR entries, skills, design resources and pets")
 
   const isolated = await mkdtemp(join(tmpdir(), "cmb-macos-package-"))
@@ -440,6 +444,11 @@ async function main() {
     await verifyCodeExecHelper(executable, resources)
     await verifyRuntimeModules(executable, resources, workspace, claude, isolated, home)
     if (mode === "--bundle-only") return
+    execFileSync(process.execPath, ["--import", "tsx", "tests/design-capability-electron.spec.mts"], {
+      env: { ...process.env, CMB_DESIGN_CAPABILITY_ELECTRON_EXECUTABLE: executable },
+      timeout: 300_000,
+      stdio: "inherit"
+    })
 
     await writeFile(
       join(dataRoot, "userinfo-models.json"),

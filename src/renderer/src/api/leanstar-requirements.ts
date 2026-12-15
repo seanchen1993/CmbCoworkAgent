@@ -1,12 +1,14 @@
 import {
   createRequirementSpaceMockImage,
-  REQUIREMENT_SPACE_MOCK,
-  REQUIREMENT_SPACE_MOCK_CODE,
   REQUIREMENT_SPACE_MOCK_COMPONENT,
   REQUIREMENT_SPACE_MOCK_DESCRIPTION,
   REQUIREMENT_SPACE_MOCK_DETAIL,
   REQUIREMENT_SPACE_MOCK_DOCUMENT,
-  REQUIREMENT_SPACE_MOCK_ENABLED
+  REQUIREMENT_SPACE_MOCK_ENABLED,
+  REQUIREMENT_SPACE_MOCK_KANBAN_TREE,
+  REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE,
+  REQUIREMENT_SPACE_MOCK_ITEMS,
+  getRequirementSpaceMockItem
 } from "./leanstar-requirements.mock"
 
 const LEANSTAR_GATEWAY_URL = import.meta.env.VITE_LEANSTAR_REVIEW_GATEWAY_URL?.trim() || ""
@@ -53,6 +55,26 @@ export type RequirementDetail = {
   code?: string
   title?: string
   description?: string
+  creatorId?: string | null
+  creatorName?: string | null
+  ownerId?: string | null
+  ownerName?: string | null
+  participants?: Array<{
+    userId?: string | null
+    userName?: string | null
+    enterpriseId?: string | null
+    relatedCode?: string | null
+    relatedType?: string | null
+    participantType?: string | null
+    openId?: string | null
+    employeeId?: string | null
+  }>
+  implementDevopsOrgs?: Array<{
+    implementDevopsOrgId?: string | null
+    implementDevopsOrgName?: string | null
+    implementParentOrgName?: string | null
+    pathName?: string | null
+  }>
   [key: string]: unknown
 }
 
@@ -84,6 +106,7 @@ export function getDetailCode(detail?: ImplementationDetail): string {
 
 export type NamespaceTreeNode = {
   devopsOrgId: string
+  originOrgId?: string
   pathName: string
   pathId: string
   orgLevel?: string
@@ -98,6 +121,13 @@ export type NamespaceTreeNode = {
   accessible?: boolean
   inaccessibleReason?: string
   children?: NamespaceTreeNode[]
+}
+
+export type KanbanTroopNode = {
+  name: string
+  pathName: string
+  deptCode: string
+  subOrganizationWithSpaces?: KanbanTroopNode[]
 }
 
 type PageResponse<T> = {
@@ -138,29 +168,72 @@ type NamespaceTreeResponse = {
   namespaceTreeList?: NamespaceTreeNode[]
 }
 
+type KanbanTroopsResponse = { kanbanUserOrgList?: KanbanTroopNode[] }
+
+const DELIVERY_PLANNING_BASE_URL =
+  import.meta.env.VITE_DELIVERY_PLANNING_BASE_URL?.trim().replace(/\/$/, "") || ""
+const KANBAN_TROOPS_PATH =
+  "/delivery-planning/leanstar-api/kanban/kanban/troops/hierarchic/v2?type=KANBAN"
+const KANBAN_TROOPS_CACHE_PREFIX = "leanstar:kanban-troops:v1:"
+
+const NAMESPACE_TREE_CACHE_PREFIX = "leanstar:namespace-tree:v1:"
+
+function namespaceTreeCacheKey(userId: string): string {
+  return `${NAMESPACE_TREE_CACHE_PREFIX}${userId}`
+}
+
+function readNamespaceTreeCache(userId: string): NamespaceTreeResponse | null {
+  if (!userId || typeof window === "undefined") return null
+  try {
+    const cached = window.localStorage.getItem(namespaceTreeCacheKey(userId))
+    if (!cached) return null
+    const parsed: unknown = JSON.parse(cached)
+    return parsed &&
+      typeof parsed === "object" &&
+      "namespaceTreeList" in parsed &&
+      Array.isArray(parsed.namespaceTreeList)
+      ? (parsed as NamespaceTreeResponse)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function writeNamespaceTreeCache(userId: string, tree: NamespaceTreeResponse): void {
+  if (!userId || typeof window === "undefined" || !Array.isArray(tree.namespaceTreeList)) return
+  try {
+    window.localStorage.setItem(namespaceTreeCacheKey(userId), JSON.stringify(tree))
+  } catch {
+    // Storage may be unavailable or full; the network response remains usable.
+  }
+}
+
 function leanstarApiError(code: string, message?: string | null): Error & { code: string } {
   return Object.assign(new Error(message || `Leanstar 请求失败：${code}`), { code })
 }
 
 async function getToken(): Promise<string> {
-  const result = await window.api.requirements.getToken()
-  if (!result.success || !result.token.trim()) {
-    throw new Error(result.error || "请先配置 Leanstar Access Token")
-  }
-  return result.token.trim()
+  const userInfo = await window.api.models.getUserInfo()
+  const token = userInfo?.ystIdToken?.trim()
+  if (!token) throw new Error("请先登录一事通")
+  return token
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = await getToken()
-  if (!LEANSTAR_GATEWAY_URL) throw new Error("未配置 Leanstar 网关地址")
-  const response = await fetch(`${LEANSTAR_GATEWAY_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      "Ls-Access-Token": token,
-      ...(init.headers || {})
+  if (!LEANSTAR_GATEWAY_URL && !path.startsWith("https://"))
+    throw new Error("未配置 Leanstar 网关地址")
+  const response = await fetch(
+    path.startsWith("https://") ? path : `${LEANSTAR_GATEWAY_URL}${path}`,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        ...(init.headers || {})
+      }
     }
-  })
+  )
 
   if (!response.ok) {
     const message = await response.text().catch(() => "")
@@ -174,7 +247,7 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
   if (!LEANSTAR_GATEWAY_URL) throw new Error("未配置 Leanstar 网关地址")
   const response = await fetch(`${LEANSTAR_GATEWAY_URL}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Ls-Access-Token": token },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify(body)
   })
   if (!response.ok) throw new Error(`下载富文本资源失败（${response.status}）`)
@@ -187,6 +260,41 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
 }
 
 export const leanstarRequirementsApi = {
+  getKanbanTroops(userId = ""): Promise<KanbanTroopsResponse> {
+    if (REQUIREMENT_SPACE_MOCK_ENABLED) {
+      return Promise.resolve({ kanbanUserOrgList: REQUIREMENT_SPACE_MOCK_KANBAN_TREE })
+    }
+    if (!DELIVERY_PLANNING_BASE_URL) return Promise.reject(new Error("未配置交付规划服务地址"))
+    if (userId && typeof window !== "undefined") {
+      try {
+        const cached = window.localStorage.getItem(`${KANBAN_TROOPS_CACHE_PREFIX}${userId}`)
+        if (cached) {
+          const parsed = JSON.parse(cached) as KanbanTroopsResponse
+          if (Array.isArray(parsed?.kanbanUserOrgList)) return Promise.resolve(parsed)
+        }
+      } catch {
+        // Invalid or unavailable storage does not prevent loading the organizations.
+      }
+    }
+    return request<KanbanTroopsResponse>(`${DELIVERY_PLANNING_BASE_URL}${KANBAN_TROOPS_PATH}`).then(
+      (result) => {
+        if (!Array.isArray(result.kanbanUserOrgList)) {
+          throw new Error("组织列表返回数据无效")
+        }
+        if (userId && typeof window !== "undefined") {
+          try {
+            window.localStorage.setItem(
+              `${KANBAN_TROOPS_CACHE_PREFIX}${userId}`,
+              JSON.stringify(result)
+            )
+          } catch {
+            // Storage may be unavailable or full.
+          }
+        }
+        return result
+      }
+    )
+  },
   listProductRequirements(
     domainId: string,
     domainType: string
@@ -207,34 +315,56 @@ export const leanstarRequirementsApi = {
   listDeliveryRequirements(
     implementGroupDevopsOrgId: string,
     page = 1,
-    size = 15
+    size = 15,
+    keywords = "",
+    productRequirementStatus: string[] = []
   ): Promise<PageResponse<ProductRequirement>> {
+    if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
+      const groupIndex = Number(implementGroupDevopsOrgId.slice("mock-org-".length)) - 1
+      const items = REQUIREMENT_SPACE_MOCK_ITEMS.filter((_, index) => index % 8 === groupIndex)
+        .filter(
+          (item) =>
+            !productRequirementStatus.length || productRequirementStatus.includes(item.status ?? "")
+        )
+        .filter((item) => {
+          const ownerId = typeof item.owner === "string" ? item.owner : (item.owner?.id ?? "")
+          return `${item.code} ${item.title} ${item.ownerName ?? ""} ${item.ownerSapId ?? ""} ${ownerId}`
+            .toLocaleLowerCase()
+            .includes(keywords.trim().toLocaleLowerCase())
+        })
+      return Promise.resolve({
+        content: items.slice((page - 1) * size, page * size),
+        total: items.length
+      })
+    }
     return request<DeliveryRequirementsResponse>("/api/delivery/requirements", {
       method: "POST",
       body: JSON.stringify({
         implementGroupDevopsOrgId,
         category: "BY_REQUIREMENT",
+        keywords,
+        productRequirementStatus,
         page,
         size
       })
     }).then((result) => {
       if (result.returnCode && result.returnCode !== "SUC0000") {
-        throw new Error(result.errorMsg || `查询需求列表失败：${result.returnCode}`)
+        throw leanstarApiError(result.returnCode, result.errorMsg || "查询需求列表失败")
       }
       const resultPage = result.body ?? { content: [], total: 0 }
       const total = resultPage.totalElements ?? resultPage.total ?? 0
       return {
         ...resultPage,
-        content:
-          REQUIREMENT_SPACE_MOCK_ENABLED && page === 1
-            ? [REQUIREMENT_SPACE_MOCK, ...(resultPage.content ?? [])]
-            : resultPage.content,
-        total: total + (REQUIREMENT_SPACE_MOCK_ENABLED ? 1 : 0)
+        content: resultPage.content ?? [],
+        total
       }
     })
   },
 
   getImplementationDetail(code: string): Promise<{ subFrs?: ImplementationDetail[] }> {
+    if (REQUIREMENT_SPACE_MOCK_ENABLED && getRequirementSpaceMockItem(code)) {
+      return Promise.resolve({ subFrs: [] })
+    }
     return request<{ subFrs?: ImplementationDetail[] }>(
       `/api/requirement/product-requirements/${encodeURIComponent(code)}/impl-detail`,
       { method: "GET" }
@@ -243,8 +373,9 @@ export const leanstarRequirementsApi = {
 
   // 第三步：需求整体详情
   getRequirementDetail(code: string): Promise<RequirementDetail | null> {
-    if (REQUIREMENT_SPACE_MOCK_ENABLED && code === REQUIREMENT_SPACE_MOCK_CODE) {
-      return Promise.resolve(REQUIREMENT_SPACE_MOCK_DETAIL)
+    const mockItem = REQUIREMENT_SPACE_MOCK_ENABLED ? getRequirementSpaceMockItem(code) : undefined
+    if (mockItem) {
+      return Promise.resolve({ ...REQUIREMENT_SPACE_MOCK_DETAIL, code, title: mockItem.title })
     }
     return request<RequirementDetail | ApiDetailResponse>(
       `/api/requirement/product-requirements/${encodeURIComponent(code)}/detail`,
@@ -262,8 +393,9 @@ export const leanstarRequirementsApi = {
   },
 
   getRequirementDocumentContent(code: string): Promise<RequirementDocumentContent | null> {
-    if (REQUIREMENT_SPACE_MOCK_ENABLED && code === REQUIREMENT_SPACE_MOCK_CODE) {
-      return Promise.resolve(REQUIREMENT_SPACE_MOCK_DOCUMENT)
+    const mockItem = REQUIREMENT_SPACE_MOCK_ENABLED ? getRequirementSpaceMockItem(code) : undefined
+    if (mockItem) {
+      return Promise.resolve({ ...REQUIREMENT_SPACE_MOCK_DOCUMENT, code, title: mockItem.title })
     }
     return request<ApiDocumentContentResponse>(
       `/api/requirement/document-content/${encodeURIComponent(code)}`,
@@ -279,7 +411,7 @@ export const leanstarRequirementsApi = {
   downloadRichComponent(component: RichComponent, requirementCode: string): Promise<Blob> {
     if (
       REQUIREMENT_SPACE_MOCK_ENABLED &&
-      requirementCode === REQUIREMENT_SPACE_MOCK_CODE &&
+      Boolean(getRequirementSpaceMockItem(requirementCode)) &&
       component.id === REQUIREMENT_SPACE_MOCK_COMPONENT.id
     ) {
       return Promise.resolve(createRequirementSpaceMockImage())
@@ -333,9 +465,90 @@ export const leanstarRequirementsApi = {
     })
   },
 
-  getNamespaceTree(): Promise<NamespaceTreeResponse> {
-    return request<NamespaceTreeResponse>("/api/leanstar/namespaces/tree", {
-      method: "GET"
-    })
+  getNamespaceTree(userId = ""): Promise<NamespaceTreeResponse> {
+    const cached = readNamespaceTreeCache(userId)
+    const treePromise = cached
+      ? Promise.resolve(cached)
+      : request<NamespaceTreeResponse>("/api/leanstar/namespaces/tree", { method: "GET" }).then(
+          (result) => {
+            writeNamespaceTreeCache(userId, result)
+            return result
+          }
+        )
+    return treePromise
+      .then((result) => ({
+        ...result,
+        namespaceTreeList: REQUIREMENT_SPACE_MOCK_ENABLED
+          ? [...(result.namespaceTreeList ?? []), ...REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE]
+          : result.namespaceTreeList
+      }))
+      .catch((error: unknown) => {
+        if (REQUIREMENT_SPACE_MOCK_ENABLED) {
+          return { namespaceTreeList: REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE }
+        }
+        throw error
+      })
+  },
+
+  clearNamespaceTreeCache(userId: string): void {
+    if (!userId || typeof window === "undefined") return
+    try {
+      window.localStorage.removeItem(namespaceTreeCacheKey(userId))
+    } catch {
+      // Storage may be unavailable.
+    }
   }
+}
+
+export type RequirementDomain = { id: string; type: "DIGITAL_PRODUCT"; name: string }
+export type RequirementDomainSelection = {
+  domain: RequirementDomain
+  epicRequirementCode?: string
+  epicRequirementTitle?: string
+}
+
+export async function listRequirementDigitalProducts(): Promise<RequirementDomain[]> {
+  if (import.meta.env.DEV)
+    return [
+      { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" },
+      { id: "DP202212210013", type: "DIGITAL_PRODUCT", name: "客户服务平台" },
+      { id: "DP202212210014", type: "DIGITAL_PRODUCT", name: "数字运营平台" }
+    ]
+  const result = await request<{
+    returnCode?: string
+    errorMsg?: string
+    body?: { content?: Array<{ id: string; name: string }> }
+  }>("/api/requirement/digital-products/person/page", {
+    method: "POST",
+    body: JSON.stringify({ pageIndex: 1, pageSize: 50 })
+  })
+  if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取系统列表失败")
+  return (result.body?.content ?? []).map(({ id, name }) => ({ id, name, type: "DIGITAL_PRODUCT" }))
+}
+
+export async function listRequirementEpics(
+  domain: RequirementDomain
+): Promise<Array<{ code: string; title: string }>> {
+  if (import.meta.env.DEV) {
+    const mock: Record<string, Array<{ code: string; title: string }>> = {
+      DP202212210012: [{ code: "E2604-0058", title: "市场W+优化2026" }],
+      DP202212210013: [{ code: "E2604-0059", title: "客户服务体验提升" }],
+      DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }]
+    }
+    return mock[domain.id] ?? []
+  }
+  const result = await request<{
+    returnCode?: string
+    errorMsg?: string
+    body?: { content?: Array<{ code: string; title: string }> }
+  }>("/api/requirement/epic-requirements/page", {
+    method: "POST",
+    body: JSON.stringify({
+      pageIndex: 1,
+      pageSize: 50,
+      domain: { id: domain.id, type: domain.type }
+    })
+  })
+  if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取专题列表失败")
+  return result.body?.content ?? []
 }

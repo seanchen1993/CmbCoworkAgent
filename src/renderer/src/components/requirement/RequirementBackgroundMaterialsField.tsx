@@ -114,12 +114,12 @@ export const RequirementBackgroundMaterialsField = forwardRef<
           accept={REQUIREMENT_BACKGROUND_FILE_ACCEPT}
           multiple
           disabled={disabled}
-          className="min-h-32 px-4"
+          className="min-h-32 px-4 py-4"
           onFilesSelected={addFiles}
         >
           <Upload className="mb-2 size-6 text-primary" />
-          <span className="text-xs font-semibold text-foreground">拖拽文件到此处，或点击上传</span>
-          <span className="mt-1 text-[11px] leading-4 text-muted-foreground">
+          <span className="text-sm font-semibold text-foreground">拖拽文件到此处，或点击上传</span>
+          <span className="mt-1 text-xs leading-4 text-muted-foreground">
             DOCX、MD、TXT、HTML 或图片 · 最多 10 个 · 单个不超过 10MB
           </span>
         </RequirementFileDropzone>

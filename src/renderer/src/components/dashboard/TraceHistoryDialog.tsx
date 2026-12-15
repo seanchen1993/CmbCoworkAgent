@@ -9,7 +9,6 @@ import {
   Clock,
   Code2,
   Coins,
-  Copy,
   Cpu,
   Download,
   Fingerprint,
@@ -33,7 +32,6 @@ import {
 } from "../../../../shared/dashboard-thread-trace-scope"
 import { BotTraceReader, readBotTraceTurn } from "./BotTraceReader"
 import { BotTraceLineage, botTraceLabel } from "./BotTraceLineage"
-import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -52,6 +50,7 @@ import type {
   DashboardTraceViewMode
 } from "./use-dashboard"
 import { unwrapThreadTracesResponse } from "./thread-traces-response"
+import { CopyIdButton } from "./CopyIdButton"
 import { DrilldownArrow } from "./DrilldownArrow"
 import { ThreadSkillUsageMetric } from "./ThreadSkillUsageMetric"
 
@@ -466,55 +465,6 @@ function traceDisplayClass(trace: DashboardTraceDetail): string {
     return "border-cyan-500/25 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
   }
   return "border-border bg-background text-muted-foreground"
-}
-
-/**
- * 复制完整 ID。列表里 threadId / traceId 都是截断显示的，而排查线上问题时几乎
- * 一定要拿完整值去 ES 里查，肉眼抄不出来。
- */
-function CopyIdButton({
-  value,
-  label,
-  className
-}: {
-  value: string
-  label: string
-  className?: string
-}): React.JSX.Element {
-  const handleCopy = async (event: React.MouseEvent): Promise<void> => {
-    // 这些按钮嵌在可点击的卡片里，不拦住会顺手切换选中项。
-    event.stopPropagation()
-    try {
-      await navigator.clipboard.writeText(value)
-      toast.success(`已复制${label}`)
-    } catch {
-      toast.error("复制失败")
-    }
-  }
-  return (
-    // 本文件的 Tooltip 都各自带 Provider（见 InfoHint / SkillCodeStat）——
-    // ui/tooltip 的 Tooltip 是裸 Radix Root，没有 Provider 祖先会直接抛错。
-    <TooltipProvider delayDuration={150}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            className={cn(
-              "shrink-0 text-muted-foreground/60 transition-colors hover:text-foreground",
-              className
-            )}
-            onClick={(event) => void handleCopy(event)}
-            aria-label={`复制${label}`}
-          >
-            <Copy className="size-3" />
-          </button>
-        </TooltipTrigger>
-        <TooltipContent side="top">
-          <span className="font-mono text-[10px]">{value}</span>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
 }
 
 function inferredToolCount(trace: DashboardTraceDetail): number {

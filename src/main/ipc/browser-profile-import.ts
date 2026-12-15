@@ -311,8 +311,26 @@ function runBrowserProfileImport(
   browserService: BrowserService,
   options: BrowserProfileImportOptions
 ): Promise<BrowserProfileImportResult> {
-  if (!options.autoImport) return performBrowserProfileImport(browserService, options)
-  return browserProfileAutoImportPromise ??= performBrowserProfileImport(browserService, options)
+  if (!options.autoImport) {
+    return performBrowserProfileImport(browserService, options).then((result) => {
+      if (result.success) browserProfileAutoImportPromise = Promise.resolve(result)
+      return result
+    })
+  }
+  if (browserProfileAutoImportPromise) return browserProfileAutoImportPromise
+  const attempt = performBrowserProfileImport(browserService, options)
+  browserProfileAutoImportPromise = attempt
+  void attempt.then(
+    (result) => {
+      if (!result.success && browserProfileAutoImportPromise === attempt) {
+        browserProfileAutoImportPromise = null
+      }
+    },
+    () => {
+      if (browserProfileAutoImportPromise === attempt) browserProfileAutoImportPromise = null
+    }
+  )
+  return attempt
 }
 
 async function performBrowserProfileImport(

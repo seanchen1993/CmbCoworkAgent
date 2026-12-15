@@ -285,7 +285,7 @@ function registerBrowserCdpIpc({ ipcMain, disableAutomation }: BrowserIpcContext
 
 function registerBrowserCaptureIpc({ browserService, ipcMain }: BrowserIpcContext): void {
   ipcMain.handle("browser:captureScreenshot", (_event, options) =>
-    browserService.captureScreenshot({ fullPage: options?.fullPage === true })
+    browserService.captureScreenshot({ fullPage: options?.fullPage === true, saveToDownloads: true })
   )
 }
 

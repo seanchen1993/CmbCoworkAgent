@@ -6,17 +6,33 @@ import { getCurrentBrowserCdpPort } from "./browser-cdp"
 import { getGlobalBrowserService } from "../core/browser-service-registry"
 import {
   type BrowserAttachOptions,
+  type BrowserDeviceSize,
   type BrowserState
 } from "../../../shared/browser-types"
 
 interface PlaywrightBrowserTargetService {
   getState(): BrowserState
   prepareTarget(options?: BrowserAttachOptions): Promise<BrowserState>
-  requestPanel(threadId?: string): void
+  requestPanel(
+    threadId?: string,
+    panelWidth?: number,
+    restoreDefaultPanelWidth?: boolean,
+    deviceViewport?: BrowserDeviceSize
+  ): void
   requestPanelClose?(threadId?: string): void
 }
 
 const BROWSER_TARGET_READY_TIMEOUT_MS = 5_000
+function explainCdpConnectionRefused(message: string): string {
+  if (!/ECONNREFUSED\s+127\.0\.0\.1:(\d+)/u.test(message)) return message
+  const failedPort = Number(/ECONNREFUSED\s+127\.0\.0\.1:(\d+)/u.exec(message)?.[1])
+  const currentPort = getCurrentBrowserCdpPort()
+  const reason = currentPort !== null && failedPort !== currentPort
+    ? `连接器使用了旧 CDP 端口 ${failedPort}；当前 App 的端口是 ${currentPort}。`
+    : `CDP 端口 ${failedPort} 当前没有监听进程，可能是调试端点未启动或已退出。`
+  return `${reason} 请先重启 App；如果仍无法恢复，可重启电脑后再试。 ${message}`
+}
+
 function normalizeProviderName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "")
 }
@@ -131,7 +147,45 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
   }
 
   signal?.throwIfAborted()
-  const result = await options.invoke(signal)
+  if (inAppBrowser && options.tool.toolName === "browser_resize") {
+    const width = options.args?.width
+    const height = options.args?.height
+    if (
+      typeof width !== "number" ||
+      !Number.isSafeInteger(width) ||
+      width <= 0 ||
+      typeof height !== "number" ||
+      !Number.isSafeInteger(height) ||
+      height <= 0
+    ) {
+      throw new Error("浏览器视口宽高必须是正整数")
+    }
+    const service =
+      options.browserService === undefined ? getGlobalBrowserService() : options.browserService
+    if (!service?.getState().created) throw new Error("内置浏览器尚未就绪")
+    service.requestPanel(options.threadId, undefined, false, { width, height })
+    signal?.throwIfAborted()
+    const text = `已将内置浏览器视口设置为 ${width} × ${height}。`
+    return {
+      capabilityId: options.tool.capabilityId,
+      raw: { content: [{ type: "text", text }] },
+      text,
+      isError: false
+    }
+  }
+  let result: McpInvocationResult
+  try {
+    result = await options.invoke(signal)
+  } catch (error) {
+    if (error instanceof Error) {
+      const explanation = explainCdpConnectionRefused(error.message)
+      if (explanation !== error.message) throw new Error(explanation, { cause: error })
+    }
+    throw error
+  }
+  if (inAppBrowser && result.isError) {
+    result = { ...result, text: explainCdpConnectionRefused(result.text) }
+  }
   signal?.throwIfAborted()
   if (inAppBrowser && options.tool.toolName === "browser_close") {
     if (!result.isError && !result.fallbackCapabilityId) {
