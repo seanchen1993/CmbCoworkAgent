@@ -270,6 +270,7 @@ export function BotScheduleEditor({
       }}
     >
       <DialogContent
+        data-bot-settings
         className="bot-editor flex max-h-[calc(100dvh-3rem)] flex-col sm:max-w-[440px]"
         onCloseAutoFocus={(event) => {
           const region = focusRegion.current

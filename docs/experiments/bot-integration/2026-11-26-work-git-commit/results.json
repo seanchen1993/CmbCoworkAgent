@@ -1,0 +1,10 @@
+{
+  "results": [
+    "App pending form visible without takeover; draft preserved; new input resumed original work; stale submission rejected, HEAD/index unchanged",
+    "Closing the Bot-owned task form via 取消提交 resumed execution without committing",
+    "Closing the Bot-owned task form via Close resumed execution without committing",
+    "Explicit confirmation committed exactly once in disposable repo",
+    "Zhaohu group query kept form pending; separate targeted event through bot_work_send closed it; original run consumed exactly one revision, no Git write"
+  ],
+  "errors": []
+}

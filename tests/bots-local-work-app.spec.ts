@@ -584,7 +584,7 @@ async function main() {
       if (reviewed) {
         await card.click()
         // Reviewed evidence opens the original workbench thread at the exact result.
-        await page.locator("[data-bot-task-header]").getByRole("button", { name: "返回 Bot 任务", exact: true }).click()
+        await page.locator("[data-bot-task-header]").getByRole("button", { name: `返回「${bot.name}」的任务`, exact: true }).click()
       } else await card.click()
       await page.locator(`[data-chat-thread-id="${work.threadId}"]`).waitFor()
       assert.equal(

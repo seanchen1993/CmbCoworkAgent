@@ -66,9 +66,8 @@ export default Object.fromEntries(["main","preload","renderer"].map((name) => [
   )
   console.log("Isolated Bot test build:", out)
   if (process.argv.includes("--handoff") && !process.argv.includes("--build-only")) {
-    await run(["--import", "tsx", "tests/bots-private-group-app.spec.ts"], {
-      BOT_TEST_APP_OUT: out
-    })
+    for (const test of ["bots-private-group-app.spec.ts", "bots-work-questions-app.spec.ts"])
+      await run(["--import", "tsx", `tests/${test}`], { BOT_TEST_APP_OUT: out })
   } else if (process.argv.includes("--browser")) {
     await run(["--import", "tsx", "tests/bot-native-browser-host.spec.ts"], {
       BOT_TEST_APP_OUT: out

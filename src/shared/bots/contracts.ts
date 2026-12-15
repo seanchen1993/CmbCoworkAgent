@@ -1,4 +1,4 @@
-import type { BotImClient } from "./im-channel"
+import type { BotImClient, BotImConversation } from "./im-channel"
 import type {
   BotReactionTarget,
   BotMessageReactions,
@@ -8,7 +8,7 @@ import type { BotWorkClient } from "./work"
 import type { BotMockSource } from "./mock-channel"
 import type { WorkspaceFileScanEntry } from "../workspace-file-scan"
 import type { BotDeliveredFile, BotDeliveredFileSource } from "./file-delivery"
-import type { UserInputRequest } from "../../main/types"
+import type { Thread, UserInputRequest } from "../../main/types"
 import type {
   WorkspaceFilePreviewReadRequest,
   WorkspaceFilePreviewReadResult,
@@ -67,6 +67,9 @@ export interface BotDefinition {
   name: string
   instructions: string
   modelRef: string | null
+  defaultProjectId?: string | null
+  /** Actual scope of the main conversation, independent of later default changes. */
+  threadContext?: import("./im-channel").BotThreadContext
   /** Bot-scoped long-term memory. Defaults to enabled when omitted. */
   memoryMode?: BotMemoryMode
   /** null/omitted: all enabled skills; []: none; names are portable template references. */
@@ -84,6 +87,7 @@ export interface BotDefinition {
 }
 
 export interface CreateBotInput {
+  defaultProjectId?: string | null
   name: string
   instructions: string
   modelRef: string | null
@@ -121,6 +125,7 @@ export interface BotTask {
   threadId: string
   requestId: string
   workId?: string
+  threadContext?: import("./im-channel").BotThreadContext
   /** Frozen by the host, including when the desktop views/continues an external work. */
   mockSource?: BotMockSource
   message: string
@@ -129,6 +134,11 @@ export interface BotTask {
   createdAt: number
   updatedAt: number
   origin: BotTaskOrigin
+}
+
+/** Stable visibility of objects, independent of the per-request delivery grant. */
+export function botTaskAudience(task: Pick<BotTask, "threadContext" | "mockSource">): string {
+  return task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : task.mockSource?.audienceKey ?? "desktop"
 }
 
 /** Interactive turn capability only; this does not grant profile or memory-write authority. */
@@ -389,6 +399,7 @@ export interface BotScheduleEditInput {
   withdrawTaskId?: string
 }
 export interface BotSchedule extends BotScheduleInput {
+  contextRevision?: number
   /** Host-captured source; cannot be chosen by model or renderer input. */
   sourceTaskId?: string
   audienceKey?: string
@@ -444,6 +455,12 @@ export interface BotMessageReply {
   text: string
   /** Compact file label; text retains the verified attachment reference for execution. */
   preview?: string
+}
+
+/** Display identities used outside the Bot workspace. */
+export interface BotWorkspaceCatalog {
+  bots: Pick<BotDefinition, "id" | "name" | "color" | "shape">[]
+  imConversations: Pick<BotImConversation, "id" | "botId" | "title">[]
 }
 
 export interface BotSnapshot {
@@ -570,6 +587,7 @@ export interface WriteBotMemoryInput {
 export type BotGroupHistoryCursor = number | { targetMessageId: string }
 
 export interface BotClient {
+  changeThreadProject?(botId: string, version: number, projectIds: string[] | string | null, threadId?: string): Promise<BotDefinition>
   im?: BotImClient
   readonly hostId: string
   readonly filePreview: BotFilePreviewTransport
@@ -640,6 +658,7 @@ export interface BotClient {
     action: BotBrowserHumanAction,
     expectedGeneration: number
   ): Promise<string | null>
+  workspaceCatalog?(): Promise<BotWorkspaceCatalog>
   snapshot(): Promise<BotSnapshot>
   /** Whether any conversation or work has unread activity on this host. */
   hasUnread?(): Promise<boolean>
@@ -673,7 +692,7 @@ export interface BotClient {
   ): Promise<BotExchangePage>
   markUnread(kind: "bot" | "group", id: string): Promise<void>
   markRead(kind: BotReadKind, id: string, throughVersion: number): Promise<void>
-  open(botId: string, workId?: string): Promise<{ threadId: string }>
+  open(botId: string, workId?: string): Promise<{ threadId: string; threadSummary?: Thread }>
   listMemory(botId: string, groupId?: string): Promise<BotMemory[]>
   writeMemory(botId: string, input: WriteBotMemoryInput): Promise<BotMemory>
   removeMemory(botId: string, id: string, expectedVersion: string): Promise<void>

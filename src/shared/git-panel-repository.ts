@@ -44,6 +44,7 @@ export interface ManualCommitFiles extends GitPanelSnapshot {
 export interface GitPanelCommitOptions extends GitPanelOperationOptions {
   manualCommitSelection?: boolean
   agentInitiated?: boolean
+  approvalRequestId?: string
   commitBindingVersion?: string
   commitPreviewRevision?: string
 }

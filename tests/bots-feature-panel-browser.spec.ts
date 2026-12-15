@@ -13,6 +13,7 @@ async function main() {
       contents: `
 import {createRoot} from "react-dom/client";
 import {BotWorkPanel} from "./src/renderer/src/components/bots/BotWorkPanel";
+import {FeatureBotTargetList} from "./src/renderer/src/components/harness-board/FeatureBotTargetList";
 import {useState} from "react";
 const root=createRoot(document.getElementById("root"));
 const item={kind:"feature",state:"active",version:1,updatedAt:2,phase:"question",attentionThreadId:"draft",id:"follow",projectId:"p",projectName:"客户服务",slug:"export",title:"报表导出"};
@@ -34,6 +35,12 @@ function Panel({group,revoked}) {
     controller={{query,setQuery,items:!query||w.title.includes(query)?[w]:[],priority:[],cursor:null,current:{current:{botId:"bot",audience:group||"desktop"}},more(){},refresh(){}}}/>
 }
 window.scope=(group,revoked=false)=>root.render(<Panel key={group||"private"} group={group} revoked={revoked}/>);
+window.projectTargets=()=> {
+  const bot={botId:"bot",botName:"小R",color:"#297c73",shape:"circle",linked:false};
+  root.render(<FeatureBotTargetList disabled={false} value="" targets={[
+    {...bot, label:"小R"}, {...bot, groupId:"group-a", label:"支付群", unavailable:"project_unlinked"}
+  ]} onSelect={target=>window.chosenTarget=target?.label} onNavigate={()=>{}}/>)
+};
 window.scope("group-a");`
     },
     bundle: true,
@@ -150,6 +157,11 @@ window.scope("group-a");`
     await page.evaluate(() => (window as any).scope("group-a", true))
     await addTask.waitFor({ state: "detached" })
     await follow.waitFor()
+    await page.evaluate(() => (window as any).projectTargets())
+    await page.getByText("对话未关联此项目", { exact: true }).waitFor()
+    assert.equal(await page.getByRole("radio", { name: /支付群/ }).count(), 0)
+    await page.getByRole("radio", { name: "小R", exact: true }).click()
+    assert.equal(await page.evaluate(() => (window as any).chosenTarget), "小R")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: private and group manual task forms, group-scoped creation, read-only revoked group, Feature follow and session navigation"

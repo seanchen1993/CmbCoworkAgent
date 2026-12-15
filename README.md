@@ -26,6 +26,8 @@
 | ChatX 机器人 | WebSocket 收消息、Agent 处理、HTTP 回传结果，支持多机器人并发配置 |
 | 可视化视图 | Thread 视图、Kanban 视图、自定义中心（技能/MCP/插件/沙箱/自优化等） |
 
+[Bot 关联项目与跟进 Feature](docs/bot-project-mode-integration.md) 涵盖 Bot 在私聊和群聊中的多项目关联、独立任务选项目，以及看板 Feature 的执行与回传。
+
 ## 技术架构
 
 ### 分层设计

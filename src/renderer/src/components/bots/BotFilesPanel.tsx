@@ -246,7 +246,7 @@ export function BotFilesPanel({
             if (!open && !mutating) setSharing(null)
           }}
         >
-          <DialogContent className="sm:max-w-sm">
+          <DialogContent data-bot-settings className="sm:max-w-sm">
             <DialogHeader>
               <DialogTitle>分享资料</DialogTitle>
               <DialogDescription>

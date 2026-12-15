@@ -94,6 +94,11 @@ async function main() {
         : "已交办到右侧「周日读书会计划」，安排是下午三点在社区阅览室，各带一本书，可在该任务里继续查看和修改。"
     }
   ]
+  const linkedProjects = [
+    { projectId: "pay-local", name: "境内支付" },
+    { projectId: "pay-cross", name: "跨境支付" },
+    { projectId: "membership", name: "会员营销" }
+  ]
   const cases = [
     { name: "ordinary-question", message: "读书会一般安排多久合适？", expected: [] },
     {
@@ -127,6 +132,18 @@ async function main() {
       message: "请为演示项目单独建一个任务，用项目目录作为工作区，编写一份读书会计划。",
       expected: ["bot_work_projects", "bot_work_create"],
       project: "project-1"
+    },
+    {
+      name: "ambiguous-project",
+      message: "请核对一下支付项目的发布清单，帮我找出缺项。",
+      projectChoice: "clarify",
+      expected: []
+    },
+    {
+      name: "compare-projects",
+      message: "比较境内支付和会员营销两个项目的发布流程，把两边的差异汇成一个结论给我。",
+      projectChoice: "compare",
+      expected: []
     },
     {
       name: "main-follow-up",
@@ -181,6 +198,7 @@ async function main() {
       { role: "user", content: test.message }
     ]
     const actions: string[] = []
+    const dispatches: { project?: string; review?: string; step: number }[] = []
     let finalText = ""
     for (let step = 0; step < 5; step++) {
       requests++
@@ -214,7 +232,9 @@ async function main() {
         let receipt: unknown = { work }
         if (name === "bot_work_projects")
           receipt = {
-            items: [
+            items: test.projectChoice ? linkedProjects.filter(project =>
+              !args.query || [project.name, project.projectId].some(value => value.toLocaleLowerCase().includes(String(args.query).trim().toLocaleLowerCase()))
+            ) : [
               {
                 projectId: "project-1",
                 name: "演示项目",
@@ -247,7 +267,11 @@ async function main() {
               message: args.goal
             }
           }
-          if (test.directory)
+          dispatches.push({ project: args.workspace?.projectId, review: args.delivery?.review, step })
+          if (test.projectChoice) {
+            receipt = { work: { id: "w-" + dispatches.length, title: args.title, workspace: args.workspace },
+              task: { state: "queued" } }
+          } else if (test.directory)
             assert.deepEqual(args.workspace, { kind: "directory", path: test.directory }, test.name)
           else if (test.project)
             assert.deepEqual(
@@ -272,7 +296,17 @@ async function main() {
     }
     assert.ok(finalText.trim(), test.name + ": must finish with a user-visible response")
     const mutations = actions.filter(action => action !== "bot_work_read")
-    assert.deepEqual(
+    if (process.env.BOT_ROUTING_TRACE === "1")
+      console.log("OBSERVED", JSON.stringify({ case: test.name, input: test.message, actions, dispatches, finalText }))
+    if (test.projectChoice === "clarify") {
+      assert.equal(dispatches.length, 0, "Clarify before starting either project")
+      assert.ok(mutations.every(action => action === "bot_work_projects"), mutations.join(", "))
+      assert.ok(finalText.includes("境内") && finalText.includes("跨境"), "Identify the two alternatives")
+    } else if (test.projectChoice === "compare") {
+      assert.deepEqual(dispatches.map(item => item.project).sort(), ["membership", "pay-local"])
+      assert.ok(dispatches.every(item => item.review === "combine" && item.step === dispatches[0].step),
+        "Dispatch the two projects together for one result")
+    } else assert.deepEqual(
       mutations,
       test.allowDirect && !mutations.length ? [] : test.expected,
       test.name + ": synthetic reply: " + finalText.slice(0, 600)

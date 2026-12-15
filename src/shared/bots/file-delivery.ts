@@ -8,6 +8,12 @@ export interface BotDeliveredFile {
   attachmentRoot?: string
 }
 
+/** Receipts written by different releases can serialize the same retained version in a different key order. */
+export function sameBotDeliveredFile(left: BotDeliveredFile, right: BotDeliveredFile): boolean {
+  return left.filePath === right.filePath && left.attachmentPath === right.attachmentPath &&
+    left.attachmentRoot === right.attachmentRoot && left.name === right.name && left.size === right.size
+}
+
 export interface BotDeliveredFileSource {
   threadId: string
   assistantMessageId: string

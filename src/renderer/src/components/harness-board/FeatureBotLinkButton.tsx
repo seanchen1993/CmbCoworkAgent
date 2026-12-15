@@ -29,6 +29,7 @@ export async function linkFeatureToBot(projectId: string, slug: string, target: 
 
 type CreateProps = {
   mode: "create"
+  projectId?: string
   target: BotFeatureTarget | null
   onSelect: (value: BotFeatureTarget | null) => void
   disabled?: boolean
@@ -50,7 +51,7 @@ function useTargets(projectId?: string, slug?: string) {
     const seq = ++request.current
     try {
       const next = await client.features!.targets(
-        projectId && slug ? { projectId, slug } : undefined
+        projectId ? { projectId, slug } : undefined
       )
       if (request.current === seq) {
         setRows(next)
@@ -83,8 +84,11 @@ function useTargets(projectId?: string, slug?: string) {
   return { targets, loadError, refresh, setRows }
 }
 
-function CreateFeatureSelector({ target, onSelect, disabled }: CreateProps) {
-  const { targets, loadError, refresh } = useTargets()
+function CreateFeatureSelector({ projectId, target, onSelect, disabled }: CreateProps) {
+  const { targets, loadError, refresh } = useTargets(projectId)
+  useEffect(() => {
+    if (target && targets && !targets.some(t => targetKey(t) === targetKey(target) && !t.unavailable)) onSelect(null)
+  }, [targets, target, onSelect])
   return (
     <div className="grid justify-items-start gap-1.5">
       <div className="relative max-w-full">
@@ -113,8 +117,8 @@ function CreateFeatureSelector({ target, onSelect, disabled }: CreateProps) {
             return items?.length ? (
               <optgroup key={String(group)} label={group ? "招乎群聊" : "Bot 私聊"}>
                 {items.map((t) => (
-                  <option key={targetKey(t)} value={targetKey(t)}>
-                    {group ? t.label + " · " + t.botName : t.label}
+                  <option key={targetKey(t)} value={targetKey(t)} disabled={!!t.unavailable}>
+                    {group ? t.label + " · " + t.botName : t.label}{t.unavailable && " · " + unavailableLabels[t.unavailable]}
                   </option>
                 ))}
               </optgroup>
@@ -157,7 +161,7 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
   const linked = targets?.filter((t) => t.linked) ?? []
   const primary = linked.find((t) => !t.unavailable) ?? linked[0]
   const selected = targets?.find((t) => targetKey(t) === key && !t.linked && !t.unavailable)
-  const canAdd = !disabled && targets?.some((t) => !t.linked)
+  const canAdd = !disabled && targets?.some((t) => !t.linked && !t.unavailable)
   const onOpenChange = (next: boolean) => {
     if (busy) return
     if (next) {

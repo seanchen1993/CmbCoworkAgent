@@ -974,6 +974,18 @@ describe("workflow run storage location", () => {
     }
   })
 
+  test("checking an unused thread creates no workflow storage and still finds later legacy results", async () => {
+    const threadId = "thread-empty-then-pending"
+    const managed = getManagedWorkflowRunsDir(workspace, threadId)
+    const legacy = getLegacyWorkflowRunsDir(workspace, threadId)
+    expect(await findUndeliveredTerminalRunAsync(workspace, threadId)).toBeNull()
+    expect(existsSync(managed)).toBe(false)
+    expect(existsSync(legacy)).toBe(false)
+
+    writeRun(legacy, threadId, "wf_late0001", { notificationDelivered: false })
+    expect(await findUndeliveredTerminalRunAsync(workspace, threadId)).toMatchObject({ runId: "wf_late0001" })
+  })
+
   test("async pending lookup point-reads the compact pending set, not delivered history", async () => {
     const threadId = "thread-async-pending-index"
     const dir = getManagedWorkflowRunsDir(workspace, threadId)

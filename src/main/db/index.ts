@@ -1943,8 +1943,8 @@ function getOrRepairThreadMessageBucket(
   }
 }
 
-/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
-export function getThreadMessageCount(threadId: string): number {
+/** Persist the initial bucket so repeated reads of an empty transcript have the same watermark. */
+export function getThreadTranscriptWatermark(threadId: string): Readonly<ThreadMessageBucketRow> {
   const database = getDb()
   const repaired = getOrRepairThreadMessageBucket(database, threadId)
   if (repaired.create) {
@@ -1960,7 +1960,12 @@ export function getThreadMessageCount(threadId: string): number {
       ]
     )
   }
-  return repaired.bucket.message_count
+  return repaired.bucket
+}
+
+/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
+export function getThreadMessageCount(threadId: string): number {
+  return getThreadTranscriptWatermark(threadId).message_count
 }
 
 export function hasThreadMessages(threadId: string): boolean {
@@ -6328,6 +6333,17 @@ export function getThreadRowLifetime(threadId: string): string | null {
   )
   const token = result[0]?.values[0]?.[0]
   return typeof token === "string" ? token : null
+}
+
+/** Notification recovery reads only metadata. Selecting title as well can force
+ * SQLite to traverse the preceding thread_values overflow pages. */
+export function getThreadMetadataRow(threadId: string): Pick<ThreadRow, "metadata"> | null {
+  const stmt = getDb().prepare("SELECT metadata FROM threads WHERE thread_id = ?", [threadId])
+  try {
+    return stmt.step() ? stmt.getAsObject() as Pick<ThreadRow, "metadata"> : null
+  } finally {
+    stmt.free()
+  }
 }
 
 /** Metadata/status projection for hot main-process paths. */

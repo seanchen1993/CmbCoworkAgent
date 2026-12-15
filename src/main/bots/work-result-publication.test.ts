@@ -9,7 +9,7 @@ import { botImScopeId } from "./im-gateway-store"
 import { BotStore } from "./store"
 import { createBotResultEvidenceReader } from "./work-result-evidence"
 import type { BotWorkResultDecision } from "./work-result-review"
-import { normalWorkResultSummary, RetryableBotWorkPublicationError } from "./work-result-settlement"
+import { normalWorkResultSummary, RetryableBotWorkPublicationError, type BotWorkResultAttachment } from "./work-result-settlement"
 
 const databases: NativeSqliteAdapter[] = []
 afterEach(() => databases.splice(0).forEach(db => db.close()))
@@ -57,6 +57,14 @@ function deliverQueuedText(store: BotStore) {
 const publicationTask = (store: BotStore, workId: string) => store.recentTasks().find(
   task => task.origin.kind === "work_result" && task.origin.review?.phase === "publish" && task.origin.workId === workId
 )
+
+// Reproduce an already-committed packet written by the previous release. New
+// interrupted runs have no attachment selection, but old delivery receipts must still replay.
+function restoreLegacyPacket(db: NativeSqliteAdapter, id: string, attachments: BotWorkResultAttachment[]) {
+  db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.attachments',json(?)) WHERE command_id=?",
+    [JSON.stringify(attachments), `publication:${id}`])
+  expect(db.getRowsModified()).toBe(1)
+}
 
 function startReview(store: BotStore, workId: string) {
   store.flushReplies()
@@ -233,7 +241,7 @@ it("bounds the unverified outcome without hiding that it is incomplete", () => {
 })
 
 it.each(["execution interrupted", "review interrupted", "review unavailable", "service unverified"] as const)(
-  "keeps exact formal attachments and their anchors when %s",
+  "keeps formal attachments private when %s without a parent selection",
   (scenario) => {
     const { store, start } = fixture()
     const { work, task } = start()
@@ -259,7 +267,7 @@ it.each(["execution interrupted", "review interrupted", "review unavailable", "s
     store.transition(publication.id, "running")
     expect(store.getWorkResultPublication(publication.id)).toMatchObject({
       kind: scenario.endsWith("interrupted") ? "interrupted" : scenario === "review unavailable" ? "reported" : "blocked",
-      attachments: [{ sourceTaskId: task.id, callId: "formal", fileIndex: 0, assistantMessageId: "file-anchor", file }]
+      attachments: []
     })
   }
 )
@@ -273,7 +281,7 @@ it.each([
   { outcome: "interrupted", input: "replacement" },
   { outcome: "repair unavailable", input: "replacement" },
   { outcome: "implicit selection", input: "replacement" }
-] as const)("keeps fallback files in the $input input when review is $outcome", ({ outcome, input }) => {
+] as const)("withholds unselected files from the $input input when review is $outcome", ({ outcome, input }) => {
   const { store, bot, start } = fixture()
   const { work, task } = start()
   const old = { filePath: "/work/report.csv", attachmentPath: "/retained/report.csv", name: "report.csv", size: 3 }
@@ -328,7 +336,7 @@ it.each([
   const publication = publicationTask(store, work.id)!
   store.transition(publication.id, "running")
   expect(store.getWorkResultPublication(publication.id)?.attachments.map(item => item.file)).toEqual(
-    input === "same" ? [old] : input === "replacement" ? [revised] : []
+    []
   )
 })
 
@@ -364,7 +372,7 @@ it.each([
     const publication = publicationTask(store, work.id)!
     store.transition(publication.id, "running")
     expect(store.getWorkResultPublication(publication.id)?.attachments.map(item => item.file)).toEqual(
-      deliverReplacement && !legacy ? [revised] : []
+      []
     )
   }
 )
@@ -416,14 +424,15 @@ it.each([
   )
   const catalogue = reader.list().items
   const originalId = catalogue.find(item => item.reference.callId === originalReceipt.callId)!.id
+  const selected = action === "retain" ? [originalReceipt] : action === "replace" ? [revisedReceipt] : []
+  const ids = action === "retain" ? [originalId] : action === "replace" ? [catalogue.find(item => item.reference.callId === revisedReceipt.callId)!.id] : []
   const decision: BotWorkResultDecision | null = normal || action === "omit" ? null : {
-    kind: "ready", summary: "Updated result and explanation", evidenceIds: [],
-    ...(action === "retain" ? { attachments: [originalId] } : action === "withdraw" ? { attachments: [] } : {})
+    kind: "ready", summary: "Updated result and explanation", evidenceIds: [], attachments: ids
   }
   store.commitWorkResultReview(review.id, decision,
-    action === "retain" ? [originalReceipt] : [], [], undefined,
+    selected, [], undefined,
     normal ? { messageId: "normal-response", finalText: "Updated result and explanation",
-      ...(action === "retain" || action === "withdraw" ? { filesSelected: true as const } : {}) } : undefined)
+      filesSelected: true } : undefined)
   store.settle(review.id, "completed", null)
 
   store.flushReplies()
@@ -444,7 +453,7 @@ it.each([
   ])
 })
 
-it.each(["interrupted", "unverified"])("keeps eight exact files and reports the remainder when %s", mode => {
+it.each(["interrupted", "unverified"])("keeps all files inside the task when %s without a selection", mode => {
   const { store, bot, start } = fixture()
   const bindingId = bindPersonalIm(store, bot.id)
   const { work, task } = start()
@@ -470,24 +479,22 @@ it.each(["interrupted", "unverified"])("keeps eight exact files and reports the 
   const result = store.getWorkResultPublication(publication.id)!
   expect(result).toMatchObject({
     kind: mode === "interrupted" ? "interrupted" : "reported",
-    moreAttachments: { count: 2, messageId: "card-1" }
+    attachments: []
   })
-  expect(result.attachments.map(item => item.callId)).toEqual(
-    Array.from({ length: 8 }, (_, index) => `delivery-${9 - index}`)
-  )
+  expect(result.moreAttachments).toBeUndefined()
   expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
-  expect(store.im.beginDelivery("text")).toMatchObject({ bindingId, workId: work.id,
-    text: expect.stringContaining("原任务还有 2 个文件可查看。请在 CmbCowork 中打开原任务。") })
+  expect(store.im.beginDelivery("text")).toMatchObject({ bindingId, workId: work.id })
+  expect(store.im.beginDelivery("file")).toBeNull()
   expect(store.im.fileStatuses(bot.id, work.threadId, "delivery-1")).toEqual([])
   expect(store.im.fileStatuses(bot.id, work.threadId, "superseded")).toEqual([])
 })
 
 it.each([
-  { count: 9, explicitCount: undefined, sent: 9, remaining: 0 },
-  { count: 18, explicitCount: undefined, sent: 16, remaining: 2 },
-  { count: 18, explicitCount: 8, sent: 8, remaining: 10 },
+  { count: 9, explicitCount: undefined, sent: 0, remaining: 0 },
+  { count: 18, explicitCount: 18, sent: 18, remaining: 0 },
+  { count: 18, explicitCount: 8, sent: 8, remaining: 0 },
   { count: 18, explicitCount: 0, sent: 0, remaining: 0 }
-])("publishes $sent of $count formal files and exposes any capped remainder (selection=$explicitCount)", ({
+])("publishes only the $sent selected files out of $count staged (selection=$explicitCount)", ({
   count, explicitCount, sent, remaining
 }) => {
   const { db, store, bot, start } = fixture()
@@ -511,7 +518,10 @@ it.each([
   const defaults = store.getWorkResultReview(review.id)!.defaultAttachments
   expect(defaults).toHaveLength(Math.min(count, 16))
   const expected = files.slice().reverse().slice(0, sent)
-  const selected = explicitCount === undefined ? undefined : defaults.slice(0, explicitCount)
+  const selected = explicitCount === undefined ? undefined : expected.map(file => {
+    const index = files.indexOf(file)
+    return { sourceTaskId: task.id, callId: `delivery-${index - index % 8}`, fileIndex: index % 8 }
+  })
   const decision = {
     kind: "ready" as const, summary: "Reports verified", evidenceIds: [],
     ...(selected ? { attachments: selected.map((_, index) => index.toString(16).padStart(64, "0")) } : {})
@@ -549,8 +559,8 @@ it.each([
     .toBe(sent + 1)
 })
 
-it("sends only the ninth file after an eight-file interrupted IM publication", () => {
-  const { store, bot, start } = fixture()
+it("sends only the newly selected ninth file after a legacy eight-file IM publication", () => {
+  const { db, store, bot, start } = fixture()
   const bindingId = bindPersonalIm(store, bot.id)
   const { work, task } = start()
   const files = Array.from({ length: 9 }, (_, index) => {
@@ -562,6 +572,8 @@ it("sends only the ninth file after an eight-file interrupted IM publication", (
   store.settle(task.id, "outcome_unknown", "Completion unconfirmed")
   store.flushReplies()
   const interrupted = publicationTask(store, work.id)!
+  const selected = files.map((file, index) => ({ sourceTaskId: task.id, callId: index < 8 ? "first" : "second", fileIndex: index % 8, file })).reverse()
+  restoreLegacyPacket(db, interrupted.requestId, selected.slice(0, 8))
   store.transition(interrupted.id, "running")
   expect(store.getWorkResultPublication(interrupted.id)?.attachments.map(item => item.file))
     .toEqual(files.slice(1).reverse())
@@ -580,7 +592,8 @@ it("sends only the ninth file after an eight-file interrupted IM publication", (
     { taskId: user.id, callId: "continue", key: "continue" })
   store.settle(user.id, "completed", null)
   const review = startReview(store, work.id)
-  const committed = store.commitWorkResultReview(review.id, { kind: "ready", summary: "Verified", evidenceIds: [] })
+  const committed = store.commitWorkResultReview(review.id, { kind: "ready", summary: "Verified", evidenceIds: [],
+    attachments: selected.map((_, index) => index.toString(16).padStart(64, "0")) }, selected)
   expect(committed.state).toBe("publish")
   store.settle(review.id, "completed", null)
   store.flushReplies()
@@ -607,8 +620,9 @@ it("exposes only acknowledged exact versions to the original attachment cards an
   store.recordWorkResultEvidence(task.id, { callId: "confirmed", files: [file, other] })
   store.settle(task.id, "completed", null, "Report prepared")
   const review = startReview(store, work.id)
-  expect(store.commitWorkResultReview(review.id, { kind: "ready", summary: "Report verified", evidenceIds: [] }).state)
-    .toBe("publish")
+  const selected = [0, 1].map(fileIndex => ({ sourceTaskId: task.id, callId: "confirmed", fileIndex }))
+  expect(store.commitWorkResultReview(review.id, { kind: "ready", summary: "Report verified", evidenceIds: [],
+    attachments: ["a".repeat(64), "b".repeat(64)] }, selected).state).toBe("publish")
   store.settle(review.id, "completed", null)
   store.flushReplies()
   const publication = publicationTask(store, work.id)!
@@ -694,6 +708,9 @@ it.each([
     const publication = store.recentTasks().find(item => item.state === "queued" &&
       item.origin.kind === "work_result" && item.origin.review?.phase === "publish" && item.origin.workId === work.id)
     if (!publication) throw new Error("Expected a queued publication")
+    if (kind === "interrupted") restoreLegacyPacket(db, publication.requestId, [
+      { ...latestRef, file: latest }, ...(mixed ? [{ ...otherRef, file: other }] : [])
+    ])
     store.transition(publication.id, "running")
     const result = store.getWorkResultPublication(publication.id)
     expect(result?.kind).toBe(kind)
@@ -903,14 +920,15 @@ it("settles a normal parent reply with its existing message identity and retaine
   f.store.settle(task.id, "completed", null, "Created the report")
   const review = startReview(f.store, work.id)
   const cleanSummary = "报告已生成，见原文件。"
-  const response = { messageId: "normal-parent-final", finalText: "<think>PRIVATE_REASONING</think>" + cleanSummary + "\n\n- [result.md](" +
+  const response = { filesSelected: true as const, messageId: "normal-parent-final", finalText: "<think>PRIVATE_REASONING</think>" + cleanSummary + "\n\n- [result.md](" +
     botWorkAttachmentHref({ workId: work.id, messageId: "invented", incarnation: "invented", callId: "invented", fileIndex: 0 }) + ")" }
-  const result = f.store.commitWorkResultReview(review.id, null, [], [], undefined, response)
+  const selected = [{ sourceTaskId: task.id, callId: "files", fileIndex: 0 }]
+  const result = f.store.commitWorkResultReview(review.id, null, selected, [], undefined, response)
   expect(result).toMatchObject({ state: "publish", publication: {
     responseMessageId: response.messageId, responseText: response.finalText, kind: "reported", summary: cleanSummary,
     attachments: [{ callId: "files", fileIndex: 0 }]
   } })
-  expect(f.store.commitWorkResultReview(review.id, null, [], [], undefined, response)).toEqual(result)
+  expect(f.store.commitWorkResultReview(review.id, null, selected, [], undefined, response)).toEqual(result)
   f.store.settle(review.id, "completed", null)
   f.store.flushReplies()
   const publication = publicationTask(f.store, work.id)!

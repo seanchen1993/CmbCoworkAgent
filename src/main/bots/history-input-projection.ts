@@ -10,7 +10,7 @@ import type { Message } from "../types"
 import { verifyWorkDeletionThread } from "./conversation-link-authority"
 import { parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
 
-export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "conversation"> & {
+export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "threadContext" | "conversation"> & {
   workspace?: { path: string }
   omitResultTitle?: true
   threadInitialized?: boolean

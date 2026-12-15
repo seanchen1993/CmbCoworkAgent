@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto"
 import { BrowserWindow } from "electron"
 import type { UserInputQuestion, UserInputRequest, UserInputResponse } from "../types"
+import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import { emitAppAttention } from "../app-attention-events"
 
 interface AutoResolvedUserInputResponse {
@@ -49,6 +50,7 @@ interface RequestUserInputParams {
 
 const pendingUserInputs = new Map<string, PendingUserInput>()
 const pendingUserInputThreads = new Map<string, string>()
+const desktopUserInputListeners = new Set<(threadId: string) => void>()
 const pendingUserInputListeners = new Set<PendingUserInputListener>()
 const removedUserInputListeners = new Set<RemovedUserInputListener>()
 const USER_INPUT_ACK_TIMEOUT_MS = 5_000
@@ -88,6 +90,22 @@ export function summarizePendingUserInputForRuntimeThread(threadId: string): { c
   return { count, questions }
 }
 
+/** Invalidates desktop views after registry changes, including local-only choices. */
+export function subscribeDesktopUserInputChanges(listener: (threadId: string) => void): () => void {
+  desktopUserInputListeners.add(listener)
+  return () => desktopUserInputListeners.delete(listener)
+}
+
+function notifyDesktopUserInputChanged(threadId: string): void {
+  for (const listener of desktopUserInputListeners) {
+    try {
+      listener(threadId)
+    } catch (error) {
+      console.warn("[UserInput] Desktop listener failed:", error)
+    }
+  }
+}
+
 export function subscribePendingUserInput(listener: PendingUserInputListener): () => void {
   pendingUserInputListeners.add(listener)
   return () => pendingUserInputListeners.delete(listener)
@@ -117,7 +135,12 @@ function getLiveWindows(): BrowserWindow[] {
 function sendToThread(threadId: string, event: "request" | "cancel", payload: unknown): void {
   const channel = `userInput:${event}:${threadId}`
   for (const win of getLiveWindows()) {
-    win.webContents.send(channel, payload)
+    try {
+      win.webContents.send(channel, payload)
+    } catch (error) {
+      // A closing window must not strand the original request or other views.
+      console.warn("[UserInput] Could not notify a renderer:", error)
+    }
   }
 }
 
@@ -143,6 +166,7 @@ function cleanupPending(requestId: string): PendingUserInput | undefined {
     threadId: pending.request.threadId,
     key: `user-input:${requestId}`
   })
+  notifyDesktopUserInputChanged(pending.request.threadId)
   for (const listener of removedUserInputListeners) {
     try {
       listener(requestId, pending.request.threadId)
@@ -186,8 +210,11 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
     )
   }
 
+  const lease = getLocalThreadRunLease(threadId)
   const request: UserInputRequest = {
     requestId: randomUUID(),
+    ...(lease?.owner === "bot" ? { botTaskId: lease.runId } : {}),
+    ...(params.originalGroupSenderOnly ? { originalGroupSenderOnly: true as const } : {}),
     threadId,
     ...(params.kind ? { kind: params.kind } : {}),
     questions,
@@ -284,6 +311,7 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
       key: `user-input:${request.requestId}`
     })
     sendToThread(threadId, "request", request)
+    notifyDesktopUserInputChanged(threadId)
     if (request.kind === "bot_conversation_action") return
     for (const listener of pendingUserInputListeners) {
       try {

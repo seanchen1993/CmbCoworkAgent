@@ -1,0 +1,66 @@
+{
+  "recordedAt": "2026-11-26T21:36:26+08:00",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "commit": "ef91557e19617374a7f676da50acdcbe5409b76a",
+  "dirty": true,
+  "builtAt": "2026-11-26T13:32:10.472Z",
+  "electronMainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "testSourcesSha256": {
+    "tests/bots-im-group-fork-app.spec.cjs": "aeac5cb26684a0f1d73d83781560b49b3f2edfc464ec9c0d86e3d289be431980",
+    "src/main/bots/group-workspace-copy.test.ts": "f559f112478d01c1caab47f258e5c4492c3afeaaaa83c4811ee917a229658af8",
+    "src/main/bots/group-workspace-copy.ts": "e0bdcf210b61ee4304f14794eb9b06eaaad8909184d66ef1be261a310b11f0ed",
+    "src/main/bots/group-chat-copy.ts": "6ca18dcb479d875618e92de78b30745899cd14f84a37c2f59052e9759d467c6f",
+    "src/main/bots/thread-context.ts": "6bf2edd397929e17af1c79102251136bb1380aa722c3f39b626691dc5161791d",
+    "src/main/bots/store.ts": "4fa53b7bf12f23a6a5e890a450b67ceb3abf9f688d364291c109e50dce50669f",
+    "src/renderer/src/components/bots/BotImChannelDialog.tsx": "2084e55ba999b135f9abf8cf19408c20fe71019318a3721e018e25f73067ff07"
+  },
+  "tests": {
+    "regression": {
+      "passed": 293,
+      "durationSeconds": 42.43,
+      "exitCode": 0
+    },
+    "folders-test": {
+      "passed": 3,
+      "durationSeconds": 1.42,
+      "exitCode": 0
+    },
+    "dialog": {
+      "passedChecks": [
+        "PASS: binding never reads or edits projects, new group carries only conversation mode, legacy retry preserved, one-time private chat copy, optional scoped tasks, separate project editor",
+        "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"
+      ],
+      "exitCode": 0
+    },
+    "typecheck": {
+      "node": 0,
+      "web": 0
+    },
+    "isolatedBuild": {
+      "exitCode": 0
+    }
+  },
+  "desktop": [
+    {
+      "run": "on-1",
+      "exitCode": 1,
+      "lastCompleted": "两个群都已绑定，4 个可见文件就绪，原群收到各自的彩排回答。",
+      "reason": "测试没有响应脚本的一次性命令审批。等待工作目录中的新文件超时。",
+      "observed": "群任务状态为等待审批，当前命令为 node src/check.cjs。"
+    },
+    {
+      "run": "on-2",
+      "exitCode": 0,
+      "evidence": "with-task-folders.json",
+      "change": "测试校验审批所属任务、命令和工作目录，模拟点击仅允许本次，再等待实际脚本输出和群回执。应用与首次测试使用同一构建。"
+    },
+    {
+      "run": "off-1",
+      "exitCode": 0,
+      "evidence": "folders-off.json",
+      "change": "反转两个群的文件开关。选任务的群关闭文件复制，从空白开始的群开启。"
+    }
+  ],
+  "model": "本地确定性测试模型",
+  "transport": "本地 WebSocket 网关，无外网连接"
+}

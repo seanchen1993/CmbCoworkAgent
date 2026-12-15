@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { claimLocalThreadRunLease, getLocalThreadRunLease, releaseLocalThreadRunLease } from "../agent/thread-run-lease"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
-import { getPendingUserInputForThread, requestUserInput, submitUserInputResponse } from "../services/user-input"
+import { getPendingUserInputForThread, requestUserInput, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import type { BotTask } from "../../shared/bots/contracts"
 import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
@@ -30,6 +30,7 @@ function fixture() {
   const unsubscribeApprovals = vi.fn()
   const host = new LocalBotHost(store, {
     ...botWorkApprovals,
+    subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
     subscribeApprovalChanges(listener) {
       const unsubscribe = botWorkApprovals.subscribeApprovalChanges(listener)
       return () => {
@@ -136,6 +137,54 @@ function fixture() {
 }
 
 describe("desktop work questions", () => {
+  it("announces actual registration and removal even when the run was already waiting", async () => {
+    const { host, bot, active, waitForRun } = fixture()
+    const owner = bot("Owner")
+    const { task } = await host.createWork({ botId: owner.id, operationId:"ask", title:"Report", goal:"Check" })
+    await waitForRun(task)
+    const run = active.get(task.id)!
+    run.waiting(true)
+    expect(host.pendingWorkQuestions(owner.id)).toEqual([])
+    const seen: number[] = []
+    const unsub = host.subscribe(() => seen.push(host.pendingWorkQuestions(owner.id).length))
+    try {
+      const result = requestUserInput({ threadId:task.threadId, questions:[{id:"q", header:"选择", question:"选哪种？", options:[]}],
+        allowDeferredRenderer:true, abortSignal:run.signal })
+      expect(seen).toEqual([1])
+      const request = getPendingUserInputForThread(task.threadId)!
+      host.answerWorkQuestion(owner.id,task.id,{requestId:request.requestId,answers:{},ignored:true})
+      await expect(result).resolves.toMatchObject({requestId:request.requestId})
+      expect(seen).toEqual([1,0])
+    } finally { unsub() }
+  })
+  it("does not adopt a previous run's question even if the same work thread is still waiting", async () => {
+    const { host, bot, ask, waitForRun } = fixture()
+    const owner = bot("Owner")
+    const { task } = await host.createWork({ botId: owner.id, operationId: "reuse", title: "Report", goal: "Check" })
+    await waitForRun(task)
+    releaseLocalThreadRunLease(task.threadId, "bot", task.id)
+    claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: "another-run" })
+    const { request } = ask(task, "Which format?")
+    expect(request.botTaskId).toBe("another-run")
+    releaseLocalThreadRunLease(task.threadId, "bot", "another-run")
+    claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+    expect(host.pendingWorkQuestions(owner.id)).toEqual([])
+    expect(() => host.answerWorkQuestion(owner.id, task.id, { requestId: request.requestId, answers: {}, ignored: true })).toThrow("失效")
+  })
+
+  it("keeps every waiting work accessible when more than twelve questions are open", async () => {
+    const { host, bot, ask, waitForRun } = fixture()
+    const owner = bot("Owner")
+    const works = await Promise.all(Array.from({length:13}, (_, i) =>
+      host.createWork({botId:owner.id, operationId:"batch-"+i, title:"Report", goal:"Check"})))
+    for (const {task} of works) { await waitForRun(task); ask(task,"Which format?") }
+    const items = host.pendingWorkQuestions(owner.id)
+    expect(new Set(items.map(i=>i.workId))).toEqual(new Set(works.map(i=>i.work.id)))
+    for (const item of items) {
+      if (item.kind === "question") host.answerWorkQuestion(owner.id,item.taskId,{requestId:item.request.requestId,answers:{},ignored:true})
+    }
+    expect(host.pendingWorkQuestions(owner.id)).toEqual([])
+  })
   it("shows and answers the exact peer question from the original work after its dispatcher completes", async () => {
     const { host, store, bot, active, ask, waitForRun } = fixture()
     const owner = bot("Owner"), peer = bot("Peer"), unrelated = bot("Unrelated")
@@ -376,8 +425,8 @@ describe("desktop work approvals", () => {
     }])
   })
 
-  it("keeps approvals from an authenticated personal IM assignment out of the desktop work list", async () => {
-    const { host, store, bot, active, approval, waitForRun } = fixture()
+  it("answers an authenticated personal IM work in the owner chat and keeps approvals in their original channel", async () => {
+    const { host, store, bot, active, approval, ask, waitForRun } = fixture()
     const owner = bot("Owner")
     const now = Date.now()
     const expiresAt = new Date(now + 60_000).toISOString()
@@ -422,5 +471,13 @@ describe("desktop work approvals", () => {
     expect(changed).not.toHaveBeenCalled()
     expect(host.pendingWorkQuestions(owner.id)).toEqual([])
     unsubscribe()
+    wait.endWait()
+    const question = ask(task,"哪种格式？")
+    expect(host.pendingWorkQuestions(owner.id)).toMatchObject([{workId:work.id,kind:"question",request:question.request}])
+    const response = {requestId:question.request.requestId, answers:{choice:{type:"other" as const,questionId:"choice",text:"正文"}}}
+    expect(() => host.answerWorkQuestion(bot("Unrelated").id,task.id,response)).toThrow("失效")
+    host.answerWorkQuestion(owner.id,task.id,response)
+    await expect(question.result).resolves.toMatchObject(response)
+    expect(host.pendingWorkQuestions(owner.id)).toEqual([])
   })
 })

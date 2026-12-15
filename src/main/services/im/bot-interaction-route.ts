@@ -3,6 +3,7 @@ export interface BotInteractionRoute {
   principalId: string
   conversationKey: string
   threadId: string
+  workId?: string
   prefix: string
   realm: string
   kind: "dm" | "group"

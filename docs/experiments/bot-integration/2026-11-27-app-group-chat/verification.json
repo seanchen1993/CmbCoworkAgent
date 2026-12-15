@@ -1,0 +1,121 @@
+{
+  "date": "2026-11-27",
+  "timezone": "Asia/Shanghai",
+  "app": "1.6.1",
+  "electron": "39.8.10",
+  "node": "22.23.5",
+  "platform": "macOS arm64",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "baseCommit": "ef91557e19617374a7f676da50acdcbe5409b76a",
+  "uncommittedChangesAtBuild": true,
+  "builtAt": "2026-11-27T07:37:51.649Z",
+  "model": "Local deterministic HTTP fixture",
+  "gateway": "Local WebSocket protocol fixture",
+  "liveIntranetTest": false,
+  "checks": [
+    {
+      "kind": "related-unit-tests",
+      "files": 9,
+      "passed": 331,
+      "wallSeconds": 49.09,
+      "workers": 3,
+      "exitCode": 0
+    },
+    {
+      "kind": "typecheck",
+      "command": "npm run typecheck",
+      "exitCode": 0
+    },
+    {
+      "kind": "electron-build",
+      "command": "node scripts/run-bot-integration-e2e.mjs --handoff --build-only",
+      "exitCode": 0
+    },
+    {
+      "kind": "electron-local-groups",
+      "initialRuns": [
+        "initial-tasks-only.json",
+        "initial-with-history.json"
+      ],
+      "finalRuns": [
+        "tasks-only.json",
+        "with-history.json"
+      ],
+      "exitCodes": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "kind": "browser-group-conversation",
+      "runs": [
+        {
+          "stage": "first",
+          "exitCode": 0
+        },
+        {
+          "stage": "final",
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "kind": "browser-binding-dialog",
+      "runs": [
+        {
+          "stage": "initial",
+          "exitCode": 1,
+          "observation": "Timed out waiting for personal DM instructions. The fixture reused a revoked group binding ID for a new DM operation.",
+          "fix": "Give separate binding operations distinct IDs."
+        },
+        {
+          "stage": "second",
+          "exitCode": 1,
+          "observation": "Two matching replacement status elements existed when the waiting receipt was shown.",
+          "fix": "Unmount the configuration form when the receipt is visible."
+        },
+        {
+          "stage": "third",
+          "exitCode": 0
+        },
+        {
+          "stage": "final",
+          "exitCode": 0,
+          "observation": "Replacement is in existing connections. Clipboard denial and manual retry retain the original operation."
+        }
+      ]
+    },
+    {
+      "kind": "existing-private-to-group-handoff",
+      "command": "BOT_STYLE_REAL_IM=0 node --import tsx tests/bots-private-group-app.spec.ts",
+      "exitCode": 0,
+      "localModelCalls": 76,
+      "coverage": [
+        "same-name App group and Zhaohu group selection",
+        "return from group work",
+        "uncertain send recovery",
+        "group scope and private continuity"
+      ]
+    }
+  ],
+  "sourcesSha256": {
+    "src/main/bots/store.ts": "ed5848e97cf17cbf04cf8ec1765150c1435d37b532bfce3e43408c2a074870a5",
+    "src/main/bots/thread-context.ts": "d27d8835b2698b6078a45404e919ada761f6bb87ff1298631d85d94692aee13e",
+    "src/main/bots/host.ts": "70973cd60a4ee0c3d7008cd193119c9b34c8257721179bd602004ebfb2b10179",
+    "src/main/bots/mock-channel-store.ts": "5d6f7b96bd810de104fc4efd9040d42ac24a25faa53c4a1dc7c303a4aae989f1",
+    "src/main/ipc/bots.ts": "14ee4cc21ba55bd6ee7e79730ccfcbfdef381bd220cec9166f175758b72b442e",
+    "src/main/services/im/bot-channel-service.ts": "9f2c659178fbb6ae7ef26e99b65a8bf527b66137322fc06388303e031c9b185f",
+    "src/preload/bots.ts": "4a1fb8ffc8d5f3939fb680950910a050948a43a71d67030d7678c560ded60b2b",
+    "src/shared/bots/im-channel.ts": "132e2a34e413bd3c88589298c09cdab23c404228ae5d1eb7b9efd63b559a7adc",
+    "src/shared/bots/mock-channel.ts": "bc9805febbebbdd240c8824d756997eed0296c3d127af363366fa34dc35543e4",
+    "src/renderer/src/components/bots/BotImChannelDialog.tsx": "283d925ee7bb4772dbd551e66db06c37f343beeffcbd08239cf6455cf49d374e",
+    "src/renderer/src/components/bots/BotGroupImportWorkPicker.tsx": "322de4d51d4917f3355f2d5d03243e35539d0effe2eae604abc5d2fef98f8f88",
+    "src/renderer/src/components/bots/BotImConversation.tsx": "d8456a3ee0ecf49cd9f6c210bd02fa9fbc6d6b19e6c77d177fe0018903250b93",
+    "src/renderer/src/lib/bot-group-drafts.ts": "34f3b3b037b5c3775e32ed1f3e15a493762de88ed29f9b1ca7dbb27730c12350",
+    "tests/bots-im-group-fork-app.spec.cjs": "cfb5849f07532421f64de2b745225a85cf9349f90fefa3e953a947af8463b3df",
+    "tests/bots-im-conversation-browser.spec.ts": "f3880f0cd1000fbf29599c8a46179594f11826385b624ca2d3dd91c035cfbde2",
+    "tests/bots-im-dialog-browser.spec.ts": "ee4fd2e5d0df66401d263d66dbed39c9b8cfaf657f063cbef612fecbc9a83c24"
+  }
+}

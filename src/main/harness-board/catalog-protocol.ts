@@ -108,6 +108,9 @@ export interface HarnessCatalogShutdownRequest {
   type: "shutdown"
 }
 
+export type BotCatalogRequest =
+  | { type: "bot-project-page"; input: import("../../shared/bots/project-page").BotProjectPageQuery }
+  | { type: "bot-project-directory"; path: string }
 export interface SidebarFeatureTimesRequest {
   type: "read-sidebar-feature-times"
   requestId: number
@@ -116,6 +119,7 @@ export interface SidebarFeatureTimesRequest {
 }
 
 export type HarnessCatalogWorkerRequest =
+  | (BotCatalogRequest & Omit<HarnessCatalogReadRequest, "type" | "input">)
   | HarnessCatalogReadRequest
   | SidebarFeatureTimesRequest
   | HarnessProjectContextReadRequest
@@ -184,6 +188,9 @@ export interface HarnessCatalogShutdownComplete {
 }
 
 export type HarnessCatalogWorkerResponse =
+  | { type: "bot-catalog-result"; requestId: number; ok: true;
+      result: import("../../shared/bots/project-page").BotProjectPage | import("../../shared/bots/work").BotWorkWorkspace | undefined }
+  | (Omit<HarnessCatalogReadFailure, "type"> & { type: "bot-catalog-result" })
   | HarnessCatalogReadSuccess
   | {
       type: "read-sidebar-feature-times-result"

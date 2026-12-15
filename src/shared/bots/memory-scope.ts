@@ -8,6 +8,7 @@ export interface BotMemoryContext {
 }
 
 export function botMemoryContext(task: BotTask): BotMemoryContext {
+  if (task.threadContext?.groupScopeId) return { groupId: task.threadContext.groupScopeId }
   const source = task.mockSource
   if (source && (!source.personal || task.threadId.startsWith("im-peer-")))
     return { groupId: source.transport === "im" ? source.bindingId : `mock-${source.bindingId}` }

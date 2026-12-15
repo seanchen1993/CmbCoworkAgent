@@ -63,6 +63,9 @@ state.render();`
       {
         name: "transport-and-unrelated-panes",
         setup(builder) {
+          // Vite normally supplies these constructors. These two panes are not opened in this fixture.
+          builder.onResolve({filter:/\?worker$/}, args=>({path:args.path,namespace:"preview-worker"}))
+          builder.onLoad({filter:/.*/,namespace:"preview-worker"},()=>({contents:'export default class { constructor() { throw new Error("Unexpected preview worker in handoff test") } }'}))
           builder.onResolve({ filter: /^@\/lib\/thread-context$/ }, () => ({
             path: "threads",
             namespace: "fixture"

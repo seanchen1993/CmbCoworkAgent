@@ -1,5 +1,6 @@
 import { parentPort } from "node:worker_threads"
 import {
+  readBotProjectPage, findBotProjectDirectory,
   readHarnessCatalogPage,
   readHarnessDialogTips,
   readHarnessLeanToken,
@@ -11,12 +12,19 @@ import type { HarnessCatalogWorkerRequest, HarnessCatalogWorkerResponse } from "
 const workerPort = parentPort
 if (!workerPort) throw new Error("Harness catalog worker requires a parent port")
 
-workerPort.on("message", (request: HarnessCatalogWorkerRequest) => {
+workerPort.on("message", async (request: HarnessCatalogWorkerRequest) => {
   if (request.type === "shutdown") {
     workerPort.postMessage({ type: "shutdown-complete" } satisfies HarnessCatalogWorkerResponse)
     return
   }
   try {
+    if (request.type === "bot-project-page" || request.type === "bot-project-directory") {
+      const result = request.type === "bot-project-page"
+        ? readBotProjectPage(request.projectStorePath, request.pluginStorePath, request.input)
+        : await findBotProjectDirectory(request.projectStorePath, request.path)
+      workerPort.postMessage({ type: "bot-catalog-result", requestId: request.requestId, ok: true, result } satisfies HarnessCatalogWorkerResponse)
+      return
+    }
     if (request.type === "read-sidebar-feature-times") {
       if (Atomics.load(new Int32Array(request.cancelBuffer), 0)) return
       workerPort.postMessage({
@@ -99,7 +107,7 @@ workerPort.on("message", (request: HarnessCatalogWorkerRequest) => {
     const normalized = error instanceof Error ? error : new Error(String(error))
     const code = (normalized as Error & { code?: unknown }).code
     workerPort.postMessage({
-      type: `${request.type}-result`,
+      type: request.type === "bot-project-page" || request.type === "bot-project-directory" ? "bot-catalog-result" : `${request.type}-result`,
       requestId: request.requestId,
       ok: false,
       error: {

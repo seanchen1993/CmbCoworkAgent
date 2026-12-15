@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { storedProjectIds } from "./thread-context"
 import type { BotFeatureFollow, BotFeatureTarget, BotFeatureTask } from "../../shared/bots/feature"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 
@@ -117,40 +118,46 @@ export class BotFeatureStore {
       [scope.botId, scope.audience]
     ) as unknown as BotFeatureFollow[]
   }
-  targets(feature?: Pick<BotFeatureFollow, "projectId" | "slug">): BotFeatureTarget[] {
+  targets(feature?: { projectId: string; slug?: string }): BotFeatureTarget[] {
     // Look up each conversation's follow by the existing (bot, audience, project, slug)
     // unique key. The project picker needs neither transcripts nor a full Bot snapshot.
     const rows = this.rows(
-      `WITH conversations(bot_id, audience, group_id, group_name) AS (
-        SELECT id, 'desktop', NULL, NULL FROM bots
+      `WITH conversations(bot_id, audience, group_id, group_name, thread_id) AS (
+        SELECT id, 'desktop', NULL, NULL, thread_id FROM bots
         UNION ALL
         SELECT r.bot_id, 'im:' || r.id, r.id,
-          COALESCE(NULLIF(json_extract(r.binding_json,'$.peerLabel'), ''), '招乎群聊')
+          COALESCE(NULLIF(json_extract(r.binding_json,'$.peerLabel'), ''), '招乎群聊'), t.thread_id
         FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id AND b.bot_id=r.bot_id
+        LEFT JOIN bot_im_context_conversations t ON t.binding_id=r.id AND t.bot_id=r.bot_id
         WHERE b.kind='group' AND b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
       )
       SELECT bot.id AS botId, bot.name AS botName, bot.color, bot.shape, c.group_id AS groupId,
         COALESCE(c.group_name, bot.name) AS label, f.id IS NOT NULL AS linked,
-        CASE WHEN bot.archived THEN 'archived' END AS unavailable
+        ctx.project_id,ctx.project_ids_json,ctx.scope_id,CASE WHEN bot.archived THEN 'archived' END AS unavailable
       FROM conversations c JOIN bots bot ON bot.id=c.bot_id
-      LEFT JOIN bot_feature_follows f ON f.bot_id=c.bot_id AND f.audience=c.audience
+      LEFT JOIN bot_thread_contexts ctx ON ctx.bot_id=c.bot_id AND ctx.thread_id=c.thread_id
+      LEFT JOIN bot_feature_follows f ON f.bot_id=c.bot_id AND f.audience=COALESCE('im:' || ctx.scope_id,c.audience)
         AND f.project_id=? AND f.slug=?
       WHERE bot.deleting=0 AND (f.id IS NOT NULL OR bot.archived=0)
       ORDER BY f.rowid DESC, label COLLATE NOCASE, bot.id, c.audience`,
       [feature?.projectId ?? null, feature?.slug ?? null]
     )
-    return rows.map((row) => ({
-      botId: String(row.botId),
-      botName: String(row.botName),
-      color: String(row.color),
-      shape: row.shape as BotFeatureTarget["shape"],
-      ...(row.groupId ? { groupId: String(row.groupId) } : {}),
-      label: String(row.label),
-      linked: Boolean(row.linked),
-      ...(row.unavailable
-        ? { unavailable: row.unavailable as BotFeatureTarget["unavailable"] }
-        : {})
-    }))
+    return rows.map((row) => {
+      const ids = storedProjectIds(row)
+      const scoped = Boolean(row.groupId || row.scope_id || ids.length)
+      const unlinkedProject = feature && !row.linked && scoped && !ids.includes(feature.projectId)
+      const unavailable = row.unavailable || (unlinkedProject ? "project_unlinked" : undefined)
+      return {
+        botId: String(row.botId),
+        botName: String(row.botName),
+        color: String(row.color),
+        shape: row.shape as BotFeatureTarget["shape"],
+        ...(row.groupId ? { groupId: String(row.groupId) } : {}),
+        label: String(row.label),
+        linked: Boolean(row.linked),
+        ...(unavailable ? { unavailable: unavailable as BotFeatureTarget["unavailable"] } : {})
+      }
+    })
   }
   owner(id: string, scope?: FeatureScope): FeatureOwner {
     const row = this.rows(`SELECT ${followColumns} FROM bot_feature_follows WHERE id=?`, [

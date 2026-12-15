@@ -21,7 +21,7 @@ import { BOT_ROUTINE_SILENT, isBotRoutineSilent } from "../../../../shared/bots/
 import { botContinuationTaskId } from "../../../../shared/bots/task-continuation"
 import { useBotReadState } from "./use-bot-read-state"
 import type { BotClient, BotMessageOrigin, BotTask } from "../../../../shared/bots/contracts"
-import { isLocalBotWork, type BotWorkItem } from "../../../../shared/bots/work"
+import { nativeBotWorkAudience, nativeBotWorkSource, isLocalBotWork, type BotWorkItem } from "../../../../shared/bots/work"
 import { isVisibleTranscriptMessage, mergeCheckpointAuthorityTranscriptMessages } from "../../../../shared/checkpoint-transcript"
 import { projectVisibleChatSearchContent } from "../../../../shared/chat-search-visible-content"
 import { projectCoordinatorTranscriptNoise } from "../../../../shared/internal-notification-turn"
@@ -260,9 +260,10 @@ function matchesPreviewThread(thread: Thread | null, work: BotWorkItem): boolean
   if (!thread || thread.thread_id !== work.threadId) return false
   const metadata = thread.metadata
   if (!metadata || metadata.botGroupId != null) return false
-  if ((metadata.botMockBindingId ?? null) !== (work.source?.bindingId ?? null)) return false
-  if (work.source && (metadata.botMockConversationId !== work.source.conversationId ||
-      metadata.botMockGrantVersion !== work.source.grantVersion || metadata.botAudienceKey !== work.audienceKey ||
+  const source = nativeBotWorkSource(work)
+  if ((metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null)) return false
+  if (source && (metadata.botMockConversationId !== source.conversationId ||
+      metadata.botMockGrantVersion !== source.grantVersion || metadata.botAudienceKey !== nativeBotWorkAudience(work) ||
       (metadata.botMockTransport != null && metadata.botMockTransport !== "im"))) return false
   const link = work.conversation
   if (link) {
@@ -271,7 +272,7 @@ function matchesPreviewThread(thread: Thread | null, work: BotWorkItem): boolean
   }
   return metadata.botId === work.botId && metadata.botWorkId === work.id &&
     metadata.botHostId === "local" &&
-    (metadata.botAudienceKey ?? "desktop") === work.audienceKey
+    (metadata.botAudienceKey ?? "desktop") === nativeBotWorkAudience(work)
 }
 
 type History = {
@@ -289,6 +290,7 @@ export function BotWorkPreview({
   directoryError,
   activeTask,
   backLabel,
+  pendingQuestion,
   onBack,
   onOpen,
   onOpenMain,
@@ -301,6 +303,7 @@ export function BotWorkPreview({
   directoryError: string | null
   activeTask?: ActivePreviewTask
   backLabel: string
+  pendingQuestion?: React.ReactNode
   onBack(): void
   onOpen(): void
   onOpenMain?(): void
@@ -458,6 +461,7 @@ export function BotWorkPreview({
             {work.readyServiceState && <small> · 服务运行中</small>}
           </span>
         )}
+        {pendingQuestion}
         {work?.resultNeedsUser && onOpenMain && (
           <p className="bot-work-preview-note">
             <span className="min-w-0 break-words">{work.resultNeedsUser}</span>

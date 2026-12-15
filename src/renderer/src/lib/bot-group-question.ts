@@ -31,7 +31,7 @@ export function botGroupQuestion(
     botTaskGroupId(task) === groupId &&
     (task.state === "running" || task.state === "waiting_user") &&
     task.threadId === `group-${groupId}-${task.botId}` &&
-    request.threadId === task.threadId
+    request.threadId === task.threadId && (!request.botTaskId || request.botTaskId === task.id)
     ? request
     : null
 }

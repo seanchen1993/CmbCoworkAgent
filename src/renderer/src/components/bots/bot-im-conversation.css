@@ -404,3 +404,39 @@
 .bot-im-execution-bar button:disabled {
   opacity: 0.5;
 }
+
+.bot-im-compose {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px 12px;
+  flex-shrink: 0;
+  width: calc(100% - 32px);
+  max-width: 780px;
+  background: var(--bot-panel);
+}
+.bot-im-compose textarea {
+  field-sizing: content;
+  align-self: center;
+  min-height: 24px;
+}
+.bot-im-compose p {
+  grid-column: 1 / -1;
+  color: var(--bot-muted);
+  font-size: 12px;
+}
+.bot-im-message[data-from-app="true"] {
+  flex-direction: row-reverse;
+}
+.bot-im-message[data-from-app="true"] .bot-im-message-content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.bot-im-app-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bot-im-message[data-from-app="true"] .bot-group-author {
+  justify-content: flex-end;
+}
+.bot-im-message[data-from-app="true"] .bot-group-bubble {
+  background: var(--bot-user-bubble);
+}

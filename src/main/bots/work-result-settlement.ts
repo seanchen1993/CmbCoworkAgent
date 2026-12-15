@@ -119,8 +119,7 @@ export type BotWorkResultReviewCommit =
 export const BOT_WORK_RESULT_REPAIR_LIMIT = 2
 export const BOT_WORK_RESULT_PUBLICATION_RETRY_LIMIT = 2
 export const BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT = 16
-export const BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT = 8
-export const BOT_WORK_RESULT_INTERRUPTED_ATTACHMENT_LIMIT = 8
+export const BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT = 64
 export const BOT_WORK_RESULT_SERVICE_LIMIT = 16
 export const BOT_WORK_RESULT_COMMAND_EVIDENCE_BASE = 8
 export const BOT_WORK_RESULT_COMMAND_EVIDENCE_EXTRA = 8
@@ -179,6 +178,21 @@ export function normalWorkResultSummary(text: string, workId: string,
 export function botPublicationLease(task: Pick<import("../../shared/bots/contracts").BotTask, "threadId" | "origin">): string {
   return task.origin.kind === "work_result" && task.origin.review?.phase === "publish"
     ? `bot-result-publication:${task.threadId}` : task.threadId
+}
+
+/** A filename chosen by the parent identifies a deliverable only when it matches one logical file. */
+export function requestedWorkFiles<T>(items: Iterable<T>, required: readonly string[] | undefined, fileOf: (item: T) => BotDeliveredFile): T[] {
+  if (!required?.length) return []
+  const wanted = new Set(required)
+  const matches = new Map<string, T | null>()
+  for (const item of items) {
+    const file = fileOf(item)
+    if (wanted.has(file.name)) matches.set(file.name, matches.has(file.name) ? null : item)
+  }
+  return [...wanted].flatMap(name => {
+    const match = matches.get(name)
+    return match == null ? [] : [match]
+  })
 }
 
 /** Explicit release conditions in the admitted user's own words are a floor.

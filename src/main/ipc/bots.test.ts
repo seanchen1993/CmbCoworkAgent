@@ -31,7 +31,7 @@ const fixture = vi.hoisted(() => ({
   removeBot: vi.fn(),
   removeGroup: vi.fn(),
   removeBrowserGroup: vi.fn(),
-  getBot: vi.fn((id: string) => ({ id, archived: id === "archived" })),
+  getBot: vi.fn((id: string) => ({ id, threadId: `bot-${id}`, archived: id === "archived" })),
   subscribe: vi.fn(),
   share: vi.fn(),
   remove: vi.fn(),
@@ -122,6 +122,7 @@ vi.mock("../bots/conversation-transition", () => ({
 vi.mock("../services/im/withheld-text-notices", () => ({ conversationSwitchedToText: () => false }))
 vi.mock("../db", () => ({
   getThreadCore: fixture.getThread,
+  getThreadHydrationCore: fixture.getThread,
   getThreadMessagesByIds: fixture.getThreadMessagesByIds,
   getDb: vi.fn(),
   saveToDisk: vi.fn(),
@@ -385,8 +386,11 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.answerWorkQuestion).not.toHaveBeenCalled()
     call("bots:work:pending-questions", "local", "bot")
     call("bots:work:answer-question", "local", "bot", "task", response)
-    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot")
-    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response)
+    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot", undefined)
+    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response, undefined)
+    call("bots:work:answer-question", "local", "bot", "task", response, "group")
+    expect(fixture.answerWorkQuestion).toHaveBeenLastCalledWith("bot", "task", response, "group")
+    expect(() => call("bots:work:pending-questions", "local", "bot", "../group")).toThrow("标识")
   })
   it("accepts typed Bot skill selection only from the desktop frame", () => {
     const frame = {}
@@ -719,6 +723,10 @@ describe("Bot IPC boundaries", () => {
         })
         expect(() => call("bots:im:history", "local", other.id, bindingId)).toThrow("不属于")
         const localId = host.snapshot().imConversations![0].id
+        expect(await call("bots:im:conversation-binding", "local", bot.id, localId)).toMatchObject({ id: bindingId, state: "active" })
+        expect(await call("bots:im:conversation-binding", "local", other.id, localId)).toBeNull()
+        expect(() => call("bots:im:conversation-binding", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-binding", "local", bot.id, localId, "../invalid")).toThrow("标识")
         call("bots:memory:list", "local", bot.id, localId)
         expect(fixture.listMemory).toHaveBeenLastCalledWith(bot.id, { groupId: localId })
         call("bots:memory:list", "local", bot.id)
@@ -751,6 +759,9 @@ describe("Bot IPC boundaries", () => {
           "不存在"
         )
         expect(() => call("bots:im:conversation-works", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "remote", bot.id, localId, "post", "hello")).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "local", other.id, localId, "post", "hello")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad:id", "hello")).toThrow("标识")
         expect(() => call("bots:im:conversation-stop", "remote", bot.id, localId)).toThrow("本机")
         expect(() => call("bots:im:conversation-stop", "local", other.id, localId)).toThrow(
           "不存在"
@@ -782,6 +793,21 @@ describe("Bot IPC boundaries", () => {
         expect(() => call("bots:im:create", "local", bot.id, "group", "operation:invalid")).toThrow(
           "标识"
         )
+        for (const invalid of [
+          { mode: "independent", includeWorkspaceFiles: "/arbitrary" },
+          { mode: "copy_private_history", workIds: [], includeWorkspaceFiles: null },
+          { mode: "copy_private_history", workIds: [], includeTaskWorkspaces: true },
+          { mode: "copy_private_history", workIds: ["work"], includeTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], useOriginalTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], includeTaskWorkspaces: true, useOriginalTaskWorkspaces: true },
+          { mode: "independent", includeTaskWorkspaces: true },
+          { mode: "independent", includeWorkspaceFiles: true, sourcePath: "/arbitrary" },
+          { mode: "reconnect", previousBindingId: bindingId, includeWorkspaceFiles: true }
+        ]) {
+          expect(() => call("bots:im:create", "local", bot.id, "group", "files", undefined, invalid)).toThrow(/选项无效|选择无效/)
+        }
+        expect(() => call("bots:im:create", "local", bot.id, "dm", "files", undefined,
+          { mode: "independent", includeWorkspaceFiles: true })).toThrow(/选择无效/)
         for (const replace of [
           null,
           {},
@@ -1108,7 +1134,15 @@ describe("Bot IPC boundaries", () => {
     expect(() => call("bots:open", "remote", "a")).toThrow()
     expect(() => call("bots:open", "local", "../a")).toThrow()
     expect(fixture.introduce).not.toHaveBeenCalled()
-    call("bots:open", "local", "a")
+    fixture.getThread.mockReturnValueOnce({
+      thread_id: "bot-a", created_at: 1, updated_at: 2, status: "idle",
+      title: "Bot", metadata: JSON.stringify({ botId: "a", unused: "x".repeat(4000) })
+    })
+    const receipt = call("bots:open", "local", "a")
+    expect(receipt).toMatchObject({ threadId: "bot-a", threadSummary: {
+      thread_id: "bot-a", status: "idle", metadata: { botId: "a", unused: "x".repeat(512) }
+    } })
+    expect(receipt).not.toHaveProperty("threadSummary.thread_values")
     expect(fixture.introduce).toHaveBeenCalledExactlyOnceWith("a")
   })
   it("validates the host and private conversation identity before stopping work", () => {

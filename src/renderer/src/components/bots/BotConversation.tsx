@@ -23,7 +23,7 @@ import {
   type BotTask
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import type { BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botTaskPreview } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
@@ -32,9 +32,11 @@ import { BotMessageFilePreview } from "./BotMessageFilePreview"
 import { BotMessageReactionsProvider } from "./BotMessageReactions"
 import { BotWorkControl, botWorkControlColor } from "./BotWorkControl"
 import { BotSkillTargetDialog } from "./BotSkillTargetDialog"
-import { BotWorkQuestions } from "./BotWorkQuestions"
 import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
+
+import { ImGroupComposer } from "./ImGroupComposer"
+import { BotContextBanner } from "./BotContextProject"
 
 export function BotConversation({
   bot,
@@ -49,9 +51,7 @@ export function BotConversation({
   collaborationPending = false,
   client,
   workDirectory,
-  workQuestionTasks,
   onReadyChange,
-  onOpenWorkApproval,
   onConfigureModel,
   onOpenWork,
   onOpenWorkConversation,
@@ -73,9 +73,7 @@ export function BotConversation({
   collaborationPending?: boolean
   client: BotClient
   workDirectory?: ReturnType<typeof useBotWorks>
-  workQuestionTasks?: readonly BotTask[]
   onReadyChange?(ready: boolean): void
-  onOpenWorkApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
   onConfigureModel?(): void
   onOpenWork(workId: string): void
   onOpenWorkConversation?(workId: string): void
@@ -96,6 +94,9 @@ export function BotConversation({
           description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
     ]
   }, [groups, imGroups, bots, bot.hostId, bot.id])
+  const directGroup = !work && bot.threadContext?.mode === "connect_current"
+  const destination = directGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
+    group.contextMode === "connect_current" && group.state === "active") : undefined
   const threadId = work?.threadId ?? bot.threadId
   const source = work?.source
   const schedulesReadOnly = Boolean(bot.archived || bot.deleting || (
@@ -344,8 +345,13 @@ export function BotConversation({
     setReady(false)
     client
       .open(bot.id)
-      .then(async () => {
-        await useAppStore.getState().loadThreads()
+      .then(async (receipt) => {
+        if (disposed) return
+        const summary = receipt?.threadSummary
+        // Older hosts do not include a summary. A changed incarnation also needs an authoritative refresh.
+        const directory = useAppStore.getState()
+        if (client.hostId !== "local" || summary?.thread_id !== threadId || !directory.adoptThreadSummary(summary))
+          await directory.loadThreads()
         if (!disposed && work?.conversation?.state === "bound" && client.hostId === "local") {
           await ensureBotWorkThreadSummary(threadId, () => !disposed)
         }
@@ -471,6 +477,7 @@ export function BotConversation({
     await client.readAttachmentImages?.(bot.id, inputId) ?? [], [bot.id, client])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
+      independentWork: Boolean(work),
       allowedSkillNames: bot.allowedSkillNames,
       ...(work?.source && work.source.transport !== "im"
         ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
@@ -579,9 +586,7 @@ export function BotConversation({
     )
   return (
     <>
-      {workQuestionTasks && (
-        <BotWorkQuestions client={client} botId={bot.id} tasks={workQuestionTasks} onOpenApproval={onOpenWorkApproval} />
-      )}
+      {!work && <BotContextBanner bot={bot}/>}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
         <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}
@@ -646,9 +651,14 @@ export function BotConversation({
           <ChatContainer
             threadId={threadId}
             surface="bot"
-            managedTurn={managedTurn}
-            composerNotice={
-              queued.length > 0 && (
+            allowUserInputInReadOnly={directGroup}
+            managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
+              composerHeader: destination && !bot.archived && !bot.deleting
+                ? <ImGroupComposer client={client} conversation={destination} />
+                : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
+            composerNotice={<>
+              {!work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
+              {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">
                   <span>
                     {queued.length} 条{running ? "补充待接收" : "待办"}
@@ -667,10 +677,10 @@ export function BotConversation({
                     撤回
                   </button>
                 </div>
-              )
-            }
+              )}
+            </>}
             readOnlyReason={
-              bot.archived
+              directGroup ? "当前消息会发到招乎群。" : bot.archived
                 ? "Bot 已归档，恢复后可以继续对话。"
                 : work?.state === "completed"
                   ? "任务已完成。打开任务菜单，选择「继续处理」。"

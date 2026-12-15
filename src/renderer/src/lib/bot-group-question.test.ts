@@ -89,6 +89,7 @@ describe("group question ownership", () => {
     expect(botGroupQuestion("room", { ...task, origin: { kind: "user" } }, request)).toBeNull()
     expect(botGroupQuestion("room", { ...task, botId: "another-member" }, request)).toBeNull()
     expect(botGroupQuestion("room", task, { ...request, threadId: "private" })).toBeNull()
+    expect(botGroupQuestion("room", task, { ...request, botTaskId: "previous-run" })).toBeNull()
   })
 
   it.each<BotTaskState>([

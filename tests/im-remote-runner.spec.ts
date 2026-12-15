@@ -302,6 +302,39 @@ async function testSuccessfulRunAndDurableOutbox(): Promise<void> {
   }
 }
 
+async function testFailedRunReturnsSafeDetailAndKeepsItsRetryCode(): Promise<void> {
+  const context = await createContext()
+  const gateway = new TestGateway()
+  const runner = new ImRemoteRunner({
+    gateway,
+    eventStore: context.events,
+    capabilityGuard: capabilityGuard(context),
+    replyClient: new ImReplyClient(gateway, context.events, () => context.clock.now),
+    setThreadLifecycle: async () => undefined,
+    createRunId: () => "run-1",
+    executeTurn: async () => {
+      throw Object.assign(new Error("模型返回 504"), {
+        status: 504,
+        error: { message: '服务响应超时。 {"request":"test-only-payload"}' }
+      })
+    }
+  })
+  try {
+    const queued = await queueEvent(context, 1)
+    assert.equal(await runner.invoke(queued, new AbortController().signal), "failed")
+    const reply = gateway.replies[0]
+    assert.equal(gateway.replies.length, 1)
+    assert.equal(reply.conversationKey, queued.conversationKey)
+    assert.match(reply.message.content, /本轮处理失败（504 访问超时）/u)
+    assert.match(reply.message.content, /错误原因：服务响应超时。/u)
+    assert.match(reply.message.content, /可稍后重试。事件短码：[A-F0-9]{8}/u)
+    assert.doesNotMatch(reply.message.content, /test-only-payload/u)
+    assert.equal(context.events.getEvent(queued.eventId)?.retryable, true)
+  } finally {
+    context.database.close()
+  }
+}
+
 async function testForeignOwnerDefersWithoutRuntime(): Promise<void> {
   const context = await createContext()
   const gateway = new TestGateway()
@@ -727,6 +760,10 @@ function testInboxSchedulerDeliveryContextIsExplicitAndStrict(): void {
 
 const tests: Array<[string, () => void | Promise<void>]> = [
   ["testSuccessfulRunAndDurableOutbox", testSuccessfulRunAndDurableOutbox],
+  [
+    "testFailedRunReturnsSafeDetailAndKeepsItsRetryCode",
+    testFailedRunReturnsSafeDetailAndKeepsItsRetryCode
+  ],
   ["testForeignOwnerDefersWithoutRuntime", testForeignOwnerDefersWithoutRuntime],
   [
     "testDesktopAndSchedulerReleaseWakeDeferredEvents",

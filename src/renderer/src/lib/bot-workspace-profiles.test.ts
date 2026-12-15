@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest"
-import type { BotClient, BotChangeEvent, BotSnapshot } from "../../../shared/bots/contracts"
+import type { BotClient, BotChangeEvent, BotWorkspaceCatalog } from "../../../shared/bots/contracts"
 import { createBotWorkspaceProfiles } from "../components/bots/use-bot-workspace-profiles"
 
 afterEach(() => {
@@ -10,16 +10,18 @@ it("shares catalog reads and coalesces changes without concurrent requests or pe
   vi.useFakeTimers()
   vi.stubGlobal("window", new EventTarget())
   let changed: (event: BotChangeEvent) => void = () => {}
-  let resolve: (value: BotSnapshot) => void = () => {}
-  const snapshot = vi.fn(
+  let resolve: (value: BotWorkspaceCatalog) => void = () => {}
+  const readCatalog = vi.fn(
     () =>
-      new Promise<BotSnapshot>((done) => {
+      new Promise<BotWorkspaceCatalog>((done) => {
         resolve = done
       })
   )
   const stop = vi.fn()
+  const fullSnapshot = vi.fn()
   const client = {
-    snapshot,
+    workspaceCatalog: readCatalog,
+    snapshot: fullSnapshot,
     subscribe: (handler: typeof changed) => {
       changed = handler
       return stop
@@ -29,16 +31,17 @@ it("shares catalog reads and coalesces changes without concurrent requests or pe
   const notify = vi.fn()
   const first = catalog.subscribe(notify),
     second = catalog.subscribe(() => {})
-  expect(snapshot).toHaveBeenCalledTimes(1)
+  expect(readCatalog).toHaveBeenCalledTimes(1)
   for (let i = 0; i < 100; i++) changed({} as BotChangeEvent)
   await vi.advanceTimersByTimeAsync(200)
-  expect(snapshot).toHaveBeenCalledTimes(1)
-  const result = {
-    bots: [{ id: "b", name: "小 A", color: "red", instructions: "not part of UI cache" }]
-  } as BotSnapshot
+  expect(readCatalog).toHaveBeenCalledTimes(1)
+  const result: BotWorkspaceCatalog = {
+    bots: [{ id: "b", name: "小 A", color: "red" }],
+    imConversations: []
+  }
   resolve(result)
   await vi.advanceTimersByTimeAsync(0)
-  expect(snapshot).toHaveBeenCalledTimes(2)
+  expect(readCatalog).toHaveBeenCalledTimes(2)
   resolve(result)
   await vi.advanceTimersByTimeAsync(0)
   expect(notify).toHaveBeenCalledTimes(1)
@@ -51,7 +54,7 @@ it("shares catalog reads and coalesces changes without concurrent requests or pe
       { id: "group-a", botId: "b", title: "产品协作群" },
       { id: "group-b", botId: "b", title: "研发群" }
     ]
-  } as BotSnapshot)
+  })
   await vi.advanceTimersByTimeAsync(0)
   expect(catalog.getSnapshot()[0].imGroups).toEqual([
     { id: "group-a", title: "产品协作群" },
@@ -66,7 +69,7 @@ it("shares catalog reads and coalesces changes without concurrent requests or pe
       { id: "group-b", botId: "b", title: "研发群" },
       { id: "group-a", botId: "b", title: "产品协作群" }
     ]
-  } as BotSnapshot)
+  })
   await vi.advanceTimersByTimeAsync(0)
   expect(catalog.getSnapshot()).toBe(beforeRename) // activity sorting does not redraw labels
   changed({} as BotChangeEvent)
@@ -74,10 +77,27 @@ it("shares catalog reads and coalesces changes without concurrent requests or pe
   resolve({
     ...result,
     imConversations: [{ id: "group-a", botId: "b", title: "产品组新名字" }]
-  } as BotSnapshot)
+  })
   await vi.advanceTimersByTimeAsync(0)
   expect(catalog.getSnapshot()[0].imGroups?.[0].title).toBe("产品组新名字")
   first()
   second()
+  expect(fullSnapshot).not.toHaveBeenCalled()
   expect(stop).toHaveBeenCalledTimes(1)
+})
+
+it("keeps display labels available on hosts with only the original snapshot API", async () => {
+  vi.stubGlobal("window", new EventTarget())
+  const snapshot = vi.fn(async () => ({
+    bots: [{ id: "b", name: "Bot", color: "red", instructions: "private instructions" }]
+  }))
+  const catalog = createBotWorkspaceProfiles({
+    snapshot, subscribe: () => () => {}
+  } as unknown as BotClient)
+  const stop = catalog.subscribe(() => {})
+  await vi.waitFor(() => expect(catalog.getSnapshot()).toEqual([
+    { id: "b", name: "Bot", color: "red", shape: undefined }
+  ]))
+  expect(snapshot).toHaveBeenCalledTimes(1)
+  stop()
 })
