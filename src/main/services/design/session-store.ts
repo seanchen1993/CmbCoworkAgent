@@ -63,7 +63,10 @@ export interface CanvasSessionHeadItem {
 
 /** Separate from model checkpoints: this is the durable, user-visible transcript. */
 export class DesignSessionStore {
-  constructor(private readonly db: NativeSqliteAdapter) {
+  constructor(
+    private readonly db: NativeSqliteAdapter,
+    private readonly pushGrants?: import("./capabilities/push-grant-repository").DesignPushGrantRepository
+  ) {
     db.run(`
       CREATE TABLE IF NOT EXISTS design_sessions (
         id TEXT PRIMARY KEY, seq INTEGER NOT NULL, meta TEXT NOT NULL,
@@ -306,6 +309,7 @@ export class DesignSessionStore {
         commit.receipt.result ? JSON.stringify(commit.receipt.result) : null])
     this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'project', ?, ?)", [id, workspace, commit.revision])
     if (commit.oldWorkspace) {
+      this.pushGrants?.revokeCanvas(id, "canvas-moved")
       this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project' AND workspace_path=?", [id, commit.oldWorkspace])
       this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, ?)", [id, commit.oldWorkspace, commit.revision])
     }
@@ -544,6 +548,7 @@ export class DesignSessionStore {
       }
       this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project'", [id])
       if (canvasWorkspace) this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, 0)", [id, canvasWorkspace])
+      this.pushGrants?.revokeCanvas(id, "canvas-deleted")
       this.db.run("DELETE FROM design_sessions WHERE id = ?", [id])
       this.db.run("INSERT OR IGNORE INTO design_session_tombstones VALUES (?)", [id])
       this.db.run("COMMIT")

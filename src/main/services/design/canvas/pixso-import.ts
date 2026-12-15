@@ -137,13 +137,13 @@ export async function readPixsoBundle(
           if (paths.has(key)) throw new Error("ZIP 包含重复路径")
           paths.add(key)
           declaredBytes += entry.headerSize
-          if (declaredBytes > PIXSO_LIMITS.expanded) throw new Error("ZIP 声明展开体积超过 128 MiB")
+          if (declaredBytes > PIXSO_LIMITS.expanded) throw new Error(`ZIP 声明展开体积超过 ${PIXSO_LIMITS.expanded / (1024 * 1024)} MiB`)
           if (entry.isDirectory || skipPixsoEntry(entry.relativePath, key)) return
           const parts = key.split("/")
           if (parts.length > 2 || !key.endsWith(".json")) return
           if (parts[0] === "images" && parts[1] !== "design.json") return
           if (candidate) throw new Error("ZIP 包含多个候选 JSON，请只保留一个 Pixso 节点树")
-          if (entry.headerSize > PIXSO_LIMITS.json) throw new Error("Pixso JSON 超过 8 MiB")
+          if (entry.headerSize > PIXSO_LIMITS.json) throw new Error(`Pixso JSON 超过 ${PIXSO_LIMITS.json / (1024 * 1024)} MiB`)
           candidate = {
             bytes: await readZipEntryBounded(entry, PIXSO_LIMITS.json, signal),
             imageDirectory: parts.length === 2 ? `${parts[0]}/images/` : "images/"

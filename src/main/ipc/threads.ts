@@ -21,8 +21,10 @@ import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { IpcMain, BrowserWindow, dialog, type IpcMainInvokeEvent } from "electron"
 import {
   designAttachmentThreadIdSchema,
+  designAttachmentInspectSchema,
   designRevokeAttachmentSchema
 } from "../../shared/design-capability"
+import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { DESIGN_ATTACHMENT_IPC } from "../../shared/design-capability-ipc"
 import { validateCodegen } from "../../shared/design-codegen-schema"
 import { constants as fsConstants } from "fs"
@@ -3148,7 +3150,8 @@ async function sideThreadHasNoCheckpoint(threadId: string): Promise<boolean> {
 export function registerThreadHandlers(
   ipcMain: IpcMain,
   designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
-    "listSnapshots" | "revokeSnapshot" | "revokeThread" | "onThreadWorkspaceCommitted"> | undefined
+    "listSnapshots" | "inspectAttachments" | "renewSnapshot" | "revokeSnapshot" | "revokeThread" | "onThreadWorkspaceCommitted"> | undefined,
+  getChatWindow?: () => BrowserWindow | null
 ): ThreadDeletionService {
   const checkpointHydrations = new Map<number, AbortController>()
   const checkpointHydrationOperations = new Map<string, Set<AbortController>>()
@@ -3184,6 +3187,10 @@ export function registerThreadHandlers(
     coordinatorWorkerManager.hasRunningWorkersForThread(threadId))
 
   function requireAttachmentSender(event: IpcMainInvokeEvent) {
+    if (getChatWindow) {
+      assertChatAttachmentWindow(event, getChatWindow)
+      return
+    }
     const window = BrowserWindow.fromWebContents(event.sender)
     if (window?.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) {
       throw new Error("设计附件请求来自无效窗口")
@@ -3197,9 +3204,39 @@ export function registerThreadHandlers(
     const service = designCapabilities?.()
     if (!lease || !service) return []
     const listed = await service.listSnapshots(lease, {})
+    requireAttachmentSender(event)
     if (listed.ok) return listed.data.items
     if (listed.error.code === "ACCESS_DENIED") return []
     throw new Error(listed.error.message)
+  })
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.inspect, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const { threadId, snapshotIds } = validateCodegen(designAttachmentInspectSchema, raw)
+    const lease = captureThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!lease || !service) return (snapshotIds ?? []).map(snapshotId => ({
+      snapshotId, state: "unknown", renewable: false
+    }))
+    const result = await service.inspectAttachments(lease, snapshotIds)
+    requireAttachmentSender(event)
+    if (result.ok) return result.data
+    throw new Error(result.error.message)
+  })
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.renew, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const { threadId, snapshotId } = validateCodegen(designRevokeAttachmentSchema, raw)
+    const lease = requireThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!service) throw new Error("设计附件暂不可用，请重试")
+    return withThreadMutationLeaseLock(lease, async () => {
+      const assertSender = () => requireAttachmentSender(event)
+      assertSender()
+      const result = await service.renewSnapshot(lease, snapshotId, assertSender)
+      if (!result.ok) throw new Error(result.error.message)
+      return result.data
+    })
   })
 
   ipcMain.handle(DESIGN_ATTACHMENT_IPC.revoke, async (event, raw: unknown) => {
@@ -3213,7 +3250,6 @@ export function registerThreadHandlers(
       const result = await service.revokeSnapshot(lease, snapshotId)
       if (!result.ok) throw new Error(result.error.message)
     })
-    if (!event.sender.isDestroyed()) event.sender.send(DESIGN_ATTACHMENT_IPC.changed, threadId)
   })
 
   // Read a bounded page of task summaries. The renderer incrementally builds the
@@ -4276,7 +4312,7 @@ export function registerThreadHandlers(
         // Avoid a worker startup per item in batches of empty/small tasks.
         dbDeleteThread(threadId)
       }
-      designCapabilities?.()?.revokeThread(threadId)
+      designCapabilities?.()?.revokeThread(threadId, true)
       void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)

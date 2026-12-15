@@ -759,6 +759,7 @@ try {
 
   const requestsBeforeUi = responseId
   const existingDialog = await openCanvasCodegen()
+  await existingDialog.getByRole("textbox", { name: "搜索编码会话", exact: true }).fill("other-workspace")
   await existingDialog.getByRole("combobox", { name: "编码会话" }).selectOption(existingThread)
   await existingDialog.getByRole("textbox", { name: "生成要求（可选）" }).fill("验证附加时保留草稿")
   await existingDialog.getByRole("button", { name: "附加并打开会话" }).click()
@@ -835,6 +836,7 @@ try {
 
   const marker = "DESIGN_FIXTURE_" + randomUUID().replaceAll("-", "")
   const newDialog = await openCanvasCodegen()
+  assert.equal(await newDialog.getByRole("combobox", { name: "目标代码目录", exact: true }).inputValue(), workspace)
   await newDialog.getByRole("combobox", { name: "技能（可选）" }).selectOption(demoSkill.path)
   await newDialog.getByRole("textbox", { name: "生成要求（可选）" }).fill(marker)
   await newDialog.getByRole("button", { name: "附加并打开会话" }).click()

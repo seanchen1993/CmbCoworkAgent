@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest"
-import { DESIGN_GRANT_TTL, DesignCapabilityGrantStore, type DesignGrantOwner } from "./grant-store"
+import { DESIGN_GRANT_TTL, DESIGN_PUSH_GRANT_TTL, DesignCapabilityGrantStore, type DesignGrantOwner } from "./grant-store"
 
 const owner: DesignGrantOwner = {
   threadId: "coding-thread",
@@ -37,10 +37,13 @@ it("binds push and pull grants to the thread incarnation and canonical workspace
   }
 })
 
-it("expires grants after thirty minutes and aborts the owning work", () => {
+it.each([
+  ["pull", "/project", DESIGN_GRANT_TTL],
+  ["push", "/design", DESIGN_PUSH_GRANT_TTL]
+] as const)("expires %s grants at their deadline and aborts the owning work", (mode, source, ttl) => {
   const now = vi.spyOn(Date, "now").mockReturnValue(1)
-  const grant = grants.issue(owner, "/design", "session", "push")
-  expect(grant.expiresAt).toBe(1 + DESIGN_GRANT_TTL)
+  const grant = grants.issue(owner, source, "session", mode)
+  expect(grant.expiresAt).toBe(1 + ttl)
   now.mockReturnValue(grant.expiresAt)
   expect(() => grants.get(owner, grant.id)).toThrow(
     expect.objectContaining({ code: "CONTEXT_EXPIRED" })
@@ -68,5 +71,24 @@ it("enforces per-thread and global quotas and restores capacity on revoke", () =
     expect(store.issue(extra, "/design", "session", "push").signal.aborted).toBe(false)
   } finally {
     store.close()
+  }
+})
+
+it("does not expire a grant when a clamped timer fires before its deadline", () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(1)
+  const store = new DesignCapabilityGrantStore()
+  try {
+    const deadline = 2_147_483_648
+    const grant = store.issue(owner, "/design", "session", "push", {
+      id: "long-lived", expiresAt: Date.now() + deadline, version: 1
+    })
+    vi.advanceTimersByTime(deadline - 1)
+    expect(grant.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(grant.signal.reason).toMatchObject({ code: "CONTEXT_EXPIRED" })
+  } finally {
+    store.close()
+    vi.useRealTimers()
   }
 })

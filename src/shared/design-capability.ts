@@ -68,7 +68,8 @@ export const designAttachToThreadSchema = designPushSnapshotSchema.extend({
   attachmentId: id,
   requestId: id,
   threadId: id,
-  requireSameWorkspace: z.literal(true).optional()
+  requireSameWorkspace: z.literal(true).optional(),
+  expectedTargetWorkspace: z.string().min(1).max(32_768).optional()
 })
 export type DesignAttachToThreadRequest = z.infer<typeof designAttachToThreadSchema>
 export type DesignThreadAttachment = SnapshotRef & Pick<DesignAttachToThreadRequest, "threadId">
@@ -76,7 +77,33 @@ export type DesignThreadAttachment = SnapshotRef & Pick<DesignAttachToThreadRequ
 export const designAttachmentThreadIdSchema = id
 export const designRevokeAttachmentSchema = z.strictObject({ threadId: id, snapshotId })
 
+export const referencedDesignSnapshotIdsSchema = z.array(snapshotId).max(32)
+
+export const designAttachmentInspectSchema = z.strictObject({
+  threadId: id,
+  snapshotIds: referencedDesignSnapshotIdsSchema.optional()
+})
+
+export type DesignAttachmentStatus =
+  | { snapshotId: string; state: "active"; ref: SnapshotRef }
+  | { snapshotId: string; state: "expired" | "workspace-revoked" | "canvas-moved" |
+      "canvas-deleted" | "snapshot-unavailable" | "revoked" | "unknown"; renewable: boolean }
+
+export function designAttachmentGuidance(state: Exclude<DesignAttachmentStatus["state"], "active">): string {
+  switch (state) {
+    case "expired": return "设计快照已过期，请续期后重试或移除引用。"
+    case "workspace-revoked": return "切换工作区已撤销设计快照，请重新授权或移除引用。"
+    case "canvas-moved": return "源画布已移动，请从画布重新附加快照或移除引用。"
+    case "canvas-deleted": return "源画布已删除，请移除设计快照引用。"
+    case "snapshot-unavailable": return "原设计快照无法读取，请从画布重新附加快照或移除引用。"
+    case "revoked": return "设计快照已撤销，请重新附加或移除引用。"
+    case "unknown": return "此快照在当前编码会话不可用，请从画布附加到本会话或移除引用。"
+  }
+}
+
 export interface DesignAttachmentThreadApi {
+  inspectDesignAttachments(threadId: string, snapshotIds?: string[]): Promise<DesignAttachmentStatus[]>
+  renewDesignAttachment(threadId: string, snapshotId: string): Promise<SnapshotRef>
   listDesignAttachments(threadId: string): Promise<SnapshotRef[]>
   revokeDesignAttachment(threadId: string, snapshotId: string): Promise<void>
   onDesignAttachmentsChanged(callback: (threadId: string) => void): () => void

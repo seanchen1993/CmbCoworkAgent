@@ -1229,7 +1229,7 @@ if (browserNativeMessagingHostLaunch) {
     let designCapabilities: DesignCapabilityService | undefined
     registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
     registerWorkflowHandlers(ipcMain)
-    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities)
+    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, getChatWindow)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
     // A locally built desktop can load the bundled file without a dev server.
@@ -1273,7 +1273,7 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain)
-    const design = registerDesignHandlers((window) => window === mainWindow)
+    const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
     designCapabilities = design.capabilities
     shutdownDesignCanvas = design.shutdownCanvas
     registerRequirementHandlers(ipcMain, getChatWindow)

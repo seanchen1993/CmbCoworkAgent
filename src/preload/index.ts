@@ -199,6 +199,8 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
+  AttachmentPickerKind,
+  SelectedDocumentGrantParseRequest,
   AttachmentGrantParseRequest,
   ParsedInlineImage,
   SelectedImageGrantParseRequest,
@@ -681,7 +683,8 @@ const api = {
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
-      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      referencedDesignSnapshotIds?: string[]
     ): (() => void) => {
       const ambientChannel = command
         ? `agent:stream:${threadId}`
@@ -715,7 +718,8 @@ const api = {
           agentMode,
           coordinatorInternalNotification,
           userMessageId,
-          chatImages
+          chatImages,
+          ...(referencedDesignSnapshotIds?.length ? { referencedDesignSnapshotIds } : {})
         })
       }
 
@@ -1092,6 +1096,10 @@ const api = {
   },
   threads: {
     ...({
+      inspectDesignAttachments: (threadId, snapshotIds) =>
+        ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.inspect, { threadId, snapshotIds }),
+      renewDesignAttachment: (threadId, snapshotId) =>
+        ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.renew, { threadId, snapshotId }),
       listDesignAttachments: threadId => ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.list, threadId),
       revokeDesignAttachment: (threadId, snapshotId) =>
         ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.revoke, { threadId, snapshotId }),
@@ -1705,8 +1713,8 @@ const api = {
     get: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:get", threadId)
     },
-    set: (threadId: string | undefined, path: string | null): Promise<string | null> => {
-      return ipcRenderer.invoke("workspace:set", { threadId, path })
+    set: (threadId: string | undefined, path: string | null, designAttachmentPolicy?: "revoke"): Promise<string | null> => {
+      return ipcRenderer.invoke("workspace:set", { threadId, path, designAttachmentPolicy })
     },
     select: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:select", threadId)
@@ -2198,6 +2206,7 @@ const api = {
       branch: string
     ): Promise<{
       success: boolean
+      canceled?: true
       path?: string
       branch?: string
       baseBranch?: string
@@ -2210,6 +2219,7 @@ const api = {
         branch
       }) as Promise<{
         success: boolean
+      canceled?: true
         path?: string
         branch?: string
         baseBranch?: string
@@ -2377,6 +2387,11 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseSelected", request)
     },
+    parseSelectedDocument: (request: SelectedDocumentGrantParseRequest): Promise<{
+      success: boolean
+      attachment?: ParsedAttachment
+      error?: string
+    }> => ipcRenderer.invoke("file:parseSelectedDocument", request),
     parseSelectedImage: (
       request: SelectedImageGrantParseRequest
     ): Promise<{
@@ -2395,8 +2410,8 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseBytes", request)
     },
-    select: (): Promise<AttachmentFileSelectionResult> => {
-      return ipcRenderer.invoke("file:select")
+    select: (kind?: AttachmentPickerKind): Promise<AttachmentFileSelectionResult> => {
+      return ipcRenderer.invoke("file:select", kind)
     },
     selectDirectory: (options?: {
       title?: string

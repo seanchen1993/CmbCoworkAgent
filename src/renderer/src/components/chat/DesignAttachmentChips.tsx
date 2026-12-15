@@ -7,7 +7,7 @@ import {
   type DesignComposerHandoffs
 } from "@/lib/design-attachment-handoff"
 import { cn } from "@/lib/utils"
-import type { SnapshotRef } from "../../../../shared/design-capability"
+import { designAttachmentGuidance, type DesignAttachmentStatus, type SnapshotRef } from "../../../../shared/design-capability"
 
 export function DesignAttachmentChips({
   threadId,
@@ -20,6 +20,7 @@ export function DesignAttachmentChips({
   canApplyHandoff,
   onApplyHandoff,
   onClearHandoff,
+  onConfirmAttachment,
   className
 }: {
   threadId: string
@@ -36,9 +37,12 @@ export function DesignAttachmentChips({
     isAvailable: () => boolean
   ) => Promise<void>
   onClearHandoff: (snapshotId: string) => void
+  onConfirmAttachment: (ref: SnapshotRef) => void
   className?: string
 }) {
   const [attachments, setAttachments] = useState<SnapshotRef[]>([])
+  const [inactive, setInactive] = useState<Exclude<DesignAttachmentStatus, { state: "active" }>[]>([])
+  const [renewing, setRenewing] = useState<string>()
   const confirmed = useRef<SnapshotRef[]>([])
   const listRequest = useRef<AbortController | null>(null)
   const attempted = useRef(new Set<string>())
@@ -54,7 +58,9 @@ export function DesignAttachmentChips({
   useEffect(() => {
     if (!api.listDesignAttachments) return
     const unsubscribe = api.onDesignAttachmentsChanged?.((changedThreadId) => {
-      if (changedThreadId === threadId) reload()
+      if (changedThreadId !== threadId) return
+      confirmed.current = []
+      reload()
     })
     window.addEventListener("focus", reload)
     return () => {
@@ -73,9 +79,7 @@ export function DesignAttachmentChips({
         if (request.signal.aborted) return
         confirmed.current = refs
         setAttachments(refs)
-        for (const snapshotId of Object.keys(handoffs ?? {})) {
-          if (!refs.some((ref) => ref.snapshotId === snapshotId)) onClearHandoff(snapshotId)
-        }
+        for (const ref of refs) onConfirmAttachment(ref)
       },
       () => {
         if (request.signal.aborted) return
@@ -83,9 +87,14 @@ export function DesignAttachmentChips({
         setAttachments([])
       }
     )
-    // Keep the last confirmed refs usable while a newer list request is pending.
+    if (api.inspectDesignAttachments) {
+      void api.inspectDesignAttachments(threadId).then(items => {
+        if (!request.signal.aborted) setInactive(items.filter(item => item.state !== "active"))
+      }).catch(() => undefined)
+    }
+    // Keep the last confirmed refs usable while a focus refresh is pending.
     return () => request.abort()
-  }, [api, handoffs, onClearHandoff, refresh, revoking, running, threadId])
+  }, [api, onConfirmAttachment, refresh, revoking, running, threadId])
 
   const isAttachmentAvailable = useCallback(
     (snapshotId: string) =>
@@ -104,14 +113,12 @@ export function DesignAttachmentChips({
         const isCurrent = (ref: SnapshotRef) => Date.parse(ref.expiresAt) > now
         confirmed.current = confirmed.current.filter(isCurrent)
         setAttachments((refs) => refs.filter(isCurrent))
-        for (const ref of attachments) {
-          if (!isCurrent(ref)) onClearHandoff(ref.snapshotId)
-        }
+        reload()
       },
       Math.max(0, nextExpiry - Date.now())
     )
     return () => window.clearTimeout(timer)
-  }, [attachments, onClearHandoff])
+  }, [attachments, reload])
 
   useEffect(() => {
     if (!prefillReady || !handoffs) return
@@ -140,16 +147,31 @@ export function DesignAttachmentChips({
     }
   }
 
+  async function renew(snapshotId: string) {
+    if (renewing) return
+    setRenewing(snapshotId)
+    try {
+      const ref = await api.renewDesignAttachment(threadId, snapshotId)
+      onConfirmAttachment(ref)
+      toast.success("已恢复此会话的设计快照")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "无法恢复快照，请从画布重新附加")
+    } finally {
+      setRenewing(undefined)
+      reload()
+    }
+  }
+
   async function copyPrompt(prompt: string) {
     try {
       await navigator.clipboard.writeText(prompt)
-      toast.success("已复制设计提示", { duration: 1800 })
+      toast.success("已复制设计提示，仅可在当前编码会话使用", { duration: 1800 })
     } catch {
       toast.error("无法复制设计提示，请重试")
     }
   }
 
-  if (!attachments.length) return null
+  if (!attachments.length && !inactive.length) return null
   const actionClass =
     "shrink-0 rounded px-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
   return (
@@ -174,7 +196,7 @@ export function DesignAttachmentChips({
             className="inline-flex max-w-full items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs"
           >
             <Layers className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate" title={ref.snapshotId}>
+            <span className="truncate" title={`${ref.snapshotId} · 仅可在当前编码会话使用`}>
               设计快照 · 修订 {ref.source.revision} · {ref.snapshotId.slice(0, 8)}
             </span>
             <button
@@ -199,7 +221,8 @@ export function DesignAttachmentChips({
               <button
                 type="button"
                 className={actionClass}
-                onClick={() => void copyPrompt(handoff.prompt)}
+                title="仅可在当前编码会话使用"
+                onClick={() => { if (isAvailable()) void copyPrompt(handoff.prompt) }}
               >
                 复制提示
               </button>
@@ -215,6 +238,17 @@ export function DesignAttachmentChips({
           </li>
         )
       })}
+      {inactive.filter(item => !attachments.some(ref => ref.snapshotId === item.snapshotId)).map(item => (
+        <li key={item.snapshotId} className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs">
+          <span title={item.snapshotId}>{designAttachmentGuidance(item.state)}</span>
+          {item.renewable && (
+            <button type="button" className={actionClass} disabled={running || renewing !== undefined}
+              onClick={() => void renew(item.snapshotId)}>
+              {item.state === "workspace-revoked" ? "重新授权设计快照" : "续期设计快照"}
+            </button>
+          )}
+        </li>
+      ))}
     </ul>
   )
 }

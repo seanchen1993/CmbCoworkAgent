@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { realpath, stat } from "node:fs/promises"
-import { isAbsolute } from "node:path"
+import { validateWorkspaceDirectory } from "../../workspace-validation"
+import { normalizeGitWorkspacePathKey } from "../../../../shared/workspace-path"
 import { CodegenError } from "../../../../shared/design-codegen"
 import {
   matchesThreadIncarnationSnapshot,
@@ -8,6 +8,8 @@ import {
 } from "../../../../shared/thread-incarnation"
 
 export const DESIGN_GRANT_TTL = 30 * 60 * 1000
+export const DESIGN_PUSH_GRANT_TTL = 7 * 24 * 60 * 60 * 1000
+const MAX_TIMER_DELAY = 2_147_483_647
 const THREAD_GRANT_LIMIT = 4
 const GLOBAL_GRANT_LIMIT = 32
 const EXPIRED_RECORD_LIMIT = 128
@@ -28,14 +30,14 @@ export interface DesignCapabilityGrant {
   readonly sourceWorkspace: string
   readonly sessionId: string
   readonly expiresAt: number
+  readonly version: number
   readonly signal: AbortSignal
 }
 
 export async function canonicalDesignWorkspace(value: unknown): Promise<string | null> {
-  if (typeof value !== "string" || !isAbsolute(value)) return null
   try {
-    const resolved = await realpath(value)
-    return (await stat(resolved)).isDirectory() ? resolved : null
+    const directory = await validateWorkspaceDirectory(value)
+    return normalizeGitWorkspacePathKey(directory) || directory
   } catch {
     return null
   }
@@ -54,6 +56,8 @@ export function designAccessDenied() {
 }
 
 export class DesignCapabilityGrantStore {
+  constructor(private readonly onExpiry?: (grant: DesignCapabilityGrant) => void) {}
+
   private readonly active = new Map<
     string,
     {
@@ -69,7 +73,12 @@ export class DesignCapabilityGrantStore {
     owner: DesignGrantOwner,
     sourceWorkspace: string,
     sessionId: string,
-    mode: DesignCapabilityGrant["mode"]
+    mode: DesignCapabilityGrant["mode"],
+    identity: { id: string; expiresAt: number; version: number } = {
+      id: randomUUID(),
+      expiresAt: Date.now() + (mode === "push" ? DESIGN_PUSH_GRANT_TTL : DESIGN_GRANT_TTL),
+      version: 1
+    }
   ) {
     if (this.closed || (mode === "pull" && owner.workspacePath !== sourceWorkspace)) {
       throw designAccessDenied()
@@ -83,17 +92,24 @@ export class DesignCapabilityGrantStore {
     }
     const controller = new AbortController()
     const grant: DesignCapabilityGrant = {
-      id: randomUUID(),
+      ...identity,
       mode,
       owner: { ...owner, incarnation: { ...owner.incarnation } },
       sourceWorkspace,
       sessionId,
-      expiresAt: Date.now() + DESIGN_GRANT_TTL,
       signal: controller.signal
     }
-    const timer = setTimeout(() => this.expire(grant), DESIGN_GRANT_TTL)
-    timer.unref()
-    this.active.set(grant.id, { grant, controller, timer })
+    const schedule = () => {
+      const timer = setTimeout(() => {
+        if (this.active.get(grant.id)?.grant !== grant) return
+        if (Date.now() < grant.expiresAt) schedule()
+        else this.expire(grant)
+      }, Math.max(0, Math.min(MAX_TIMER_DELAY, grant.expiresAt - Date.now())))
+      timer.unref()
+      this.active.set(grant.id, { grant, controller, timer })
+    }
+    this.expired.delete(grant.id)
+    schedule()
     return grant
   }
 
@@ -128,8 +144,15 @@ export class DesignCapabilityGrantStore {
     }
   }
 
-  hasThread(threadId: string) {
-    return [...this.active.values()].some(({ grant }) => grant.owner.threadId === threadId)
+  forSession(sessionId: string) {
+    return [...this.active.values()].flatMap(({ grant }) => grant.sessionId === sessionId ? [grant] : [])
+  }
+
+  forThread(threadId: string) {
+    return [...this.active.values()].flatMap(({ grant }) => {
+      this.expire(grant)
+      return grant.owner.threadId === threadId && !grant.signal.aborted ? [grant] : []
+    })
   }
 
   workspaceChanged(threadId: string, canonicalWorkspace: string | null) {
@@ -159,6 +182,7 @@ export class DesignCapabilityGrantStore {
       this.expired.delete(this.expired.keys().next().value!)
     }
     this.remove(grant.id, new CodegenError("CONTEXT_EXPIRED", "Design snapshot expired"))
+    this.onExpiry?.(grant)
   }
 
   private remove(id: string, reason: CodegenError) {

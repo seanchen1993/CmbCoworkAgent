@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -6,6 +7,8 @@ import { Worker, type WorkerOptions } from "node:worker_threads"
 import { transformSync } from "esbuild"
 import sharp from "sharp"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
+import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
 import type { AttachmentFileSelectionResult } from "../../shared/file-attachment"
 
 type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>
@@ -18,6 +21,15 @@ vi.mock("../chat-image-worker?nodeWorker", () => ({
     return new Worker(`(function(require) {${code}})(${load})`, { ...options, eval: true })
   }
 }))
+
+vi.mock("../file-attachment-parser/client", async () => {
+  const { parseFileBytes } = await import("../file-parser")
+  return { getFileAttachmentParserClient: () => ({
+    parse: (source: { fileName: string; bytes: ArrayBuffer }, maxLength: number, _key: string, images: boolean) =>
+      parseFileBytes(source.fileName, source.bytes, maxLength, images),
+    cancelLatest: () => undefined
+  }) }
+})
 
 const mocks = vi.hoisted(() => {
   const settingsMap = new Map<string, unknown>()
@@ -65,6 +77,7 @@ const mocks = vi.hoisted(() => {
     showOpenDialog,
     startWatching,
     isWorkspacePinnedForThread,
+    designService: vi.fn<() => Pick<DesignCapabilityService, "workspaceTransition" | "commitWorkspaceTransition"> | undefined>(),
     onDirectoryGrantCommitCheck,
     mutateLatestThreadMetadata,
     defaultMutateLatestThreadMetadata,
@@ -225,7 +238,9 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
         handle: (channel: string, handler: Handler) => mocks.handlers.set(channel, handler),
         on: () => undefined
       } as never,
-      () => mocks.mainWindow as never
+      () => mocks.mainWindow as never,
+      undefined,
+      mocks.designService
     )
   })
 
@@ -243,6 +258,7 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     mocks.settingsMap.clear()
     mocks.threads.clear()
     mocks.showOpenDialog.mockReset()
+    mocks.designService.mockReset()
     mocks.startWatching.mockReset()
     mocks.startWatching.mockImplementation(async () => "started" as const)
     mocks.isWorkspacePinnedForThread.mockReset()
@@ -255,6 +271,148 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
   })
 
   const makeValidEvent = () => ({ sender: mocks.sender, senderFrame: mocks.mainFrame })
+
+  it("filters native attachments and parses a visual document without a thread", async () => {
+    const html = join(realpathSync(tempHome), "visual.HTML")
+    const image = join(realpathSync(tempHome), "standalone.png")
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer()
+    writeFileSync(html, `<p>需求正文</p><img src="data:image/png;base64,${png.toString("base64")}">`)
+    writeFileSync(image, png)
+    const select = mocks.handlers.get("file:select")!
+    const parse = mocks.handlers.get("file:parseSelectedDocument")!
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [html] })
+    const { files: [picked] } = await select(makeValidEvent(), "document") as AttachmentFileSelectionResult
+    const documentFilter = mocks.showOpenDialog.mock.lastCall?.[1].filters[0].extensions
+    expect(documentFilter).toContain("docx")
+    expect(documentFilter).not.toContain("png")
+    const result = await parse(makeValidEvent(), picked) as { success: boolean; attachment: Record<string, unknown> }
+    expect(result).toMatchObject({ success: true, attachment: {
+      embeddedImageCount: 1, content: expect.stringContaining("需求正文")
+    } })
+    expect(result.attachment).not.toHaveProperty("documentImages")
+    expect(result.attachment).not.toHaveProperty("embeddedImages")
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [image] })
+    const { files: [pickedImage] } = await select(makeValidEvent(), "image") as AttachmentFileSelectionResult
+    expect(mocks.showOpenDialog.mock.lastCall?.[1].filters[0].extensions).toEqual(["png", "jpg", "jpeg", "webp"])
+    await expect(parse(makeValidEvent(), pickedImage)).resolves.toMatchObject({
+      success: false, error: expect.stringContaining("参考截图")
+    })
+  })
+
+  it("chooses a coding directory without changing workspace settings", async () => {
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [tempHome] })
+    await expect(mocks.handlers.get("file:selectDirectory")!(makeValidEvent(), { title: "选择目标代码目录" }))
+      .resolves.toEqual({ canceled: false, filePaths: [realpathSync(tempHome)] })
+    expect(mocks.settingsMap.has("workspacePath")).toBe(false)
+    expect(mocks.onDirectoryGrantCommitCheck).not.toHaveBeenCalled()
+    expect(mocks.startWatching).not.toHaveBeenCalled()
+  })
+
+  it("cancels an active-grant switch when the mock has no modal and supports explicit revoke-only", async () => {
+    const source = realpathSync(tempHome)
+    const target = join(source, "consent-target")
+    mkdirSync(target, { recursive: true })
+    const threadId = "with-design"
+    mocks.threads.set(threadId, { thread_id: threadId, created_at: 1, metadata: JSON.stringify({ workspacePath: source }) })
+    const commitWorkspaceTransition = vi.fn((_plan, _preserve, commit: () => void) => commit())
+    mocks.designService.mockReturnValue({
+      workspaceTransition: (caller, from, to) => ({ ...caller, from, to, grants: [{ id: "grant", version: 1, mode: "push" }] }),
+      commitWorkspaceTransition
+    })
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [target] })
+    await expect(mocks.handlers.get("workspace:select")!(makeValidEvent(), threadId)).resolves.toBeNull()
+    expect(mocks.onDirectoryGrantCommitCheck).not.toHaveBeenCalled()
+    expect(mocks.startWatching).not.toHaveBeenCalled()
+    await expect(mocks.handlers.get("workspace:set")!(makeValidEvent(), {
+      threadId, path: target, designAttachmentPolicy: "revoke"
+    })).resolves.toBe(target)
+    expect(commitWorkspaceTransition).toHaveBeenCalledWith(expect.anything(), false, expect.any(Function))
+  })
+
+  it("cancels a worktree before Git creates a checkout or branch", async () => {
+    const root = realpathSync(tempHome)
+    const gitRoot = join(root, "design-worktree-source")
+    mkdirSync(gitRoot, { recursive: true })
+    execFileSync("git", ["init", "--quiet", gitRoot])
+    const threadId = "worktree-with-design"
+    mocks.threads.set(threadId, { thread_id: threadId, created_at: 1, metadata: JSON.stringify({ workspacePath: gitRoot }) })
+    const commitWorkspaceTransition = vi.fn()
+    mocks.designService.mockReturnValue({
+      workspaceTransition: (caller, from, to) => ({ ...caller, from, to, grants: [{ id: "grant", version: 1, mode: "push" }] }),
+      commitWorkspaceTransition
+    })
+    const { dialog } = await import("electron")
+    const showMessageBox = vi.fn().mockResolvedValue({ response: 2 })
+    Object.defineProperty(dialog, "showMessageBox", { value: showMessageBox, configurable: true })
+    try {
+      await expect(mocks.handlers.get("workspace:createWorktree")!(makeValidEvent(), {
+        threadId, gitRoot, branch: "cancelled-design"
+      })).resolves.toEqual({ success: false, canceled: true })
+      expect(showMessageBox).toHaveBeenCalledOnce()
+      expect(existsSync(join(root, "design-worktree-source-wt-cancelled-design"))).toBe(false)
+      expect(execFileSync("git", ["-C", gitRoot, "branch", "--list", "cancelled-design"], { encoding: "utf8" })).toBe("")
+      expect(commitWorkspaceTransition).not.toHaveBeenCalled()
+    } finally {
+      Reflect.deleteProperty(dialog, "showMessageBox")
+    }
+  })
+
+  it.each(["none", "revoke", "preserve"] as const)(
+    "handles a worktree path collision with the %s design attachment decision",
+    async decision => {
+      const root = realpathSync(tempHome)
+      const repoName = `worktree-collision-${decision}`
+      const gitRoot = join(root, repoName)
+      const branch = "collision"
+      const occupiedPath = join(root, `${repoName}-wt-${branch}`)
+      const checkout = occupiedPath + "-2"
+      mkdirSync(gitRoot, { recursive: true })
+      mkdirSync(occupiedPath, { recursive: true })
+      execFileSync("git", ["init", "--quiet", gitRoot])
+      execFileSync("git", ["-C", gitRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "initial"])
+      const threadId = `worktree-${decision}`
+      mocks.threads.set(threadId, { thread_id: threadId, created_at: 1, metadata: JSON.stringify({ workspacePath: gitRoot }) })
+      const commitWorkspaceTransition = vi.fn((_plan, _preserve, commit: () => void) => commit())
+      mocks.designService.mockReturnValue({
+        workspaceTransition: (caller, from, to) => ({
+          ...caller, from, to, grants: decision === "none" ? [] : [{ id: "grant", version: 1, mode: "push" }]
+        }),
+        commitWorkspaceTransition
+      })
+      const { dialog } = await import("electron")
+      const showMessageBox = vi.fn().mockResolvedValue({ response: decision === "preserve" ? 0 : 1 })
+      Object.defineProperty(dialog, "showMessageBox", { value: showMessageBox, configurable: true })
+      try {
+        const result = await mocks.handlers.get("workspace:createWorktree")!(makeValidEvent(), {
+          threadId, gitRoot, branch
+        })
+        if (decision === "preserve") {
+          expect(result).toMatchObject({ success: false, error: "工作区已变更，请重新选择" })
+          expect(showMessageBox).toHaveBeenCalledOnce()
+          expect(existsSync(checkout)).toBe(false)
+          expect(mocks.mutateLatestThreadMetadata).not.toHaveBeenCalled()
+          expect(execFileSync("git", ["-C", gitRoot, "branch", "--list", branch], { encoding: "utf8" })).toBe("")
+          return
+        }
+        expect(result).toMatchObject({ success: true, path: checkout, branch })
+        expect(existsSync(join(checkout, ".git"))).toBe(true)
+        expect(JSON.parse(mocks.threads.get(threadId)!.metadata).workspacePath).toBe(checkout)
+        expect(existsSync(occupiedPath)).toBe(true)
+        if (decision === "none") {
+          expect(showMessageBox).not.toHaveBeenCalled()
+          expect(commitWorkspaceTransition).not.toHaveBeenCalled()
+        } else {
+          expect(showMessageBox).toHaveBeenCalledOnce()
+          expect(commitWorkspaceTransition).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ to: normalizeGitWorkspacePathKey(checkout) }), false, expect.any(Function)
+          )
+        }
+      } finally {
+        Reflect.deleteProperty(dialog, "showMessageBox")
+      }
+    }
+  )
 
   it("normalizes picker-selected PNG and JPEG to inline WebP without a chat thread", async () => {
     const fixtureRoot = realpathSync(tempHome)

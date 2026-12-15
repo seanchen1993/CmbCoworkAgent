@@ -1,18 +1,21 @@
-import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { CanvasCodegenOutput } from "../../../../shared/design-canvas-codegen-ipc"
 import type { Result } from "../../../../shared/design-capability"
+import { threadIncarnationKey } from "../../../../shared/thread-incarnation"
 import { NativeSqliteAdapter } from "../../../db/native-sqlite-adapter"
 import type { runCodegenExporter } from "../canvas/codegen-exporter-host"
 import { CanvasDocumentService } from "../canvas/document-service"
 import { canvasHash } from "../canvas/document-store"
 import { DesignRunManager } from "../run-manager"
 import { DesignSessionStore } from "../session-store"
-import { DESIGN_GRANT_TTL, type DesignCapabilityCaller } from "./grant-store"
+import { DESIGN_GRANT_TTL, DESIGN_PUSH_GRANT_TTL, DesignCapabilityGrantStore, type DesignCapabilityCaller } from "./grant-store"
 import { DesignCapabilityService } from "./service"
+import { DESIGN_PUSH_GRANTS_SCHEMA, DesignPushGrantRepository } from "./push-grant-repository"
 import { DesignSnapshotReader } from "./snapshot-reader"
 
 vi.mock("../canvas/codegen-exporter-host", () => ({ runCodegenExporter: vi.fn() }))
@@ -103,12 +106,14 @@ const data = <T>(result: Result<T>): T => {
   return result.data
 }
 
-function createService(useExporter = exporter) {
+function createService(useExporter = exporter, pushGrants?: DesignPushGrantRepository, onAttachmentsChanged?: (id: string) => void) {
   return new DesignCapabilityService({
     root: join(root, "capabilities"),
     documents,
     sessions,
     exporter: useExporter,
+    pushGrants,
+    onAttachmentsChanged,
     readThread: (threadId) => threads.get(threadId) ?? null
   })
 }
@@ -339,6 +344,173 @@ it("keeps disk pins across restart while requiring a fresh grant; expired grants
   const fresh = data(await pull())
   expect(fresh.snapshotId).not.toBe(snapshotId)
   expect(pin).not.toHaveBeenCalled()
+})
+
+function setupPushRepository(database = db) {
+  database.run(DESIGN_PUSH_GRANTS_SCHEMA)
+  return new DesignPushGrantRepository(database)
+}
+
+function push(sessionId: string) {
+  const scope = { kind: "selected-artboards" as const, nodeIds: ["frame"] }
+  return service.grantPush(caller, { sessionId, pageId: "page", expectedRevision: 1, scope },
+    (directory, signal) => documents.pinCodegenSnapshot(sessionId, {
+      workspace: documents.current(sessionId).workspace, pageId: "page", revision: 1
+    }, scope, directory, signal))
+}
+
+it.each(["same", "cross"])("restores a %s-workspace push even when the startup manifest has expired", async kind => {
+  await service.close()
+  const repository = setupPushRepository()
+  service = createService(exporter, repository)
+  const ref = data(await push(kind === "same" ? id : outsideId))
+  const rootPins = join(root, "capabilities", "pins")
+  const [key] = await readdir(rootPins)
+  const manifestPath = join(rootPins, key, "manifest.json")
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"))
+  expect(manifest.expiresAt).toBeGreaterThanOrEqual(Date.parse(ref.expiresAt))
+  await service.close()
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, expiresAt: 1 }))
+  const capture = vi.spyOn(documents, "pinCodegenSnapshot")
+  service = createService(exporter, repository)
+  expect(data(await service.listSnapshots(caller, {})).items).toEqual([ref])
+  expect(await readdir(rootPins)).toEqual([key])
+  expect(capture).not.toHaveBeenCalled()
+  expect(await service.getContext(caller, { snapshotId: ref.snapshotId, section: "summary" }))
+    .toMatchObject({ ok: true })
+  expect(data(await service.inspectAttachments(other, [ref.snapshotId])))
+    .toEqual([{ snapshotId: ref.snapshotId, state: "unknown", renewable: false }])
+})
+
+it("restores a push after closing and reopening its SQLite database", async () => {
+  await service.close()
+  const file = join(root, "push-grants.sqlite")
+  let database = new NativeSqliteAdapter(new DatabaseSync(file))
+  try {
+    service = createService(exporter, setupPushRepository(database))
+    const ref = data(await push(outsideId))
+    await service.close()
+    database.close()
+    database = new NativeSqliteAdapter(new DatabaseSync(file))
+    service = createService(exporter, new DesignPushGrantRepository(database))
+    expect(data(await service.listSnapshots(caller, {})).items).toEqual([ref])
+  } finally {
+    await service.close()
+    database.close()
+  }
+})
+
+it.each([
+  { scope: "thread", stored: 6, expected: 5 },
+  { scope: "global", stored: 33, expected: 32 }
+])("starts when durable pushes exceed the $scope quota", async ({ scope, stored, expected }) => {
+  await service.close()
+  const repository = setupPushRepository()
+  service = createService(exporter, repository)
+  await push(id)
+  await service.close()
+  const [seed] = repository.forOwner(caller.threadId, caller.incarnation)
+  for (let index = 1; index < stored; index++) {
+    const owner = scope === "global"
+      ? { threadId: `thread-${index}`, incarnation: { token: `owner-${index}`, legacyCreatedAt: index } }
+      : index === stored - 1 ? other : caller
+    threads.set(owner.threadId, { incarnation: owner.incarnation, workspacePath: workspace })
+    repository.insert({ ...seed, id: randomUUID(), threadId: owner.threadId,
+      incarnationKey: threadIncarnationKey(owner.incarnation) })
+  }
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+  service = createService(exporter, repository)
+  const restored = [...threads].map(([threadId, { incarnation }]) =>
+    service.workspaceTransition({ threadId, incarnation }, workspace, outside).grants.length
+  )
+  expect(restored.reduce((total, count) => total + count, 0)).toBe(expected)
+  expect(Math.max(...restored)).toBeLessThanOrEqual(4)
+  if (scope === "thread") expect(restored[1]).toBe(1)
+  expect(repository.active()).toHaveLength(stored)
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("quota is full"))
+})
+
+it("revokes a stale workspace grant before restoring the same snapshot at the thread quota", async () => {
+  await service.close()
+  const repository = setupPushRepository()
+  const issue = vi.spyOn(DesignCapabilityGrantStore.prototype, "issue")
+  service = createService(exporter, repository)
+  const ref = data(await push(id))
+  const stale = issue.mock.results[0].value
+  for (let index = 0; index < 3; index++) data(await push(id))
+  expect(stale.signal.aborted).toBe(false)
+  threads.set(caller.threadId, { incarnation: caller.incarnation, workspacePath: outside })
+  const renewed = data(await service.renewSnapshot(caller, ref.snapshotId))
+  expect(renewed.snapshotId).toBe(ref.snapshotId)
+  expect(stale.signal.reason).toMatchObject({ code: "ACCESS_DENIED" })
+  expect(service.workspaceTransition(caller, outside, workspace).grants).toHaveLength(4)
+  expect(data(await service.listSnapshots(caller, {})).items).toEqual([renewed])
+})
+
+it("re-pins a missing committed snapshot and restores an expired push only for its owner", async () => {
+  await service.close()
+  const repository = setupPushRepository()
+  service = createService(exporter, repository)
+  const ref = data(await push(outsideId))
+  await service.close()
+  await rm(join(root, "capabilities", "pins"), { force: true, recursive: true })
+  const now = vi.spyOn(Date, "now")
+  now.mockReturnValue(Date.now() + DESIGN_PUSH_GRANT_TTL + 1)
+  service = createService(exporter, repository)
+  const request = { snapshotId: ref.snapshotId, section: "summary" }
+  expect(await service.getContext(caller, request)).toMatchObject({ ok: false, error: { code: "CONTEXT_EXPIRED" } })
+  expect(await service.renewSnapshot(other, ref.snapshotId)).toMatchObject({ ok: false, error: { code: "ACCESS_DENIED" } })
+  const renewed = data(await service.renewSnapshot(caller, ref.snapshotId))
+  expect(renewed.snapshotId).toBe(ref.snapshotId)
+  expect(renewed.source).toEqual(ref.source)
+  expect(Date.parse(renewed.expiresAt)).toBeGreaterThan(Date.parse(ref.expiresAt))
+  expect((await service.getContext(caller, request)).ok).toBe(true)
+})
+
+it("refuses to recover a missing pin from a different committed revision", async () => {
+  await service.close()
+  const repository = setupPushRepository()
+  service = createService(exporter, repository)
+  const ref = data(await push(outsideId))
+  await service.close()
+  await rm(join(root, "capabilities", "pins"), { force: true, recursive: true })
+  await documents.commitCandidate(outsideId, "edit-after-push", 1, JSON.stringify({
+    version: 1,
+    revision: 2,
+    pageId: "page",
+    graph: { nodes: { $canvasType: "map", entries: nodes.map(node => [node.id, node]) } }
+  }))
+  service = createService(exporter, repository)
+  expect(data(await service.listSnapshots(caller, {})).items).toEqual([])
+  expect(data(await service.inspectAttachments(caller, [ref.snapshotId]))).toEqual([
+    { snapshotId: ref.snapshotId, state: "snapshot-unavailable", renewable: false }
+  ])
+})
+
+it("rebinds opted-in pushes, revokes pulls, and reports subsequent owner-only revocations", async () => {
+  await service.close()
+  const repository = setupPushRepository()
+  const changed = vi.fn()
+  service = createService(exporter, repository, changed)
+  const pushed = data(await push(outsideId))
+  const pulled = data(await pull())
+  const plan = service.workspaceTransition(caller, workspace, outside)
+  const changeWorkspace = (next: string) => () => threads.set(caller.threadId, {
+    incarnation: caller.incarnation, workspacePath: next
+  })
+  service.commitWorkspaceTransition(plan, true, changeWorkspace(outside))
+  expect(data(await service.listSnapshots(caller, {})).items).toEqual([pushed])
+  expect(await service.getContext(caller, { snapshotId: pulled.snapshotId, section: "summary" }))
+    .toMatchObject({ ok: false, error: { code: "ACCESS_DENIED" } })
+  expect(() => service.commitWorkspaceTransition(plan, true, changeWorkspace(outside))).toThrow("设计附件已变更")
+  service.commitWorkspaceTransition(service.workspaceTransition(caller, outside, workspace), false, changeWorkspace(workspace))
+  expect(data(await service.inspectAttachments(caller, [pushed.snapshotId])))
+    .toEqual([{ snapshotId: pushed.snapshotId, state: "workspace-revoked", renewable: true }])
+  service.revokeSession(outsideId, "canvas-moved")
+  expect(data(await service.inspectAttachments(caller, [pushed.snapshotId])))
+    .toEqual([{ snapshotId: pushed.snapshotId, state: "canvas-moved", renewable: false }])
+  expect(await service.renewSnapshot(caller, pushed.snapshotId)).toMatchObject({ ok: false })
+  expect(changed).toHaveBeenLastCalledWith(caller.threadId)
 })
 
 it("coalesces concurrent baseline requests and cancels the in-flight exporter on revoke", async () => {

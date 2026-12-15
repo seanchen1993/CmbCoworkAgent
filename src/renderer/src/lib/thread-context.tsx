@@ -2272,13 +2272,6 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         return
       }
       let nextState = { ...current, ...updates }
-      if (nextState.pendingDesignHandoffs && updates.workspacePath !== undefined) {
-        nextState.pendingDesignHandoffs = Object.fromEntries(
-          Object.entries(nextState.pendingDesignHandoffs).filter(
-            ([, handoff]) => handoff.workspacePath === nextState.workspacePath
-          )
-        )
-      }
       if (nextState.draftPromptHistoryCursor && updates.workspacePath !== undefined &&
           nextState.draftPromptHistoryCursor.workspace !==
             (updates.workspacePath && (normalizeGitWorkspacePathKey(updates.workspacePath) || "/"))) {

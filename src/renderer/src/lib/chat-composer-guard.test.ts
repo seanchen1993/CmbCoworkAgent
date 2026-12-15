@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
+import { referencedDesignSnapshots } from "./design-attachment-handoff"
 import { canClaimQueuedMessage } from "./queued-message-content"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
@@ -27,9 +28,10 @@ const source = ts.createSourceFile(
 )
 
 it.each([
-  ["accepted", "old-A"],
-  ["missing", "new-B"]
-])("uses the correct frozen image model when its receipt is %s and the catalogue changes", async (initialStatus, modelId) => {
+  ["accepted", "old-A", false],
+  ["missing", "new-B", false],
+  ["missing", "new-B", true]
+] as const)("checks a frozen image send with receipt %s, model %s and stale design %s", async (initialStatus, modelId, staleDesign) => {
   let submission: ts.Expression | undefined
   function visit(node: ts.Node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(source) === "submitQueuedMessage" &&
@@ -40,14 +42,18 @@ it.each([
   if (!submission) throw new Error("Cannot find queue submission callback")
   const now = new Date()
   const frozen = { modelId: "old-A", mode: "workflow", message: "original prepared message" }
-  const queued = { id: "queue-1", created_at: now, updated_at: now, text: "original", modelId: "old-A",
+  const text = staleDesign ? "请基于设计快照 da802b90-28e1-4450-9f97-79451405f563 继续" : "original"
+  const queued = { id: "queue-1", created_at: now, updated_at: now, text, modelId: "old-A",
     botReplyTo: { role: "user" }, chatImages: [{ id: "image", filename: "x.png", slot: 0 }],
     imageDelivery: { workspacePath: "/work", incarnation: "inc", source: "", frozen } }
-  let status = initialStatus
+  let status: string = initialStatus
   let current = queued
   const send = vi.fn(async () => { status = "succeeded" })
   const deleted = vi.fn()
-  const bindings = { threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null,
+  const bindings = { referencedDesignSnapshots,
+    validateDesignDraft: vi.fn().mockResolvedValue("设计快照已过期，请续期后重试"),
+    setRejectedDesignDraft: vi.fn(),
+    threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null,
     isBtwSubmissionBlocked: () => false,
     currentThreadIdRef: { current: "thread" }, chatViewMountedRef: { current: true }, readOnlyRef: { current: false },
     managedTurnRef: { current: null }, getQueuedMessage: () => current, stream: { submit: send },
@@ -69,6 +75,13 @@ it.each([
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
   const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
+  if (staleDesign) {
+    await expect(submit(queued)).rejects.toThrow("设计快照已过期")
+    expect(send).not.toHaveBeenCalled()
+    expect(deleted).not.toHaveBeenCalled()
+    expect(bindings.setRejectedDesignDraft).toHaveBeenCalledWith(expect.objectContaining({ queuedId: queued.id }))
+    return
+  }
   await submit(queued)
   expect(send).toHaveBeenCalledOnce()
   expect(send).toHaveBeenCalledWith({ messages: [{ type: "human", content: frozen.message }] },
@@ -339,22 +352,22 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const parentStart = submit.body.statements.findIndex(statement => statement.getText(source).startsWith("const submittedHistoryWorkspace"))
   if (parentStart < 0) throw new Error("Ordinary submission boundary was not found")
   const routing = submit.body.statements.slice(0, parentStart).map(statement => statement.getText(source))
-  const evaluate = new Function(...Object.keys(bindings), `
+  const evaluate = new Function(...Object.keys(bindings), "referencedDesignSnapshots", `
     ${predicates.join("\n")}
-    return { sideEntryAvailable, isBtwInput, slashMode: slash.mode, mentionPickerDisabled: atFileMentions.disabled, submit: async (e, defaultText = "") => {
+    return { sideEntryAvailable, isBtwInput, slashMode: slash.mode, mentionPickerDisabled: atFileMentions.disabled, submit: async (e, defaultText = "", correctedDesignText) => {
       ${routing.join("\n")}
       return "parent";
     } };
   `)
-  return { ...evaluate(...Object.values(bindings)), openSideQuestion, error }
+  return { ...evaluate(...Object.values(bindings), referencedDesignSnapshots), openSideQuestion, error }
 }
 
-function bindSideReceipt() {
+function bindSideReceipt(keepDesignDraft = false) {
   const declarations = new Map<string, string>()
   let send = ""
   function visit(node: ts.Node): void {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) &&
-        ["clearSubmittedReply", "clearClaimedDraft", "sidePromptAccepted"].includes(node.name.text)) {
+        ["clearSubmittedReply", "clearClaimedDraft", "sidePromptAccepted", "designPromptAccepted"].includes(node.name.text)) {
       declarations.set(node.name.text, node.parent.parent.getText(source))
     }
     if (ts.isTryStatement(node) && node.tryBlock.statements.some(statement =>
@@ -362,7 +375,7 @@ function bindSideReceipt() {
     ts.forEachChild(node, visit)
   }
   visit(source)
-  if (!send || declarations.size !== 3) throw new Error("Composer receipt handler was not found")
+  if (!send || declarations.size !== 4) throw new Error("Composer receipt handler was not found")
   const input = "发送的草稿"
   const submittedReference = { text: "已经发送的引用" }
   const references = [submittedReference]
@@ -377,6 +390,7 @@ function bindSideReceipt() {
   const confirmBtwMessageDurable = vi.fn<(_threadId: string, _messageId: string) => Promise<boolean | undefined>>()
   const stream = { submit: vi.fn<(_value: unknown, options: {
     onPromptAccepted: (workspace: string) => void
+    onSubmitError?: () => void
     config: { configurable: { hook_turn_id: string } }
   }) => Promise<void>>() }
   const isBtwSubmissionBlocked = vi.fn(() => false)
@@ -385,8 +399,13 @@ function bindSideReceipt() {
   const setError = vi.fn()
   const bindings = {
     input,
-    sideComposer: true,
-    sideUserMessageId: "message-id",
+    sideComposer: !keepDesignDraft,
+    deferredUserMessageId: "message-id",
+    keepDesignDraft,
+    designReferences: ["design-id"],
+    currentThreadIdRef: { current: "side-id" },
+    clearRejectedDesignDraft: vi.fn(),
+    setRejectedDesignDraft: vi.fn(),
     defaultText: "",
     threadId: "side-id",
     submitsSideReferences: true,
@@ -426,7 +445,7 @@ function bindSideReceipt() {
   return { ...bindings, submit, draft, references }
 }
 
-function bindQueuedReceipt(sideComposer = true) {
+function bindQueuedReceipt(sideComposer = true, useDesign = false) {
   let submit = ""
   let recovery = ""
   let pump = ""
@@ -447,7 +466,7 @@ function bindQueuedReceipt(sideComposer = true) {
   visit(source)
   if (!submit || !recovery || !pump) throw new Error("Queue receipt handler was not found")
   const state = { error: null as string | null, queueAutoDrainSuppressed: false }
-  const next = { id: "queued-id", modelId: "model-id" }
+  const next = { id: "queued-id", modelId: "model-id", text: "排队消息" }
   const reconcile = vi.fn<typeof window.api.agent.reconcileCurrentRunQueuedMessages>().mockResolvedValue({
     durableIds: [], pendingIds: [], injectedIds: []
   })
@@ -455,7 +474,10 @@ function bindQueuedReceipt(sideComposer = true) {
     next,
     sideComposer,
     threadId: "side-id",
-    stream: { submit: vi.fn<(_value: unknown, options: { onPromptAccepted?: () => void }) => Promise<void>>().mockResolvedValue(undefined) },
+    stream: { submit: vi.fn<(_value: unknown, options: {
+      onPromptAccepted?: () => void
+      onSubmitError?: () => void
+    }) => Promise<void>>().mockResolvedValue(undefined) },
     window: { api: { agent: { reconcileCurrentRunQueuedMessages: reconcile } } },
     console: { warn: vi.fn() },
     threadContext: { getThreadState: () => state },
@@ -467,6 +489,13 @@ function bindQueuedReceipt(sideComposer = true) {
     submitAgentMode: "normal",
     queued: next,
     draftForSubmission: next,
+    designReferences: useDesign ? ["design-id"] : [],
+    currentThreadIdRef: { current: "side-id" },
+    clearRejectedDesignDraft: vi.fn(),
+    setRejectedDesignDraft: vi.fn(),
+    getQueuedMessage: () => next,
+    deleteQueuedMessage: vi.fn(),
+    appendQueued: vi.fn(),
     imageSendPhases: new Map(),
     models: [{ id: next.modelId, available: true }],
     setActiveTurnStartTime: vi.fn(),
@@ -721,6 +750,59 @@ describe("Chat composer rendered decision guards", () => {
     expect(closing.removeLocalMessage).not.toHaveBeenCalled()
     expect(closing.prependQueuedMessage).not.toHaveBeenCalled()
     expect(closing.setError).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])("offers composer recovery only when a design send was unaccepted (accepted: %s)", async accepted => {
+    const composer = bindSideReceipt(true)
+    composer.stream.submit.mockImplementation(async (_input, options) => {
+      if (accepted) options.onPromptAccepted("/project")
+      options.onSubmitError?.()
+    })
+    await composer.submit()
+    if (accepted) {
+      expect(composer.clearRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(composer.input)
+      expect(composer.setRejectedDesignDraft).not.toHaveBeenCalled()
+      expect(composer.draft.draftInput).toBe("")
+    } else {
+      expect(composer.setRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        threadId: "side-id", text: composer.input
+      }))
+      expect(composer.draft.draftInput).toBe(composer.input)
+    }
+  })
+
+  it.each([false, true])("offers queue recovery only when a design send was unaccepted (accepted: %s)", async accepted => {
+    const queue = bindQueuedReceipt(false, true)
+    queue.stream.submit.mockImplementation(async (_input, options) => {
+      if (accepted) options.onPromptAccepted?.()
+      options.onSubmitError?.()
+    })
+    await queue.drain()
+    if (accepted) {
+      expect(queue.clearRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(queue.next.text, queue.next.id)
+      expect(queue.setRejectedDesignDraft).not.toHaveBeenCalled()
+      expect(queue.deleteQueuedMessage).toHaveBeenCalledExactlyOnceWith(queue.next.id)
+    } else {
+      expect(queue.setRejectedDesignDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        threadId: "side-id", queuedId: queue.next.id
+      }))
+      expect(queue.deleteQueuedMessage).not.toHaveBeenCalled()
+    }
+  })
+
+  it("hides design recovery on a thread switch, after editing, or after removing a queue item", () => {
+    const start = source.text.indexOf("const visibleRejectedDesignDraft =")
+    const end = source.text.indexOf("  useEffect", start)
+    const visible = new Function("rejectedDesignDraft", "threadId", "queuedMessages", "input",
+      source.text.slice(start, end) + "return visibleRejectedDesignDraft")
+    const draft = { threadId: "origin", text: "原始设计请求", ids: ["design-id"] }
+    const queuedDraft = { ...draft, queuedId: "queue-id" }
+    expect(visible(draft, "origin", [], " 原始设计请求 ")).toBe(draft)
+    expect(visible(draft, "other", [], draft.text)).toBeUndefined()
+    expect(visible(draft, "origin", [], "已编辑")).toBeUndefined()
+    expect(visible(queuedDraft, "origin", [{ id: "queue-id", text: draft.text }], "")).toBe(queuedDraft)
+    expect(visible(queuedDraft, "origin", [{ id: "queue-id", text: "已编辑" }], "")).toBeUndefined()
+    expect(visible(queuedDraft, "origin", [], draft.text)).toBeUndefined()
   })
 
   it("skips queue recovery for a side receipt and preserves ordinary queue handling", async () => {

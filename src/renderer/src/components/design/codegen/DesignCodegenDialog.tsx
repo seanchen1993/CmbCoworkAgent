@@ -33,6 +33,7 @@ import {
   isRegularChatThread
 } from "../../../../../shared/thread-search-scope"
 import { getDesignSessionClient } from "../session-client"
+import { isSameGitWorkspacePath, normalizeGitWorkspacePathKey } from "../../../../../shared/workspace-path"
 import { DesignScopePicker } from "./DesignScopePicker"
 
 export function DesignCodegenDialog({
@@ -51,6 +52,9 @@ export function DesignCodegenDialog({
   const [kind, setKind] = useState<CodegenScope["kind"]>("selected-layers")
   const [artboards, setArtboards] = useState<string[]>([])
   const [target, setTarget] = useState("")
+  const [pickedWorkspace, setPickedWorkspace] = useState<string>()
+  const [pickingWorkspace, setPickingWorkspace] = useState(false)
+  const [query, setQuery] = useState("")
   const [scopeVersion, setScopeVersion] = useState(0)
   const [loadingScope, setLoadingScope] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -78,6 +82,17 @@ export function DesignCodegenDialog({
       hasOrdinaryLocalConversationShape(thread.metadata ?? {}) &&
       typeof thread.metadata?.workspacePath === "string" &&
       thread.metadata.workspacePath.trim()
+  )
+  const targetWorkspace = pickedWorkspace ?? loadedScope?.workspacePath ?? ""
+  const workspaces = [...new Map(
+    [loadedScope?.workspacePath, ...choices.map(thread => String(thread.metadata?.workspacePath)), pickedWorkspace]
+      .flatMap(workspace => workspace ? [[normalizeGitWorkspacePathKey(workspace) || workspace, workspace] as const] : [])
+  ).values()]
+  const search = query.trim().toLowerCase().replace(/\\/g, "/")
+  const filteredChoices = choices.filter(thread =>
+    thread.thread_id === target || !search ||
+    getDisplayThreadTitle(thread).toLowerCase().includes(search) ||
+    String(thread.metadata?.workspacePath).replace(/\\/g, "/").toLowerCase().includes(search)
   )
   useDesignCanvasOcclusion(true)
 
@@ -154,9 +169,23 @@ export function DesignCodegenDialog({
   }, [client, scopeVersion, sessionId])
 
   const nodeIds = kind === "selected-layers" ? (scope?.selection ?? []) : artboards
+  async function pickWorkspace() {
+    if (pickingWorkspace || sending.current) return
+    setPickingWorkspace(true)
+    setError("")
+    try {
+      const result = await window.api.file.selectDirectory({ title: "选择目标代码目录" })
+      if (liveDialog.current && !result.canceled && result.filePaths[0]) setPickedWorkspace(result.filePaths[0])
+    } catch (error) {
+      if (liveDialog.current) setError(error instanceof Error ? error.message : "无法选择目标代码目录")
+    } finally {
+      if (liveDialog.current) setPickingWorkspace(false)
+    }
+  }
+
   async function openConversation() {
     if (
-      sending.current ||
+      sending.current || pickingWorkspace ||
       (!committedHandoff.current &&
         (!loadedScope || loadingScope || !nodeIds.length || (skillPath && !selectedSkill)))
     )
@@ -177,11 +206,14 @@ export function DesignCodegenDialog({
           throw new Error("画布连接或工作区已变更，请刷新选区")
         }
 
-        let thread = target ? selectThreadSummary(store, target) : newThread.current
-        if (!target && (!thread || thread.metadata?.workspacePath !== sourceWorkspace)) {
-          if (!session || !sourceWorkspace) throw new Error("当前画布缺少工作目录")
+        let thread = target ? selectThreadSummary(store, target) :
+          newThread.current && selectThreadSummary(store, newThread.current.thread_id)
+        const cachedWorkspace = thread?.metadata?.workspacePath
+        if (!target && (typeof cachedWorkspace !== "string" ||
+          (cachedWorkspace !== targetWorkspace && !isSameGitWorkspacePath(cachedWorkspace, targetWorkspace)))) {
+          if (!session || !sourceWorkspace || !targetWorkspace) throw new Error("请选择目标代码目录")
           thread = await store.createThread(
-            { title: session.meta.title, workspacePath: sourceWorkspace, agentMode: "normal" },
+            { title: session.meta.title, workspacePath: targetWorkspace, agentMode: "normal" },
             { selectIf: () => false }
           )
           newThread.current = thread
@@ -197,7 +229,9 @@ export function DesignCodegenDialog({
           pageId: scope.pageId,
           expectedRevision: scope.revision,
           scope: { kind, nodeIds },
-          requireSameWorkspace: target ? undefined : (true as const)
+          requireSameWorkspace: !target && (sourceWorkspace === targetWorkspace ||
+            isSameGitWorkspacePath(sourceWorkspace, targetWorkspace)) ? (true as const) : undefined,
+          expectedTargetWorkspace: target ? workspacePath : targetWorkspace
         }
         const fingerprint = JSON.stringify(selection)
         if (lastRequest.current?.fingerprint !== fingerprint) {
@@ -243,7 +277,7 @@ export function DesignCodegenDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !sending.current) onClose()
+        if (!open && !sending.current && !pickingWorkspace) onClose()
       }}
     >
       <DialogContent className="max-h-[88vh] overflow-y-auto" data-cmb-modal-dialog="true">
@@ -273,6 +307,16 @@ export function DesignCodegenDialog({
           </p>
         )}
         <label className="space-y-2 text-sm">
+          <span className="font-medium">搜索编码会话</span>
+          <input
+            className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+            value={query}
+            placeholder="按会话标题或工作区路径搜索"
+            disabled={busy || committed}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </label>
+        <label className="space-y-2 text-sm">
           <span className="font-medium">编码会话</span>
           <select
             className="w-full rounded-md border border-input bg-background px-2 py-1.5"
@@ -281,7 +325,7 @@ export function DesignCodegenDialog({
             onChange={(event) => setTarget(event.target.value)}
           >
             <option value="">{newThread.current ? "继续使用新建会话" : "新建编码会话"}</option>
-            {choices
+            {filteredChoices
               .filter((thread) => thread.thread_id !== newThread.current?.thread_id)
               .map((thread) => (
                 <option key={thread.thread_id} value={thread.thread_id}>
@@ -290,6 +334,25 @@ export function DesignCodegenDialog({
               ))}
           </select>
         </label>
+        {!target && (
+          <div className="flex items-end gap-2">
+            <label className="min-w-0 flex-1 space-y-2 text-sm">
+              <span className="font-medium">目标代码目录</span>
+              <select
+                className="w-full rounded-md border border-input bg-background px-2 py-1.5"
+                value={workspaces.find(workspace => workspace === targetWorkspace ||
+                  isSameGitWorkspacePath(workspace, targetWorkspace)) ?? ""}
+                disabled={busy || committed || pickingWorkspace}
+                onChange={(event) => setPickedWorkspace(event.target.value)}
+              >
+                {!workspaces.length && <option value="">请选择目录</option>}
+                {workspaces.map(workspace => <option key={workspace} value={workspace}>{workspace}</option>)}
+              </select>
+            </label>
+            <Button type="button" variant="outline" disabled={busy || committed || pickingWorkspace}
+              onClick={() => void pickWorkspace()}>选择目标文件夹</Button>
+          </div>
+        )}
         {hasMore && (
           <Button
             type="button"
@@ -349,7 +412,7 @@ export function DesignCodegenDialog({
           <Button
             type="button"
             disabled={
-              busy ||
+              busy || pickingWorkspace ||
               (!committed &&
                 (loadingScope || !nodeIds.length || (Boolean(skillPath) && !selectedSkill)))
             }

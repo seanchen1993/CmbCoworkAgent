@@ -1,3 +1,4 @@
+import { skippedDocumentImagesNotice } from "../../../../shared/file-attachment"
 import { useState } from "react"
 import {
   Archive,
@@ -149,6 +150,7 @@ export function DesignCreationPage({
   const [requirementUploading, setRequirementUploading] = useState(false)
   const [requirementError, setRequirementError] = useState<string | null>(null)
 
+  const requirementNotice = uploadedRequirement?.attachment && skippedDocumentImagesNotice(uploadedRequirement.attachment)
   const busy = workspaceLoading || importingSource !== null || canvasBusy
   const canStart = !busy && !requirementUploading && templatePicker.canConfirm
 
@@ -156,11 +158,11 @@ export function DesignCreationPage({
     setRequirementUploading(true)
     setRequirementError(null)
     try {
-      const picked = await window.api.file.select()
+      const picked = await window.api.file.select("document")
       if (picked.error) throw new Error(picked.error)
       if (picked.canceled || picked.files.length === 0) return
       const { filePath, grant } = picked.files[0]
-      const parsed = await window.api.file.parseSelected({ filePath, grant })
+      const parsed = await window.api.file.parseSelectedDocument({ filePath, grant })
       if (!parsed.success || !parsed.attachment) {
         throw new Error(parsed.error || "无法读取需求文件")
       }
@@ -460,6 +462,9 @@ export function DesignCreationPage({
                       选择文件
                     </Button>
                   </div>
+                  {requirementMode === "upload" && requirementNotice && (
+                    <p role="status" className="text-xs text-muted-foreground">{requirementNotice}</p>
+                  )}
                   {requirementError && (
                     <p role="alert" className="mt-2 text-xs text-destructive">
                       {requirementError}

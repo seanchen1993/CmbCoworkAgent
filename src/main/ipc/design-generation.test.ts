@@ -2,6 +2,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import sharp from "sharp"
+import { DatabaseSync } from "node:sqlite"
+import { getDb } from "../db"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DesignRunDependencies } from "../services/design/run-manager"
@@ -151,6 +156,9 @@ let onTurn: (turn: (typeof turns)[number]) => Promise<void>
 let replyText: string
 let turnErrors: unknown[]
 
+let database: NativeSqliteAdapter
+let capabilities: DesignCapabilityService
+
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.root = fs.mkdtempSync(path.join(os.tmpdir(), "design-iteration-"))
@@ -183,9 +191,14 @@ beforeEach(() => {
         yield ["values", { messages: [new AIMessage(replyText)] }]
       })()
   }))
-  registerDesignHandlers()
+  database = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  database.run(DESIGN_PUSH_GRANTS_SCHEMA)
+  vi.mocked(getDb).mockReturnValue(database)
+  capabilities = registerDesignHandlers().capabilities
 })
-afterEach(() => {
+afterEach(async () => {
+  await capabilities?.close()
+  database?.close()
   vi.unstubAllGlobals()
   for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })

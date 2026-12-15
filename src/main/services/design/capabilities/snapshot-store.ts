@@ -1,5 +1,6 @@
+import { constants } from "node:fs"
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises"
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
 import { designSessionSourceSchema } from "../../../../shared/design-capability"
@@ -10,6 +11,7 @@ import { DESIGN_GRANT_TTL } from "./grant-store"
 
 const MAX_CACHE_BYTES = 1024 * 1024 * 1024
 const MAX_CACHE_ENTRIES = 32
+const MAX_REVISION_BYTES = 32 * 1024 * 1024
 const cacheKey = /^[a-f0-9]{64}$/
 const stagingName = /^\.staging-[a-f0-9-]{36}$/
 const manifestSchema = z.strictObject({
@@ -41,14 +43,25 @@ export interface DesignPinRequest {
   scope: CodegenScope
 }
 
-/** Immutable scene pins survive process restarts. Only current grants keep cache leases. */
+export function designPinKey({ workspace, source, scope }: DesignPinRequest): string {
+  const { sessionId, revision, pageId, snapshotSha256 } = source
+  return canvasHash(canonicalCodegenJson({
+    workspace, source: { sessionId, revision, pageId, snapshotSha256 },
+    kind: scope.kind, ids: [...scope.nodeIds].sort()
+  }))
+}
+
+/** Immutable scene pins survive process restarts. Active push grants protect pins without a lease. */
 export class DesignSnapshotStore {
   private readonly entries = new Map<string, CacheEntry>()
   private tail: Promise<unknown> = Promise.resolve()
   private initialized = false
   private readonly sweepTimer: ReturnType<typeof setInterval>
 
-  constructor(private readonly root: string) {
+  constructor(
+    private readonly root: string,
+    private readonly protectedKeys: () => ReadonlySet<string> = () => new Set()
+  ) {
     const sweep = () => {
       void this.serialize(async () => {
         await this.initialize()
@@ -64,25 +77,31 @@ export class DesignSnapshotStore {
     request: DesignPinRequest,
     capture: CapturePin,
     signal: AbortSignal,
-    captureLive = false
+    options: { captureLive?: boolean; expiresAt?: number; expectedRoots?: readonly string[] } = {}
   ) {
-    const { workspace, source, scope } = request
-    const key = canvasHash(
-      canonicalCodegenJson({ workspace, source, kind: scope.kind, ids: [...scope.nodeIds].sort() })
-    )
+    const { source, scope } = request
+    const { captureLive = false, expiresAt, expectedRoots } = options
+    const key = designPinKey(request)
     const authorizedIds = new Set(scope.nodeIds)
     const expectedSource = canonicalCodegenJson(source)
     const matchesRequest = ({ nodeIds, ...candidate }: Source) =>
       canonicalCodegenJson(candidate) === expectedSource &&
       nodeIds.length > 0 &&
-      nodeIds.every((id) => authorizedIds.has(id))
+      nodeIds.every((id) => authorizedIds.has(id)) &&
+      (!expectedRoots || canonicalCodegenJson(nodeIds) === canonicalCodegenJson(expectedRoots))
     return this.serialize(async (): Promise<DesignPinLease> => {
       signal.throwIfAborted()
       await this.initialize()
-      await this.prune()
+      await this.prune(expectedRoots ? key : undefined)
       signal.throwIfAborted()
       const directory = join(this.root, key)
-      const existing = this.entries.get(key)
+      let existing = this.entries.get(key)
+      if (existing && expectedRoots && !await this.verifyRevision(directory, source.snapshotSha256, signal)) {
+        if (existing.leases) throw new CodegenError("UNAVAILABLE", "Cached design snapshot is unreadable", true)
+        await rm(directory, { recursive: true, force: true })
+        this.entries.delete(key)
+        existing = undefined
+      }
       if (existing && !matchesRequest(existing.manifest.source)) {
         throw new CodegenError(
           "UNAVAILABLE",
@@ -90,7 +109,10 @@ export class DesignSnapshotStore {
           true
         )
       }
-      if (existing && !captureLive) return this.lease(key, existing)
+      if (existing && !captureLive) {
+        await this.extendRetention(directory, existing, expiresAt)
+        return this.lease(key, existing)
+      }
 
       const staging = join(this.root, ".staging-" + randomUUID())
       await mkdir(staging, { mode: 0o700 })
@@ -108,6 +130,7 @@ export class DesignSnapshotStore {
           ) {
             throw new CodegenError("UNAVAILABLE", "Canvas scope changed during capture", true)
           }
+          await this.extendRetention(directory, existing, expiresAt)
           return this.lease(key, existing)
         }
         let bytes = 0
@@ -120,11 +143,11 @@ export class DesignSnapshotStore {
           source: pin.source,
           images: pin.images,
           bytes,
-          expiresAt: Date.now() + DESIGN_GRANT_TTL
+          expiresAt: Math.max(expiresAt ?? 0, Date.now() + DESIGN_GRANT_TTL)
         })
         const metadata = JSON.stringify(manifest)
         const totalBytes = bytes + Buffer.byteLength(metadata)
-        await this.prune(totalBytes, 1)
+        await this.prune(undefined, totalBytes, 1)
         await writeCanvasFile(join(staging, "manifest.json"), metadata)
         signal.throwIfAborted()
         await rename(staging, directory)
@@ -176,14 +199,45 @@ export class DesignSnapshotStore {
     this.initialized = true
   }
 
-  private async prune(incomingBytes = 0, incomingCount = 0) {
+  private async verifyRevision(directory: string, sha256: string, signal: AbortSignal) {
+    const pinDirectory = join(directory, "pin")
+    try {
+      if (!(await lstat(directory)).isDirectory() || !(await lstat(pinDirectory)).isDirectory()) return false
+      const file = await open(join(pinDirectory, "revision.json"), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      try {
+        const info = await file.stat()
+        if (!info.isFile() || info.size > MAX_REVISION_BYTES) return false
+        const bytes = Buffer.alloc(info.size)
+        const { bytesRead } = await file.read(bytes, 0, bytes.length, 0)
+        return bytesRead === bytes.length && canvasHash(bytes) === sha256
+      } finally {
+        await file.close()
+      }
+    } catch {
+      signal.throwIfAborted()
+      return false
+    }
+  }
+
+  private async extendRetention(directory: string, entry: CacheEntry, expiresAt?: number) {
+    if (expiresAt === undefined || expiresAt <= entry.manifest.expiresAt) return
+    const manifest = { ...entry.manifest, expiresAt }
+    const previousSize = Buffer.byteLength(JSON.stringify(entry.manifest))
+    const contents = JSON.stringify(manifest)
+    await writeCanvasFile(join(directory, "manifest.json"), contents)
+    entry.manifest = manifest
+    entry.totalBytes += Buffer.byteLength(contents) - previousSize
+  }
+
+  private async prune(requestedKey?: string, incomingBytes = 0, incomingCount = 0) {
+    const protectedKeys = this.protectedKeys()
     let bytes = incomingBytes
     for (const { totalBytes } of this.entries.values()) bytes += totalBytes
     const oldest = [...this.entries].sort(
       (a, b) => a[1].manifest.expiresAt - b[1].manifest.expiresAt
     )
     for (const [key, entry] of oldest) {
-      if (entry.leases) continue
+      if (entry.leases || key === requestedKey || protectedKeys.has(key)) continue
       if (
         entry.manifest.expiresAt > Date.now() &&
         bytes <= MAX_CACHE_BYTES &&

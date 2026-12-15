@@ -592,7 +592,7 @@ export function restorePixsoScene(
   images?: Record<string, Uint8Array>
 ) {
   if (new TextEncoder().encode(json).length > PIXSO_LIMITS.json)
-    throw new Error("Pixso JSON 超过 8 MiB")
+    throw new Error(`Pixso JSON 超过 ${PIXSO_LIMITS.json / (1024 * 1024)} MiB`)
   let parsed: unknown
   try {
     parsed = JSON.parse(json)

@@ -72,6 +72,7 @@ import {
   runMemoryNamespacesSequentially,
   shouldSchedulePostRunMemoryMaintenance
 } from "../agent/post-run-memory-maintenance"
+import { referencedDesignSnapshotIdsSchema } from "../../shared/design-capability"
 import { resolveAgentStreamRequestChannel } from "../../shared/agent-stream-channel"
 import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
 // The renderer composer emits this richer variant (description, when_to_use,
@@ -6693,6 +6694,16 @@ export function registerAgentHandlers(
         ? designAccessForThread(threadId, captureThreadIncarnation(initialInvokeThread))
         : undefined
       const goalControlsEnabled = messageControlsEnabled && !isBtwThreadId(threadId)
+      const validateDesignReferences = async () => {
+        if (runExecutionContext.source !== "desktop" || request.referencedDesignSnapshotIds === undefined) return
+        const parsed = referencedDesignSnapshotIdsSchema.safeParse(request.referencedDesignSnapshotIds)
+        if (!parsed.success) throw new Error("设计快照引用无效，请移除引用后重试。")
+        if (!parsed.data.length) return
+        runExecutionContext.validateChatDocument?.()
+        if (!invokeDesignAccess) throw new Error("暂时无法确认设计快照权限，请重试。")
+        await invokeDesignAccess.service.validateReferences(invokeDesignAccess.caller, [...new Set(parsed.data)])
+        runExecutionContext.validateChatDocument?.()
+      }
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
@@ -6710,6 +6721,18 @@ export function registerAgentHandlers(
       // id / isDestroyed / webContents.send / webContents.isDestroyed exist on
       // it. See AgentRunDelivery.window before using anything else.
       const window = delivery.window
+      if (request.referencedDesignSnapshotIds !== undefined && runExecutionContext.source === "desktop") {
+        try {
+          await validateDesignReferences()
+        } catch (error) {
+          const channel = resolveAgentStreamRequestChannel(baseChannel, streamRequestId)
+          safeSendToWindow(window, channel, {
+            type: "error", error: error instanceof Error ? error.message : "设计快照不可用"
+          })
+          safeSendToWindow(window, channel, { type: "done" })
+          return
+        }
+      }
 
       console.log("[Agent] Received invoke request:", {
         threadId,
@@ -7188,6 +7211,9 @@ export function registerAgentHandlers(
               )
             ) {
               return { threadContextChanged: true as const }
+            }
+            if (request.referencedDesignSnapshotIds !== undefined && runExecutionContext.source === "desktop") {
+              await validateDesignReferences()
             }
             const initialController = activeRuns.get(threadId)
             if (initialController && isTrustedCoordinatorNotificationInvoke) {

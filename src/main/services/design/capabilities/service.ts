@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto"
 import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import {
+  designAttachmentGuidance,
+  type DesignAttachmentStatus,
   designExportBaselineSchema,
   designGetContextSchema,
   designListArtboardsSchema,
@@ -29,6 +31,7 @@ import { DesignSnapshotAssets } from "./snapshot-assets"
 import type { DesignSessionStore } from "../session-store"
 import {
   DESIGN_GRANT_TTL,
+  DESIGN_PUSH_GRANT_TTL,
   DesignCapabilityGrantStore,
   canonicalDesignWorkspace,
   designAccessDenied,
@@ -37,9 +40,22 @@ import {
   type DesignGrantOwner
 } from "./grant-store"
 import { DesignSnapshotReader } from "./snapshot-reader"
-import { DesignSnapshotStore } from "./snapshot-store"
+import { DesignSnapshotStore, type DesignPinLease } from "./snapshot-store"
+import type { DesignPushGrantRepository, PushGrantRecord } from "./push-grant-repository"
 
-type CurrentThread = { incarnation: DesignCapabilityCaller["incarnation"]; workspacePath: unknown }
+export interface DesignWorkspaceTransition {
+  threadId: string
+  incarnation: DesignCapabilityCaller["incarnation"]
+  from: string | null
+  to: string | null
+  grants: readonly { id: string; version: number; mode: "push" | "pull" }[]
+}
+
+type CurrentThread = {
+  incarnation: DesignCapabilityCaller["incarnation"]
+  workspacePath: unknown
+  eligibleForPush?: boolean
+}
 type PushSelection = {
   sessionId: string
   pageId: string
@@ -60,10 +76,13 @@ export interface DesignCapabilityServiceOptions {
   sessions: Pick<DesignSessionStore, "listCanvasHeadsPage">
   readThread(threadId: string): CurrentThread | null
   exporter?: typeof runCodegenExporter
+  pushGrants?: DesignPushGrantRepository
+  onAttachmentsChanged?: (threadId: string) => void
 }
 
 export class DesignCapabilityService {
-  private readonly grants = new DesignCapabilityGrantStore()
+  private readonly grants = new DesignCapabilityGrantStore(grant => this.changed(grant.owner.threadId))
+  private readonly hydration = new Map<DesignCapabilityGrant, Promise<Resources>>()
   private readonly snapshots: DesignSnapshotStore
   private readonly resources = new Map<string, Resources>()
   private readonly pending = new Set<Promise<unknown>>()
@@ -74,9 +93,22 @@ export class DesignCapabilityService {
   private readonly readerRoot: string
   private readonly readerRecovery: Promise<void>
   private closed = false
+  private readonly lifetime = new AbortController()
 
   constructor(private readonly options: DesignCapabilityServiceOptions) {
-    this.snapshots = new DesignSnapshotStore(join(options.root, "pins"))
+    this.snapshots = new DesignSnapshotStore(join(options.root, "pins"), () =>
+      options.pushGrants?.protectedKeys() ?? new Set())
+    for (const record of options.pushGrants?.active() ?? []) {
+      const thread = options.readThread(record.threadId)
+      if (thread && thread.eligibleForPush !== false && threadIncarnationKey(thread.incarnation) === record.incarnationKey) {
+        try {
+          this.restore(record, thread.incarnation)
+        } catch (error) {
+          if (!(error instanceof CodegenError) || error.code !== "LIMIT_EXCEEDED") throw error
+          console.warn("[Design] Skipped restoring a push grant because its attachment quota is full")
+        }
+      }
+    }
     this.readerRoot = join(options.root, "readers")
     this.readerRecovery = this.track(rm(this.readerRoot, { recursive: true, force: true }))
   }
@@ -172,8 +204,7 @@ export class DesignCapabilityService {
           "push",
           signal,
           capture
-        ),
-      signal
+        )
     )
   }
 
@@ -181,11 +212,18 @@ export class DesignCapabilityService {
     return this.respond(async () => {
       const request = validateCodegen(designListSnapshotsSchema, input)
       const owner = await this.owner(caller)
-      const items = this.grants.list(owner).flatMap((grant) => {
-        const ref = this.resources.get(grant.id)?.ref
-        return ref ? [structuredClone(ref)] : []
-      })
-      return this.page(items, this.cursorScope(owner, "snapshots"), request)
+      const items: SnapshotRef[] = []
+      for (const grant of this.grants.list(owner)) {
+        try {
+          const resource = await waitForAbort(this.resource(grant), signal)
+          if (!grant.signal.aborted) items.push(structuredClone(resource.ref))
+        } catch {
+          signal?.throwIfAborted()
+        }
+      }
+      await this.assertOwner(owner)
+      const active = new Set(this.grants.list(owner).map(grant => grant.id))
+      return this.page(items.filter(ref => active.has(ref.snapshotId) && Date.parse(ref.expiresAt) > Date.now()), this.cursorScope(owner, "snapshots"), request)
     }, signal)
   }
 
@@ -210,33 +248,213 @@ export class DesignCapabilityService {
     }, signal)
   }
 
+  inspectAttachments(caller: DesignCapabilityCaller, ids?: readonly string[]) {
+    return this.respond(async () => {
+      const thread = this.options.readThread(caller.threadId)
+      if (!thread || !matchesThreadIncarnationSnapshot(thread.incarnation, caller.incarnation)) {
+        throw designAccessDenied()
+      }
+      const workspace = await canonicalDesignWorkspace(thread.workspacePath)
+      const records = thread.eligibleForPush === false ? [] :
+        this.options.pushGrants?.forOwner(caller.threadId, caller.incarnation) ?? []
+      const active = workspace ? this.grants.list({ ...caller, workspacePath: workspace })
+        .filter(grant => grant.mode === "pull" || thread.eligibleForPush !== false) : []
+      const wanted = new Set(ids ?? [...active.map(grant => grant.id), ...records.slice(-32).map(row => row.id)])
+      const items: DesignAttachmentStatus[] = []
+      for (const snapshotId of wanted) {
+        const record = records.find(row => row.id === snapshotId)
+        if (record?.reason) {
+          items.push({ snapshotId, state: record.reason, renewable: !!workspace && record.reason === "workspace-revoked" })
+          continue
+        }
+        const grant = active.find(entry => entry.id === snapshotId)
+        if (grant) {
+          try {
+            await this.canvasWorkspace(grant.sessionId, grant.sourceWorkspace)
+            const { ref } = await this.resource(grant)
+            grant.signal.throwIfAborted()
+            items.push({ snapshotId, state: "active", ref: structuredClone(ref) })
+            continue
+          } catch {
+            if (!grant.signal.aborted) {
+              items.push({ snapshotId, state: "snapshot-unavailable", renewable: false })
+              continue
+            }
+          }
+        }
+        const state = record?.reason ?? (record
+          ? record.workspacePath !== workspace ? "workspace-revoked" : "expired"
+          : "unknown")
+        items.push({ snapshotId, state, renewable: !!workspace && (state === "expired" || state === "workspace-revoked") })
+      }
+      const latest = this.options.readThread(caller.threadId)
+      if (!latest || latest.workspacePath !== thread.workspacePath ||
+        latest.eligibleForPush !== thread.eligibleForPush ||
+        !matchesThreadIncarnationSnapshot(latest.incarnation, caller.incarnation)) throw designAccessDenied()
+      return items
+    })
+  }
+
+  async validateReferences(caller: DesignCapabilityCaller, ids: readonly string[]) {
+    if (!ids.length) return
+    const inspected = await this.inspectAttachments(caller, ids)
+    if (!inspected.ok) throw designAccessDenied()
+    for (const item of inspected.data) {
+      if (item.state !== "active") throw new Error(designAttachmentGuidance(item.state))
+    }
+    const owner = await this.owner(caller)
+    for (const id of ids) this.grants.get(owner, id)
+  }
+
+  renewSnapshot(caller: DesignCapabilityCaller, snapshotId: string, assertSender?: () => void) {
+    return this.respond(() => this.track(this.renew(caller, snapshotId, assertSender)))
+  }
+
+  private async renew(caller: DesignCapabilityCaller, id: string, assertSender?: () => void) {
+    const owner = await this.owner(caller)
+    const repository = this.options.pushGrants
+    const record = repository?.forOwner(caller.threadId, caller.incarnation).find(row => row.id === id)
+    if (!repository || !record || this.options.readThread(owner.threadId)?.eligibleForPush === false) throw designAccessDenied()
+    if (record.reason && record.reason !== "workspace-revoked") {
+      throw new CodegenError("ACCESS_DENIED", designAttachmentGuidance(record.reason))
+    }
+    const current = this.grants.list(owner).find(grant => grant.id === id)
+    if (current) return (await this.resource(current)).ref
+    const expiresAt = Date.now() + DESIGN_PUSH_GRANT_TTL
+    const lease = await this.acquireRecordedPin(record, expiresAt, this.lifetime.signal).catch(() => {
+      throw new CodegenError("UNAVAILABLE", designAttachmentGuidance("snapshot-unavailable"))
+    })
+    let grant: DesignCapabilityGrant | undefined
+    try {
+      await this.assertOwner(owner)
+      await this.canvasWorkspace(record.source.sessionId, record.sourceWorkspace)
+      if (this.options.readThread(owner.threadId)?.eligibleForPush === false) throw designAccessDenied()
+      assertSender?.()
+      this.lifetime.signal.throwIfAborted()
+      const latest = repository.forOwner(caller.threadId, caller.incarnation).find(row => row.id === id)
+      if (!latest || latest.version !== record.version) {
+        throw new CodegenError("UNAVAILABLE", "设计附件已变更，请重试", true)
+      }
+      const renewed = { ...latest, workspacePath: owner.workspacePath, expiresAt, reason: null, revokedAt: null }
+      this.grants.revoke(id)
+      grant = this.restore({ ...renewed, version: record.version + 1 }, owner.incarnation)
+      repository.update(renewed)
+      const resource = this.install(grant, lease)
+      this.changed(owner.threadId)
+      return structuredClone(resource.ref)
+    } catch (error) {
+      if (grant) this.grants.revoke(grant.id)
+      lease.release()
+      throw error
+    }
+  }
+
   revokeSnapshot(caller: DesignCapabilityCaller, snapshotId: string, signal?: AbortSignal) {
     return this.respond(async () => {
       const owner = await this.owner(caller)
       signal?.throwIfAborted()
-      this.grants.revoke(this.grants.get(owner, snapshotId).id)
+      const grant = this.grants.get(owner, snapshotId)
+      const row = this.pushRecord(grant)
+      if (row) this.options.pushGrants?.update({ ...row, revokedAt: Date.now(), reason: "revoked" })
+      this.grants.revoke(grant.id)
+      this.changed(caller.threadId)
     }, signal)
   }
 
-  revokeThread(threadId: string) {
+  revokeThread(threadId: string, durableDeletionCommitted = false) {
+    if (!durableDeletionCommitted) this.options.pushGrants?.revokeThread(threadId)
     this.grants.revokeThread(threadId)
+    this.changed(threadId)
   }
 
   workspaceChanged(threadId: string, canonicalWorkspace: string | null) {
+    const affected = this.grants.forThread(threadId).some(grant => grant.owner.workspacePath !== canonicalWorkspace)
     this.grants.workspaceChanged(threadId, canonicalWorkspace)
+    if (affected) this.changed(threadId)
   }
 
   async onThreadWorkspaceCommitted(threadId: string, workspacePath: unknown) {
-    if (!this.grants.hasThread(threadId)) return
-    this.workspaceChanged(threadId, await canonicalDesignWorkspace(workspacePath))
+    const thread = this.options.readThread(threadId)
+    if (!thread) return
+    const workspace = await canonicalDesignWorkspace(workspacePath)
+    const repository = this.options.pushGrants
+    if (repository) {
+      repository.transaction(() => {
+        for (const record of repository.forOwner(threadId, thread.incarnation)) {
+          if (!record.reason && record.workspacePath !== workspace) {
+            repository.update({ ...record, reason: "workspace-revoked", revokedAt: Date.now() })
+          }
+        }
+      })
+    }
+    const affected = this.grants.forThread(threadId).some(grant => grant.owner.workspacePath !== workspace)
+    this.workspaceChanged(threadId, workspace)
+    if (!affected && repository?.forOwner(threadId, thread.incarnation).some(row => row.reason === "workspace-revoked")) {
+      this.changed(threadId)
+    }
   }
 
-  revokeSession(sessionId: string) {
+  workspaceTransition(caller: DesignCapabilityCaller, from: string | null, to: string | null): DesignWorkspaceTransition {
+    const grants = from !== null && from === to ? [] : this.grants.forThread(caller.threadId)
+      .filter(grant => matchesThreadIncarnationSnapshot(grant.owner.incarnation, caller.incarnation))
+      .map(({ id, version, mode }) => ({ id, version, mode }))
+    return { ...caller, from, to, grants }
+  }
+
+  commitWorkspaceTransition(
+    plan: DesignWorkspaceTransition,
+    preserve: boolean,
+    commit: () => void
+  ) {
+    if (plan.from !== null && plan.from === plan.to) return commit()
+    const current = this.workspaceTransition(plan, plan.from, plan.to)
+    if (JSON.stringify(current.grants) !== JSON.stringify(plan.grants)) {
+      throw new Error("设计附件已变更，请重新选择工作区")
+    }
+    const { threadId, incarnation, to } = plan
+    const repository = this.options.pushGrants
+    const active = new Set(current.grants.filter(grant => grant.mode === "push").map(grant => grant.id))
+    const rebound: PushGrantRecord[] = []
+    const rows = repository?.forOwner(threadId, incarnation).filter(record => !record.reason) ?? []
+    const write = () => {
+      commit()
+      for (const row of rows) {
+        const canPreserve = preserve && to !== null && row.workspacePath === plan.from &&
+          row.expiresAt > Date.now() && active.has(row.id) &&
+          this.canvasState(row.source.sessionId) !== null
+        const updated: PushGrantRecord = canPreserve
+          ? { ...row, workspacePath: to }
+          : { ...row, revokedAt: Date.now(), reason: "workspace-revoked" }
+        repository?.update(updated)
+        if (canPreserve) rebound.push({ ...updated, version: updated.version + 1 })
+      }
+    }
+    if (repository) repository.transaction(write)
+    else write()
+    for (const grant of current.grants) this.grants.revoke(grant.id)
+    for (const record of rebound) this.restore(record, incarnation)
+    if (rows.length || current.grants.length) this.changed(threadId)
+  }
+
+  revokeSession(
+    sessionId: string,
+    reason: "canvas-moved" | "canvas-deleted" = "canvas-deleted",
+    durableRevocationCommitted = false
+  ) {
+    const affected = new Set(this.options.pushGrants?.affectedCanvasThreads(sessionId))
+    for (const grant of this.grants.forSession(sessionId)) affected.add(grant.owner.threadId)
+    if (!durableRevocationCommitted) this.options.pushGrants?.revokeCanvas(sessionId, reason)
     this.grants.revokeSession(sessionId)
+    for (const threadId of affected) this.changed(threadId)
+  }
+
+  private changed(threadId: string) {
+    if (!this.closed) this.options.onAttachmentsChanged?.(threadId)
   }
 
   async close() {
     this.closed = true
+    this.lifetime.abort()
     this.grants.close()
     this.cursors.clear()
     await Promise.allSettled([...this.pending])
@@ -261,6 +479,9 @@ export class DesignCapabilityService {
     capture?: CapturePin
   ) {
     const owner = await this.owner(caller)
+    if (mode === "push" && this.options.readThread(owner.threadId)?.eligibleForPush === false) {
+      throw designAccessDenied()
+    }
     const { sessionId, pageId, expectedRevision, scope } = selection
     const source = await this.canvasWorkspace(
       sessionId,
@@ -303,9 +524,12 @@ export class DesignCapabilityService {
               captureSignal
             )),
         operationSignal,
-        mode === "push"
+        mode === "push" ? { captureLive: true, expiresAt: grant.expiresAt } : {}
       )
       await this.assertOwner(owner)
+      if (mode === "push" && this.options.readThread(owner.threadId)?.eligibleForPush === false) {
+        throw designAccessDenied()
+      }
       const current = await this.canvasWorkspace(sessionId, source.canonical)
       if (
         current.head.revision !== expectedRevision ||
@@ -319,41 +543,100 @@ export class DesignCapabilityService {
       }
       operationSignal.throwIfAborted()
       this.grants.get(owner, grant.id)
-      const pinLease = lease
-      const directory = join(this.readerRoot, grant.id)
-      const reader = new DesignSnapshotReader(
-        pinLease.pin,
-        new DesignSnapshotAssets(directory),
-        this.options.exporter ?? runCodegenExporter,
-        grant.id,
-        grant.signal
-      )
-      const ref: SnapshotRef = {
-        snapshotId: grant.id,
-        source: pinLease.pin.source,
-        expiresAt: new Date(grant.expiresAt).toISOString()
-      }
-      this.resources.set(grant.id, { ref, reader })
-      grant.signal.addEventListener(
-        "abort",
-        () => {
-          this.resources.delete(grant.id)
-          const cleanup = Promise.resolve()
-            .then(() => reader.settle())
-            .then(async () => {
-              pinLease.release()
-              await rm(directory, { recursive: true, force: true })
-            })
-          void this.track(cleanup).catch(() => undefined)
-        },
-        { once: true }
-      )
+      if (mode === "push") this.options.pushGrants?.transaction(() => {
+        this.options.pushGrants?.insert({
+          id: grant.id, threadId: owner.threadId, incarnationKey: threadIncarnationKey(owner.incarnation),
+          workspacePath: owner.workspacePath, sourceWorkspace: grant.sourceWorkspace, source: lease!.pin.source,
+          scope, createdAt: Date.now(), expiresAt: grant.expiresAt, version: grant.version,
+          reason: null, revokedAt: null
+        })
+      })
+      const { ref } = this.install(grant, lease)
+      this.changed(owner.threadId)
       return structuredClone(ref)
     } catch (error) {
       lease?.release()
       this.grants.revoke(grant.id)
       throw error
     }
+  }
+
+  private restore(record: PushGrantRecord, incarnation: DesignCapabilityCaller["incarnation"]) {
+    return this.grants.issue(
+      { threadId: record.threadId, incarnation, workspacePath: record.workspacePath },
+      record.sourceWorkspace,
+      record.source.sessionId,
+      "push",
+      { id: record.id, expiresAt: record.expiresAt, version: record.version }
+    )
+  }
+
+  private pushRecord(grant: DesignCapabilityGrant) {
+    return grant.mode === "push" ? this.options.pushGrants
+      ?.forOwner(grant.owner.threadId, grant.owner.incarnation)
+      .find(row => row.id === grant.id && row.version === grant.version) : undefined
+  }
+
+  private async acquireRecordedPin(record: PushGrantRecord, expiresAt: number, signal: AbortSignal) {
+    await this.readerRecovery
+    const { nodeIds, ...source } = record.source
+    const current = await this.canvasWorkspace(source.sessionId, record.sourceWorkspace)
+    return this.snapshots.acquire({ workspace: record.sourceWorkspace, source, scope: record.scope },
+      (directory, captureSignal) => this.options.documents.pinCodegenSnapshot(
+        source.sessionId, { workspace: current.workspace, pageId: source.pageId,
+          revision: source.revision, sha256: source.snapshotSha256 },
+        record.scope, directory, captureSignal
+      ), signal, { expiresAt, expectedRoots: nodeIds })
+  }
+
+  private resource(grant: DesignCapabilityGrant): Promise<Resources> {
+    if (grant.mode === "push" && this.options.readThread(grant.owner.threadId)?.eligibleForPush === false) {
+      return Promise.reject(designAccessDenied())
+    }
+    const record = this.pushRecord(grant)
+    if (this.options.pushGrants && grant.mode === "push" && (!record || record.reason)) {
+      return Promise.reject(designAccessDenied())
+    }
+    const existing = this.resources.get(grant.id)
+    if (existing) return Promise.resolve(existing)
+    const pending = this.hydration.get(grant)
+    if (pending) return pending
+    if (!record) return Promise.reject(designAccessDenied())
+    const restore = this.track(this.acquireRecordedPin(record, grant.expiresAt, grant.signal).then(async lease => {
+      try {
+        await this.assertOwner(grant.owner)
+        await this.canvasWorkspace(grant.sessionId, grant.sourceWorkspace)
+        grant.signal.throwIfAborted()
+        return this.install(grant, lease)
+      } catch (error) {
+        lease.release()
+        throw error
+      }
+    }).finally(() => this.hydration.delete(grant)))
+    this.hydration.set(grant, restore)
+    return restore
+  }
+
+  private install(grant: DesignCapabilityGrant, lease: DesignPinLease): Resources {
+    const directory = join(this.readerRoot, grant.id + "-" + grant.version)
+    const reader = new DesignSnapshotReader(
+      lease.pin, new DesignSnapshotAssets(directory),
+      this.options.exporter ?? runCodegenExporter, grant.id, grant.signal
+    )
+    const ref: SnapshotRef = {
+      snapshotId: grant.id, source: lease.pin.source, expiresAt: new Date(grant.expiresAt).toISOString()
+    }
+    const resource = { ref, reader }
+    this.resources.set(grant.id, resource)
+    grant.signal.addEventListener("abort", () => {
+      if (this.resources.get(grant.id) === resource) this.resources.delete(grant.id)
+      const cleanup = Promise.resolve().then(() => reader.settle()).then(async () => {
+        lease.release()
+        await rm(directory, { recursive: true, force: true })
+      })
+      void this.track(cleanup).catch(() => undefined)
+    }, { once: true })
+    return resource
   }
 
   private async read<T>(
@@ -363,18 +646,38 @@ export class DesignCapabilityService {
     read: (reader: DesignSnapshotReader) => Promise<T>
   ) {
     const owner = await this.owner(caller)
-    const grant = this.grants.get(owner, snapshotId)
-    const resource = this.resources.get(grant.id)
-    if (!resource) throw designAccessDenied()
+    const grant = this.readGrant(owner, snapshotId)
     const combined = signal ? AbortSignal.any([grant.signal, signal]) : grant.signal
     await this.canvasWorkspace(grant.sessionId, grant.sourceWorkspace)
     combined.throwIfAborted()
+    const resource = await waitForAbort(this.resource(grant), combined)
     const result = await waitForAbort(read(resource.reader), combined)
     await this.canvasWorkspace(grant.sessionId, grant.sourceWorkspace)
     await this.assertOwner(owner)
     combined.throwIfAborted()
-    this.grants.get(owner, snapshotId)
+    this.readGrant(owner, snapshotId)
+    const record = this.pushRecord(grant)
+    if (grant.mode === "push" && this.options.pushGrants && (!record || record.reason)) throw designAccessDenied()
     return structuredClone(result)
+  }
+
+  private readGrant(owner: DesignGrantOwner, snapshotId: string) {
+    try {
+      const grant = this.grants.get(owner, snapshotId)
+      if (grant.mode === "push" && this.options.readThread(owner.threadId)?.eligibleForPush === false) {
+        throw designAccessDenied()
+      }
+      return grant
+    } catch (error) {
+      if (this.options.readThread(owner.threadId)?.eligibleForPush === false) throw error
+      const record = this.options.pushGrants?.forOwner(owner.threadId, owner.incarnation)
+        .find(row => row.id === snapshotId)
+      if (record?.reason) throw new CodegenError("ACCESS_DENIED", designAttachmentGuidance(record.reason))
+      if (record && record.workspacePath === owner.workspacePath && record.expiresAt <= Date.now()) {
+        throw new CodegenError("CONTEXT_EXPIRED", "Design snapshot expired")
+      }
+      throw error
+    }
   }
 
   private async owner(caller: DesignCapabilityCaller): Promise<DesignGrantOwner> {

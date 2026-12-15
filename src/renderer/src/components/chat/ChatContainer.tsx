@@ -1,4 +1,5 @@
-import { findDesignHandoffSkill, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
+import { findDesignHandoffSkill, referencedDesignSnapshots, removeDesignSnapshotDirectives,
+  validateDesignDraft, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { prepareBtwComposerFocus } from "@/lib/btw-composer-focus"
@@ -44,6 +45,7 @@ import {
   ChatUserImagePresentationContext
 } from "./chat-presentation-context"
 import { MessageImageGallery } from "./MessageImageGallery"
+import type { SnapshotRef } from "../../../../shared/design-capability"
 import { DesignAttachmentChips } from "./DesignAttachmentChips"
 import { QueuedMessageActions } from "./QueuedMessageActions"
 import { projectBotExecution } from "@/lib/bot-execution-visibility"
@@ -6337,6 +6339,41 @@ export function ChatContainer({
     [canUseDesignHandoff, threadContext, threadId]
   )
 
+  const confirmDesignHandoff = useCallback((ref: SnapshotRef) => {
+    const draft = threadContext.getThreadState(threadId)
+    const handoff = draft.pendingDesignHandoffs?.[ref.snapshotId]
+    if (handoff && draft.workspacePath &&
+      (handoff.workspacePath !== draft.workspacePath || handoff.expiresAt !== ref.expiresAt)) {
+      threadContext.getThreadActions(threadId).setDesignHandoff(ref.snapshotId, {
+        ...handoff, workspacePath: draft.workspacePath, expiresAt: ref.expiresAt
+      })
+    }
+  }, [threadContext, threadId])
+
+  const [rejectedDesignDraft, setRejectedDesignDraft] = useState<{
+    threadId: string
+    ids: string[]
+    text: string
+    queuedId?: string
+  }>()
+
+  const visibleRejectedDesignDraft = rejectedDesignDraft?.threadId === threadId &&
+    (rejectedDesignDraft.queuedId
+      ? queuedMessages.find(message => message.id === rejectedDesignDraft.queuedId)?.text
+      : input.trim()) === rejectedDesignDraft.text ? rejectedDesignDraft : undefined
+  useEffect(() => {
+    if (rejectedDesignDraft && !visibleRejectedDesignDraft) {
+      setRejectedDesignDraft(current => current === rejectedDesignDraft ? undefined : current)
+    }
+  }, [rejectedDesignDraft, visibleRejectedDesignDraft])
+
+  const clearRejectedDesignDraft = useCallback((text: string, queuedId?: string) => {
+    setRejectedDesignDraft(current =>
+      current?.threadId === threadId && current.text === text && current.queuedId === queuedId
+        ? undefined : current
+    )
+  }, [threadId])
+
   async function openSideQuestion(question: string, clearComposer = true) {
     if (question.length > MAX_INPUT_CHARS) {
       toast.error(`辅助问题超过 ${MAX_INPUT_CHARS.toLocaleString()} 字符，请精简后发送。`)
@@ -6733,7 +6770,9 @@ export function ChatContainer({
     if (threadContext.getThreadState(threadId).error === saved.message) clearError()
   }, [clearError, threadContext, threadId])
 
-  const handleSubmit = async (e: Pick<Event, "preventDefault">, defaultText = ""): Promise<void> => {
+  const handleSubmit = async (
+    e: Pick<Event, "preventDefault">, defaultText = "", correctedDesignText?: string
+  ): Promise<void> => {
     e.preventDefault()
     if (ordinaryUploadPending.current === uploadDraft) {
       toast.info("附件正在读取，请稍后发送。")
@@ -6751,7 +6790,9 @@ export function ChatContainer({
       setError("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
       return
     }
-    const trimmedInput = defaultText || input.trim()
+    const trimmedInput = defaultText || (correctedDesignText ?? input).trim()
+    const designReferences = referencedDesignSnapshots(trimmedInput)
+    const keepDesignDraft = designReferences.length > 0
     if (!defaultText && isBtwInput) {
       void openSideQuestion(trimmedInput.replace(/^\/(?:btw|side)\s*/i, ""))
       return
@@ -6923,6 +6964,16 @@ export function ChatContainer({
     let releaseImageSource: (() => void) | undefined
 
     try {
+      if (keepDesignDraft) {
+        const problem = await validateDesignDraft(threadId, designReferences)
+        if (problem) {
+          setRejectedDesignDraft({ threadId, ids: designReferences, text: trimmedInput })
+          setError(problem)
+          return
+        }
+        if (!defaultText && threadContext.getThreadState(threadId).draftInput.trim() !== trimmedInput) return
+        setRejectedDesignDraft(undefined)
+      }
       const pendingApprovalRecord = pendingApproval as unknown as Record<string, unknown> | null
       if (
         pendingApproval &&
@@ -7076,7 +7127,7 @@ export function ChatContainer({
         claimedMentionedFiles.length === 0 && !rawMessage.includes("@")
       // Bot drafts stay in the composer during preparation. Only the durable
       // outbox handoff below consumes them; IO or storage failure preserves the draft.
-      if (!sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft) {
+      if (!sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft && !keepDesignDraft) {
         setInput("")
         if (claimedAttachments.length) setAttachments([])
         if (claimedMentionedFiles.length) setMentionedFiles([])
@@ -7086,7 +7137,7 @@ export function ChatContainer({
       // Enter belongs to newly typed input and should queue behind this submit
       // while @file IO is still running, rather than being silently ignored.
       // Keep quotes, side references and visual attachments claimed until their handoff commits.
-      if (shouldLockSubmit && !sideComposer && !managedTurn?.submitDraft && !claimedReply && !queueRestoredDraft && !keepImageDraft)
+      if (shouldLockSubmit && !sideComposer && !managedTurn?.submitDraft && !claimedReply && !queueRestoredDraft && !keepImageDraft && !keepDesignDraft)
         liveSubmitPreparingThreads.delete(threadId)
       // 统一在 helper 里完成 @文件解析、内容读取、附件去重和文本清洗，
       // 这里仅消费结果，避免发送流程继续堆积细节分支。
@@ -7256,7 +7307,7 @@ export function ChatContainer({
       // instruction will tell the model what to do with the attachment, and a
       // generic "请分析以下文件内容" would compete with it.
       const userText = rawMessage || (attachmentPayload && !keepImageDraft && !skill ? "请分析以下文件内容。" : "")
-      if (browser && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft)
+      if (browser && !sideComposer && !managedTurn?.submitDraft && !queueRestoredDraft && !keepImageDraft && !keepDesignDraft)
         setSelectedBuiltinBrowser(false)
       if (shouldOpenGoalDetailsForStatus) {
         setGoalDetailsOpen(true)
@@ -7384,7 +7435,7 @@ export function ChatContainer({
       // Busy → park the draft and stop. The auto-drain effect sends it once the
       // thread is idle again, or the user can steer it into the running turn.
       if (willEnqueueWhileBusy || queueRestoredDraft || composedDraft.chatImages?.length) {
-        if (queueRestoredDraft || keepImageDraft) {
+        if (queueRestoredDraft || keepImageDraft || keepDesignDraft) {
           const images = composedDraft.chatImages ?? []
           if (images.length) {
             if (!currentThread || !workspacePath || !imageSource || !chatViewMountedRef.current ||
@@ -7499,9 +7550,10 @@ export function ChatContainer({
       }
 
       if (isBtwSubmissionBlocked(threadId)) return
-      const sideUserMessageId = sideComposer && shouldAppendVisibleUserMessage ? crypto.randomUUID() : undefined
+      const deferredUserMessageId = (sideComposer || keepDesignDraft) && shouldAppendVisibleUserMessage
+        ? crypto.randomUUID() : undefined
       let visibleUserMessage: Message | null = null
-      if (shouldAppendVisibleUserMessage && !sideComposer) {
+      if (shouldAppendVisibleUserMessage && !sideComposer && !keepDesignDraft) {
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
         const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
@@ -7512,7 +7564,7 @@ export function ChatContainer({
         })
         visibleUserMessage = await visibleUserMessagePromise
       }
-      const hookTurnId = sideUserMessageId ?? visibleUserMessage?.id
+      const hookTurnId = deferredUserMessageId ?? visibleUserMessage?.id
 
       const shouldGenerateTitleForGoalSet =
         isGoalSlashInput &&
@@ -7556,13 +7608,14 @@ export function ChatContainer({
       // that should lift a Stop-driven pause, not merely having reached past the
       // early-return guards (a later failed attempt, e.g. MAX_INPUT_CHARS or a
       // held lock, would otherwise un-suppress without anything having sent).
-      if (!sideComposer) clearSubmittedReply()
+      if (!sideComposer && !keepDesignDraft) clearSubmittedReply()
       setQueueAutoDrainSuppressed(false)
       // Payload preparation and the optimistic bubble are committed. A later
       // Enter is now new input and should queue behind the held run lock even
       // before useStream propagates isLoading.
-      if (shouldLockSubmit && !sideComposer) liveSubmitPreparingThreads.delete(threadId)
+      if (shouldLockSubmit && !sideComposer && !keepDesignDraft) liveSubmitPreparingThreads.delete(threadId)
       let sidePromptAccepted = false
+      let designPromptAccepted = false
       try {
         history?.preview()
         await stream.submit(
@@ -7570,13 +7623,22 @@ export function ChatContainer({
             messages: [{ type: "human", content: fullMessage }]
           },
           {
-            onPromptAccepted: (sideComposer || keepImageDraft || history) ? acceptedWorkspace => {
-              if (sideUserMessageId && !isBtwSubmissionBlocked(threadId)) {
+            onSubmitError: keepDesignDraft ? () => {
+              if (!designPromptAccepted && currentThreadIdRef.current === threadId) {
+                setRejectedDesignDraft({ threadId, ids: designReferences, text: trimmedInput })
+              }
+            } : undefined,
+            onPromptAccepted: (sideComposer || keepImageDraft || keepDesignDraft || history) ? acceptedWorkspace => {
+              if (keepDesignDraft) {
+                designPromptAccepted = true
+                clearRejectedDesignDraft(trimmedInput)
+              }
+              if (deferredUserMessageId && !isBtwSubmissionBlocked(threadId)) {
                 sidePromptAccepted = true
-                void appendVisibleUserMessageWithTime(displayContent, { id: sideUserMessageId })
+                void appendVisibleUserMessageWithTime(displayContent, { id: deferredUserMessageId })
                 clearClaimedDraft()
                 liveSubmitPreparingThreads.delete(threadId)
-              } else if (keepImageDraft) {
+              } else if (keepImageDraft || keepDesignDraft) {
                 clearClaimedDraft()
               }
               if (isSameGitWorkspacePath(submittedHistoryWorkspace, acceptedWorkspace)) history?.accept()
@@ -7587,6 +7649,7 @@ export function ChatContainer({
                 thread_id: threadId,
                 model_id: currentModel,
                 chat_images: composedDraft.chatImages,
+                ...(keepDesignDraft ? { referenced_design_snapshot_ids: designReferences } : {}),
                 agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
                 ...(hookTurnId ? { hook_turn_id: hookTurnId } : {})
               }
@@ -7595,10 +7658,10 @@ export function ChatContainer({
         )
       } finally {
         setActiveTurnStartTime(null)
-        if (sideUserMessageId && !sidePromptAccepted && !isBtwSubmissionBlocked(threadId)) {
+        if (sideComposer && deferredUserMessageId && !sidePromptAccepted && !isBtwSubmissionBlocked(threadId)) {
           // Stop can drop the receipt after the user row was committed. Stream
           // settlement syncs the row, so consume only this draft after checking its ID.
-          const durable = await confirmBtwMessageDurable(threadId, sideUserMessageId)
+          const durable = await confirmBtwMessageDurable(threadId, deferredUserMessageId)
           if (!isBtwSubmissionBlocked(threadId)) {
             if (durable) {
               clearClaimedDraft()
@@ -7695,7 +7758,8 @@ export function ChatContainer({
     const quotes = sideComposer ? readBtwReferences(message.text).quotes : []
     // A reference, attachment, or skill can supply the entire draft payload.
     const hasNonTextPayload =
-      quotes.length > 0 || Boolean(message.attachmentModelBlocks?.trim()) || Boolean(message.skillBlock?.trim())
+      quotes.length > 0 || Boolean(message.chatImages?.length) ||
+      Boolean(message.attachmentModelBlocks?.trim()) || Boolean(message.skillBlock?.trim())
     if (!nextBody && !hasNonTextPayload) return
     // Mirror handleSubmit's hard cap. A freshly-composed draft is already checked
     // there before it can enter the queue, but the edit textarea has no length
@@ -7743,7 +7807,14 @@ export function ChatContainer({
         if (id !== message.id)
           await window.api.file.updateImageOwners({ action: "unpin", ...scope, messageId: error ? id : message.id })
         if (error) setError(error)
-        else { clearImageQueueError(message.id); setQueueAutoDrainSuppressed(false) }
+        else {
+          clearImageQueueError(message.id)
+          if (rejectedDesignDraft?.queuedId === message.id && !referencedDesignSnapshots(nextText).length) {
+            setRejectedDesignDraft(undefined)
+            clearError()
+          }
+          setQueueAutoDrainSuppressed(false)
+        }
       } catch (error) {
         setError(error instanceof Error ? error.message : "图片消息编辑失败。")
       } finally {
@@ -7832,6 +7903,7 @@ export function ChatContainer({
     deleteQueuedMessage,
     editingQueueId,
     editingQueueText,
+    rejectedDesignDraft?.queuedId,
     clearError,
     setError,
     setQueueAutoDrainSuppressed,
@@ -7946,6 +8018,16 @@ export function ChatContainer({
       }
       const current = getQueuedMessage(message.id)
       if (!current || current.handoffRequestedAt || current.botExplicitSkill) return
+      const ids = referencedDesignSnapshots(current.text)
+      if (ids.length) {
+        const problem = await validateDesignDraft(threadId, ids)
+        if (getQueuedMessage(current.id) !== current) return
+        if (problem) {
+          setRejectedDesignDraft({ threadId, ids, text: current.text, queuedId: current.id })
+          setError(problem)
+          return
+        }
+      }
       // Claim ownership before crossing the IPC boundary. This synchronously
       // blocks local editing, reordering, and auto-drain while main is deciding
       // whether it can accept the steer.
@@ -8036,6 +8118,7 @@ export function ChatContainer({
       hasActiveGoalRunning,
       promoteQueuedMessage,
       setQueueAutoDrainSuppressed,
+      setError,
       threadMessages,
       threadId,
       updateQueuedMessage
@@ -8056,6 +8139,18 @@ export function ChatContainer({
         return
       }
       if (!stream) return
+      const designReferences = referencedDesignSnapshots(queued.text)
+      const validateQueuedDesign = async () => {
+        const problem = await validateDesignDraft(threadId, designReferences)
+        if (getQueuedMessage(queued.id) !== queued) return false
+        if (!problem) {
+          setRejectedDesignDraft(previous => previous?.queuedId === queued.id ? undefined : previous)
+          return true
+        }
+        setRejectedDesignDraft({ threadId, ids: designReferences, text: queued.text, queuedId: queued.id })
+        setError(problem)
+        return false
+      }
       let delivery = queued.imageDelivery
       const queueImageIds = queued.chatImages?.map(ref => ref.id)
       if (queueImageIds?.length && !delivery) {
@@ -8127,6 +8222,15 @@ export function ChatContainer({
             status: () => window.api.file.chatImageSubmissionStatus(imageScope),
             canSend,
             send: async (request, id) => {
+              if (designReferences.length) {
+                const problem = await validateDesignDraft(threadId, designReferences)
+                if (!canSend()) return
+                if (problem) {
+                  setRejectedDesignDraft({ threadId, ids: designReferences, text: entry.text, queuedId: entry.id })
+                  setError(problem)
+                  throw new Error(problem)
+                }
+              }
               setPhase("submitted")
               setActiveTurnStartTime(Date.now())
               clearFinishedWorkflowRun()
@@ -8134,10 +8238,15 @@ export function ChatContainer({
               await stream.submit({ messages: [{ type: "human", content: request.message }] }, {
                 onSubmitError: error => {
                   transportError = error instanceof Error ? error : new Error(String(error))
+                  if (!acknowledged && designReferences.length && currentThreadIdRef.current === threadId) {
+                    setRejectedDesignDraft({ threadId, ids: designReferences, text: entry.text, queuedId: entry.id })
+                    setError(transportError.message)
+                  }
                 },
                 onPromptAccepted: () => {
                   if (acknowledged) return
                   acknowledged = true
+                  if (designReferences.length) clearRejectedDesignDraft(entry.text, entry.id)
                   setPhase("accepted")
                   const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
                   void appendVisibleUserMessageWithTime(display, { id, hasChatImages: Boolean(entry.chatImages?.length) })
@@ -8147,7 +8256,8 @@ export function ChatContainer({
                   }
                 },
                 config: { configurable: { thread_id: threadId, hook_turn_id: id, chat_images: entry.chatImages,
-                  model_id: request.modelId, agent_mode: request.mode } }
+                  model_id: request.modelId, agent_mode: request.mode,
+                  ...(designReferences.length ? { referenced_design_snapshot_ids: designReferences } : {}) } }
               })
               if (transportError) throw transportError
             },
@@ -8321,6 +8431,7 @@ export function ChatContainer({
       // the authoritative queue still contains the exact same version and it
       // has not been handed to the active run. No await occurs between this
       // check and deletion, so the claim is atomic on the renderer event loop.
+      if (designReferences.length && !await validateQueuedDesign()) return
       const currentQueued = getQueuedMessage(queued.id)
       if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued)) return
       if (draftForSubmission !== queued && (currentQueued !== queued || !chatViewMountedRef.current ||
@@ -8339,16 +8450,17 @@ export function ChatContainer({
         if (saved?.imageDelivery?.frozen === frozen) await sendFrozenImage(saved, scope)
         return
       }
-      deleteQueuedMessage(queued.id)
+      if (!designReferences.length) deleteQueuedMessage(queued.id)
       // Reuse the draft's own id for the optimistic bubble. If stream.submit below
       // throws, the catch re-parks this same draft and the pump retries it — without
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
       // a new orphaned "ghost" user bubble behind every attempt (appendMessage upserts
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
-      await appendVisibleUserMessageWithTime(displayContent, {
+      const appendQueued = () => appendVisibleUserMessageWithTime(displayContent, {
         id: queued.id,
         contextLabel: queued.contextLabel
       })
+      if (!designReferences.length) await appendQueued()
       if (isBtwSubmissionBlocked(threadId)) {
         removeLocalMessage(queued.id)
         prependQueuedMessage(queued)
@@ -8372,12 +8484,27 @@ export function ChatContainer({
       let promptAccepted = false
       try {
         await stream.submit({ messages: [{ type: "human", content: fullMessage }] }, {
-          onPromptAccepted: sideComposer ? () => { promptAccepted = true } : undefined,
+          onSubmitError: designReferences.length ? () => {
+            if (!promptAccepted && currentThreadIdRef.current === threadId) {
+              setRejectedDesignDraft({ threadId, ids: designReferences, text: queued.text, queuedId: queued.id })
+            }
+          } : undefined,
+          onPromptAccepted: sideComposer || designReferences.length ? () => {
+            promptAccepted = true
+            if (designReferences.length) {
+              clearRejectedDesignDraft(queued.text, queued.id)
+              if (getQueuedMessage(queued.id) === queued) {
+                deleteQueuedMessage(queued.id)
+                void appendQueued()
+              }
+            }
+          } : undefined,
           config: {
             configurable: {
               thread_id: threadId,
               model_id: queuedModelId,
               chat_images: draftForSubmission.chatImages,
+              ...(designReferences.length ? { referenced_design_snapshot_ids: designReferences } : {}),
               agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
               hook_turn_id: queued.id
             }
@@ -8394,6 +8521,7 @@ export function ChatContainer({
       appendVisibleUserMessageWithTime,
       canChangeAgentMode,
       clearFinishedWorkflowRun,
+      clearRejectedDesignDraft,
       currentModel,
       currentThread,
       deleteQueuedMessage,
@@ -9956,6 +10084,34 @@ export function ChatContainer({
       {!historyOnly && threadError && !isLoading && (
         <>
           <ChatErrorCard error={threadError} detail={errorDetail} onDismiss={handleDismissError} />
+          {visibleRejectedDesignDraft && (
+            <button type="button" className="mx-4 mb-3 self-start rounded-full border px-4 py-2 text-sm hover:bg-muted"
+              onClick={event => {
+                const { ids, text, queuedId } = visibleRejectedDesignDraft
+                const queued = queuedId ? getQueuedMessage(queuedId) : undefined
+                const current = queuedId ? queued?.text : threadContext.getThreadState(threadId).draftInput.trim()
+                if (current !== text) return
+                const edited = removeDesignSnapshotDirectives(text, ids)
+                if (queued?.imageDelivery?.frozen) {
+                  startEditingQueuedMessage(queued)
+                  setEditingQueueText(edited)
+                  return
+                }
+                setRejectedDesignDraft(undefined)
+                clearError()
+                if (queued) {
+                  if (edited || queued.attachmentModelBlocks || queued.skillBlock ||
+                    queued.builtinBrowser || queued.chatImages?.length) {
+                    updateQueuedMessage(queued.id, { text: edited })
+                  } else {
+                    deleteQueuedMessage(queued.id)
+                  }
+                } else {
+                  setInput(edited)
+                  if (edited || hasPendingFilePayload) void handleSubmit(event, "", edited)
+                }
+              }}>移除引用后发送</button>
+          )}
           {managedTurn?.configureModel &&
             !models.some((model) => model.id === currentModel && model.available) && (
               <button
@@ -11540,6 +11696,7 @@ export function ChatContainer({
                           canApplyHandoff={canUseDesignHandoff}
                           onApplyHandoff={applyDesignHandoff}
                           onClearHandoff={setDesignHandoff}
+                          onConfirmAttachment={confirmDesignHandoff}
                           className={composerRightClearanceClass ?? undefined}
                         />
                       )}

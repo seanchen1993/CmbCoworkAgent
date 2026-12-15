@@ -279,6 +279,8 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
+  AttachmentPickerKind,
+  SelectedDocumentGrantParseRequest,
   AttachmentGrantParseRequest,
   ParsedInlineImage,
   SelectedImageGrantParseRequest,
@@ -1134,7 +1136,8 @@ interface CustomAPI {
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
-      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      referencedDesignSnapshotIds?: string[]
     ) => () => void
     interrupt: (
       threadId: string,
@@ -1572,7 +1575,7 @@ interface CustomAPI {
   turnFiles: import("../shared/turn-file-changes").TurnFilesApi
   workspace: {
     get: (threadId?: string) => Promise<string | null>
-    set: (threadId: string | undefined, path: string | null) => Promise<string | null>
+    set: (threadId: string | undefined, path: string | null, designAttachmentPolicy?: "revoke") => Promise<string | null>
     select: (threadId?: string) => Promise<string | null>
     loadFromDisk: (
       threadId: string,
@@ -1810,6 +1813,7 @@ interface CustomAPI {
       branch: string
     ) => Promise<{
       success: boolean
+      canceled?: true
       path?: string
       branch?: string
       baseBranch?: string
@@ -1893,6 +1897,11 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
+    parseSelectedDocument: (request: SelectedDocumentGrantParseRequest) => Promise<{
+      success: boolean
+      attachment?: ParsedAttachment
+      error?: string
+    }>
     parseSelectedImage: (request: SelectedImageGrantParseRequest) => Promise<{
       success: boolean
       image?: ParsedInlineImage
@@ -1903,7 +1912,7 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
-    select: () => Promise<AttachmentFileSelectionResult>
+    select: (kind?: AttachmentPickerKind) => Promise<AttachmentFileSelectionResult>
     selectDirectory: (options?: {
       title?: string
     }) => Promise<{ canceled: boolean; filePaths: string[] }>

@@ -87,14 +87,17 @@ describe("Pixso bundle input", () => {
   it("enforces archives, declared expansion, entry counts and JSON caps", async () => {
     const archive = await zip({ "design.json": json })
     await truncate(archive, PIXSO_LIMITS.zip + 1)
-    await expect(readPixsoBundle(archive)).rejects.toThrow("32 MiB")
+    await expect(readPixsoBundle(archive)).rejects.toThrow("100 MiB")
     const oversized = join(directory, "large.json")
     await writeFile(oversized, json)
     await truncate(oversized, PIXSO_LIMITS.json + 1)
-    await expect(readPixsoBundle(oversized)).rejects.toThrow("8 MiB")
-    await expect(
-      readPixsoBundle(await zip({ "design.json": " ".repeat(PIXSO_LIMITS.json + 1) }))
-    ).rejects.toThrow("8 MiB")
+    await expect(readPixsoBundle(oversized)).rejects.toThrow("100 MiB")
+    const oversizedEntryZip = await zip({ "design.json": json })
+    const entryBytes = await readFile(oversizedEntryZip)
+    const entryCentralDirectory = entryBytes.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]))
+    entryBytes.writeUInt32LE(PIXSO_LIMITS.json + 1, entryCentralDirectory + 24)
+    await writeFile(oversizedEntryZip, entryBytes)
+    await expect(readPixsoBundle(oversizedEntryZip)).rejects.toThrow("100 MiB")
     const excessive = await zip(
       Object.fromEntries(
         Array.from({ length: PIXSO_LIMITS.entries + 1 }, (_, index) => [`assets/${index}.png`, ""])
@@ -106,7 +109,7 @@ describe("Pixso bundle input", () => {
     const centralDirectory = bytes.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]))
     bytes.writeUInt32LE(PIXSO_LIMITS.expanded + 1, centralDirectory + 24)
     await writeFile(declared, bytes)
-    await expect(readPixsoBundle(declared)).rejects.toThrow("128 MiB")
+    await expect(readPixsoBundle(declared)).rejects.toThrow("256 MiB")
   })
   it("extracts images/ next to the matched Pixso JSON and rejects invalid/duplicate/oversized images", async () => {
     const pngB = Buffer.from(

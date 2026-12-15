@@ -90,7 +90,7 @@ import {
   findDesignCatalogModel,
   normalizeDesignModelId
 } from "../../../../shared/design-model-selection"
-import { isChatImagePath } from "../../../../shared/file-attachment"
+import { isChatImagePath, skippedDocumentImagesNotice } from "../../../../shared/file-attachment"
 import {
   designVectorConstraint,
   firstDesignRunKind,
@@ -3553,7 +3553,7 @@ export function DesignView({
     setAttachmentLoading(true)
     const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
     try {
-      const result = await window.api.file.select()
+      const result = await window.api.file.select(referenceImage ? "image" : "document")
       if (!isCurrent() || result.canceled) return
       const addedFiles: FileAttachment[] = []
       let attachedImage: NonNullable<TabState["attachedImage"]> | undefined
@@ -3597,7 +3597,7 @@ export function DesignView({
             notices.add(`附件总内容已达上限（${DESIGN_MAX_TOTAL_ATTACHMENT_CHARS.toLocaleString()} 字符）`)
             continue
           }
-          const res = await window.api.file.parseSelected({ filePath: file.filePath, grant: file.grant, maxLength: remaining })
+          const res = await window.api.file.parseSelectedDocument({ filePath: file.filePath, grant: file.grant, maxLength: remaining })
           if (!isCurrent()) return
           if (res.success && res.attachment) {
             if (!res.attachment.content.trim()) {
@@ -3605,6 +3605,8 @@ export function DesignView({
             } else {
               addedFiles.push(res.attachment)
               notices.add(`已附加：${res.attachment.filename}`)
+              const notice = skippedDocumentImagesNotice(res.attachment)
+              if (notice) notices.add(notice)
             }
           } else {
             notices.add(res.error ?? "文件解析失败")

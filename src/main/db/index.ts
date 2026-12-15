@@ -1,3 +1,4 @@
+import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
 import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
@@ -604,6 +605,8 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
       throw error
     }
   }
+
+  runSchemaMigration("design-push-grants-v1", () => db!.run(DESIGN_PUSH_GRANTS_SCHEMA))
 
   runSchemaMigration("turn-files-predecessor-v1", () => {
     const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
@@ -6692,6 +6695,7 @@ export function deleteThread(threadId: string): void {
     database.run("DELETE FROM turn_file_changes WHERE thread = ?", [threadId])
     database.run("DELETE FROM turn_file_capture_events WHERE thread = ?", [threadId])
     database.run("DELETE FROM turn_file_guidance WHERE thread = ?", [threadId])
+    database.run("DELETE FROM design_push_grants WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM threads WHERE thread_id = ?", [threadId])
     database.run("COMMIT")
   } catch (error) {

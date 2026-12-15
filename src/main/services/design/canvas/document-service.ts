@@ -1,3 +1,4 @@
+import { isSameGitWorkspacePath } from "../../../../shared/workspace-path"
 import { CodegenError, type CodegenScope } from "../../../../shared/design-codegen"
 import type { DesignArtboardItem } from "../../../../shared/design-capability"
 import { CanvasImageAssets, type inspectCanvasImage } from "./image-assets"
@@ -492,7 +493,7 @@ export class CanvasDocumentService {
       this.assertEditable(id)
       const { workspace, head } = this.current(id)
       const destination = await realpath(target)
-      if (destination === workspace) return this.manager.get(id)
+      if (destination === workspace || isSameGitWorkspacePath(destination, workspace)) return this.manager.get(id)
       await this.project(id)
       await this.files.copy(workspace, destination, id)
       let snapshot

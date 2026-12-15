@@ -2,10 +2,10 @@ import type { CanvasAttachment, CanvasImportPageSummary } from "./design-canvas"
 
 const MiB = 1024 * 1024
 export const PIXSO_LIMITS = {
-  zip: 32 * MiB,
-  expanded: 128 * MiB,
+  zip: 100 * MiB,
+  expanded: 256 * MiB,
   entries: 2048,
-  json: 8 * MiB,
+  json: 100 * MiB,
   imageBytes: 4 * MiB,
   imageTotalBytes: 24 * MiB,
   imageCount: 256,
