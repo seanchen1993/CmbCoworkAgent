@@ -586,6 +586,27 @@ describe("drafts that remain with an unlinked native thread", () => {
     stop()
   })
 
+  it("links a POSIX picker name as a path-free excerpt without modifying the original", async () => {
+    const { botDraftExcerpts, parseBotExcerpts } = await import("../../../shared/bots/attachment-excerpts")
+    const original = { ...file, filename: "报告\\.txt", filePath: "/private/报告\\.txt", mimeType: "text/plain" }
+    const source = fixture()
+    source.publish({ draftInput: "inspect", draftAttachments: [original] })
+    preserveLinkComposerDraft(source.context, ref)
+    const linked = fixture()
+    const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "old-work", ref)
+    try {
+      const { excerpts } = botDraftExcerpts(linked.state().draftAttachments)
+      expect(excerpts).toMatchObject([{ filename: "报告_.txt", content: original.content }])
+      expect(excerpts![0]).not.toHaveProperty("filePath")
+      expect(parseBotExcerpts(excerpts)).toEqual({ excerpts })
+      expect(original.filename).toBe("报告\\.txt")
+      expect(() => parseBotExcerpts([{ ...excerpts![0], filename: original.filename }])).toThrow("摘要")
+    } finally {
+      stop()
+    }
+  })
+
   it("transfers only genuine anchors through link and cold detach and keeps typed labels literal", async () => {
     const { inlineDisplay } = await import("./inline-composer")
     const { loadBotEditorLayout } = await import("./bot-editor-layout")

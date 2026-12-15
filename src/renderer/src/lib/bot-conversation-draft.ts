@@ -369,8 +369,10 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
   const attachments = draft.attachments.some(file => !file.botInputId && !file.originalUnavailable)
     ? draft.attachments.map(file => {
         if (file.botInputId || file.originalUnavailable) return file
-        if (!file.embeddedImageCount) return { ...file, originalUnavailable: true as const }
-        return { ...file, embeddedImageCount: undefined, originalUnavailable: true as const,
+        // A POSIX picker basename may contain backslashes. An excerpt has no native grant.
+        const excerpt = { ...file, filename: file.filename.replaceAll("\\", "_"), originalUnavailable: true as const }
+        if (!file.embeddedImageCount) return excerpt
+        return { ...excerpt, embeddedImageCount: undefined,
           visualNotice: "草稿只转入了文档文字，请在 Bot 会话中重新上传原件以读取图片。" }
       })
     : draft.attachments
