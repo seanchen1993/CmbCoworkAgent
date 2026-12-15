@@ -12,6 +12,7 @@ import type {
 import { domSceneEngine } from "./dom-scene-engine"
 import { diagnoseFonts } from "./offline-fonts"
 import { loadSceneJson } from "./scene-json"
+import { rasterizeDomSvgFallbacks } from "./dom-svg-raster"
 
 declare global {
   interface Window {
@@ -31,6 +32,7 @@ window.canvasDomCompiler.run(
       return mergeDomArtboard(request.target, request.imported, request.commandId, domSceneEngine)
     if (request.type === "merge-roots")
       return mergeCanvasRoots(request.target, request.imported, request.commandId, domSceneEngine, undefined, request.sourcePageId)
+    await rasterizeDomSvgFallbacks(request.snapshot, request.assets)
     const compiled = compileDomToScene(request.snapshot, request.assets, domSceneEngine)
     const { graph, pageId, diagnostics } = loadSceneJson(JSON.stringify(compiled.scene))
     compiled.diagnostics.push(...diagnostics)
@@ -45,15 +47,15 @@ window.canvasDomCompiler.run(
         scale
       })
       if (preview?.byteLength && preview.byteLength <= 8 * 1024 * 1024)
-        return { ...compiled, preview }
+        return { ...compiled, preview, previewKind: "canvas" }
     } catch {
       // A sanitized offline capture is available if CanvasKit cannot render a preview.
     }
     compiled.diagnostics.push({
       code: "preview_fallback",
       severity: "info",
-      message: "预览使用离线网页截图"
+      message: request.screenshotAvailable ? "预览使用离线网页截图" : "画布预览暂不可用"
     })
-    return compiled
+    return { ...compiled, previewKind: request.screenshotAvailable ? "screenshot" : undefined }
   }
 )

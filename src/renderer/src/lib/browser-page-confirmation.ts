@@ -1,4 +1,5 @@
 import type { DesignUrlImportApi } from "../../../shared/design-url-import"
+import type { CanvasDomImportStage } from "../../../shared/design-canvas"
 
 export type BrowserImportTarget = "edit" | "canvas" | "reference" | "insert"
 export interface BrowserConfirmationDocument { url: string; generation?: number }
@@ -9,6 +10,24 @@ export interface BrowserConfirmationTarget {
   busyLabel: string
   hint: string
   recording?: boolean
+}
+
+export type CanvasImportFeedback = Pick<Extract<CanvasDomImportStage, { status: "ready" }>,
+  "summary" | "previewKind" | "diagnostics">
+
+export function describeCanvasImport({ summary, previewKind, diagnostics }: CanvasImportFeedback) {
+  const counts = summary ? [
+    [summary.editableTexts, "文字"], [summary.images, "图片"], [summary.vectors, "矢量"],
+    [summary.frames, "画框"], [summary.shapes, "形状"], [summary.components, "主组件"],
+    [summary.instances, "实例"], [summary.variables, "变量"]
+  ].filter(([count]) => Number(count) > 0).map(([count, name]) => `${count} 个${name}`) : []
+  const fallbacks = summary ? [
+    [summary.layoutFallbacks, "处布局保留原位置"], [summary.rasterizedNodes, "处转为图片"],
+    [summary.placeholders, "处保留占位"]
+  ].filter(([count]) => Number(count) > 0).map(([count, label]) => `${count} ${label}`) : []
+  const warning = diagnostics.find(item => item.severity !== "info")
+  return [counts.join("、"), fallbacks.join("、"), previewKind === "screenshot" ? "预览使用离线网页截图" : "",
+    warning?.message.slice(0, 80)].filter(Boolean).join(" · ")
 }
 
 export interface BrowserPageConfirmation {
@@ -25,6 +44,7 @@ export interface BrowserPageConfirmation {
   message: string
   error?: string
   restricted?: BrowserConfirmationDocument
+  canvasImport?: CanvasImportFeedback
   onConfirm: (document: BrowserConfirmationDocument, allowRestrictedPage?: boolean) => void
   onCancel: (options?: { closeDrawer?: boolean }) => void
   onEditUrl?: () => void

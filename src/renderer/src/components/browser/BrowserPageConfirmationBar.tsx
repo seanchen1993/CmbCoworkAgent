@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import type { DesignInteractionRecordingStatus } from "../../../../shared/design-url-import"
 import {
   controlBrowserImportRecording,
+  describeCanvasImport,
   formatBrowserPageConfirmationError,
   getBrowserPageConfirmation,
   sameBrowserDocument,
@@ -58,6 +59,7 @@ export function BrowserPageConfirmationBar({ loading, url, documentGeneration }:
   const disabled = confirmation.phase !== "ready" || loading || !/^https?:\/\//i.test(url)
   const actionDisabled = disabled || Boolean(target?.recording && recordingBusy)
   const confirmLabel = confirmation.confirmLabel ?? target?.confirmLabel ?? "确认页面并还原"
+  const canvasDetails = confirmation.canvasImport && describeCanvasImport(confirmation.canvasImport)
   return (
     <section aria-label={confirmation.title || confirmLabel}
       className="shrink-0 border-b border-border bg-background-elevated px-3 py-3 text-xs">
@@ -77,6 +79,7 @@ export function BrowserPageConfirmationBar({ loading, url, documentGeneration }:
       <p role="status" aria-live="polite" className="mt-1 text-muted-foreground">
         {confirmation.message || target?.hint}
       </p>
+      {canvasDetails && <p role="status" className="mt-1 text-muted-foreground">{canvasDetails}</p>}
       {confirmation.error && (
         <p role="alert" className="mt-2 design-chrome-error">{formatBrowserPageConfirmationError(confirmation.error)}</p>
       )}

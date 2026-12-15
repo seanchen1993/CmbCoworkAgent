@@ -4,7 +4,10 @@ import { describeLayer } from "../../apps/design-canvas/src/components/layer-pre
 
 vi.mock("../../apps/design-canvas/src/offline-fonts", () => ({
   diagnoseFonts: async () => [],
-  prepareOfflineFonts: async () => []
+  prepareOfflineFonts: async () => undefined,
+  loadOfflineFace: async () => null,
+  collectOfflineFontUses: () => ({ nodes: [], signature: "" }),
+  inspectOfflineFonts: async () => ({ missing: new Map(), pending: new Set() })
 }))
 
 describe("canvas layer selection", () => {

@@ -18,7 +18,7 @@ export async function runDomCompiler(
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)])
   deadline.throwIfAborted()
   const epoch = randomUUID()
-  const protocol = installCanvasEditorProtocol(options.resourcesDir, "dom-compiler-" + epoch)
+  const protocol = installCanvasEditorProtocol(options.resourcesDir, "dom-compiler-" + epoch, true)
   const window = new BrowserWindow({
     show: false,
     webPreferences: {

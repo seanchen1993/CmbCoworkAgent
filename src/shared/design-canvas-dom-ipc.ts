@@ -1,8 +1,5 @@
-import type {
-  CanvasDomSnapshot,
-  CompiledDomScene,
-  DomAsset
-} from "../main/services/design/canvas/dom-to-scene"
+import type { CompiledDomScene } from "../main/services/design/canvas/dom-to-scene"
+import type { CanvasDomPreviewKind, CanvasDomSnapshot, DomAsset } from "./design-canvas-dom-snapshot"
 import type { SerializedCanvasScene } from "./design-canvas"
 
 export const CANVAS_DOM_COMPILER = {
@@ -12,7 +9,10 @@ export const CANVAS_DOM_COMPILER = {
 } as const
 
 export type CanvasDomCompilerRequest =
-  | { type: "compile"; snapshot: CanvasDomSnapshot; assets: Record<string, DomAsset> }
+  | { type: "compile"; snapshot: CanvasDomSnapshot; assets: Record<string, DomAsset>; screenshotAvailable?: boolean }
   | { type: "merge"; target: SerializedCanvasScene; imported: CompiledDomScene; commandId: string }
   | { type: "merge-roots"; target: SerializedCanvasScene; imported: Pick<CompiledDomScene, "scene" | "diagnostics">; commandId: string; sourcePageId?: string }
-export type CanvasDomCompilerResult = CompiledDomScene & { preview?: Uint8Array }
+export type CanvasDomCompilerResult = CompiledDomScene & {
+  preview?: Uint8Array
+  previewKind?: CanvasDomPreviewKind
+}

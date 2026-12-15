@@ -41,7 +41,8 @@ describe("staged DOM import lifecycle", () => {
     runtime.capture.mockResolvedValue({
       snapshot: { title: "Test", bounds, children: [] },
       assets: {},
-      diagnostics: []
+      diagnostics: [],
+      preview: Uint8Array.of(2)
     })
     runtime.compile.mockResolvedValue({
       scene: { version: 1, revision: 0, pageId: "page", graph: {} },
@@ -53,7 +54,9 @@ describe("staged DOM import lifecycle", () => {
         }
       ],
       artboardId: "board",
-      preview: Uint8Array.of(1)
+      preview: Uint8Array.of(1),
+      previewKind: "canvas",
+      summary: { editableTexts: 1 }
     })
     importer = new CanvasDomImporter()
   })
@@ -75,6 +78,8 @@ describe("staged DOM import lifecycle", () => {
       status: "ready",
       width: 50,
       height: 60,
+      previewKind: "canvas",
+      summary: { editableTexts: 1 },
       diagnostics: [{ message: "https://intranet/font" }]
     })
     expect(await readdir(join(runtime.root, "canvas-dom-import"))).toEqual([])
@@ -104,6 +109,30 @@ describe("staged DOM import lifecycle", () => {
       revision: 2
     })
     expect(work).toHaveBeenCalledTimes(2)
+  })
+
+  it("labels the offline screenshot when the compiler cannot produce a preview", async () => {
+    runtime.compile.mockResolvedValueOnce({ scene: {}, artboardId: "board", diagnostics: [], previewKind: "screenshot" })
+    expect(await stage(importer, "screenshot")).toMatchObject({
+      status: "ready", previewKind: "screenshot", preview: Uint8Array.of(2)
+    })
+  })
+
+  it("keeps a canvas import usable when a sensitive page has no screenshot preview", async () => {
+    runtime.capture.mockResolvedValueOnce({ snapshot: { title: "Test", bounds, children: [], sensitiveRects: [bounds] },
+      assets: {}, diagnostics: [] })
+    runtime.compile.mockResolvedValueOnce({ scene: {}, artboardId: "board", diagnostics: [] })
+    expect(await stage(importer, "no-screenshot")).toMatchObject({ status: "ready", previewKind: undefined, preview: new Uint8Array() })
+    expect(runtime.compile).toHaveBeenLastCalledWith(expect.objectContaining({ screenshotAvailable: false }), expect.anything(), undefined)
+  })
+
+  it("strips sensitive input values before offline replay and leaves normal control values editable", async () => {
+    const { cleanCanvasReplayHtml } = await vi.importActual<typeof import("./dom-capture")>("./dom-capture")
+    const html = cleanCanvasReplayHtml('<input type="password" value="pwd"><input type="file" value="private">' +
+      '<input type="HIDDEN" value="token"><input type="text" value="customer"><textarea>visible</textarea>', vi.fn(), vi.fn())
+    expect(html).not.toMatch(/pwd|private|token/)
+    expect(html).toMatch(/value="customer"/)
+    expect(html).toMatch(/<textarea>visible<\/textarea>/)
   })
 
   it("uses the package name for a default title and normalizes custom-title retries", async () => {

@@ -4,7 +4,7 @@ import { DesignCodegenEntry } from "./codegen/DesignCodegenEntry"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
 import { validateDesignTitle } from "../../../../shared/design-title"
 import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
-import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasDiagnostic, type CanvasAttachment } from "../../../../shared/design-canvas"
+import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasAttachment } from "../../../../shared/design-canvas"
 import { DESIGN_PAGE_ASSET_MAX_FILES, type DesignPageAssetRef } from "../../../../shared/design-assets"
 import { DesignPageAssetChips } from "./DesignPageAssetChips"
 import { designPageAssetRequest } from "./session-client"
@@ -16,7 +16,7 @@ import {
 } from "@/lib/design-preview-preparation"
 import { ensureEditMode } from "../../../../shared/design-legacy-edit-mode"
 import type { DesignImportResult } from "../../../../shared/design-url-import"
-import { formatBrowserPageConfirmationError } from "@/lib/browser-page-confirmation"
+import { describeCanvasImport, formatBrowserPageConfirmationError, type BrowserImportTarget, type CanvasImportFeedback } from "@/lib/browser-page-confirmation"
 import { snapshotDesignConversionPreview } from "../../../../shared/design-conversion-preview"
 import { isSingleDesignVariant } from "../../../../shared/design-variation-policy"
 import { withDesignSessionOrder } from "../../../../shared/design-session-order"
@@ -373,7 +373,7 @@ type LocalPackageImport = {
   workspace?: string
   designSystemId: string | null
   committing?: boolean
-  canvasJob?: { id: string; entryPath: string; diagnostics?: CanvasDiagnostic[]; stopProgress?: () => void } &
+  canvasJob?: { id: string; entryPath: string; feedback?: CanvasImportFeedback; stopProgress?: () => void } &
     CanvasDomInsertAttempt
 }
 
@@ -2763,7 +2763,7 @@ export function DesignView({
           })
         }
         setCreationPageOpen(false)
-        showToast("网页已打开，可直接描述要修改的地方")
+        showToast("网页已还原为 HTML。如需编辑独立图层，请选择工具栏中的「转为矢量画布」。")
         requestAnimationFrame(() => composerRef.current?.focus())
         return { success: true }
       }
@@ -5269,7 +5269,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       onCancel={() => cancelPixsoImport()} onCommit={choice => void confirmPixsoImport(choice)} />
   )
 
-  const openWebpageImport = () => {
+  const openWebpageImport = (initialTarget?: BrowserImportTarget) => {
     if (localImportRef.current || conversionRef.current || pixsoImportRef.current || figJobRef.current || canvasCreation.current || importingSource) return
     const sessionId = currentSessionIdRef.current
     const origin: DesignBrowserImportOrigin = creationPageOpen || !sessionId
@@ -5282,7 +5282,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         await ensureWorkspaceSelected("导入网页"),
       importHtml: handleImportUrl,
       onCreated: openDomImportedSession
-    })
+    }, initialTarget)
   }
 
   const confirmLocalImport = async ({ target, entryPath, title }: { target: LocalImportTarget; entryPath: string; title?: string }) => {
@@ -5321,7 +5321,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       }
       const job = operation.canvasJob ?? { id: crypto.randomUUID(), entryPath }
       operation.canvasJob = job
-      if (!job.diagnostics) {
+      if (!job.feedback) {
         const unsubscribe = api.onDomImportProgress(({ jobId, message }) => {
           if (jobId === job.id && isCurrent()) setLocalImportProgress(message)
         })
@@ -5331,7 +5331,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             source: { type: "staged-package", stageId, entryPath } })
           if (!isCurrent()) return
           if (stage.status !== "ready") throw new Error("未能准备离线页面，请重试")
-          job.diagnostics = stage.diagnostics
+          const { summary, previewKind, diagnostics } = stage
+          job.feedback = { summary, previewKind, diagnostics }
         } finally {
           job.stopProgress?.()
           job.stopProgress = undefined
@@ -5347,9 +5348,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       if (committed.status === "conflict") throw new Error("画布已更新，请重试插入。")
       operation.canvasJob = undefined
       cancelLocalImport()
-      const warning = job.diagnostics[0]?.message
+      const details = describeCanvasImport(job.feedback)
       showToast((committed.status === "created" ? "已创建画布" : "已插入画板") +
-        (warning ? `（${warning.slice(0, 80)}）` : ""))
+        (details ? ` · ${details}` : ""))
       if (committed.status === "created")
         await openDomImportedSession(committed.session, () => sessionEpochRef.current === epoch)
     } catch (error) {
@@ -5357,7 +5358,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       const message = formatBrowserPageConfirmationError(error, "导入 HTML / ZIP 失败")
       setLocalImportError(message)
       const job = operation.canvasJob
-      if (job && (!job.diagnostics || message === "画布导入任务已过期")) {
+      if (job && (!job.feedback || message === "画布导入任务已过期")) {
         operation.canvasJob = undefined
         void api.cancelDomImport({ jobId: job.id }).catch(() => undefined)
       }
@@ -5430,7 +5431,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       if (!isCurrent()) return
       conversionRef.current = null
       setConversionProgress("")
-      showToast("已转换为矢量画布")
+      const details = describeCanvasImport(stage)
+      showToast("已转换为矢量画布" + (details ? ` · ${details}` : ""))
       await openDomImportedSession(result.session, () => sessionEpochRef.current === operation.epoch)
     } catch (error) {
       if (isCurrent()) showToast(formatBrowserPageConfirmationError(error, "转换为矢量画布失败"))
@@ -5659,7 +5661,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               </div>
               <div role="group" aria-label="插入画板" className="design-chrome-group">
                 <button type="button" className="design-chrome-control" disabled={templateDisabled}
-                  onClick={() => void openWebpageImport()}>插入网页画板</button>
+                  onClick={() => void openWebpageImport("insert")}>插入网页画板</button>
                 <button type="button" className="design-chrome-control"
                   disabled={templateDisabled || Boolean(pixsoProgress) || readyCanvasSession !== currentSessionId}
                   onClick={() => void handleImportPixso("insert")}>插入 Pixso 设计</button>

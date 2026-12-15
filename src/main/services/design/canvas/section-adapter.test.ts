@@ -6,7 +6,10 @@ import { createOpenPencilAdapter } from "../../../../../apps/design-canvas/src/o
 
 vi.mock("../../../../../apps/design-canvas/src/offline-fonts", () => ({
   diagnoseFonts: async () => [],
-  prepareOfflineFonts: async () => undefined
+  prepareOfflineFonts: async () => undefined,
+  loadOfflineFace: async () => null,
+  collectOfflineFontUses: () => ({ nodes: [], signature: "" }),
+  inspectOfflineFonts: async () => ({ missing: new Map(), pending: new Set() })
 }))
 
 it("applies and undoes an 80-op section atomically, with CAS, rollback and exact replay", async () => {

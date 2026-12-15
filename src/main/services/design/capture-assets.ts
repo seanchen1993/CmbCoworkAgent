@@ -673,10 +673,20 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
             const src = element.attrs.find((attr) => attr.name === "src")
             if (src) src.value = `${prefix}frames/${id}.html`
           } else {
+            const get = (name: string) => element.attrs.find(attr => attr.name === name)?.value
+            const width = get("data-design-canvas-frame-width")
+            const height = get("data-design-canvas-frame-height")
             element.tagName = element.nodeName = "div"
             element.attrs = element.attrs.filter((attr) =>
               ["id", "class", "style"].includes(attr.name)
             )
+            if (width && height && /^\d{1,5}$/.test(width) && /^\d{1,5}$/.test(height)) {
+              const style = element.attrs.find(attr => attr.name === "style")
+              const bounds = `;box-sizing:border-box;width:${width}px;height:${height}px;`
+              if (style) style.value += bounds
+              else element.attrs.push({ name: "style", value: bounds })
+              element.attrs.push({ name: "data-design-canvas-embedded-placeholder", value: "" })
+            }
             element.childNodes = [
               { nodeName: "#text", value: "嵌入内容暂不可读取", parentNode: element }
             ]

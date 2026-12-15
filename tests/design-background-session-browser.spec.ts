@@ -117,7 +117,28 @@ const bundle = await build({
       name: "fixture-app-store",
       setup(builder) {
         builder.onLoad({ filter: /\/lib\/store\.ts$/ }, () => ({
-          contents: `const state={loadModels:async()=>{},loadProviders:async()=>{},designMarketCreateNonce:0,consumeDesignMarketPendingCreate:()=>null}; export function useAppStore(select){window.designStoreReads=(window.designStoreReads||0)+1;return select?select(state):state;} useAppStore.getState=()=>state;`,
+          contents: `
+            const state = {
+              threads: [], sideThreads: new Map(), currentThreadId: null,
+              threadDirectoryHasMore: false, threadDirectoryLoadingMore: false,
+              workerFocusView: null, workerFocusMessagesThreadId: null, workerFocusMessages: [],
+              pluginVersion: 0, rightModule: "work", designMarketCreateNonce: 0,
+              loadModels: async () => {}, loadProviders: async () => {}, loadMoreThreads: async () => {},
+              createThread: async () => { throw new Error("This fixture does not create threads"); },
+              selectThread: async (threadId) => { state.currentThreadId = threadId; },
+              setRightModule: (module) => { state.rightModule = module; },
+              consumeDesignMarketPendingCreate: () => null
+            };
+            export function useAppStore(select) {
+              window.designStoreReads = (window.designStoreReads || 0) + 1;
+              return select ? select(state) : state;
+            }
+            useAppStore.getState = () => state;
+            useAppStore.subscribe = () => () => {};
+            export const isThreadRetired = () => false, isThreadDeletionPending = () => false;
+            export const registerSideThreadSummary = () => {}, retireRendererThread = () => {};
+            export const selectThreadSummary = () => undefined;
+          `,
           loader: "js"
         }))
         builder.onLoad({ filter: /\/api\/leanstar-requirements\.ts$/ }, () => ({
@@ -377,7 +398,10 @@ try {
     const domReady = (jobId: string) => ({
       status: "ready", jobId, title: "网页画板", width: 900, height: 600,
       preview: Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRMsAAAAASUVORK5CYII="), char => char.charCodeAt(0)),
-      diagnostics: [{ code: "fixture", severity: "warning", message: "图片无法加载" }]
+      diagnostics: [{ code: "fixture", severity: "warning", message: "图片无法加载" }],
+      previewKind: "screenshot",
+      summary: { editableTexts: 2, images: 1, vectors: 0, frames: 1, shapes: 1, layoutFallbacks: 0,
+        rasterizedNodes: 0, placeholders: 1, collapsedWrappers: 2, components: 1, instances: 2, variables: 3, variableBindings: 4 }
     })
     const canvasImport: CanvasImportFixture = {
       mode: "success", navigation: [], interactions: [], picks: 0, stages: [], commits: [],
@@ -1248,7 +1272,7 @@ try {
     const setMode = (value: string) => page.evaluate((mode) => { window.canvasImport.mode = mode }, value)
     const outcomes = (values: CanvasImportFixture["outcomes"]) =>
       page.evaluate((next) => { window.canvasImport.outcomes = next }, values)
-    const selectCanvas = () => bar.getByRole("button", { name: "转为矢量画布", exact: true }).click()
+    const selectCanvas = () => bar.getByRole("button", { name: "导入为可编辑画板", exact: true }).click()
 
     await startNew()
     await chooseSystem()
@@ -1294,8 +1318,9 @@ try {
     await outcomes(["conflict", "lost"])
     await confirmInsert.click()
     await page.getByRole("alert").filter({ hasText: /^提交响应中断$/ }).waitFor()
+    await insertBar.getByText(/2 个文字.*1 个主组件.*2 个实例.*3 个变量.*预览使用离线网页截图.*图片无法加载/).waitFor()
     await page.getByRole("button", { name: "重试导入", exact: true }).click()
-    await page.getByText(/已插入画板/).waitFor()
+    await page.getByText(/已插入画板.*1 个主组件.*2 个实例.*3 个变量/).waitFor()
     const inserted = await snapshot()
     const attempts = inserted.commits.slice(-3)
     assert.deepEqual(attempts.map(request => request.mode === "insert" && request.baseRevision), [0, 3, 3])
@@ -2411,7 +2436,7 @@ try {
   await openComposerAction("从网页导入")
   await page.getByRole("button", { name: "确认页面并编辑", exact: true }).click()
   await page.waitForFunction(sourceId => localStorage.getItem("design_last_session") !== sourceId, editingPageId)
-  await page.getByText("网页已打开，可直接描述要修改的地方", { exact: true }).waitFor()
+  await page.getByText(/网页已还原为 HTML.*转为矢量画布/).waitFor()
   const completeDraftId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(completeDraftId, editingPageId)
   const draftKeys = ["inputValue", "attachedFiles", "attachedImage", "codeContext", "selectedSkill", "selectedModelId"] as const

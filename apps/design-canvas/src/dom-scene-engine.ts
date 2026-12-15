@@ -1,5 +1,6 @@
 import { SceneGraph, type SceneNode } from "@open-pencil/scene-graph"
-import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
+import { getAxisAlignedWorldBounds, localTransformFromWorld } from "@open-pencil/scene-graph/coordinate"
+import Matrix from "@open-pencil/scene-graph/matrix"
 import { computeLayout } from "@open-pencil/core/layout"
 import { createSVGNodes } from "@open-pencil/core/io/formats/svg"
 import {
@@ -8,6 +9,10 @@ import {
   type DomSceneEngine
 } from "../../../src/main/services/design/canvas/dom-to-scene"
 import { exportSceneJson, loadSceneJson } from "./scene-json"
+import { DOM_LAYOUT_FIELDS } from "../../../src/main/services/design/canvas/dom-layout"
+import { isDomVectorSvg } from "../../../src/main/services/design/canvas/dom-svg"
+import type { DomTokenReading } from "../../../src/main/services/design/canvas/dom-design-tokens"
+import { componentizeDomLayers } from "./dom-scene-components"
 
 let colorContext: OffscreenCanvasRenderingContext2D | null | undefined
 
@@ -31,48 +36,109 @@ export const domSceneEngine: DomSceneEngine = {
     graph.updateNode(page.id, { name: title })
     return {
       pageId: page.id,
-      create: (type, parent, props) =>
-        graph.createNode(type, parent, props as Partial<SceneNode>).id,
+      create(type, parent, props) {
+        if (graph.nodes.size >= DOM_SCENE_LIMITS.sceneNodes) throw new Error("画布节点数量超出限制")
+        return graph.createNode(type, parent, props as Partial<SceneNode>).id
+      },
       get(id) {
         const { x, y, width, height } = graph.getNode(id)!
         return { x, y, width, height }
+      },
+      worldBounds: (id) => getAxisAlignedWorldBounds(graph.getNode(id)!, graph),
+      snapshotLayout(id) {
+        const root = graph.getNode(id)
+        if (!root) return []
+        const pending = [root]
+        const result = []
+        while (pending.length) {
+          const node = pending.pop()!
+          const { x, y, width, height } = node
+          result.push({ id: node.id, bounds: { x, y, width, height }, worldBounds: getAxisAlignedWorldBounds(node, graph),
+            fields: Object.fromEntries(DOM_LAYOUT_FIELDS.map(key => [key, node[key]])) })
+          pending.push(...graph.getChildren(node.id))
+        }
+        return result
       },
       update: (id, props) => {
         graph.updateNode(id, props as Partial<SceneNode>)
       },
       layout: (id) => computeLayout(graph, id),
-      svg(parent, source, bounds) {
-        if (
-          (source.match(/</g)?.length ?? 0) > 500 ||
-          /<!|\bon[\w:-]+\s*=|\b(?:href|style)\s*=|(?:url\s*\((?!#[\w.-]{1,128}\)))/i.test(source) ||
-          [...source.matchAll(/<\/?([\w:-]+)/g)].some(
-            ([, tag]) => !/^(svg|g|path|rect|circle|ellipse|line|polyline|polygon|defs|linearGradient|radialGradient|stop)$/.test(tag)
-          )
-        )
-          return
-        const definitions = new Set([...source.matchAll(/<(?:linearGradient|radialGradient)\b[^>]*\bid\s*=\s*["']([\w.-]{1,128})["']/g)]
-          .map(match => match[1]))
-        if ([...source.matchAll(/url\(#([\w.-]{1,128})\)/gi)].some(match => !definitions.has(match[1]))) return
+      transform(id, transform) {
+        const node = graph.getNode(id)!
+        const { x, y, rotation, flipX, flipY, originX, originY } = transform
+        const local = Matrix.multiply(Matrix.translated(node.x + x, node.y + y),
+          Matrix.rotated(rotation * Math.PI / 180, originX, originY), Matrix.scaled(flipX ? -1 : 1, flipY ? -1 : 1, originX, originY))
+        const placement = localTransformFromWorld({ ...node, flipX }, local, Matrix.identity())
+        if (placement) graph.updateNode(id, placement)
+      },
+      svg(parent, source, bounds, name) {
+        if (!isDomVectorSvg(source)) return
+        const before = sequence
+        const rollback = () => {
+          for (let index = before; index < sequence; index++) {
+            const id = `dom_node_${index}`
+            if (graph.getNode(id)?.parentId === parent) graph.deleteNode(id)
+          }
+        }
         try {
           const node = createSVGNodes(graph, parent, source, { x: bounds.x, y: bounds.y })
-          if (!node) return
           if (
-            graph.nodes.size > DOM_SCENE_LIMITS.nodes ||
+            !node || graph.nodes.size > DOM_SCENE_LIMITS.sceneNodes ||
             Math.abs(node.width - bounds.width) > 2 ||
             Math.abs(node.height - bounds.height) > 2
           ) {
-            graph.deleteNode(node.id)
+            rollback()
             return
           }
-          graph.updateNode(node.id, { fills: [], clipsContent: false })
+          graph.updateNode(node.id, { name: name ?? node.name, fills: [], clipsContent: false })
           return node.id
         } catch {
+          rollback()
           return
         }
       },
       image: (asset) => {
         graph.images.set(asset.hash, asset.bytes)
       },
+      readTokenFields(id, origins) {
+        const node = graph.getNode(id)!
+        const readings: DomTokenReading[] = []
+        const read = (field: string, kind: DomTokenReading["kind"], value: DomTokenReading["value"] | null) => {
+          if (typeof value === "number" ? Number.isFinite(value) && value >= 0 && value <= 4096
+            : value && [value.r, value.g, value.b, value.a].every(Number.isFinite))
+            readings.push({ nodeId: id, field, kind, value: value!, origin: origins[field] })
+        }
+        for (const field of ["fills", "strokes"] as const) node[field].forEach((paint, index) => {
+          if (paint.type === "SOLID" && paint.visible !== false) read(`${field}/${index}/color`, "color", paint.color)
+        })
+        if (node.type === "TEXT") read("fontSize", "font-size", node.fontSize)
+        if (!node.independentCorners && node.cornerRadius > 0) read("cornerRadius", "radius", node.cornerRadius)
+        if (node.layoutMode !== "NONE") {
+          for (const field of ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"] as const)
+            read(field, "spacing", node[field])
+          for (const field of node.layoutMode === "GRID" ? ["gridColumnGap", "gridRowGap"] as const
+            : ["itemSpacing", "counterAxisSpacing"] as const) read(field, "spacing", node[field])
+        }
+        return readings
+      },
+      installTokens(tokens) {
+        if (!tokens.length) return { variables: 0, variableBindings: 0 }
+        const collection = graph.createCollection("网页设计令牌")
+        graph.renameMode(collection.id, collection.defaultModeId, "抓取样式")
+        let variableBindings = 0
+        for (const token of tokens) {
+          const variable = graph.createVariable(token.name, token.kind === "color" ? "COLOR" : "FLOAT", collection.id, token.value)
+          variable.description = token.cssName ? `网页 CSS 自定义属性 ${token.cssName}` : "从网页中的重复样式提取"
+          if (token.cssName) variable.codeSyntax = { WEB: token.cssName }
+          if (token.kind !== "color") variable.unit = "px"
+          for (const { nodeId, field } of token.bindings) {
+            graph.bindVariable(nodeId, field, variable.id)
+            variableBindings++
+          }
+        }
+        return { variables: tokens.length, variableBindings }
+      },
+      componentize: (name, ids) => componentizeDomLayers(graph, name, ids, DOM_SCENE_LIMITS.sceneNodes),
       serialize: () => JSON.parse(exportSceneJson(graph, page.id, 0))
     }
   },

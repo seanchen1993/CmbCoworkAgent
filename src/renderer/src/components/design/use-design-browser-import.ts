@@ -4,6 +4,7 @@ import type { DesignSessionSnapshot } from "../../../../shared/managed-design-se
 import {
   clearBrowserPageConfirmation,
   controlBrowserImportRecording,
+  describeCanvasImport,
   formatBrowserPageConfirmationError,
   getBrowserPageConfirmation,
   sameBrowserDocument,
@@ -54,19 +55,19 @@ interface Flow {
 
 const htmlEdit = {
   id: "edit", label: "还原为 HTML", confirmLabel: "确认页面并还原", busyLabel: "正在还原…",
-  hint: "在地址栏打开目标网页。可先录制需要保留的交互，再还原页面。", recording: true
+  hint: "保存为可编辑的 HTML 页面。可以先录制需要保留的交互。", recording: true
 } as const
 const reference = {
   id: "reference", label: "添加为参考", confirmLabel: "确认并添加参考", busyLabel: "正在添加参考…",
   hint: "确认后将当前网页快照添加到设计的参考附件。"
 } as const
 const canvas = {
-  id: "canvas", label: "转为矢量画布", confirmLabel: "确认页面并创建画布", busyLabel: "正在创建画布…",
-  hint: "确认后将当前网页转换为新的离线矢量画布。"
+  id: "canvas", label: "导入为可编辑画板", confirmLabel: "确认页面并创建画布", busyLabel: "正在创建画布…",
+  hint: "新建画布。文字、图片和矢量可分别选择和编辑。"
 } as const
 const insert = {
   id: "insert", label: "插入网页画板", confirmLabel: "确认页面并插入画板", busyLabel: "正在插入画板…",
-  hint: "在地址栏打开目标网页，完成登录后确认插入。"
+  hint: "将网页作为可编辑画板插入当前画布。需要时请先登录。"
 } as const
 
 function targetsFor(origin: DesignBrowserImportOrigin): readonly BrowserConfirmationTarget[] {
@@ -164,7 +165,8 @@ export function useDesignBrowserImport({
     }
   }, [cancel])
 
-  async function open(origin: DesignBrowserImportOrigin, strategies: DesignBrowserImportStrategies) {
+  async function open(origin: DesignBrowserImportOrigin, strategies: DesignBrowserImportStrategies,
+    initialTarget?: BrowserImportTarget) {
     if (active.current || getBrowserPageConfirmation()) {
       showToast("请先结束当前的网页操作。")
       return
@@ -172,7 +174,7 @@ export function useDesignBrowserImport({
     const targets = targetsFor(origin)
     const flow: Flow = {
       id: crypto.randomUUID(), epoch: epoch.current, workspaceAtStart: scope.current.workspacePath,
-      origin, targets, target: targets[0]
+      origin, targets, target: targets.find(target => target.id === initialTarget) ?? targets[0]
     }
     active.current = flow
     setBusy(true)
@@ -189,7 +191,7 @@ export function useDesignBrowserImport({
       const updateReady = (error?: string, restricted?: BrowserConfirmationDocument, retry = false) => {
         updateBrowserPageConfirmation(flow.id, {
           phase: "ready", message: retry ? "可重试提交已抓取的页面。" : "",
-          confirmLabel: retry ? "重试导入" : undefined, error, restricted
+          confirmLabel: retry ? "重试导入" : undefined, error, restricted, canvasImport: flow.attempt?.stage
         })
       }
       const changeDocument = (document: BrowserConfirmationDocument) => {
@@ -254,6 +256,7 @@ export function useDesignBrowserImport({
               attempt.stage = stage
             } finally { unsubscribe() }
           }
+          updateBrowserPageConfirmation(flow.id, { canvasImport: attempt.stage })
           onProgress(selected.busyLabel)
           const result = origin.kind === "canvas"
             ? await insertImportedDom(attempt.id, origin.sessionId, workspace, matches, attempt)
@@ -267,9 +270,9 @@ export function useDesignBrowserImport({
           }
           flow.attempt = undefined
           cancel()
-          const warning = attempt.stage.diagnostics[0]?.message
+          const details = describeCanvasImport(attempt.stage)
           showToast((result.status === "created" ? "已创建画布" : "已插入画板") +
-            (warning ? `（${warning.slice(0, 80)}）` : ""))
+            (details ? ` · ${details}` : ""))
           if (result.status === "created") await strategies.onCreated(result.session, () => inScope(flow))
         } catch (error) {
           if (!matches()) return
@@ -292,7 +295,8 @@ export function useDesignBrowserImport({
           clearRecording(flow)
           flow.target = next
           updateBrowserPageConfirmation(flow.id, {
-            selectedTarget: target, message: "", error: undefined, restricted: undefined, confirmLabel: undefined
+            selectedTarget: target, message: "", error: undefined, restricted: undefined, confirmLabel: undefined,
+            canvasImport: undefined
           })
         }
       })

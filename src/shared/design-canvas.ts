@@ -8,6 +8,7 @@ export {
 import type { CanvasPixsoImportCommit, CanvasPixsoImportRequest, CanvasPixsoImportStage } from "./design-canvas-pixso-ipc"
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
 import type { CanvasEditorThemeUpdate, CanvasThemeSnapshot, CanvasThemeUpdate } from "./design-canvas-theme"
+import type { CanvasDomImportSummary, CanvasDomPreviewKind } from "./design-canvas-dom-snapshot"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
 export const DESIGN_CANVAS_SCHEME = "design-canvas"
 export const DESIGN_CANVAS_HOST = "editor"
@@ -398,7 +399,7 @@ export type CanvasDomSource =
       expectedArtifactRevision: number
       expectedTweakRevision?: number
       variationId: import("./design-package").DesignPreviewVariationId
-      renderedPreview?: { html: string; width: number; height: number }
+      renderedPreview?: { html: string; width: number; height: number; hasLiveControlState?: boolean }
     }
 export interface CanvasDomImportRequest {
   requestId: string
@@ -407,7 +408,7 @@ export interface CanvasDomImportRequest {
 }
 export type CanvasDomImportStage =
   | { status: "choose-entry"; jobId: string; entries: string[]; defaultEntry: string }
-  | { status: "ready"; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array }
+  | { status: "ready"; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array; summary?: CanvasDomImportSummary; previewKind?: CanvasDomPreviewKind }
   | { status: "needs_user_action"; error: string }
   | { status: "cancelled" }
 export type CanvasDomImportCommit = { jobId: string; commandId: string } & (

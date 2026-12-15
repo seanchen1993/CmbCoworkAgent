@@ -120,6 +120,15 @@ export async function extractDesignPageSnapshot(options?: {
     else target.removeAttribute("src")
     for (const attr of ["srcset", "sizes", "loading"]) target.removeAttribute(attr)
   }
+  const captureControl = (source: Element, target: Element) => {
+    if (source instanceof HTMLInputElement) {
+      if (["password", "file", "hidden"].includes(source.type)) target.removeAttribute("value")
+      else target.setAttribute("value", source.value)
+      target.toggleAttribute("checked", source.checked)
+    }
+    if (source instanceof HTMLTextAreaElement) target.textContent = source.value
+    if (source instanceof HTMLOptionElement) target.toggleAttribute("selected", source.selected)
+  }
   const captureEmbedded = (source: Element, target: Element) => {
     if (!(source instanceof HTMLIFrameElement || source instanceof HTMLObjectElement || source instanceof HTMLEmbedElement)) return
     const bridge = options ? (window as unknown as Record<string, { slots?: WeakMap<Element, string> }>)[options.bridgeKey] : undefined
@@ -136,11 +145,16 @@ export async function extractDesignPageSnapshot(options?: {
       ])
         target.removeAttribute(attr)
       target.setAttribute("data-design-capture-frame", id)
+      if (options?.canvas) {
+        target.setAttribute("data-design-canvas-frame-width", String(source.offsetWidth))
+        target.setAttribute("data-design-canvas-frame-height", String(source.offsetHeight))
+      }
       target.setAttribute("src", `frames/${id}.html`)
       target.setAttribute("sandbox", "allow-scripts allow-same-origin")
       return
     }
     const placeholder = document.createElement("div")
+    if (options?.canvas) placeholder.setAttribute("data-design-canvas-embedded-placeholder", "")
     for (const attr of [...target.attributes]) if (["id", "class", "style"].includes(attr.name)) placeholder.setAttribute(attr.name, attr.value)
     const computed = getComputedStyle(source)
     placeholder.style.width = computed.width
@@ -161,13 +175,7 @@ export async function extractDesignPageSnapshot(options?: {
     if (source instanceof HTMLStyleElement || source instanceof HTMLLinkElement) {
       if (source.sheet) captureSheet(source.sheet as CSSStyleSheet, target)
     }
-    if (source instanceof HTMLInputElement) {
-      if (["password", "file", "hidden"].includes(source.type)) target.removeAttribute("value")
-      else target.setAttribute("value", source.value)
-      target.toggleAttribute("checked", source.checked)
-    }
-    if (source instanceof HTMLTextAreaElement) target.textContent = source.value
-    if (source instanceof HTMLOptionElement) target.toggleAttribute("selected", source.selected)
+    captureControl(source, target)
     if (source instanceof HTMLImageElement) captureImage(source, target)
     if (source instanceof HTMLCanvasElement) {
       try {
@@ -175,6 +183,7 @@ export async function extractDesignPageSnapshot(options?: {
         if (data === "data:,") throw new Error("Canvas 没有可保存的图像")
         const image = document.createElement("img")
         for (const attr of [...target.attributes]) image.setAttribute(attr.name, attr.value)
+        if (options?.canvas) image.setAttribute("data-design-capture-canvas", "")
         image.src = data
         image.style.width = getComputedStyle(source).width
         image.style.height = getComputedStyle(source).height
@@ -188,6 +197,45 @@ export async function extractDesignPageSnapshot(options?: {
   }
   // Flatten open shadow trees. Inline computed styles preserve scoped styling.
   let shadowNodes = 0
+  let shadowPseudo = 0
+  function copyShadowStyle(source: Element, target: Element) {
+    const computed = getComputedStyle(source)
+    const sensitive = source instanceof HTMLInputElement && /^(password|file|hidden)$/.test(source.type)
+    target.setAttribute("style", [...computed].filter(key => !sensitive || key !== "content")
+      .map(key => `${key}:${computed.getPropertyValue(key)};`).join(""))
+    captureControl(source, target)
+    if (!options?.canvas || shadowPseudo >= 300 || sensitive) return
+    const attributes = ["content", "display", "position", "left", "top", "right", "bottom", "width", "height", "margin",
+      "padding", "border", "border-radius", "background", "color", "font", "letter-spacing", "line-height", "white-space",
+      "vertical-align", "text-decoration", "opacity", "transform"]
+    for (const pseudo of computed.display === "list-item" ? ["before", "after", "marker"] : ["before", "after"]) {
+      const css = getComputedStyle(source, `::${pseudo}`)
+      if (!css.content || css.content === "none" || css.content === "normal") continue
+      const key = String(shadowPseudo++)
+      const attr = `data-design-canvas-shadow-${pseudo}`
+      target.setAttribute(attr, key)
+      const declarations = attributes.map(name => [name, css.getPropertyValue(name)]).filter(([, value]) => value && !/[{}]/.test(value))
+        .map(([name, value]) => `${name}:${value};`).join("")
+      extraStyles.push(absoluteCss(`[${attr}="${key}"]::${pseudo}{${declarations.slice(0, 1024)}}`, document.baseURI))
+      if (shadowPseudo >= 300) break
+    }
+  }
+
+  function markUnavailableShadow(source: Element, target: Element) {
+    if (!source.tagName.includes("-") || source.children.length || !visible(source)) return
+    if (options?.canvas) {
+      const rect = source.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        target.setAttribute("data-design-canvas-shadow-placeholder", "")
+        const style = (target as HTMLElement).style
+        style.display = getComputedStyle(source).display === "inline" ? "inline-block" : getComputedStyle(source).display
+        style.width = `${rect.width}px`
+        style.height = `${rect.height}px`
+        style.boxSizing = "border-box"
+      }
+    }
+    warn("custom_element", "部分自定义组件可能包含无法读取的内部内容，请检查预览。")
+  }
   const copyShadow = async (source: Element, target: Element, depth: number): Promise<void> => {
     if (depth > 8) {
       warn("shadow_depth", "部分深层组件未能完整提取。")
@@ -206,20 +254,33 @@ export async function extractDesignPageSnapshot(options?: {
         const copy = copies[index]
         if (!copy) continue
         captureOpenLayer(node, copy)
-        const computed = getComputedStyle(node)
-        copy.setAttribute(
-          "style",
-          [...computed].map((key) => `${key}:${computed.getPropertyValue(key)};`).join("")
-        )
+        copyShadowStyle(node, copy)
         if (node.tagName === "SLOT") {
           const slot = node as HTMLSlotElement
-          copy.replaceChildren(
-            ...slot.assignedNodes({ flatten: true }).map((child) => child.cloneNode(true))
-          )
+          const assigned = slot.assignedNodes({ flatten: true })
+          if (assigned.length) copy.replaceChildren(...assigned.map(child => child.cloneNode(true)))
+          if (options?.canvas) for (const [slotIndex, child] of assigned.entries()) {
+            if (child.nodeType !== 1) continue
+            const element = child as Element
+            const clone = copy.childNodes[slotIndex] as Element
+            const originals = [element, ...element.querySelectorAll("*")]
+            const clones = [clone, ...clone.querySelectorAll("*")]
+            shadowNodes += originals.length
+            if (shadowNodes > 5000) throw new Error("组件内部元素过多，请缩小页面范围后重试")
+            for (const [assignedIndex, item] of originals.entries()) {
+              const target = clones[assignedIndex]
+              copyShadowStyle(item, target)
+              if (item instanceof HTMLImageElement) captureImage(item, target)
+              captureEmbedded(item, target)
+              if (item.shadowRoot) await copyShadow(item, target, depth + 1)
+              else markUnavailableShadow(item, target)
+            }
+          }
         }
         if (node instanceof HTMLImageElement) captureImage(node, copy)
         captureEmbedded(node, copy)
         await copyShadow(node, copy, depth + 1)
+        if (!node.shadowRoot) markUnavailableShadow(node, copy)
       }
       target.querySelectorAll("style,link[rel~=stylesheet i]").forEach((node) => node.remove())
       warn("shadow_dom", "开放 Shadow DOM 已转换为普通元素，组件交互不随快照迁移。")
@@ -228,8 +289,7 @@ export async function extractDesignPageSnapshot(options?: {
   for (const [index, source] of sourceNodes.entries()) {
     if (source.closest("[data-sites-widget]")) continue
     if (source.shadowRoot) await copyShadow(source, clonedNodes[index], 0)
-    else if (source.tagName.includes("-") && !source.children.length && visible(source))
-      warn("custom_element", "部分自定义组件可能包含无法读取的内部内容，请检查预览。")
+    else markUnavailableShadow(source, clonedNodes[index])
   }
   for (const sheet of document.adoptedStyleSheets ?? []) {
     try {

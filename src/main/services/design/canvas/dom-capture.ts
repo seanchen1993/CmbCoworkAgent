@@ -10,8 +10,10 @@ import { DESIGN_CANVAS_CAPTURE_SCHEME } from "../../../../shared/design-canvas"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
 import { canvasHash } from "./document-store"
 import { publicCaptureMessage } from "./dom-origin"
-import { DOM_SCENE_LIMITS, type DomAsset, type DomSnapshotNode } from "./dom-to-scene"
+import { DOM_SCENE_LIMITS } from "./dom-to-scene"
+import { DOM_SNAPSHOT_LIMITS, type DomAsset, type DomSnapshotNode } from "../../../../shared/design-canvas-dom-snapshot"
 import { extractCanvasDom } from "./dom-snapshot"
+import { mayCaptureDomPreview } from "./dom-svg"
 import type { CanvasDiagnostic } from "../../../../shared/design-canvas"
 
 type HtmlNode = DefaultTreeAdapterMap["node"]
@@ -54,7 +56,7 @@ function cleanCss(css: string, report: (url: string) => void) {
   return css.replace(/data:[^"'\s)]+/gi, (value) => (rasterData(value) ? value : "about:blank"))
 }
 
-function cleanHtml(html: string, report: (url: string) => void, script: () => void) {
+export function cleanCanvasReplayHtml(html: string, report: (url: string) => void, script: () => void) {
   const doc = parse(html)
   const pending: HtmlNode[] = [doc]
   while (pending.length) {
@@ -218,7 +220,7 @@ export async function captureOfflineDom(
         let bytes = await readFile(file.file, { signal: deadline })
         if (file.type === "text/html")
           bytes = Buffer.from(
-            cleanHtml(bytes.toString("utf8"), report, () =>
+            cleanCanvasReplayHtml(bytes.toString("utf8"), report, () =>
               warn("static_html", "离线画布仅使用 HTML 和样式，页面脚本已停用")
             )
           )
@@ -270,7 +272,7 @@ export async function captureOfflineDom(
     const snapshot = await abortableCapture<Awaited<ReturnType<typeof extractCanvasDom>>>(
       contents.executeJavaScriptInIsolatedWorld(998, [
         {
-          code: `(${extractCanvasDom.toString()})(${DOM_SCENE_LIMITS.nodes}, ${DOM_SCENE_LIMITS.depth})`
+          code: `(${extractCanvasDom.toString()})(${DOM_SNAPSHOT_LIMITS.nodes}, ${DOM_SNAPSHOT_LIMITS.depth}, ${JSON.stringify(DOM_SNAPSHOT_LIMITS)})`
         }
       ]),
       deadline
@@ -315,7 +317,8 @@ export async function captureOfflineDom(
       return result
     }
     const pending: DomSnapshotNode[] = [...snapshot.children]
-    let rasterized = 0
+    let svgBytes = 0
+    const svgs = new Map<string, string | undefined>()
     while (pending.length) {
       deadline.throwIfAborted()
       const node = pending.pop()!
@@ -328,56 +331,32 @@ export async function captureOfflineDom(
         ))
       }
       pending.push(...(node.children ?? []))
-      if (original && !node.asset && !node.svg) {
+      if (original && !node.asset && !node.svg && !node.rasterSvg) {
         const file = resource(original)
         if (file?.type === "image/svg+xml") {
-          const size = (await lstat(file.file).catch(() => undefined))?.size ?? Infinity
-          if (size <= DOM_SCENE_LIMITS.svg) {
-            const source = await readFile(file.file, { encoding: "utf8", signal: deadline }).catch(() => undefined)
-            if (source) { node.kind = "svg"; node.svg = source }
+          if (!svgs.has(original)) {
+            const size = (await lstat(file.file).catch(() => undefined))?.size ?? Infinity
+            svgs.set(original, size <= DOM_SCENE_LIMITS.svg && svgBytes + size <= DOM_SCENE_LIMITS.captureAssets
+              ? await readFile(file.file, { encoding: "utf8", signal: deadline }).catch(() => undefined) : undefined)
+          }
+          const source = svgs.get(original)
+          if (source && svgBytes + Buffer.byteLength(source) <= DOM_SCENE_LIMITS.captureAssets) {
+            svgBytes += Buffer.byteLength(source)
+            node.kind = "svg"
+            node.svg = source
           }
         }
       }
-      const svg =
-        node.kind === "svg" || (original && /(?:\.svg(?:[?#]|$)|^data:image\/svg)/i.test(original))
-      const box = node.bounds
-      if (
-        svg &&
-        rasterized < 16 &&
-        box.x >= 0 &&
-        box.y >= 0 &&
-        box.x + box.width <= dimension(input.viewport?.width ?? 1440) &&
-        box.y + box.height <= dimension(input.viewport?.height ?? 1000)
-      ) {
-        rasterized++
-        try {
-          node.fallback = add(
-            (
-              await abortableCapture(
-                contents.capturePage({
-                  x: Math.floor(box.x),
-                  y: Math.floor(box.y),
-                  width: Math.ceil(box.width),
-                  height: Math.ceil(box.height)
-                }),
-                deadline
-              )
-            ).toPNG()
-          )
-          if (node.kind !== "svg") {
-            node.asset = node.fallback
-            warn("svg_fallback", "部分 SVG 图片保留为栅格图层")
-          }
-        } catch {
-          deadline.throwIfAborted()
-        }
+      if (original && !node.asset && !node.svg && !node.rasterSvg) {
+        node.assetMissing = true
+        warn("missing_image", "部分图片无法读取，已保留图层位置")
       }
-      if (original && !node.asset && !node.svg) warn("missing_image", "部分图片无法读取，已保留图层位置")
     }
-    const png = (await abortableCapture(contents.capturePage(), deadline))
-      .resize({ width: 640 })
-      .toPNG()
-    return { snapshot, assets, diagnostics, preview: Uint8Array.from(png) }
+    // SVG fallback rendering uses asset pixels only. The only remaining page screenshot is the optional preview.
+    const preview = mayCaptureDomPreview(snapshot) ? Uint8Array.from(
+      (await abortableCapture(contents.capturePage(), deadline)).resize({ width: 640 }).toPNG()
+    ) : undefined
+    return { snapshot, assets, diagnostics, preview }
   } finally {
     deadline.removeEventListener("abort", destroy)
     destroy()

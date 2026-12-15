@@ -41,4 +41,5 @@ export function checkCanvasImagePixels(bytes: Uint8Array, maxPixels = 40_000_000
   }
   if (!width || !height || width * height > maxPixels)
     throw new Error("图片格式无法校验或像素数超限")
+  return { width, height }
 }

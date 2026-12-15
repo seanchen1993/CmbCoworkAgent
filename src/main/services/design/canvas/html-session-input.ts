@@ -26,7 +26,7 @@ export async function prepareHtmlSessionInput(
   const preview = source.renderedPreview
   if (typeof preview?.html === "string" && Buffer.byteLength(preview.html) > DESIGN_CONVERSION_HTML_MAX_BYTES)
     throw new Error("待转换预览超过 15 MB 限制")
-  const previewHtml = hasPageScript && typeof preview?.html === "string" && preview.html.trim()
+  const previewHtml = (hasPageScript || preview?.hasLiveControlState === true) && typeof preview?.html === "string" && preview.html.trim()
     ? materializeTweaks(preview.html, state.tweaks, false) : undefined
   const variation = source.variationId
   const variantStyle = variation

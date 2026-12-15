@@ -3,6 +3,36 @@ export function snapshotDesignConversionPreview(doc: Document, maxBytes: number)
   const view = doc.defaultView
   if (!doc.body || !view || doc.readyState === "loading") return null
   const clone = doc.documentElement.cloneNode(true) as HTMLElement
+  let hasLiveControlState = false
+  const controls = "input,textarea,option"
+  const copies = [...clone.querySelectorAll(controls)]
+  for (const [index, element] of [...doc.querySelectorAll(controls)].entries()) {
+    const copy = copies[index]
+    switch (element.localName) {
+      case "input": {
+        const input = element as HTMLInputElement
+        if (/^(password|file|hidden)$/.test(input.type)) copy.removeAttribute("value")
+        else {
+          hasLiveControlState ||= input.value !== input.defaultValue || input.checked !== input.defaultChecked
+          copy.setAttribute("value", input.value)
+          copy.toggleAttribute("checked", input.checked)
+        }
+        break
+      }
+      case "textarea": {
+        const textarea = element as HTMLTextAreaElement
+        hasLiveControlState ||= textarea.value !== textarea.defaultValue
+        copy.textContent = textarea.value
+        break
+      }
+      case "option": {
+        const option = element as HTMLOptionElement
+        hasLiveControlState ||= option.selected !== option.defaultSelected
+        copy.toggleAttribute("selected", option.selected)
+        break
+      }
+    }
+  }
   const hostSelector = "[data-design-host-runtime],[data-design-editor-mode],[data-design-host-overlay]"
   const runtimeAttributes = new Set([
     "data-design-preview-node",
@@ -51,5 +81,5 @@ export function snapshotDesignConversionPreview(doc: Document, maxBytes: number)
   }
   const html = "<!DOCTYPE html>\n" + clone.outerHTML
   if (new TextEncoder().encode(html).length > maxBytes) return null
-  return { html, width: view.innerWidth, height: view.innerHeight }
+  return { html, width: view.innerWidth, height: view.innerHeight, hasLiveControlState }
 }

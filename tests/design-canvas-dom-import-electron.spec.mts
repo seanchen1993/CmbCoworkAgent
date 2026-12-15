@@ -70,11 +70,25 @@ const markup = (
   asset: string,
   extra = ""
 ): string => `<!doctype html><title>Intranet dashboard</title>
-  <style>body{margin:0} section{display:flex;gap:8px;width:300px;height:24px;align-items:center}
-  section div{width:20px;height:20px;background:rgb(50,60,70)}</style>
+  <style>:root{--color-card:#17335a;--font-size-label:14px;--color-private-key:red}
+  body{margin:0} section{display:flex;gap:8px;width:300px;height:24px;align-items:center}
+  section div{width:20px;height:20px;background:rgb(50,60,70)}
+  .order-grid{display:grid;grid-template-columns:45px 45px;grid-template-rows:20px;column-gap:10px;width:100px}
+  .order-grid div{grid-column:1/span 2;background:#ddd}.status::before{content:"状态："}
+  .product-card{width:144px;height:32px;line-height:32px;padding-left:8px;background:var(--color-card);color:white;font-size:var(--font-size-label)}
+  .stack{position:relative;isolation:isolate;height:20px}.stack div{position:absolute;width:22px;height:16px;background:#ddd}
+  .stack .under{z-index:-2}.stack .over{z-index:2}table{border-collapse:collapse}td,th{border:1px solid #888}</style>
   <section><div></div><div></div></section><p>Editable dashboard</p><img width="20" height="20" src="${asset}">
+  <nav><div><button>提交</button></div></nav><div><p>你好 <strong>🌍世界</strong><br>下一行</p></div>
+  <div class="order-grid"><div class="status">已完成</div></div>
+  <article class="product-card">Alpha</article><article class="product-card">Beta</article>
+  <table><thead><tr><th colspan="2">订单</th></tr></thead><tbody><tr><td>一</td><td>二</td></tr></tbody></table>
+  <div class="stack" aria-label="堆叠示例"><div class="over" aria-label="顶层"></div><div class="under" aria-label="底层"></div></div>
+  <input aria-label="负责人" value="采购组"><textarea>交付说明</textarea><select><option selected>公开</option></select>
   <input type="hidden" value="hidden-secret"><input type="file" value="file-secret"><input type="password" style="display:none" value="password-secret">
-  <svg width="16" height="16" viewBox="0 0 16 16"><path fill="#aa1122" d="M0 0h16v16z"/></svg>${extra}`
+  <svg width="16" height="16" viewBox="0 0 16 16"><path fill="#aa1122" d="M0 0h16v16z"/></svg>
+  <svg width="16" height="16" viewBox="0 0 16 16"><defs><clipPath id="dot"><circle cx="8" cy="8" r="6"/></clipPath></defs>
+  <rect width="16" height="16" fill="#aa1122" clip-path="url(#dot)"/></svg>${extra}`
 const assetServer = createServer((request, response) => {
   const path = request.url ?? ""
   assetHits.push(path)
@@ -381,6 +395,11 @@ try {
     })
   )
   assert.equal(local.status, "ready")
+  assert.ok(local.summary && local.summary.editableTexts >= 3 && local.summary.collapsedWrappers >= 2)
+  assert.ok(local.summary.rasterizedNodes >= 1, JSON.stringify(local.diagnostics))
+  assert.ok((local.summary.components ?? 0) >= 1 && (local.summary.instances ?? 0) >= 2)
+  assert.ok((local.summary.variables ?? 0) >= 2 && (local.summary.variableBindings ?? 0) >= 4)
+  assert.ok(local.previewKind === "canvas" || local.previewKind === "screenshot")
   assert.ok(Object.keys(local.preview).length > 0)
   assert.ok(
     local.diagnostics.some((item: { code: string }) => item.code === "missing_external_asset")
@@ -404,6 +423,33 @@ try {
   const raw = await readFile(join(durable, "revisions/0.json"), "utf8")
   assert.doesNotMatch(raw, /hidden-secret|file-secret|password-secret|query-secret/)
   assert.match(raw, /Editable dashboard/)
+  assert.match(raw, /主导航/)
+  assert.match(raw, /按钮 · 提交/)
+  assert.match(raw, /"text":"你好 🌍世界\\n下一行"/u)
+  assert.match(raw, /"styleRuns":\[\{"start":3,"length":4,.*?"fontWeight":700/)
+  assert.match(raw, /"layoutMode":"GRID"/)
+  assert.match(raw, /"text":"状态：已完成"/)
+  assert.match(raw, /"text":"采购组"/)
+  assert.match(raw, /"text":"交付说明"/)
+  assert.match(raw, /"name":"表头单元格"/)
+  assert.doesNotMatch(raw, /--color-private-key/)
+  type LayerRef = { id: string; type: string; name: string; parentId: string; childIds: string[]; componentId?: string;
+    boundVariables?: Record<string, string> }
+  function links(json: string) {
+    const graph = JSON.parse(json).scene.graph
+    const nodes = new Map<string, LayerRef>(graph.nodes.entries)
+    const variables = new Map<string, { codeSyntax?: { WEB?: string } }>(graph.variables.entries)
+    for (const layer of nodes.values()) {
+      if (layer.type === "INSTANCE") assert.equal(nodes.get(layer.componentId!)?.type, "COMPONENT")
+      for (const id of Object.values(layer.boundVariables ?? {})) assert.ok(variables.has(id))
+    }
+    return { nodes, variables }
+  }
+  const firstLinks = links(raw)
+  const firstInstanceCount = [...firstLinks.nodes.values()].filter(node => node.type === "INSTANCE").length
+  assert.ok([...firstLinks.variables.values()].some(variable => variable.codeSyntax?.WEB === "--color-card"))
+  const stack = [...firstLinks.nodes.values()].find(layer => layer.name === "堆叠示例")!
+  assert.deepEqual(stack.childIds.map(id => firstLinks.nodes.get(id)?.name), ["底层", "顶层"])
   assert.match(raw, /"type":"VECTOR"/)
   assert.match(raw, /"layoutMode":"HORIZONTAL"/)
   assert.equal(Object.keys(JSON.parse(raw).assets).length >= 1, true)
@@ -472,7 +518,12 @@ try {
   }
   const textCount = async (): Promise<number> =>
     (await layers()).filter((node) => node.text === "Editable dashboard").length
+  const instanceCount = async () => (await layers()).filter(node => node.type === "INSTANCE").length
   assert.equal(await textCount(), 2)
+  assert.ok(await instanceCount() >= 4)
+  const insertedLinks = links(await readFile(join(durable, "revisions/2.json"), "utf8"))
+  assert.ok(insertedLinks.variables.size > firstLinks.variables.size)
+  assert.ok([...insertedLinks.nodes.values()].some(node => node.type === "INSTANCE" && node.componentId?.startsWith("dom_insert-single_")))
   await call(CANVAS_API.history, {
     ...attachment,
     action: "undo",
@@ -480,6 +531,7 @@ try {
     baseRevision: 2
   })
   assert.equal(await textCount(), 1)
+  assert.equal(await instanceCount(), firstInstanceCount)
   await call(CANVAS_API.history, {
     ...attachment,
     action: "redo",
@@ -487,6 +539,8 @@ try {
     baseRevision: 3
   })
   assert.equal(await textCount(), 2)
+  const redoneInstances = await instanceCount()
+  assert.ok(redoneInstances >= 4)
   assert.deepEqual(assetHits, [])
 
   const imagesBefore = siteHits.filter((path) => path === "/image.png").length
@@ -593,6 +647,7 @@ try {
   assert.equal(reopened.status, "ready")
   assert.equal(reopened.revision, 4)
   assert.equal(await textCount(), 2)
+  assert.equal(await instanceCount(), redoneInstances)
   console.log(
     "Electron 39 DOM import, shared SSO, cross-origin redirects, resource warnings, offline replay, and durable undo/redo passed"
   )

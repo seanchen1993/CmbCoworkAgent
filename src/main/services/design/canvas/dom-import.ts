@@ -47,7 +47,7 @@ interface Job {
   timer: ReturnType<typeof setTimeout>
   pending?: Promise<CanvasDomImportStage>
   committing?: { fingerprint: string; promise: Promise<unknown> }
-  ready?: { compiled: CompiledDomScene; preview: Uint8Array }
+  ready?: { compiled: CompiledDomScene; preview?: Uint8Array }
   receipt?: { fingerprint: string; result: unknown }
 }
 
@@ -339,11 +339,12 @@ export class CanvasDomImporter {
     if (job.conversion && captured.snapshot.children.length === 0)
       throw new Error("当前 HTML 没有可转换的可见内容，请等待预览加载后重试")
     progress("编译可编辑画板")
-    const { preview, ...compiled } = await runDomCompiler(
+    const { preview, previewKind, ...compiled } = await runDomCompiler(
       {
         type: "compile",
         snapshot: captured.snapshot,
-        assets: captured.assets
+        assets: captured.assets,
+        screenshotAvailable: Boolean(captured.preview?.byteLength)
       },
       signal,
       this.options.compiler
@@ -361,7 +362,9 @@ export class CanvasDomImporter {
       width: captured.snapshot.bounds.width,
       height: captured.snapshot.bounds.height,
       diagnostics,
-      preview: job.ready.preview
+      preview: job.ready.preview ?? new Uint8Array(),
+      previewKind: preview ? previewKind ?? "canvas" : captured.preview ? "screenshot" : undefined,
+      summary: compiled.summary
     }
   }
 
