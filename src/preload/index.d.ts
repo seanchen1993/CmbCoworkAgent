@@ -1,3 +1,4 @@
+import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
@@ -2957,6 +2958,9 @@ interface CustomAPI {
     orgFilterDefaults: () => Promise<string[]>
     isTraceEvolverReviewAdmin: () => Promise<boolean>
     isUncommittedAnalysisAllowed: () => Promise<boolean>
+    isCommitPushAdmin: CommitPushAdminApi["isCommitPushAdmin"]
+    previewCommitPush: CommitPushAdminApi["previewCommitPush"]
+    markCommitPushed: CommitPushAdminApi["markCommitPushed"]
     isAwardsAdmin: () => Promise<boolean>
     isSkillEvalAllowed: () => Promise<boolean>
     awardsSkillContributions: (
