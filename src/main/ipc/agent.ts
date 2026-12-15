@@ -8938,9 +8938,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const frozenAttachment = runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentDelivery :
             allowDesktopImages ? request.attachmentDelivery : undefined
-          const imageRouting = frozenAttachment || request.legacyFrozenImageReplay || approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
-            taskSource: "chat", threadId, requiresImages: Boolean(approvedImages.length || resumingBotImages),
-            historyImages: hasHistoryImages, attachmentDelivery: frozenAttachment, managedExecution,
+          // Only current or frozen images need a route before admission. History alone can
+          // fall back to ordinary text routing, which needs the final prompt and thread metadata.
+          const requiresImages = Boolean(approvedImages.length || resumingBotImages)
+          const imageRouting = frozenAttachment || request.legacyFrozenImageReplay || requiresImages ? await resolveStandardTurnRouting({
+            taskSource: "chat", threadId, requiresImages, attachmentDelivery: frozenAttachment, managedExecution,
             legacyFrozenImageReplay: request.legacyFrozenImageReplay,
             continuation: resumingBotImages ? "resume" : undefined,
             requestedModelId: request.legacyFrozenImageReplay ? request.modelId : modelId || parsedThreadMetadata.modelId,
@@ -9192,6 +9194,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           const preparedRouting = imageRouting ?? await resolveStandardTurnRouting({
             taskSource: "chat",
             message: routingDecisionMessage || effectiveMessage,
+            historyImages: hasHistoryImages,
             threadId,
             requestedModelId,
             threadMetadata: runExecutionContext.source === "desktop" ? metadata : undefined,
