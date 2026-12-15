@@ -95,6 +95,17 @@ describe("canvas durable revisions", () => {
     await expect(service.create(options)).resolves.toMatchObject({ id: expectedId, state: { canvas: { source: "pixso_zip" } } })
   })
 
+  it("keeps an imported canvas title after revision changes and renames without altering the canvas head", async () => {
+    const imported = await service.create({ requestId: "named-pixso", workspace, source: "pixso_zip", title: "导入画板" })
+    expect(imported.meta).toMatchObject({ title: "导入画板", titleOverride: "导入画板" })
+    await service.commitCandidate(imported.id, "edit-after-import", 0, candidate(1))
+    const head = store.canvasHead(imported.id)
+    expect(manager.get(imported.id).meta.title).toBe("导入画板")
+    manager.rename({ id: imported.id, expectedTitle: "导入画板", title: "改名画板" })
+    expect(store.canvasHead(imported.id)).toEqual(head)
+    expect(store.get(imported.id)?.meta).toMatchObject({ title: "改名画板", titleOverride: "改名画板" })
+  })
+
   it("atomically promotes a prompt session with its canonical workspace and one first run", async () => {
     const id = "ds_promote"
     manager.create({

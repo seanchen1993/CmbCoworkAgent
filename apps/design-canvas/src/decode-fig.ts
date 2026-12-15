@@ -3,7 +3,7 @@ import "@open-pencil/core/runtime-assets/install"
 import { parseFigFile, readerDiagnostics } from "@open-pencil/core/io/formats/fig"
 import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
 import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
-import { prepareOfflineFonts, diagnoseFonts } from "./offline-fonts"
+import { diagnoseFonts } from "./offline-fonts"
 import { exportSceneJson } from "./scene-json"
 
 export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> {
@@ -30,7 +30,6 @@ export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> 
       severity: "warning",
       message: typeof value === "string" ? value : JSON.stringify(value).slice(0, 1000)
     }))
-  await prepareOfflineFonts()
   diagnostics.push(...(await diagnoseFonts(graph)))
   let preview: Uint8Array | undefined
   const page = pages[0]

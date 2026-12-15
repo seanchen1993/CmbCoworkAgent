@@ -1,3 +1,5 @@
+import { setPageBackgrounds } from "@open-pencil/core/figma-api"
+import { anchorPageGradient } from "./engine-extensions/page-gradient"
 import {
   SceneGraph,
   type Effect,
@@ -8,26 +10,39 @@ import {
 import { getNodeLocalMatrix, localTransformFromWorld } from "@open-pencil/scene-graph/coordinate"
 import Matrix, { type Mat3 } from "@open-pencil/scene-graph/matrix"
 import { parsePluginVectorPath } from "@open-pencil/scene-graph/parse-path"
+import { internalCanvas, sharedStylePatch, sharedStyleRefKey, sharedStyleTypeForKind } from "@open-pencil/scene-graph/shared-styles"
 import { mergeVectorNetworks, validateVectorNetwork } from "@open-pencil/scene-graph/vector-network"
-import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
+import { CANVAS_MAX_GRADIENT_STOPS, isCanvasGradientType, isCanvasGradientTransform } from "../../../src/shared/design-canvas-paint"
+import { CANVAS_MAX_GRID_TRACKS, isCanvasGridTrack, type CanvasDiagnostic } from "../../../src/shared/design-canvas"
 import { checkCanvasImagePixels } from "../../../src/shared/design-canvas-image"
-import { normalizePixsoImageHash, PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
+import { normalizePixsoImageHash, pixsoFallbackData, PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
+import { restorePixsoInstances, type PixsoLayer } from "./pixso-instance"
 
 type JsonRecord = Record<string, unknown>
 type Report = (code: string, message: string) => void
 type ResolveImage = (hash: unknown) => string | undefined
 const geometryLimit = 1_000_000
-const supportedNodes = [
-  "FRAME",
-  "GROUP",
-  "RECTANGLE",
-  "ELLIPSE",
-  "TEXT",
-  "VECTOR",
-  "LINE",
-  "POLYGON",
-  "STAR"
-] as const
+const pixsoNodeTypes: Readonly<Record<string, SceneNode["type"]>> = {
+  FRAME: "FRAME",
+  ARTBOARD: "FRAME",
+  GROUP: "GROUP",
+  RECTANGLE: "RECTANGLE",
+  ROUNDED_RECTANGLE: "ROUNDED_RECTANGLE",
+  ELLIPSE: "ELLIPSE",
+  TEXT: "TEXT",
+  VECTOR: "VECTOR",
+  LINE: "LINE",
+  POLYGON: "POLYGON",
+  STAR: "STAR",
+  COMPONENT: "COMPONENT",
+  COMPONENT_SET: "COMPONENT_SET",
+  INSTANCE: "INSTANCE",
+  SECTION: "SECTION",
+  BOOLEAN_OPERATION: "BOOLEAN_OPERATION",
+  CONNECTOR: "CONNECTOR",
+  SHAPE_WITH_TEXT: "SHAPE_WITH_TEXT",
+  STICKY: "STICKY"
+}
 const blendModes = [
   "NORMAL",
   "PASS_THROUGH",
@@ -198,27 +213,23 @@ function paints(value: unknown, report: Report, resolveImage?: ResolveImage): Fi
     }
     if (paint.type === "SOLID")
       return [{ ...base, type: "SOLID", color: color(paint.color) } satisfies Fill]
-    const type = choice(paint.type, [
-      "GRADIENT_LINEAR",
-      "GRADIENT_RADIAL",
-      "GRADIENT_ANGULAR",
-      "GRADIENT_DIAMOND"
-    ])
-    const terms = affine(paint.gradientTransform)
-    if (type && terms && Array.isArray(paint.gradientStops) && paint.gradientStops.length >= 2) {
-      const [m00, m01, m02, m10, m11, m12] = terms
-      return [
-        {
-          ...base,
-          type,
-          color: color(null),
-          gradientTransform: { m00, m01, m02, m10, m11, m12 },
-          gradientStops: paint.gradientStops.map((rawStop) => {
-            const stop = record(rawStop)
-            return { position: fraction(stop.position, 0), color: color(stop.color) }
-          })
-        } satisfies Fill
-      ]
+    if (isCanvasGradientType(paint.type)) {
+      const terms = affine(paint.gradientTransform)
+      const transform = terms ? {
+        m00: terms[0], m01: terms[1], m02: terms[2], m10: terms[3], m11: terms[4], m12: terms[5]
+      } : undefined
+      const rawStops = list(paint.gradientStops)
+      if (isCanvasGradientTransform(transform) && rawStops.length >= 2 &&
+          rawStops.length <= CANVAS_MAX_GRADIENT_STOPS) {
+        const stops = rawStops.map(rawStop => {
+          const stop = record(rawStop)
+          return { position: fraction(stop.position, 0), color: color(stop.color) }
+        }).sort((left, right) => left.position - right.position)
+        return [{ ...base, type: paint.type, color: stops[0].color,
+          gradientTransform: transform, gradientStops: stops }]
+      }
+      report("pixso-gradient", "渐变变换或色标无效，已跳过该绘制")
+      return []
     }
     report("pixso-paint", "已跳过无法转换的绘制样式")
     return []
@@ -302,15 +313,79 @@ function effects(value: unknown, report: Report): Effect[] {
   })
 }
 
-function layout(source: JsonRecord, parent: SceneNode): Partial<SceneNode> {
-  const layoutMode = choice(source.layoutMode, ["NONE", "HORIZONTAL", "VERTICAL"]) ?? "NONE"
+function gridTracks(value: unknown): SceneNode["gridTemplateRows"] {
+  const raw = list(value)
+  if (!raw.length || raw.length > CANVAS_MAX_GRID_TRACKS) return []
+  const tracks = raw.map((entry) => {
+    const values = record(entry)
+    const kind = values.sizing ?? values.type
+    const sizing = kind === "FLEX" ? "FR" : kind
+    return { sizing, value: values.value ?? (sizing === "AUTO" ? 0 : undefined) }
+  })
+  return tracks.every(isCanvasGridTrack) ? tracks : []
+}
+
+function layoutGuides(value: unknown): SceneNode["layoutGrids"] {
+  return list(value).slice(0, 64).flatMap((entry) => {
+    const grid = record(entry)
+    const pattern = choice(grid.pattern, ["GRID", "COLUMNS", "ROWS", "STRIPES"])
+    if (!pattern) return []
+    const count = grid.count ?? grid.numSections
+    return [{
+      pattern,
+      visible: grid.visible !== false,
+      axis: choice(grid.axis, ["X", "Y"]),
+      alignment: choice(grid.alignment ?? grid.type, ["MIN", "CENTER", "MAX", "STRETCH"]),
+      color: grid.color ? color(grid.color) : undefined,
+      count: count === "AUTO" || grid.count === null ? null
+        : finite(count) && count >= 0 ? Math.min(1024, Math.floor(count)) : undefined,
+      offset: number(grid.offset),
+      sectionSize: positive(grid.sectionSize),
+      gutterSize: positive(grid.gutterSize)
+    }]
+  })
+}
+
+function gridPosition(source: JsonRecord, parent: SceneNode, report: Report): SceneNode["gridPosition"] {
+  if (parent.layoutMode !== "GRID") return null
+  const position = record(source.gridPosition)
+  const row = position.row ?? (finite(source.gridRowAnchorIndex) ? source.gridRowAnchorIndex + 1 : undefined)
+  const column = position.column ?? (finite(source.gridColumnAnchorIndex) ? source.gridColumnAnchorIndex + 1 : undefined)
+  if (row === undefined && column === undefined) return null
+  const rowSpan = position.rowSpan ?? source.gridRowSpan ?? 1
+  const columnSpan = position.columnSpan ?? source.gridColumnSpan ?? 1
+  const valid = (index: unknown): index is number =>
+    finite(index) && Number.isInteger(index) && index >= 1 && index <= CANVAS_MAX_GRID_TRACKS
+  if (valid(row) && valid(column) && valid(rowSpan) && valid(columnSpan) &&
+      row + rowSpan - 1 <= parent.gridTemplateRows.length &&
+      column + columnSpan - 1 <= parent.gridTemplateColumns.length)
+    return { row, column, rowSpan, columnSpan }
+  report("pixso-grid-position", "网格位置无效，已保留原始坐标")
+  return null
+}
+
+function layout(source: JsonRecord, parent: SceneNode, report: Report): Partial<SceneNode> {
+  const requested = choice(source.layoutMode, ["NONE", "HORIZONTAL", "VERTICAL", "GRID"]) ?? "NONE"
+  const rows = gridTracks(source.gridTemplateRows ?? source.gridRowSizes)
+  const columns = gridTracks(source.gridTemplateColumns ?? source.gridColumnSizes)
+  const invalidGrid = requested === "GRID" && (!rows.length || !columns.length)
+  if (invalidGrid) report("pixso-grid-tracks", "缺少有效的网格行列定义，已保留原始坐标")
+  const layoutMode = invalidGrid ? "NONE" : requested
   const vertical = layoutMode === "VERTICAL"
   const primarySizing = vertical ? source.layoutSizingVertical : source.layoutSizingHorizontal
   const counterSizing = vertical ? source.layoutSizingHorizontal : source.layoutSizingVertical
   const parentVertical = parent.layoutMode === "VERTICAL"
+  const position = gridPosition(source, parent, report)
   return {
     layoutMode,
-    layoutWrap: source.layoutWrap === "WRAP" ? "WRAP" : "NO_WRAP",
+    layoutWrap: (layoutMode === "HORIZONTAL" || layoutMode === "VERTICAL") &&
+      source.layoutWrap === "WRAP" ? "WRAP" : "NO_WRAP",
+    layoutGrids: layoutGuides(source.layoutGrids),
+    gridTemplateRows: rows,
+    gridTemplateColumns: columns,
+    gridColumnGap: positive(source.gridColumnGap),
+    gridRowGap: positive(source.gridRowGap),
+    gridPosition: position,
     primaryAxisAlign:
       choice(source.primaryAxisAlignItems, ["MIN", "CENTER", "MAX", "SPACE_BETWEEN"]) ?? "MIN",
     counterAxisAlign:
@@ -330,7 +405,10 @@ function layout(source: JsonRecord, parent: SceneNode): Partial<SceneNode> {
       (parentVertical ? source.layoutSizingHorizontal : source.layoutSizingVertical) === "FILL"
         ? "STRETCH"
         : (choice(source.layoutAlign, ["MIN", "CENTER", "MAX", "STRETCH", "BASELINE"]) ?? "AUTO"),
-    layoutPositioning: source.layoutPositioning === "ABSOLUTE" ? "ABSOLUTE" : "AUTO",
+    layoutPositioning: source.layoutPositioning === "ABSOLUTE" ||
+      (parent.layoutMode === "GRID" && !position &&
+        (source.gridPosition !== undefined || source.gridRowAnchorIndex !== undefined || source.gridColumnAnchorIndex !== undefined))
+      ? "ABSOLUTE" : "AUTO",
     itemSpacing: number(source.itemSpacing),
     counterAxisSpacing: finite(source.counterAxisSpacing) ? source.counterAxisSpacing : null,
     paddingTop: positive(source.paddingTop),
@@ -521,13 +599,33 @@ export function restorePixsoScene(
   } catch {
     throw new Error("Pixso JSON 格式无效")
   }
-  if (!Array.isArray(parsed) || !parsed.length)
-    throw new Error("Pixso JSON 必须包含非空的根节点数组")
+  const wrapper = record(parsed)
+  const document = record(wrapper.document ?? parsed)
+  const rawPages = wrapper.pages ?? document.pages ??
+    (document.type === "DOCUMENT" ? document.children : undefined)
+  const inputs = Array.isArray(parsed) && parsed.length
+    ? [{ name: title, children: parsed, id: undefined, backgrounds: undefined }]
+    : list(rawPages).map((raw, index) => {
+        const page = record(raw)
+        const children = page.children ?? page.nodes
+        if ((page.type !== undefined && page.type !== "PAGE" && page.type !== "CANVAS") ||
+            !Array.isArray(children) || (page.id !== undefined && typeof page.id !== "string"))
+          throw new Error("Pixso 页面结构无效")
+        return {
+          name: typeof page.name === "string" ? page.name.slice(0, 512) : `页面 ${index + 1}`,
+          children,
+          id: page.id as string | undefined,
+          backgrounds: page.backgrounds ?? page.backgroundPaints ?? page.fills ??
+            (page.backgroundColor ? [{ type: "SOLID", color: page.backgroundColor }] : undefined)
+        }
+      })
+  if (!inputs.length) throw new Error("Pixso JSON 必须包含根节点数组或页面列表")
+  if (inputs.length >= PIXSO_LIMITS.nodes) throw new Error("Pixso 页面数量超过限制")
   const graph = new SceneGraph()
   const page = graph.getPages()[0]
-  graph.updateNode(page.id, { name: title })
   const diagnostics: CanvasDiagnostic[] = []
   const seen = new Set<string>()
+  const imported = new Map<string, PixsoLayer>()
   const imageLookup = new Map<string, Uint8Array>()
   for (const [key, bytes] of Object.entries(images ?? {})) {
     if (bytes instanceof Uint8Array) imageLookup.set(normalizePixsoImageHash(key), bytes)
@@ -570,13 +668,19 @@ export function restorePixsoScene(
       for (const child of children) add(child, parent, parentWorld, containerWorld, depth + 1, true)
       return
     }
+    const supported = Object.hasOwn(pixsoNodeTypes, source.type)
+    const styleType = !children.length
+      ? choice(source.sharedStyleType ?? source.styleType, ["FILL", "TEXT", "EFFECT", "GRID"])
+      : undefined
+    const type = styleType === "TEXT" ? "TEXT" : styleType ? "FRAME" : supported ? pixsoNodeTypes[source.type] : "FRAME"
+    const parentId = styleType ? internalCanvas(graph).id : parent.id
     if (graph.nodes.size >= PIXSO_LIMITS.nodes) throw new Error("Pixso 画布节点超过 50,000 个")
-    const type = choice(source.type, supportedNodes) ?? "FRAME"
-    const node = graph.createNode(type, parent.id, {
+    const node = graph.createNode(type, parentId, {
       name: (typeof source.name === "string" ? source.name : source.type).slice(0, 512),
       width: positive(source.width),
       height: positive(source.height),
-      visible: source.visible !== false,
+      visible: !styleType && source.visible !== false,
+      ...(styleType ? { sharedStyleType: styleType, internalOnly: true } : {}),
       locked: source.locked === true,
       clipsContent: source.clipsContent === true,
       opacity: fraction(source.opacity),
@@ -585,8 +689,7 @@ export function restorePixsoScene(
       maskType:
         choice(source.maskType, ["ALPHA", "VECTOR", "LUMINANCE"]) ??
         (source.isMaskShape === true ? "VECTOR" : "ALPHA"),
-      maskIsOutline: source.maskIsOutline === true,
-      ...layout(source, parent)
+      maskIsOutline: source.maskIsOutline === true
     })
     const messages = new Set<string>()
     const report: Report = (code, message) => {
@@ -599,8 +702,8 @@ export function restorePixsoScene(
         nodeId: node.id
       })
     }
-    if (source.type === "INSTANCE") report("pixso-instance", "实例已还原为含可编辑子图层的画框")
-    else if (source.type !== type) report("pixso-node-type", "已使用画框保留此图层及其子图层")
+    imported.set(source.id, { node, source, report })
+    if (!supported && !styleType) report("pixso-node-type", "已使用画框保留此图层及其子图层")
 
     const cornerRadius = positive(source.cornerRadius)
     const topLeftRadius = positive(source.topLeftRadius, cornerRadius)
@@ -611,6 +714,20 @@ export function restorePixsoScene(
     const equalCorners = individualRadii.every((radius) => radius === topLeftRadius)
     graph.updateNode(node.id, {
       source: { ...node.source, id: source.id },
+      ...layout(source, parent, report),
+      ...(!supported ? { pluginData: pixsoFallbackData(source.type, "unsupported-type") } : {}),
+      ...((type === "COMPONENT" || type === "COMPONENT_SET") && source.variantProperties
+        ? { componentPropertyValues: Object.fromEntries(Object.entries(record(source.variantProperties))
+          .slice(0, 64).flatMap(([key, value]) =>
+            typeof value === "string" && key.length <= 128 ? [[key, value.slice(0, 512)]] : []
+          )) } : {}),
+      ...(type === "BOOLEAN_OPERATION" ? {
+        booleanOperation: choice(source.booleanOperation, ["UNION", "SUBTRACT", "INTERSECT", "EXCLUDE"]) ?? "UNION"
+      } : {}),
+      ...(type === "STAR" || type === "POLYGON" ? {
+        pointCount: Math.min(256, Math.max(3, Math.floor(positive(source.pointCount, 5)))),
+        ...(type === "STAR" ? { starInnerRadius: fraction(source.innerRadius ?? source.starInnerRadius, 0.5) } : {})
+      } : {}),
       cornerRadius: equalCorners ? topLeftRadius : cornerRadius,
       topLeftRadius,
       topRightRadius,
@@ -622,7 +739,8 @@ export function restorePixsoScene(
       ...strokes(source, report, resolveImage),
       effects: effects(source.effects, report),
       ...(type === "TEXT" ? textProperties(source, report) : {}),
-      ...(type === "VECTOR" ? { vectorNetwork: vectorNetwork(source, report, resolveImage) } : {}),
+      ...(type === "VECTOR" || type === "BOOLEAN_OPERATION"
+        ? { vectorNetwork: vectorNetwork(source, report, resolveImage) } : {}),
       ...(type === "ELLIPSE" && source.arcData
         ? {
             arcData: {
@@ -674,7 +792,44 @@ export function restorePixsoScene(
   }
 
   const identity = Matrix.identity()
-  for (const root of parsed) add(root, page, identity, identity, 1)
-  if (!page.childIds.length) throw new Error("Pixso JSON 没有可导入的图层")
+  for (const input of inputs) {
+    if (!input.id) continue
+    if (seen.has(input.id)) throw new Error("Pixso 节点树包含无效或重复节点")
+    seen.add(input.id)
+  }
+  for (const [index, input] of inputs.entries()) {
+    if (graph.nodes.size >= PIXSO_LIMITS.nodes) throw new Error("Pixso 画布节点超过 50,000 个")
+    const target = index === 0 ? page : graph.addPage(input.name)
+    graph.updateNode(target.id, {
+      name: input.name,
+      ...(input.id ? { source: { ...target.source, id: input.id } } : {})
+    })
+    for (const root of input.children) add(root, target, identity, identity, 1)
+    if (input.backgrounds) {
+      const backgrounds = paints(input.backgrounds, (code, message) => {
+        if (diagnostics.length < PIXSO_LIMITS.diagnostics) diagnostics.push({ code, message, severity: "warning", nodeId: target.id })
+      }).filter(fill => fill.type === "SOLID" || isCanvasGradientType(fill.type)).slice(0, 64)
+      if (backgrounds.some(fill => isCanvasGradientType(fill.type))) anchorPageGradient(graph, target)
+      if (backgrounds.length) setPageBackgrounds(graph, graph.getNode(target.id)!, backgrounds)
+    }
+  }
+  for (const { node, source, report } of imported.values()) {
+    if (node.sharedStyleType) continue
+    for (const kind of ["fill", "stroke", "text", "effect", "grid"] as const) {
+      const key = sharedStyleRefKey(kind)
+      const id = source[key]
+      if (typeof id !== "string" || !id) continue
+      const style = imported.get(id)?.node
+      if (style?.sharedStyleType !== sharedStyleTypeForKind(kind)) {
+        report("pixso-style-dependency", "找不到引用的共享样式，已保留图层现有绘制属性")
+        continue
+      }
+      const values = { fill: "fills", stroke: "strokes", text: "fontName", effect: "effects", grid: "layoutGrids" }
+      const changes = Object.hasOwn(source, values[kind]) ? { [key]: id } : sharedStylePatch(kind, node, id, style)
+      graph.updateNode(node.id, changes)
+    }
+  }
+  restorePixsoInstances(graph, imported)
+  if (Array.isArray(parsed) && !page.childIds.length) throw new Error("Pixso JSON 没有可导入的图层")
   return { graph, page, diagnostics }
 }

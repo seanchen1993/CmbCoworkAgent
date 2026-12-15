@@ -15,6 +15,7 @@ import {
   type CanvasEditorReadyPayload
 } from "../../../../shared/design-canvas-poc"
 import { CanvasFontCatalog } from "./font-catalog"
+import type { CanvasFontResult } from "../../../../shared/design-canvas"
 import { installCanvasEditorProtocol, type CanvasEditorProtocol } from "./editor-protocol"
 import {
   canvasThemeProperties,
@@ -174,7 +175,9 @@ export class DesignCanvasEditorHost {
             options.onChange(payload)
         }
       )
-      let pendingFonts = 0
+      this.fonts.warm()
+      let activeFontReads = 0
+      const fontQueue: Array<() => void> = []
       listen<{ editorEpoch: string; requestId: string; family?: string; style?: string }>(
         DESIGN_CANVAS_CHANNELS.fontRequest,
         (event, payload) => {
@@ -182,25 +185,38 @@ export class DesignCanvasEditorHost {
             !this.accept(active, event, payload?.editorEpoch) ||
             active.closing ||
             typeof payload.requestId !== "string" ||
-            payload.requestId.length > 128 ||
-            pendingFonts >= 16
+            payload.requestId.length > 128
           )
             return
-          pendingFonts++
-          void this.fonts
-            .request(payload.family, payload.style)
-            .catch(() => ({ bytes: null }))
-            .then((result) => {
-              if (this.active === active && !active.view.webContents.isDestroyed())
-                active.view.webContents.send(
-                  DESIGN_CANVAS_CHANNELS.fontResult,
-                  active.epoch,
-                  payload.requestId,
-                  result
-                )
-            })
-            .catch(() => undefined)
-            .finally(() => pendingFonts--)
+          const attached = () => this.active === active && !active.closing &&
+            !active.view.webContents.isDestroyed()
+          const reply = (result: CanvasFontResult) => {
+            if (attached()) active.view.webContents.send(
+              DESIGN_CANVAS_CHANNELS.fontResult, active.epoch, payload.requestId, result
+            )
+          }
+          if (payload.family === undefined) {
+            void this.fonts.request(undefined, payload.style).then(reply).catch(() => undefined)
+            return
+          }
+          const run = () => {
+            if (!attached()) {
+              fontQueue.length = 0
+              return
+            }
+            activeFontReads++
+            void this.fonts.request(payload.family, payload.style)
+              .catch((): CanvasFontResult => ({ status: "retryable", reason: "changed" }))
+              .then(reply)
+              .catch(() => undefined)
+              .finally(() => {
+                activeFontReads--
+                fontQueue.shift()?.()
+              })
+          }
+          if (activeFontReads < 2) run()
+          else if (fontQueue.length < 8) fontQueue.push(run)
+          else reply({ status: "retryable", reason: "busy" })
         }
       )
       view.setVisible(false)

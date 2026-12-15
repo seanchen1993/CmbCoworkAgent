@@ -317,6 +317,27 @@ try {
     return [...image.toBitmap().subarray(0, 4)]
   })
   await waitTheme("codex-light")
+  const dock = await app!.evaluate(() => globalThis.canvasFixture.host.webContents!.executeJavaScript(`(() => {
+    const stage = document.querySelector(".editor-stage");
+    const dock = stage.querySelector(".canvas-tool-dock");
+    const hand = dock.querySelector('[data-tool="HAND"]');
+    const move = dock.querySelector('[data-tool="SELECT"]');
+    const before = move.getAttribute("aria-pressed");
+    hand.click();
+    return new Promise(resolve => requestAnimationFrame(() => {
+      const stageBox = stage.getBoundingClientRect();
+      const dockBox = dock.getBoundingClientRect();
+      const handActive = hand.getAttribute("aria-pressed");
+      move.click();
+      resolve({
+        centered: Math.abs((stageBox.left + stageBox.right - dockBox.left - dockBox.right) / 2) <= 1,
+        aboveBottom: stageBox.bottom - dockBox.bottom >= 8,
+        topDraw: Boolean(document.querySelector('.editor-toolbar [data-tool="FRAME"]')),
+        before, handActive
+      });
+    }));
+  })()`))
+  assert.deepEqual(dock, { centered: true, aboveBottom: true, topDraw: true, before: "true", handActive: "true" })
   const lightPixel = await capturePasteboard()
   const initial = await state()
   const batch: CanvasBatchRequest = {
@@ -341,7 +362,37 @@ try {
     [lease, batch] as const
   )
   assert.equal(applied.status, "committed")
-  assert.equal((await waitForRevision(1)).nodes.find((node) => node.text === marker)?.type, "TEXT")
+  const firstRevision = await waitForRevision(1)
+  const frame = firstRevision.nodes.find((node) => node.name === "可编辑画板")
+  const title = firstRevision.nodes.find((node) => node.text === marker)
+  assert.ok(frame)
+  assert.ok(title)
+  assert.equal(title.type, "TEXT")
+  const layerTree = (script: string): Promise<unknown> =>
+    app!.evaluate((_electron, script) =>
+      globalThis.canvasFixture.host.webContents!.executeJavaScript(script), script)
+  const treeState = (): Promise<unknown> => layerTree(`(() => {
+    const caret = document.querySelector(".layer-caret");
+    const layer = document.querySelector('.layer-name[aria-pressed="true"]');
+    return {
+      expanded: caret.getAttribute("aria-expanded"),
+      label: layer?.getAttribute("aria-label"),
+      properties: document.querySelector(".editor-properties h2")?.textContent
+    };
+  })()`)
+  await layerTree(`document.querySelector(".layer-caret").click()`)
+  assert.deepEqual(await treeState(), { expanded: "false", label: undefined, properties: "属性" })
+  assert.deepEqual((await state()).selection, [])
+
+  // A selection from the editor, rather than a row activation, exposes the nested layer.
+  await app!.evaluate((_electron, [pageId, id]) => globalThis.canvasFixture.host.command({
+    type: "set_target", pageId, selectedNodeIds: [id]
+  }), [firstRevision.pageId, title.id])
+  assert.deepEqual(await treeState(), { expanded: "true", label: "标题 · 文字", properties: "标题" })
+  await layerTree(`document.querySelector(".layer-caret").click()`)
+  assert.deepEqual((await state()).selection, [title.id])
+  assert.equal((await state()).revision, 1)
+
   await app!.evaluate(async () => {
     await globalThis.canvasFixture.host.webContents!.executeJavaScript(`
       (() => {
@@ -355,11 +406,23 @@ try {
       })()
     `)
   })
-  assert.equal((await waitForRevision(2)).nodes.find((node) => node.name === "可编辑画板")?.x, 83)
+  const edited = await waitForRevision(2)
+  assert.equal(edited.nodes.find((node) => node.id === frame.id)?.x, 83)
+  assert.deepEqual(edited.selection, [frame.id])
+  const foldedFrame = {
+    expanded: "false", label: "可编辑画板 · 画板 · 纵向自动布局", properties: "可编辑画板"
+  }
+  assert.deepEqual(await treeState(), foldedFrame)
   await invoke(CANVAS_API.history, { ...lease, action: "undo", commandId: "undo", baseRevision: 2 })
-  assert.equal((await waitForRevision(3)).nodes.find((node) => node.name === "可编辑画板")?.x, 60)
+  const undone = await waitForRevision(3)
+  assert.equal(undone.nodes.find((node) => node.id === frame.id)?.x, 60)
+  assert.deepEqual(undone.selection, [frame.id])
+  assert.deepEqual(await treeState(), foldedFrame)
   await invoke(CANVAS_API.history, { ...lease, action: "redo", commandId: "redo", baseRevision: 3 })
-  assert.equal((await waitForRevision(4)).nodes.find((node) => node.name === "可编辑画板")?.x, 83)
+  const redone = await waitForRevision(4)
+  assert.equal(redone.nodes.find((node) => node.id === frame.id)?.x, 83)
+  assert.deepEqual(redone.selection, [frame.id])
+  assert.deepEqual(await treeState(), foldedFrame)
   const contentSnapshot = (): Promise<{ head: CanvasHead; scene: CanvasCommandValue; png: CanvasCommandValue }> => app!.evaluate(async (_electron, id) => {
     const { host, controller } = globalThis.canvasFixture
     return {
@@ -415,7 +478,7 @@ try {
   assert.deepEqual(await applyTheme("catppuccin-light", 4), { applied: true })
   await waitTheme("catppuccin-light")
   assert.notEqual(await app!.evaluate(() => globalThis.canvasFixture.host.webContents?.id), oldId)
-  await waitForRevision(4)
+  assert.deepEqual((await waitForRevision(4)).selection, [frame.id])
   const exported = await app!.evaluate(() =>
     globalThis.canvasFixture.host.command({ type: "export_fig" })
   )
@@ -431,10 +494,11 @@ try {
     {
       jobId: staged.jobId,
       commandId: "import",
-      selectedIds: [staged.pages[0].id]
+      title: "完整 Figma 稿"
     }
   )
   assert.equal(imported.meta.canvas.source, "fig")
+  assert.equal(imported.meta.title, "完整 Figma 稿")
   assert.deepEqual(
     await app!.evaluate(() => globalThis.canvasFixture.host.attemptedExternalUrls),
     []
@@ -619,7 +683,95 @@ try {
   assert.equal(layer?.height, 20)
   await invoke(CANVAS_API.history, { ...imageLease, action: "undo", commandId: "undo-image", baseRevision: 2 })
   assert.equal((await waitForRevision(3)).nodes.find((node) => node.name === "picture.png")?.imageFillIndex, 0)
-  console.log("Electron canvas theme, editing, overlay recovery, image replacement, restart and .fig import passed")
+  assert.ok(layer)
+  const beginGradient = await app!.evaluate(async (_electron, [pageId, nodeId]) => {
+    const { host } = globalThis.canvasFixture
+    await host.command({ type: "set_target", pageId, selectedNodeIds: [nodeId] })
+    return host.webContents!.executeJavaScript(`(() => {
+      const panel = [...document.querySelectorAll(".paint-editor")].find(el => el.querySelector("legend")?.textContent === "填充");
+      if (!panel) return false;
+      [...panel.querySelectorAll("button")].find(button => button.textContent === "添加绘制")?.click();
+      return true;
+    })()`)
+  }, [(await state()).pageId, layer.id] as const)
+  assert.equal(beginGradient, true)
+  assert.equal((await waitForRevision(4)).nodes.find(node => node.id === layer.id)?.imageFillIndex, 0)
+  const chooseGradient = await layerTree(`(() => {
+    const panel = [...document.querySelectorAll(".paint-editor")].find(el => el.querySelector("legend")?.textContent === "填充");
+    const type = [...panel.querySelectorAll("select")].find(select =>
+      [...select.options].some(option => option.value === "GRADIENT_LINEAR"));
+    if (!type) return false;
+    type.value = "GRADIENT_LINEAR";
+    type.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`)
+  assert.equal(chooseGradient, true)
+  const afterGradient = await waitForRevision(5)
+  assert.equal(afterGradient.nodes.find(node => node.id === layer.id)?.imageFillIndex, 0)
+  const gradientJson = await app!.evaluate(() => globalThis.canvasFixture.host.command({ type: "export_scene_json" }))
+  assert.ok("json" in gradientJson && gradientJson.json.includes('"type":"GRADIENT_LINEAR"'))
+  const selectPage = await app!.evaluate((_electron, pageId) =>
+    globalThis.canvasFixture.host.command({ type: "set_target", pageId, selectedNodeIds: [] }), afterGradient.pageId)
+  assert.ok("selection" in selectPage && selectPage.selection?.length === 0)
+  const pageGradient = await layerTree(`(() => {
+    const panel = [...document.querySelectorAll(".paint-editor")].find(el => el.querySelector("legend")?.textContent === "页面背景");
+    const type = panel && [...panel.querySelectorAll("select")].find(select =>
+      [...select.options].some(option => option.value === "GRADIENT_LINEAR"));
+    if (!type) return false;
+    type.value = "GRADIENT_LINEAR";
+    type.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`)
+  assert.equal(pageGradient, true)
+  await waitForRevision(6)
+  const pageGradientSnapshot = await app!.evaluate(() => globalThis.canvasFixture.host.command({ type: "export_scene_json" }))
+  assert.ok("json" in pageGradientSnapshot && pageGradientSnapshot.json.includes("page-gradient-rect"))
+  const addFontText = (family: string, baseRevision: number): Promise<CanvasBatchResult> => app!.evaluate(
+    (_electron, [request, operations]) => {
+      const { controller, window } = globalThis.canvasFixture
+      return controller.applyBatch(window, request, operations)
+    },
+    [imageLease, {
+      protocol: DESIGN_CANVAS_PROTOCOL,
+      commandId: "font-" + baseRevision,
+      baseRevision,
+      operations: [{
+        type: "create_text",
+        parentId: afterGradient.pageId,
+        properties: { fontFamily: family, text: "测试 Font", name: family }
+      }]
+    }] as const
+  )
+  const fontNotice = (): Promise<unknown> => layerTree('document.querySelector(".editor-font-notice")?.textContent ?? ""')
+  async function waitForFontNotice(family: string): Promise<string> {
+    for (let i = 0; i < 200; i++) {
+      const value = await fontNotice()
+      if (typeof value === "string" && value.includes(family)) return value
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    throw new Error("Missing toolbar font notice for " + family)
+  }
+  assert.equal((await addFontText("PingFang SC", 6)).status, "committed")
+  await waitForRevision(7)
+  assert.equal((await addFontText("Fixture Missing Brand A", 7)).status, "committed")
+  await waitForRevision(8)
+  assert.doesNotMatch(await waitForFontNotice("Fixture Missing Brand A"), /PingFang/)
+  await layerTree(`document.querySelector('.editor-font-notice button[aria-label="关闭字体提示"]').click()`)
+  assert.equal(await fontNotice(), "")
+  await app!.evaluate(() => globalThis.canvasFixture.host.command({
+    type: "ack_edit", revision: 8, canUndo: true, canRedo: false, message: "Fixture save error"
+  }))
+  assert.equal(await layerTree('document.querySelector(".editor-message")?.textContent'), "Fixture save error")
+  assert.equal(await fontNotice(), "")
+  await invoke(CANVAS_API.history, { ...imageLease, action: "undo", commandId: "undo-font", baseRevision: 8 })
+  await waitForRevision(9)
+  await invoke(CANVAS_API.history, { ...imageLease, action: "redo", commandId: "redo-font", baseRevision: 9 })
+  await waitForRevision(10)
+  assert.equal((await addFontText("Fixture Missing Brand B", 10)).status, "committed")
+  await waitForRevision(11)
+  assert.doesNotMatch(await waitForFontNotice("Fixture Missing Brand B"), /Brand A|PingFang/)
+  console.log("Electron canvas theme, editing, overlay recovery, image replacement, restart, .fig import, gradients and font notices passed")
+
 } finally {
   try {
     await app?.close()

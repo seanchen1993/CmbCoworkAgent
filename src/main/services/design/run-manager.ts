@@ -1,3 +1,5 @@
+import { validateDesignTitle } from "../../../shared/design-title"
+import type { DesignSessionRenameRequest } from "../../../shared/managed-design-session"
 import type { CanvasCommit } from "./session-store"
 import { classifyDesignContextError, DesignContextError } from "./context-meter"
 import { canvasTextPrefix } from "./canvas/context-documents"
@@ -719,6 +721,18 @@ export class DesignRunManager {
     const change: DesignSessionChange = { id, baseSeq, seq: nextSeq, meta: nextMeta, uiPatch: { ...patch } }
     this.deps.publish(change)
     return change
+  }
+
+  rename(request: DesignSessionRenameRequest): DesignSessionSnapshot {
+    const title = validateDesignTitle(request?.title)
+    if (typeof request.id !== "string" || !/^ds_[a-zA-Z0-9_-]+$/.test(request.id))
+      throw new Error("设计会话 ID 无效")
+    const next = this.get(request.id)
+    if (request.expectedTitle !== undefined && request.expectedTitle !== next.meta.title)
+      throw new Error("设计稿名称已变更，请重新打开改名输入框")
+    if (next.meta.titleOverride === title && next.meta.title === title) return next
+    next.meta = { ...next.meta, title, titleOverride: title }
+    return this.commit(next, [{ type: "edited", fields: ["title"] }])
   }
 
   patch(id: string, patch: Partial<TabState>, meta?: Partial<SessionMeta>): DesignSessionSnapshot {
@@ -1860,6 +1874,7 @@ export class DesignRunManager {
     id: string,
     options: {
       createNew: boolean
+      titleOverride?: string
       workspacePath: string
       html: string
       artifactPath: string
@@ -1909,7 +1924,8 @@ export class DesignRunManager {
       }
       const meta: SessionMeta = {
         id,
-        title: options.sourceInfo.label,
+        title: options.titleOverride ?? options.sourceInfo.label,
+        titleOverride: options.titleOverride,
         kind: options.sourceInfo.kind,
         sourceLabel: options.sourceInfo.label,
         createdAt: now,
@@ -2131,6 +2147,7 @@ export class DesignRunManager {
     const current = this.sessions.get(next.id)
     if (current && next.seq < current.seq) {
       for (const key of DESIGN_LIGHT_UI_FIELDS) Object.assign(next.state, { [key]: current.state[key] })
+      next.meta.titleOverride = current.meta.titleOverride
       next.seq = current.seq
     }
     const previousDraft = current?.state.draftPreview
@@ -2140,10 +2157,11 @@ export class DesignRunManager {
       isSingleDesignVariant(next.state, next.meta)
     next.seq++
     next.meta.updatedAt = Date.now()
-    next.meta.title =
+    next.meta.title = next.meta.titleOverride ?? (
       next.state.sourceInfo?.label ||
       next.state.messages.find((m) => m.role === "user")?.content.slice(0, 24) ||
       next.meta.title
+    )
     next.meta.artifactPath = next.state.artifactPath ?? undefined
     next.meta.thumbnailText = next.state.artifactMetadata?.preview?.thumbnailText
     next.meta.generationState = next.state.pendingApproval

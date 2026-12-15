@@ -72,6 +72,25 @@ describe("direct design source editing", () => {
     expect(after.html).toContain("translate:calc(0px + 50px) calc(0px + 30px) !important")
     expect(inspectEditableSource(after.html, 1).nodes.map((n) => n.id)).toEqual(inspectEditableSource(html, 0).nodes.map((n) => n.id))
   })
+  it("persists gradient declarations in one edit and rejects resource-bearing styles", () => {
+    const html = prepareEditableSource(page('<article><span>渐变文字</span></article><p>保留</p>'))
+    const node = inspectEditableSource(html, 0).nodes.find(n => n.tagName === "span")!
+    const apply = (declarations: Record<string, string>) => applyDirectEdit(html, null, {
+      ...command(node, "delete_node"),
+      operations: [{ type: "set_style", nodeId: node.id, expectedHash: node.hash, declarations }]
+    })
+    const gradient = "linear-gradient(45deg, rgba(255, 0, 0, .5) 0%, rgb(0, 0, 255) 100%)"
+    const result = apply({ "background-image": gradient, "background-clip": "text",
+      "-webkit-background-clip": "text", "-webkit-text-fill-color": "transparent", "border-image": gradient + " 1" })
+    expect(result.html).toContain("background-image:" + gradient)
+    expect(result.html).toContain("-webkit-text-fill-color:transparent")
+    expect(result.html).toContain("渐变文字")
+    expect(() => apply({ "background-image": "url(https://example.test/a.png)" })).toThrow()
+    expect(() => apply({ "background-image": "linear-gradient(red, blue);color:black" })).toThrow()
+    expect(() => apply({ "-webkit-background-clip": "url(https://example.test/a)" })).toThrow()
+    expect(() => apply({ "background-image": "u\\72l(https://example.test/a)" })).toThrow()
+  })
+
   it("preserves icon, scripts and unrelated source while editing a text slot", () => {
     const html = prepareEditableSource(
       page(

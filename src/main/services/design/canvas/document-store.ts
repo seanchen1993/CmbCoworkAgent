@@ -219,7 +219,8 @@ export class CanvasDocumentStore {
     const data = await readFile(path)
     if (sha256 && canvasHash(data) !== sha256) throw new Error("画布修订校验失败")
     const document = JSON.parse(data.toString("utf8")) as CanvasDocument
-    if (document.schemaVersion !== 1 || document.revision !== revision || document.sessionId !== id)
+    if (document.schemaVersion !== 1 || document.revision !== revision || document.sessionId !== id ||
+        document.scene?.version !== 1 || document.scene.revision !== revision)
       throw new Error("画布快照与提交指针不匹配")
     return { document, data }
   }

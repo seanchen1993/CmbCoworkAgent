@@ -16,14 +16,9 @@ export interface DesignPackageStageResult {
   stageId?: string
   sourceKind?: "html" | "zip"
   label?: string
-  detail?: string
+  defaultTitle?: string
   pages?: string[]
   defaultEntryPath?: string
-  fileCount?: number
-  totalBytes?: number
-  missingAssets?: string[]
-  outOfScopeAssets?: string[]
-  warnings?: string[]
   error?: string
 }
 
@@ -35,12 +30,14 @@ export interface DesignPackageStageRequest {
 
 export interface DesignPackageCommitParams {
   stageId: string
+  commandId?: string
   entryPath: string
   sessionId?: string | null
   createNew: boolean
   workspacePath?: string
   designSystemId?: string | null
   preserveComposerDraft?: boolean
+  title?: string
 }
 
 export type DesignPreviewVariationId = "a" | "b" | null

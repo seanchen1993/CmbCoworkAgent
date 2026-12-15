@@ -202,6 +202,7 @@ export class CanvasDocumentService {
               id,
               kind: "canvas",
               title: options.title || "离线画布",
+              ...(source !== "blank" && options.title ? { titleOverride: options.title } : {}),
               createdAt: now,
               updatedAt: now,
               canvas,

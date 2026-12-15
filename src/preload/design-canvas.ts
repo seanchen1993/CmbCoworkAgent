@@ -1,29 +1,25 @@
 import { contextBridge, ipcRenderer } from "electron"
 import { DESIGN_CANVAS_CHANNELS } from "../shared/design-canvas-editor-ipc"
-import { DESIGN_CANVAS_HOST, DESIGN_CANVAS_SCHEME, type DesignCanvasBridge } from "../shared/design-canvas"
+import { DESIGN_CANVAS_HOST, DESIGN_CANVAS_SCHEME, type CanvasFontResult, type DesignCanvasBridge } from "../shared/design-canvas"
 import { isCanvasEditorThemeUpdate } from "../shared/design-canvas-theme"
+
+const fontRequests = new Map<string, {
+  epoch: string
+  timer: ReturnType<typeof setTimeout>
+  resolve: (result: CanvasFontResult) => void
+}>()
 
 const bridge: DesignCanvasBridge = {
   change: (payload) => ipcRenderer.send(DESIGN_CANVAS_CHANNELS.change, payload),
   requestFonts: (editorEpoch, family, style) =>
-    new Promise((resolve) => {
+    new Promise<CanvasFontResult>((resolve) => {
       const requestId = globalThis.crypto.randomUUID()
-      const receive = (
-        _event: Electron.IpcRendererEvent,
-        epoch: string,
-        id: string,
-        result: Parameters<typeof resolve>[0]
-      ) => {
-        if (id !== requestId || epoch !== editorEpoch) return
-        clearTimeout(timer)
-        ipcRenderer.removeListener(DESIGN_CANVAS_CHANNELS.fontResult, receive)
-        resolve(result)
-      }
+      if (fontRequests.size >= 12) return resolve({ status: "retryable", reason: "busy" })
       const timer = setTimeout(() => {
-        ipcRenderer.removeListener(DESIGN_CANVAS_CHANNELS.fontResult, receive)
-        resolve({ bytes: null })
+        fontRequests.delete(requestId)
+        resolve({ status: "retryable", reason: "timeout" })
       }, 5000)
-      ipcRenderer.on(DESIGN_CANVAS_CHANNELS.fontResult, receive)
+      fontRequests.set(requestId, { epoch: editorEpoch, timer, resolve })
       ipcRenderer.send(DESIGN_CANVAS_CHANNELS.fontRequest, {
         editorEpoch,
         requestId,
@@ -49,6 +45,16 @@ const { cancel, onCommand, ready, sendResult } = bridge
 const url = new URL(location.href)
 const epoch = url.searchParams.get("epoch")
 const managed = url.searchParams.has("managed")
+if (managed) {
+  ipcRenderer.on(DESIGN_CANVAS_CHANNELS.fontResult,
+    (_event, epoch: string, requestId: string, result: CanvasFontResult) => {
+      const pending = fontRequests.get(requestId)
+      if (!pending || pending.epoch !== epoch) return
+      clearTimeout(pending.timer)
+      fontRequests.delete(requestId)
+      pending.resolve(result)
+    })
+}
 if (process.isMainFrame && url.protocol === DESIGN_CANVAS_SCHEME + ":" && url.host === DESIGN_CANVAS_HOST &&
   url.pathname === "/index.html" && managed && url.searchParams.get("theme") === "1" && epoch) {
   bridge.onTheme = (listener) => {

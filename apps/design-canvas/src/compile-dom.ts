@@ -10,7 +10,7 @@ import type {
   CanvasDomCompilerResult
 } from "../../../src/shared/design-canvas-dom-ipc"
 import { domSceneEngine } from "./dom-scene-engine"
-import { diagnoseFonts, prepareOfflineFonts } from "./offline-fonts"
+import { diagnoseFonts } from "./offline-fonts"
 import { loadSceneJson } from "./scene-json"
 
 declare global {
@@ -30,15 +30,15 @@ window.canvasDomCompiler.run(
     if (request.type === "merge")
       return mergeDomArtboard(request.target, request.imported, request.commandId, domSceneEngine)
     if (request.type === "merge-roots")
-      return mergeCanvasRoots(request.target, request.imported, request.commandId, domSceneEngine)
+      return mergeCanvasRoots(request.target, request.imported, request.commandId, domSceneEngine, undefined, request.sourcePageId)
     const compiled = compileDomToScene(request.snapshot, request.assets, domSceneEngine)
-    const { graph, pageId } = loadSceneJson(JSON.stringify(compiled.scene))
+    const { graph, pageId, diagnostics } = loadSceneJson(JSON.stringify(compiled.scene))
+    compiled.diagnostics.push(...diagnostics)
     const scale = Math.min(
       1,
       1000 / Math.max(request.snapshot.bounds.width, request.snapshot.bounds.height, 1)
     )
     try {
-      await prepareOfflineFonts()
       compiled.diagnostics.push(...(await diagnoseFonts(graph)))
       const preview = await headlessRenderNodes(graph, pageId, [compiled.artboardId], {
         format: "PNG",

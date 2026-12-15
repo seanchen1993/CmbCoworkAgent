@@ -21,6 +21,7 @@ import type {
 import type { CanvasCodegenRequest } from "../../../../src/shared/design-canvas-codegen-ipc"
 import { validateCodegenPaths } from "../../../../src/shared/design-codegen-paths"
 import { collectCodegenNodes, type projectCodegenGraph } from "./project-context"
+import { needsGradientRaster, projectGradientRaster } from "./gradient-paints"
 import { ExportAssets, rewriteCodegenSource, rewriteMarkup } from "./source-assets"
 
 export async function renderCodegenPng(graph: SceneGraph, pageId: string, roots: string[]) {
@@ -72,8 +73,11 @@ export async function exportCodegenBaseline(
     const complex =
       (node.blendMode !== "NORMAL" && node.blendMode !== "PASS_THROUGH") ||
       node.childIds.some((id) => graph.getNode(id)?.isMask)
-    if (!complex && !vectorTypes.has(node.type)) continue
-    if (!complex) {
+    if (!complex && !vectorTypes.has(node.type)) {
+      await projectGradientRaster(graph, node, assets, diagnostics)
+      continue
+    }
+    if (!complex && !needsGradientRaster(node)) {
       let warning = false
       const svg = renderNodesToSVG(graph, source.pageId, [node.id], {
         onWarning: () => {
@@ -117,7 +121,7 @@ export async function exportCodegenBaseline(
         code: "VECTOR_RASTERIZED",
         nodeId: node.id,
         severity: "warning",
-        message: "Rendered complex layer as PNG"
+        message: needsGradientRaster(node) ? "Rendered vector gradient as PNG to preserve its paint" : "Rendered complex layer as PNG"
       })
     } catch {
       diagnostics.push({

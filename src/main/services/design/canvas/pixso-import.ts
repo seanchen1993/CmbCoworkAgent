@@ -9,6 +9,7 @@ import type {
   CanvasDomCommitResult
 } from "../../../../shared/design-canvas"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
+import { defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 import {
   normalizePixsoImageHash,
   PIXSO_LIMITS,
@@ -202,7 +203,7 @@ export async function readPixsoBundle(
   return {
     kind: "pixso",
     json,
-    title: basename(path, extname(path)).slice(0, 255) || "Pixso 设计",
+    title: defaultImportTitle(basename(path), "Pixso 设计"),
     ...(images ? { images } : {})
   }
 }
@@ -216,7 +217,9 @@ interface PixsoJob {
   target: PixsoImportTarget
   abort: AbortController
   expiry: ReturnType<typeof setTimeout>
-  data?: { workspace: string; title: string; decoded: CanvasDecodeResult }
+  data?: { workspace: string; decoded: CanvasDecodeResult }
+  defaultTitle?: string
+  pages?: Array<{ id: string; hasRoots: boolean }>
   fingerprint?: string
   pending?: Promise<CommitResult>
   result?: CommitResult
@@ -278,14 +281,15 @@ export class CanvasPixsoImporter {
       const decoded = await decodeCanvasInView(input, signal, this.options)
       signal.throwIfAborted()
       assertCurrent()
-      job.data = { workspace: workspacePath, title: input.title, decoded }
+      job.data = { workspace: workspacePath, decoded }
+      job.defaultTitle = input.title
+      job.pages = decoded.pages.map(({ id, frames }) => ({ id, hasRoots: frames.length > 0 }))
       progress("ready")
       return {
         jobId,
         fileName: basename(filePath),
-        rootCount: decoded.pages[0]?.frames.length ?? 0,
-        diagnostics: decoded.diagnostics,
-        preview: decoded.preview
+        defaultTitle: input.title,
+        pages: decoded.pages.map(({ id, name }) => ({ id, name }))
       }
     } catch (error) {
       const cancelled = job.abort.signal.aborted
@@ -298,7 +302,8 @@ export class CanvasPixsoImporter {
   commit(
     owner: number,
     request: CanvasPixsoImportCommit,
-    apply: (data: NonNullable<PixsoJob["data"]>, signal: AbortSignal) => Promise<CommitResult>
+    apply: (data: NonNullable<PixsoJob["data"]> & { title: string; sourcePageId?: string },
+      signal: AbortSignal) => Promise<CommitResult>
   ): Promise<CommitResult> {
     const job = this.jobs.get(request?.jobId)
     if (!job || job.owner !== owner || job.abort.signal.aborted)
@@ -313,22 +318,35 @@ export class CanvasPixsoImporter {
           request.attachmentId !== job.target.attachmentId))
     )
       throw new Error("Pixso 导入目标已变更")
+    if (!job.defaultTitle || !job.pages?.length) throw new Error("Pixso 文件尚未解码")
+    const title = request.mode === "new" && request.title !== undefined
+      ? validateDesignTitle(request.title) : job.defaultTitle
+    let sourcePageId: string | undefined
+    if (request.mode === "insert") {
+      const page = request.sourcePageId === undefined && job.pages.length === 1
+        ? job.pages[0] : job.pages.find(({ id }) => id === request.sourcePageId)
+      if (!page) throw new Error("请选择有效的 Pixso 来源页面")
+      if (!page.hasRoots) throw new Error("所选 Pixso 页面没有可插入的图层")
+      sourcePageId = page.id
+    }
     const fingerprint = JSON.stringify(
       request.mode === "new"
-        ? [request.commandId, request.designSystemId, request.preferredModelId]
-        : [request.commandId]
+        ? [request.commandId, title, request.designSystemId, request.preferredModelId]
+        : [request.commandId, sourcePageId]
     )
-    if (job.fingerprint && job.fingerprint !== fingerprint) throw new Error("Pixso 导入命令已绑定")
+    if (job.fingerprint && job.fingerprint !== fingerprint)
+      throw new Error("Pixso 导入命令已绑定，设计稿名称或来源页面不同")
     if (job.result) return Promise.resolve(job.result)
     if (job.pending) return job.pending
     if (!job.data) throw new Error("Pixso 文件尚未解码")
     job.fingerprint = fingerprint
-    job.pending = apply(job.data, job.abort.signal)
+    job.pending = apply({ ...job.data, title, sourcePageId }, job.abort.signal)
       .then((result) => {
         if (result.status === "created" || result.status === "inserted") {
           job.result = result
           job.data = undefined
         }
+        if (result.status === "busy" || result.status === "conflict") job.fingerprint = undefined
         return result
       })
       .finally(() => {

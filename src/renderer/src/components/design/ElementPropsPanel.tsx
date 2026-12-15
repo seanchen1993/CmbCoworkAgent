@@ -2,6 +2,7 @@ import type { DesignImagePlacement } from "../../../../shared/design-edit"
 import React, { useState } from "react"
 import { ChevronDown, Image as ImageIcon, ImagePlus, Pencil, Trash2 } from "lucide-react"
 import type { ElementStyles } from "./types"
+import { HtmlGradientEditor } from "./HtmlGradientEditor"
 
 const actionButtonStyle: React.CSSProperties = {
   flex: 1,
@@ -284,7 +285,7 @@ export function ElementPropsPanel({
   onReplaceImage,
 }: {
   selectedElement: { edId: string; tagName: string; styles: ElementStyles } | null
-  onStyleChange: (property: string, value: unknown) => void
+  onStyleChange: (property: string | Record<string, string>, value?: unknown) => void
   onTextEdit?: () => void
   onDelete?: () => void
   onInsertImage?: (placement: DesignImagePlacement) => void
@@ -428,6 +429,8 @@ export function ElementPropsPanel({
               </>
             )
           })()}
+          <PropSectionHeader label="颜色与渐变" />
+          <HtmlGradientEditor key={selectedElement.edId} styles={s} onChange={onStyleChange} />
           <PropSectionHeader label="Typography" />
 
           <PropLineRow label="Font">

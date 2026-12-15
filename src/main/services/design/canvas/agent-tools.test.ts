@@ -53,6 +53,25 @@ describe("in-process canvas agent", () => {
     expect(access.applyBatch).toHaveBeenCalledTimes(1)
   })
 
+  it("validates indexed gradient operations independently of the compact wire schema", async () => {
+    const { call, access } = fixture()
+    const gradient = {
+      type: "GRADIENT_LINEAR",
+      gradientTransform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 },
+      gradientStops: [0, 1].map(position => ({ position, color: { r: 1 - position, g: 0, b: position, a: 1 } }))
+    }
+    const invoke = (operation: object) => call("canvas_batch_edit", {
+      baseRevision: 4, commandId: "paint", operations: [operation]
+    })
+    const operation = { type: "update_paint", nodeId: "text", target: "style_run_fills", runIndex: 2, index: 0, paint: gradient }
+    await invoke(operation)
+    expect(access.applyBatch.mock.calls[0][0].operations).toEqual([operation])
+    await expect(invoke({ ...operation, runIndex: undefined })).rejects.toThrow("runIndex")
+    await expect(invoke({ ...operation, target: "strokes", runIndex: undefined })).rejects.toThrow("绘制")
+    await expect(invoke({ type: "update_node", nodeId: "text", properties: { gridTemplateRows: [{ sizing: "FR", value: 0 }] } })).rejects.toThrow()
+    expect(access.applyBatch).toHaveBeenCalledTimes(1)
+  })
+
   it("resolves an authorized image in a text-only run and retains the bounded legacy input", async () => {
     const assetId = "a".repeat(64)
     const resolveImage = async (id: string) => {

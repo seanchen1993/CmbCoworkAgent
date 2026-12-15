@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   fromWebContents: vi.fn(),
   showOpenDialog: vi.fn(),
   commitImportedDesign: vi.fn(),
+  rename: vi.fn(),
   start: vi.fn(),
   workspaceSetting: null as string | null,
   deps: null as DesignRunDependencies | null,
@@ -117,6 +118,7 @@ vi.mock("../services/design/run-manager", () => ({
     syncArtifacts = vi.fn()
     assertNoPendingEdit = vi.fn()
     commitImportedDesign = mocks.commitImportedDesign
+    rename = mocks.rename
     start = mocks.start
     checkBriefConfirmation = () => mocks.snapshot
   }
@@ -457,6 +459,43 @@ describe("local design import workspace", () => {
     expect(mocks.commitImportedDesign).toHaveBeenCalledWith(sessionId,
       expect.objectContaining({ createNew: false, html: "<h1>Local page</h1>", workspacePath: mocks.root }))
     expect(mocks.showOpenDialog).toHaveBeenCalledOnce()
+  })
+
+  it("validates package titles before consuming the stage and replays the same command", async () => {
+    const event = openWindow()
+    setSnapshot(mocks.root)
+    mocks.workspaceSetting = mocks.root
+    const file = path.join(mocks.root, "  套件.HTML")
+    fs.writeFileSync(file, "<h1>Package</h1>")
+    mocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [file] })
+    const stage = await mocks.handlers.get("design:stage-import-package")!(event, {
+      requestId: "local-package", workspacePath: mocks.root
+    }) as DesignPackageStageResult
+    expect(stage).toMatchObject({ success: true, defaultTitle: "套件" })
+    expect(stage).not.toHaveProperty("fileCount")
+    mocks.commitImportedDesign.mockReturnValue({ ...mocks.snapshot, workspacePath: mocks.root })
+    const commit = mocks.handlers.get("design:commit-import-package")!
+    const params = { stageId: stage.stageId, commandId: "confirm", entryPath: stage.defaultEntryPath,
+      createNew: true, workspacePath: mocks.root }
+    await expect(commit(event, { ...params, title: " " })).resolves.toMatchObject({ success: false, error: expect.stringContaining("设计稿名称") })
+    const [first, replay] = await Promise.all([commit(event, params), commit(event, { ...params, title: " 套件 " })])
+    expect(first).toMatchObject({ success: true })
+    expect(replay).toEqual(first)
+    expect(mocks.commitImportedDesign).toHaveBeenCalledExactlyOnceWith(expect.any(String),
+      expect.objectContaining({ titleOverride: "套件", artifactMetadata: expect.objectContaining({ title: "套件" }) }))
+    await expect(commit(event, { ...params, title: "其他名称" })).resolves.toMatchObject({ success: false, error: expect.stringContaining("参数不同") })
+  })
+
+  it("restricts rename to an attached main-frame subscriber", () => {
+    const event = openWindow()
+    const id = setSnapshot(mocks.root)
+    const rename = mocks.handlers.get("design:session-rename")!
+    const payload = { id, title: "新名称", expectedTitle: "Local import" }
+    expect(() => rename(event, payload)).toThrow("未打开设计会话")
+    mocks.handlers.get("design:session-open")!(event, id)
+    expect(() => rename({ ...event, senderFrame: {} }, payload)).toThrow("未打开设计会话")
+    rename(event, payload)
+    expect(mocks.rename).toHaveBeenCalledExactlyOnceWith(payload)
   })
 
   it("requires the session subscription and prefers its bound workspace over the global setting", async () => {

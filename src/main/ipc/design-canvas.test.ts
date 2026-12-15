@@ -8,7 +8,7 @@ vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: (sender: { owner?: unknown }) => sender.owner },
   app: { commandLine: { hasSwitch: () => true } }
 }))
-import { CANVAS_API } from "../../shared/design-canvas"
+import { CANVAS_API, type CanvasEditorChange } from "../../shared/design-canvas"
 import { DesignCanvasController, normalizeCanvasBounds, registerDesignCanvasHandlers } from "./design-canvas"
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
 import { createCanvasThemeSnapshot } from "../../renderer/src/lib/design-canvas-theme"
@@ -27,11 +27,12 @@ describe("canvas IPC", () => {
     ).toThrow()
   })
 
-  it("keeps the latest theme on the lease across renderer recovery", async () => {
+  it("keeps the latest theme, viewport and selection on the lease across renderer recovery", async () => {
     const head = { source: "blank", revision: 0, cursor: 0, tip: 0 }
     const documents = {
       current: () => ({ head }),
       load: async () => ({ head, json: "{}" }),
+      flush: async () => {},
       isReadOnly: () => false
     }
     const started = Promise.withResolvers<void>()
@@ -51,7 +52,10 @@ describe("canvas IPC", () => {
       }
     }
     const host = {
-      attach: vi.fn<(owner: unknown, options: { onClosed: () => void }) => Promise<{ editorEpoch: string }>>()
+      attach: vi.fn<(owner: unknown, options: {
+        onClosed: () => void
+        onChange: (change: CanvasEditorChange) => void
+      }) => Promise<{ editorEpoch: string }>>()
         .mockResolvedValueOnce({ editorEpoch: "first" })
         .mockImplementationOnce(() => {
           started.resolve()
@@ -69,6 +73,11 @@ describe("canvas IPC", () => {
       { x: 0, y: 0, width: 800, height: 600 }, 0, initial)
     if (attachment.status !== "ready") throw new Error(attachment.message)
     const lease = { sessionId, attachmentId: attachment.attachmentId }
+    const selection = { pageId: "second-page", selectedNodeIds: ["nested-layer"] }
+    const viewport = { x: 120, y: -64, zoom: 1.5 }
+    const { onChange } = host.attach.mock.calls[0][1]
+    onChange({ type: "image-selection", canReplace: false, selection })
+    onChange({ type: "viewport", viewport })
     host.attach.mock.calls[0][1].onClosed()
     expect(controller.setTheme(window as never, { ...lease, sequence: 1, theme: during })).toEqual({ applied: true })
     await started.promise
@@ -79,8 +88,11 @@ describe("canvas IPC", () => {
     await recovered.promise
     expect(host.setTheme).toHaveBeenLastCalledWith({ sequence: 2, theme: latest })
     expect(host.command.mock.calls.map(([command]) => command.type)).toEqual([
-      "load_scene_json", "set_read_only", "load_scene_json", "set_read_only"
+      "load_scene_json", "set_read_only", "load_scene_json", "set_viewport", "set_read_only"
     ])
+    expect(host.command.mock.calls[2][0]).toMatchObject({ restoreSelection: selection })
+    expect(host.command.mock.calls[3][0]).toEqual({ type: "set_viewport", viewport })
+    await controller.detach(window as never, lease)
   })
 
   it("allows authorized Canvas access with the Linux launch flag and checks IPC ownership", async () => {

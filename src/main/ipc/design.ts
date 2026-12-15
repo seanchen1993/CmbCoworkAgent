@@ -1,3 +1,5 @@
+import { defaultImportTitle, validateDesignTitle } from "../../shared/design-title"
+import type { DesignSessionRenameRequest } from "../../shared/managed-design-session"
 import { attachmentExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../shared/file-attachment"
 import { checkCanvasImagePixels } from "../../shared/design-canvas-image"
 import { CanvasExecutionHost } from "../services/design/canvas/execution-host"
@@ -2202,6 +2204,12 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   capabilities: DesignCapabilityService
   shutdownCanvas(): Promise<void>
 } {
+  const packageCommits = new WeakMap<WebContents, Map<string, {
+    defaultTitle: string | undefined
+    fingerprint: string
+    result: ReturnType<typeof commitImportPackage>
+    expiresAt: number
+  }>>()
   const watchedAssetOwners = new WeakSet<WebContents>()
   const packagePickers = new Map<number, Map<string, AbortController>>()
   const watchAssetOwner = (sender: WebContents | undefined): number => {
@@ -2211,6 +2219,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       watchedAssetOwners.add(sender)
       const cleanup = () => {
         for (const picker of packagePickers.get(ownerId)?.values() ?? []) picker.abort()
+        packageCommits.delete(sender)
         designAssetRegistry.revokeOwner(ownerId)
         void designPackageService.cancelOwner(ownerId)
       }
@@ -2891,6 +2900,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         meta,
       }: { id: string; patch: Partial<TabState>; meta?: Partial<SessionMeta> },
     ) => {
+      if (meta && "titleOverride" in meta) throw new Error("请通过设计稿改名接口更新名称")
       designPackageService.assertSessionAvailable(id)
       const current = manager.get(id).state
       if (
@@ -2933,6 +2943,11 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       return manager.patch(id, patch, meta)
     },
   )
+  ipcMain.handle("design:session-rename", (event, request: DesignSessionRenameRequest) => {
+    requireDesignSubscriber(event, request?.id)
+    designPackageService.assertSessionAvailable(request.id)
+    return manager.rename(request)
+  })
   ipcMain.handle("design:session-ui-patch", (_event, { id, patch }: { id: string; patch: import("../../shared/design-ui-patch").DesignUiPatch }) => manager.patchUi(id, patch))
   ipcMain.handle("design:session-tweak", (_event, { id, command }: { id: string; command: DesignTweakCommand }) => {
     designPackageService.assertSessionAvailable(id)
@@ -2961,12 +2976,16 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     designPackageService.assertSessionAvailable(id)
     return manager.patchHistory(id, operation, revision)
   })
-  function requireCanvasSubscriber(event: IpcMainInvokeEvent, id: string) {
+  function requireDesignSubscriber(event: IpcMainInvokeEvent, id: string, message = "此窗口未打开设计会话") {
     const owner = BrowserWindow.fromWebContents(event.sender)
     if (!owner || owner.isDestroyed() || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
       (isCanvasOwner && !isCanvasOwner(owner)) || !subscribers.get(event.sender.id)?.has(id))
-      throw new Error("此窗口未打开画布会话")
+      throw new Error(message)
     return owner
+  }
+
+  function requireCanvasSubscriber(event: IpcMainInvokeEvent, id: string) {
+    return requireDesignSubscriber(event, id, "此窗口未打开画布会话")
   }
 
   function requireCanvasAttachment(event: IpcMainInvokeEvent, id: string) {
@@ -3648,7 +3667,9 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
             await designPackageService.cancelStage(ownerId, staged.stageId)
             return { success: false, canceled: true }
           }
-          return { success: true, ...staged }
+          const { stageId, sourceKind, label, pages, defaultEntryPath } = staged
+          return { success: true, stageId, sourceKind, label, pages, defaultEntryPath,
+            defaultTitle: defaultImportTitle(label, "HTML 页面") }
         } finally {
           packagePickers.delete(ownerId)
         }
@@ -3672,125 +3693,165 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     }
   )
 
-  ipcMain.handle(
-    "design:commit-import-package",
-    async (event, params: DesignPackageCommitParams) => {
-      let releaseSession: (() => void) | undefined
-      try {
-        packageImportOwner(event)
-        const ownerId = watchAssetOwner(event.sender)
-        const createNew = params.createNew || !params.sessionId
-        const targetSessionId = createNew
-          ? `ds_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
-          : params.sessionId!
-        const targetWorkspace = resolveWorkspaceForImport(params.workspacePath, createNew ? null : targetSessionId)
-
-        releaseSession = designPackageService.lockSession(targetSessionId, "import")
-        manager.assertNoPendingEdit(targetSessionId)
-        let oldPackageRoot: string | null = null
-        if (!createNew) {
-          if (!subscribers.get(ownerId)?.has(targetSessionId)) throw new Error("此窗口未打开设计会话")
-          const existing = manager.get(targetSessionId)
-          if (existing.state.canvas) throw new Error("请通过画布入口导入页面")
-          assertPackageImportWorkspace(targetWorkspace, existing.workspacePath)
-          if (
-            existing.activeRunId ||
-            existing.state.generationState === "generating" ||
-            existing.state.generationState === "asking"
-          ) {
-            return { success: false, error: "请先停止当前设计生成，再导入新页面" }
-          }
-          if (existing.state.artifactPackage) {
-            try {
-              oldPackageRoot = resolveDesignLayout({
-                sessionId: existing.id,
-                workspacePath: existing.workspacePath,
-                artifactPath: existing.state.artifactPath,
-                artifactPackage: existing.state.artifactPackage,
-              }).packageRoot
-            } catch {
-              oldPackageRoot = null
-            }
+  async function commitImportPackage(ownerId: number, params: DesignPackageCommitParams,
+    targetWorkspace: string, existingSessionId: string | undefined, title: string | undefined) {
+    const createNew = !existingSessionId
+    const targetSessionId = existingSessionId ?? `ds_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
+    let releaseSession: (() => void) | undefined
+    try {
+      releaseSession = designPackageService.lockSession(targetSessionId, "import")
+      manager.assertNoPendingEdit(targetSessionId)
+      let oldPackageRoot: string | null = null
+      let artifactTitle = title
+      if (!createNew) {
+        if (!subscribers.get(ownerId)?.has(targetSessionId)) throw new Error("此窗口未打开设计会话")
+        const existing = manager.get(targetSessionId)
+        artifactTitle = existing.meta.titleOverride
+        if (existing.state.canvas) throw new Error("请通过画布入口导入页面")
+        assertPackageImportWorkspace(targetWorkspace, existing.workspacePath)
+        if (
+          existing.activeRunId ||
+          existing.state.generationState === "generating" ||
+          existing.state.generationState === "asking"
+        ) {
+          return { success: false, error: "请先停止当前设计生成，再导入新页面" }
+        }
+        if (existing.state.artifactPackage) {
+          try {
+            oldPackageRoot = resolveDesignLayout({
+              sessionId: existing.id,
+              workspacePath: existing.workspacePath,
+              artifactPath: existing.state.artifactPath,
+              artifactPackage: existing.state.artifactPackage,
+            }).packageRoot
+          } catch {
+            oldPackageRoot = null
           }
         }
+      }
 
-        const committed = await designPackageService.commitStage(ownerId, {
-          stageId: params.stageId,
-          entryPath: params.entryPath,
-          sessionId: targetSessionId,
-          workspacePath: targetWorkspace,
-        })
+      const committed = await designPackageService.commitStage(ownerId, {
+        stageId: params.stageId,
+        entryPath: params.entryPath,
+        sessionId: targetSessionId,
+        workspacePath: targetWorkspace,
+      })
 
-        try {
-          const dsInfo = params.designSystemId ? getDesignSystemById(params.designSystemId).info : null
-          const artifactId = `${targetSessionId}_design-main`
-          const tweaks = reconcileTweaks(readTweakDeclaration(committed.html), null)
-          const baseTitle = path.basename(params.entryPath, path.extname(params.entryPath)) || "HTML 页面"
-          const sourceLabel =
-            committed.packageRef.entryPath === path.basename(committed.packageRef.entryPath)
-              ? baseTitle
-              : `${baseTitle} (${committed.packageRef.entryPath})`
-          const metadata = buildDesignArtifactMetadata(
-            committed.entryFilePath,
-            {
-              artifactId,
-              title: sourceLabel,
-              sourceKind: "import_html",
-              sourceLabel,
-              designSystemId: params.designSystemId ?? null,
-              designSystemName: dsInfo?.name ?? null,
-              designSystemCategory: dsInfo?.category ?? null,
-              artifactPackage: committed.packageRef,
-              tweaks,
-              preview: { thumbnailText: makeDesignThumbnailText(committed.html) },
-              variations: extractDesignVariationMetadata(committed.html),
-            },
-            resolveMetadataPathForHtml(committed.entryFilePath)
-          )
-          const snapshot = manager.commitImportedDesign(targetSessionId, {
-            createNew,
-            workspacePath: targetWorkspace,
-            html: committed.html,
-            artifactPath: committed.entryFilePath,
-            artifactPackage: committed.packageRef,
-            artifactMetadata: metadata,
-            sourceInfo: {
-              kind: "import_html",
-              label: sourceLabel,
-              detail: `${committed.packageRef.sourceKind.toUpperCase()} · ${committed.packageRef.entryPath}`,
-            },
-            userMessage: `[导入 ${committed.packageRef.sourceKind === "zip" ? "ZIP 项目包" : "HTML 文件"}：${committed.packageRef.entryPath}]`,
-            assistantMessage: `已导入本地页面 **${committed.packageRef.entryPath}**${committed.packageRef.assetCount > 0 ? `（包含 ${committed.packageRef.assetCount} 个独立资源文件，按路径按需加载）` : ""}。可以点击任意区域添加批注，直接编辑元素，或输入修改要求。`,
-            preserveComposerDraft: params.preserveComposerDraft,
-            designSystemId: params.designSystemId,
+      try {
+        const dsInfo = params.designSystemId ? getDesignSystemById(params.designSystemId).info : null
+        const artifactId = `${targetSessionId}_design-main`
+        const tweaks = reconcileTweaks(readTweakDeclaration(committed.html), null)
+        const baseTitle = path.basename(params.entryPath, path.extname(params.entryPath)) || "HTML 页面"
+        const sourceLabel =
+          committed.packageRef.entryPath === path.basename(committed.packageRef.entryPath)
+            ? baseTitle
+            : `${baseTitle} (${committed.packageRef.entryPath})`
+        const metadata = buildDesignArtifactMetadata(
+          committed.entryFilePath,
+          {
+            artifactId,
+            title: artifactTitle ?? sourceLabel,
+            sourceKind: "import_html",
+            sourceLabel,
+            designSystemId: params.designSystemId ?? null,
             designSystemName: dsInfo?.name ?? null,
             designSystemCategory: dsInfo?.category ?? null,
-          })
-
-          if (oldPackageRoot && oldPackageRoot !== committed.packageRoot) {
-            designPackageService.retirePackageRoot(oldPackageRoot)
-            designAssetRegistry.revokeSession(targetSessionId)
-          }
-
-          return {
-            success: true,
-            snapshot,
             artifactPackage: committed.packageRef,
-            missingAssets: committed.missingAssets,
-            outOfScopeAssets: committed.outOfScopeAssets,
-            warnings: committed.warnings,
-          }
-        } catch (error) {
-          await committed.rollback()
-          throw error
+            tweaks,
+            preview: { thumbnailText: makeDesignThumbnailText(committed.html) },
+            variations: extractDesignVariationMetadata(committed.html),
+          },
+          resolveMetadataPathForHtml(committed.entryFilePath)
+        )
+        const snapshot = manager.commitImportedDesign(targetSessionId, {
+          createNew,
+          titleOverride: title,
+          workspacePath: targetWorkspace,
+          html: committed.html,
+          artifactPath: committed.entryFilePath,
+          artifactPackage: committed.packageRef,
+          artifactMetadata: metadata,
+          sourceInfo: {
+            kind: "import_html",
+            label: sourceLabel,
+            detail: `${committed.packageRef.sourceKind.toUpperCase()} · ${committed.packageRef.entryPath}`,
+          },
+          userMessage: `[导入 ${committed.packageRef.sourceKind === "zip" ? "ZIP 项目包" : "HTML 文件"}：${committed.packageRef.entryPath}]`,
+          assistantMessage: `已导入本地页面 **${committed.packageRef.entryPath}**${committed.packageRef.assetCount > 0 ? `（包含 ${committed.packageRef.assetCount} 个独立资源文件，按路径按需加载）` : ""}。可以点击任意区域添加批注，直接编辑元素，或输入修改要求。`,
+          preserveComposerDraft: params.preserveComposerDraft,
+          designSystemId: params.designSystemId,
+          designSystemName: dsInfo?.name ?? null,
+          designSystemCategory: dsInfo?.category ?? null,
+        })
+
+        if (oldPackageRoot && oldPackageRoot !== committed.packageRoot) {
+          designPackageService.retirePackageRoot(oldPackageRoot)
+          designAssetRegistry.revokeSession(targetSessionId)
+        }
+
+        return {
+          success: true,
+          snapshot,
+          artifactPackage: committed.packageRef,
+          missingAssets: committed.missingAssets,
+          outOfScopeAssets: committed.outOfScopeAssets,
+          warnings: committed.warnings,
         }
       } catch (error) {
-        return { success: false, error: error instanceof Error ? error.message : String(error) }
-      } finally {
-        releaseSession?.()
+        await committed.rollback()
+        throw error
       }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    } finally {
+      releaseSession?.()
     }
-  )
+  }
+
+  ipcMain.handle("design:commit-import-package", async (event, params: DesignPackageCommitParams) => {
+    try {
+      packageImportOwner(event)
+      const ownerId = watchAssetOwner(event.sender)
+      const existingSessionId = params.createNew || !params.sessionId ? undefined : params.sessionId
+      if (existingSessionId && !subscribers.get(ownerId)?.has(existingSessionId))
+        throw new Error("此窗口未打开设计会话")
+      const workspace = resolveWorkspaceForImport(params.workspacePath, existingSessionId)
+      const receipts = packageCommits.get(event.sender) ?? new Map()
+      packageCommits.set(event.sender, receipts)
+      const now = Date.now()
+      for (const [id, receipt] of receipts) {
+        if (receipt.expiresAt <= now) receipts.delete(id)
+      }
+      const commandId = params.commandId ?? params.stageId
+      if (typeof commandId !== "string" || !/^[\w-]{1,128}$/.test(commandId))
+        throw new Error("无效的导入命令")
+      const previous = receipts.get(params.stageId)
+      const defaultTitle = existingSessionId
+        ? undefined
+        : previous?.defaultTitle ?? designPackageService.stagedImportTitle(ownerId, params.stageId, workspace)
+      const title = existingSessionId || params.title === undefined ? defaultTitle : validateDesignTitle(params.title)
+      const fingerprint = JSON.stringify([commandId, existingSessionId, fs.realpathSync(workspace), params.entryPath, title,
+        params.designSystemId ?? null, params.preserveComposerDraft === true])
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) throw new Error("此导入任务的设计稿名称或导入参数不同")
+        return previous.result
+      }
+      if (receipts.size >= 8) {
+        const completed = [...receipts.entries()].find(([, receipt]) => Number.isFinite(receipt.expiresAt))
+        if (!completed) throw new Error("请先完成其他导入")
+        receipts.delete(completed[0])
+      }
+      const result = commitImportPackage(ownerId, params, workspace, existingSessionId, title)
+      const receipt = { defaultTitle, fingerprint, result, expiresAt: Infinity }
+      receipts.set(params.stageId, receipt)
+      const outcome = await result
+      if (outcome.success) receipt.expiresAt = Date.now() + 10 * 60_000
+      else receipts.delete(params.stageId)
+      return outcome
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
 
   ipcMain.handle(
     "design:acquire-preview-url",

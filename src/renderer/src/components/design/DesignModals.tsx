@@ -1,9 +1,9 @@
-import { useEffect, useRef } from "react"
+import { useId, useState } from "react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import type { CanvasImportStageSummary } from "../../../../shared/design-canvas"
-import { useState } from "react"
 import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
 import type { DesignPackageStageResult } from "../../../../shared/design-package"
+import { defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 
 import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 
@@ -201,22 +201,23 @@ type ImportPackageEntryModalProps = {
   stage: DesignPackageStageResult | null
   confirming: boolean
   insert?: boolean
+  newDraft?: boolean
   progress?: string
   error?: string
-  onConfirm: (choice: { target: LocalImportTarget; entryPath: string }) => void
+  onConfirm: (choice: { target: LocalImportTarget; entryPath: string; title?: string }) => void
   onClose: () => void
 }
 
 export function ImportPackageEntryModal({ open, stage, ...props }: ImportPackageEntryModalProps) {
   if (!open || !stage) return null
-  const key = JSON.stringify([stage.stageId, stage.defaultEntryPath, stage.pages])
-  return <ImportPackageEntryForm key={key} stage={stage} {...props} />
+  return <ImportPackageEntryForm key={stage.stageId} stage={stage} {...props} />
 }
 
 function ImportPackageEntryForm({
   stage,
   confirming,
   insert = false,
+  newDraft = false,
   progress,
   error,
   onConfirm,
@@ -227,9 +228,10 @@ function ImportPackageEntryForm({
   const title = insert ? "插入 HTML / ZIP 画板" : "确认导入 HTML / ZIP"
   const pages = stage.pages ?? []
   const [selectedEntry, setSelectedEntry] = useState(stage.defaultEntryPath || pages[0] || "")
-  const totalMb = ((stage.totalBytes ?? 0) / (1024 * 1024)).toFixed(2)
-  const missing = stage.missingAssets ?? []
-  const outOfScope = stage.outOfScopeAssets ?? []
+  const needsTitle = target === "canvas" || (target === "html" && newDraft)
+  const defaultTitle = stage.defaultTitle ?? defaultImportTitle(stage.label ?? "", "HTML 页面")
+  const [draftTitle, setDraftTitle] = useState(defaultTitle)
+  const validTitle = normalizedTitle(draftTitle)
 
   return (
     <div
@@ -266,7 +268,7 @@ function ImportPackageEntryForm({
           <div>
             <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "var(--foreground)" }}>{title}</h3>
             <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.5 }}>
-              {stage.label || "ZIP 项目包"} · 共 {stage.fileCount ?? 0} 个文件 · {totalMb} MB
+              {stage.label || "HTML / ZIP"}
             </p>
           </div>
           <button
@@ -289,66 +291,11 @@ function ImportPackageEntryForm({
               onChange={() => setTarget("canvas")} /> 转为矢量画布</label>
           </fieldset>
         )}
-        {pages.length > 1 && <div role="group" aria-label="入口页面"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            maxHeight: 240,
-            overflowY: "auto",
-            padding: 2
-          }}
-        >
-          {pages.map((page) => {
-            const active = selectedEntry === page
-            return (
-              <label
-                key={page}
-                className="design-chrome-choice"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  border: active ? "1px solid var(--design-ui-active-border, var(--border-emphasis))" : "1px solid var(--border)",
-                  background: active ? "var(--design-ui-active, var(--accent))" : "var(--background-elevated)",
-                  cursor: "pointer",
-                  fontSize: 13,
-                  color: active ? "var(--design-ui-active-text, var(--foreground))" : "var(--foreground)"
-                }}
-              >
-                <input
-                  type="radio"
-                  name="package-entry"
-                  checked={active}
-                  disabled={confirming}
-                  onChange={() => setSelectedEntry(page)}
-                />
-                <span style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", wordBreak: "break-all" }}>
-                  {page}
-                </span>
-              </label>
-            )
-          })}
-        </div>}
-
-        {(missing.length > 0 || outOfScope.length > 0) && (
-          <div
-            style={{
-              padding: "10px 12px",
-              borderRadius: 8,
-              background: "var(--background)",
-              border: "1px solid var(--status-warning)",
-              fontSize: 12,
-              color: "var(--foreground)",
-              lineHeight: 1.55
-            }}
-          >
-            {missing.length > 0 && <div>缺失资源：{missing.slice(0, 5).join("、")}</div>}
-            {outOfScope.length > 0 && <div>超出范围：{outOfScope.slice(0, 5).join("、")}</div>}
-          </div>
-        )}
+        <ImportPageList pages={pages.map(page => ({ id: page, name: page }))}
+          selection={pages.length > 1 ? { value: selectedEntry, onChange: setSelectedEntry } : undefined}
+          disabled={confirming} />
+        {needsTitle && <ImportTitleField value={draftTitle} onChange={setDraftTitle}
+          defaultTitle={defaultTitle} disabled={confirming} />}
 
         {error && <p role="alert" className="text-sm design-chrome-error">{error}</p>}
         {confirming && progress && <p role="status" className="text-sm">{progress}</p>}
@@ -363,8 +310,8 @@ function ImportPackageEntryForm({
           </button>
           <button
             type="button"
-            disabled={!selectedEntry || confirming}
-            onClick={() => onConfirm({ target, entryPath: selectedEntry })}
+            disabled={!selectedEntry || confirming || (needsTitle && !validTitle)}
+            onClick={() => onConfirm({ target, entryPath: selectedEntry, title: needsTitle ? validTitle : undefined })}
             className="design-chrome-control design-chrome-primary flex-1"
             aria-busy={confirming}
           >
@@ -376,119 +323,85 @@ function ImportPackageEntryForm({
   )
 }
 
+function normalizedTitle(title: string): string | undefined {
+  try { return validateDesignTitle(title) }
+  catch { return undefined }
+}
+
+function ImportTitleField({ value, onChange, defaultTitle, disabled }: {
+  value: string
+  onChange: (value: string) => void
+  defaultTitle: string
+  disabled: boolean
+}) {
+  const id = useId()
+  const valid = Boolean(normalizedTitle(value))
+  return (
+    <div className="space-y-2 text-sm">
+      <label htmlFor={id} className="font-medium">设计稿名称</label>
+      <div className="flex gap-2">
+        <input id={id} className="min-w-0 flex-1 rounded border bg-background px-2 py-1"
+          value={value} disabled={disabled} onChange={event => onChange(event.target.value)}
+          required aria-invalid={!valid} aria-describedby={valid ? undefined : id + "-error"} />
+        <button type="button" className="design-chrome-control" disabled={disabled || value === defaultTitle}
+          onClick={() => onChange(defaultTitle)}>恢复默认</button>
+      </div>
+      {!valid && <p id={id + "-error"} className="text-destructive">
+        {value.trim() ? "请输入有效的设计稿名称（最多 160 字）" : "请输入设计稿名称"}
+      </p>}
+    </div>
+  )
+}
+
+function ImportPageList({ pages, selection, disabled }: {
+  pages: CanvasImportStageSummary["pages"]
+  selection?: { value: string; onChange: (id: string) => void }
+  disabled: boolean
+}) {
+  const radioName = useId()
+  return (
+    <fieldset disabled={disabled} className="min-h-0 min-w-0 text-sm">
+      <legend className="mb-2">{pages.length} 个页面{selection ? "，请选择来源页面" : ""}</legend>
+      <ul className="max-h-48 space-y-1 overflow-auto rounded border p-2" aria-label="页面名称">
+        {pages.map(page => (
+          <li key={page.id} className="break-all px-1 py-0.5">
+            {selection ? (
+              <label className="flex items-baseline gap-2">
+                <input type="radio" name={radioName} checked={selection.value === page.id}
+                  onChange={() => selection.onChange(page.id)} />
+                <span>{page.name}</span>
+              </label>
+            ) : page.name}
+          </li>
+        ))}
+      </ul>
+    </fieldset>
+  )
+}
+
 interface CanvasFigImportModalProps {
   stage: CanvasImportStageSummary | null
   pendingJob: string | null
   busy: boolean
-  onCancel: (jobId: string) => void
-  onCommit: (stage: CanvasImportStageSummary, selectedIds: string[]) => void
+  error?: string
+  onCancel: () => void
+  onCommit: (title: string) => void
 }
 
-export function CanvasFigImportModal({
-  stage,
-  pendingJob,
-  busy,
-  onCancel,
-  onCommit
-}: CanvasFigImportModalProps) {
-  const job = stage?.jobId ?? pendingJob
+export function CanvasFigImportModal({ stage, pendingJob, busy, error, onCancel, onCommit }: CanvasFigImportModalProps) {
   return (
-    <Dialog
-      open={Boolean(job)}
-      onOpenChange={(open) => {
-        if (!open && job && !busy) onCancel(job)
-      }}
-    >
+    <Dialog open={Boolean(stage || pendingJob)} onOpenChange={open => { if (!open && !busy) onCancel() }}>
       <DialogContent className="max-h-[82vh] overflow-y-auto">
-        <CanvasFigImportForm
-          key={stage?.jobId}
-          stage={stage}
-          busy={busy}
-          onCancel={() => job && onCancel(job)}
-          onCommit={onCommit}
-        />
+        <DialogTitle>导入 .fig 到画布</DialogTitle>
+        <DialogDescription>{stage?.fileName ?? "选择或读取本地设计文件…"}</DialogDescription>
+        <CanvasImportConfirmation key={stage?.jobId} stage={stage} busy={busy} error={error}
+          onCancel={onCancel} onCommit={({ title }) => { if (title !== undefined) onCommit(title) }} />
       </DialogContent>
     </Dialog>
   )
 }
 
-function CanvasFigImportForm({
-  stage,
-  busy,
-  onCancel,
-  onCommit
-}: Omit<CanvasFigImportModalProps, "pendingJob" | "onCancel"> & { onCancel: () => void }) {
-  const [selected, setSelected] = useState(() => stage?.pages.map((page) => page.id) ?? [])
-  const preview = useRef<HTMLImageElement>(null)
-  const bytes = stage?.preview
-  useEffect(() => {
-    const image = preview.current
-    if (!bytes || !image) return
-    const url = URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type: "image/png" }))
-    image.src = url
-    return () => {
-      image.removeAttribute("src")
-      URL.revokeObjectURL(url)
-    }
-  }, [bytes])
-  const toggle = (id: string) =>
-    setSelected((previous) =>
-      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id]
-    )
-  return (
-    <>
-      <DialogTitle>导入 .fig 到画布</DialogTitle>
-      <DialogDescription>{stage?.fileName ?? "选择或读取本地设计文件…"}</DialogDescription>
-      {bytes && <img ref={preview} alt="导入预览" className="max-h-36 w-full object-contain" />}
-      {stage?.pages.map((page) => (
-        <div key={page.id} className="space-y-1">
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={selected.includes(page.id)}
-              onChange={() => toggle(page.id)}
-              disabled={busy}
-            />
-            {page.name}
-          </label>
-          {!selected.includes(page.id) &&
-            page.frames.map((frame) => (
-              <label key={frame.id} className="ml-5 flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={selected.includes(frame.id)}
-                  onChange={() => toggle(frame.id)}
-                  disabled={busy}
-                />
-                {frame.name}
-              </label>
-            ))}
-        </div>
-      ))}
-      {!!stage?.diagnostics.length && (
-        <ul className="list-disc pl-5 text-sm text-muted-foreground">
-          {stage.diagnostics.map((diagnostic, index) => (
-            <li key={index}>{diagnostic.message}</li>
-          ))}
-        </ul>
-      )}
-      <div className="flex justify-end gap-3">
-        <button type="button" className="design-chrome-control" disabled={busy} onClick={onCancel}>
-          取消
-        </button>
-        <button
-          type="button"
-          className="design-chrome-control design-chrome-primary"
-          aria-busy={busy}
-          disabled={busy || !stage || !selected.length}
-          onClick={() => stage && onCommit(stage, selected)}
-        >
-          {busy ? "正在导入…" : "导入所选图层"}
-        </button>
-      </div>
-    </>
-  )
-}
+export type CanvasImportChoice = { title?: string; sourcePageId?: string }
 
 export function CanvasPixsoImportModal({ stage, progress, error, inserting, committing, onCancel, onCommit }: {
   stage: CanvasPixsoImportStage | null
@@ -497,38 +410,52 @@ export function CanvasPixsoImportModal({ stage, progress, error, inserting, comm
   inserting: boolean
   committing: boolean
   onCancel: () => void
-  onCommit: () => void
+  onCommit: (choice: CanvasImportChoice) => void
 }) {
   useDesignCanvasOcclusion(Boolean(progress))
-  const preview = useRef<HTMLImageElement>(null)
-  const bytes = stage?.preview
-  useEffect(() => {
-    const image = preview.current
-    if (!image || !bytes) return
-    const url = URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type: "image/png" }))
-    image.src = url
-    return () => URL.revokeObjectURL(url)
-  }, [bytes])
   return (
     <Dialog open={Boolean(progress)} onOpenChange={open => { if (!open && !committing) onCancel() }}>
       <DialogContent className="max-h-[82vh] overflow-y-auto">
         <DialogTitle>{inserting ? "插入 Pixso 设计" : "导入 Pixso 到新画布"}</DialogTitle>
-        <DialogDescription>{stage ? `${stage.fileName} · ${stage.rootCount} 个顶层图层` : progress}</DialogDescription>
-        {bytes && <img ref={preview} alt="导入预览" className="max-h-48 w-full object-contain" />}
-        {stage?.diagnostics.length ? (
-          <ul aria-label="导入提示" className="max-h-40 space-y-1 overflow-auto rounded border p-2 text-sm">
-            {stage.diagnostics.map((diagnostic, index) => <li key={index}>{diagnostic.message}</li>)}
-          </ul>
-        ) : null}
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <button type="button" disabled={committing} onClick={onCancel} className="rounded border px-3 py-2 text-sm">取消</button>
-          <button type="button" disabled={!stage || committing} onClick={onCommit}
-            className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50">
-            {committing ? "正在保存…" : inserting ? "确认插入" : "创建画布"}
-          </button>
-        </div>
+        <DialogDescription>{stage?.fileName ?? progress}</DialogDescription>
+        <CanvasImportConfirmation key={stage?.jobId} stage={stage} inserting={inserting} busy={committing}
+          error={error} onCancel={onCancel} onCommit={onCommit} />
       </DialogContent>
     </Dialog>
+  )
+}
+
+function CanvasImportConfirmation({ stage, inserting = false, busy, error, onCancel, onCommit }: {
+  stage: CanvasImportStageSummary | null
+  inserting?: boolean
+  busy: boolean
+  error?: string
+  onCancel: () => void
+  onCommit: (choice: CanvasImportChoice) => void
+}) {
+  const [draftTitle, setDraftTitle] = useState(stage?.defaultTitle ?? "")
+  const [chosenPage, setChosenPage] = useState("")
+  const sourcePageId = stage?.pages.length === 1 ? stage.pages[0].id : chosenPage
+  const title = inserting ? undefined : normalizedTitle(draftTitle)
+  const ready = Boolean(stage?.pages.length && (inserting ? sourcePageId : title))
+  return (
+    <form className="space-y-4" onSubmit={event => {
+      event.preventDefault()
+      if (ready && !busy) onCommit(inserting ? { sourcePageId } : { title })
+    }}>
+      {stage && <>
+        <ImportPageList pages={stage.pages} disabled={busy}
+          selection={inserting && stage.pages.length > 1 ? { value: chosenPage, onChange: setChosenPage } : undefined} />
+        {!inserting && <ImportTitleField value={draftTitle} onChange={setDraftTitle}
+          defaultTitle={stage.defaultTitle} disabled={busy} />}
+      </>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex justify-end gap-2">
+        <button type="button" className="design-chrome-control" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="submit" className="design-chrome-control design-chrome-primary" disabled={!ready || busy} aria-busy={busy}>
+          {busy ? "正在保存…" : inserting ? "确认插入" : "创建画布"}
+        </button>
+      </div>
+    </form>
   )
 }

@@ -38,6 +38,13 @@ export async function extractCanvasDom(
     "backgroundColor",
     "backgroundImage",
     "backgroundSize",
+    "backgroundPosition",
+    "backgroundOrigin",
+    "backgroundClip",
+    "backgroundRepeat",
+    "borderImage",
+    "borderImageSource",
+    "webkitTextFillColor",
     "objectFit",
     "borderTopLeftRadius",
     "borderTopRightRadius",
@@ -82,7 +89,10 @@ export async function extractCanvasDom(
   })
   const snapshotStyle = (style: CSSStyleDeclaration) =>
     Object.fromEntries(
-      keys.map((key) => [key, style[key].slice(0, key === "backgroundImage" ? 256_000 : 1000)])
+      keys.map((key) => {
+        const value = (style[key] ?? "").slice(0, ["backgroundImage", "borderImage", "borderImageSource"].includes(key) ? 32_000 : 1000)
+        return [key, ["backgroundImage", "borderImageSource"].includes(key) && value !== "none" ? referenced(value) ?? "" : value]
+      })
     )
   const textKeys = new Set([
     "color",
@@ -99,7 +109,8 @@ export async function extractCanvasDom(
   function textLayer(
     child: Node,
     style: Record<string, string>,
-    offset: { x: number; y: number }
+    offset: { x: number; y: number },
+    paintBounds: CanvasBounds
   ): DomSnapshotNode | undefined {
     const raw = child.textContent ?? ""
     const text = /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace)
@@ -117,7 +128,14 @@ export async function extractCanvasDom(
       name: text.slice(0, 80),
       text: text.slice(0, 16_384),
       bounds: bound(rect, offset),
-      style: Object.fromEntries(Object.entries(style).filter(([key]) => textKeys.has(key)))
+      style: {
+        ...Object.fromEntries(Object.entries(style).filter(([key]) => textKeys.has(key))),
+        ...(style.backgroundClip?.includes("text") ? {
+          backgroundImage: style.backgroundImage, backgroundClip: style.backgroundClip, backgroundSize: style.backgroundSize,
+          backgroundPosition: style.backgroundPosition, backgroundOrigin: style.backgroundOrigin
+        } : {})
+      },
+      paintBounds: style.backgroundClip?.includes("text") ? paintBounds : undefined
     }
   }
   function walk(el: Element, offset: { x: number; y: number }, depth: number): DomSnapshotNode[] {
@@ -149,25 +167,44 @@ export async function extractCanvasDom(
     if (tag === "svg") {
       const copy = el.cloneNode(true) as Element
       const allowed =
-        /^(xmlns|viewBox|preserveAspectRatio|width|height|x|y|cx|cy|r|rx|ry|x1|x2|y1|y2|points|d|fill|stroke|fill-rule|stroke-width|stroke-linecap|stroke-linejoin|opacity|fill-opacity|stroke-opacity|transform)$/
+        /^(id|gradientUnits|gradientTransform|spreadMethod|fx|fy|fr|offset|stop-color|stop-opacity|xmlns|viewBox|preserveAspectRatio|width|height|x|y|cx|cy|r|rx|ry|x1|x2|y1|y2|points|d|fill|stroke|fill-rule|stroke-width|stroke-linecap|stroke-linejoin|opacity|fill-opacity|stroke-opacity|transform)$/
       const elements = copy.querySelectorAll("*")
       let svg: string | undefined
       if (
         elements.length <= 500 &&
         !Array.from(elements).some(
           (element) =>
-            !/^(g|path|rect|circle|ellipse|line|polyline|polygon)$/.test(element.localName)
+            !/^(g|path|rect|circle|ellipse|line|polyline|polygon|defs|linearGradient|radialGradient|stop)$/.test(element.localName)
         )
       ) {
         const originals = Array.from(el.querySelectorAll("*"))
+        const gradients = new Set(originals.filter(part => /^(linearGradient|radialGradient)$/.test(part.localName))
+          .map(part => part.id).filter(id => /^[\w.-]{1,128}$/.test(id)))
+        const localPaint = (value: string) => {
+          const url = value.match(/^url\(\s*["']?([^"')]+)["']?\s*\)$/i)
+          if (!url) return value.includes("url(") ? "none" : value
+          try {
+            const target = new URL(url[1], el.ownerDocument.baseURI)
+            const fragment = target.hash.slice(1)
+            target.hash = ""
+            const current = new URL(el.ownerDocument.URL)
+            current.hash = ""
+            return target.href === current.href && gradients.has(fragment) ? `url(#${fragment})` : "none"
+          } catch { return "none" }
+        }
         for (const [index, part] of [copy, ...Array.from(elements)].entries()) {
           const paint = view.getComputedStyle(index ? originals[index - 1] : el)
           for (const attr of Array.from(part.attributes))
             if (!allowed.test(attr.name) || /url\(|[<>]/i.test(attr.value))
               part.removeAttribute(attr.name)
-          part.setAttribute("fill", paint.fill.includes("url(") ? "none" : paint.fill)
-          part.setAttribute("stroke", paint.stroke.includes("url(") ? "none" : paint.stroke)
-          if (paint.strokeWidth) part.setAttribute("stroke-width", paint.strokeWidth)
+          if (part.localName === "stop") {
+            part.setAttribute("stop-color", paint.stopColor)
+            part.setAttribute("stop-opacity", paint.stopOpacity)
+          } else if (!/^(defs|linearGradient|radialGradient)$/.test(part.localName)) {
+            part.setAttribute("fill", localPaint(paint.fill))
+            part.setAttribute("stroke", localPaint(paint.stroke))
+            if (paint.strokeWidth) part.setAttribute("stroke-width", paint.strokeWidth)
+          }
         }
         copy.setAttribute("width", String(rect.width))
         copy.setAttribute("height", String(rect.height))
@@ -201,7 +238,7 @@ export async function extractCanvasDom(
       for (const child of el.childNodes) {
         if (child.nodeType === 1) children.push(...walk(child as Element, offset, depth + 1))
         if (child.nodeType === 3 && computed.visibility === "visible") {
-          const layer = textLayer(child, style, offset)
+          const layer = textLayer(child, style, offset, bounds)
           if (layer) children.push(layer)
         }
       }
@@ -214,21 +251,31 @@ export async function extractCanvasDom(
     )
       return children
     const img = tag === "img" ? (el as HTMLImageElement) : undefined
-    const background = style.backgroundImage.match(/^url\(["']?(.*?)["']?\)$/)?.[1]
     const asset = img
       ? img.currentSrc || img.src
       : tag === "video"
         ? (el as HTMLVideoElement).poster
         : undefined
-    let backgroundAsset: string | undefined
-    if (background) {
-      try {
-        backgroundAsset = new URL(background, el.ownerDocument.baseURI).href
-      } catch {
-        /* invalid CSS URL */
+    const backgroundAssets: Array<string | null> = []
+    const image = style.backgroundImage
+    let start = 0, level = 0, quote = ""
+    for (let index = 0; index <= image.length && backgroundAssets.length < 16; index++) {
+      const ch = image[index]
+      if (ch === "\\") { index++; continue }
+      if (quote) { if (ch === quote) quote = ""; continue }
+      if (ch === "'" || ch === '"') { quote = ch; continue }
+      if (ch === "(") level++
+      else if (ch === ")") level--
+      if (index !== image.length && (ch !== "," || level !== 0)) continue
+      const url = image.slice(start, index).trim().match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i)
+      let assetUrl: string | null = null
+      if (url) {
+        try { assetUrl = referenced(new URL(url[1] ?? url[2] ?? url[3], el.ownerDocument.baseURI).href) ?? null }
+        catch { /* Invalid CSS URL */ }
       }
+      backgroundAssets.push(assetUrl)
+      start = index + 1
     }
-    style.backgroundImage = style.backgroundImage.includes("gradient(") ? "gradient(" : ""
     return [
       {
         kind: "box",
@@ -237,7 +284,7 @@ export async function extractCanvasDom(
         style,
         children,
         asset: referenced(asset),
-        backgroundAsset: referenced(backgroundAsset)
+        backgroundAssets
       }
     ]
   }

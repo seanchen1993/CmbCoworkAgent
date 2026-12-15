@@ -1,3 +1,4 @@
+import { defaultImportTitle } from "../../../shared/design-title"
 import fs from "node:fs"
 import fsp from "node:fs/promises"
 import path from "node:path"
@@ -510,6 +511,10 @@ export class DesignPackageService {
     } finally {
       stage.copying = undefined
     }
+  }
+
+  stagedImportTitle(ownerId: number, stageId: string, workspace: string) {
+    return defaultImportTitle(this.requireStage(ownerId, stageId, workspace).label, "HTML 页面")
   }
 
   private requireStage(ownerId: number, stageId: string, workspace: string): StagedPackageImport {

@@ -4,7 +4,7 @@ import {
   type CanvasCodegenBridge
 } from "../../../src/shared/design-canvas-codegen-ipc"
 import { loadSceneJson } from "./scene-json"
-import { diagnoseFonts, prepareOfflineFonts } from "./offline-fonts"
+import { diagnoseFonts } from "./offline-fonts"
 import { collectCodegenNodes, projectCodegenGraph } from "./codegen/project-context"
 import { exportCodegenBaseline, renderCodegenPng } from "./codegen/export-baseline"
 import { codegenDigest, ExportAssets } from "./codegen/source-assets"
@@ -19,7 +19,7 @@ window.canvasCodegen.run(
   new URL(location.href).searchParams.get("epoch") ?? "",
   async (request, read) => {
     const images = new Map<string, Uint8Array>()
-    const { graph, revision } = loadSceneJson(request.sceneJson, images)
+    const { graph, revision, diagnostics } = loadSceneJson(request.sceneJson, images)
     const page = graph.getNode(request.source.pageId)
     if (revision !== request.source.revision || page?.type !== "CANVAS")
       throw new Error("Pinned source changed")
@@ -30,6 +30,9 @@ window.canvasCodegen.run(
     // Retain only images from selected subtrees and the component/style closure, then transfer bytes.
     for (const [key] of Object.entries(request.images)) graph.images.set(key, new Uint8Array())
     const projection = projectCodegenGraph(graph, nodeIds)
+    projection.diagnostics.push(...diagnostics.map(({ code, severity, message, nodeId }) => ({
+      code, severity, message, nodeId
+    })))
     const assets = new ExportAssets()
     const imageIds = new Map<string, string>()
     for (const key of projection.images) {
@@ -57,13 +60,13 @@ window.canvasCodegen.run(
     for (const node of projection.nodes) {
       node.assetIds = projection.nodeImages.get(node.id)?.flatMap((key) => imageIds.get(key) ?? [])
     }
-    await prepareOfflineFonts()
     const fontDiagnostics = await diagnoseFonts(projection.renderGraph)
     for (const diagnostic of fontDiagnostics) {
       projection.diagnostics.push({
-        code: "FONT_SUBSTITUTED",
+        code: diagnostic.code === "missing-glyph" ? "MISSING_GLYPH" : "FONT_SUBSTITUTED",
         severity: diagnostic.severity,
-        message: diagnostic.message
+        message: diagnostic.message,
+        nodeId: diagnostic.nodeId
       })
     }
     let referenceAssetId: string | undefined

@@ -20,6 +20,7 @@ import {
   type CanvasImagePickerResult,
   type CanvasImagePlacement,
   type CanvasImagePlacementTarget,
+  type CanvasLayerSelection,
   type CanvasOperation,
   type CanvasDomImportCommit,
   type CanvasDomImportRequest,
@@ -66,6 +67,8 @@ interface CanvasLease extends CanvasAttachment {
   lifetime: AbortController
   viewportTimer?: ReturnType<typeof setTimeout>
   viewport?: CanvasViewportState
+  lastViewport?: CanvasViewportState
+  layerSelection?: CanvasLayerSelection
   previewAttempt?: number
   displayedRevision?: number
   readOnly?: boolean
@@ -157,16 +160,20 @@ export class DesignCanvasController {
     )
   }
 
-  private async load(lease: CanvasLease, message?: string, preserveView = false) {
+  private async load(lease: CanvasLease, message?: string, preserveView = lease.ready) {
     const { head, json } = await this.documents.load(lease.sessionId)
-    await this.host.command({
+    const loaded = await this.host.command({
       type: "load_scene_json",
       json,
       durable: true,
+      documentId: `${lease.sessionId}/${lease.attachmentId}`,
       canUndo: head.cursor > 0,
       canRedo: head.cursor < head.tip,
-      message, preserveView
+      message, preserveView,
+      restoreSelection: !preserveView ? lease.layerSelection : undefined
     })
+    if (!lease.ready && loaded && "selection" in loaded && Array.isArray(loaded.selection))
+      lease.layerSelection = { pageId: loaded.pageId, selectedNodeIds: loaded.selection }
     lease.displayedRevision = head.revision
     return head
   }
@@ -181,7 +188,7 @@ export class DesignCanvasController {
     })
     const head = await this.load(lease)
     if (lease.lifetime.signal.aborted) lease.lifetime = new AbortController()
-    const viewport = this.viewState?.read?.(lease.sessionId)
+    const viewport = lease.lastViewport ?? this.viewState?.read?.(lease.sessionId)
     if (viewport) await this.host.command({ type: "set_viewport", viewport })
     lease.ready = true
     await this.updateReadOnly(lease)
@@ -525,6 +532,11 @@ export class DesignCanvasController {
       return
     }
     if (change.type === "image-selection") {
+      const selection = change.selection
+      if (selection && typeof selection.pageId === "string" && selection.pageId.length <= 256 &&
+          Array.isArray(selection.selectedNodeIds) && selection.selectedNodeIds.length <= 50_000 &&
+          selection.selectedNodeIds.every((id) => typeof id === "string" && id.length <= 256))
+        lease.layerSelection = selection
       if (!this.execution && !lease.window.isDestroyed()) lease.window.webContents.send(CANVAS_API.status, {
         sessionId: lease.sessionId, attachmentId: lease.attachmentId,
         status: "image-selection", canReplaceImage: change.canReplace === true
@@ -546,6 +558,7 @@ export class DesignCanvasController {
       )
         return
       lease.viewport = { x, y, zoom }
+      lease.lastViewport = lease.viewport
       clearTimeout(lease.viewportTimer)
       lease.viewportTimer = setTimeout(() => this.persistViewport(lease), 350)
       return
@@ -602,7 +615,7 @@ export class DesignCanvasController {
   }
 
   async insertImportedArtboards(window: BrowserWindow, request: Extract<CanvasDomImportCommit, { mode: "insert" }>,
-    compiled: Pick<CompiledDomScene, "scene" | "diagnostics"> & Partial<Pick<CompiledDomScene, "artboardId">>, signal: AbortSignal, compilerOptions?: Parameters<typeof runDomCompiler>[2]
+    compiled: Pick<CompiledDomScene, "scene" | "diagnostics"> & Partial<Pick<CompiledDomScene, "artboardId">> & { sourcePageId?: string }, signal: AbortSignal, compilerOptions?: Parameters<typeof runDomCompiler>[2]
   ): Promise<CanvasDomInsertResult> {
     const lease = this.valid(window, request)
     if (!lease?.ready || lease.closing) throw new Error("画布视图不可用")
@@ -619,20 +632,21 @@ export class DesignCanvasController {
       if (!("editing" in locked) || locked.editing || locked.saving)
         return { status: "busy", revision: this.revision(lease.sessionId) }
       try {
-        const fingerprint = canvasHash(JSON.stringify([compiled.artboardId ? "dom-insert" : "pixso-insert", request.jobId, compiled.scene]))
+        const fingerprint = canvasHash(JSON.stringify([
+          compiled.artboardId ? "dom-insert" : "pixso-insert", request.jobId, compiled.scene,
+          ...(compiled.sourcePageId === undefined ? [] : [compiled.sourcePageId])
+        ]))
         const result = await this.documents.insertArtboard(lease.sessionId, request.commandId, request.baseRevision,
           fingerprint, combined, current => {
             const target = current.graph.rootId && locked.pageId ? { ...current, pageId: locked.pageId } : current
             return runDomCompiler(compiled.artboardId
               ? { type: "merge", target, imported: { ...compiled, artboardId: compiled.artboardId }, commandId: request.commandId }
-              : { type: "merge-roots", target, imported: compiled, commandId: request.commandId },
+              : { type: "merge-roots", target, imported: compiled, commandId: request.commandId, sourcePageId: compiled.sourcePageId },
             combined, compilerOptions)
           }, request.expectedWorkspacePath)
         if (result.status === "inserted" && lease.ready) {
           try {
-            const viewport = lease.viewport ?? this.viewState?.read?.(lease.sessionId)
             const current = await this.load(lease)
-            if (viewport) await this.host.command({ type: "set_viewport", viewport })
             this.status(lease, "committed", current.revision)
             this.schedulePreview(lease, current.revision)
           } catch { this.recover(lease) }
@@ -975,14 +989,8 @@ export function registerDesignCanvasHandlers(options: {
   })
   ipcMain.handle(CANVAS_API.commitImport, async (event, request) => {
     senderWindow(event, options.isOwner)
-    const snapshot = await importer.commitFigImport(
-      event.sender.id,
-      request?.jobId,
-      request?.selectedIds,
-      request?.commandId,
-      typeof request?.preferredModelId === "string" ? request.preferredModelId : undefined
-    )
-    options.watch?.(event.sender, snapshot.id)
+    const snapshot = await importer.commitFigImport(event.sender.id, request)
+    if (!event.sender.isDestroyed()) options.watch?.(event.sender, snapshot.id)
     return snapshot
   })
   ipcMain.handle(CANVAS_API.stagePixsoImport, (event, request: CanvasPixsoImportRequest) => {
@@ -1009,11 +1017,11 @@ export function registerDesignCanvasHandlers(options: {
   ipcMain.handle(CANVAS_API.commitPixsoImport, async (event, request: CanvasPixsoImportCommit) => {
     if (request?.mode !== "new" && request?.mode !== "insert") throw new Error("无效的 Pixso 导入方式")
     const owner = request.mode === "insert" ? requireOpen(event, request.sessionId) : senderWindow(event, options.isOwner)
-    const result = await pixsoImporter.commit(event.sender.id, request, async ({ workspace, title, decoded }, signal) => {
+    const result = await pixsoImporter.commit(event.sender.id, request, async ({ workspace, title, decoded, sourcePageId }, signal) => {
       if (request.mode === "insert") {
         if (options.documents.current(request.sessionId).workspace !== workspace) throw new Error("画布工作目录已切换，请重新导入")
         return controller.insertImportedArtboards(owner, { ...request, expectedWorkspacePath: workspace }, {
-          scene: parseCanvasScene(decoded.scene), diagnostics: decoded.diagnostics
+          scene: parseCanvasScene(decoded.scene), diagnostics: decoded.diagnostics, sourcePageId
         }, signal, options.decoderOptions)
       }
       const designSystem = typeof request.designSystemId === "string" && request.designSystemId

@@ -1,4 +1,46 @@
-import { SceneGraph } from "@open-pencil/scene-graph"
+import { SceneGraph, type Fill, type SceneNode } from "@open-pencil/scene-graph"
+
+import { canvasGradientStops, isCanvasGradientTransform, isCanvasGradientType } from "../../../src/shared/design-canvas-paint"
+import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
+import { anchorPageGradient } from "./engine-extensions/page-gradient"
+
+function repairGradients(node: SceneNode, diagnostics: CanvasDiagnostic[]) {
+  const report = () => {
+    if (diagnostics.length < 150) diagnostics.push({
+      code: "invalid-gradient", severity: "warning", nodeId: node.id, message: "已跳过损坏的渐变绘制"
+    })
+  }
+  const paints = <T extends Fill>(values: T[]): T[] => values.flatMap(paint => {
+    if (!isCanvasGradientType(paint?.type)) return [paint]
+    const stops = canvasGradientStops(paint.gradientStops)
+    if (!stops || !isCanvasGradientTransform(paint.gradientTransform) || !Number.isFinite(paint.opacity) ||
+      paint.opacity < 0 || paint.opacity > 1) {
+      report()
+      return []
+    }
+    return [{ ...paint, gradientStops: stops }]
+  })
+  if (Array.isArray(node.fills)) node.fills = paints(node.fills)
+  if (Array.isArray(node.strokes)) node.strokes = paints(node.strokes)
+  for (const run of node.styleRuns ?? []) {
+    if (Array.isArray(run.style?.fills)) run.style.fills = paints(run.style.fills)
+  }
+  for (const region of node.vectorNetwork?.regions ?? []) {
+    if (Array.isArray(region.fills)) region.fills = paints(region.fills)
+  }
+  const fields = node.type === "CANVAS" ? node.source?.fig?.rawNodeFields : undefined
+  if (Array.isArray(fields?.backgroundPaints)) {
+    fields.backgroundPaints = fields.backgroundPaints.flatMap(paint => {
+      if (!isCanvasGradientType(paint?.type)) return paint && typeof paint.type === "string" ? [paint] : []
+      const stops = canvasGradientStops(paint.stops)
+      if (!stops || !isCanvasGradientTransform(paint.transform)) {
+        report()
+        return []
+      }
+      return [{ ...paint, stops }]
+    })
+  }
+}
 
 const MAX_JSON_LENGTH = 32 * 1024 * 1024
 const MAX_NODES = 50_000
@@ -105,6 +147,7 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
   graph: SceneGraph
   pageId: string
   revision: number
+  diagnostics: CanvasDiagnostic[]
 } {
   if (typeof json !== "string" || json.length > MAX_JSON_LENGTH)
     throw new Error("Invalid scene JSON size")
@@ -144,6 +187,7 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
 
   // Restore the engine indexes from the graph, never from the serialized input.
   const graph = new SceneGraph()
+  const diagnostics: CanvasDiagnostic[] = []
   const seen = new Set<string>()
   const pending = [root.id]
   while (pending.length) {
@@ -153,6 +197,7 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
       throw new Error("Invalid or cyclic scene hierarchy")
     }
     seen.add(current)
+    repairGradients(node, diagnostics)
     for (const childId of node.childIds) {
       if (source.nodes.get(childId)?.parentId !== current) throw new Error("Invalid scene parent")
       pending.push(childId)
@@ -177,5 +222,9 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
   graph.documentColorSpace = source.documentColorSpace
   graph.figKiwiVersion = source.figKiwiVersion
   graph.figSchemaDeflated = source.figSchemaDeflated
-  return { graph, pageId: data.pageId, revision: data.revision }
+  for (const page of graph.getPages()) {
+    const paints = page.source?.fig?.rawNodeFields?.backgroundPaints
+    if (Array.isArray(paints) && paints.some(paint => isCanvasGradientType(paint?.type))) anchorPageGradient(graph, page)
+  }
+  return { graph, pageId: data.pageId, revision: data.revision, diagnostics }
 }

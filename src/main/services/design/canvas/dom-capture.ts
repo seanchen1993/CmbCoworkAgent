@@ -322,7 +322,22 @@ export async function captureOfflineDom(
       const original = node.asset
       node.asset = await load(original)
       node.backgroundAsset = await load(node.backgroundAsset)
+      if (node.backgroundAssets) {
+        node.backgroundAssets = await Promise.all(node.backgroundAssets.slice(0, 16).map(async url =>
+          url ? await load(url) ?? null : null
+        ))
+      }
       pending.push(...(node.children ?? []))
+      if (original && !node.asset && !node.svg) {
+        const file = resource(original)
+        if (file?.type === "image/svg+xml") {
+          const size = (await lstat(file.file).catch(() => undefined))?.size ?? Infinity
+          if (size <= DOM_SCENE_LIMITS.svg) {
+            const source = await readFile(file.file, { encoding: "utf8", signal: deadline }).catch(() => undefined)
+            if (source) { node.kind = "svg"; node.svg = source }
+          }
+        }
+      }
       const svg =
         node.kind === "svg" || (original && /(?:\.svg(?:[?#]|$)|^data:image\/svg)/i.test(original))
       const box = node.bounds
@@ -357,7 +372,7 @@ export async function captureOfflineDom(
           deadline.throwIfAborted()
         }
       }
-      if (original && !node.asset) warn("missing_image", "部分图片无法读取，已保留图层位置")
+      if (original && !node.asset && !node.svg) warn("missing_image", "部分图片无法读取，已保留图层位置")
     }
     const png = (await abortableCapture(contents.capturePage(), deadline))
       .resize({ width: 640 })

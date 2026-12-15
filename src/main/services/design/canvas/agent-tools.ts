@@ -3,6 +3,8 @@ import { DynamicStructuredTool } from "@langchain/core/tools"
 import { z } from "zod"
 import {
   CANVAS_BATCH_LIMIT, CANVAS_SECTION_BATCH_LIMIT, CANVAS_BATCH_MAX_BYTES, DESIGN_CANVAS_PROTOCOL,
+  CANVAS_LAYOUT_MODES, CANVAS_GRID_TRACK_SIZINGS, CANVAS_MAX_GRID_TRACKS, isCanvasGridTrack,
+  CANVAS_PAINT_TARGETS, isCanvasPaintInput, type CanvasPaintInput, type CanvasStrokeInput,
   type CanvasAccessFailure, type CanvasBatchRequest, type CanvasBatchResult,
   type CanvasInspection, type CanvasInspectionValue, type CanvasLayoutDiagnostic, type CanvasOperation
 } from "../../../../shared/design-canvas"
@@ -23,17 +25,25 @@ export interface CanvasAgentAccess {
 
 const identifier = z.string().min(1).max(256)
 const binding = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/).optional()
+const gridTrack = z.object({ sizing: z.enum(CANVAS_GRID_TRACK_SIZINGS), value: z.number() })
+  .strict().refine(isCanvasGridTrack)
+const canvasPaint = z.custom<CanvasPaintInput>(value => isCanvasPaintInput(value), "无效的填充")
+const canvasStroke = z.custom<CanvasStrokeInput>(value => isCanvasPaintInput(value, true), "无效的描边")
+const paintIndex = z.number().int().nonnegative().max(50_000)
 const properties = z.object({
   name: z.string().max(4096), x: z.number(), y: z.number(), width: z.number(), height: z.number(),
   text: z.string().max(4096), fontFamily: z.string().max(256), fontSize: z.number(), fontWeight: z.number(),
   textAlignHorizontal: z.enum(["LEFT", "CENTER", "RIGHT", "JUSTIFIED"]), opacity: z.number(),
   visible: z.boolean(), locked: z.boolean(), cornerRadius: z.number(),
   fill: z.string(), stroke: z.string(), strokeWeight: z.number(),
-  layoutMode: z.enum(["NONE", "HORIZONTAL", "VERTICAL", "WRAP"]), itemSpacing: z.number(),
+  layoutMode: z.enum(CANVAS_LAYOUT_MODES), itemSpacing: z.number(),
+  gridTemplateRows: z.array(gridTrack).min(1).max(CANVAS_MAX_GRID_TRACKS),
+  gridTemplateColumns: z.array(gridTrack).min(1).max(CANVAS_MAX_GRID_TRACKS),
+  gridRowGap: z.number().min(0).max(16_384), gridColumnGap: z.number().min(0).max(16_384),
   paddingLeft: z.number(), paddingRight: z.number(), paddingTop: z.number(), paddingBottom: z.number(),
   shadow: z.object({ color: z.string(), x: z.number(), y: z.number(), blur: z.number(), kind: z.enum(["DROP_SHADOW", "INNER_SHADOW"]).optional() }),
-  fills: z.array(z.object({ color: z.string(), opacity: z.number().optional() })).max(16),
-  strokes: z.array(z.object({ color: z.string(), opacity: z.number().optional(), weight: z.number() })).max(16),
+  fills: z.array(canvasPaint).max(16),
+  strokes: z.array(canvasStroke).max(16),
   effects: z.array(z.object({ color: z.string(), x: z.number(), y: z.number(), blur: z.number(),
     kind: z.enum(["DROP_SHADOW", "INNER_SHADOW"]).optional() })).max(16)
 }).partial().strict()
@@ -55,6 +65,14 @@ const operationSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("create_vector"), ...creation, svg: z.string().max(256_000) }).strict(),
   z.object({ type: z.literal("image_fill"), nodeId: identifier, imageBase64: z.string().max(512_000).optional(),
     assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(), fillIndex: z.number().int().nonnegative().optional() }).strict(),
+  z.object({ type: z.literal("update_paint"), nodeId: identifier, target: z.enum(CANVAS_PAINT_TARGETS),
+    index: paintIndex, runIndex: paintIndex.optional(), paint: z.union([canvasPaint, canvasStroke, z.null()])
+  }).strict().superRefine(({ target, runIndex, paint }, ctx) => {
+    if ((target === "style_run_fills") !== (runIndex !== undefined))
+      ctx.addIssue({ code: "custom", path: ["runIndex"], message: "仅文本样式段需要 runIndex" })
+    if (paint !== null && !isCanvasPaintInput(paint, target === "strokes"))
+      ctx.addIssue({ code: "custom", path: ["paint"], message: "绘制属性与目标类型不匹配" })
+  }),
   z.object({ type: z.literal("update_node"), nodeId: identifier, properties }).strict(),
   z.object({ type: z.literal("delete_node"), nodeId: identifier }).strict(),
   z.object({ type: z.literal("move_node"), nodeId: identifier, parentId: identifier, index: z.number().int().min(0).optional() }).strict(),
@@ -68,7 +86,13 @@ const batchFields = {
 }
 const wireOperation = z.object({
   type: z.enum(operationSchema.options.map((variant) => variant.shape.type.value)),
-  properties: properties.optional(),
+  properties: properties.omit({
+    gridTemplateRows: true, gridTemplateColumns: true, gridRowGap: true, gridColumnGap: true,
+    fills: true, strokes: true, effects: true, shadow: true
+  }).catchall(z.unknown()).optional().describe("Grid: gridTemplateRows/Columns [{sizing:FIXED|FR|AUTO,value}], gridRowGap/gridColumnGap. Also accepts fills, strokes, effects and shadow."),
+  target: z.enum(CANVAS_PAINT_TARGETS).optional(),
+  runIndex: paintIndex.optional(),
+  paint: z.unknown().optional().describe("update_paint: null removes; SOLID {color}; GRADIENT_LINEAR/RADIAL/ANGULAR/DIAMOND (prefix GRADIENT_) {type,gradientStops:[{position,color:{r,g,b,a}}],gradientTransform:{m00,m01,m02,m10,m11,m12}}; strokes require weight."),
   parentId: identifier.optional(), nodeId: identifier.optional(), binding,
   shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]).optional(),
   svg: z.string().max(256_000).optional(), imageBase64: z.string().max(512_000).optional(),

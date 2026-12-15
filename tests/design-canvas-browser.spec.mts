@@ -17,6 +17,7 @@ const fixture = await build({
       import { createRoot } from "react-dom/client"
       import { DesignCreationPage } from "./src/renderer/src/components/design/DesignCreationPage"
       import { CanvasPixsoImportModal } from "./src/renderer/src/components/design/DesignModals"
+      import { HtmlGradientEditor } from "./src/renderer/src/components/design/HtmlGradientEditor"
       import { DesignGallery } from "./src/renderer/src/components/design/DesignGallery"
       import { DesignWorkspaceLayout } from "./src/renderer/src/components/design/DesignWorkspaceLayout"
       import { DesignCanvasHost } from "./src/renderer/src/components/design/DesignCanvasHost"
@@ -65,7 +66,19 @@ const fixture = await build({
         const [modal, setModal] = useState(false)
         const [menu, setMenu] = useState(false)
         const [pixso, setPixso] = useState(false)
+        const [paintOpen, setPaintOpen] = useState(false)
+        if (paintOpen) {
+          return <main style={{display:"grid",gap:16,maxWidth:360,padding:16}}>
+            <button onClick={() => setPaintOpen(false)}>关闭 HTML 渐变测试</button>
+            <div role="group" aria-label="HTML 渐变属性">
+              <HtmlGradientEditor styles={{width:200,height:100,color:"#ff0000",backgroundColor:"#ffffff",backgroundImage:"none"}}
+                onChange={declarations => { window.gradientDeclarations = declarations }} />
+            </div>
+          </main>
+        }
         return <div style={{display:"flex",flexDirection:"column",height:650}}>
+          {screen === "create" && <button style={{alignSelf:"flex-start",flexShrink:0}}
+            onClick={() => setPaintOpen(true)}>测试 HTML 渐变</button>}
           {screen === "create" && <DesignCreationPage
             onBack={() => setScreen("gallery")} onEnterDesign={(selection) => { window.creationSelection = selection }}
             workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
@@ -95,9 +108,9 @@ const fixture = await build({
             </DesignWorkspaceLayout>
           </>}
           <CanvasPixsoImportModal
-            stage={pixso ? { jobId:"pixso", fileName:"fixture.json", rootCount:2, diagnostics:[] } : null}
+            stage={pixso ? { jobId:"pixso", fileName:"fixture.json", defaultTitle:"fixture", pages:[{ id:"a", name:"首页" }, { id:"b", name:"详情" }] } : null}
             progress={pixso ? "正在读取" : ""} error="" inserting={false} committing={false}
-            onCancel={() => setPixso(false)} onCommit={() => { window.pixsoConfirmed = true; setPixso(false); }} />
+            onCancel={() => setPixso(false)} onCommit={choice => { window.pixsoConfirmed = choice; setPixso(false); }} />
           {modal && <div role="dialog"><button onClick={() => setModal(false)}>关闭对话框</button></div>}
           {menu && <div role="menu" data-state="open">浮层菜单</div>}
         </div>
@@ -149,10 +162,32 @@ async function verifyCanvas(page: Page): Promise<void> {
   )
   await page.getByRole("button", { name: /原型压缩包/ }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
-  await pixso.getByText("fixture.json · 2 个顶层图层").waitFor()
+  await pixso.getByText("2 个页面", { exact: true }).waitFor()
+  await pixso.getByText("详情", { exact: true }).waitFor()
+  const title = pixso.getByRole("textbox", { name: "设计稿名称" })
+  assert.equal(await title.inputValue(), "fixture")
+  await title.fill("")
+  assert.equal(await pixso.getByRole("button", { name: "创建画布" }).isEnabled(), false)
+  await pixso.getByRole("button", { name: "恢复默认" }).click()
+  assert.equal(await title.inputValue(), "fixture")
+  await title.fill("自定义导入稿")
   await pixso.getByRole("button", { name: "创建画布" }).click()
-  assert.ok(await page.evaluate(() => Reflect.get(window, "pixsoConfirmed")))
+  assert.deepEqual(await page.evaluate(() => Reflect.get(window, "pixsoConfirmed")), { title: "自定义导入稿" })
   await pixso.waitFor({ state: "hidden" })
+  await page.getByRole("button", { name: "测试 HTML 渐变", exact: true }).click()
+  const gradient = page.getByRole("group", { name: "HTML 渐变属性" })
+  assert.equal(await page.getByRole("button", { name: "进入设计", exact: true }).count(), 0)
+  await gradient.getByLabel("颜色目标").selectOption("text")
+  await gradient.getByLabel("类型").selectOption("GRADIENT_LINEAR")
+  await gradient.getByRole("button", { name: "添加色标" }).click()
+  await gradient.getByLabel("渐变角度").fill("45")
+  const declarations = await page.evaluate(() => Reflect.get(window, "gradientDeclarations"))
+  assert.match(declarations["background-image"], /^linear-gradient\(45deg,/)
+  assert.equal(declarations["-webkit-background-clip"], "text")
+  assert.equal(declarations["-webkit-text-fill-color"], "transparent")
+  assert.equal(await gradient.getByRole("button", { name: /删除色标/ }).count(), 3)
+  await page.getByRole("button", { name: "关闭 HTML 渐变测试", exact: true }).click()
+  await gradient.waitFor({ state: "detached" })
   await page.getByRole("button", { name: /导入 .fig 到画布/ }).click()
   await page.getByRole("dialog").waitFor()
   await page.getByRole("button", { name: "关闭对话框" }).click()

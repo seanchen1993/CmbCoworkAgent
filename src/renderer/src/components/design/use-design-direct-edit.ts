@@ -324,7 +324,7 @@ export function useDesignDirectEdit(options: Options) {
     return work
   }, [])
   const changeStyle = useCallback(
-    (property: string, value: unknown) => {
+    (property: string | Record<string, string>, value?: unknown) => {
       const node = selected.current
       if (!node) return
       if (!node.canStyle) {
@@ -347,9 +347,11 @@ export function useDesignDirectEdit(options: Options) {
         "borderWidth",
         "borderRadius"
       ]
-      const key = property.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())
-      const text = String(value) + (px.includes(property) && typeof value === "number" ? "px" : "")
-      stylePending.current.set(node.id, { ...stylePending.current.get(node.id), [key]: text })
+      const declarations = typeof property === "string"
+        ? { [property.replace(/[A-Z]/g, c => "-" + c.toLowerCase())]:
+          String(value) + (px.includes(property) && typeof value === "number" ? "px" : "") }
+        : property
+      stylePending.current.set(node.id, { ...stylePending.current.get(node.id), ...declarations })
       clearTimeout(styleTimer.current ?? undefined)
       styleTimer.current = setTimeout(() => {
         void flushStyles().catch((e) => latest.current.onError(String(e)))

@@ -130,7 +130,7 @@ export function parseDesignEditCommand(value: unknown): DesignEditCommand {
       Object.keys(op.declarations).length > 0 &&
       Object.keys(op.declarations).length <= 40 &&
       Object.entries(op.declarations).every(
-        ([k, v]) => /^-?[a-z][a-z-]{0,79}$/.test(k) && typeof v === "string" && v.length <= 1000
+        ([k, v]) => /^-?[a-z][a-z-]{0,79}$/.test(k) && typeof v === "string" && v.length <= (["background-image", "border-image", "border-image-source"].includes(k) ? 8000 : 1000)
       )
     )
       continue

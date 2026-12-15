@@ -7,14 +7,17 @@ import { createInflateRaw, createZstdDecompress, constants } from "node:zlib"
 import { dialog, type BrowserWindow } from "electron"
 import {
   type CanvasDecodeResult,
+  type CanvasFigImportCommit,
   type CanvasImportStageSummary
 } from "../../../../shared/design-canvas"
 import { visitZipStreaming } from "../streaming-zip"
-import { parseCanvasScene } from "./document-store"
+import { canvasHash } from "./document-store"
+import { defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 import type { CanvasDocumentService } from "./document-service"
 import { decodeCanvasInView, type CanvasDecoderOptions } from "./decoder-host"
 
 const MiB = 1024 * 1024
+const jobLifetime = 15 * 60_000
 export const FIG_LIMITS = {
   input: 32 * MiB,
   expanded: 256 * MiB,
@@ -171,85 +174,13 @@ export function decodeFigInView(
 interface ImportJob {
   owner: number
   abort: AbortController
-  expires: number
+  expiry: ReturnType<typeof setTimeout>
   workspace: string
   decoded?: CanvasDecodeResult
-  title?: string
+  defaultTitle?: string
+  completed?: boolean
   committing?: ReturnType<CanvasDocumentService["create"]>
   fingerprint?: string
-}
-
-interface FigLayer {
-  id: string
-  parentId: string | null
-  childIds: string[]
-  componentId?: string
-  [key: string]: unknown
-}
-
-export function selectFigLayers(result: CanvasDecodeResult, ids: string[]): string {
-  const allowed = new Set(
-    result.pages.flatMap((page) => [page.id, ...page.frames.map((frame) => frame.id)])
-  )
-  if (
-    !Array.isArray(ids) ||
-    !ids.length ||
-    ids.length > 50_000 ||
-    ids.some((id) => !allowed.has(id))
-  )
-    throw new Error("请选择有效的设计稿页面或画板")
-  const scene = parseCanvasScene(result.scene)
-  const nodes = scene.graph.nodes as { entries: Array<[string, FigLayer]> }
-  const map = new Map(nodes.entries)
-  const keep = new Set<string>()
-  const expanded = new Set<string>()
-  const retain = (id: string) => {
-    if (expanded.has(id) || !map.has(id)) return
-    expanded.add(id)
-    const node = map.get(id)!
-    keep.add(id)
-    let parent = node.parentId
-    while (parent && !keep.has(parent)) {
-      const ancestor = map.get(parent)
-      if (!ancestor) break
-      keep.add(parent)
-      parent = ancestor.parentId
-    }
-    if (node.componentId) retain(node.componentId)
-    for (const field of [
-      "fillStyleId",
-      "strokeStyleId",
-      "textStyleId",
-      "effectStyleId",
-      "gridStyleId"
-    ]) {
-      if (typeof node[field] === "string") retain(node[field])
-    }
-    for (const child of node.childIds) retain(child)
-  }
-  // Expand selected pages first so selecting a frame and its page is order-independent.
-  const selected = new Set(ids)
-  for (const page of result.pages) if (selected.has(page.id)) retain(page.id)
-  for (const id of ids) retain(id)
-  const pageId = result.pages.find(
-    (page) => selected.has(page.id) || page.frames.some((frame) => selected.has(frame.id))
-  )!.id
-  return JSON.stringify({
-    ...scene,
-    pageId,
-    graph: {
-      ...scene.graph,
-      nodes: {
-        ...nodes,
-        entries: nodes.entries
-          .filter(([id]) => keep.has(id))
-          .map(([id, node]) => [
-            id,
-            { ...node, childIds: node.childIds.filter((child) => keep.has(child)) }
-          ])
-      }
-    }
-  })
 }
 
 export class CanvasFigImporter {
@@ -266,13 +197,20 @@ export class CanvasFigImporter {
     progress: (phase: "choosing" | "decoding" | "ready") => void
   ): Promise<CanvasImportStageSummary | null> {
     if (typeof jobId !== "string" || !/^[\w-]{1,128}$/.test(jobId)) throw new Error("无效导入任务")
-    for (const [id, job] of this.jobs) if (job.expires < Date.now()) this.jobs.delete(id)
-    if (this.jobs.size >= 8 || this.jobs.has(jobId)) throw new Error("请先完成或取消其他画布导入")
+    if (this.jobs.has(jobId) || [...this.jobs.values()].some(
+      (job) => job.owner === owner.webContents.id && !job.completed
+    )) throw new Error("请先完成或取消其他画布导入")
+    if (this.jobs.size >= 8) {
+      const completed = [...this.jobs].find(([, job]) => job.completed)
+      if (!completed) throw new Error("请先完成或取消其他画布导入")
+      this.discard(completed[0], completed[1])
+    }
+    const ownerId = owner.webContents.id
     const job: ImportJob = {
-      owner: owner.webContents.id,
+      owner: ownerId,
       abort: new AbortController(),
       workspace,
-      expires: Date.now() + 15 * 60_000
+      expiry: setTimeout(() => this.cancelJob(ownerId, jobId, true), jobLifetime).unref()
     }
     this.jobs.set(jobId, job)
     progress("choosing")
@@ -282,7 +220,7 @@ export class CanvasFigImporter {
         filters: [{ name: "Figma", extensions: ["fig"] }]
       })
       if (picked.canceled || !picked.filePaths[0] || job.abort.signal.aborted) {
-        this.jobs.delete(jobId)
+        this.discard(jobId, job)
         return null
       }
       progress("decoding")
@@ -292,43 +230,49 @@ export class CanvasFigImporter {
       const decoded = await decodeFigInView(bytes, signal, this.decoderOptions)
       signal.throwIfAborted()
       job.decoded = decoded
-      job.title = basename(file)
+      const fileName = basename(file)
+      const defaultTitle = defaultImportTitle(fileName, "Figma 设计")
+      job.defaultTitle = defaultTitle
       progress("ready")
-      return {
-        jobId,
-        fileName: job.title,
-        pages: decoded.pages,
-        diagnostics: decoded.diagnostics,
-        preview: decoded.preview
-      }
+      return { jobId, fileName, defaultTitle, pages: decoded.pages.map(({ id, name }) => ({ id, name })) }
     } catch (error) {
-      this.jobs.delete(jobId)
+      const cancelled = job.abort.signal.aborted
+      this.discard(jobId, job)
+      if (cancelled) return null
       throw error
     }
   }
 
-  async commitFigImport(owner: number, jobId: string, selectedIds: string[], commandId: string, preferredModelId?: string) {
+  async commitFigImport(owner: number, request: CanvasFigImportCommit) {
+    const { jobId, commandId, preferredModelId } = request ?? {}
     const job = this.jobs.get(jobId)
-    if (!job || job.owner !== owner || job.expires < Date.now()) throw new Error("导入任务已失效")
-    const fingerprint = JSON.stringify([commandId, selectedIds])
-    if (job.committing) {
-      if (job.fingerprint !== fingerprint) throw new Error("此导入任务已提交")
-      return job.committing
-    }
+    if (!job || job.owner !== owner || job.abort.signal.aborted)
+      throw new Error("导入任务已失效")
+    if (typeof commandId !== "string" || !/^[\w-]{1,128}$/.test(commandId))
+      throw new Error("无效的导入命令")
+    if (!job.defaultTitle) throw new Error("导入任务尚未解码")
+    const title = request.title === undefined ? job.defaultTitle : validateDesignTitle(request.title)
+    const model = typeof preferredModelId === "string" ? preferredModelId : undefined
+    const fingerprint = JSON.stringify([commandId, title, model])
+    if (job.fingerprint && job.fingerprint !== fingerprint)
+      throw new Error("导入命令已绑定，设计稿名称或导入参数不同")
+    if (job.committing) return job.committing
     if (!job.decoded) throw new Error("导入任务尚未解码")
-    const scene = selectFigLayers(job.decoded, selectedIds)
     job.fingerprint = fingerprint
     job.committing = this.documents
       .create({
-        requestId: commandId,
-        preferredModelId,
+        requestId: "fig_" + canvasHash(jobId + ":" + commandId),
+        preferredModelId: model,
         workspace: job.workspace,
         source: "fig",
-        scene,
-        title: job.title,
-        diagnostics: job.decoded.diagnostics
+        scene: job.decoded.scene,
+        title,
+        preview: job.decoded.preview,
+        diagnostics: job.decoded.diagnostics,
+        signal: job.abort.signal
       })
       .then((snapshot) => {
+        job.completed = true
         job.decoded = undefined
         return snapshot
       })
@@ -339,14 +283,19 @@ export class CanvasFigImporter {
     return job.committing
   }
 
-  cancelJob(owner: number, jobId: string) {
-    const job = this.jobs.get(jobId)
-    if (!job || job.owner !== owner || job.committing) return
+  private discard(id: string, job: ImportJob) {
+    clearTimeout(job.expiry)
     job.abort.abort()
-    this.jobs.delete(jobId)
+    if (this.jobs.get(id) === job) this.jobs.delete(id)
+  }
+
+  cancelJob(owner: number, jobId: string, includeCompleted = false) {
+    const job = this.jobs.get(jobId)
+    if (!job || job.owner !== owner || (job.completed && !includeCompleted)) return
+    this.discard(jobId, job)
   }
 
   cancelOwner(owner: number) {
-    for (const [id, job] of this.jobs) if (job.owner === owner) this.cancelJob(owner, id)
+    for (const [id, job] of this.jobs) if (job.owner === owner) this.discard(id, job)
   }
 }

@@ -1,3 +1,4 @@
+import { projectNativeGradientCss } from "./gradient-paints"
 import { SceneGraph, type SceneNode, type VariableValue } from "@open-pencil/scene-graph"
 import { variableValueReferences } from "@open-pencil/scene-graph/variables"
 import { sceneNodesToDesignDocument, variableCSSNames } from "@open-pencil/dom-css/export"
@@ -40,7 +41,7 @@ export function projectCodegenGraph(graph: SceneGraph, roots: readonly string[])
   const variantValuesByNode = new Map<string, DesignNode["component"]>()
   for (const node of dependencies.values()) {
     const imageKeys = new Set<string>()
-    for (const fill of [...node.fills, ...node.strokes]) {
+    for (const fill of [...node.fills, ...node.strokes, ...node.styleRuns.flatMap(run => run.style.fills ?? [])]) {
       if (fill.imageHash) imageKeys.add(fill.imageHash)
     }
     for (const image of imageKeys) {
@@ -181,6 +182,7 @@ export function projectCodegenGraph(graph: SceneGraph, roots: readonly string[])
   for (const id of styles) filteredTokens.nodes.set(id, dependencies.get(id)!)
 
   const cssByNode = new Map<string, Record<string, string>>()
+  for (const node of renderGraph.getAllNodes()) projectNativeGradientCss(node)
   const styled = sceneNodesToDesignDocument(renderGraph, roots).children.slice()
   while (styled.length) {
     const element = styled.pop()!

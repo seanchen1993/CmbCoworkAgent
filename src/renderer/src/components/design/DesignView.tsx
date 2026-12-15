@@ -2,6 +2,7 @@ import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pi
 import { DesignCanvasHost } from "./DesignCanvasHost"
 import { DesignCodegenEntry } from "./codegen/DesignCodegenEntry"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
+import { validateDesignTitle } from "../../../../shared/design-title"
 import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
 import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasDiagnostic, type CanvasAttachment } from "../../../../shared/design-canvas"
 import { DESIGN_PAGE_ASSET_MAX_FILES, type DesignPageAssetRef } from "../../../../shared/design-assets"
@@ -63,7 +64,7 @@ import {
 } from "./DesignDraw"
 import { DesignGallery } from "./DesignGallery"
 import { DesignAttachmentMenu } from "./DesignAttachmentMenu"
-import { CanvasFigImportModal, CanvasPixsoImportModal, ExportDesignModal, ImportPackageEntryModal, type LocalImportTarget } from "./DesignModals"
+import { CanvasFigImportModal, CanvasPixsoImportModal, ExportDesignModal, ImportPackageEntryModal, type CanvasImportChoice, type LocalImportTarget } from "./DesignModals"
 import { DesignCreationPage } from "./DesignCreationPage"
 import {
   insertImportedDom, useDesignBrowserImport, type CanvasDomInsertAttempt, type DesignBrowserImportOrigin,
@@ -1358,7 +1359,14 @@ export function DesignView({
   const pixsoImportRef = useRef<PixsoImportOperation | null>(null)
   const [figStage, setFigStage] = useState<CanvasImportStageSummary | null>(null)
   const [figJob, setFigJob] = useState<string | null>(null)
-  const figJobRef = useRef<string | null>(null)
+  const [figCommitting, setFigCommitting] = useState(false)
+  const [figError, setFigError] = useState("")
+  const figJobRef = useRef<{
+    id: string
+    epoch: number
+    workspace: string | null
+    committing: boolean
+  } | null>(null)
   const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
   const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
@@ -1497,15 +1505,25 @@ export function DesignView({
     void window.api.design.canvas.cancelDomImport({ jobId: operation.id }).catch(() => undefined)
     setConversionProgress("")
   }, [])
-  const cancelPixsoImport = useCallback(() => {
+  const cancelPixsoImport = useCallback((cancelJob = true) => {
     const operation = pixsoImportRef.current
     if (!operation) return
     pixsoImportRef.current = null
-    void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
+    if (cancelJob) void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
     setPixsoStage(null)
     setPixsoProgress("")
     setPixsoError("")
     setPixsoCommitting(false)
+  }, [])
+  const clearFigImport = useCallback((cancelJob = true) => {
+    const operation = figJobRef.current
+    if (!operation) return
+    figJobRef.current = null
+    if (cancelJob) void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
+    setFigJob(null)
+    setFigStage(null)
+    setFigCommitting(false)
+    setFigError("")
   }, [])
   useLayoutEffect(() => {
     const local = localImportRef.current
@@ -1516,21 +1534,26 @@ export function DesignView({
     if (pixso && (pixso.epoch !== sessionEpochRef.current ||
       (pixso.workspace && workspacePath !== pixso.startingWorkspace && workspacePath !== pixso.workspace) ||
       creationPageOpen !== (pixso.source === "gallery"))) cancelPixsoImport()
+    const fig = figJobRef.current
+    if (fig && (fig.epoch !== sessionEpochRef.current || fig.workspace !== workspacePath || !creationPageOpen))
+      clearFigImport()
     const conversion = conversionRef.current
     if (conversion && (conversion.epoch !== sessionEpochRef.current || conversion.workspace !== workspacePath))
       cancelConversion()
-  }, [workspacePath, currentSessionId, creationPageOpen, cancelLocalImport, cancelConversion, cancelPixsoImport])
+  }, [workspacePath, currentSessionId, creationPageOpen, cancelLocalImport, cancelConversion, cancelPixsoImport, clearFigImport])
   useLayoutEffect(() => () => {
     cancelLocalImport()
     cancelConversion()
     cancelPixsoImport()
-  }, [cancelLocalImport, cancelConversion, cancelPixsoImport])
+    clearFigImport()
+  }, [cancelLocalImport, cancelConversion, cancelPixsoImport, clearFigImport])
   const cancelImports = useCallback(() => {
     cancelBrowserImport()
     cancelLocalImport()
     cancelConversion()
     cancelPixsoImport()
-  }, [cancelBrowserImport, cancelLocalImport, cancelConversion, cancelPixsoImport])
+    clearFigImport()
+  }, [cancelBrowserImport, cancelLocalImport, cancelConversion, cancelPixsoImport, clearFigImport])
   const attachmentOpIdRef = useRef(0)
   const attachmentLoadingRef = useRef(false)
   const [attachmentLoading, setAttachmentLoading] = useState(false)
@@ -2630,7 +2653,8 @@ export function DesignView({
   }, [setCurrentSessionId])
 
   const handleImportHtmlFile = async (source: "gallery" | "session" | "insert") => {
-    if (localImportRef.current || conversionRef.current || pixsoImportRef.current || browserImport.busy || importingSource) return
+    if (localImportRef.current || conversionRef.current || pixsoImportRef.current ||
+      figJobRef.current || canvasCreation.current || browserImport.busy || importingSource) return
     const client = getDesignSessionClient()
     const sessionId = currentSessionIdRef.current
     const operation: LocalPackageImport = {
@@ -2824,7 +2848,7 @@ export function DesignView({
   )
 
   const createOfflineCanvas = async () => {
-    if (canvasCreation.current) return
+    if (canvasCreation.current || figJobRef.current || pixsoImportRef.current || localImportRef.current) return
     const requestId = crypto.randomUUID()
     const epoch = sessionEpochRef.current
     canvasCreation.current = requestId
@@ -2845,34 +2869,57 @@ export function DesignView({
   }
 
   const stageOfflineFig = async () => {
-    const requestId = crypto.randomUUID()
-    figJobRef.current = requestId
-    setFigJob(requestId)
+    if (figJobRef.current || localImportRef.current || conversionRef.current || pixsoImportRef.current ||
+      canvasCreation.current || browserImport.busy || importingSource) return
+    const operation = { id: crypto.randomUUID(), epoch: sessionEpochRef.current,
+      workspace: workspacePath, committing: false }
+    figJobRef.current = operation
+    const isCurrent = () => figJobRef.current === operation && sessionEpochRef.current === operation.epoch
+    setFigJob(operation.id)
     const release = blockDesignCanvas()
     try {
-      const stage = await window.api.design.canvas.stageImport({ workspacePath: workspacePath ?? undefined, requestId })
-      if (figJobRef.current === requestId && stage) setFigStage(stage)
+      const stage = await window.api.design.canvas.stageImport({
+        workspacePath: operation.workspace ?? undefined, requestId: operation.id
+      })
+      if (!isCurrent()) return
+      if (stage) setFigStage(stage)
+      else clearFigImport()
     } catch (error) {
-      if (figJobRef.current === requestId) showToast(String(error))
+      if (isCurrent()) {
+        clearFigImport()
+        showToast(formatBrowserPageConfirmationError(error, "导入 .fig 失败"))
+      }
     } finally {
       release()
-      if (figJobRef.current === requestId) {
-        figJobRef.current = null
-        setFigJob(null)
-      }
     }
   }
 
-  const cancelOfflineFig = (jobId: string) => {
-    figJobRef.current = null
-    setFigJob(null)
-    setFigStage(null)
-    void window.api.design.canvas.cancelJob({ jobId }).catch(() => undefined)
+  const confirmOfflineFig = async (title: string) => {
+    const operation = figJobRef.current
+    if (!operation || operation.committing || figStage?.jobId !== operation.id) return
+    const isCurrent = () => figJobRef.current === operation && sessionEpochRef.current === operation.epoch
+    operation.committing = true
+    setFigCommitting(true)
+    setFigError("")
+    try {
+      const snapshot = await window.api.design.canvas.commitImport({
+        jobId: operation.id, commandId: operation.id, title, preferredModelId: getLastModelId() ?? undefined
+      })
+      if (!isCurrent()) {
+        getDesignSessionClient().ingest(snapshot)
+        return
+      }
+      clearFigImport(false)
+      await openDomImportedSession(snapshot, () => sessionEpochRef.current === operation.epoch)
+    } catch (error) {
+      if (isCurrent()) setFigError(formatBrowserPageConfirmationError(error, "保存 .fig 画布失败"))
+    } finally {
+      if (isCurrent()) {
+        operation.committing = false
+        setFigCommitting(false)
+      }
+    }
   }
-
-  useEffect(() => () => {
-    if (figJobRef.current) void window.api.design.canvas?.cancelJob({ jobId: figJobRef.current }).catch(() => undefined)
-  }, [])
 
   // 消费需求详情页传入的数据：首次创建会话，后续打开已有会话。
   useRequirementDesignEntry({
@@ -3773,24 +3820,16 @@ ${commentLines}${variantNote}`
 
   // ── Edit select: apply a style property to the selected element live ─
   const handleEditStyleChange = useCallback(
-    (property: string, value: unknown) => {
-      if (window.api.design.sessions.edit) {
-        directEditor.changeStyle(property, value)
-        updateTs(activeTabId, (prev) => prev.selectedElement ? { selectedElement: { ...prev.selectedElement,
-          styles: { ...prev.selectedElement.styles, [property]: value } as ElementStyles } } : {})
-        return
-      }
-      sendToIframe(iframeRef.current, { type: "__edit_style", property, value })
-      // Optimistic UI: update panel immediately without waiting for __edit_click echo
-      updateTs(activeTabId, (prev) => {
-        if (!prev.selectedElement) return {}
-        return {
-          selectedElement: {
-            ...prev.selectedElement,
-            styles: { ...prev.selectedElement.styles, [property]: value } as ElementStyles
-          }
-        }
-      })
+    (property: string | Record<string, string>, value?: unknown) => {
+      const camelCase = (key: string) => key.replace(/^-webkit-/, "webkit-").replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())
+      const styles = typeof property === "string" ? { [property]: value }
+        : Object.fromEntries(Object.entries(property).map(([key, text]) => [camelCase(key), text]))
+      if (window.api.design.sessions.edit) directEditor.changeStyle(property, value)
+      else for (const [key, next] of Object.entries(styles))
+        sendToIframe(iframeRef.current, { type: "__edit_style", property: key, value: next })
+      updateTs(activeTabId, (prev) => prev.selectedElement ? {
+        selectedElement: { ...prev.selectedElement, styles: { ...prev.selectedElement.styles, ...styles } as ElementStyles }
+      } : {})
     },
     [activeTabId, updateTs, directEditor.changeStyle]
   )
@@ -5177,7 +5216,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
   }
 
-  const confirmPixsoImport = async () => {
+  const confirmPixsoImport = async ({ title, sourcePageId }: CanvasImportChoice) => {
     const operation = pixsoImportRef.current
     if (!operation || operation.committing || pixsoStage?.jobId !== operation.id) return
     const isCurrent = () => pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
@@ -5195,10 +5234,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         if (latest?.attachmentId !== attachment.attachmentId) throw new Error("画布视图已切换，请重新导入")
       }
       const result = await api.commitPixsoImport(attachment ? {
-        ...attachment, jobId: id, commandId: id, mode: "insert",
+        ...attachment, jobId: id, commandId: id, mode: "insert", sourcePageId,
         baseRevision: operation.revision ?? client.get(attachment.sessionId)?.state.canvas?.revision ?? 0
       } : {
-        jobId: id, commandId: id, mode: "new", designSystemId: operation.designSystemId,
+        jobId: id, commandId: id, mode: "new", designSystemId: operation.designSystemId, title,
         preferredModelId: getLastModelId() ?? undefined
       })
       if (!isCurrent()) {
@@ -5210,7 +5249,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         setPixsoError(result.status === "busy" ? "请先结束画布编辑，再插入 Pixso 设计。" : "画布已更新，请再次确认插入。")
         return
       }
-      cancelPixsoImport()
+      cancelPixsoImport(false)
       showToast(result.status === "created" ? "已导入 Pixso 设计" : "已插入 Pixso 设计")
       if (result.status === "created")
         await openDomImportedSession(result.session, () => sessionEpochRef.current === operation.epoch)
@@ -5227,11 +5266,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const pixsoImportModal = (
     <CanvasPixsoImportModal stage={pixsoStage} progress={pixsoProgress} error={pixsoError}
       inserting={pixsoImportRef.current?.source === "insert"} committing={pixsoCommitting}
-      onCancel={cancelPixsoImport} onCommit={() => void confirmPixsoImport()} />
+      onCancel={() => cancelPixsoImport()} onCommit={choice => void confirmPixsoImport(choice)} />
   )
 
   const openWebpageImport = () => {
-    if (localImportRef.current || conversionRef.current || pixsoImportRef.current || importingSource) return
+    if (localImportRef.current || conversionRef.current || pixsoImportRef.current || figJobRef.current || canvasCreation.current || importingSource) return
     const sessionId = currentSessionIdRef.current
     const origin: DesignBrowserImportOrigin = creationPageOpen || !sessionId
       ? { kind: "creation", designSystemId: createDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
@@ -5246,7 +5285,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     })
   }
 
-  const confirmLocalImport = async ({ target, entryPath }: { target: LocalImportTarget; entryPath: string }) => {
+  const confirmLocalImport = async ({ target, entryPath, title }: { target: LocalImportTarget; entryPath: string; title?: string }) => {
     const operation = localImportRef.current
     if (!operation?.stageId || !operation.workspace || operation.committing) return
     const { stageId, source, workspace, sessionId, designSystemId, epoch } = operation
@@ -5262,9 +5301,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         if (source === "session" && !(await flushRunEditors(isCurrent))) return
         if (!isCurrent()) return
         const committed = await window.api.design.commitImportPackage({
-          stageId, entryPath, sessionId: source === "session" ? sessionId : null,
+          stageId, commandId: stageId, entryPath, sessionId: source === "session" ? sessionId : null,
           createNew: source === "gallery", workspacePath: workspace, designSystemId,
-          preserveComposerDraft: source === "session"
+          preserveComposerDraft: source === "session", title
         })
         if (!committed.success || !committed.snapshot) throw new Error(committed.error || "导入设计项目包失败")
         client.ingest(committed.snapshot)
@@ -5301,7 +5340,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       setLocalImportProgress("正在保存画布…")
       const committed = target === "insert" && sessionId
         ? await insertImportedDom(job.id, sessionId, workspace, isCurrent, job)
-        : await api.commitDomImport({ mode: "new", jobId: job.id, commandId: job.id, designSystemId, preferredModelId: getLastModelId() ?? undefined })
+        : await api.commitDomImport({ mode: "new", jobId: job.id, commandId: job.id, designSystemId, title, preferredModelId: getLastModelId() ?? undefined })
       if (committed.status === "created") client.ingest(committed.session)
       if (!isCurrent()) return
       if (committed.status === "busy") throw new Error("请先完成画布中的编辑，再重试插入。")
@@ -5333,7 +5372,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const importPackageModal = (
     <ImportPackageEntryModal
       open={Boolean(pendingPackageImport)} stage={pendingPackageImport}
-      insert={localImportRef.current?.source === "insert"} confirming={committingPackageImport}
+      insert={localImportRef.current?.source === "insert"} newDraft={localImportRef.current?.source === "gallery"} confirming={committingPackageImport}
       progress={localImportProgress} error={localImportError}
       onConfirm={choice => void confirmLocalImport(choice)} onClose={cancelLocalImport}
     />
@@ -5433,17 +5472,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           onImportFig={() => void stageOfflineFig()}
           canvasBusy={canvasBusy || Boolean(figJob) || browserImport.busy}
         />
-        <CanvasFigImportModal stage={figStage} pendingJob={figJob} busy={canvasBusy}
-          onCancel={cancelOfflineFig}
-          onCommit={(stage, selectedIds) => {
-            setCanvasBusy(true)
-            void window.api.design.canvas.commitImport({ jobId: stage.jobId, selectedIds, commandId: stage.jobId, preferredModelId: getLastModelId() ?? undefined })
-              .then(async (snapshot) => {
-                getDesignSessionClient().ingest(snapshot)
-                setFigStage(null)
-                await openSession(snapshot.id)
-              }).catch((error) => showToast(String(error))).finally(() => setCanvasBusy(false))
-          }} />
+        <CanvasFigImportModal stage={figStage} pendingJob={figJob} busy={figCommitting} error={figError}
+          onCancel={() => clearFigImport()} onCommit={title => void confirmOfflineFig(title)} />
         {systemLibraryDialog}
         {marketOverlayDialog}
         {importPackageModal}
@@ -5593,7 +5623,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             ← 我的设计
           </button>
           <div style={S.logo}>✦</div>
-          <span style={S.titleText}>design</span>
+          <DesignSessionTitle key={currentSessionId} id={currentSessionId}
+            title={sessionIndex.find(session => session.id === currentSessionId)?.title ?? "设计稿"}
+            disabled={sessionOpening || Boolean(sessionLoadError)} />
           {ts.sourceInfo && (
             <span
               style={{
@@ -7086,6 +7118,69 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 // ─────────────────────────────────────────────────────────
 // Utility
 // ─────────────────────────────────────────────────────────
+
+function DesignSessionTitle({ id, title, disabled }: { id: string; title: string; disabled: boolean }) {
+  const [draft, setDraft] = useState<{ value: string; expectedTitle: string } | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
+  const renameButton = useRef<HTMLButtonElement>(null)
+  const returnFocus = useRef(false)
+  const focusName = useCallback((input: HTMLInputElement | null) => {
+    input?.focus()
+    input?.select()
+  }, [])
+
+  useEffect(() => {
+    if (!draft && returnFocus.current) {
+      returnFocus.current = false
+      renameButton.current?.focus()
+    }
+  }, [draft])
+
+  if (!draft) return (
+    <button ref={renameButton} type="button" title="点击改名" aria-label={`重命名设计稿：${title}`}
+      className="design-chrome-control max-w-64" disabled={disabled}
+      onClick={() => { setError(""); setDraft({ value: title, expectedTitle: title }) }}>
+      <span className="truncate">{title}</span>
+    </button>
+  )
+
+  const close = () => {
+    returnFocus.current = true
+    setDraft(null)
+  }
+
+  return (
+    <form className="flex min-w-0 flex-wrap items-center gap-1" aria-busy={saving}
+      onSubmit={async event => {
+        event.preventDefault()
+        if (saving || disabled) return
+        setSaving(true)
+        setError("")
+        try {
+          const name = validateDesignTitle(draft.value)
+          await getDesignSessionClient().rename(id, name, draft.expectedTitle)
+          close()
+        } catch (failure) {
+          setError(formatBrowserPageConfirmationError(failure, "改名失败"))
+        } finally {
+          setSaving(false)
+        }
+      }}>
+      <input aria-label="设计稿名称" value={draft.value} disabled={saving}
+        className="max-w-56 min-w-0 rounded border bg-background px-2 py-1 text-sm"
+        ref={focusName}
+        onChange={event => { setError(""); setDraft({ ...draft, value: event.target.value }) }}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return
+          if (event.key === "Escape" && !saving) { event.stopPropagation(); close() }
+        }} />
+      <button type="submit" className="design-chrome-control" disabled={saving || disabled}>保存</button>
+      <button type="button" className="design-chrome-control" disabled={saving} onClick={close}>取消</button>
+      {error && <span role="alert" className="text-sm text-destructive">{error}</span>}
+    </form>
+  )
+}
 
 function downloadHtml(html: string, metadata?: DesignArtifactMetadata | null, fileName = "design") {
   const metadataScript = metadata

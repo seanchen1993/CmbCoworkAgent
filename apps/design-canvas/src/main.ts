@@ -1,4 +1,5 @@
 import "@open-pencil/core/runtime-assets/install"
+import { resolveEditorProfile } from "@open-pencil/core"
 import { provideEditor } from "@open-pencil/vue"
 import { CanvasRoot, CanvasSurface } from "@open-pencil/vue/canvas"
 import { createApp, defineComponent, h } from "vue"
@@ -8,7 +9,8 @@ import type {
 } from "../../../src/shared/design-canvas-poc"
 import { createOpenPencilAdapter, prepareCanvasEngine } from "./openpencil-adapter"
 import enginePackage from "../node_modules/@open-pencil/core/package.json"
-import { CanvasToolbar } from "./components/CanvasToolbar"
+import { CanvasToolbar, CanvasToolDock } from "./components/CanvasToolbar"
+import { canvasTextControl, createCanvasToolShortcuts } from "./canvas-tool-shortcuts"
 import { LayersPanel } from "./components/LayersPanel"
 import { PropertiesPanel } from "./components/PropertiesPanel"
 import { ThemedCanvasSurface } from "./components/ThemedCanvasSurface"
@@ -60,23 +62,41 @@ async function mount() {
       event.preventDefault()
       managed && managed.change({ type: "context-lost", editorEpoch })
     }
+    const { editor } = adapter
+    const tools = createCanvasToolShortcuts(() => editor.state.activeTool,
+      (tool, options) => {
+        const allowed = resolveEditorProfile(editor.state).tools
+        const offered = allowed && !allowed.has(tool) ? "SELECT" : tool
+        editor.setTool(offered, adapter.ui.saving ? { held: true } : options)
+      },
+      () => !editor.state.editingTextId && !editor.state.transforming && !editor.isInteractiveEditing())
     const keys = (event: KeyboardEvent) => {
-      if (!managed) return
+      if (!managed || event.defaultPrevented || event.isComposing) return
+      const textControl = event.target instanceof Element && event.target.closest(canvasTextControl)
+      if (tools.keydown(event)) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return
+      }
+      if (!textControl && (adapter.ui.saving || adapter.ui.readOnly) &&
+          (event.code === "Delete" || event.code === "Backspace")) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return
+      }
       if (
-        !(
-          event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement
-        ) &&
-        !adapter.editor.state.editingTextId &&
+        !textControl &&
+        !editor.state.editingTextId &&
         (event.metaKey || event.ctrlKey) &&
         ["z", "y"].includes(event.key.toLowerCase())
       ) {
         event.preventDefault()
         event.stopImmediatePropagation()
         adapter.history(event.shiftKey || event.key.toLowerCase() === "y" ? "redo" : "undo")
-      } else if ((adapter.ui.saving || adapter.ui.readOnly) && event.key !== "Tab") {
-        event.preventDefault()
-        event.stopImmediatePropagation()
       }
+    }
+    const visibilityChanged = () => {
+      if (document.hidden) tools.releaseSpace()
     }
     const requests = new Map<string, AbortController>()
     let disposed = false
@@ -93,17 +113,22 @@ async function mount() {
             reportFailure(error)
           }
           const surface = () => themeSubscription
-            ? h(ThemedCanvasSurface, { adapter, onReady, onFailed })
+            ? h(ThemedCanvasSurface, { adapter, onReady, onFailed, inert: adapter.ui.saving, tabindex: 0 })
             : h(CanvasRoot, { onReady, onFailed }, {
-                default: () => h(CanvasSurface, { class: "design-canvas", "aria-label": "设计画布" })
+                default: () => h(CanvasSurface, {
+                  class: "design-canvas", "aria-label": "设计画布", inert: adapter.ui.saving, tabindex: 0
+                })
               })
           return () =>
             managed
               ? h("div", { class: "editor-shell" }, [
-                  h(CanvasToolbar, { adapter }),
+                  h(CanvasToolbar, { adapter, chooseTool: tools.chooseTool }),
                   h(LayersPanel, { adapter }),
-                  h("div", { class: "editor-stage", inert: adapter.ui.saving }, [surface()]),
-                  h("div", { inert: adapter.ui.readOnly, style: "display: contents" }, [h(PropertiesPanel, { adapter })])
+                  h("div", { class: "editor-stage" }, [
+                    surface(),
+                    h(CanvasToolDock, { adapter, chooseTool: tools.chooseTool })
+                  ]),
+                  h(PropertiesPanel, { adapter })
                 ])
               : surface()
         }
@@ -119,6 +144,10 @@ async function mount() {
       window.removeEventListener("pagehide", dispose)
       window.removeEventListener("webglcontextlost", contextLost, true)
       window.removeEventListener("keydown", keys, true)
+      window.removeEventListener("keyup", tools.keyup, true)
+      window.removeEventListener("blur", tools.releaseSpace)
+      document.removeEventListener("visibilitychange", visibilityChanged)
+      tools.releaseSpace()
       for (const controller of requests.values()) controller.abort()
       app.unmount()
       adapter.dispose()
@@ -150,6 +179,11 @@ async function mount() {
     window.addEventListener("pagehide", dispose, { once: true })
     window.addEventListener("webglcontextlost", contextLost, true)
     window.addEventListener("keydown", keys, true)
+    if (managed) {
+      window.addEventListener("keyup", tools.keyup, true)
+      window.addEventListener("blur", tools.releaseSpace)
+      document.addEventListener("visibilitychange", visibilityChanged)
+    }
     app.mount("#app")
   } catch (error) {
     themeSubscription?.dispose()

@@ -5067,6 +5067,7 @@ const api = {
       open: (id) => ipcRenderer.invoke("design:session-open", id),
       close: (id) => ipcRenderer.invoke("design:session-close", id),
       patch: (id, patch, meta) => ipcRenderer.invoke("design:session-patch", { id, patch, meta }),
+      rename: (request) => ipcRenderer.invoke("design:session-rename", request),
       patchUi: (id, patch) => ipcRenderer.invoke("design:session-ui-patch", { id, patch }),
       start: (request) => ipcRenderer.invoke("design:session-start", request),
       setOutputMode: (id, mode) => ipcRenderer.invoke("design:session-output-mode", { id, mode }),

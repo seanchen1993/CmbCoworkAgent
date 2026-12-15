@@ -1,14 +1,19 @@
 import { captureCanvasTarget, inspectCanvas } from "./agent-inspection"
 import { checkCanvasImagePixels } from "../../../src/shared/design-canvas-image"
 import { createDefaultEditorState, createDocumentGraph, createEditor } from "@open-pencil/core"
-import { PAGE_DEFAULT_BACKGROUNDS } from "@open-pencil/core/constants"
-import { getPageBackgrounds } from "@open-pencil/core/figma-api"
+import { CANVAS_BG_COLOR, PAGE_DEFAULT_BACKGROUNDS } from "@open-pencil/core/constants"
+import { getPageBackgrounds, setPageBackgrounds } from "@open-pencil/core/figma-api"
+import { worldRectToScreen } from "@open-pencil/core/geometry"
 import { createSVGNodes } from "@open-pencil/core/io/formats/svg"
 import { exportFigFile, parseFigFile } from "@open-pencil/core/io/formats/fig"
-import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
-import { fontManager } from "@open-pencil/core/text"
+import { headlessRenderNodes, headlessRenderThumbnail } from "@open-pencil/core/io/formats/raster"
 import type { SceneGraph, SceneNode } from "@open-pencil/scene-graph"
-import { reactive } from "vue"
+import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
+import { instanceOverrideFields, recordInstanceOverride } from "@open-pencil/scene-graph/instances"
+import { reactive, watch } from "vue"
+import { CANVAS_LAYOUT_MODES, CANVAS_MAX_GRID_TRACKS, isCanvasGridTrack, isCanvasLayoutContainer } from "../../../src/shared/design-canvas"
+import { isCanvasGradientType, parseCanvasPaint } from "../../../src/shared/design-canvas-paint"
+import { fontFamilyKey } from "../../../src/shared/design-canvas-fonts"
 import {
   canvasBatchFingerprint,
   isCanvasBatchSizeAllowed,
@@ -23,8 +28,10 @@ import {
   type CanvasOperation,
   type CanvasState
 } from "../../../src/shared/design-canvas-poc"
+import { anchorPageGradient } from "./engine-extensions/page-gradient"
 import { exportSceneJson, loadSceneJson } from "./scene-json"
-import { diagnoseFonts } from "./offline-fonts"
+import { collectOfflineFontUses, diagnoseFonts, inspectOfflineFonts, loadOfflineFace } from "./offline-fonts"
+import { createFontNotice } from "./font-notice"
 import { canvasRgbHex, readableCanvasColor } from "../../../src/shared/design-canvas-theme"
 import type { CanvasPresentationTheme } from "./theme"
 export { prepareOfflineFonts as prepareCanvasEngine } from "./offline-fonts"
@@ -44,12 +51,6 @@ function solid(value: unknown) {
     b: parseInt(value.slice(5, 7), 16) / 255,
     a: 1
   }
-}
-
-function paint(input: { color: string; opacity?: number }) {
-  const opacity = input?.opacity ?? 1
-  if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) throw new Error("无效填充透明度")
-  return { type: "SOLID" as const, color: solid(input?.color), opacity, visible: true }
 }
 
 function shadow(input: CanvasShadow) {
@@ -84,11 +85,12 @@ function variableName(value: string) {
   return value.trim()
 }
 
-function validatedProperties(input: unknown, nodeType: SceneNode["type"]): Partial<SceneNode> {
+function validatedProperties(input: unknown, nodeType: SceneNode["type"], current?: SceneNode): Partial<SceneNode> {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("Expected a node properties object")
   }
   const properties: Record<string, unknown> = Object.create(null)
+  const layoutContainer = isCanvasLayoutContainer(nodeType)
   for (const [key, value] of Object.entries(input)) {
     let valid: boolean
     switch (key) {
@@ -114,7 +116,7 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"]): Parti
           value >= (key === "cornerRadius" || key === "itemSpacing" ? 0 : 1) &&
           value <= 16_384 &&
           (key !== "fontSize" || nodeType === "TEXT") &&
-          (key !== "itemSpacing" || nodeType === "FRAME")
+          (key !== "itemSpacing" || layoutContainer)
         break
       case "opacity":
         valid = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
@@ -127,6 +129,10 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"]): Parti
       case "paddingRight":
       case "paddingTop":
       case "paddingBottom":
+      case "gridRowGap":
+      case "gridColumnGap":
+        valid = layoutContainer && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 16_384
+        break
       case "strokeWeight":
         valid = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 16_384
         break
@@ -161,24 +167,18 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"]): Parti
         properties[key] =
           key === "effects"
             ? value.map(shadow)
-            : value.map((item) => {
-                if (key === "fills") return paint(item)
-                const weight = item?.weight
-                if (!Number.isFinite(weight) || weight < 0 || weight > 4096)
-                  throw new Error("无效描边宽度")
-                return { ...paint(item), weight, align: "INSIDE" }
-              })
+            : value.map(item => key === "fills" ? parseCanvasPaint(item) : parseCanvasPaint(item, true))
         continue
       case "layoutMode":
-        if (nodeType === "FRAME" && value === "WRAP") {
-          properties.layoutMode = "HORIZONTAL"
-          properties.layoutWrap = "WRAP"
-          continue
-        }
-        properties.layoutWrap = "NO_WRAP"
-        valid =
-          nodeType === "FRAME" &&
-          (value === "NONE" || value === "HORIZONTAL" || value === "VERTICAL")
+        if (!layoutContainer || !CANVAS_LAYOUT_MODES.some((mode) => mode === value))
+          throw new Error(`Invalid property ${key} for ${nodeType}`)
+        properties.layoutMode = value === "WRAP" ? "HORIZONTAL" : value === "VERTICAL_WRAP" ? "VERTICAL" : value
+        properties.layoutWrap = value === "WRAP" || value === "VERTICAL_WRAP" ? "WRAP" : "NO_WRAP"
+        continue
+      case "gridTemplateRows":
+      case "gridTemplateColumns":
+        valid = layoutContainer && Array.isArray(value) && value.length >= 1 &&
+          value.length <= CANVAS_MAX_GRID_TRACKS && value.every(isCanvasGridTrack)
         break
       case "fontFamily":
         valid =
@@ -192,6 +192,16 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"]): Parti
     }
     if (!valid) throw new Error(`Invalid property ${key} for ${nodeType}`)
     properties[key] = value
+  }
+  if (properties.layoutMode === "GRID") {
+    const count = current?.childIds.length ?? 0
+    const columns = Math.min(CANVAS_MAX_GRID_TRACKS, Math.max(2, Math.ceil(Math.sqrt(count))))
+    const defaultTracks = (size: number) =>
+      Array.from({ length: size }, () => ({ sizing: "FR", value: 1 }))
+    if (!properties.gridTemplateColumns && !current?.gridTemplateColumns?.length)
+      properties.gridTemplateColumns = defaultTracks(columns)
+    if (!properties.gridTemplateRows && !current?.gridTemplateRows?.length)
+      properties.gridTemplateRows = defaultTracks(Math.min(CANVAS_MAX_GRID_TRACKS, Math.max(1, Math.ceil(count / columns))))
   }
   return properties
 }
@@ -436,6 +446,47 @@ function applyOperation(
       }
       break
     }
+    case "update_paint": {
+      const { target, index, runIndex, paint } = operation
+      if (target !== "fills" && target !== "strokes" && target !== "page_background" && target !== "style_run_fills")
+        throw new Error("无效的绘制目标")
+      const node = target === "page_background" ? resolve(operation.nodeId) : editable(operation.nodeId)
+      if (graph.closest(node.id, layer => layer.locked)) throw new Error("不能编辑锁定图层")
+      const update = <T>(existing: readonly T[], value: T | null) => {
+        if (!Number.isSafeInteger(index) || index < 0 || index > existing.length ||
+          (index === existing.length && (value === null || existing.length >= 64)))
+          throw new Error("绘制索引已变更或超出限制")
+        const next = [...existing]
+        if (value === null) next.splice(index, 1)
+        else next.splice(index, index === next.length ? 0 : 1, value)
+        return next
+      }
+      if (target !== "style_run_fills" && runIndex !== undefined) throw new Error("无效的文本样式段")
+      if (target === "page_background") {
+        if (node.type !== "CANVAS") throw new Error("请选择页面")
+        const backgrounds = update(getPageBackgrounds(node), paint === null ? null : parseCanvasPaint(paint))
+        if (backgrounds.some(fill => isCanvasGradientType(fill.type))) anchorPageGradient(graph, node)
+        setPageBackgrounds(graph, graph.getNode(node.id)!, backgrounds)
+        break
+      }
+      let patch: Partial<SceneNode>
+      if (target === "style_run_fills") {
+        const run = node.type === "TEXT" && Number.isSafeInteger(runIndex) ? node.styleRuns[runIndex!] : undefined
+        if (!run) throw new Error("文本样式段已变更")
+        const fills = update(run.style.fills ?? [], paint === null ? null : parseCanvasPaint(paint))
+        patch = { styleRuns: node.styleRuns.map((item, i) => i === runIndex
+          ? { ...item, style: { ...item.style, fills: fills.length ? fills : undefined } }
+          : item) }
+      } else if (target === "strokes") {
+        patch = { strokes: update(node.strokes, paint === null ? null : parseCanvasPaint(paint, true)) }
+      } else {
+        patch = { fills: update(node.fills, paint === null ? null : parseCanvasPaint(paint)) }
+      }
+      const overridden = instanceOverrideFields(node, patch)
+      graph.updateNode(node.id, patch)
+      recordInstanceOverride(graph, node.id, overridden)
+      break
+    }
     case "update_node":
     case "delete_node": {
       const node = editable(
@@ -446,14 +497,16 @@ function applyOperation(
       )
       if (operation.type === "delete_node") graph.deleteNode(node.id)
       else {
-        const properties = validatedProperties(operation.properties, node.type)
+        const properties = validatedProperties(operation.properties, node.type, node)
         if (properties.cornerRadius !== undefined) properties.independentCorners = false
         if (properties.strokeWeight !== undefined)
           properties.strokes = (properties.strokes ?? node.strokes).map((stroke) => ({
             ...stroke,
             weight: properties.strokeWeight!
           }))
+        const overridden = instanceOverrideFields(node, properties)
         graph.updateNode(node.id, properties)
+        recordInstanceOverride(graph, node.id, overridden)
       }
       break
     }
@@ -466,6 +519,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   const graph = createDocumentGraph("design", "light")
   const editor = createEditor({
     graph,
+    loadFont: loadOfflineFace,
     state: reactive(createDefaultEditorState(graph.getPages()[0].id))
   })
   let presentation: CanvasPresentationTheme | undefined
@@ -492,9 +546,12 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         isDefault: Boolean(fills.length === 1 && paint?.opacity === 1 && isDefaultLightPaint(paint.color))
       }
     }
-    const stored = fields?.backgroundPaints !== undefined || fields?.backgroundColor !== undefined
+    const stored = Array.isArray(fields?.backgroundPaints)
+      ? fields.backgroundPaints.length > 0
+      : fields?.backgroundColor !== undefined
     const themePasteboard = editor.graph.documentKind === "design" && (!stored || (blankDocument && pagePaint?.isDefault))
-    const pageColor = themePasteboard ? solid(properties["--design-ui-pasteboard"]) : pagePaint?.color ?? state.pageColor
+    const pageColor = themePasteboard ? solid(properties["--design-ui-pasteboard"])
+      : pagePaint?.color ?? (stored ? CANVAS_BG_COLOR : state.pageColor)
     const surface = canvasRgbHex([pageColor.r * 255, pageColor.g * 255, pageColor.b * 255])
     if (selection?.surface !== surface || selection.theme !== presentation) {
       const accent = readableCanvasColor(theme.tokens.primary, surface, 3)
@@ -520,26 +577,181 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   let dirty = false
   let domInsertLocked = false
   let animation = 0
-  const ui = reactive({ readOnly: false, saving: false, canUndo: false, canRedo: false, version: 0, message: "" })
+  const ui = reactive({
+    readOnly: false, saving: false, canUndo: false, canRedo: false, version: 0,
+    documentVersion: 0, replacing: false, message: "", fontNotice: [] as string[]
+  })
+  const fontNotice = createFontNotice(notify ? {
+    getItem: (key) => localStorage.getItem(key),
+    setItem: (key, value) => localStorage.setItem(key, value)
+  } : undefined)
+  let documentId: string | undefined
+  let fontTimer: ReturnType<typeof setTimeout> | undefined
+  let fontGeneration = 0
+  let fontSignature: string | undefined
+  let fontRetries = 0
+  let fontCheckRunning = false
+  let fontCheckQueued = false
+  let disposed = false
+  let textIds = new Set<string>()
+  let unresolvedFonts = new Set<string>()
   const editing = () => editor.isInteractiveEditing() || !!editor.state.editingTextId
   const scene = () => exportSceneJson(editor.graph, editor.state.currentPageId, revision)
-  const reportImageSelection = () => {
-    const node = editor.state.selectedIds.size === 1
-      ? editor.graph.getNode([...editor.state.selectedIds][0]) : undefined
-    notify?.({ type: "image-selection", canReplace: Boolean(node && !node.locked &&
-      node.type !== "CANVAS" && node.fills.some((fill) => fill.type === "IMAGE")) })
+
+  const isLayerLocked = (id: string) => Boolean(editor.graph.closest(id, (layer) => layer.locked))
+  const isPageLayer = (id: string, pageId = editor.state.currentPageId) =>
+    id !== pageId && editor.graph.pageOf(id) === pageId
+
+  function revealLayer(node: SceneNode) {
+    const bounds = getAxisAlignedWorldBounds(node, editor.graph)
+    if (![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)) return
+    const { width, height } = editor.getViewportSize()
+    const chrome = editor.getViewportChrome()
+    const left = chrome.left
+    const top = chrome.top
+    const right = width - chrome.right
+    const bottom = height - chrome.bottom
+    const usableWidth = right - left
+    const usableHeight = bottom - top
+    if (usableWidth <= 0 || usableHeight <= 0) return
+
+    const screen = worldRectToScreen(editor.state, bounds)
+    if (screen.x >= left && screen.y >= top &&
+        screen.x + screen.width <= right && screen.y + screen.height <= bottom) return
+    if (screen.width > usableWidth || screen.height > usableHeight) {
+      const margin = Math.min(16, usableWidth / 4, usableHeight / 4)
+      editor.zoomToBounds(bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height, {
+        insets: { left: margin, top: margin, right: margin, bottom: margin },
+        maxZoom: editor.state.zoom
+      })
+    } else {
+      editor.pan(
+        (left + right - screen.width) / 2 - screen.x,
+        (top + bottom - screen.height) / 2 - screen.y
+      )
+    }
   }
-  const stopSelection = editor.onEditorEvent("selection:changed", reportImageSelection)
+
+  function selectLayer(id: string, additive: boolean) {
+    if (ui.replacing || !isPageLayer(id)) return
+    if (editor.state.editingTextId) editor.commitTextEdit()
+    if (editor.isInteractiveEditing() || editor.state.transforming ||
+        editor.state.penState || editor.state.pencilState) {
+      editor.cancelGesture()
+      editor.cancelNodePreviews()
+      if (editor.state.penState) editor.penCancel()
+      if (editor.state.pencilState) editor.pencilCancel()
+    }
+    if (editor.state.nodeEditState?.keepOpen && editor.state.nodeEditState.nodeId !== id)
+      editor.exitNodeEditMode(true, { release: true })
+    if (!isPageLayer(id)) return
+    editor.select([id], additive)
+    const ids = editor.state.selectedIds
+    const selectedId = ids.has(id) ? id : !additive ? ids.values().next().value : undefined
+    if (!additive && selectedId) editor.enterContainerOf(selectedId)
+    if (!selectedId) return
+    const selected = editor.graph.getNode(selectedId)
+    const hidden = (layer: SceneNode) => !layer.visible
+    if (selected && !editor.graph.closest(id, hidden) &&
+        (selected.id === id || !editor.graph.closest(selected.id, hidden))) revealLayer(selected)
+  }
+
+  const reportImageSelection = () => {
+    if (!notify || ui.replacing) return
+    const pageId = editor.state.currentPageId
+    const selectedNodeIds = [...editor.state.selectedIds].filter((id) => isPageLayer(id, pageId))
+    const node = selectedNodeIds.length === 1 ? editor.graph.getNode(selectedNodeIds[0]) : undefined
+    notify({
+      type: "image-selection",
+      selection: { pageId, selectedNodeIds },
+      canReplace: Boolean(node && !isLayerLocked(node.id) && node.fills.some((fill) => fill.type === "IMAGE"))
+    })
+  }
+  const clearGradientEdit = () => {
+    if (!editor.state.gradientEdit) return
+    editor.state.gradientEdit = null
+    editor.requestRender()
+  }
+  const stopSelection = editor.onEditorEvent("selection:changed", () => {
+    clearGradientEdit()
+    reportImageSelection()
+  })
+  const reportViewport = ({ panX, panY, zoom }: Pick<typeof editor.state, "panX" | "panY" | "zoom">) => {
+    if (!ui.replacing) notify?.({ type: "viewport", viewport: { x: panX, y: panY, zoom } })
+  }
+  const stopPage = editor.onEditorEvent("page:changed", () => {
+    clearGradientEdit()
+    reportImageSelection()
+    reportViewport(editor.state)
+  })
   const refresh = () => {
     ui.version++
     reportImageSelection()
-    if (notify)
-      void diagnoseFonts(editor.graph)
-        .then((diagnostics) => {
-          if (diagnostics.length && !ui.saving) ui.message = diagnostics[0].message
-          editor.requestRender()
-        })
-        .catch(() => undefined)
+  }
+  function scheduleFontDiagnosis(delay = 100) {
+    if (!notify || disposed || ui.replacing) return
+    clearTimeout(fontTimer)
+    fontTimer = setTimeout(() => {
+      if (fontCheckRunning) {
+        fontCheckQueued = true
+        return
+      }
+      const generation = fontGeneration
+      const graph = editor.graph
+      const requirements = collectOfflineFontUses(graph)
+      textIds = new Set(requirements.nodes.map(({ id }) => id))
+      if (requirements.signature === fontSignature) return
+      fontCheckRunning = true
+      void inspectOfflineFonts(requirements).then(({ missing, pending }) => {
+        if (disposed || generation !== fontGeneration || graph !== editor.graph) return
+        unresolvedFonts = new Set([...missing.keys(), ...pending])
+        ui.fontNotice = fontNotice.update(missing, pending)
+        if (!pending.size) {
+          fontSignature = requirements.signature
+          fontRetries = 0
+        } else scheduleFontDiagnosis(Math.min(1600 * 2 ** Math.min(fontRetries++, 3), 10_000))
+        editor.requestRender()
+      }).catch(() => undefined).finally(() => {
+        fontCheckRunning = false
+        if (fontCheckQueued) {
+          fontCheckQueued = false
+          scheduleFontDiagnosis()
+        }
+      })
+    }, delay)
+  }
+  function updateFontRequirements() {
+    if (ui.replacing || disposed) return
+    fontGeneration++
+    fontRetries = 0
+    scheduleFontDiagnosis()
+  }
+  const stopFontUpdates = editor.onEditorEvent("node:updated", (id, changes) => {
+    if (editor.graph.getNode(id)?.type === "TEXT" &&
+        ["text", "fontFamily", "fontStyle", "fontWeight", "italic", "styleRuns", "textLanguage"]
+          .some((property) => property in changes)) updateFontRequirements()
+  })
+  const stopFontCreates = editor.onEditorEvent("node:created", (node) => {
+    if (node.type === "TEXT") {
+      textIds.add(node.id)
+      updateFontRequirements()
+    }
+  })
+  const stopFontDeletes = editor.onEditorEvent("node:deleted", (id) => {
+    if (textIds.delete(id)) updateFontRequirements()
+  })
+  const stopFontLoads = editor.onEditorEvent("font:loaded", (family) => {
+    if (!unresolvedFonts.has(fontFamilyKey(family))) return
+    fontSignature = undefined
+    scheduleFontDiagnosis()
+  })
+  function openFontDocument(id: string) {
+    if (id === documentId) return
+    documentId = id
+    fontNotice.open(id)
+    fontSignature = undefined
+    unresolvedFonts.clear()
+    ui.fontNotice = []
   }
   function propose() {
     cancelAnimationFrame(animation)
@@ -572,9 +784,15 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     notify({ type: "dirty" })
     animation = requestAnimationFrame(propose)
   })
-  const stopViewport = editor.onEditorEvent("viewport:changed", ({ panX, panY, zoom }) => {
-    notify?.({ type: "viewport", viewport: { x: panX, y: panY, zoom } })
-  })
+  const stopGradientInvalidation = watch(
+    () => [editor.state.activeTool, ui.saving, ui.readOnly, ui.version] as const,
+    ([tool, saving, readOnly]) => {
+      const edit = editor.state.gradientEdit
+      if (edit && (tool !== "SELECT" || saving || readOnly || isLayerLocked(edit.nodeId) ||
+          !isCanvasGradientType(editor.graph.getNode(edit.nodeId)?.[edit.paint][edit.index]?.type))) clearGradientEdit()
+    }, { flush: "sync" }
+  )
+  const stopViewport = editor.onEditorEvent("viewport:changed", reportViewport)
   const history = (action: "undo" | "redo") => {
     if (ui.readOnly || editing() || dirty || ui.saving) return
     if (!notify) {
@@ -586,6 +804,11 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     ui.saving = true
     notify({ type: "history", action, baseRevision: revision, commandId: crypto.randomUUID() })
   }
+  function pruneSelection() {
+    const ids = [...editor.state.selectedIds]
+    const remaining = ids.filter((id) => isPageLayer(id))
+    if (remaining.length !== ids.length) editor.select(remaining)
+  }
   const mutate = (operations: CanvasOperation[]) => {
     if (ui.readOnly || editing() || dirty || ui.saving) return
     try {
@@ -594,6 +817,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         for (const op of operations) applyOperation(editor.graph, bindings, op, editor.storeImage)
         editor.runLayoutForNode(editor.state.currentPageId)
       })
+      pruneSelection()
     } catch (error) {
       ui.message = String(error)
     }
@@ -671,27 +895,48 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     } finally {
       remote = false
     }
-    if (result.status === "committed" && notify) ui.saving = true
-    if (result.status === "committed") receipts.set(batch.commandId, { fingerprint, result })
+    if (result.status === "committed") {
+      if (notify) ui.saving = true
+      pruneSelection()
+      receipts.set(batch.commandId, { fingerprint, result })
+    }
     return result
   }
 
-  function replace(newGraph: SceneGraph, pageId: string, nextRevision: number): CanvasState {
+  function replace(
+    newGraph: SceneGraph,
+    pageId: string,
+    nextRevision: number,
+    view?: { selectedNodeIds: string[]; viewport?: { panX: number; panY: number; zoom: number } }
+  ): CanvasState {
     const previous = editor.graph
     cancelAnimationFrame(animation)
     dirty = false
     domInsertLocked = false
-    ui.saving = false
-    editor.replaceGraph(newGraph)
-    if (ui.readOnly) editor.setReadOnly(true)
-    editor.releaseGraphResources(previous)
-    editor.undo.clear()
-    editor.clearSelection()
-    editor.state.currentPageId = pageId
-    editor.requestRender()
-    revision = nextRevision
-    receipts.clear()
+    fontGeneration++
+    fontRetries = 0
+    ui.replacing = true
+    clearGradientEdit()
+    try {
+      editor.replaceGraph(newGraph)
+      if (ui.readOnly) editor.setReadOnly(true)
+      editor.releaseGraphResources(previous)
+      editor.undo.clear()
+      editor.state.currentPageId = pageId
+      editor.exitContainers()
+      if (view?.viewport) Object.assign(editor.state, view.viewport)
+      else editor.zoomToFit()
+      if (view) editor.select(view.selectedNodeIds.filter((id) => isPageLayer(id, pageId)))
+      else ui.documentVersion++
+      revision = nextRevision
+      receipts.clear()
+      editor.requestRender()
+    } finally {
+      ui.replacing = false
+      ui.saving = false
+    }
     refresh()
+    scheduleFontDiagnosis()
     return state()
   }
 
@@ -703,12 +948,19 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       case "set_read_only":
         ui.readOnly = command.value
         editor.setReadOnly(command.value)
+        reportImageSelection()
         return state()
       case "set_target": {
-        const page = editor.graph.getNode(command.pageId)
-        if (page?.type === "CANVAS") editor.state.currentPageId = page.id
-        else if (revision !== 0) throw new Error("画布页面已不存在")
-        editor.select(command.selectedNodeIds.filter((id) => editor.graph.getNode(id)), false)
+        const graph = editor.graph
+        const page = graph.getNode(command.pageId)
+        if (page?.type === "CANVAS") {
+          if (page.id !== editor.state.currentPageId) {
+            await editor.switchPage(page.id, { signal })
+            signal.throwIfAborted()
+            if (editor.graph !== graph || editor.state.currentPageId !== page.id) return state()
+          }
+        } else if (revision !== 0) throw new Error("画布页面已不存在")
+        editor.select(command.selectedNodeIds.filter((id) => isPageLayer(id)))
         editor.requestRender()
         return state()
       }
@@ -734,7 +986,11 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       case "capture_target_png":
         if (editing() || dirty || ui.saving) return { status: "busy", revision }
         ui.saving = true
-        try { return { revision, bytes: await captureCanvasTarget(editor, command.nodeId, signal) } }
+        try {
+          await diagnoseFonts(editor.graph)
+          signal.throwIfAborted()
+          return { revision, bytes: await captureCanvasTarget(editor, command.nodeId, signal) }
+        }
         finally { ui.saving = false }
       case "batch_edit":
         return batchEdit(command.batch)
@@ -760,22 +1016,27 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           ui.message = command.message ?? ""
           ui.canUndo = Boolean(command.canUndo)
           ui.canRedo = Boolean(command.canRedo)
-          const selectedIds = [...editor.state.selectedIds]
-          const pageId = editor.state.currentPageId
-          const viewport = { panX: editor.state.panX, panY: editor.state.panY, zoom: editor.state.zoom }
-          const result = replace(loaded.graph,
-            command.preserveView && loaded.graph.getNode(pageId)?.type === "CANVAS" ? pageId : loaded.pageId,
-            loaded.revision)
-          if (!command.preserveView) return result
-          Object.assign(editor.state, viewport)
-          editor.select(selectedIds.filter((id) => loaded.graph.getNode(id)), false)
-          editor.requestRender()
-          return state()
         }
+        const selection = command.preserveView
+          ? { pageId: editor.state.currentPageId, selectedNodeIds: [...editor.state.selectedIds] }
+          : command.restoreSelection
+        const pageRetained = selection && loaded.graph.getNode(selection.pageId)?.type === "CANVAS"
+        const view = command.preserveView || selection
+          ? {
+              selectedNodeIds: pageRetained ? selection.selectedNodeIds : [],
+              viewport: command.preserveView && pageRetained
+                ? { panX: editor.state.panX, panY: editor.state.panY, zoom: editor.state.zoom }
+                : undefined
+            }
+          : undefined
+        openFontDocument(command.documentId ?? loaded.graph.rootId)
+        if (!command.message && "diagnostics" in loaded && loaded.diagnostics.length)
+          ui.message = loaded.diagnostics[0].message
         return replace(
           loaded.graph,
-          loaded.pageId,
-          revision === 0 ? loaded.revision : Math.max(loaded.revision, revision + 1)
+          pageRetained ? selection.pageId : loaded.pageId,
+          command.durable || revision === 0 ? loaded.revision : Math.max(loaded.revision, revision + 1),
+          view
         )
       }
       case "set_viewport":
@@ -793,6 +1054,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         refresh()
         return state()
       case "export_fig":
+        await diagnoseFonts(editor.graph)
+        signal.throwIfAborted()
         return { bytes: await exportFigFile(editor.graph, { renderHeadlessThumbnail: true }) }
       case "import_fig": {
         if (
@@ -812,22 +1075,24 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           editor.releaseGraphResources(decoded)
           throw new Error("The .fig file contains no editable pages")
         }
-        const diagnostics = [
-          ...new Set(
-            [...decoded.getAllNodes()]
-              .filter((node) => node.type === "TEXT" && !fontManager.isLoaded(node.fontFamily))
-              .map((node) => `Font unavailable offline: ${node.fontFamily}`)
-          )
-        ]
+        const diagnostics = (await diagnoseFonts(decoded)).map(({ message }) => message)
+        signal.throwIfAborted()
+        openFontDocument(decoded.rootId)
         return { state: replace(decoded, page.id, revision + 1), diagnostics }
       }
       case "capture_png": {
+        await diagnoseFonts(editor.graph)
+        signal.throwIfAborted()
         const page = editor.graph.getNode(editor.state.currentPageId)
         if (!page) throw new Error("No current page")
-        const bytes = await headlessRenderNodes(editor.graph, page.id, page.childIds, {
-          format: "PNG",
-          scale: notify ? 0.5 : 1
-        })
+        const options = {
+          format: "PNG" as const,
+          scale: notify ? 0.5 : 1,
+          includePageBackground: getPageBackgrounds(page).some(paint => isCanvasGradientType(paint.type))
+        }
+        const bytes = options.includePageBackground && !page.childIds.length
+          ? await headlessRenderThumbnail(editor.graph, page.id, Math.round(1200 * options.scale), Math.round(800 * options.scale))
+          : await headlessRenderNodes(editor.graph, page.id, page.childIds, options)
         if (!bytes) throw new Error("CanvasKit did not render a PNG")
         return { bytes }
       }
@@ -846,13 +1111,27 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       editor.requestRepaint()
     },
     ui,
+    dismissFontNotice() {
+      fontNotice.dismiss()
+      ui.fontNotice = []
+    },
+    isLayerLocked,
+    selectLayer,
     mutate,
     history,
     execute,
     dispose() {
+      disposed = true
+      clearTimeout(fontTimer)
+      stopFontUpdates()
+      stopFontCreates()
+      stopFontDeletes()
+      stopFontLoads()
       stopHistory()
+      stopGradientInvalidation()
       stopViewport()
       stopSelection()
+      stopPage()
       cancelAnimationFrame(animation)
       editor.releaseGraphResources()
       editor.dispose()

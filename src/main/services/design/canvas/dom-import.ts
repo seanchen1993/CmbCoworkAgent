@@ -1,4 +1,5 @@
 import { app, dialog, type BrowserWindow } from "electron"
+import { defaultDesignTitle, defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 import { basename, join } from "node:path"
 import { mkdir, mkdtemp, readdir, lstat } from "node:fs/promises"
 import type {
@@ -39,12 +40,13 @@ interface Job {
   prepared?: Prepared
   source: "html" | "url"
   title: string
+  defaultTitle?: string
   designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
   conversion?: boolean
   abort: AbortController
   timer: ReturnType<typeof setTimeout>
   pending?: Promise<CanvasDomImportStage>
-  committing?: Promise<unknown>
+  committing?: { fingerprint: string; promise: Promise<unknown> }
   ready?: { compiled: CompiledDomScene; preview: Uint8Array }
   receipt?: { fingerprint: string; result: unknown }
 }
@@ -130,6 +132,7 @@ export class CanvasDomImporter {
             request.source.entryPath, workspace, job.directory, signal)
           job.prepared = prepared
           job.title = prepared.title
+          job.defaultTitle = defaultImportTitle(prepared.title, "HTML 页面")
           return this.captureLocal(id, job, request.source.entryPath, signal, progress)
         }
         if (request.source.type !== "local")
@@ -145,6 +148,7 @@ export class CanvasDomImporter {
         if (picked.canceled || !picked.filePaths[0]) return { status: "cancelled" }
         signal.throwIfAborted()
         job.title = basename(picked.filePaths[0])
+        job.defaultTitle = defaultImportTitle(job.title, "HTML 页面")
         progress("准备离线页面")
         const prepared = await prepareDesignPackageFiles(picked.filePaths[0], job.directory, signal)
         job.prepared = prepared
@@ -237,6 +241,7 @@ export class CanvasDomImporter {
     signal: AbortSignal, progress: Progress
   ) {
     job.title = session.meta.title
+    job.defaultTitle = defaultDesignTitle(job.title, "网页画板")
     const systemId = session.state.selectedDesignSystemId ?? session.meta.designSystemId
     if (systemId) job.designSystem = {
       id: systemId, name: session.meta.designSystemName ?? systemId,
@@ -372,22 +377,29 @@ export class CanvasDomImporter {
     if (job.conversion && request.mode !== "new") throw new Error("HTML 设计只能转换为新画布")
     if (typeof request.commandId !== "string" || !/^[\w-]{1,128}$/.test(request.commandId))
       throw new Error("无效的画布命令 ID")
+    const title = request.mode === "new" && request.title !== undefined
+      ? validateDesignTitle(request.title)
+      : job.defaultTitle ?? defaultDesignTitle(job.title, "网页画板")
     const fingerprint = JSON.stringify([
       request.commandId,
       request.mode,
-      request.mode === "insert" ? [request.sessionId, request.expectedWorkspacePath] : request.designSystemId ?? null
+      request.mode === "insert"
+        ? [request.sessionId, request.attachmentId, request.expectedWorkspacePath ?? null]
+        : [title, request.designSystemId ?? null, request.preferredModelId ?? null]
     ])
     if (job.receipt) {
-      if (job.receipt.fingerprint !== fingerprint) throw new Error("此导入任务已提交")
+      if (job.receipt.fingerprint !== fingerprint) throw new Error("此导入任务的设计稿名称或导入参数不同")
       return job.receipt.result as T
     }
-    if (!job.ready || job.pending || job.committing) throw new Error("画布导入任务未就绪")
-    const pending = work(
-      { ...job.ready, source: job.source, workspace: job.workspace, title: job.title,
-        designSystem: job.designSystem, conversion: job.conversion },
-      job.abort.signal
-    )
-    job.committing = pending
+    if (job.committing) {
+      if (job.committing.fingerprint !== fingerprint) throw new Error("此导入任务的设计稿名称或导入参数不同")
+      return job.committing.promise as Promise<T>
+    }
+    if (!job.ready || job.pending) throw new Error("画布导入任务未就绪")
+    const data = { ...job.ready, source: job.source, workspace: job.workspace, title,
+      designSystem: job.designSystem, conversion: job.conversion }
+    const pending = Promise.resolve().then(() => work(data, job.abort.signal))
+    job.committing = { fingerprint, promise: pending }
     try {
       const result = await pending
       if (result.status === "created" || result.status === "inserted") {
@@ -426,7 +438,7 @@ export class CanvasDomImporter {
     if (!job || job.owner !== owner) return
     job.abort.abort()
     this.forget(id, job)
-    const clean = Promise.allSettled([job.pending, job.committing]).then(() =>
+    const clean = Promise.allSettled([job.pending, job.committing?.promise]).then(() =>
       this.removeScratch(job)
     )
     this.cleanup.add(clean)

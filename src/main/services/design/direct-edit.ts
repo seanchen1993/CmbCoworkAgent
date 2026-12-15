@@ -162,8 +162,12 @@ const matches = (el: Tree.Element, selector: string) => {
 function validateStyle(values: Record<string, string>): string {
   return Object.entries(values)
     .map(([key, value]) => {
-      if (/[<>{};]/.test(value) || /expression\s*\(|javascript\s*:|@import/i.test(value))
+      if (/[<>{};\\]/.test(value) || /(?:expression|url)\s*\(|javascript\s*:|@import|\/\*/i.test(value))
         throw new Error("样式值无效")
+      const vendorTextClip =
+        (key === "-webkit-background-clip" && /^(?:text|border-box|padding-box|content-box)$/.test(value.trim())) ||
+        (key === "-webkit-text-fill-color" && /^(?:transparent|currentcolor)$/i.test(value.trim()))
+      if (key.startsWith("-webkit-") && !vendorTextClip) throw new Error("不支持的 WebKit 样式声明")
       const ast = css.parse(`${key}:${value}`, { context: "declarationList" })
       if (ast.type !== "DeclarationList" || ast.children.size !== 1) throw new Error("样式声明无效")
       const declaration = ast.children.first
@@ -171,7 +175,8 @@ function validateStyle(values: Record<string, string>): string {
         !declaration ||
         declaration.type !== "Declaration" ||
         declaration.property !== key ||
-        (css.lexer.matchProperty(key, declaration.value).error && !/var\(/.test(value))
+        (!vendorTextClip && !(key === "background-clip" && value.trim() === "text") &&
+          css.lexer.matchProperty(key, declaration.value).error && !((key === "translate" || css.lexer.getProperty(key)) && /var\(/.test(value)))
       )
         throw new Error(`样式属性无效：${key}`)
       return `${key}:${value}`

@@ -197,7 +197,14 @@ export interface DesignSessionSeed {
   state: TabState
   workspacePath: string | null
 }
+export interface DesignSessionRenameRequest {
+  id: string
+  title: string
+  expectedTitle?: string
+}
+
 export interface DesignSessionApi {
+  rename?: (request: DesignSessionRenameRequest) => Promise<DesignSessionSnapshot>
   setOutputMode?: (id: string, mode: DesignOutputMode) => Promise<DesignSessionSnapshot>
   saveBriefAnswer?: (answer: DesignBriefAnswer) => Promise<DesignSessionSnapshot>
   confirmBrief?: (confirmation: DesignBriefConfirmation) => Promise<DesignSessionSnapshot>

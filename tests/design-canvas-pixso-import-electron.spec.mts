@@ -191,8 +191,8 @@ try {
     mode: "new",
     requestId: "pixso"
   })
-  assert.equal(stage.rootCount, 2)
-  assert.ok(stage.diagnostics.some((item) => item.code === "pixso-image-placeholder"))
+  assert.equal(stage.pages.length, 1)
+  assert.deepEqual(Object.keys(stage).sort(), ["defaultTitle", "fileName", "jobId", "pages"])
   const command = { mode: "new", jobId: stage.jobId, commandId: "create" }
   const created = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
     "commitPixsoImport",
@@ -309,11 +309,7 @@ try {
     mode: "new",
     requestId: "with-images"
   })
-  assert.equal(imageStage.rootCount, 1)
-  assert.equal(
-    imageStage.diagnostics.some((item) => item.code === "pixso-image-placeholder"),
-    false
-  )
+  assert.equal(imageStage.pages.length, 1)
   const imageCanvas = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
     "commitPixsoImport",
     {

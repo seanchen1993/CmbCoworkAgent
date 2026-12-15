@@ -60,6 +60,19 @@ describe("design view reconnect", () => {
     expect(h.client.list()[0].kind).toBe("canvas")
   })
 
+  it("updates the live snapshot and gallery on rename and forwards the expected title", async () => {
+    const h = fixture()
+    h.api.rename = vi.fn(async () => snapshot(2, "新稿名"))
+    await h.client.initialize([])
+    h.client.ingest(snapshot(1, "旧稿名"))
+    await h.client.rename("ds_a", "新稿名", "旧稿名")
+    expect(h.api.rename).toHaveBeenCalledWith({ id: "ds_a", title: "新稿名", expectedTitle: "旧稿名" })
+    expect(h.client.get("ds_a")?.meta.title).toBe("新稿名")
+    expect(h.client.list()[0].title).toBe("新稿名")
+    h.emit(snapshot(1, "旧稿名"))
+    expect(h.client.get("ds_a")?.meta.title).toBe("新稿名")
+  })
+
   it("coalesces typing including clearing a draft, and flushes before closing a session", async () => {
     vi.useFakeTimers()
     try {

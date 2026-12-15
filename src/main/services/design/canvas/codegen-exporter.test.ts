@@ -1,3 +1,4 @@
+import { parseCanvasPaint } from "../../../../shared/design-canvas-paint"
 import { exportCodegenBaseline } from "../../../../../apps/design-canvas/src/codegen/export-baseline"
 import type { Framework, Styling } from "../../../../shared/design-codegen"
 import { expect, it } from "vitest"
@@ -158,4 +159,32 @@ it.each<[Framework, Styling]>([
       type: "text"
     })
   }
+})
+
+
+it("emits native text and border gradients without flattening the exported DOM", async () => {
+  const graph = new SceneGraph()
+  const page = graph.getPages()[0]
+  const gradient = parseCanvasPaint({
+    type: "GRADIENT_LINEAR", gradientTransform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 },
+    gradientStops: [
+      { position: 0, color: { r: 1, g: 0, b: 0, a: 0.5 } },
+      { position: 1, color: { r: 0, g: 0, b: 1, a: 1 } }
+    ]
+  })
+  const box = graph.createNode("FRAME", page.id, {
+    name: "Gradient frame", width: 240, height: 100, fills: [gradient],
+    strokes: [{ ...gradient, weight: 2, align: "INSIDE" }]
+  })
+  graph.createNode("TEXT", box.id, { text: "可编辑标签", fills: [gradient], width: 140, height: 30 })
+  const nodeIds = [box.id]
+  const result = await exportCodegenBaseline({
+    jobId: "job_gradient", framework: "html", styling: "css", sceneJson: "", images: {},
+    source: { sessionId: "ds_gradient", revision: 0, pageId: page.id, nodeIds, snapshotSha256: "fixture" }
+  }, projectCodegenGraph(graph, nodeIds), new ExportAssets())
+  const output = result.files.flatMap(file => file.content.type === "text" ? [file.content.text] : []).join("\n")
+  expect(output).toContain("可编辑标签")
+  expect(output).toMatch(/background-clip:\s*text/)
+  expect(output).toMatch(/border-image:\s*linear-gradient/)
+  expect(result.diagnostics.find(item => item.code === "GRADIENT_PAINT_RASTERIZED")).toBeUndefined()
 })

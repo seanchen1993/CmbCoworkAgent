@@ -1,4 +1,4 @@
-import type { CanvasAttachment, CanvasDiagnostic, CanvasDomImportCommit } from "./design-canvas"
+import type { CanvasAttachment, CanvasImportPageSummary } from "./design-canvas"
 
 const MiB = 1024 * 1024
 export const PIXSO_LIMITS = {
@@ -21,20 +21,26 @@ export function normalizePixsoImageHash(hash: string): string {
   return hash.normalize("NFC").toLowerCase()
 }
 
+export const PIXSO_IMPORT_PLUGIN_ID = "cmb.design-canvas.pixso"
+
+export function pixsoFallbackData(type: string, reason: string) {
+  return [
+    { pluginId: PIXSO_IMPORT_PLUGIN_ID, key: "originalType", value: type.slice(0, 64) },
+    { pluginId: PIXSO_IMPORT_PLUGIN_ID, key: "fallbackReason", value: reason.slice(0, 64) }
+  ]
+}
+
 export type CanvasPixsoImportRequest = { requestId: string } & (
   | { mode: "new"; workspacePath?: string }
   | ({ mode: "insert" } & CanvasAttachment)
 )
 
-export type CanvasPixsoImportCommit = CanvasDomImportCommit
+export type CanvasPixsoImportCommit = { jobId: string; commandId: string } & (
+  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string; title?: string }
+  | ({ mode: "insert"; baseRevision: number; sourcePageId?: string } & CanvasAttachment)
+)
 
-export interface CanvasPixsoImportStage {
-  jobId: string
-  fileName: string
-  rootCount: number
-  diagnostics: CanvasDiagnostic[]
-  preview?: Uint8Array
-}
+export type CanvasPixsoImportStage = CanvasImportPageSummary
 
 export interface PixsoDecoderInput {
   kind: "pixso"

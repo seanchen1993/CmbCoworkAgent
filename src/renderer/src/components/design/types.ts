@@ -207,6 +207,14 @@ export interface DraftDrawNote {
 }
 
 export interface ElementStyles {
+  backgroundColor?: string
+  backgroundImage?: string
+  backgroundClip?: string
+  borderColor?: string
+  borderImage?: string
+  borderImageSource?: string
+  webkitBackgroundClip?: string
+  webkitTextFillColor?: string
   fontFamily: string
   fontSize: number
   fontWeight: string
@@ -437,6 +445,7 @@ export interface SessionMeta {
   lastActivitySeq?: number
   id: string
   title: string
+  titleOverride?: string
   createdAt: number
   updatedAt: number
   /** List order changes only when the user creates or submits a design task. */

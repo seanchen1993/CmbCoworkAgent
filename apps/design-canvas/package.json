@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "postinstall": "node src/engine-extensions/install.mjs",
+    "prebuild": "node src/engine-extensions/install.mjs",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json"
   },

@@ -287,6 +287,13 @@ export class DesignSessionClient {
     }
     return this.enqueue(id, () => this.sendPatch(id, patch, meta))
   }
+  rename(id: string, title: string, expectedTitle?: string): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.rename) throw new Error("当前应用不支持设计稿改名")
+      return this.apply(await this.api.rename({ id, title, expectedTitle }))
+    })
+  }
+
   tweak(id: string, command: DesignTweakCommand): Promise<DesignSessionSnapshot> {
     return this.enqueue(id, async () => {
       if (!this.api.tweak) throw new Error("当前应用不支持新版微调，请更新应用")

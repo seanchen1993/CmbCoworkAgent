@@ -1,10 +1,8 @@
-import { defineComponent, h, type PropType } from "vue"
+import { defineComponent, h, onMounted, onScopeDispose, ref, type PropType } from "vue"
 import type { Tool } from "@open-pencil/core"
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
 
 const tools: Array<{ id: Tool; label: string }> = [
-  { id: "SELECT", label: "选择" },
-  { id: "HAND", label: "抓手" },
   { id: "FRAME", label: "画板" },
   { id: "RECTANGLE", label: "矩形" },
   { id: "ELLIPSE", label: "椭圆" },
@@ -12,14 +10,17 @@ const tools: Array<{ id: Tool; label: string }> = [
   { id: "TEXT", label: "文字" }
 ]
 
-export const CanvasToolbar = defineComponent({
-  props: {
-    adapter: {
-      type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>,
-      required: true
-    }
+const toolProps = {
+  adapter: {
+    type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>,
+    required: true
   },
-  setup({ adapter }) {
+  chooseTool: { type: Function as PropType<(id: Tool) => void>, required: true }
+} as const
+
+export const CanvasToolbar = defineComponent({
+  props: toolProps,
+  setup({ adapter, chooseTool }) {
     const { editor, ui } = adapter
     return () =>
       h("div", { class: "editor-toolbar", role: "toolbar", "aria-label": "画布工具" }, [
@@ -34,7 +35,7 @@ export const CanvasToolbar = defineComponent({
                 "data-tool": id,
                 "aria-pressed": editor.state.activeTool === id,
                 disabled: ui.saving || ui.readOnly,
-                onClick: () => editor.setTool(id)
+                onClick: () => chooseTool(id)
               },
               label
             )
@@ -90,7 +91,74 @@ export const CanvasToolbar = defineComponent({
         ui.saving ? h("span", { role: "status" }, "保存中…") : null,
         ui.message
           ? h("span", { class: "editor-message", role: "status", title: ui.message }, ui.message)
+          : null,
+        ui.fontNotice.length
+          ? h("div", { class: "editor-font-notice" }, [
+              h("span", {
+                role: "status",
+                title: ui.fontNotice.join("、")
+              }, "缺少字体，已使用替代字体：" + ui.fontNotice.join("、")),
+              h("button", {
+                type: "button",
+                "aria-label": "关闭字体提示",
+                onClick: () => adapter.dismissFontNotice()
+              }, "×")
+            ])
           : null
       ])
+  }
+})
+
+const navigationTools = [
+  { id: "SELECT", label: "移动", key: "V", path: "M5 3l13 10-6.2.9 2.8 5.4-2.8 1.4-2.7-5.5L5 19z" },
+  { id: "HAND", label: "抓手", key: "H", path: "M7.1 12.7V6.3a1.3 1.3 0 0 1 2.6 0v4-6a1.3 1.3 0 0 1 2.6 0v6-5a1.3 1.3 0 0 1 2.6 0v5.4-2.8a1.3 1.3 0 0 1 2.6 0v6.6a5.5 5.5 0 0 1-5.5 5.5h-.7a5.5 5.5 0 0 1-4.5-2.3l-2.9-4a1.5 1.5 0 0 1 2.3-1.9l.9.9z" }
+] as const
+
+export const CanvasToolDock = defineComponent({
+  props: toolProps,
+  setup({ adapter, chooseTool }) {
+    const { editor } = adapter
+    const dock = ref<HTMLElement | null>(null)
+    let observer: ResizeObserver | undefined
+    let originalBottom: number | undefined
+    onMounted(() => {
+      const element = dock.value
+      const stage = element?.parentElement
+      if (!element || !stage) return
+      originalBottom = editor.getViewportChrome().bottom
+      const report = () => {
+        const bottom = Math.ceil(stage.getBoundingClientRect().bottom - element.getBoundingClientRect().top)
+        if (bottom > 0) editor.setViewportChrome({ ...editor.getViewportChrome(), bottom })
+      }
+      report()
+      observer = new ResizeObserver(report)
+      observer.observe(element)
+      observer.observe(stage)
+    })
+    onScopeDispose(() => {
+      observer?.disconnect()
+      if (originalBottom !== undefined)
+        editor.setViewportChrome({ ...editor.getViewportChrome(), bottom: originalBottom })
+    })
+    return () => h("div", { ref: dock, class: "canvas-tool-dock", role: "toolbar", "aria-label": "移动与抓手" },
+      navigationTools.map(({ id, label, key, path }) =>
+        h("button", {
+          key: id,
+          class: "canvas-dock-tool",
+          type: "button",
+          "data-tool": id,
+          "aria-label": label,
+          "aria-keyshortcuts": key,
+          "aria-pressed": editor.state.activeTool === id,
+          onClick: () => chooseTool(id)
+        }, [
+          h("svg", {
+            "aria-hidden": "true", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+            "stroke-width": 1.65, "stroke-linecap": "round", "stroke-linejoin": "round"
+          }, [h("path", { d: path })]),
+          h("span", { class: "canvas-dock-tooltip", "aria-hidden": "true" }, `${label} (${key})`)
+        ])
+      )
+    )
   }
 })

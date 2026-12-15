@@ -232,7 +232,10 @@ describe("Pixso job lifecycle", () => {
     pick.mockResolvedValue({ canceled: false, filePaths: [path] })
     decode.mockResolvedValue({
       scene: "fixture",
-      pages: [{ frames: [{ id: "a" }, { id: "b" }] }],
+      pages: [
+        { id: "a", name: "首页", frames: [{ id: "a:frame" }] },
+        { id: "b", name: "明细", frames: [{ id: "b:frame" }] }
+      ],
       diagnostics: []
     })
     const stage = await importer.stage(
@@ -243,8 +246,9 @@ describe("Pixso job lifecycle", () => {
       () => {},
       () => {}
     )
-    expect(stage?.rootCount).toBe(2)
-    const command = { ...target, jobId: "insert", commandId: "cmd", baseRevision: 0 }
+    expect(stage).toEqual({ jobId: "insert", fileName: "target.json", defaultTitle: "target",
+      pages: [{ id: "a", name: "首页" }, { id: "b", name: "明细" }] })
+    const command = { ...target, jobId: "insert", commandId: "cmd", baseRevision: 0, sourcePageId: "b" }
     const apply = vi.fn()
     apply
       .mockResolvedValueOnce({ status: "conflict", revision: 1 })
@@ -253,6 +257,7 @@ describe("Pixso job lifecycle", () => {
     expect(() => importer.commit(12, { ...command, attachmentId: "changed" }, apply)).toThrow(
       "目标已变更"
     )
+    expect(() => importer.commit(12, { ...command, sourcePageId: undefined }, apply)).toThrow("请选择有效的 Pixso 来源页面")
     await expect(importer.commit(12, command, apply)).resolves.toEqual({
       status: "conflict",
       revision: 1
@@ -267,8 +272,25 @@ describe("Pixso job lifecycle", () => {
       { status: "inserted", revision: 2 }
     ])
     expect(apply).toHaveBeenCalledTimes(2)
-    expect(() => importer.commit(12, { ...command, commandId: "duplicate" }, apply)).toThrow(
-      "命令已绑定"
-    )
+    expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ sourcePageId: "b" }), expect.any(AbortSignal))
+    expect(() => importer.commit(12, { ...command, sourcePageId: "a" }, apply)).toThrow("命令已绑定")
+  })
+
+  it("uses the archive name and shares the same normalized custom-title commit", async () => {
+    const archive = await zip({ "document.json": json })
+    pick.mockResolvedValue({ canceled: false, filePaths: [archive] })
+    decode.mockResolvedValue({ scene: "fixture", diagnostics: [], pages: [{ id: "p", name: "页面", frames: [] }] })
+    await expect(importer.stage(owner, "new", directory, { mode: "new" }, vi.fn(), vi.fn()))
+      .resolves.toMatchObject({ fileName: "画板.zip", defaultTitle: "画板" })
+    const command = { mode: "new" as const, jobId: "new", commandId: "create" }
+    const result = { status: "created", session: { id: "ds_new" } }
+    const apply = vi.fn().mockResolvedValue(result)
+    expect(() => importer.commit(12, { ...command, title: " " }, apply)).toThrow("设计稿名称")
+    await expect(Promise.all([
+      importer.commit(12, { ...command, title: " e\u0301 " }, apply),
+      importer.commit(12, { ...command, title: "é" }, apply)
+    ])).resolves.toEqual([result, result])
+    expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "é" }), expect.any(AbortSignal))
+    expect(() => importer.commit(12, command, apply)).toThrow("命令已绑定")
   })
 })

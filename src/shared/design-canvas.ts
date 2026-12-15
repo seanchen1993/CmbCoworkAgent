@@ -1,3 +1,10 @@
+import type { CanvasPaintInput, CanvasPaintUpdate, CanvasStrokeInput } from "./design-canvas-paint"
+export {
+  CANVAS_BLEND_MODES, CANVAS_GRADIENT_TYPES, CANVAS_MAX_GRADIENT_STOPS, CANVAS_PAINT_TARGETS,
+  canvasGradientStops, isCanvasGradientTransform, isCanvasGradientType, isCanvasPaintInput, parseCanvasPaint,
+  type CanvasGradientStop, type CanvasGradientTransform, type CanvasGradientType, type CanvasPaintInput,
+  type CanvasPaintUpdate, type CanvasRgba, type CanvasStrokeInput
+} from "./design-canvas-paint"
 import type { CanvasPixsoImportCommit, CanvasPixsoImportRequest, CanvasPixsoImportStage } from "./design-canvas-pixso-ipc"
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
 import type { CanvasEditorThemeUpdate, CanvasThemeSnapshot, CanvasThemeUpdate } from "./design-canvas-theme"
@@ -16,6 +23,28 @@ export interface CanvasDocumentRef {
   documentRef: string
 }
 
+export const CANVAS_LAYOUT_MODES = ["NONE", "HORIZONTAL", "VERTICAL", "WRAP", "VERTICAL_WRAP", "GRID"] as const
+export const CANVAS_GRID_TRACK_SIZINGS = ["FIXED", "FR", "AUTO"] as const
+export const CANVAS_MAX_GRID_TRACKS = 128
+const canvasLayoutContainers = new Set(["FRAME", "GROUP", "SECTION", "COMPONENT", "COMPONENT_SET", "INSTANCE"])
+
+export function isCanvasLayoutContainer(type: string): boolean {
+  return canvasLayoutContainers.has(type)
+}
+
+export interface CanvasGridTrack {
+  sizing: typeof CANVAS_GRID_TRACK_SIZINGS[number]
+  value: number
+}
+
+export function isCanvasGridTrack(value: unknown): value is CanvasGridTrack {
+  if (!value || typeof value !== "object") return false
+  const track = value as Partial<CanvasGridTrack>
+  return CANVAS_GRID_TRACK_SIZINGS.some((sizing) => sizing === track.sizing) &&
+    typeof track.value === "number" && Number.isFinite(track.value) &&
+    track.value >= 0 && track.value <= 16_384 && (track.sizing !== "FR" || track.value > 0)
+}
+
 export interface CanvasProperties {
   name?: string
   x?: number
@@ -23,8 +52,12 @@ export interface CanvasProperties {
   width?: number
   height?: number
   cornerRadius?: number
-  layoutMode?: "NONE" | "HORIZONTAL" | "VERTICAL" | "WRAP"
+  layoutMode?: typeof CANVAS_LAYOUT_MODES[number]
   itemSpacing?: number
+  gridTemplateRows?: CanvasGridTrack[]
+  gridTemplateColumns?: CanvasGridTrack[]
+  gridRowGap?: number
+  gridColumnGap?: number
   text?: string
   fontSize?: number
   fontFamily?: string
@@ -41,8 +74,8 @@ export interface CanvasProperties {
   stroke?: string
   strokeWeight?: number
   shadow?: CanvasShadow
-  fills?: Array<{ color: string; opacity?: number }>
-  strokes?: Array<{ color: string; opacity?: number; weight: number }>
+  fills?: CanvasPaintInput[]
+  strokes?: CanvasStrokeInput[]
   effects?: CanvasShadow[]
 }
 
@@ -63,6 +96,7 @@ interface CanvasCreate {
 }
 
 export type CanvasOperation =
+  | CanvasPaintUpdate
   | (CanvasCreate & { type: "create_frame" })
   | (CanvasCreate & { type: "create_shape"; shape: "RECTANGLE" | "ELLIPSE" | "LINE" })
   | (CanvasCreate & { type: "create_text"; properties: CanvasProperties & { text: string } })
@@ -150,6 +184,11 @@ export interface CanvasState {
   canRedo: boolean
 }
 
+export interface CanvasLayerSelection {
+  pageId: string
+  selectedNodeIds: string[]
+}
+
 export type CanvasCommand =
   | {
       type:
@@ -171,10 +210,12 @@ export type CanvasCommand =
       type: "load_scene_json"
       json: string
       durable?: boolean
+      documentId?: string
       canUndo?: boolean
       canRedo?: boolean
       message?: string
       preserveView?: boolean
+      restoreSelection?: CanvasLayerSelection
     }
   | { type: "set_read_only"; value: boolean }
   | { type: "set_target"; pageId: string; selectedNodeIds: string[] }
@@ -269,12 +310,20 @@ export interface CanvasDiagnostic {
   nodeId?: string
 }
 
-export interface CanvasImportStageSummary {
+export interface CanvasImportPageSummary {
   jobId: string
   fileName: string
-  pages: Array<{ id: string; name: string; frames: Array<{ id: string; name: string }> }>
-  diagnostics: CanvasDiagnostic[]
-  preview?: Uint8Array
+  defaultTitle: string
+  pages: Array<{ id: string; name: string }>
+}
+
+export type CanvasImportStageSummary = CanvasImportPageSummary
+
+export interface CanvasFigImportCommit {
+  jobId: string
+  commandId: string
+  title?: string
+  preferredModelId?: string
 }
 
 export type CanvasAvailabilityStatus =
@@ -304,11 +353,26 @@ export type CanvasEditorChange =
   | { type: "commit"; json: string; commandId: string; baseRevision: number }
   | { type: "history"; action: "undo" | "redo"; commandId: string; baseRevision: number }
   | { type: "viewport"; viewport: CanvasViewportState }
-  | { type: "image-selection"; canReplace: boolean }
+  | { type: "image-selection"; canReplace: boolean; selection: CanvasLayerSelection }
 
 export type CanvasFontResult =
-  | { fonts: Array<{ family: string; styles: string[] }> }
-  | { bytes: Uint8Array | null }
+  | {
+      status: "catalog"
+      platform: string
+      complete: boolean
+      fonts: Array<{ family: string; faces: Array<{ style: string; weight: number; italic: boolean }> }>
+    }
+  | {
+      status: "face"
+      bytes: Uint8Array
+      family: string
+      style: string
+      weight: number
+      italic: boolean
+      match: "exact" | "closest"
+    }
+  | { status: "missing" | "oversized" | "invalid" }
+  | { status: "retryable"; reason: "scanning" | "busy" | "timeout" | "changed" }
 
 export type CanvasSessionStatus = {
   sessionId: string
@@ -347,7 +411,7 @@ export type CanvasDomImportStage =
   | { status: "needs_user_action"; error: string }
   | { status: "cancelled" }
 export type CanvasDomImportCommit = { jobId: string; commandId: string } & (
-  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string }
+  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string; title?: string }
   | ({ mode: "insert"; baseRevision: number; expectedWorkspacePath?: string } & CanvasAttachment)
 )
 export type CanvasDomInsertResult = { status: "inserted" | "conflict" | "busy"; revision: number }
@@ -408,12 +472,7 @@ export interface DesignCanvasApi<Session> {
     workspacePath?: string
     requestId: string
   }): Promise<CanvasImportStageSummary | null>
-  commitImport(request: {
-    jobId: string
-    selectedIds: string[]
-    commandId: string
-    preferredModelId?: string
-  }): Promise<Session>
+  commitImport(request: CanvasFigImportCommit): Promise<Session>
   stagePixsoImport(request: CanvasPixsoImportRequest): Promise<CanvasPixsoImportStage | null>
   commitPixsoImport(request: CanvasPixsoImportCommit): Promise<CanvasDomCommitResult<Session>>
   cancelJob(request: { jobId: string }): Promise<void>
@@ -432,7 +491,7 @@ export { CANVAS_DECODER_CHANNELS } from "./design-canvas-decoder-ipc"
 
 export interface CanvasDecodeResult {
   scene: string
-  pages: CanvasImportStageSummary["pages"]
+  pages: Array<{ id: string; name: string; frames: Array<{ id: string; name: string }> }>
   diagnostics: CanvasDiagnostic[]
   preview?: Uint8Array
 }

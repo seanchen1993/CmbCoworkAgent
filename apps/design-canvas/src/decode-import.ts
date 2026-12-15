@@ -1,13 +1,16 @@
 import "@open-pencil/core/runtime-assets/install"
-import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
+import { headlessRenderNodes, headlessRenderThumbnail } from "@open-pencil/core/io/formats/raster"
 import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
+import { getPageBackgrounds } from "@open-pencil/core/figma-api"
+import { isCanvasGradientType } from "../../../src/shared/design-canvas-paint"
 import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
 import type { CanvasDecoderRequest } from "../../../src/shared/design-canvas-decoder-ipc"
 import { PIXSO_LIMITS, type PixsoDecoderInput } from "../../../src/shared/design-canvas-pixso-ipc"
 import { decodeFig } from "./decode-fig"
-import { prepareOfflineFonts, diagnoseFonts } from "./offline-fonts"
+import { diagnoseFonts } from "./offline-fonts"
 import { restorePixsoScene } from "./pixso-scene-engine"
 import { exportSceneJson } from "./scene-json"
+import { anchorPageGradient } from "./engine-extensions/page-gradient"
 
 declare global {
   interface Window {
@@ -22,15 +25,20 @@ declare global {
 
 async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult> {
   const { graph, page, diagnostics } = restorePixsoScene(input.json, input.title, input.images)
+  for (const canvas of graph.getPages()) {
+    if (getPageBackgrounds(canvas).some(paint => isCanvasGradientType(paint.type))) anchorPageGradient(graph, canvas)
+  }
   const scene = exportSceneJson(graph, page.id, 0, {
     maxBytes: PIXSO_LIMITS.scene,
     errorMessage: "Pixso 画布超过 32 MiB"
   })
-  const roots = graph.getChildren(page.id)
+  const pages = graph.getPages()
+  const hasGradient = (canvas: typeof page) => getPageBackgrounds(canvas).some(paint => isCanvasGradientType(paint.type))
+  const previewPage = pages.find(({ childIds }) => childIds.length) ?? pages.find(hasGradient)
   let preview: Uint8Array | undefined
   try {
-    await prepareOfflineFonts()
     diagnostics.push(...(await diagnoseFonts(graph)))
+    const roots = previewPage ? graph.getChildren(previewPage.id) : []
     let minX = Infinity,
       minY = Infinity,
       maxX = -Infinity,
@@ -43,8 +51,14 @@ async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult
       maxY = Math.max(maxY, box.y + box.height)
     }
     const scale = Math.min(1, 1000 / Math.max(maxX - minX, maxY - minY, 1))
-    const png = await headlessRenderNodes(graph, page.id, page.childIds, { format: "PNG", scale })
-    if (png && png.byteLength <= 8 * 1024 * 1024) preview = png
+    if (previewPage) {
+      const options = { format: "PNG" as const, scale,
+        includePageBackground: hasGradient(previewPage) }
+      const png = previewPage.childIds.length
+        ? await headlessRenderNodes(graph, previewPage.id, previewPage.childIds, options)
+        : await headlessRenderThumbnail(graph, previewPage.id, 1000, 700)
+      if (png && png.byteLength <= 8 * 1024 * 1024) preview = png
+    }
   } catch {
     diagnostics.push({
       code: "pixso-preview",
@@ -56,7 +70,9 @@ async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult
     scene,
     preview,
     diagnostics: diagnostics.slice(0, PIXSO_LIMITS.diagnostics),
-    pages: [{ id: page.id, name: page.name, frames: roots.map(({ id, name }) => ({ id, name })) }]
+    pages: pages.map(({ id, name }) => ({
+      id, name, frames: graph.getChildren(id).map(({ id: rootId, name: rootName }) => ({ id: rootId, name: rootName }))
+    }))
   }
 }
 

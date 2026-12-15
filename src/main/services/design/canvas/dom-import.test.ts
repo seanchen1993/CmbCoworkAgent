@@ -106,6 +106,25 @@ describe("staged DOM import lifecycle", () => {
     expect(work).toHaveBeenCalledTimes(2)
   })
 
+  it("uses the package name for a default title and normalizes custom-title retries", async () => {
+    const work = vi.fn().mockResolvedValue({ status: "created" })
+    await stage(importer, "default")
+    const request = { mode: "new" as const, jobId: "default", commandId: "create" }
+    await importer.commit(1, request, work)
+    expect(work).toHaveBeenLastCalledWith(expect.objectContaining({ title: "index" }), expect.any(AbortSignal))
+
+    await stage(importer, "custom")
+    const custom = { ...request, jobId: "custom" }
+    await expect(importer.commit(1, { ...custom, title: "\u0001 " }, work)).rejects.toThrow("设计稿名称")
+    await Promise.all([
+      importer.commit(1, { ...custom, title: " e\u0301 " }, work),
+      importer.commit(1, { ...custom, title: "é" }, work)
+    ])
+    await expect(importer.commit(1, { ...custom, title: "其他名称" }, work)).rejects.toThrow("参数不同")
+    expect(work).toHaveBeenCalledTimes(2)
+    expect(work).toHaveBeenLastCalledWith(expect.objectContaining({ title: "é" }), expect.any(AbortSignal))
+  })
+
   it("cancels an active picker on owner destruction and cleans up the job", async () => {
     const picking = Promise.withResolvers<void>()
     runtime.choose.mockImplementationOnce(() => {

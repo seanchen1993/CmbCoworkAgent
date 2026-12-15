@@ -38,6 +38,7 @@ export const ThemedCanvasSurface = defineComponent({
         ref: canvasRef,
         class: "design-canvas",
         "aria-label": "设计画布",
+        "aria-description": editor.state.gradientEdit ? "渐变手柄已开启" : undefined,
         style: { cursor: toolCursor(editor.state.activeTool, cursorOverride.value) }
       })
   }

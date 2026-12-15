@@ -169,6 +169,25 @@ describe("background design conversations", () => {
     await Promise.resolve()
     h.finishes.get("generate")?.()
   })
+  it("persists a rename across later edits and in-flight generation without changing artifact history", async () => {
+    const h = harness()
+    h.create()
+    const emit = await h.start()
+    const before = h.manager.get("ds_a")
+    const renamed = h.manager.rename({ id: before.id, title: "  我的设计稿  ", expectedTitle: before.meta.title })
+    expect(renamed.meta).toMatchObject({ title: "我的设计稿", titleOverride: "我的设计稿" })
+    expect(renamed.state.artifactRevision).toBe(before.state.artifactRevision)
+    expect(h.changes.at(-1)?.meta.title).toBe("我的设计稿")
+    expect(() => h.manager.rename({ id: before.id, title: "过期窗口", expectedTitle: before.meta.title }))
+      .toThrow("已变更")
+    expect(() => h.manager.rename({ id: before.id, title: " " })).toThrow("设计稿名称")
+    emit({ type: "error", error: "结束测试中的生成" })
+    h.finishes.get("request-a")?.()
+    h.manager.patch(before.id, { messages: [{ role: "user", content: "后来发送的消息" }] })
+    const reopened = new DesignRunManager(h.store, h.deps)
+    expect(reopened.get(before.id).meta).toMatchObject({ title: "我的设计稿", titleOverride: "我的设计稿" })
+  })
+
   it("projects imported metadata only after the package is committed and retries a failed write", () => {
     const project = vi.fn()
     const h = harness({ project })
@@ -180,7 +199,9 @@ describe("background design conversations", () => {
       sourceInfo: { kind: "import_html" as const, label: "Hello" }, userMessage: "import", assistantMessage: "done"
     }
     project.mockImplementationOnce(() => { throw new Error("disk busy") })
-    h.manager.commitImportedDesign("ds_a", imported)
+    const created = h.manager.commitImportedDesign("ds_a", { ...imported, titleOverride: "项目压缩包" })
+    expect(created.meta).toMatchObject({ title: "项目压缩包", titleOverride: "项目压缩包", sourceLabel: "Hello" })
+    expect(h.manager.patch("ds_a", { messages: [{ role: "user", content: "继续编辑" }] }).meta.title).toBe("项目压缩包")
     expect(h.store.pendingProjections()).toEqual([{ id: "ds_a", revision: 1 }])
     h.manager.syncArtifacts()
     expect(project.mock.lastCall?.[0].state.artifactMetadata).toEqual(imported.artifactMetadata)

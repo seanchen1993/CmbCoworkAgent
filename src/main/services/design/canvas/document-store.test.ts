@@ -39,6 +39,30 @@ describe("canvas file store", () => {
     await expect(files.read(workspace, "ds_store", 0, sha256)).rejects.toThrow("校验失败")
   })
 
+  it("persists gradient stops, matrix and page bounds without changing revision hashes", async () => {
+    const paints = [{
+      type: "GRADIENT_LINEAR", opacity: 0.8, visible: true,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+      gradientTransform: { m00: 1.5, m01: 0.3, m02: -0.2, m10: 0, m11: 1, m12: 0 },
+      gradientStops: [
+        { position: 0.5, color: { r: 1, g: 0, b: 0, a: 0.45 } },
+        { position: 0.5, color: { r: 0, g: 0, b: 1, a: 1 } }
+      ]
+    }]
+    const scene = {
+      ...EMPTY_CANVAS_SCENE,
+      graph: { ...EMPTY_CANVAS_SCENE.graph, nodes: { $canvasType: "map", entries: [
+        ["page", { type: "CANVAS", fills: paints, pluginData: [
+          { pluginId: "cmb-design-canvas", key: "page-gradient-rect", value: '{"x":10,"y":20,"width":200,"height":100}' }
+        ] }]
+      ] } }
+    }
+    const { sha256 } = await files.publish(workspace, "ds_grad", 1, scene)
+    const revision = await files.read(workspace, "ds_grad", 1, sha256)
+    expect(revision.scene.graph.nodes).toEqual(scene.graph.nodes)
+    expect(revision.scene.revision).toBe(1)
+  })
+
   it("rejects unsafe session IDs and refuses to follow a workspace sidecar symlink", async () => {
     await expect(files.root(workspace, "ds_../escape", true)).rejects.toThrow("ID 无效")
     const elsewhere = await mkdtemp(join(tmpdir(), "cmb-canvas-link-"))

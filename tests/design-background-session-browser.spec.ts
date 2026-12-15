@@ -305,6 +305,7 @@ try {
     if (method === "markRead") return manager.markRead(id, Number(args[1]))
     if (method === "delete") return manager.remove(id)
     if (method === "create") return manager.create(args[0] as never)
+    if (method === "rename") return manager.rename(args[0] as Parameters<typeof manager.rename>[0])
     if (method === "createImportedCanvas" || method === "createPixsoCanvas") {
       const request = args[0] as Extract<CanvasDomImportCommit, { mode: "new" }>
       const input = args[1] as CanvasDomSource
@@ -316,13 +317,13 @@ try {
       const canvas = { source, revision: 0 }
       return manager.create({
         id, workspacePath: original?.workspacePath ?? String(args[2]),
-        meta: { id, kind: "canvas", title: original?.meta.title ?? "网页导入画布回归", createdAt: Date.now(), updatedAt: Date.now(),
+        meta: { id, kind: "canvas", title: request.title ?? original?.meta.title ?? "网页导入画布回归", titleOverride: request.title, createdAt: Date.now(), updatedAt: Date.now(),
           canvas, designSystemId: designSystemId ?? undefined },
         state: { ...createDesignState(), canvas, selectedDesignSystemId: designSystemId }
       }, false, { source, revision: 0, baseRevision: null, sha256: "fixture", cursor: 0, tip: 0, previewRevision: null })
     }
     if (method === "commitLocalHtml") {
-      const input = args[0] as { stageId: string; entryPath: string; workspacePath: string; designSystemId?: string }
+      const input = args[0] as { stageId: string; entryPath: string; workspacePath: string; designSystemId?: string; title?: string }
       const id = `ds_${input.stageId}`
       const html = input.entryPath === "index.html"
         ? "<style>h1{color:rgb(12,34,56)}</style><h1>HTML 导入页面</h1>"
@@ -337,7 +338,7 @@ try {
         </script>`
       const snapshot = manager.create({
         id, workspacePath: input.workspacePath,
-        meta: { id, title: input.entryPath, kind: "import_html", createdAt: 1, updatedAt: 1 },
+        meta: { id, title: input.title ?? input.entryPath, titleOverride: input.title, kind: "import_html", createdAt: 1, updatedAt: 1 },
         state: { ...createDesignState(), html, generationState: "done", tweaksOn: true,
           selectedDesignSystemId: input.designSystemId ?? null }
       })
@@ -414,6 +415,7 @@ try {
         "open",
         "close",
         "patch",
+        "rename",
         "patchUi",
         "start",
         "setOutputMode",
@@ -446,7 +448,7 @@ try {
         stageImportPackage: async ({ requestId }: { requestId: string }) => {
           canvasImport.picks++
           return { success: true, stageId: requestId, label: "fixture.zip", pages: ["index.html", "detail.html"],
-            defaultEntryPath: "index.html", fileCount: 2 }
+            defaultEntryPath: "index.html", defaultTitle: "fixture" }
         },
         cancelImportPackage: async () => ({ canceled: true }),
         commitImportPackage: (input: unknown) => rpc("commitLocalHtml", input),
@@ -459,8 +461,8 @@ try {
           onJobProgress: () => () => {},
           cancelJob: async () => {},
           stagePixsoImport: async ({ requestId }: { requestId: string }) => ({
-            jobId: requestId, fileName: "测试 Pixso.zip", rootCount: 2,
-            diagnostics: [{ code: "pixso-image-placeholder", severity: "warning", message: "外部图片资源未嵌入" }]
+            jobId: requestId, fileName: "测试 Pixso.zip", defaultTitle: "测试 Pixso",
+            pages: [{ id: "home", name: "首页" }, { id: "detail", name: "明细" }]
           }),
           commitPixsoImport: async (request: CanvasDomImportCommit) => request.mode === "new"
             ? { status: "created", session: await rpc("createPixsoCanvas", request, { type: "local" }, captureWorkspace) }
@@ -2574,12 +2576,19 @@ try {
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await page.getByRole("button", { name: /导入 HTML/ }).click()
   const htmlImport = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
+  assert.equal(await htmlImport.getByRole("textbox", { name: "设计稿名称" }).inputValue(), "fixture")
   await htmlImport.getByRole("button", { name: "确认导入", exact: true }).click()
   const htmlHeading = page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "HTML 导入页面" })
   await htmlHeading.waitFor()
   const originalHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   const originalHtml = manager.get(originalHtmlId)
   assert.equal(originalHtml.meta.kind, "import_html")
+  await page.getByRole("button", { name: "重命名设计稿：fixture" }).click()
+  const renameInput = page.getByRole("textbox", { name: "设计稿名称" })
+  await renameInput.fill("本地页面稿")
+  await renameInput.press("Enter")
+  await page.getByRole("button", { name: "重命名设计稿：本地页面稿" }).waitFor()
+  assert.equal(manager.get(originalHtmlId).meta.titleOverride, "本地页面稿")
   assert.equal(originalHtml.state.tweaksOn, true)
   assert.equal(originalHtml.state.selectedDesignSystemId, "wealth")
   assert.equal(await htmlHeading.evaluate(element => getComputedStyle(element).color), "rgb(12, 34, 56)")
@@ -2597,14 +2606,18 @@ try {
   await page.getByRole("button", { name: "新建设计" }).first().click()
   await page.getByRole("button", { name: "原型压缩包", exact: false }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
-  await pixso.getByText("外部图片资源未嵌入").waitFor()
+  await pixso.getByText("2 个页面", { exact: true }).waitFor()
+  await pixso.getByRole("textbox", { name: "设计稿名称" }).fill("Pixso 导入稿")
   await pixso.getByRole("button", { name: "创建画布", exact: true }).click()
   await page.getByTestId("design-canvas-host").waitFor()
   const pixsoId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.equal(manager.get(pixsoId).state.canvas?.source, "pixso_zip")
   assert.equal(manager.get(pixsoId).meta.kind, "canvas")
+  assert.equal(manager.get(pixsoId).meta.title, "Pixso 导入稿")
   await page.getByRole("button", { name: "插入 Pixso 设计", exact: true }).click()
   const insertPixso = page.getByRole("dialog", { name: "插入 Pixso 设计" })
+  assert.equal(await insertPixso.getByRole("button", { name: "确认插入" }).isEnabled(), false)
+  await insertPixso.getByRole("radio", { name: "明细" }).check()
   await insertPixso.getByRole("button", { name: "确认插入" }).click()
   await insertPixso.waitFor({ state: "hidden" })
   await page.getByTitle("返回历史记录").click()
