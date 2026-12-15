@@ -282,10 +282,13 @@ export class DesignSessionClient {
       return this.apply(await this.api.patchHistory(id, operation, revision))
     })
   }
-  start(request: DesignRunRequest): Promise<DesignSessionSnapshot> {
-    return this.enqueue(request.designSessionId, async () =>
-      this.apply(await this.api.start(request))
-    )
+  start(request: DesignRunRequest): Promise<DesignSessionSnapshot>
+  start(request: DesignRunRequest, isCurrent: () => boolean): Promise<DesignSessionSnapshot | undefined>
+  start(request: DesignRunRequest, isCurrent = () => true): Promise<DesignSessionSnapshot | undefined> {
+    return this.enqueue(request.designSessionId, async () => {
+      if (isCurrent()) return this.apply(await this.api.start(request))
+      return undefined
+    })
   }
   async open(id: string, refresh = false): Promise<DesignSessionSnapshot> {
     const cached = !refresh && this.opened.has(id) ? this.get(id) : undefined

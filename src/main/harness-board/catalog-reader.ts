@@ -1,6 +1,8 @@
 import { getMarketContentStoredLimit, readContentFileSync } from "../services/market-content"
 import { existsSync, statSync } from "node:fs"
 import { join } from "node:path"
+import { sidebarFeatureKey } from "../../shared/harness-board-types"
+import { parseHookTimestamp } from "../../shared/hook-time"
 import { serialize } from "node:v8"
 import type { PluginMetadata } from "../types"
 import type {
@@ -11,7 +13,8 @@ import type {
   HarnessDeployUnitMapping,
   HarnessProjectCreatorMetadata,
   HarnessProjectListItem,
-  HarnessProjectMetadata
+  HarnessProjectMetadata,
+  HarnessProjectOrder
 } from "../../shared/harness-board-types"
 import {
   HARNESS_CATALOG_DEFAULT_PAGE_SIZE,
@@ -56,6 +59,7 @@ const MAX_LEAN_TOKEN_CHARS = 8 * 1024
 const PROJECT_CONTEXT_COMMAND_KEYS = [
   "project_status",
   "feature_status",
+  "archive_artifacts",
   "skip_node",
   "session_context_inject",
   "system_prompt_inject",
@@ -705,6 +709,20 @@ function readFeatureBindingRows(path: string): unknown[] {
   return rows
 }
 
+export function readSidebarFeatureCreationTimes(path: string): Record<string, number> {
+  const times: Record<string, number> = {}
+  // The normal binding parser fills absent timestamps with the current time.
+  for (const row of readFeatureBindingRows(path)) {
+    if (!isRecord(row)) continue
+    const projectId = text(row.projectId, 512).trim()
+    const slug = text(row.featureId, 2_048).trim()
+    const createdAt = parseHookTimestamp(text(row.createdAt, 128))
+    if (!projectId || !slug || !createdAt) continue
+    times[sidebarFeatureKey(projectId, slug)] ??= createdAt.getTime()
+  }
+  return times
+}
+
 function normalizeDeployUnitMapping(value: unknown): HarnessDeployUnitMapping | null {
   if (!isRecord(value)) return null
   const deployUnitIdMapping = text(value.deployUnitIdMapping, 512).trim()
@@ -1079,6 +1097,58 @@ function isCancelled(cancelFlag?: Int32Array): boolean {
   return Boolean(cancelFlag && Atomics.load(cancelFlag, 0) !== 0)
 }
 
+// Order lightweight rows before paging. Only the requested page needs plugin and workspace checks.
+function orderBoardRows(rows: Record<string, unknown>[], order: HarnessProjectOrder) {
+  const activity = new Map(order.mode === "created" ? [] : order.activity)
+  const positions = new Map(order.mode === "manual" ? order.ids.map((id, i) => [id, i]) : [])
+  const archived: Record<string, unknown>[] = []
+  const active: {
+    row: Record<string, unknown>
+    id: string
+    system: string
+    created: number
+    time: number
+    position: number
+  }[] = []
+  for (const row of rows) {
+    if (projectLifecycle(row) === "archived") {
+      archived.push(row)
+      continue
+    }
+    const id = text(row.projectId)
+    const created = isRecord(row.lifecycle)
+      ? (parseHookTimestamp(text(row.lifecycle.createAt))?.getTime() ?? 0)
+      : 0
+    active.push({
+      row,
+      id,
+      system: text(row.systemId),
+      created,
+      time: activity.get(id) || created,
+      position: positions.get(id) ?? -1
+    })
+  }
+
+  // The first occurrence of each system determines its rank, even in manual mode.
+  active.sort((a, b) => b.time - a.time)
+  const systems = new Map<string, typeof active>()
+  for (const item of active) {
+    const group = systems.get(item.system)
+    if (group) group.push(item)
+    else systems.set(item.system, [item])
+  }
+  if (order.mode === "manual") {
+    for (const group of systems.values()) {
+      group.sort((a, b) => a.position - b.position || b.created - a.created)
+    }
+  }
+  const sorted = Array.from(systems.values()).flat()
+  return {
+    rows: [...sorted.map((item) => item.row), ...archived],
+    ids: sorted.map((item) => item.id)
+  }
+}
+
 export function readHarnessCatalogPage(
   projectStorePath: string,
   pluginStorePath: string,
@@ -1108,24 +1178,37 @@ export function readHarnessCatalogPage(
   let activeProjects = 0
   let archivedProjects = 0
   let matchedProjects = 0
+  let matchedArchivedProjects = 0
+  const matches: Record<string, unknown>[] = []
 
   for (let index = 0; index < rawProjects.length; index += 1) {
     if ((index & 127) === 0 && isCancelled(cancelFlag)) break
     const row = rawProjects[index]
     if (!isRecord(row)) continue
-    if (projectLifecycle(row) === "archived") archivedProjects += 1
+    const archived = projectLifecycle(row) === "archived"
+    if (archived) archivedProjects += 1
     else activeProjects += 1
-    if (projectMatches(row, query, projectId, projectIds)) matchedProjects += 1
+    if (projectMatches(row, query, projectId, projectIds)) {
+      matchedProjects += 1
+      if (archived) matchedArchivedProjects += 1
+      if (input.projectOrder) matches.push(row)
+    }
   }
 
   const projects: HarnessProjectListItem[] = []
+  const ordered = input.projectOrder ? orderBoardRows(matches, input.projectOrder) : null
+  const pageRows = ordered?.rows ?? rawProjects
+  const nextIds = !query && !projectId && projectIds.size === 0 ? ordered?.ids : undefined
+  const idBytes = nextIds ? Buffer.byteLength(JSON.stringify(nextIds), "utf8") : 0
+  const orderedActiveIds = idBytes <= maxResponseBytes / 3 ? nextIds : undefined
+  const pageBudget = maxResponseBytes - (orderedActiveIds ? idBytes + 128 : 0)
   let nextProjectOffset = projectOffset
   if (input.includeProjects !== false && !isCancelled(cancelFlag)) {
     let seen = 0
-    for (let index = 0; index < rawProjects.length && projects.length < projectLimit; index += 1) {
+    for (let index = 0; index < pageRows.length && projects.length < projectLimit; index += 1) {
       if ((index & 31) === 0 && isCancelled(cancelFlag)) break
-      const row = rawProjects[index]
-      if (!projectMatches(row, query, projectId, projectIds)) continue
+      const row = pageRows[index]
+      if (!ordered && !projectMatches(row, query, projectId, projectIds)) continue
       if (seen < projectOffset) {
         seen += 1
         continue
@@ -1137,7 +1220,7 @@ export function readHarnessCatalogPage(
         continue
       }
       const candidate = { projects: [...projects, projected], registry: [] }
-      if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > maxResponseBytes / 2) break
+      if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > pageBudget / 2) break
       projects.push(projected)
       seen += 1
       nextProjectOffset = seen
@@ -1160,13 +1243,14 @@ export function readHarnessCatalogPage(
       if ((index & 15) === 0 && isCancelled(cancelFlag)) break
       const projected = toRegistryItem(boardPlugins[index])
       const candidate = { projects, registry: [...registry, projected] }
-      if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > maxResponseBytes) break
+      if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > pageBudget) break
       registry.push(projected)
     }
   }
 
   const cancelled = isCancelled(cancelFlag)
   const result: HarnessBoardCatalogPageResult = {
+    ...(orderedActiveIds ? { orderedActiveIds } : {}),
     projects,
     registry,
     projectNextCursor:
@@ -1182,6 +1266,7 @@ export function readHarnessCatalogPage(
     summary: {
       totalProjects: activeProjects + archivedProjects,
       matchedProjects,
+      matchedArchivedProjects,
       activeProjects,
       archivedProjects,
       totalRegistry: boardPlugins.length

@@ -1,3 +1,9 @@
+export const MODEL_IMAGE_REQUEST_FAILED_CODE = "image_request_failed"
+
+export function createModelImageBlock(url: string) {
+  return { type: "image_url" as const, image_url: { url } }
+}
+
 /** Enforce the final payload limit after history, tools and retries have shaped it. */
 export function inspectImageRequest(body: BodyInit | null | undefined, allowed: boolean) {
   if (typeof body !== "string" || !body.includes('"image_url"')) return

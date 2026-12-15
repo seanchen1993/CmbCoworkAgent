@@ -24,12 +24,13 @@ function sameWorkflowMessage(left: Message, right: Message): boolean {
  */
 export function createWorkflowAgentMessageProjector(): (
   incoming: readonly Message[],
-  scope: string
+  scope: string,
+  detachedWindowEnd?: number | null
 ) => Message[] {
   let previousScope: string | undefined
   let previous: Message[] = []
 
-  return (incoming, scope) => {
+  return (incoming, scope, detachedWindowEnd = null) => {
     if (scope !== previousScope) {
       previousScope = scope
       previous = incoming.slice()
@@ -40,6 +41,13 @@ export function createWorkflowAgentMessageProjector(): (
     for (let index = 0; index < incoming.length; index += 1) {
       const message = incoming[index]
       const existing = previous[index]
+      // A detached page uses the offscreen tail only to associate tool receipts.
+      // When the reader returns, the current snapshot supplies the latest reply.
+      if (
+        detachedWindowEnd !== null && index >= detachedWindowEnd && index === incoming.length - 1 &&
+        existing?.role === "assistant" && message.role === "assistant" &&
+        existing.id === message.id && !existing.tool_calls?.length && !message.tool_calls?.length
+      ) continue
       if (existing && sameWorkflowMessage(existing, message)) continue
       next ??= previous.slice(0, incoming.length)
       next[index] = message
@@ -51,4 +59,24 @@ export function createWorkflowAgentMessageProjector(): (
     previous = next ?? previous.slice(0, incoming.length)
     return previous
   }
+}
+
+/** The bubble reads live text. The compact layout only needs its visibility and
+ * reasoning/tool structure. Inline think blocks may change both as text arrives. */
+export function workflowAgentLayoutMessages(
+  previous: Message[] | undefined, incoming: Message[], isTailWindow: boolean
+): Message[] {
+  if (!previous || previous === incoming || previous.length !== incoming.length) return incoming
+  const last = incoming.length - 1
+  // On an older page every source row must still be identical.
+  if (last < 0 || previous[last] === incoming[last] || !isTailWindow) {
+    return incoming.every((row, index) => row === previous[index]) ? previous : incoming
+  }
+  const before = previous[last]
+  const after = incoming[last]
+  const hasOrdinaryBody = (row: Message) => row.role === "assistant" && !row.tool_calls?.length &&
+    typeof row.content === "string" && /\S/.test(row.content) && !/<\/?think>/i.test(row.content)
+  if (!hasOrdinaryBody(before) || !hasOrdinaryBody(after) || before.end_at !== after.end_at ||
+      !sameWorkflowMessage(before, { ...after, content: before.content })) return incoming
+  return incoming.every((row, index) => index === last || row === previous[index]) ? previous : incoming
 }

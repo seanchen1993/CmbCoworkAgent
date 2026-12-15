@@ -1,5 +1,6 @@
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
+import { findWindowsReservedName } from "../../shared/windows-device-path"
 
 // Capture only writes whose target and complete output are specified by the command.
 // Shell telemetry also observes concurrent editor writes and cannot authorize commits.
@@ -12,6 +13,7 @@ export async function prepareLiteralTaskShellWrite(
   const match = /^echo ([A-Za-z0-9_]+) *> *"([A-Za-z0-9_ .:/-]+)"$/.exec(command)
   if (!match || match[0] !== command) return null
   const file = path.resolve(cwd, match[2])
+  if (process.platform === "win32" && findWindowsReservedName(file)) return null
   const inside = roots.some((root) => {
     const relative = path.relative(root, file)
     return (

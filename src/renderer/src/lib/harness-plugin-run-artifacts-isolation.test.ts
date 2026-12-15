@@ -116,16 +116,16 @@ describe("plugin run artifact isolation", () => {
   })
 
   it("gates the rendered preview synchronously when the active thread changes", () => {
-    const previewStart = rightPanelSource.indexOf("const [previewPath, setPreviewPath]")
+    const previewStart = rightPanelSource.indexOf("export function RightPanel(")
     const previewEnd = rightPanelSource.indexOf("function PluginRunArtifactsContent(")
     const previewSurface = rightPanelSource.slice(previewStart, previewEnd)
 
     expect(previewStart).toBeGreaterThanOrEqual(0)
     expect(previewSurface).toContain("const previewThreadIdRef = useRef<string | null>(null)")
-    expect(previewSurface).toContain(
-      "currentThreadId && previewThreadIdRef.current === currentThreadId ? previewPath : null"
+    expect(previewSurface).toMatch(
+      /currentThreadId && previewThreadIdRef\.current === currentThreadId &&\s+\(lastPreviewScopeRef\.current\?\.workspacePath === workspacePath \|\| workspaceHydrated\) \? previewPath : null/
     )
-    expect(previewSurface).toContain("previewThreadIdRef.current = currentThreadId")
+    expect(previewSurface).toContain("previewThreadIdRef.current = ordinaryPreviewForThread?.threadId ?? null")
     expect(previewSurface).toContain("previewThreadIdRef.current = threadId")
     expect(previewSurface).toContain("previewThreadIdRef.current = null")
     expect(previewSurface).toMatch(/[{:]\s*previewPathForCurrentThread\s*\?\s*\(\s*<ResourcePreview\b/)

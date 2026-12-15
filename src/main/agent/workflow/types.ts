@@ -343,6 +343,7 @@ export type WorkflowAgentFailureReason = "timeout" | "structured-output" | "agen
 export type WorkflowProgressEvent =
   | {
       kind: "started"
+      startedAt?: string
       runId: string
       name: string
       description: string

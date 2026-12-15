@@ -295,7 +295,8 @@ function stableStringifyToolValue(value: unknown): string {
   return JSON.stringify(value) ?? "undefined"
 }
 export function transformSerializedValuesMessages(
-  messages: SerializedMessageChunk[] | undefined
+  messages: SerializedMessageChunk[] | undefined,
+  committedGuides?: ReadonlyMap<string, string>
 ): TransformedValuesMessage[] {
   const transformed: TransformedValuesMessage[] = []
   const fallbackIndexes: Record<"ai" | "tool" | "system" | "human", number> = {
@@ -318,6 +319,14 @@ export function transformSerializedValuesMessages(
             ? "human"
             : "ai"
     if (type === "human") {
+      const guideContent = kwargs.id ? committedGuides?.get(kwargs.id) : undefined
+      if (typeof guideContent === "string") {
+        // A committed guide has already been published by this transport. Keep
+        // its position when a snapshot replaces the live frame, using the same
+        // visible content as the receipt rather than the model's prepared input.
+        transformed.push({ id: kwargs.id!, type, content: guideContent })
+        continue
+      }
       // Local user bubbles are appended before stream submit. Internal goal
       // prompts are hidden, but still need timing for transcript restore anchors.
       if (
@@ -768,6 +777,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
   // `useStream` treats repeated messages with the same ID as incremental text.
   // Values snapshots are full-state, so only forward the newly appended suffix.
   private mainAssistantTextByMessageId: Map<string, string> = new Map()
+  private currentRunCommittedGuides = new Map<string, string>()
   private mainAssistantReasoningByMessageId: Map<string, string> = new Map()
   private mainAssistantMessageIdAliases: Map<string, string> = new Map()
   private mainAssistantMessageIdByIndex: Map<number, string> = new Map()
@@ -888,6 +898,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
     this.sealedMainAssistantIndexes.clear()
     this.pendingIdlessCompletedAssistantRoute = undefined
     this.mainMessageRoleCollisionBaseline.clear()
+    this.currentRunCommittedGuides.clear()
     this.accumulatedToolCalls.clear()
     this.toolCallChunkIndexToId.clear()
     this.completedToolCallsByName.clear()
@@ -2112,6 +2123,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
             ) {
               continue
             }
+            this.currentRunCommittedGuides.set(injectedMessage.id, injectedMessage.content)
             events.push({
               event: "messages",
               data: [
@@ -2132,7 +2144,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
             ? data.discardedMessageIds.filter((id): id is string => typeof id === "string")
             : []
           const messages = transformSerializedValuesMessages(
-            Array.isArray(data.messages) ? (data.messages as SerializedMessageChunk[]) : []
+            Array.isArray(data.messages) ? (data.messages as SerializedMessageChunk[]) : [],
+            this.currentRunCommittedGuides
           )
           const discardedMessageIds = this.resetMainStreamAttempt(
             requestedDiscardedMessageIds,
@@ -4323,7 +4336,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       // provider-ID values snapshot resolve to the same execution bucket.
       let transformedMessages = normalizeCompleteMessageIds(
         this.applyMainAssistantProviderIdentitiesToSnapshot(
-          transformSerializedValuesMessages(state.messages)
+          transformSerializedValuesMessages(state.messages, this.currentRunCommittedGuides)
         )
       )
       const normalValuesReconciliation =

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { orderTaskCardsByUpdateTime } from "./task-card-order"
+import { orderTaskCardsForPicker } from "./task-card-order"
 
-describe("orderTaskCardsByUpdateTime", () => {
+describe("orderTaskCardsForPicker", () => {
   afterEach(() => {
     vi.unstubAllEnvs()
   })
@@ -11,8 +11,23 @@ describe("orderTaskCardsByUpdateTime", () => {
     const newerCard = { taskKey: "TASK-2", taskName: "Newer", updatedTime: "2026-06-04 14:06:58" }
     const cards = [olderCard, newerCard]
 
-    expect(orderTaskCardsByUpdateTime(cards)).toEqual([newerCard, olderCard])
+    expect(orderTaskCardsForPicker(cards)).toEqual([newerCard, olderCard])
     expect(cards).toEqual([olderCard, newerCard])
+  })
+
+  it("puts lighted assignees first and orders each group by update time", () => {
+    const recent = { taskKey: "A", taskName: "Recent", updatedTime: "2026-06-04" }
+    const unlighted = { ...recent, taskAssigneeLighted: false }
+    const unknown = { ...recent, taskKey: "B", updatedTime: "2026-06-05" }
+    const lighted = { ...recent, taskKey: "C", taskAssigneeLighted: true }
+    const undatedLighted = { ...lighted, taskKey: "D", updatedTime: undefined }
+
+    expect(orderTaskCardsForPicker([unlighted, undatedLighted, unknown, lighted])).toEqual([
+      lighted,
+      undatedLighted,
+      unknown,
+      unlighted
+    ])
   })
 
   it.each(["Asia/Shanghai", "America/New_York"])(
@@ -23,7 +38,7 @@ describe("orderTaskCardsByUpdateTime", () => {
       const newer = { taskKey: "TASK-2", taskName: "Newer", updatedTime: "2026-03-08 03:10:00" }
       const middle = { taskKey: "TASK-3", taskName: "Middle", updatedTime: "2026-03-07T19:00:00Z" }
 
-      expect(orderTaskCardsByUpdateTime([older, newer, middle])).toEqual([newer, middle, older])
+      expect(orderTaskCardsForPicker([older, newer, middle])).toEqual([newer, middle, older])
     }
   )
 
@@ -38,11 +53,7 @@ describe("orderTaskCardsByUpdateTime", () => {
         updatedTime: "2024-02-29 00:00:00"
       }
 
-      expect(orderTaskCardsByUpdateTime([invalid, older, leapDay])).toEqual([
-        leapDay,
-        older,
-        invalid
-      ])
+      expect(orderTaskCardsForPicker([invalid, older, leapDay])).toEqual([leapDay, older, invalid])
     }
   )
 
@@ -56,7 +67,7 @@ describe("orderTaskCardsByUpdateTime", () => {
     }
     const secondTie = { taskKey: "TASK-4", taskName: "Second", updatedTime: "2026-06-04T06:00:00Z" }
 
-    expect(orderTaskCardsByUpdateTime([missingTime, firstTie, invalidTime, secondTie])).toEqual([
+    expect(orderTaskCardsForPicker([missingTime, firstTie, invalidTime, secondTie])).toEqual([
       firstTie,
       secondTie,
       missingTime,

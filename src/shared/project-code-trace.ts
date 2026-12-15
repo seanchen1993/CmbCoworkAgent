@@ -1,3 +1,4 @@
+import type { DashboardOrgScope } from "./project-metrics"
 import { STAGE_DONE_LABEL, STAGE_IN_PROGRESS_LABEL, type StageBucket } from "./harness-stage-bucket"
 
 export interface ProjectCodeTraceCursor {
@@ -6,10 +7,9 @@ export interface ProjectCodeTraceCursor {
   scope: string
 }
 
-export interface ProjectCodeTraceRequest {
+export interface ProjectCodeTraceRequest extends DashboardOrgScope {
   projectId: string
   bucket: StageBucket
-  upperOrgLv1?: string | string[] | null
   cursor?: ProjectCodeTraceCursor | null
   pageSize?: number
 }

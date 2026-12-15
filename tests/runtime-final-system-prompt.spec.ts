@@ -1064,7 +1064,7 @@ function testDefaultCompletionAndRepetitionContract(workspacePath: string): void
           throw new Error("Description inspection must not execute")
         },
         cleanupThread: async () => {},
-        isRetryableApiError: () => false
+        isResumableStreamFailure: () => false
       }
     })
     assert(

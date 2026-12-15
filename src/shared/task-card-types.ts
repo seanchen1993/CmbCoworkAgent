@@ -9,6 +9,8 @@ export interface TaskCardItem {
   taskKey: string
   taskName: string
   spaceKey?: string
+  taskAssigneeName?: string
+  taskAssigneeLighted?: boolean
   taskTypeCode?: string
   taskTypeName?: string
   taskGroupId?: string
@@ -109,9 +111,14 @@ export function normalizeTaskCardItem(value: unknown): TaskCardItem | null {
   const taskKey = readString(raw, "taskKey")
   if (!taskKey) return null
 
+  const taskAssigneeName = readString(raw, "taskAssigneeName")
+  const taskAssigneeLighted = readBoolean(raw, "taskAssigneeLighted")
+
   return {
     taskKey,
     taskName: readString(raw, "taskName") || taskKey,
+    ...(taskAssigneeName ? { taskAssigneeName } : {}),
+    ...(taskAssigneeLighted !== undefined ? { taskAssigneeLighted } : {}),
     ...(readString(raw, "spaceKey") ? { spaceKey: readString(raw, "spaceKey") } : {}),
     ...(readString(raw, "taskTypeCode") ? { taskTypeCode: readString(raw, "taskTypeCode") } : {}),
     ...(readString(raw, "taskTypeName") ? { taskTypeName: readString(raw, "taskTypeName") } : {}),

@@ -1,7 +1,37 @@
+import { execFileSync } from "node:child_process"
 import { EventEmitter } from "node:events"
 import type { Page } from "playwright"
 import { expect, it, vi } from "vitest"
 import { OwnedPageAutomation } from "./owned-page"
+
+it("defers loading playwright-core/lib/coreBundle until a supported tool runs", () => {
+  // Other tests use the real handlers. A fresh Node process gives this check a cold module cache.
+  const probe = `
+    import assert from "node:assert/strict"
+    import { createRequire } from "node:module"
+    const require = createRequire(import.meta.url)
+    const bundle = require.resolve("playwright-core/lib/coreBundle")
+    const { OwnedPageAutomation } = require("./owned-page.ts")
+    const automation = new OwnedPageAutomation({
+      on() {},
+      async ariaSnapshot() { return "" },
+      keyboard: { async press() {} }
+    })
+    await automation.observe()
+    await assert.rejects(automation.run("browser_cookie_set", {}, () => {}), /不支持/)
+    await assert.rejects(automation.run("browser_click", { ref: "e1" }, () => {
+      throw new Error("control changed")
+    }), /control changed/)
+    assert.ok(!require.cache[bundle], "observation and rejected actions must keep the bundle unloaded")
+    await automation.run("browser_press_key", { key: "Enter" }, () => {})
+    assert.ok(require.cache[bundle], "an allowed action must load the real handlers")
+  `
+  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", probe], {
+    cwd: new URL(".", import.meta.url),
+    windowsHide: true,
+    timeout: 15_000
+  })
+})
 
 it.each(["takeover", "navigation"])(
   "stops the MCP handler's second input when %s happens during the first input",

@@ -1,5 +1,6 @@
 import { UserGenerationDistribution } from "./UserGenerationDistribution"
 import type { ProjectMetricFilters, ProjectMetricGroup } from "../../../../shared/project-metrics"
+import type { FeatureDeliveryOrgOptions } from "../../../../shared/feature-delivery"
 import { EfficiencyGroupFilter } from "./EfficiencyGroupFilter"
 import {
   EFFICIENCY_FILTER_MENU,
@@ -19,6 +20,8 @@ import {
  * Operations overview and skill evaluation dashboard.
  */
 import { KnowledgeOverviewPanel } from "./panels/KnowledgeOverviewPanel"
+import { ProductModeOperationsPanel } from "./panels/ProductModeOperationsPanel"
+import type { ProductOperationsData } from "../../../../shared/product-mode-operations"
 import { useKnowledgeOverview } from "./use-knowledge-overview"
 import { DashboardOrgScope } from "./DashboardOrgScope"
 import { memo, useState, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
@@ -83,7 +86,7 @@ import { OverviewPanel } from "./panels/OverviewPanel"
 import { BotOverviewPanel } from "./panels/BotOverviewPanel"
 import { ProjectModePanel } from "./panels/ProjectModePanel"
 import { DrilldownArrow } from "./DrilldownArrow"
-import { EfficiencyPanel } from "./panels/EfficiencyPanel"
+import { EfficiencyPanel, type EfficiencyView } from "./panels/EfficiencyPanel"
 import { AwardsPanel, type AwardSkillRow, type TeamBenchmarkRow } from "./panels/AwardsPanel"
 import { formatAwardAdoptionExportValues } from "@/lib/award-code-adoption"
 import { STAGE_BUCKET_LABELS, type StageBucket } from "../../../../shared/harness-stage-bucket"
@@ -531,6 +534,7 @@ type DashboardMainTab =
   | "skill-eval"
   | "project-mode"
   | "knowledge"
+  | "product-mode"
   | "efficiency"
   | "awards"
 
@@ -575,7 +579,11 @@ function formatDateOnly(iso?: string): string {
 
 async function fetchAllActiveUsersForExport(
   range: TimeRange,
-  filters?: { keyword?: string | null; upperOrgLv1?: string | null }
+  filters?: {
+    keyword?: string | null
+    upperOrgLv1?: string | null
+    selectedGroups?: ProjectMetricGroup[]
+  }
 ): Promise<DashboardUserListItem[]> {
   const users: DashboardUserListItem[] = []
   const seenSapIds = new Set<string>()
@@ -586,6 +594,7 @@ async function fetchAllActiveUsersForExport(
     const result = await window.api.dashboard.userList(range, {
       pageSize: USER_LIST_EXPORT_PAGE_SIZE,
       afterKey: afterKey ?? null,
+      selectedGroups: filters?.selectedGroups,
       keyword: filters?.keyword ?? null,
       upperOrgLv1: filters?.upperOrgLv1 ?? null
     })
@@ -1419,6 +1428,7 @@ function DashboardTabBar({
     { id: "overview", label: "平台运营概览" },
     ...(projectModeAllowed ? ([{ id: "project-mode", label: "项目运营概览" }] as const) : []),
     ...(projectModeAllowed ? ([{ id: "knowledge", label: "知识沉淀运营概览" }] as const) : []),
+    ...(projectModeAllowed ? ([{ id: "product-mode", label: "产品模式运营概览" }] as const) : []),
     // 研发效能沿用项目模式的可见性：两者统计范围同源（项目模式 + 精益项目）。
     ...(projectModeAllowed ? ([{ id: "efficiency", label: "研发效能" }] as const) : []),
     // 评奖辅助看板仅对管理员名单可见。
@@ -2197,13 +2207,14 @@ function DashboardContent({
     granularity,
     range,
     selectedOrgLv1List,
+    selectedGroups,
+    setSelectedGroups,
     fromLeanProjectsOnly,
     setFromLeanProjectsOnly,
     createdInRangeProjectsOnly,
     setCreatedInRangeProjectsOnly,
     orgOptions,
     loading,
-    userStatsLoading,
     skillEvalLoading,
     error,
     overview,
@@ -2251,18 +2262,47 @@ function DashboardContent({
   const [efficiencyDateBasis, setEfficiencyDateBasis] =
     useState<NonNullable<ProjectMetricFilters["dateBasis"]>>("developmentCompleted")
   const [efficiencyGroups, setEfficiencyGroups] = useState<ProjectMetricGroup[]>([])
+  const [featureGroups, setFeatureGroups] = useState<ProjectMetricGroup[]>([])
+  const [efficiencyView, setEfficiencyView] = useState<EfficiencyView>("organization")
+  const [featureOrganizations, setFeatureOrganizations] = useState<{
+    key: string
+    data?: FeatureDeliveryOrgOptions
+    error?: string
+  }>()
   const [botRefreshKey, setBotRefreshKey] = useState(0)
   const [activeMainTab, setActiveMainTab] = useState<DashboardMainTab>("overview")
   const [projectModeAllowed, setProjectModeAllowed] = useState(false)
   const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0)
+  const [productModeRefreshKey, setProductModeRefreshKey] = useState(0)
+  const [productModeData, setProductModeData] = useState<ProductOperationsData | null>(null)
+  const [productModeLoading, setProductModeLoading] = useState(false)
+  const [productModeError, setProductModeError] = useState<string | null>(null)
   const [knowledgeCreatedInRangeOnly, setKnowledgeCreatedInRangeOnly] = useState(false)
   const knowledgeOverview = useKnowledgeOverview(
     activeMainTab === "knowledge" && projectModeAllowed,
     range,
     selectedOrgLv1List,
     knowledgeRefreshKey,
-    knowledgeCreatedInRangeOnly
+    knowledgeCreatedInRangeOnly,
+    selectedGroups
   )
+  useEffect(() => {
+    if (activeMainTab !== "product-mode" || !projectModeAllowed) return
+    let cancelled = false
+    setProductModeLoading(true)
+    setProductModeError(null)
+    void window.api.dashboard.productModeOperations(range, { upperOrgLv1: selectedOrgLv1List })
+      .then((result) => {
+        if (cancelled) return
+        if (!result.success || !result.data) throw new Error(result.error || "加载产品模式数据失败")
+        setProductModeData(result.data)
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setProductModeError(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => { if (!cancelled) setProductModeLoading(false) })
+    return () => { cancelled = true }
+  }, [activeMainTab, projectModeAllowed, range.from, range.to, selectedOrgLv1List, productModeRefreshKey])
   const [traceEvolverReviewAdmin, setTraceEvolverReviewAdmin] = useState(false)
   // 「生成但未提交分析」下钻权限：已登录可见；主进程按身份限制为全量 / 本室 / 本人数据。
   const [uncommittedAnalysisAllowed, setUncommittedAnalysisAllowed] = useState(false)
@@ -2333,7 +2373,7 @@ function DashboardContent({
     // 否则停在已经不再渲染的 tab 上会看到一片空白。
     const leaveProjectModeGatedTabs = (): void => {
       setActiveMainTab((current) =>
-        current === "project-mode" || current === "knowledge" || current === "efficiency"
+        current === "project-mode" || current === "knowledge" || current === "product-mode" || current === "efficiency"
           ? "overview"
           : current
       )
@@ -2582,6 +2622,7 @@ function DashboardContent({
     projectModeAllowed,
     range,
     selectedOrgLv1List,
+    selectedGroups,
     fromLeanProjectsOnly,
     createdInRangeProjectsOnly
   ])
@@ -2597,13 +2638,42 @@ function DashboardContent({
     }
   }, [activeMainTab, fetchKnowledgeCommitRate, projectModeAllowed, range, selectedOrgLv1List])
 
-  // 研发效能 tab 懒加载：进入 tab 时拉取，时间范围 / 室筛选变化时重拉。
+  const featureViewActive = activeMainTab === "efficiency" && efficiencyView === "feature"
+  const featureOrgKey = JSON.stringify([range, projectMetricRefreshKey])
+  const currentFeatureOrganizations =
+    featureOrganizations?.key === featureOrgKey ? featureOrganizations : undefined
+  useEffect(() => {
+    if (!featureViewActive || !projectModeAllowed) return
+    let active = true
+    void window.api.dashboard
+      .featureDeliveryOrgOptions({ range, factRefreshKey: projectMetricRefreshKey })
+      .then(
+        (result) => {
+          if (active)
+            setFeatureOrganizations({
+              key: featureOrgKey,
+              data: result.data,
+              error: result.success ? undefined : result.error || "获取特性实施组织失败"
+            })
+        },
+        () => {
+          if (active)
+            setFeatureOrganizations({ key: featureOrgKey, error: "获取特性实施组织失败" })
+        }
+      )
+    return () => {
+      active = false
+    }
+  }, [featureOrgKey, featureViewActive, projectMetricRefreshKey, projectModeAllowed, range])
+
+  // 研发效能项目指标懒加载：进入 tab 时拉取，时间范围 / 室筛选变化时重拉。
   // 不挂「仅精益项目」开关——该范围在后端固定，不随开关变化。
   useEffect(() => {
-    if (activeMainTab !== "efficiency" || !projectModeAllowed) return
+    if (activeMainTab !== "efficiency" || !projectModeAllowed || featureViewActive) return
     void fetchEfficiency(range, selectedOrgLv1List, efficiencyGroups, projectMetricRefreshKey)
   }, [
     activeMainTab,
+    featureViewActive,
     fetchEfficiency,
     projectModeAllowed,
     range,
@@ -3079,6 +3149,8 @@ function DashboardContent({
       setSkillTracesLoading(true)
       try {
         const result = await window.api.dashboard.skillDetail(skill, range, {
+          upperOrgLv1: selectedOrgLv1List,
+          selectedGroups,
           projectMode: activeMainTab === "project-mode",
           page,
           pageSize: SKILL_TRACE_PAGE_SIZE,
@@ -3093,7 +3165,14 @@ function DashboardContent({
         setSkillTracesLoading(false)
       }
     },
-    [activeMainTab, range, skillTraceViewMode, skillTraceTriggerScope]
+    [
+      activeMainTab,
+      range,
+      skillTraceViewMode,
+      skillTraceTriggerScope,
+      selectedOrgLv1List,
+      selectedGroups
+    ]
   )
 
   const handleSkillClick = useCallback(
@@ -3220,6 +3299,7 @@ function DashboardContent({
         void fetchKnowledgeCommitRate(range, selectedOrgLv1List)
       }
     }
+    if (activeMainTab === "product-mode") setProductModeRefreshKey((current) => current + 1)
     if (activeMainTab === "efficiency") {
       const refreshTime = Date.now()
       setProjectMetricRefreshKey((current) => Math.max(current + 1, refreshTime))
@@ -3233,6 +3313,7 @@ function DashboardContent({
     range,
     refresh,
     selectedOrgLv1List,
+    selectedGroups,
     fromLeanProjectsOnly,
     createdInRangeProjectsOnly
   ])
@@ -3267,12 +3348,12 @@ function DashboardContent({
         project.projectId,
         feature.slug,
         null,
-        { upperOrgLv1: selectedOrgLv1List }
+        { upperOrgLv1: selectedOrgLv1List, selectedGroups }
       )
       if (!res.success) throw new Error(res.error ?? "获取阶段数据失败")
       return Array.isArray(res.data) ? (res.data as DashboardProjectModeFeatureNode[]) : []
     },
-    [selectedOrgLv1List]
+    [selectedOrgLv1List, selectedGroups]
   )
 
   const loadProjectOperationalDetails = useCallback(
@@ -3280,14 +3361,15 @@ function DashboardContent({
       scope: DashboardProjectModeOperationalDetailScope
     ): Promise<DashboardProjectModeOperationalDetails> => {
       const res = await window.api.dashboard.projectModeOperationalDetails(scope, null, {
-        upperOrgLv1: selectedOrgLv1List
+        upperOrgLv1: selectedOrgLv1List,
+        selectedGroups
       })
       if (!res.success || !res.data) {
         throw new Error(res.error ?? "获取运行明细失败")
       }
       return res.data as DashboardProjectModeOperationalDetails
     },
-    [selectedOrgLv1List]
+    [selectedOrgLv1List, selectedGroups]
   )
 
   // 单项目的阶段耗时分析，按项目累计，并应用室筛选。
@@ -3295,6 +3377,7 @@ function DashboardContent({
     async (projectId: string, featureSlug?: string): Promise<DashboardProjectModeStageAnalysis> => {
       const res = await window.api.dashboard.projectModeStageAnalysis(projectId, null, {
         upperOrgLv1: selectedOrgLv1List,
+        selectedGroups,
         featureSlug
       })
       if (!res.success || !res.data) {
@@ -3302,18 +3385,21 @@ function DashboardContent({
       }
       return res.data as DashboardProjectModeStageAnalysis
     },
-    [selectedOrgLv1List]
+    [selectedOrgLv1List, selectedGroups]
   )
 
   // 插件聚合的按阶段细分，跟随面板当前时间范围（range 变化即得到新回调，展开中的细分会重拉）。
   const loadPluginAggregateNodes = useCallback(
     async (adapterName: string): Promise<DashboardProjectModeFeatureNode[]> => {
-      const res = await window.api.dashboard.pluginAggregate(adapterName, range)
+      const res = await window.api.dashboard.pluginAggregate(adapterName, range, {
+        upperOrgLv1: selectedOrgLv1List,
+        selectedGroups
+      })
       if (!res.success) throw new Error(res.error ?? "获取阶段数据失败")
       const data = res.data as DashboardPluginAggregate | undefined
       return Array.isArray(data?.byNode) ? data.byNode : []
     },
-    [range]
+    [range, selectedOrgLv1List, selectedGroups]
   )
 
   // 插件「项目数」点击弹窗复用「项目列表」组件，需一个按当前时间范围的分页拉取器（返回整页数据）。
@@ -3322,11 +3408,15 @@ function DashboardContent({
     async (
       options: DashboardProjectModeProjectPageOptions
     ): Promise<DashboardProjectModeProjectPageData> => {
-      const res = await window.api.dashboard.projectModeProjects(range, options)
+      const res = await window.api.dashboard.projectModeProjects(range, {
+        ...options,
+        upperOrgLv1: selectedOrgLv1List,
+        selectedGroups
+      })
       if (!res.success || !res.data) throw new Error(res.error ?? "获取项目列表失败")
       return res.data
     },
-    [range]
+    [range, selectedOrgLv1List, selectedGroups]
   )
 
   useEffect(() => {
@@ -3343,6 +3433,8 @@ function DashboardContent({
       setProjectTracesError(null)
       try {
         const res = await window.api.dashboard.projectModeTraces(currentProject.projectId, null, {
+          upperOrgLv1: selectedOrgLv1List,
+          selectedGroups,
           tracePage: projectTracePage,
           tracePageSize: PROJECT_TRACE_PAGE_SIZE,
           mode: projectTraceViewMode,
@@ -3388,6 +3480,8 @@ function DashboardContent({
     projectTraceNode,
     projectTraceStatus,
     projectTraceStageBucket,
+    selectedGroups,
+    selectedOrgLv1List,
     projectTracePage,
     projectTraceProject,
     projectTraceViewMode
@@ -3510,6 +3604,7 @@ function DashboardContent({
       const normalizedDepartment = upperOrgLv1.trim()
       try {
         const result = await window.api.dashboard.userList(range, {
+          selectedGroups,
           pageSize: USER_LIST_PAGE_SIZE,
           afterKey: afterKey ?? null,
           keyword: normalizedKeyword || null,
@@ -3519,7 +3614,7 @@ function DashboardContent({
         setUserList(
           result.data ?? { items: [], pageSize: USER_LIST_PAGE_SIZE, totalActiveUsers: 0 }
         )
-        userListScopeRef.current = `${range.from}|${range.to}|${normalizedKeyword}|${normalizedDepartment}`
+        userListScopeRef.current = `${range.from}|${range.to}|${normalizedKeyword}|${normalizedDepartment}|${JSON.stringify(selectedGroups)}`
         setUserListAfterKey(afterKey)
         setUserListBackStack(backStack)
       } catch (e) {
@@ -3528,7 +3623,7 @@ function DashboardContent({
         setUserListLoading(false)
       }
     },
-    [range, userListDepartmentFilter]
+    [range, userListDepartmentFilter, selectedGroups]
   )
 
   const loadUserDetail = useCallback(
@@ -3571,7 +3666,7 @@ function DashboardContent({
     setUserListDepartmentFilter(departmentPrefill)
     setUserListAfterKey(undefined)
     setUserListBackStack([])
-  }, [selectedOrgLv1List])
+  }, [selectedOrgLv1List, selectedGroups])
 
   const openUserDetail = useCallback(
     (sapId: string, backTo?: "main" | "user-list", projectMode = false) => {
@@ -3664,6 +3759,7 @@ function DashboardContent({
     setUserListExporting(true)
     try {
       const users = await fetchAllActiveUsersForExport(range, {
+        selectedGroups,
         keyword: userListSearchKeyword || null,
         upperOrgLv1: userListDepartmentFilter || null
       })
@@ -3686,7 +3782,7 @@ function DashboardContent({
     } finally {
       setUserListExporting(false)
     }
-  }, [range, userListDepartmentFilter, userListSearchKeyword])
+  }, [range, userListDepartmentFilter, userListSearchKeyword, selectedGroups])
 
   const handleUserDetailBack = useCallback(() => {
     if (subPage.kind === "user-detail" && subPage.backTo === "user-list") {
@@ -3815,7 +3911,7 @@ function DashboardContent({
 
   useEffect(() => {
     if (subPage.kind === "user-list") {
-      const currentScope = `${range.from}|${range.to}|${userListSearchKeyword}|${userListDepartmentFilter}`
+      const currentScope = `${range.from}|${range.to}|${userListSearchKeyword}|${userListDepartmentFilter}|${JSON.stringify(selectedGroups)}`
       if (!userList || userListScopeRef.current !== currentScope) {
         void loadUserList(undefined, [], userListSearchKeyword, userListDepartmentFilter)
       }
@@ -3868,7 +3964,8 @@ function DashboardContent({
           upperOrgLv1: normalizedDepartment || null,
           userKeyword: normalizedUser || null,
           // 带入顶部全局「室筛选」
-          orgLv1List: selectedOrgLv1List
+          orgLv1List: selectedOrgLv1List,
+          selectedGroups
         })
         if (!result.success) throw new Error(result.error ?? "获取 Commit 明细失败")
         setCommitDetails(result.data ?? { total: 0, page, pageSize: 20, pushedOnly, items: [] })
@@ -3878,7 +3975,7 @@ function DashboardContent({
         setCommitDetailsLoading(false)
       }
     },
-    [commitDepartmentFilter, commitUserFilter, selectedOrgLv1List]
+    [commitDepartmentFilter, commitUserFilter, selectedOrgLv1List, selectedGroups]
   )
 
   const reloadCommitDetails = useCallback(
@@ -3990,7 +4087,8 @@ function DashboardContent({
           pushedOnly,
           upperOrgLv1: normalizedDepartment || null,
           userKeyword: normalizedUser || null,
-          orgLv1List: selectedOrgLv1List
+          orgLv1List: selectedOrgLv1List,
+          selectedGroups
         }
         const result = scope.featureSlug
           ? await window.api.dashboard.projectModeFeatureCommits(
@@ -4012,7 +4110,7 @@ function DashboardContent({
         setFeatureCommitLoading(false)
       }
     },
-    [featureCommitDeptFilter, featureCommitUserFilter, selectedOrgLv1List]
+    [featureCommitDeptFilter, featureCommitUserFilter, selectedOrgLv1List, selectedGroups]
   )
 
   const handleProjectOpenFeatureCommits = useCallback(
@@ -4322,6 +4420,7 @@ function DashboardContent({
       }
 
       const activeUsers = await fetchAllActiveUsersForExport(range, {
+        selectedGroups,
         upperOrgLv1: buildDepartmentPrefill(selectedOrgLv1List) || null
       })
       sheets.push({
@@ -4351,6 +4450,7 @@ function DashboardContent({
     range,
     selectedOrgLv1List,
     marketSkillMap,
+    selectedGroups,
     skillUploaderProfiles
   ])
 
@@ -4360,6 +4460,7 @@ function DashboardContent({
     try {
       const exportDataResult = await window.api.dashboard.projectModeExportData(range, {
         upperOrgLv1: selectedOrgLv1List,
+        selectedGroups,
         fromLeanOnly: fromLeanProjectsOnly,
         createdInRangeOnly: createdInRangeProjectsOnly
       })
@@ -4569,9 +4670,11 @@ function DashboardContent({
     projectMode,
     range,
     selectedOrgLv1List,
+    selectedGroups,
     fromLeanProjectsOnly,
     createdInRangeProjectsOnly,
     marketSkillMap,
+    selectedGroups,
     skillUploaderProfiles
   ])
 
@@ -4625,10 +4728,17 @@ function DashboardContent({
             <>
               <OrgFilterBar
                 value={selectedOrgLv1List}
-                options={orgOptions}
-                loading={loading}
+                options={
+                  featureViewActive ? (currentFeatureOrganizations?.data?.rooms ?? []) : orgOptions
+                }
+                loading={featureViewActive ? !currentFeatureOrganizations : loading}
                 onChange={(rooms) => {
                   setEfficiencyGroups((groups) =>
+                    groups.some((group) => !rooms.includes(group.roomName))
+                      ? groups.filter((group) => rooms.includes(group.roomName))
+                      : groups
+                  )
+                  setFeatureGroups((groups) =>
                     groups.some((group) => !rooms.includes(group.roomName))
                       ? groups.filter((group) => rooms.includes(group.roomName))
                       : groups
@@ -4636,15 +4746,38 @@ function DashboardContent({
                   setOrgFilter(rooms)
                 }}
               />
+              {(activeMainTab === "overview" ||
+                activeMainTab === "knowledge" ||
+                activeMainTab === "project-mode") && (
+                <EfficiencyGroupFilter
+                  range={range}
+                  granularity={granularity}
+                  upperOrgLv1={selectedOrgLv1List}
+                  overviewTab={activeMainTab}
+                  value={selectedGroups}
+                  onChange={setSelectedGroups}
+                  refreshKey={
+                    activeMainTab === "knowledge" ? knowledgeRefreshKey : projectMetricRefreshKey
+                  }
+                />
+              )}
               {activeMainTab === "efficiency" && projectModeAllowed && (
                 <EfficiencyGroupFilter
                   range={range}
                   granularity={granularity}
                   upperOrgLv1={selectedOrgLv1List}
                   dateBasis={efficiencyDateBasis}
-                  value={efficiencyGroups}
-                  onChange={setEfficiencyGroups}
+                  value={featureViewActive ? featureGroups : efficiencyGroups}
+                  onChange={featureViewActive ? setFeatureGroups : setEfficiencyGroups}
                   refreshKey={projectMetricRefreshKey}
+                  featureOptions={
+                    featureViewActive
+                      ? {
+                          data: currentFeatureOrganizations?.data?.groups,
+                          error: currentFeatureOrganizations?.error
+                        }
+                      : undefined
+                  }
                 />
               )}
             </>
@@ -4774,12 +4907,15 @@ function DashboardContent({
                 onSelectedSkillKeyChange={setSkillEvalSelectedSkillKey}
               />
             </div>
+          ) : activeMainTab === "product-mode" && projectModeAllowed ? (
+            <div className="p-6"><ProductModeOperationsPanel data={productModeData} loading={productModeLoading} error={productModeError} /></div>
           ) : activeMainTab === "knowledge" && projectModeAllowed ? (
             <div className="p-6">
               <KnowledgeOverviewPanel
                 {...knowledgeOverview}
                 createdInRangeOnly={knowledgeCreatedInRangeOnly}
                 onCreatedInRangeOnlyChange={setKnowledgeCreatedInRangeOnly}
+                selectedGroups={selectedGroups}
                 rooms={selectedOrgLv1List}
                 refreshKey={knowledgeRefreshKey}
                 rate={knowledgeCommitRate}
@@ -4791,6 +4927,7 @@ function DashboardContent({
             <div className="space-y-6 p-6">
               <ProjectModePanel
                 codeTraceOrgLv1={selectedOrgLv1List}
+                selectedGroups={selectedGroups}
                 data={projectMode}
                 loading={projectModeLoading}
                 projectListLoading={projectListLoading}
@@ -4812,6 +4949,7 @@ function DashboardContent({
                 }}
                 runAnalysisOptions={{
                   upperOrgLv1: selectedOrgLv1List,
+                  selectedGroups,
                   fromLeanOnly: fromLeanProjectsOnly
                 }}
                 runAnalysisRefreshKey={runAnalysisRefreshKey}
@@ -4894,6 +5032,8 @@ function DashboardContent({
             </div>
           ) : activeMainTab === "efficiency" && projectModeAllowed ? (
             <EfficiencyPanel
+              view={efficiencyView}
+              onViewChange={setEfficiencyView}
               data={efficiency}
               pluginFilter={efficiencyPluginFilter}
               onPluginFilterChange={setEfficiencyPluginFilter}
@@ -4902,6 +5042,7 @@ function DashboardContent({
               range={range}
               upperOrgLv1={selectedOrgLv1List}
               selectedGroups={efficiencyGroups}
+              featureGroups={featureGroups}
               dateBasis={efficiencyDateBasis}
               onDateBasisChange={setEfficiencyDateBasis}
               projectMetricRefreshKey={projectMetricRefreshKey}
@@ -4962,7 +5103,7 @@ function DashboardContent({
                 <h2 className="mb-3 text-sm font-semibold text-foreground">用户分析</h2>
                 <UserPanel
                   data={userStats}
-                  loading={loading || userStatsLoading}
+                  loading={loading}
                   onDrillDownOrg={drillDownUserOrg}
                   onResetOrgDrilldown={resetUserOrgDrilldown}
                   onUserClick={(sapId) => openUserDetail(sapId, "main")}
@@ -4976,6 +5117,7 @@ function DashboardContent({
                   <BotOverviewPanel
                     range={range}
                     granularity={granularity}
+                    selectedGroups={selectedGroups}
                     organizations={selectedOrgLv1List}
                     refreshKey={botRefreshKey}
                   />
@@ -5127,6 +5269,7 @@ function DashboardContent({
         range={range}
         scope={{
           upperOrgLv1: selectedOrgLv1List,
+          selectedGroups,
           projectMode: uncommittedProjectMode,
           usedSkillsOnly: uncommittedUsedSkillsOnly,
           // 与「生产效能代码指标」来源下拉同口径，从漏斗下钻时一并带入未提交分析。
@@ -5177,6 +5320,7 @@ function DashboardContent({
                 range,
                 scope: {
                   upperOrgLv1: selectedOrgLv1List,
+                  selectedGroups,
                   projectMode: true,
                   projectId: featureCommitScope.projectId,
                   featureSlug: featureCommitScope.featureSlug || undefined,

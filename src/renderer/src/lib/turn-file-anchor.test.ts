@@ -28,6 +28,34 @@ describe("turn file card placement", () => {
     ])
   })
 
+  it("anchors a restored partial turn once without carrying it across a history gap", () => {
+    const partial = messages.slice(1, 4)
+    const leading = new Map([["first-write", { leadingMessageId: "first-write" }]])
+    expect([...resolveTurnFileAnchors(partial, [0, 2], undefined, false, leading)]).toEqual([
+      [2, "first-write"]
+    ])
+    expect([...resolveTurnFileAnchors(partial, [0, 2], undefined, true, leading)]).toEqual([])
+    expect([...resolveTurnFileAnchors(partial, [0, 2], 2, false, leading)]).toEqual([])
+    expect([...resolveTurnFileAnchors(messages.slice(0, 4), [0, 1, 3], undefined, false, leading)]).toEqual([
+      [3, "first"]
+    ])
+  })
+
+  it("keeps a partial turn's card off a live notification when its own reply is on an earlier page", () => {
+    const tool = { id: "tool", role: "tool", ordinal: 2 } as const
+    const notification = { id: "notification", role: "assistant" } as const
+    const summaries = new Map([[tool.id, {
+      leadingMessageId: tool.id,
+      notificationBoundary: { ordinal: 3, lastOwnedMessageId: "reply" }
+    }]])
+
+    expect([...resolveTurnFileAnchors([tool, notification], [1], undefined, false, summaries)]).toEqual([])
+    // A streamed copy without an ordinal still belongs to the old turn when its ID matches.
+    const reply = { id: "reply", role: "assistant" } as const
+    expect([...resolveTurnFileAnchors([tool, reply, notification], [1, 2], undefined, false, summaries)])
+      .toEqual([[1, tool.id]])
+  })
+
   it("waits for a guided run to finish and anchors its summary under the final reply", () => {
     const rows = [
       { id: "start", role: "user" },

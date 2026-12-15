@@ -97,6 +97,15 @@ export interface CheckpointTranscriptPresenceRequest {
   cancellationBuffer?: SharedArrayBuffer
 }
 
+export interface CheckpointInterruptedTurnsReadRequest {
+  type: "read-interrupted-turns"
+  requestId: number
+  databasePath: string
+  threadId: string
+  messageDatabasePath?: string
+  cancellationBuffer?: SharedArrayBuffer
+}
+
 export interface CheckpointRuntimeProjectionShutdownRequest {
   type: "shutdown"
 }
@@ -107,6 +116,7 @@ export type CheckpointRuntimeProjectionWorkerRequest =
   | CheckpointLatestRuntimeTupleReadRequest
   | LegacyCheckpointTranscriptBootstrapRequest
   | CheckpointTranscriptPresenceRequest
+  | CheckpointInterruptedTurnsReadRequest
   | CheckpointRuntimeProjectionShutdownRequest
 
 export interface CheckpointRuntimeProjectionEnsureSuccess {
@@ -145,6 +155,13 @@ export interface CheckpointTranscriptPresenceSuccess {
   hasTranscript: boolean
 }
 
+export interface CheckpointInterruptedTurnsReadSuccess {
+  type: "read-interrupted-turns-result"
+  requestId: number
+  ok: true
+  userMessageIds: string[]
+}
+
 export interface CheckpointRuntimeProjectionFailure {
   type:
     | "ensure-runtime-projection-result"
@@ -152,6 +169,7 @@ export interface CheckpointRuntimeProjectionFailure {
     | "read-latest-runtime-tuple-result"
     | "bootstrap-legacy-transcript-result"
     | "inspect-transcript-presence-result"
+    | "read-interrupted-turns-result"
   requestId: number
   ok: false
   error: {
@@ -171,5 +189,6 @@ export type CheckpointRuntimeProjectionWorkerResponse =
   | CheckpointLatestRuntimeTupleReadSuccess
   | LegacyCheckpointTranscriptBootstrapSuccess
   | CheckpointTranscriptPresenceSuccess
+  | CheckpointInterruptedTurnsReadSuccess
   | CheckpointRuntimeProjectionFailure
   | CheckpointRuntimeProjectionShutdownComplete

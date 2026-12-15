@@ -1770,11 +1770,13 @@ export async function readAgentToolStream(
   workspacePath: string,
   threadId: string,
   runId: string,
-  toolStreamKey: string
+  toolStreamKey: string,
+  sourceRun?: PersistedWorkflowRun
 ): Promise<unknown[] | null> {
-  const located = await loadWorkflowRunWithLocationAsync(workspacePath, threadId, runId)
-  const path = located
-    ? join(located.dir, `${assertSafeSegment(runId, "runId")}${agentToolStreamSuffix(toolStreamKey)}`)
+  const dir = (sourceRun && asyncWorkflowRunSources.get(sourceRun)?.dir) ??
+    (await loadWorkflowRunWithLocationAsync(workspacePath, threadId, runId))?.dir
+  const path = dir
+    ? join(dir, `${assertSafeSegment(runId, "runId")}${agentToolStreamSuffix(toolStreamKey)}`)
     : agentToolStreamPath(workspacePath, threadId, runId, toolStreamKey)
   // Wait for any pending op on this path (a queued clear/write) to settle FIRST, so the UI reads
   // the POST-op state — never a stale file a queued clear is about to delete (the chain only
@@ -3894,11 +3896,15 @@ function mergeLocatedWorkflowRuns(located: readonly LocatedWorkflowRun[]): Persi
   return merged
 }
 
+const WORKFLOW_CARD_READ_MAX_BYTES = 1024 * 1024
+const cardReadTooLarge = Symbol("workflow card exceeds passive read budget")
+
 async function loadWorkflowRunFromDirAsync(
   dir: string,
   runId: string,
   threadId?: string,
-  includeInlineJournal = false
+  includeInlineJournal = false,
+  smallCardRead = false
 ): Promise<LocatedWorkflowRun | null> {
   const path = runFilePathInDir(dir, runId)
   for (const candidate of [path, `${path}.bak`]) {
@@ -3906,8 +3912,12 @@ async function loadWorkflowRunFromDirAsync(
     try {
       opened = await openStableFileHandle(dirname(candidate), candidate)
       await beforeWorkflowRunPointReadForTest?.(candidate)
+      // A passive card must never parse an unbounded record or use an older backup
+      // just because the authoritative file exceeded its display budget.
+      if (smallCardRead && opened.size > WORKFLOW_CARD_READ_MAX_BYTES) throw cardReadTooLarge
       if (opened.size > WORKFLOW_RUN_FILE_MAX_BYTES) continue
       const initialStat = await opened.handle.stat()
+      if (smallCardRead && initialStat.size !== opened.size) throw cardReadTooLarge
       const before: WorkflowRunFileStat = {
         dev: initialStat.dev,
         ino: initialStat.ino,
@@ -3950,6 +3960,7 @@ async function loadWorkflowRunFromDirAsync(
         return { run: parsed, dir, sourcePath: candidate }
       }
     } catch (error) {
+      if (error === cardReadTooLarge) throw error
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn(`[Workflow] Failed to read run file ${candidate}:`, error)
       }
@@ -3999,6 +4010,26 @@ export async function loadWorkflowRunAsync(
     )
   ).filter((candidate): candidate is LocatedWorkflowRun => candidate !== null)
   return mergeLocatedWorkflowRuns(located)
+}
+
+/** Passive display never reconciles or writes the run. If a secondary copy
+ * exceeds the read budget its worktrees cannot be counted reliably. */
+export async function readArchivedWorkflowCardRun(workspacePath: string, threadId: string, runId: string) {
+  if (!isValidWorkflowRunId(runId)) return null
+  const found: LocatedWorkflowRun[] = []
+  let complete = true
+  for (const dir of await workflowRunReadDirsAsync(workspacePath, threadId)) {
+    try {
+      const candidate = await loadWorkflowRunFromDirAsync(dir, runId, threadId, false, true)
+      if (candidate) found.push(candidate)
+    } catch (error) {
+      if (error !== cardReadTooLarge) throw error
+      if (!found.length) return null
+      complete = false
+    }
+  }
+  const run = mergeLocatedWorkflowRuns(found)
+  return run && { run, worktreeCount: complete ? run.worktrees?.length ?? 0 : undefined }
 }
 
 /** Atomically update one durable worktree entry on a terminal run without

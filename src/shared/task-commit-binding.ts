@@ -1,3 +1,19 @@
+import { isBtwThreadId } from "./btw-chat"
+import { hasOrdinaryLocalConversationShape } from "./thread-search-scope"
+
+export function isOrdinaryTaskCommitThread(
+  threadId: string,
+  metadata: Record<string, unknown>
+): boolean {
+  return (
+    threadId !== "heartbeat" &&
+    !threadId.startsWith("heartbeat-") &&
+    !threadId.includes("__wf_") &&
+    !isBtwThreadId(threadId) &&
+    hasOrdinaryLocalConversationShape(metadata)
+  )
+}
+
 export function isValidTaskCommitCard(card: string): boolean {
   return (
     card.length > 0 &&

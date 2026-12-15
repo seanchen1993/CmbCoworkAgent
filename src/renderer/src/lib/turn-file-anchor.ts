@@ -12,7 +12,7 @@ export function resolveTurnFileAnchors(
   visibleIndexes: readonly number[],
   gapIndex: number | undefined,
   tailIncomplete: boolean,
-  summaries?: ReadonlyMap<string, Pick<TurnFileSummary, "notificationBoundary"> | null>,
+  summaries?: ReadonlyMap<string, Pick<TurnFileSummary, "notificationBoundary" | "leadingMessageId"> | null>,
   completedAnchor?: CompletedTurnFileAnchor
 ): Map<number, string> {
   const anchors = new Map<number, string>()
@@ -22,13 +22,15 @@ export function resolveTurnFileAnchors(
   let visibleOffset = 0
   let boundary: TurnFileSummary["notificationBoundary"]
   let completedMessageId: string | undefined
+  const firstId = messages[0]?.id
+  const leadingMessageId = firstId ? summaries?.get(firstId)?.leadingMessageId : undefined
 
   function finishTurn() {
     // While the notification boundary is being persisted, only the previous
     // reply we actually displayed can close this turn.
     if (completedMessageId) return
     // Keep the card with the assistant and its actions when system notices follow the reply.
-    const anchor = lastAssistantIndex ?? lastVisibleIndex
+    const anchor = turnId === leadingMessageId ? lastAssistantIndex : lastAssistantIndex ?? lastVisibleIndex
     if (turnId !== undefined && anchor !== undefined) anchors.set(anchor, turnId)
   }
 
@@ -41,6 +43,7 @@ export function resolveTurnFileAnchors(
     lastAssistantIndex = undefined
   }
 
+  if (firstId && leadingMessageId === firstId) startTurn(firstId)
   for (let index = 0; index < messages.length; index += 1) {
     const { id, role, ordinal } = messages[index]
     // Hidden user rows still start turns. A gap discards any unfinished turn.
@@ -54,7 +57,11 @@ export function resolveTurnFileAnchors(
       visibleOffset += 1
       if (role !== "tool" && !isImRemoteControlTranscriptMessageId(id)) {
         lastVisibleIndex = index
-        if (role === "assistant") lastAssistantIndex = index
+        // A live reply outside durable history can only own a bounded partial
+        // turn's card when it matches that turn's saved final reply.
+        const unverifiedLeadingReply = turnId === leadingMessageId && boundary &&
+          ordinal === undefined && id !== boundary.lastOwnedMessageId
+        if (role === "assistant" && !unverifiedLeadingReply) lastAssistantIndex = index
       }
     }
     if (id === boundary?.lastOwnedMessageId || id === completedMessageId) {

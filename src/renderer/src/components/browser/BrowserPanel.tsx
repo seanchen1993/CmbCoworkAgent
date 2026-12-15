@@ -25,8 +25,11 @@ import {
   X
 } from "lucide-react"
 import { toast } from "sonner"
+import { Button } from "@/components/ui/button"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
-import { hasOpenModalDialog, MODAL_DIALOG_CHANGE_EVENT } from "@/lib/modal-dialog"
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { hasOpenModalDialog, hasOpenWorkflowInspectorPopup, MODAL_DIALOG_CHANGE_EVENT } from "@/lib/modal-dialog"
+import { cn } from "@/lib/utils"
 import { BrowserScriptRecordingControls } from "./BrowserScriptRecordingControls"
 import { BrowserCdpConfigCard } from "./BrowserCdpConfigCard"
 import { BrowserPageConfirmationBar } from "./BrowserPageConfirmationBar"
@@ -50,6 +53,9 @@ interface BrowserPanelProps {
   workspacePath?: string | null
   initialUrl?: string | null
   reloadToken?: number
+  compact?: boolean
+  fullscreen?: boolean
+  onInitialUrlHandled?: (url: string) => void
   onFullscreenChange?: (isFullscreen: boolean) => void
 }
 
@@ -81,6 +87,22 @@ const AUTO_COOKIE_IMPORT_RETRYABLE_ERROR_CODES = new Set([
   "import_timeout",
   "import_in_progress"
 ])
+function BrowserGuideLink(): React.JSX.Element | null {
+  if (!BROWSER_GUIDE_URL) return null
+  return (
+    <a
+      href={BROWSER_GUIDE_URL}
+      className="ml-2 text-xs font-normal text-primary underline underline-offset-2 hover:text-primary/80"
+      onClick={event => {
+        event.preventDefault()
+        void window.electron.openExternal(BROWSER_GUIDE_URL)
+      }}
+    >
+      操作指引（图文结合）
+    </a>
+  )
+}
+
 function isInitialBrowserPage(url: string): boolean {
   return !url || url === "about:blank"
 }
@@ -148,6 +170,17 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
   )
 }
 
+function BrowserExtensionLink(): React.JSX.Element | null {
+  if (!BROWSER_EXTENSION_DOWNLOAD_URL) return null
+  return (
+    <a href={BROWSER_EXTENSION_DOWNLOAD_URL} className="text-primary underline underline-offset-2 hover:text-primary/80"
+      onClick={(event) => {
+        event.preventDefault()
+        void window.electron.openExternal(BROWSER_EXTENSION_DOWNLOAD_URL)
+      }}>下载浏览器插件</a>
+  )
+}
+
 function BrowserWelcomePanel(): React.JSX.Element {
   return (
     <div className="absolute inset-0 z-20 overflow-y-auto bg-background-elevated">
@@ -171,18 +204,7 @@ function BrowserWelcomePanel(): React.JSX.Element {
           <div className="border-b border-border px-4 py-3">
             <p className="text-xs font-semibold text-foreground">
               一个浏览器，贯通开发与验证
-              {BROWSER_GUIDE_URL ? (
-                <a
-                  href={BROWSER_GUIDE_URL}
-                  className="ml-2 font-normal text-primary underline underline-offset-2 hover:text-primary/80"
-                  onClick={(event) => {
-                    event.preventDefault()
-                    void window.electron.openExternal(BROWSER_GUIDE_URL)
-                  }}
-                >
-                  操作指引（图文结合）
-                </a>
-              ) : null}
+              <BrowserGuideLink />
             </p>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
               预览页面、复用登录态、驱动自动化，让每次网页任务更快闭环。
@@ -226,20 +248,7 @@ function BrowserWelcomePanel(): React.JSX.Element {
                 <p className="text-xs font-medium text-foreground">登录一次，连续工作</p>
                 <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
                   导入已有 Chrome 登录数据，减少重复扫码与登录。首次使用需安装浏览器插件，
-                  {BROWSER_EXTENSION_DOWNLOAD_URL ? (
-                    <a
-                      href={BROWSER_EXTENSION_DOWNLOAD_URL}
-                      className="text-primary underline underline-offset-2 hover:text-primary/80"
-                      onClick={(event) => {
-                        event.preventDefault()
-                        void window.electron.openExternal(BROWSER_EXTENSION_DOWNLOAD_URL)
-                      }}
-                    >
-                      下载浏览器插件
-                    </a>
-                  ) : (
-                    <span className="text-purple-500">下载浏览器插件</span>
-                  )}
+                  {BROWSER_EXTENSION_DOWNLOAD_URL ? <BrowserExtensionLink /> : <span className="text-purple-500">下载浏览器插件</span>}
                   。
                 </p>
               </div>
@@ -278,6 +287,9 @@ export function BrowserPanel({
   workspacePath,
   initialUrl,
   reloadToken,
+  compact = false,
+  fullscreen,
+  onInitialUrlHandled,
   onFullscreenChange
 }: BrowserPanelProps): React.JSX.Element {
   const panelRef = useRef<HTMLDivElement>(null)
@@ -305,11 +317,23 @@ export function BrowserPanel({
   const [copiedConsole, setCopiedConsole] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
   const [recordingBoxOpen, setRecordingBoxOpen] = useState(false)
-  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [localFullscreen, setLocalFullscreen] = useState(false)
+  const isFullscreen = fullscreen ?? localFullscreen
+  const fullscreenControlled = fullscreen !== undefined
   const [isHiddenByModalDialog, setIsHiddenByModalDialog] = useState(false)
   const importFeedbackTimerRef = useRef<number | null>(null)
   const autoImportTriggeredRef = useRef(false)
   const showBrowserWelcome = isInitialBrowserPage(state.url)
+  const attachmentUrl = onInitialUrlHandled ? undefined : initialUrl
+
+  const hasCoveringDialog = useCallback(() => hasOpenModalDialog() ||
+    (compact && (hasOpenWorkflowInspectorPopup() ||
+      Boolean(document.querySelector('[role="dialog"][aria-hidden="false"] > [data-overlay-drawer-panel]')))), [compact])
+
+  const changeFullscreen = useCallback((next: boolean) => {
+    if (fullscreenControlled) onFullscreenChange?.(next)
+    else setLocalFullscreen(next)
+  }, [fullscreenControlled, onFullscreenChange])
 
   const markBrowserProfileImportFeedback = useCallback((successful: boolean) => {
     setIsBrowserProfileImportSuccessful(successful)
@@ -523,7 +547,7 @@ export function BrowserPanel({
     // Drawers keep their children mounted during exit animations. A late
     // resize/state update must not show their native view again after close.
     const panelHidden = Boolean(element.closest('[aria-hidden="true"], [inert]'))
-    const modalDialogOpen = hasOpenModalDialog()
+    const modalDialogOpen = hasCoveringDialog()
     const initialBrowserPage = isInitialBrowserPageRef.current
     const visible = layoutVisible && !panelHidden && !modalDialogOpen && !initialBrowserPage
     const metrics = layoutVisible ? deviceLayout.metrics : null
@@ -547,7 +571,7 @@ export function BrowserPanel({
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Browser sync failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "浏览器视图同步失败")
       })
-  }, [applyBrowserState, getDeviceLayout, reportBrowserError])
+  }, [applyBrowserState, getDeviceLayout, hasCoveringDialog, reportBrowserError])
 
   useEffect(
     () => () => {
@@ -641,7 +665,7 @@ export function BrowserPanel({
   }, [
     applyBrowserState,
     applyPendingDeviceViewport,
-    initialUrl,
+    attachmentUrl,
     markBrowserProfileImportFeedback,
     reloadToken,
     reportBrowserError,
@@ -679,7 +703,7 @@ export function BrowserPanel({
 
   useEffect(() => {
     const handleModalDialogChange = (): void => {
-      setIsHiddenByModalDialog(hasOpenModalDialog())
+      setIsHiddenByModalDialog(hasCoveringDialog())
       syncBounds()
     }
     handleModalDialogChange()
@@ -687,7 +711,7 @@ export function BrowserPanel({
     return () => {
       window.removeEventListener(MODAL_DIALOG_CHANGE_EVENT, handleModalDialogChange)
     }
-  }, [syncBounds])
+  }, [hasCoveringDialog, syncBounds])
 
   useEffect(() => {
     if (!isUrlFocused) {
@@ -704,37 +728,41 @@ export function BrowserPanel({
   useEffect(() => {
     if (!isFullscreen) return
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || useAppStore.getState().showCustomizeView) return
+      if (event.defaultPrevented || useAppStore.getState().showCustomizeView || (compact && hasCoveringDialog())) return
       if (event.key === "Escape") {
-        setIsFullscreen(false)
+        changeFullscreen(false)
       }
     }
     document.addEventListener("keydown", onKeyDown)
     return () => {
       document.removeEventListener("keydown", onKeyDown)
     }
-  }, [isFullscreen])
+  }, [changeFullscreen, compact, hasCoveringDialog, isFullscreen])
 
   useEffect(() => {
-    onFullscreenChange?.(isFullscreen)
-  }, [isFullscreen, onFullscreenChange])
+    if (!fullscreenControlled) onFullscreenChange?.(isFullscreen)
+  }, [fullscreenControlled, isFullscreen, onFullscreenChange])
 
   useEffect(() => {
     return () => {
-      onFullscreenChange?.(false)
+      if (!fullscreenControlled) onFullscreenChange?.(false)
     }
-  }, [onFullscreenChange])
+  }, [fullscreenControlled, onFullscreenChange])
 
   useEffect(() => {
     const target = initialUrl?.trim()
-    if (!target) return
+    if (!initialUrl || !target) {
+      if (onInitialUrlHandled) lastInitialNavigationRef.current = null
+      return
+    }
 
     const key = `${target}:${reloadToken ?? 0}:${workspacePath ?? ""}`
     if (lastInitialNavigationRef.current === key) return
     lastInitialNavigationRef.current = key
 
-    window.api.browser
-      .navigate(target, { workspacePath })
+    const navigation = window.api.browser.navigate(target, { workspacePath })
+    onInitialUrlHandled?.(initialUrl)
+    void navigation
       .then((nextState) => {
         applyBrowserState(nextState)
         if (nextState.error) {
@@ -749,7 +777,7 @@ export function BrowserPanel({
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Initial URL open failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "HTML 预览加载失败")
       })
-  }, [applyBrowserState, initialUrl, reloadToken, reportBrowserError, workspacePath])
+  }, [applyBrowserState, initialUrl, onInitialUrlHandled, reloadToken, reportBrowserError, workspacePath])
 
   const navigate = useCallback(
     async (event?: React.FormEvent) => {
@@ -967,21 +995,21 @@ export function BrowserPanel({
   const externalBrowserUrl = normalizeExternalBrowserUrl(urlInput || state.url)
   const externalBrowserOpenDisabled =
     !externalBrowserUrl || isInitialBrowserPage(externalBrowserUrl)
-  const toggleFullscreen = (): void => {
-    setIsFullscreen((prev) => !prev)
-  }
-
   return (
-    <div ref={panelRef} className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
+    <div ref={panelRef} className={cn("flex h-full min-h-0 flex-col overflow-hidden bg-background", compact && "@container/browser")}>
       <BrowserDeviceToolbar
         onSettingsChange={updateDeviceSettings}
         scale={devicePreviewScale}
         settings={deviceSettings}
       >
         {(deviceToolbarToggle) => (
-          <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border bg-background-elevated px-2">
+          <div className={cn(
+            "flex h-10 shrink-0 items-center gap-1 border-b border-border bg-background-elevated px-2",
+            compact && "@max-[460px]/browser:h-auto @max-[460px]/browser:flex-wrap @max-[460px]/browser:justify-between @max-[460px]/browser:gap-x-0 @max-[460px]/browser:py-1 @max-[272px]/browser:[&>button]:size-7"
+          )}>
             <BrowserOptionsMenu
               browserCreated={state.created}
+              compact={compact}
               zoomFactor={state.zoomFactor}
               onZoomChange={(zoomFactor) => void updateBrowserZoom(zoomFactor)}
             />
@@ -1019,7 +1047,10 @@ export function BrowserPanel({
                 ).then(applyBrowserState)
               }
             />
-            <form onSubmit={navigate} className="flex min-w-0 flex-1 items-center">
+            <form onSubmit={navigate} className={cn(
+              "flex min-w-0 flex-1 items-center",
+              compact && "@max-[460px]/browser:order-last @max-[460px]/browser:basis-full"
+            )}>
               <div className="relative flex min-w-0 flex-1 items-center">
                 <Globe2 className="pointer-events-none absolute left-2 size-4 text-muted-foreground/70" />
                 <input
@@ -1033,7 +1064,8 @@ export function BrowserPanel({
                     isUrlFocusedRef.current = false
                     setIsUrlFocused(false)
                   }}
-                  placeholder="localhost:5173"
+                  aria-label={compact ? "网址" : undefined}
+                  placeholder={compact ? "输入或粘贴网址" : "localhost:5173"}
                   className="h-8 w-full rounded-md border border-border bg-background px-8 text-[12px] text-foreground outline-none transition-colors placeholder:text-muted-foreground/60 focus:border-status-warning/70"
                 />
                 {urlInput && (
@@ -1097,7 +1129,7 @@ export function BrowserPanel({
               popoverContent={isFullscreen ? "缩小全屏" : "全屏预览"}
               aria-label={isFullscreen ? "缩小全屏" : "全屏预览"}
               aria-pressed={isFullscreen}
-              onClick={toggleFullscreen}
+              onClick={() => changeFullscreen(!isFullscreen)}
             />
           </div>
         )}
@@ -1124,7 +1156,13 @@ export function BrowserPanel({
       >
         {/* Keep the welcome panel mounted so any dialogs launched from it are not
             immediately unmounted by the BrowserView modal-hide guard. */}
-        {showBrowserWelcome && <BrowserWelcomePanel />}
+        {showBrowserWelcome && (compact ? (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-background px-4 text-center">
+            <Globe2 aria-hidden className="size-8 text-muted-foreground" strokeWidth={1.6} />
+            <h2 className="text-base font-medium text-foreground">浏览器</h2>
+            <p className="text-sm text-muted-foreground">粘贴或输入 URL 以打开网页。</p>
+          </div>
+        ) : <BrowserWelcomePanel />)}
         {isHiddenByModalDialog && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-background p-6">
             <div className="max-w-xs text-center">
@@ -1227,6 +1265,21 @@ export function BrowserPanel({
             onClick={() => setRecordingBoxOpen((open) => !open)}
           />
         </div>
+        {compact && <Dialog>
+          <DialogTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-sm" className="mr-1" title="浏览器设置" aria-label="浏览器设置">
+              <Settings2 aria-hidden className="size-4" />
+            </Button>
+          </DialogTrigger>
+          <DialogContent aria-describedby={undefined}>
+            <DialogTitle>浏览器设置</DialogTitle>
+            <div className="flex flex-wrap items-center gap-3"><BrowserGuideLink /><BrowserExtensionLink /></div>
+            <BrowserCdpConfigCard
+              title="开启进阶自动化能力"
+              description="在此开启 AI 浏览器操控和 Chrome 登录数据导入。保存后重启应用即可生效。"
+            />
+          </DialogContent>
+        </Dialog>}
       </div>
 
       {consoleOpen && (

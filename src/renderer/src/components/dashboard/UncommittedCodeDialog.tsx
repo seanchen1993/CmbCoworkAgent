@@ -1,3 +1,4 @@
+import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { ChevronLeft, Info, Loader2, MessagesSquare, Search, X } from "lucide-react"
 import {
@@ -71,6 +72,7 @@ interface UncommittedDetailData {
 }
 
 export interface UncommittedScope {
+  selectedGroups?: ProjectMetricGroup[]
   upperOrgLv1?: string[]
   projectMode?: boolean
   projectId?: string
@@ -452,6 +454,7 @@ export function UncommittedCodeAnalysisPanel({
   const scopeUpperOrgLv1 = scope?.upperOrgLv1
   const scopeOptions = useMemo(
     () => ({
+      selectedGroups: scope?.selectedGroups,
       upperOrgLv1: scopeUpperOrgLv1 ?? null,
       projectMode: scope?.projectMode,
       projectId: scope?.projectId ?? null,
@@ -462,6 +465,7 @@ export function UncommittedCodeAnalysisPanel({
     }),
     [
       scopeUpperOrgLv1,
+      scope?.selectedGroups,
       scope?.projectMode,
       scope?.projectId,
       scope?.featureSlug,

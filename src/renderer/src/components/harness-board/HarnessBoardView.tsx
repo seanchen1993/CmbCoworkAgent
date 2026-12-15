@@ -52,6 +52,7 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  GripVertical,
   Hammer,
   Info,
   Loader2,
@@ -105,7 +106,14 @@ import { KnowledgeBaseSyncPanel } from "@/components/harness-board/KnowledgeBase
 import { useKnowledgeBases } from "@/components/harness-board/useKnowledgeBases"
 import { useKnowledgePreviews } from "@/components/harness-board/useKnowledgePreviews"
 import { KnowledgeDialog } from "@/components/harness-board/KnowledgeDialog"
+import { ProjectLoadErrorNotice } from "./ProjectLoadErrorNotice"
+import {
+  getProjectLoadError,
+  type ProjectLoadError,
+  type ProjectLoadErrorContext
+} from "@/lib/harness-ipc-error"
 import { ArtifactAccumulationButton } from "./ArtifactAccumulationButton"
+import { ArtifactArchiveDialog } from "./ArtifactArchiveDialog"
 import { ManagedRunIcon } from "@/components/ui/managed-run-icon"
 import { ManagedRunHistory } from "@/components/harness-board/ManagedRunHistory"
 import { ManagedRunScheduleBadge } from "./ManagedRunScheduleBadge"
@@ -118,7 +126,7 @@ import {
   createBoundedLatestTaskQueue,
   type BoundedTaskContext
 } from "@/components/harness-board/bounded-latest-task-queue"
-import { buildFeatureDeployUnitRows } from "@/lib/harness-feature-deploy-units"
+import { buildFeatureDeployUnitRows } from "../../../../shared/harness-feature-deploy-units"
 import { createHarnessFeatureThread } from "@/lib/harness-feature-thread"
 import { setPendingHarnessNextAction } from "@/lib/harness-next-action"
 import { getHarnessRunNextAction } from "@/lib/harness-run-next-action"
@@ -146,7 +154,8 @@ import {
 } from "@/lib/harness-sidebar-project-lookup"
 import { canCurrentUserViewMarketItem, getMarketViewerIdCandidates } from "@/lib/market-visibility"
 import { buildUploaderIdCandidates } from "@/lib/skill-data-service"
-import { readStoredStringSet, sortPinnedFirst, toggleStoredStringSet } from "@/lib/sidebar-pinning"
+import { sidebarFeatureTime, sortSidebarGroups } from "@/lib/harness-sidebar-order"
+import { readStoredStringSet, toggleStoredStringSet } from "@/lib/sidebar-pinning"
 import { cn } from "@/lib/utils"
 import { useAppStore } from "@/lib/store"
 import {
@@ -208,10 +217,13 @@ import type {
 import {
   HARNESS_SOURCE,
   MANAGED_RUN_STATUS_LABELS,
+  sidebarFeatureKey,
   type HarnessDeployUnitConfig,
+  type HarnessProjectOrder,
   type HarnessSessionWorkspace,
   type ManagedRunViewStatus
 } from "../../../../shared/harness-board-types"
+import { getHarnessFeatureNameError } from "../../../../shared/harness-feature-name"
 import type { KnowledgeBaseListResult } from "../../../../shared/knowledge-base-types"
 import {
   filterProjectDialogInstalledAdapters,
@@ -236,7 +248,15 @@ import {
   readHarnessProjectDetailCache,
   takeHarnessProjectDetailBatch
 } from "./harness-board-cache"
-import { getHarnessViewportWindow, windowHarnessProjectGroups } from "./harness-board-render-window"
+import { ProjectItems, ProjectViewControls } from "./ProjectViewControls"
+import {
+  applyProjectOrder,
+  projectActivity,
+  projectOrderKey,
+  useProjectPreferences
+} from "./project-arrangement"
+import { windowHarnessProjectGroups } from "./harness-board-render-window"
+import { parseHookTimestamp } from "../../../../shared/hook-time"
 
 const harnessActionButtonClassName =
   "cursor-pointer group relative overflow-hidden rounded-md shadow-sm transition-all duration-200 hover:-translate-y-px hover:shadow-md"
@@ -405,7 +425,6 @@ function buildDeployUnitMappingSavePayload(mappings: HarnessDeployUnitConfig[]):
 
 interface SystemGroup {
   systemCode: string
-  systemName: string
   projects: HarnessProjectListItem[]
 }
 
@@ -493,6 +512,7 @@ type ProjectFeatureSessionGroupSection = "current" | "project" | "other"
 type ProjectFeatureSidebarProject = Omit<HarnessProjectListItem, "lifecycle"> & {
   lifecycle: {
     status: HarnessProjectListItem["lifecycle"]["status"] | "deleted"
+    createAt?: string
   }
 }
 
@@ -831,13 +851,6 @@ function buildHarnessSessionIndex(threads: Thread[]): HarnessSessionIndex {
   }
 
   return { byProject, byProjectSlug, projectSessionsByProject }
-}
-
-function getProjectSessions(
-  index: HarnessSessionIndex,
-  projectId: string
-): HarnessSessionBinding[] {
-  return index.byProject.get(projectId) ?? []
 }
 
 function getFeatureSessions(
@@ -3389,15 +3402,9 @@ function FeatureCreateDialog({
   const [botTarget, setBotTarget] = useState<BotFeatureTarget | null>(null)
   const isFeatureNameComposingRef = useRef(false)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
-  useEffect(() => {
-    setBotTarget(null)
-    isFeatureNameComposingRef.current = false
-    setIsFeatureNameComposing(false)
-  }, [project?.projectId, mode])
   const editing = mode === "edit"
-  const featureNameError = isFeatureNameComposing
-    ? null
-    : getHarnessNameError("特性名称", featureName)
+  const featureNameError =
+    isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
   const selectedTemplate = selectedWorkflowTemplate(workflowConfig, workflowTemplate)
   const customWorkflowSelected = isCustomWorkflowTemplate(selectedTemplate)
   const customRequiredNodeIds = requiredWorkflowNodeIds(workflowConfig, workflowTemplate)
@@ -4426,15 +4433,22 @@ function FeatureCard({
 
 function ProjectBadgeRow({
   project,
+  list,
   children
 }: {
   project: HarnessProjectListItem
+  list: boolean
   children?: ReactNode
 }): React.JSX.Element {
   return (
     <div className="flex min-w-0 items-center">
       {children}
-      <span className="mx-1 max-w-[100px] truncate text-xs text-muted-foreground">
+      <span
+        className={cn(
+          "mx-1 min-w-0 truncate text-xs text-muted-foreground",
+          list ? "max-w-[45%]" : "max-w-[100px]"
+        )}
+      >
         / {project.projectCode}
       </span>
       {project.projectFromLean && (
@@ -4447,6 +4461,9 @@ function ProjectBadgeRow({
 }
 
 function ProjectCard({
+  list,
+  draggable,
+  preview,
   project,
   detail,
   loading,
@@ -4461,6 +4478,9 @@ function ProjectCard({
   onProjectVisible,
   onOpenProject
 }: {
+  list: boolean
+  draggable: boolean
+  preview: boolean
   project: HarnessProjectListItem
   detail?: HarnessProjectDetailViewModel
   loading: boolean
@@ -4487,7 +4507,7 @@ function ProjectCard({
   const archivedStatus: HarnessStatus = { label: "已归档", uiKind: "archived" }
 
   useEffect(() => {
-    if (archived || !projectCode) return
+    if (preview || archived || !projectCode) return
     const element = cardRef.current
     if (!element) return
 
@@ -4509,7 +4529,7 @@ function ProjectCard({
     observer.observe(element)
 
     return () => observer.disconnect()
-  }, [archived, onProjectVisible, project, projectCode])
+  }, [archived, onProjectVisible, preview, project, projectCode])
 
   const doneCount = runs.filter(
     (run) => run.overallStatus.uiKind === "done" || run.overallStatus.uiKind === "ok"
@@ -4537,10 +4557,11 @@ function ProjectCard({
   return (
     <article
       ref={cardRef}
+      data-project-card=""
       role="button"
       tabIndex={0}
       className={cn(
-        "mt-2 group relative w-[360px] flex-none cursor-pointer overflow-hidden rounded-xl border border-border/80 bg-background-elevated/90 shadow-sm transition-all duration-200 hover:-translate-y-1 hover:border-primary/40 hover:shadow-[0_18px_45px_rgb(41_37_36/0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group relative block h-full min-w-0 @container cursor-pointer overflow-hidden rounded-xl border border-border/80 bg-background-elevated/90 shadow-sm transition-all duration-200 hover:border-primary/40 hover:shadow-[0_18px_45px_rgb(41_37_36/0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         archived && "bg-muted/45 opacity-85"
       )}
       onClick={() => onOpenProject(project.projectId)}
@@ -4554,7 +4575,7 @@ function ProjectCard({
       <div
         aria-hidden="true"
         className={cn(
-          "absolute inset-x-0 top-0 h-1",
+          list ? "absolute inset-y-0 left-0 w-1" : "absolute inset-x-0 top-0 h-1",
           archived
             ? "bg-muted-foreground/45"
             : riskCount > 0 || pluginCompatibilityMessage
@@ -4568,31 +4589,48 @@ function ProjectCard({
         aria-hidden="true"
         className="pointer-events-none absolute -right-14 -top-16 size-36 rounded-full bg-primary/10 opacity-0 blur-3xl transition-opacity duration-300 group-hover:opacity-100"
       />
-      <div className="relative p-3">
-        <div className="flex min-w-0 items-start justify-between gap-2">
-          <div className="flex">
-            <div className="min-w-0">
-              <ProjectBadgeRow project={project}>
-                <h2 className="truncate text-[15px] font-semibold max-w-[150px]">{project.name}</h2>
-              </ProjectBadgeRow>
-              <div className="mt-1.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
-                {project.description}
-              </div>
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <ProjectActionMenu
-              project={project}
-              archiving={archiving}
-              deleting={deleting}
-              onEdit={() => onEditProject(project)}
-              onArchive={() => onArchiveProject(project)}
-              onDelete={() => onDeleteProject(project)}
+      <div
+        className={cn(
+          "relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 p-3",
+          list &&
+            "@2xl:grid-cols-[minmax(0,1fr)_minmax(240px,35%)_120px_auto] @2xl:items-center @2xl:gap-x-3"
+        )}
+      >
+        <div className="flex min-w-0 items-start gap-1.5">
+          {draggable && (
+            <GripVertical
+              aria-hidden="true"
+              className={cn(
+                "mt-1 size-4 shrink-0 cursor-grab touch-none text-muted-foreground",
+                !list &&
+                  "opacity-35 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+              )}
             />
+          )}
+          <div className="min-w-0 flex-1">
+            <ProjectBadgeRow project={project} list={list}>
+              <h2
+                className={cn(
+                  "min-w-0 truncate text-[15px] font-semibold",
+                  !list && "max-w-[150px]"
+                )}
+                title={project.name}
+              >
+                {project.name}
+              </h2>
+            </ProjectBadgeRow>
+            <div className="mt-1.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
+              {project.description}
+            </div>
           </div>
         </div>
 
-        <div className="mt-3 rounded-lg border border-border/70 bg-muted/25 p-2.5">
+        <div
+          className={cn(
+            "col-span-full mt-3 rounded-lg border border-border/70 bg-muted/25 p-2.5",
+            list && "@2xl:col-auto @2xl:mt-0 @2xl:border-0 @2xl:bg-transparent @2xl:p-0"
+          )}
+        >
           {archived ? (
             <div className="flex min-h-[48px] flex-wrap items-center gap-1.5">
               {pluginCompatibilityMessage && (
@@ -4647,7 +4685,12 @@ function ProjectCard({
           )}
         </div>
 
-        <div className="mt-2.5 flex min-w-0 items-center justify-end border-t border-border/70 pt-2.5 text-[11px] text-muted-foreground empty:hidden">
+        <div
+          className={cn(
+            "col-span-full mt-2.5 flex min-w-0 items-center justify-end border-t border-border/70 pt-2.5 text-[11px] text-muted-foreground empty:hidden",
+            list && "@2xl:col-auto @2xl:mt-0 @2xl:border-0 @2xl:pt-0"
+          )}
+        >
           {pluginUpdateInfo ? (
             <ProjectPluginUpdateButton
               pluginUpdateInfo={pluginUpdateInfo}
@@ -4665,6 +4708,16 @@ function ProjectCard({
             )
           ) : null}
         </div>
+        <div className={cn("col-start-2 row-start-1", list && "@2xl:col-start-4")}>
+          <ProjectActionMenu
+            project={project}
+            archiving={archiving}
+            deleting={deleting}
+            onEdit={() => onEditProject(project)}
+            onArchive={() => onArchiveProject(project)}
+            onDelete={() => onDeleteProject(project)}
+          />
+        </div>
       </div>
     </article>
   )
@@ -4672,6 +4725,10 @@ function ProjectCard({
 
 function SystemSection({
   group,
+  list,
+  order,
+  onMove,
+  onDraggingChange,
   visibleProjects,
   detailsByProjectId,
   loadingDetailIds,
@@ -4687,6 +4744,10 @@ function SystemSection({
   onOpenProject
 }: {
   group: SystemGroup
+  list: boolean
+  order: string[]
+  onMove: (ids: string[]) => void
+  onDraggingChange: (active: boolean) => void
   visibleProjects: readonly HarnessProjectListItem[]
   detailsByProjectId: Record<string, HarnessProjectDetailViewModel>
   loadingDetailIds: Set<string>
@@ -4704,9 +4765,7 @@ function SystemSection({
   onProjectVisible: (project: HarnessProjectListItem) => void
   onOpenProject: (projectId: string) => void
 }): React.JSX.Element {
-  const [expanded, setExpanded] = useState(false)
-  const stripRef = useRef<HTMLDivElement | null>(null)
-  const [stripViewport, setStripViewport] = useState({ scrollLeft: 0, width: 1_200 })
+  const [expanded, setExpanded] = useState(true)
   const featureCount = group.projects.reduce(
     (count, project) => count + (detailsByProjectId[project.projectId]?.runs.length ?? 0),
     0
@@ -4730,40 +4789,12 @@ function SystemSection({
       ).length ?? 0),
     0
   )
-  const projectWindow = expanded
-    ? { start: 0, end: visibleProjects.length, beforePx: 0, afterPx: 0 }
-    : getHarnessViewportWindow(
-        visibleProjects.length,
-        stripViewport.scrollLeft,
-        stripViewport.width,
-        376,
-        2
-      )
-  const mountedProjects = visibleProjects.slice(projectWindow.start, projectWindow.end)
-
-  useLayoutEffect(() => {
-    const element = stripRef.current
-    if (!element || typeof ResizeObserver === "undefined") return
-    const update = (): void => {
-      setStripViewport({ scrollLeft: element.scrollLeft, width: element.clientWidth })
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-
   return (
     <section className={cn(harnessSurfaceClassName, "space-y-4 overflow-hidden p-4")}>
       <div className="flex min-w-0 flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0">
-          <div className={"flex space-x-2 items-center"}>
-            <h2 className="mt-1 truncate text-xl font-semibold tracking-tight">
-              {group.systemCode}
-            </h2>
-            <div className="mt-1 truncate text-sm text-muted-foreground">{group.systemName}</div>
-          </div>
-        </div>
+        <h2 className="min-w-0 truncate text-xl font-semibold tracking-tight">
+          {group.systemCode}
+        </h2>
         <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span className="rounded-full border border-border/80 bg-background/70 px-3 py-1">
             {group.projects.length} 个项目
@@ -4796,28 +4827,19 @@ function SystemSection({
           </Button>
         </div>
       </div>
-      <div
-        ref={stripRef}
-        className={cn("-mx-2 pb-1", expanded ? "overflow-visible" : "overflow-x-auto")}
-        onScroll={(event) => {
-          if (expanded) return
-          setStripViewport({
-            scrollLeft: event.currentTarget.scrollLeft,
-            width: event.currentTarget.clientWidth
-          })
-        }}
-      >
-        <div className={cn("flex gap-4 px-2 pb-1", expanded ? "w-full flex-wrap" : "w-max")}>
-          {!expanded && projectWindow.beforePx > 0 && (
-            <div
-              aria-hidden="true"
-              style={{ width: projectWindow.beforePx }}
-              className="shrink-0"
-            />
-          )}
-          {mountedProjects.map((project) => (
+      {expanded && (
+        <ProjectItems
+          list={list}
+          projects={visibleProjects}
+          order={order}
+          onMove={onMove}
+          onDraggingChange={onDraggingChange}
+        >
+          {(project, draggable, preview) => (
             <ProjectCard
-              key={project.projectId}
+              list={list}
+              draggable={draggable}
+              preview={preview}
               project={project}
               detail={detailsByProjectId[project.projectId]}
               loading={loadingDetailIds.has(project.projectId)}
@@ -4832,12 +4854,9 @@ function SystemSection({
               onProjectVisible={onProjectVisible}
               onOpenProject={onOpenProject}
             />
-          ))}
-          {!expanded && projectWindow.afterPx > 0 && (
-            <div aria-hidden="true" style={{ width: projectWindow.afterPx }} className="shrink-0" />
           )}
-        </div>
-      </div>
+        </ProjectItems>
+      )}
     </section>
   )
 }
@@ -5699,7 +5718,7 @@ function ProjectDetailPage({
               onProjectList={onBackToList}
             />
           </div>
-          <div className={cn(harnessPageHeaderActionsClassName, "mt-0")}>
+          <div className={harnessPageHeaderActionsClassName}>
             {detail?.systemConstraintUpdate && (
               <TooltipProvider delayDuration={80}>
                 <Tooltip>
@@ -5745,17 +5764,18 @@ function ProjectDetailPage({
             )}
             <Button
               variant="ghost"
-              size="sm"
-              className={harnessDetailSecondaryButtonClassName}
+              size="icon-sm"
+              aria-label="编辑项目配置"
+              title="编辑项目配置"
               onClick={() => onEditProject(project)}
             >
               <Pencil className="size-4" />
-              编辑项目配置
             </Button>
             <Button
               variant="ghost"
-              size="sm"
-              className={harnessDetailRefreshButtonClassName}
+              size="icon-sm"
+              aria-label="刷新"
+              title="刷新"
               onClick={() => onRefresh(project.projectId)}
             >
               {loading ? (
@@ -5763,9 +5783,10 @@ function ProjectDetailPage({
               ) : (
                 <RefreshCw className="size-4" />
               )}
-              刷新
             </Button>
-            {!archived && (
+            {archived ? (
+              <span aria-hidden="true" className={harnessDetailPrimaryButtonClassName} />
+            ) : (
               <Button
                 size="sm"
                 className={cn(harnessDetailPrimaryButtonClassName, harnessActionButtonClassName)}
@@ -6182,6 +6203,8 @@ function FeatureDetailPage({
   onBackToList,
   onBackToProject,
   onEditDeployUnits,
+  knowledgeBases,
+  onArtifactsArchived,
   onRefresh,
   managedScheduleRefreshRevision,
   onFeatureImManagementSaved,
@@ -6203,6 +6226,8 @@ function FeatureDetailPage({
   onBackToList: () => void
   onBackToProject: () => void
   onEditDeployUnits: () => void
+  knowledgeBases: KnowledgeBaseListResult | null
+  onArtifactsArchived: (knowledgeBaseId: string) => void
   onRefresh: () => void | Promise<void>
   managedScheduleRefreshRevision: number
   onFeatureImManagementSaved: (projectId: string, featureId: string, enabled: boolean) => void
@@ -6997,18 +7022,14 @@ function FeatureDetailPage({
             />
           </div>
           {effectiveActiveDetailTab === "feature" && (
-            <div className={cn(harnessPageHeaderActionsClassName, "pt-0")}>
+            <div className={harnessPageHeaderActionsClassName}>
               <TooltipProvider delayDuration={150}>
                 <div className="flex shrink-0 items-center gap-px">
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className={cn(
-                      harnessDetailSecondaryButtonClassName,
-                      "w-[160px]",
-                      managedRunIsRunning ? "text-status-critical" : "text-status-info"
-                    )}
+                    className={managedRunIsRunning ? "text-status-critical" : "text-status-info"}
                     onClick={() => {
                       if (managedRunIsRunning) {
                         void handleManagedRunChange(false)
@@ -7033,7 +7054,7 @@ function FeatureDetailPage({
                     ) : (
                       <ManagedRunIcon />
                     )}
-                    {managedRunIsRunning ? "停止托管运行" : "托管运行当前特性"}
+                    {managedRunIsRunning ? "停止托管运行" : "托管运行"}
                   </Button>
                   {!managedRunIsRunning && (
                     <Tooltip>
@@ -7053,6 +7074,17 @@ function FeatureDetailPage({
                   )}
                 </div>
               </TooltipProvider>
+              {detail && (
+                <ArtifactArchiveDialog
+                  key={detailKey}
+                  projectId={detail.project.projectId}
+                  slug={detail.run.slug}
+                  knowledgeBases={knowledgeBases?.knowledgeBases ?? []}
+                  formatError={cleanIpcError}
+                  onArchived={onArtifactsArchived}
+                  disabled={loading || projectInteractionDisabled}
+                />
+              )}
               {detail?.artifactAccumulation && (
                 <ArtifactAccumulationButton
                   disabled={loading || projectInteractionDisabled}
@@ -7065,19 +7097,20 @@ function FeatureDetailPage({
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
-                className={cn(harnessDetailSecondaryButtonClassName, "w-[176px]")}
+                size="icon-sm"
+                aria-label="编辑特性配置"
+                title="编辑特性配置"
                 onClick={onEditDeployUnits}
                 disabled={loading || !detail || projectInteractionDisabled}
               >
                 <Pencil className="size-4" />
-                编辑特性配置
               </Button>
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
-                className={harnessDetailRefreshButtonClassName}
+                size="icon-sm"
+                aria-label="刷新"
+                title="刷新"
                 onClick={onRefresh}
                 disabled={loading || !detail || projectInteractionDisabled}
               >
@@ -7086,7 +7119,6 @@ function FeatureDetailPage({
                 ) : (
                   <RefreshCw className="size-4" />
                 )}
-                刷新
               </Button>
               <Button
                 type="button"
@@ -8216,6 +8248,9 @@ export function HarnessBoardView({
   const [catalogSummary, setCatalogSummary] = useState<HarnessBoardCatalogPageResult["summary"]>({
     totalProjects: initialCatalogSnapshot?.projects.length ?? 0,
     matchedProjects: initialCatalogSnapshot?.projects.length ?? 0,
+    matchedArchivedProjects:
+      initialCatalogSnapshot?.projects.filter((item) => item.lifecycle.status === "archived")
+        .length ?? 0,
     activeProjects:
       initialCatalogSnapshot?.projects.filter((item) => item.lifecycle.status !== "archived")
         .length ?? 0,
@@ -8301,6 +8336,7 @@ export function HarnessBoardView({
     useState<string[]>([])
   const [selectedDeployUnitIds, setSelectedDeployUnitIds] = useState<Set<string>>(new Set())
   const [projectModeTab, setProjectModeTab] = useHarnessRouteState("projects")
+  const [archivedKnowledgeBaseId, setArchivedKnowledgeBaseId] = useState<string | null>(null)
   const {
     result: knowledgeBaseResult,
     loading: knowledgeBaseLoading,
@@ -8309,7 +8345,8 @@ export function HarnessBoardView({
     projectModeTab === "constraint-sync" ||
       dialogOpen ||
       editingProject !== null ||
-      selectedProjectId !== null,
+      selectedProjectId !== null ||
+      runDetail !== null,
     cleanIpcError
   )
   const [syncingKnowledgeBaseIds, setSyncingKnowledgeBaseIds] = useState<Set<string>>(new Set())
@@ -8325,7 +8362,15 @@ export function HarnessBoardView({
   const [creatingFeatureProjectId, setCreatingFeatureProjectId] = useState<string | null>(null)
   const [updatingFeatureDeployUnits, setUpdatingFeatureDeployUnits] = useState(false)
   const [updatingPluginNames, setUpdatingPluginNames] = useState<Set<string>>(new Set())
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<ProjectLoadError | null>(null)
+  const reportLoadError = useCallback(
+    (error: unknown, context: ProjectLoadErrorContext, preserveExisting = false): void => {
+      const failure = getProjectLoadError(error, context)
+      if (!failure) return
+      setLoadError((current) => (preserveExisting && current ? current : failure))
+    },
+    []
+  )
   const [deployUnitMappings, setDeployUnitMappings] = useState<HarnessDeployUnitConfig[]>([])
   const [deployUnitMappingsLoading, setDeployUnitMappingsLoading] = useState(true)
   const [deployUnitMappingsSaving, setDeployUnitMappingsSaving] = useState(false)
@@ -8897,7 +8942,11 @@ export function HarnessBoardView({
         }
       } catch (error) {
         if (reportError && generation === detailLoadGenerationRef.current) {
-          setLoadError(cleanIpcError(error))
+          reportLoadError(error, {
+            operation: "加载项目详情",
+            channel: "harnessBoard:getProjectDetail",
+            projectId
+          })
         }
       } finally {
         if (showLoading && generation === detailLoadGenerationRef.current) {
@@ -8908,7 +8957,7 @@ export function HarnessBoardView({
         }
       }
     },
-    []
+    [reportLoadError]
   )
 
   const closeProjectDialogAdapterSession = useCallback((): void => {
@@ -9013,7 +9062,11 @@ export function HarnessBoardView({
       startTransition(() => setDetailsByProjectId(nextDetails))
     } catch (error) {
       if (generation === detailLoadGenerationRef.current) {
-        setLoadError((current) => current ?? cleanIpcError(error))
+        reportLoadError(
+          error,
+          { operation: "批量加载项目详情", channel: "harnessBoard:getProjectDetails", projectIds },
+          true
+        )
       }
     } finally {
       detailBatchInFlightRef.current = false
@@ -9029,7 +9082,7 @@ export function HarnessBoardView({
         }
       }
     }
-  }, [isOfflineHistoryOpen, scheduleProjectDetailDrain])
+  }, [isOfflineHistoryOpen, reportLoadError, scheduleProjectDetailDrain])
   drainProjectDetailQueueRef.current = () => void drainProjectDetailQueue()
 
   const queueProjectDetails = useCallback(
@@ -9067,10 +9120,51 @@ export function HarnessBoardView({
     [queueProjectDetails, scheduleEnterpriseProjectDetailQuery]
   )
 
+  const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
+  const [featureTimes, setFeatureTimes] = useState<Record<string, number>>({})
+  const refreshFeatureTimes = useCallback(() => {
+    void window.api.harnessBoard
+      .sidebarFeatureTimes()
+      .then(setFeatureTimes)
+      .catch(() => {
+        // Keep known times and use the earliest session for missing bindings.
+      })
+  }, [])
+  useEffect(refreshFeatureTimes, [refreshFeatureTimes])
+  const { prefs, save: savePreferences, ready: preferencesReady } = useProjectPreferences()
+  const [orderedIds, setOrderedIds] = useState<string[]>([])
+  const projectOrder = useMemo<HarnessProjectOrder>(() => {
+    if (prefs.mode === "created") return { mode: "created" }
+    const activity = projectActivity(
+      harnessSessionIndex.byProject,
+      harnessSessionIndex.projectSessionsByProject
+    )
+    return prefs.mode === "manual"
+      ? { mode: "manual", ids: prefs.ids, activity }
+      : { mode: "active", activity }
+  }, [harnessSessionIndex, prefs.ids, prefs.mode])
+  const orderKey = useMemo(() => projectOrderKey(projectOrder, projects), [projectOrder, projects])
+  const draggingRef = useRef(false)
+  const [dragging, setDragging] = useState(false)
+  const handleDraggingChange = useCallback((active: boolean) => {
+    draggingRef.current = active
+    setDragging(active)
+  }, [])
+  const orderRef = useRef(projectOrder)
+  orderRef.current = projectOrder
+  const requestedOrder = useRef("")
+  const projectListSelected =
+    selectedProjectId === null && selectedFeature === null && selectedProjectSession === null
+
   const loadProjects = useCallback(
     async (options: { force?: boolean } = {}) => {
+      if (draggingRef.current) {
+        requestedOrder.current = ""
+        return
+      }
       const requestId = ++loadProjectsRequestIdRef.current
       if (options.force) {
+        refreshFeatureTimes()
         sidebarProjectLookupGenerationRef.current += 1
         sidebarProjectLookupQueueRef.current.clear()
         sidebarProjectLookupPendingIdsRef.current.clear()
@@ -9085,17 +9179,26 @@ export function HarnessBoardView({
       setLoadingProjects(projectsRef.current.length === 0)
       setLoadError(null)
       try {
+        const requested = orderRef.current
+        requestedOrder.current = projectOrderKey(requested, projectsRef.current)
         const page = await window.api.harnessBoard.catalogPage({
           requestScope: "board",
+          projectOrder: requested,
           projectCursor: projectPageCursor,
           projectLimit: PROJECT_CATALOG_PAGE_SIZE,
           registryLimit: 64,
           query: catalogQuery
         })
         if (requestId !== loadProjectsRequestIdRef.current) return
+        if (draggingRef.current) {
+          requestedOrder.current = ""
+          return
+        }
         const items = page.projects
+        requestedOrder.current = projectOrderKey(requested, items)
         const registry = page.registry
         setProjects(items)
+        setOrderedIds(page.orderedActiveIds ?? [])
         setProjectNextCursor(page.projectNextCursor)
         setRegistryNextCursor(page.registryNextCursor)
         setCatalogSummary(page.summary)
@@ -9126,14 +9229,17 @@ export function HarnessBoardView({
         )
       } catch (error) {
         if (requestId !== loadProjectsRequestIdRef.current) return
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "加载项目列表",
+          channel: "harnessBoard:catalogPage"
+        })
       } finally {
         if (requestId === loadProjectsRequestIdRef.current) {
           setLoadingProjects(false)
         }
       }
     },
-    [catalogQuery, pluginVersion, projectPageCursor]
+    [catalogQuery, pluginVersion, projectPageCursor, refreshFeatureTimes, reportLoadError]
   )
 
   useEffect(() => {
@@ -9146,8 +9252,19 @@ export function HarnessBoardView({
   }, [query])
 
   useEffect(() => {
-    void loadProjects()
-  }, [loadProjects])
+    if (preferencesReady) void loadProjects()
+  }, [loadProjects, preferencesReady])
+
+  useEffect(() => {
+    if (
+      preferencesReady &&
+      !dragging &&
+      projectListSelected &&
+      requestedOrder.current !== orderKey
+    ) {
+      void loadProjects()
+    }
+  }, [dragging, loadProjects, orderKey, preferencesReady, projectListSelected])
 
   useEffect(() => {
     let active = true
@@ -9174,6 +9291,9 @@ export function HarnessBoardView({
       void window.api.harnessBoard.cancelCatalogRequests("board").catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-registry").catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-sidebar").catch(() => undefined)
+      void window.api.harnessBoard
+        .cancelCatalogRequests("board-feature-times")
+        .catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-settings").catch(() => undefined)
       void window.api.harnessBoard.cancelKnowledgePreviewRequests().catch(() => undefined)
       detailLoadGenerationRef.current += 1
@@ -9416,7 +9536,14 @@ export function HarnessBoardView({
         if (!cancelled) setRunDetail(detail)
       })
       .catch((error) => {
-        if (!cancelled) setLoadError(cleanIpcError(error))
+        if (!cancelled) {
+          reportLoadError(error, {
+            operation: "加载特性详情",
+            channel: "harnessBoard:getRunDetail",
+            projectId: selectedFeature.projectId,
+            featureSlug: selectedFeature.slug
+          })
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingRun(false)
@@ -9428,7 +9555,7 @@ export function HarnessBoardView({
         .stopWatchRefs(`run:${selectedFeature.projectId}:${selectedFeature.slug}`)
         .catch(() => undefined)
     }
-  }, [selectedFeature, selectedFeatureProjectDetail])
+  }, [reportLoadError, selectedFeature, selectedFeatureProjectDetail])
 
   useEffect(() => {
     return window.api.harnessBoard.onWatchRefsChanged((event) => {
@@ -9545,13 +9672,18 @@ export function HarnessBoardView({
           reportError: false
         })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "刷新特性详情",
+          channel: "harnessBoard:getRunDetail",
+          projectId: selectedFeature.projectId,
+          featureSlug: selectedFeature.slug
+        })
         if (options.rethrow) throw error
       } finally {
         setLoadingRun(false)
       }
     },
-    [loadProjectDetail, selectedFeature]
+    [loadProjectDetail, reportLoadError, selectedFeature]
   )
 
   const { activeSystemGroups, archivedSystemGroups } = useMemo<{
@@ -9569,7 +9701,6 @@ export function HarnessBoardView({
       } else {
         targetMap.set(project.systemId, {
           systemCode: project.systemId,
-          systemName: project.systemName,
           projects: [project]
         })
       }
@@ -9600,13 +9731,14 @@ export function HarnessBoardView({
         ),
     [archivedSystemGroups]
   )
-  const archivedProjectCount = useMemo(() => archivedProjects.length, [archivedProjects])
+  const archivedProjectCount = catalogSummary.matchedArchivedProjects
   const activeProjectWindows = useMemo(
     () => windowHarnessProjectGroups(activeSystemGroups, PROJECT_CATALOG_PAGE_SIZE),
     [activeSystemGroups]
   )
   const renderedArchivedProjects = useMemo(() => archivedProjects, [archivedProjects])
   const visibleProjectCount = catalogSummary.matchedProjects
+  const draggableOrder = query.trim() || catalogQuery ? [] : orderedIds
 
   const resetCreateForm = useCallback(() => {
     setForm(createEmptyProjectForm())
@@ -9832,12 +9964,16 @@ export function HarnessBoardView({
         }
         await loadProjects({ force: true })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "归档项目",
+          channel: "harnessBoard:archiveProject",
+          projectId: project.projectId
+        })
       } finally {
         setArchivingProjectId(null)
       }
     },
-    [archivingProjectId, loadProjects, selectedProjectId]
+    [archivingProjectId, loadProjects, reportLoadError, selectedProjectId]
   )
 
   const handleDeleteProject = useCallback(
@@ -9861,12 +9997,16 @@ export function HarnessBoardView({
         }
         await loadProjects({ force: true })
       } catch (error) {
-        setLoadError(cleanIpcError(error))
+        reportLoadError(error, {
+          operation: "删除项目",
+          channel: "harnessBoard:deleteProject",
+          projectId: project.projectId
+        })
       } finally {
         setDeletingProjectId(null)
       }
     },
-    [deletingProjectId, loadProjects, selectedProjectId]
+    [deletingProjectId, loadProjects, reportLoadError, selectedProjectId]
   )
 
   const handleConfirmProjectAction = useCallback((): void => {
@@ -10095,7 +10235,7 @@ export function HarnessBoardView({
       setFeatureError("特性名称不能为空")
       return
     }
-    const featureNameError = getHarnessNameError("特性名称", feature)
+    const featureNameError = getHarnessFeatureNameError(feature)
     if (featureNameError) {
       setFeatureError(featureNameError)
       return
@@ -10156,6 +10296,7 @@ export function HarnessBoardView({
         ...(hasSelectedDeployUnits ? { selectedDeployUnits } : {}),
         ...workflowInput
       })
+      refreshFeatureTimes()
 
       let requirementThreadId: string | null = null
       if (requirementProjectChoice) {
@@ -10211,6 +10352,7 @@ export function HarnessBoardView({
     featureWorkspace,
     deployUnitMappingsDirty,
     loadProjectDetail,
+    refreshFeatureTimes,
     createThread,
     requirementProjectChoice,
     selectThread
@@ -10220,7 +10362,6 @@ export function HarnessBoardView({
     () => new Map(threads.map((thread) => [thread.thread_id, thread])),
     [threads]
   )
-  const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
   const sidebarProjects = useMemo(() => {
     const byId = new Map(projects.map((project) => [project.projectId, project]))
     for (const project of Object.values(sidebarProjectsById)) byId.set(project.projectId, project)
@@ -10871,7 +11012,7 @@ export function HarnessBoardView({
           const next = new Set(current)
           const projectExpanded = next.delete(`project:${route.projectId}`)
           const featureExpanded = route.kind === "featureSession" &&
-            next.delete(`feature:${route.projectId}:${route.slug}`)
+            next.delete(sidebarFeatureKey(route.projectId, route.slug))
           return projectExpanded || featureExpanded ? next : current
         })
         if (project.lifecycle.status === "archived") setSearchArchivedProjectId(project.projectId)
@@ -11023,15 +11164,7 @@ export function HarnessBoardView({
 
   const projectSidebarGroups = useMemo<ProjectSessionProjectGroup[]>(() => {
     const groups: ProjectSessionProjectGroup[] = []
-    // Detail and session selection must not change the sidebar group order.
     const knownProjectIds = new Set(sidebarProjects.map((project) => project.projectId))
-    const featureOrderByProject = new Map<string, Map<string, number>>()
-    for (const [projectId, detail] of Object.entries(detailsByProjectId)) {
-      featureOrderByProject.set(
-        projectId,
-        new Map(detail.runs.map((run, index) => [run.slug, index]))
-      )
-    }
 
     const makeFeatureGroups = (
       project: ProjectFeatureSidebarProject,
@@ -11039,43 +11172,28 @@ export function HarnessBoardView({
       section: ProjectFeatureSessionGroupSection,
       deleted = false
     ): ProjectFeatureSessionGroup[] => {
-      const featureGroups = Array.from(sessionsBySlug.entries())
-        .map(([slug, sessions]) => ({
-          key: `feature:${project.projectId}:${slug}`,
-          project,
-          slug,
-          title: slug,
-          sessions,
-          managedRunThreadId: deleted
-            ? undefined
-            : detailsByProjectId[project.projectId]?.runs.find((run) => run.slug === slug)
-                ?.managedRunThreadId,
-          section,
-          ...(deleted ? { deleted: true } : {})
-        }))
-        .sort((a, b) => {
-          // Keep feature group order independent from session updated_at. Message sends
-          // should move the active session inside its group, not promote the whole feature.
-          const order = featureOrderByProject.get(project.projectId)
-          const aOrder = order?.get(a.slug) ?? Number.MAX_SAFE_INTEGER
-          const bOrder = order?.get(b.slug) ?? Number.MAX_SAFE_INTEGER
-          if (aOrder !== bOrder) return aOrder - bOrder
-          return a.slug.localeCompare(b.slug, "zh-CN")
-        })
-      return sortPinnedFirst(
+      const featureGroups = Array.from(sessionsBySlug, ([slug, sessions]) => ({
+        key: sidebarFeatureKey(project.projectId, slug),
+        project,
+        slug,
+        title: slug,
+        sessions,
+        managedRunThreadId: deleted
+          ? undefined
+          : detailsByProjectId[project.projectId]?.runs.find((run) => run.slug === slug)
+              ?.managedRunThreadId,
+        section,
+        ...(deleted ? { deleted: true } : {})
+      }))
+      return sortSidebarGroups(
         featureGroups,
+        (group) => sidebarFeatureTime(featureTimes[group.key], group.sessions),
         (featureGroup) => !featureGroup.deleted && pinnedFeatureKeys.has(featureGroup.key)
       )
     }
 
     for (const project of sidebarProjects) {
-      const sessionsBySlug = new Map<string, HarnessSessionBinding[]>()
-      for (const session of getProjectSessions(harnessSessionIndex, project.projectId)) {
-        const sessions = sessionsBySlug.get(session.slug) ?? []
-        sessions.push(session)
-        sessionsBySlug.set(session.slug, sessions)
-      }
-
+      const sessionsBySlug = harnessSessionIndex.byProjectSlug.get(project.projectId) ?? new Map()
       const projectSessions = getProjectLevelSessions(harnessSessionIndex, project.projectId)
       if (sessionsBySlug.size === 0 && projectSessions.length === 0) continue
 
@@ -11125,12 +11243,14 @@ export function HarnessBoardView({
       })
     }
 
-    return sortPinnedFirst(
+    return sortSidebarGroups(
       groups,
+      (group) => parseHookTimestamp(group.project.lifecycle.createAt ?? "")?.getTime() ?? 0,
       (group) => !group.deleted && pinnedProjectIds.has(group.project.projectId)
     )
   }, [
     detailsByProjectId,
+    featureTimes,
     harnessSessionIndex,
     pinnedFeatureKeys,
     pinnedProjectIds,
@@ -11414,7 +11534,7 @@ export function HarnessBoardView({
   const handleCreateSidebarSession = useCallback(
     async (project: ProjectFeatureSidebarProject, slug: string): Promise<void> => {
       if (project.lifecycle.status === "deleted") return
-      const key = `feature:${project.projectId}:${slug}`
+      const key = sidebarFeatureKey(project.projectId, slug)
       if (creatingSidebarSessionKey) return
       setCreatingSidebarSessionKey(key)
       try {
@@ -11527,8 +11647,6 @@ export function HarnessBoardView({
   }, [])
 
   const sidebarPortalNode = useHarnessSidebarPortalNode()
-  const projectListSelected =
-    selectedProjectId === null && selectedFeature === null && selectedProjectSession === null
   const sidebarPortal = sidebarPortalNode
     ? createPortal(
         <div className="flex min-h-0 flex-1 flex-col">
@@ -11724,6 +11842,11 @@ export function HarnessBoardView({
           onBackToList={handleBackToProjectList}
           onBackToProject={handleBackToProject}
           onEditDeployUnits={openFeatureDeployUnitEditDialog}
+          knowledgeBases={knowledgeBaseResult}
+          onArtifactsArchived={(knowledgeBaseId) => {
+            setArchivedKnowledgeBaseId(knowledgeBaseId)
+            handleOpenSystemConstraints()
+          }}
           onRefresh={refreshSelectedRunDetail}
           managedScheduleRefreshRevision={managedScheduleRefreshRevision}
           onFeatureImManagementSaved={handleFeatureImManagementSaved}
@@ -11732,6 +11855,7 @@ export function HarnessBoardView({
           onActiveSessionThreadChange={searchAccessPending ? undefined : onActiveSessionThreadChange}
         />
         <FeatureCreateDialog
+          key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
           mode={featureDialogMode}
           project={featureDialogProject}
           featureName={featureName}
@@ -11805,6 +11929,7 @@ export function HarnessBoardView({
               ? knowledgeBaseResult.knowledgeBases.some(
                   (item) =>
                     selectedProject.knowledgeBaseIds.includes(item.idKey) &&
+                    item.knowledgeType === 0 &&
                     item.workspaces.some(
                       (workspace) =>
                         workspace.role === "write" && workspace.localValid && !workspace.syncing
@@ -11839,6 +11964,7 @@ export function HarnessBoardView({
           onOpenFeature={openFeatureDetail}
         />
         <FeatureCreateDialog
+          key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
           mode={featureDialogMode}
           project={featureDialogProject}
           featureName={featureName}
@@ -11943,12 +12069,7 @@ export function HarnessBoardView({
 
       <ScrollArea className="min-h-0 flex-1">
         <main className="w-full space-y-7 p-2">
-          {loadError && (
-            <div className="flex items-start gap-2 rounded-xl border border-status-critical/30 bg-status-critical/10 px-4 py-3 text-sm text-status-critical shadow-sm">
-              <AlertCircle className="mt-0.5 size-4 shrink-0" />
-              <div>{loadError}</div>
-            </div>
-          )}
+          {loadError && <ProjectLoadErrorNotice error={loadError} />}
 
           <Tabs
             value={projectModeTab}
@@ -12030,7 +12151,26 @@ export function HarnessBoardView({
                         "border-dashed px-4 py-12 text-center text-sm text-muted-foreground"
                       )}
                     >
-                      {query.trim() ? "没有匹配的活跃项目或 feature。" : "暂无活跃项目。"}
+                      {query.trim() ? (
+                        "没有匹配的活跃项目或 feature。"
+                      ) : catalogSummary.activeProjects > 0 && projectPageCursor > 0 ? (
+                        <div className="flex flex-col items-center gap-3">
+                          <span>当前页仅包含归档项目。</span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setProjectPageCursor(0)
+                              setProjectPageHistory([0])
+                            }}
+                          >
+                            返回活跃项目
+                          </Button>
+                        </div>
+                      ) : (
+                        "暂无活跃项目。"
+                      )}
                     </div>
                   ) : (
                     <div>
@@ -12041,11 +12181,38 @@ export function HarnessBoardView({
                           visibleProjectCount={visibleProjectCount}
                         />
                       )}
+                      {preferencesReady && (
+                        <ProjectViewControls
+                          prefs={prefs}
+                          allowManual={prefs.ids.length > 0 || draggableOrder.length > 0}
+                          onChange={(next) => {
+                            if (next.mode !== prefs.mode) {
+                              setProjectPageCursor(0)
+                              setProjectPageHistory([0])
+                            }
+                            savePreferences(
+                              next.mode === "manual" && !next.ids.length
+                                ? { ...next, ids: draggableOrder }
+                                : next
+                            )
+                          }}
+                        />
+                      )}
                       <div className="mt-2 space-y-2">
                         {activeProjectWindows.map(({ group, projects: visibleProjects }) => (
                           <SystemSection
                             key={group.systemCode}
                             group={group}
+                            list={prefs.view === "list"}
+                            order={draggableOrder}
+                            onDraggingChange={handleDraggingChange}
+                            onMove={(ids) => {
+                              loadProjectsRequestIdRef.current++
+                              setProjects((current) => applyProjectOrder(current, ids))
+                              setOrderedIds(ids)
+                              savePreferences({ ...prefs, mode: "manual", ids })
+                              if (prefs.mode !== "manual") toast.success("已切换为手动排序")
+                            }}
                             visibleProjects={visibleProjects}
                             detailsByProjectId={detailsByProjectId}
                             loadingDetailIds={loadingDetailIds}
@@ -12079,7 +12246,23 @@ export function HarnessBoardView({
                     <div className="mt-3">
                       {archivedProjects.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-border/70 bg-background/70 px-4 py-8 text-center text-sm text-muted-foreground">
-                          {query.trim() ? "没有匹配的归档项目或 feature。" : "暂无归档项目。"}
+                          {archivedProjectCount > 0 ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                const cursor = catalogSummary.matchedProjects - archivedProjectCount
+                                setProjectPageCursor(cursor)
+                                setProjectPageHistory((history) => [...history, cursor])
+                              }}
+                            >
+                              查看归档项目
+                            </Button>
+                          ) : query.trim() ? (
+                            "没有匹配的归档项目。"
+                          ) : (
+                            "暂无归档项目。"
+                          )}
                         </div>
                       ) : (
                         <ArchivedProjectsTable
@@ -12155,6 +12338,8 @@ export function HarnessBoardView({
             <TabsContent value="constraint-sync" className="mt-0">
               <KnowledgeBaseSyncPanel
                 result={knowledgeBaseResult}
+                archivedKnowledgeBaseId={archivedKnowledgeBaseId}
+                onArchiveNavigationHandled={() => setArchivedKnowledgeBaseId(null)}
                 loading={knowledgeBaseLoading}
                 syncingIds={syncingKnowledgeBaseIds}
                 expandedIds={expandedKnowledgePreviewAdapterIds}
@@ -12180,6 +12365,7 @@ export function HarnessBoardView({
       </ScrollArea>
 
       <FeatureCreateDialog
+        key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
         mode={featureDialogMode}
         project={featureDialogProject}
         featureName={featureName}

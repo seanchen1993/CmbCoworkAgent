@@ -1,11 +1,18 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import type { CheckpointMetadata, CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
-import { TimedOutPredecessorFence } from "../agent/run-settlement-fence"
+import {
+  buildVisibleForkableCheckpointList,
+  getForkBoundaryMarker,
+  readForkDurableTail
+} from "../../shared/checkpoint-forkability"
+import { checkpointHasInterrupt, deriveCheckpointTranscriptIndex } from "../../shared/checkpoint-transcript"
+import { runSettlementPhases, TimedOutPredecessorFence } from "../agent/run-settlement-fence"
 
 // Run the real IPC callbacks without initializing Electron or the agent runtime.
-function loadCancelCallback<Input = Record<string, unknown>>(
+function loadCancelCallback<Input = Record<string, unknown>, Result = boolean>(
   path: string,
   channel: string,
   dependencies: Record<string, unknown>
@@ -37,7 +44,7 @@ function loadCancelCallback<Input = Record<string, unknown>>(
   }).outputText
   return new Function(...Object.keys(dependencies), `${code}\nreturn execute`)(
     ...Object.values(dependencies)
-  ) as (event: { sender: object }, input: Input) => Promise<boolean> | boolean
+  ) as (event: { sender: object }, input: Input) => Promise<Result> | Result
 }
 
 function loadThreadDeletionHelper(
@@ -78,16 +85,22 @@ function loadWorkerCancel(
   const worker = { worker_id: "worker" }
   const cancelWorkers = vi.fn(() => Array.from({ length: options.workerCount ?? 1 }, () => worker))
   const foreground = new AbortController()
+  const activeRuns = new Map(options.foreground ? [["thread", foreground]] : [])
+  const completedForegroundRuns = new WeakSet<AbortController>()
   const abortForeground = vi.spyOn(foreground, "abort")
   const cancelManaged = vi.fn()
   const dismissNotifications = vi.fn()
   const cancelBackgroundTasks = vi.fn()
   const cancelDetachedBackgroundTasks = vi.fn(() => options.desktopDetached ?? false)
-  const execute = loadCancelCallback("src/main/ipc/agent.ts", "agent:cancel", {
+  const execute = loadCancelCallback<
+    Record<string, unknown>,
+    boolean | { cancelled: boolean; foregroundCancelled: boolean }
+  >("src/main/ipc/agent.ts", "agent:cancel", {
     withThreadRunMutationLock: (_threadId: string, run: () => unknown) => run(),
     getLocalThreadRunLease: () => (options.foreignOwner ? { owner: "im" } : undefined),
     BrowserWindow: { fromWebContents: () => null },
-    activeRuns: new Map(options.foreground ? [["thread", foreground]] : []),
+    activeRuns,
+    completedForegroundRuns,
     desktopImageInvokes: options.pendingImages ?? new Map(),
     stopDesktopRun: (controller: AbortController) => controller.abort(),
     turnStates: new Map(),
@@ -101,6 +114,9 @@ function loadWorkerCancel(
   })
   return {
     execute,
+    foreground,
+    activeRuns,
+    completedForegroundRuns,
     cancelWorkers,
     abortForeground,
     cancelManaged,
@@ -191,6 +207,100 @@ describe("managed background cancellation IPC wiring", () => {
     expect(cancelBackgroundTasks).not.toHaveBeenCalled()
     expect(cancelDetachedBackgroundTasks).toHaveBeenCalledExactlyOnceWith("thread")
     expect(cancelManaged).toHaveBeenCalledTimes(desktopDetached ? 1 : 0)
+  })
+
+  it.each([true, false])("distinguishes foreground interruption from detached-shell-only cancellation (%s)", async (foreground) => {
+    const { execute } = loadWorkerCancel({ foreground, desktopDetached: true })
+
+    await expect(execute({ sender: {} }, { threadId: "thread", reportForeground: true })).resolves.toEqual({
+      cancelled: true,
+      foregroundCancelled: foreground
+    })
+  })
+
+  it.each([false, true])("keeps the completed fork after Stop during auto-commit (already aborted: %s)", async (alreadyAborted) => {
+    const file = ts.createSourceFile("agent.ts", readFileSync(resolve("src/main/ipc/agent.ts"), "utf8"),
+      ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const names = new Set([
+      "ownsPhysicalStreamRunLease", "markForegroundModelWorkCompleted",
+      "markLatestForkBoundary", "markLatestForkBoundaryBestEffort"
+    ])
+    const declarations = file.statements.filter(node =>
+      ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text))
+    const finalizers: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isAwaitExpression(node) && ts.isCallExpression(node.expression) &&
+          node.expression.expression.getText(file) === "finalizeAutoCommit" &&
+          ts.isExpressionStatement(node.parent) && ts.isBlock(node.parent.parent)) {
+        const statements = node.parent.parent.statements
+        const index = statements.indexOf(node.parent)
+        finalizers.push(statements.slice(index - 1, index + 2).map(statement => statement.getText(file)).join("\n"))
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
+    expect(finalizers).toHaveLength(3)
+    for (const finalizer of finalizers) {
+      const {
+        execute, foreground, activeRuns, completedForegroundRuns, cancelBackgroundTasks, cancelManaged
+      } = loadWorkerCancel({ foreground: true })
+      const config = { configurable: { thread_id: "thread", checkpoint_ns: "", checkpoint_id: "final" } }
+      const tuple: CheckpointTuple = {
+        config,
+        checkpoint: {
+          v: 1, id: "final", ts: new Date().toISOString(),
+          channel_versions: {}, versions_seen: {},
+          channel_values: { messages: [{ id: "answer", type: "ai", content: "Final reply" }] }
+        },
+        metadata: { source: "loop", step: 1, parents: {} }
+      }
+      const autoCommitStarted = vi.fn()
+      const finalization = Promise.withResolvers<void>()
+      const bindings = {
+        threadId: "thread", runToken: "run", abortController: foreground, activeRuns, completedForegroundRuns,
+        turnState: { turnId: "summarized-user" }, workspacePath: "/workspace", window: {}, channel: "stream",
+        autoCommit: {}, stopContextCollector: { snapshot: () => ({}) }, rootUserPrompt: "Prompt",
+        isInternalNotificationTurn: false, isCoordinatorNotificationTurn: false,
+        runExecutionContext: { source: "desktop" }, isManagedTransportWindow: () => false,
+        isCurrentRunMessageQueueOwner: () => true, hasPendingApprovalForThread: () => false,
+        checkpointHasInterrupt, deriveCheckpointTranscriptIndex, getForkBoundaryMarker, readForkDurableTail,
+        getForkableReplyId: () => "answer", runSettlementPhases, FORK_BOUNDARY_TIMEOUT_MS: 1000,
+        withCheckpointer: (_thread: string, use: (checkpointer: object) => unknown) => use({
+          getTuple: async () => tuple,
+          updateCheckpointMetadata: async (_config: unknown, update: (metadata: CheckpointMetadata) => CheckpointMetadata) => {
+            tuple.metadata = update(tuple.metadata!)
+          },
+          flush: async () => {}
+        }),
+        finalizeAutoCommit: () => {
+          autoCommitStarted()
+          return finalization.promise
+        }
+      }
+      const code = ts.transpileModule(
+        `${declarations.map(node => node.getText(file)).join("\n")}\nasync function finish() {\n${finalizer}\n}`, {
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+        }
+      ).outputText
+      const finish = new Function(...Object.keys(bindings), `${code}\nreturn finish`)(...Object.values(bindings))
+      if (alreadyAborted) foreground.abort()
+      const finishing = finish() as Promise<void>
+      expect(autoCommitStarted).toHaveBeenCalledOnce()
+
+      await expect(execute({ sender: {} }, { threadId: "thread", reportForeground: true })).resolves.toEqual({
+        cancelled: true,
+        foregroundCancelled: alreadyAborted
+      })
+      expect(foreground.signal.aborted).toBe(true)
+      expect(cancelBackgroundTasks).toHaveBeenCalledExactlyOnceWith("thread", { threadRunOwner: "desktop" })
+      expect(cancelManaged).toHaveBeenCalledExactlyOnceWith("thread")
+      finalization.resolve()
+      await finishing
+
+      expect(getForkBoundaryMarker(tuple)).toMatchObject({ source: "agent_run_complete", outcome: "completed" })
+      expect(buildVisibleForkableCheckpointList([tuple], { activeRun: false, pendingApproval: false }))
+        .toMatchObject([{ checkpointId: "final", isStableTurnBoundary: true }])
+    }
   })
 
   it("preserves the refusal to cancel a thread owned by another transport", async () => {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { decodeChatImage } from "./chat-image-decoder"
+import { createModelImageBlock } from "./models/image-request"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
 import { getDb, getThreadCore } from "./db"
 import { captureThreadIncarnation, type ThreadIncarnationRow } from "./services/thread-incarnation"
@@ -100,7 +101,7 @@ export async function readChatImage(threadId: string, id: string) {
   if (typeof id !== "string" || !validId.test(id)) throw new Error("图片引用无效")
   const data = await readFile(join(scope(threadId), id + ".webp"))
   if (!isStagedChatImage(data, data.length)) throw new Error("图片内容无效或超过预算")
-  return { type: "image_url" as const, image_url: { url: "data:image/webp;base64," + data.toString("base64") } }
+  return createModelImageBlock("data:image/webp;base64," + data.toString("base64"))
 }
 
 export async function readDraftChatImage(threadId: string, id: string, assertCurrent: () => void): Promise<string> {

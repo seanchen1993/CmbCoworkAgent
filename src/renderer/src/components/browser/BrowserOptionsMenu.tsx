@@ -19,6 +19,7 @@ import type {
 
 interface BrowserOptionsMenuProps {
   browserCreated: boolean
+  compact?: boolean
   zoomFactor: number
   onZoomChange: (zoomFactor: number) => void
 }
@@ -65,6 +66,7 @@ function statusText(record: BrowserDownloadRecord): string {
 
 export function BrowserOptionsMenu({
   browserCreated,
+  compact = false,
   zoomFactor,
   onZoomChange
 }: BrowserOptionsMenuProps): React.JSX.Element {
@@ -144,9 +146,10 @@ export function BrowserOptionsMenu({
         </PopoverTrigger>
         <PopoverContent
           align="start"
-          side="left"
+          side={compact ? "bottom" : "left"}
           sideOffset={8}
-          avoidCollisions={false}
+          avoidCollisions={compact}
+          data-workflow-inspector-popup={compact ? "" : undefined}
           className="w-64 rounded-lg border-border bg-background-elevated p-2 shadow-xl"
         >
           <div className="flex items-center justify-between gap-2 px-1 py-1.5">

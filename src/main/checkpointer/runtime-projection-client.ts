@@ -66,11 +66,11 @@ export function isCheckpointRuntimeProjectionSchemaNotReady(error: unknown): boo
   )
 }
 
-async function createBundledWorker(): Promise<Worker> {
+async function createBundledWorker(name = "checkpoint-runtime-projection"): Promise<Worker> {
   try {
     const module = await import("./runtime-projection-worker?nodeWorker")
     return module.default({
-      name: "checkpoint-runtime-projection",
+      name,
       resourceLimits: {
         maxOldGenerationSizeMb: 256,
         maxYoungGenerationSizeMb: 32,
@@ -131,6 +131,8 @@ export class CheckpointRuntimeProjectionClient {
       pending.resolve(response.tuple)
     } else if (response.type === "inspect-transcript-presence-result") {
       pending.resolve(response.hasTranscript)
+    } else if (response.type === "read-interrupted-turns-result") {
+      pending.resolve(response.userMessageIds)
     } else if (response.type === "bootstrap-legacy-transcript-result") {
       pending.resolve({ runtimeTuple: response.runtimeTuple, stats: response.stats })
     } else {
@@ -219,6 +221,12 @@ export class CheckpointRuntimeProjectionClient {
           searchGuard?: LegacySearchBootstrapGuard
         }
       | {
+          type: "read-interrupted-turns"
+          databasePath: string
+          threadId: string
+          messageDatabasePath?: string
+        }
+      | {
           type: "inspect-transcript-presence"
           databasePath: string
           threadId: string
@@ -278,6 +286,14 @@ export class CheckpointRuntimeProjectionClient {
     }
     const abort = () => {
       if (cancellation) Atomics.store(cancellation, 0, 1)
+      if (request.type !== "read-interrupted-turns") return
+      const pending = this.pending.get(requestId)
+      if (!pending) return
+      this.pending.delete(requestId)
+      if (pending.foregroundKey && this.foregroundRequests.get(pending.foregroundKey) === requestId) {
+        this.foregroundRequests.delete(pending.foregroundKey)
+      }
+      pending.reject(checkpointProjectionCancelled())
     }
     signal?.addEventListener("abort", abort, { once: true })
     return new Promise((resolve, reject) => {
@@ -440,6 +456,22 @@ export class CheckpointRuntimeProjectionClient {
     ).then(Boolean)
   }
 
+  readInterruptedTurnUserIds(
+    databasePath: string,
+    threadId: string,
+    messageDatabasePath?: string,
+    foregroundKey?: string,
+    signal?: AbortSignal
+  ): Promise<string[]> {
+    return this.request({
+      type: "read-interrupted-turns",
+      databasePath,
+      threadId,
+      messageDatabasePath
+    }, { cancellable: foregroundKey !== undefined || !!signal, foregroundKey, signal })
+      .then((value) => value as string[])
+  }
+
   cancelLegacyTranscriptBootstrap(threadId: string): void {
     for (const request of this.pending.values()) {
       if (request.bootstrapThreadId === threadId && request.cancellation) {
@@ -488,17 +520,38 @@ export class CheckpointRuntimeProjectionClient {
 let defaultClient: CheckpointRuntimeProjectionClient | null = null
 let shutdownHookRegistered = false
 
+const INTERRUPTED_TURNS_READ_TIMEOUT_MS = 6_000
+const INTERRUPTED_TURNS_WORKER_IDLE_MS = 15_000
+let interruptedTurnsWorker: {
+  client: CheckpointRuntimeProjectionClient
+  readers: number
+  idle?: NodeJS.Timeout
+} | undefined
+const interruptedTurnsClosures = new Set<Promise<void>>()
+
+function closeInterruptedTurnsWorker(): void {
+  const worker = interruptedTurnsWorker
+  if (!worker) return
+  interruptedTurnsWorker = undefined
+  clearTimeout(worker.idle)
+  const closing = worker.client.close().finally(() => {
+    interruptedTurnsClosures.delete(closing)
+  })
+  interruptedTurnsClosures.add(closing)
+  void closing.catch(() => {})
+}
+
+function registerShutdownHook(): void {
+  if (shutdownHookRegistered) return
+  shutdownHookRegistered = true
+  process.once("beforeExit", () => {
+    void closeCheckpointRuntimeProjectionWorker().catch(() => {})
+  })
+}
+
 function getDefaultClient(): CheckpointRuntimeProjectionClient {
-  defaultClient ??= new CheckpointRuntimeProjectionClient()
-  if (!shutdownHookRegistered) {
-    shutdownHookRegistered = true
-    process.once("beforeExit", () => {
-      const client = defaultClient
-      defaultClient = null
-      void client?.close()
-    })
-  }
-  return defaultClient
+  registerShutdownHook()
+  return (defaultClient ??= new CheckpointRuntimeProjectionClient())
 }
 
 export function ensureCheckpointRuntimeProjectionInWorker(
@@ -544,6 +597,38 @@ export function readLatestCheckpointRuntimeTupleInWorker(
     foregroundKey,
     signal
   )
+}
+
+export async function readCheckpointInterruptedTurnUserIdsInWorker(
+  databasePath: string,
+  threadId: string,
+  messageDatabasePath: string,
+  foregroundKey?: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (signal?.aborted) throw checkpointProjectionCancelled()
+  // Slow read-only I/O must never delay the checkpoint worker that hydrates active conversations.
+  const worker = (interruptedTurnsWorker ??= {
+    client: new CheckpointRuntimeProjectionClient(() => createBundledWorker("checkpoint-interrupted-turns")),
+    readers: 0
+  })
+  registerShutdownHook()
+  clearTimeout(worker.idle)
+  worker.readers++
+  const timeout = AbortSignal.timeout(INTERRUPTED_TURNS_READ_TIMEOUT_MS)
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
+  try {
+    return await worker.client.readInterruptedTurnUserIds(databasePath, threadId, messageDatabasePath, foregroundKey, deadline)
+  } catch (error) {
+    if (deadline.reason === timeout.reason && timeout.aborted) throw timeout.reason
+    throw error
+  } finally {
+    worker.readers--
+    if (!worker.readers && interruptedTurnsWorker === worker) {
+      worker.idle = setTimeout(closeInterruptedTurnsWorker, INTERRUPTED_TURNS_WORKER_IDLE_MS)
+      worker.idle.unref()
+    }
+  }
 }
 
 export function bootstrapLegacyCheckpointTranscriptInWorker(
@@ -609,5 +694,6 @@ export function cancelLegacyCheckpointTranscriptBootstrap(threadId: string): voi
 export async function closeCheckpointRuntimeProjectionWorker(): Promise<void> {
   const client = defaultClient
   defaultClient = null
-  await client?.close()
+  closeInterruptedTurnsWorker()
+  await Promise.all([client?.close(), ...interruptedTurnsClosures])
 }

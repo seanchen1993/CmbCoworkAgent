@@ -2,11 +2,15 @@ import type { BigIntStats } from "node:fs"
 import path from "node:path"
 
 export const MAX_IMAGE_BYTES = 128 * 1024
+export const CREATION_TOOL_PATCH_KEY = "creation"
 export const MAX_TURN_FILES = 128
 export const MAX_TURN_EVENTS = 512
+export const TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH = 32_768
+export const TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES = 5_000
 export const TURN_FILE_PATCH_TIMEOUT_MS = 75
 export const TURN_FILE_REQUEST_TIMEOUT_MS = 2000
 export const TURN_FILE_CHECKOUT_TIMEOUT_MS = 1100
+export const TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS = 500
 
 export const TURN_FILES_SCHEMA = `
   CREATE TABLE IF NOT EXISTS turn_file_changes (
@@ -14,7 +18,7 @@ export const TURN_FILES_SCHEMA = `
     path TEXT NOT NULL, note TEXT NOT NULL,
     shell INTEGER NOT NULL, added INTEGER, removed INTEGER, bytes INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'active', guard TEXT, original BLOB, result BLOB, predecessor TEXT,
-    recovery_path TEXT, text_encodings TEXT,
+    recovery_path TEXT, text_encodings TEXT, edit_patches TEXT,
     UNIQUE(thread,turn,path)
   );
   CREATE INDEX IF NOT EXISTS turn_file_summary
@@ -27,6 +31,7 @@ export const TURN_FILES_SCHEMA = `
   CREATE TABLE IF NOT EXISTS turn_file_capture_events (
     thread TEXT NOT NULL, turn TEXT NOT NULL, event TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','recorded')),
+    edit_counts TEXT,
     PRIMARY KEY(thread,turn,event)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS turn_file_pending_captures
@@ -96,7 +101,7 @@ export interface TurnFileWrite {
   complete(
     before: Buffer | null | undefined,
     after: Buffer | null | undefined,
-    identity?: FileIdentity,
+    identity?: FileIdentity | Promise<FileIdentity | undefined>,
     beforeIdentity?: FileIdentity,
     encoding?: string
   ): Promise<void>
@@ -106,9 +111,12 @@ export interface TurnFileWrite {
 export interface TurnFileCaptureOptions {
   marketChecked?: true
   firstCreatedParent?: string
+  edit?: true
 }
 
 export interface TurnFileObserver {
+  /** Give a previous Windows write a bounded opportunity to verify its image before editing again. */
+  waitForPendingWrite?(physicalPath: string, signal?: AbortSignal): Promise<void> | undefined
   /** The file tool can supply its market authorization for the hook-adjusted path. */
   begin(
     file: string,

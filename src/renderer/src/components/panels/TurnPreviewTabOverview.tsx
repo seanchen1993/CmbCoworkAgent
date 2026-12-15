@@ -1,13 +1,18 @@
-import { useEffect, useId, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react"
 import {
   ArrowDown,
+  BotMessageSquare,
   ChevronsDown,
   File,
   FileCode,
   FileDiff,
   FileJson,
   FileText,
+  Folder,
+  GitPullRequest,
+  Globe,
   Search,
+  Workflow,
   X
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -20,7 +25,10 @@ interface OverviewTab {
   path: string
   time: number
   diff?: boolean
+  icon?: keyof typeof overviewIcons
 }
+
+const overviewIcons = { workflow: Workflow, agent: BotMessageSquare, browser: Globe, git: GitPullRequest, files: Folder }
 
 interface Props {
   openTabs: readonly OverviewTab[]
@@ -29,11 +37,24 @@ interface Props {
   onSelect: (index: number) => void
   onReopen: (index: number) => void
   onCloseTab: (index: number) => void
+  compact?: boolean
+  workflowInspector?: boolean
 }
 
 const exactDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" })
 
-export function PreviewFileIcon({ path }: { path: string }) {
+const CompactFileIcon = lazy(() => import("../chat/CompactFileIcon").then(module => ({ default: module.CompactFileIcon })))
+
+export function renderCompactPreviewFileIcon(path: string) {
+  return <CompactFileIcon path={path} windowsPaths={window.electron.process.platform === "win32"} />
+}
+
+export function PreviewFileIcon({ path, compact }: { path: string; compact?: boolean }) {
+  if (compact && path) {
+    return <span aria-hidden className="inline-flex size-3.5 shrink-0 items-center justify-center [&>img]:size-full">
+      <Suspense fallback={null}>{renderCompactPreviewFileIcon(path)}</Suspense>
+    </span>
+  }
   const name = path.split(/[/\\]/).at(-1) ?? path
   const extension = name.match(/\.([^.]+)$/)?.[1].toLowerCase()
   const className = "size-3.5 shrink-0"
@@ -91,6 +112,11 @@ export function PreviewFileIcon({ path }: { path: string }) {
   )
 }
 
+function OverviewSymbol({ icon }: { icon: keyof typeof overviewIcons }) {
+  const Icon = overviewIcons[icon]
+  return <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+}
+
 function TabTime({ value, now }: { value: number; now: number }) {
   const date = new Date(value)
   if (!Number.isFinite(date.getTime())) return null
@@ -117,7 +143,9 @@ export function TurnPreviewTabOverview({
   active,
   onSelect,
   onReopen,
-  onCloseTab
+  onCloseTab,
+  workflowInspector,
+  compact = workflowInspector
 }: Props) {
   const listId = useId()
   const search = useRef<HTMLInputElement>(null)
@@ -189,6 +217,7 @@ export function TurnPreviewTabOverview({
       <PopoverContent
         align="start"
         aria-label="标签页总览"
+        data-workflow-inspector-popup={workflowInspector ? "" : undefined}
         collisionPadding={8}
         className="z-[70] flex max-h-[var(--radix-popover-content-available-height)] w-72 max-w-[var(--radix-popover-content-available-width)] flex-col p-0"
         onOpenAutoFocus={(event) => {
@@ -277,13 +306,15 @@ export function TurnPreviewTabOverview({
                             onClick={() => choose(result)}
                             className="flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm focus-visible:outline-ring"
                           >
-                            {tab.diff && !tab.path ? (
+                            {tab.icon ? (
+                              <OverviewSymbol icon={tab.icon} />
+                            ) : tab.diff && !tab.path ? (
                               <FileDiff
                                 aria-hidden
                                 className="size-3.5 shrink-0 text-muted-foreground"
                               />
                             ) : (
-                              <PreviewFileIcon path={tab.path} />
+                              <PreviewFileIcon path={tab.path} compact={compact} />
                             )}
                             <span className="min-w-0 truncate font-medium">{tab.label}</span>
                             {tab.diff && (

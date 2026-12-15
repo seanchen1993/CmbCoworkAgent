@@ -14,6 +14,17 @@ export async function decodeChatImage(name: string, bytes: ArrayBuffer, tempPath
   }
 }
 
+/** Decode and normalize a picker-selected image for inline preview/request without staging a chat thread file. */
+export async function decodeInlineChatImage(name: string, bytes: ArrayBuffer) {
+  if (decoding >= 3) throw new Error("其他图片正在处理，请稍后重试")
+  decoding++
+  try {
+    return await runImageWorker(name, bytes, undefined, true)
+  } finally {
+    decoding--
+  }
+}
+
 /** The Bot preview queue bounds the entire read, including this worker, separately from sends. */
 export function decodePreviewImage(name: string, bytes: ArrayBuffer) {
   return runImageWorker(name, bytes, undefined, true)

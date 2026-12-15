@@ -7,6 +7,85 @@ import { assertThreadDeletionWorkspace, isThreadDeletionBusy } from "./thread-de
 
 const source = readFileSync(new URL("./threads.ts", import.meta.url), "utf8")
 
+function compactHistoryHandler(
+  read: (path: string, id: string, messagePath: string, owner: string, signal: AbortSignal) => Promise<string[]>,
+  getStopping: (id: string) => Promise<void> | undefined,
+  canReadThreadHistory = () => true
+) {
+  const reads = source.indexOf("const interruptedTurnReads =")
+  const start = source.indexOf('ipcMain.handle("threads:interrupted-turn-user-ids"')
+  const end = source.indexOf("// Renderer hydration needs", start)
+  const code = ts.transpileModule(`${source.slice(reads, start)}return ${source.slice(start, end)}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const dependencies = {
+    ipcMain: { handle: (_channel: string, handler: unknown) => handler },
+    canReadThreadHistory,
+    assertValidCheckpointThreadId: (threadId: string) => threadId,
+    getThreadRowLifetime: () => "lifetime",
+    getAbortingForegroundSettlement: getStopping,
+    peekThreadCheckpointPath: () => "checkpoint.sqlite",
+    getDbPath: () => "message.sqlite",
+    getBtwParentId,
+    isCheckpointRuntimeProjectionCancelled: () => false,
+    readCheckpointInterruptedTurnUserIdsInWorker: read
+  }
+  return new Function(...Object.keys(dependencies), code)(
+    ...Object.values(dependencies)
+  ) as (event: { sender: { id: number } }, id: string) => Promise<string[]>
+}
+
+it("only returns stop history while the requesting window owns it", async () => {
+  const pending = Promise.withResolvers<string[]>()
+  const read = vi.fn(() => pending.promise)
+  let allowed = false
+  const handler = compactHistoryHandler(read, () => undefined, () => allowed)
+  const event = { sender: { id: 1 } }
+  expect(await handler(event, "thread")).toEqual([])
+  expect(read).not.toHaveBeenCalled()
+  allowed = true
+  const result = handler(event, "thread")
+  expect(read).toHaveBeenCalledOnce()
+  allowed = false
+  pending.resolve(["stopped-turn"])
+  expect(await result).toEqual([])
+})
+
+it.each(["settled", "stalled"])("reads compact history with a %s foreground stop", async (state) => {
+  const stoppingRun = Promise.withResolvers<void>()
+  const read = vi.fn(async () => ["committed-guide"])
+  const handler = compactHistoryHandler(read, () => stoppingRun.promise)
+  vi.useFakeTimers()
+  try {
+    const result = handler({ sender: { id: 1 } }, "thread")
+    expect(read).not.toHaveBeenCalled()
+    if (state === "settled") stoppingRun.resolve()
+    else await vi.advanceTimersByTimeAsync(2000)
+    await expect(result).resolves.toEqual(["committed-guide"])
+    expect(read).toHaveBeenCalledExactlyOnceWith("checkpoint.sqlite", "thread", "message.sqlite", "compact-stop:1:main", expect.any(AbortSignal))
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it("supersedes a compact stop waiting for settlement only in the same window and pane", async () => {
+  const stopping = Promise.withResolvers<void>()
+  const read = vi.fn(async (_path: string, id: string) => [id])
+  const handler = compactHistoryHandler(read, (id) => id === "old-main" ? stopping.promise : undefined)
+  const firstWindow = { sender: { id: 1 } }
+  const secondWindow = { sender: { id: 2 } }
+  const side = "btw-12345678-1234-1234-1234-123456789abc-12345678-1234-1234-1234-123456789abd"
+  const old = handler(firstWindow, "old-main")
+  const sideResult = handler(firstWindow, side)
+  const anotherWindow = handler(secondWindow, "other-main")
+  const current = handler(firstWindow, "new-main")
+  await expect(old).resolves.toEqual([])
+  await expect(Promise.all([sideResult, anotherWindow, current])).resolves.toEqual([[side], ["other-main"], ["new-main"]])
+  expect(read).toHaveBeenCalledTimes(3)
+  stopping.resolve()
+})
+
 function deletionHandlerSource(): string {
   const start = source.indexOf("const deleteThread: ThreadDeletionService = async")
   const end = source.indexOf("const deleteThreadFromRenderer = async", start)

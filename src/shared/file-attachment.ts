@@ -18,6 +18,11 @@ export const attachmentMimeTypes: Readonly<Record<string, string>> = {
 
 export const attachmentExtensions = Object.keys(attachmentMimeTypes)
 export const attachmentFormatLabel = attachmentExtensions.map(ext => ext.slice(1)).join("、")
+const supportedAttachmentExtensions = new Set(attachmentExtensions)
+
+export function isSupportedAttachmentExtension(extension: string): boolean {
+  return supportedAttachmentExtensions.has(extension.toLowerCase())
+}
 
 export const chatImageExtensions = [".png", ".jpg", ".jpeg", ".webp"]
 export function isChatImagePath(filePath: string): boolean {
@@ -125,6 +130,21 @@ export interface AttachmentBytesParseRequest {
   fileName: string
   bytes: ArrayBuffer
   maxLength?: number
+}
+
+export interface SelectedImageGrantParseRequest {
+  grant: string
+  filePath: string
+}
+
+export interface ParsedInlineImage {
+  filename: string
+  base64: string
+  mimeType: "image/webp"
+  previewUrl: string
+  width: number
+  height: number
+  size: number
 }
 
 /** Text extraction plus the retained original file's identity. */

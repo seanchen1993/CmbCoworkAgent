@@ -23,6 +23,8 @@ import {
 
 /* eslint-disable react-refresh/only-export-components */
 import { useElectronStream } from "./use-electron-stream"
+import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
+import type { CompactTurnOutcome } from "./compact-tool-projection"
 import { ElectronIPCTransport, type StreamFallbackIndexBaselines } from "./electron-transport"
 import {
   fallbackIndexBaselinesFromMessages,
@@ -30,6 +32,8 @@ import {
   type FallbackIndexBaselineCache
 } from "./stream-fallback-baselines"
 import { isSerializedSummarizationMessage } from "../../../shared/context-compaction-messages"
+import { isMaodouSwitchNotice } from "../../../shared/model-switch-notice"
+import type { ModelRetryInfo } from "../../../shared/model-retry-settings"
 import {
   pendingUserInputPatch,
   userInputDraftPatch,
@@ -92,6 +96,7 @@ import type {
 } from "@/types"
 import type { BotSkillSelection } from "../../../shared/bots/skill-selection"
 import { isThreadDeletionPending, isThreadRetired, selectThreadSummary, useAppStore } from "@/lib/store"
+import { discardStaleThreadFilePreview } from "@/components/panels/thread-preview-memory"
 import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
 import { forgetBtw, setBtwPendingInteraction, subscribeBtwSkillEvolution } from "@/lib/btw-chat"
 import { isBtwThreadId } from "../../../shared/btw-chat"
@@ -585,17 +590,13 @@ export interface RoutingResultState {
 // Model retry indicator — shown inline in chat while the current turn is being
 // retried, by either the fetch layer (transient model error) or the completion
 // gate (invalid final message). Cleared when the retry resolves.
-export interface ModelRetryState {
+export interface ModelRetryState extends ModelRetryInfo {
   /**
    * 谁触发的重试。传输层（空响应 / 断流，主进程 retryStreamAfterDisconnect）和
    * 完成门禁（模型给了无效终局，turn-completion-integrity）共用这一个横幅，
    * 差别只在文案：门禁那边的 reason 已经是一句完整的话，直接原样渲染。
    */
   retryKind: "transport" | "completion_gate"
-  attempt: number
-  maxRetries: number
-  reason: string
-  delayMs: number
   startedAt: Date
 }
 
@@ -751,6 +752,8 @@ export interface ThreadState {
    * undo the suppression the moment the user glances at an open file and back.
    */
   queueAutoDrainSuppressed: boolean
+  /** Recent per-user-turn outcomes observed by this renderer, kept across tab switches. */
+  compactTurnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   goalUi: GoalUiState
   goalTranscriptEvents: GoalEvent[]
   goalTranscriptPageBoundary?: Pick<Message, "id" | "created_at">
@@ -1003,7 +1006,7 @@ export interface ThreadActions {
   setMessages: (messages: Message[]) => void
   loadEarlierMessages: () => Promise<number>
   loadMessageWindowAround: (
-    target: { messageId: string; ordinal: number },
+    target: { messageId: string; ordinal?: number },
     readPage?: (residentMessageIds: readonly string[]) => Promise<{
       page: ThreadMessagesPage; goalEvent?: GoalEvent; canonicalMessageId?: string
     } | null>,
@@ -1027,6 +1030,7 @@ export interface ThreadActions {
   reorderQueuedMessages: (orderedIds: string[]) => void
   promoteQueuedMessage: (messageId: string) => void
   setQueueAutoDrainSuppressed: (suppressed: boolean) => void
+  recordCompactTurnOutcome: (userMessageId: string, outcome: CompactTurnOutcome | undefined) => void
   setGoalUi: (goalUi: GoalUiState) => void
   refreshGoalUi: (options?: { includeEvents?: boolean }) => Promise<void>
   setActiveTurnStartTime: (startTime: number | null) => void
@@ -1724,10 +1728,14 @@ interface CustomEventData {
   resolvedModelId?: string
   resolvedTier?: "premium" | "economy"
   routeReason?: string
+  modelSwitchNotice?: Message
   // model_retry fields
   retryKind?: "transport" | "completion_gate"
   attempt?: number
   maxRetries?: number
+  phase?: ModelRetryInfo["phase"]
+  retryAt?: number
+  deadlineAt?: number
   reason?: string
   message?: string
   // error_detail field
@@ -1798,12 +1806,13 @@ interface ThreadStreamHolderProps {
   subagentTranscriptBaseline: Record<string, Message[]>
   onStreamUpdate: (threadId: string, data: StreamData) => void
   onCustomEvent: (threadId: string, data: CustomEventData) => void
-  onError: (threadId: string, error: Error) => void
+  onError: (threadId: string, error: Error, userMessageId?: string) => void
   onDispose: (threadId: string) => void
 }
 
 const DEFAULT_THREAD_STATE = normalizeThreadState(createDefaultThreadState())
 const MAX_RETAINED_IDLE_STREAM_HOLDERS = 6
+const MAX_COMPACT_TURN_OUTCOMES = 64
 type ManagedAutoSendRunState = {
   start: ManagedAutoSendStreamStartEvent
   terminal: boolean
@@ -1872,11 +1881,12 @@ const ThreadStreamHolder = memo(function ThreadStreamHolder({
   const stream = useElectronStream({
     transport,
     threadId,
+    compactOutcomeEnabled: isCompactToolDisplayEnabled,
     onCustomEvent: (data) => {
       onCustomEventRef.current(threadId, data as CustomEventData)
     },
-    onError: (error: unknown) => {
-      onErrorRef.current(threadId, error instanceof Error ? error : new Error(String(error)))
+    onError: (error: unknown, userMessageId) => {
+      onErrorRef.current(threadId, error instanceof Error ? error : new Error(String(error)), userMessageId)
     }
   })
   const submittedManagedRunIdRef = useRef<string | null>(null)
@@ -2024,7 +2034,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
   const [messageWindowIntentCoordinator] = useState(createThreadMessageWindowIntentCoordinator)
   const firstTranscriptPublishedThreadIdsRef = useRef<Set<string>>(new Set())
   const threadHistoryHydrationAttemptsRef = useRef<Record<string, ThreadHistoryHydrationAttempt & {
-    botNotices?: Message[]
+    durableNotices?: Message[]
   }>>({})
   const saveSubagentTranscriptsRef = useRef<
     (
@@ -2084,6 +2094,29 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       knownDurableMessageIdsRef.current[threadId] = retained
     },
     []
+  )
+
+  const acceptLiveDurableNotice = useCallback(
+    (threadId: string, message: Message): boolean => {
+      const state = threadStatesRef.current[threadId]
+      if (
+        // Unloaded transcripts restore the message from history on reopen.
+        !initializedThreadsRef.current.has(threadId) ||
+        !state ||
+        isThreadDeletionPending(threadId) ||
+        knownDurableMessageIdsRef.current[threadId]?.has(message.id)
+      ) return false
+
+      const hydrationAttempt = threadHistoryHydrationAttemptsRef.current[threadId]
+      if (hydrationAttempt && (state.historyLoading || state.historyPageLoading) &&
+          isThreadHistoryHydrationAttemptActive(hydrationAttempt,
+            threadHistoryLoadGenerationRef.current[threadId], foregroundHydrationGeneration)) {
+        (hydrationAttempt.durableNotices ??= []).push(message)
+      }
+      rememberDurableMessageIds(threadId, [message])
+      return true
+    },
+    [foregroundHydrationGeneration, rememberDurableMessageIds]
   )
 
   // Hook logs store (not React state — avoids re-rendering chat on every hook fire).
@@ -2164,6 +2197,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         }
         if (threadDehydrationEligibilityMayHaveChanged(previous, state)) {
           dehydrationEligibilityChanged = true
+        }
+        if (previous && state && previous.workspacePath !== state.workspacePath) {
+          discardStaleThreadFilePreview(threadId, state.workspacePath)
+          useAppStore.getState().discardCollapsedWorkflowInspector(threadId, state.workspacePath)
         }
         const previousWorkspaceKey = previous?.workspacePath
           ? normalizeWorkspaceFileKey(previous.workspacePath)
@@ -4098,9 +4135,27 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     return errorMessage
   }, [])
 
+  const recordCompactTurnOutcome = useCallback(
+    (threadId: string, userMessageId: string, outcome: CompactTurnOutcome | undefined): void => {
+      updateThreadState(threadId, (state) => {
+        const previous = state.compactTurnOutcomes
+        if (previous?.get(userMessageId) === outcome) return {}
+        const outcomes = new Map(previous)
+        outcomes.delete(userMessageId)
+        if (outcome) outcomes.set(userMessageId, outcome)
+        if (outcomes.size > MAX_COMPACT_TURN_OUTCOMES) {
+          const oldest = outcomes.keys().next().value
+          if (oldest !== undefined) outcomes.delete(oldest)
+        }
+        return { compactTurnOutcomes: outcomes }
+      })
+    },
+    [updateThreadState]
+  )
+
   // Handle errors from ThreadStreamHolder
   const handleError = useCallback(
-    (threadId: string, error: Error) => {
+    (threadId: string, error: Error, userMessageId?: string) => {
       console.error("[ThreadContext] Stream error:", { threadId, error })
       const userFriendlyMessage = parseErrorMessage(error)
       // NOTE: do NOT clear errorDetail here. The `error_detail` custom event is
@@ -4110,8 +4165,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // previous turn is reset at the next turn start (ChatContainer submit) and
       // is gated by `threadError`, so it never shows on its own.
       updateThreadState(threadId, () => ({ error: userFriendlyMessage, modelRetry: null }))
+      if (userMessageId) recordCompactTurnOutcome(threadId, userMessageId, "failed")
     },
-    [parseErrorMessage, updateThreadState]
+    [parseErrorMessage, recordCompactTurnOutcome, updateThreadState]
   )
 
   const applyCoordinatorAssistantSnapshotMessage = useCallback(
@@ -4677,9 +4733,14 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           }
           break
         }
-        case "routing_result":
+        case "routing_result": {
           if (data.resolvedModelId && data.resolvedTier) {
-            updateThreadState(threadId, () => ({
+            const [notice] = data.modelSwitchNotice
+              ? normalizePersistedThreadMessages([data.modelSwitchNotice])
+              : []
+            const appendNotice = notice && isMaodouSwitchNotice(notice) &&
+              acceptLiveDurableNotice(threadId, notice)
+            updateThreadState(threadId, (state) => ({
               routingResult: {
                 resolvedModelId: data.resolvedModelId!,
                 resolvedTier: data.resolvedTier!,
@@ -4687,10 +4748,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               },
               // Ordinary chats use the routed model to show the context window.
               // A side conversation keeps the model selected for its next turn.
-              ...(!isBtwThreadId(threadId) && { currentModel: data.resolvedModelId! })
+              ...(!isBtwThreadId(threadId) && { currentModel: data.resolvedModelId! }),
+              ...(appendNotice && !state.messages.some((message) => message.id === notice.id) &&
+                { messages: [...state.messages, notice] })
             }))
           }
           break
+        }
         case "workflow_progress":
           if (data.workflowEvent && typeof data.workflowEvent === "object") {
             const workflowEvent = data.workflowEvent
@@ -4775,6 +4839,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 maxRetries: data.maxRetries!,
                 reason: data.reason ?? "",
                 delayMs: data.delayMs ?? 0,
+                phase: data.phase,
+                retryAt: data.retryAt,
+                deadlineAt: data.deadlineAt,
                 startedAt: new Date()
               }
             }))
@@ -5218,6 +5285,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      acceptLiveDurableNotice,
       applyCoordinatorAssistantSnapshotMessage,
       applyMessageIdAlias,
       flushGoalSubturnComplete,
@@ -5466,7 +5534,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         loadMessageWindowAround: async (target, readPage, onTargetResolved) => {
           const state = threadStatesRef.current[threadId]
           if (!state) return false
-          if (!target.messageId || !Number.isSafeInteger(target.ordinal) || target.ordinal < 0) {
+          if (!target.messageId ||
+              (target.ordinal !== undefined && (!Number.isSafeInteger(target.ordinal) || target.ordinal < 0))) {
             return false
           }
           const loadGeneration = threadHistoryLoadGenerationRef.current[threadId] ?? 0
@@ -6042,6 +6111,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         setQueueAutoDrainSuppressed: (suppressed: boolean) => {
           updateThreadState(threadId, () => ({ queueAutoDrainSuppressed: suppressed }))
         },
+        recordCompactTurnOutcome: (userMessageId, outcome) => {
+          recordCompactTurnOutcome(threadId, userMessageId, outcome)
+        },
         setGoalUi: (goalUi: GoalUiState) => {
           updateThreadState(threadId, () => ({ goalUi }))
         },
@@ -6154,7 +6226,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 return
               }
               const metadata = thread.metadata || {}
-              if (metadata.model === modelId) return
+              if (metadata.model === modelId && metadata.preferMaodou !== true) return
               await useAppStore
                 .getState()
                 .patchThreadMetadata(threadId, { set: { model: modelId } })
@@ -6262,6 +6334,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       cancelThreadHistoryHydrationRetry,
       messageWindowIntentCoordinator,
       openHookLogBucket,
+      recordCompactTurnOutcome,
       rememberDurableMessageIds,
       refreshGoalUi,
       updateThreadState
@@ -6430,7 +6503,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       threadHistoryLoadGenerationRef.current[threadId] = loadGeneration
       foregroundHydrationGeneration.transition(useAppStore.getState().currentThreadId)
       const foregroundToken = foregroundHydrationGeneration.capture(threadId)
-      const hydrationAttempt: ThreadHistoryHydrationAttempt & { botNotices?: Message[] } = {
+      const hydrationAttempt: ThreadHistoryHydrationAttempt & { durableNotices?: Message[] } = {
         loadGeneration,
         foregroundToken
       }
@@ -6450,9 +6523,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       deferredCheckpointRecoveryRef.current.delete(threadId)
       deferredSubagentHydrationRef.current.delete(threadId)
       const actions = getThreadActions(threadId)
-      const preserveBotNotices = (messages: Message[]): Message[] => {
-        const restored = hydrationAttempt.botNotices?.length
-          ? mergePersistedMessagesIntoTranscript(messages, hydrationAttempt.botNotices)
+      const preserveDurableNotices = (messages: Message[]): Message[] => {
+        const restored = hydrationAttempt.durableNotices?.length
+          ? mergePersistedMessagesIntoTranscript(messages, hydrationAttempt.durableNotices)
           : messages
         // The first durable page can arrive after the worker's streaming reply.
         // It cannot contain that uncommitted row yet. Keep only the live row.
@@ -6569,7 +6642,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               ? [createThreadMessagePageWindow(visiblePersistedThreadMessages, null, undefined, persistedThreadMessages)]
               : []
           if (mainTranscriptPublished) {
-            actions.setMessages(preserveBotNotices(visiblePersistedThreadMessages))
+            actions.setMessages(preserveDurableNotices(visiblePersistedThreadMessages))
             firstTranscriptPublishedThreadIdsRef.current.add(threadId)
             publishedInitialPageWindows = pageWindows
           }
@@ -6872,7 +6945,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             isVisibleCheckpointTranscriptMessage
           )
           if (isCurrentTranscriptHydration()) {
-            actions.setMessages(preserveBotNotices(
+            actions.setMessages(preserveDurableNotices(
               mergeGoalUserEventsIntoDurablePage(
                 visiblePersistedThreadMessages,
                 threadStatesRef.current[threadId]?.goalTranscriptEvents ?? [],
@@ -7201,11 +7274,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // rows committed after that early paint while enriching it with goal and
       // legacy-checkpoint restoration.
       let hydratedTranscriptMessages = mergePersistedMessagesIntoTranscript(
-        preserveBotNotices(restoredTranscriptMessages),
+        preserveDurableNotices(restoredTranscriptMessages),
         threadStatesRef.current[threadId]?.messages ?? [],
         checkpointMessagesLoaded
       )
-      delete hydrationAttempt.botNotices
+      delete hydrationAttempt.durableNotices
       const botHistoryOrigins = new Map(visiblePersistedThreadMessages.flatMap(message =>
         message.role === "user" && message.botHistoryInputOrigin ? [[message.id, message.botHistoryInputOrigin] as const] : []))
       if (botHistoryOrigins.size) hydratedTranscriptMessages = hydratedTranscriptMessages.map(message =>
@@ -8244,26 +8317,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     return window.api.bots?.subscribe(({ hostId, reminder }) => {
       if (hostId !== LOCAL_BOT_HOST_ID || !reminder) return
       const { threadId, id, content, createdAt } = reminder
-      if (
-        // Unloaded shells restore this durable message from history on reopen.
-        !initializedThreadsRef.current.has(threadId) ||
-        !threadStatesRef.current[threadId] ||
-        isThreadDeletionPending(threadId) ||
-        knownDurableMessageIdsRef.current[threadId]?.has(id)
-      )
-        return
-
       const message: Message = { id, role: "assistant", content, created_at: new Date(createdAt) }
-      const { historyLoading, historyPageLoading } = threadStatesRef.current[threadId]
-      const hydrationAttempt = threadHistoryHydrationAttemptsRef.current[threadId]
-      if (hydrationAttempt && (historyLoading || historyPageLoading) &&
-          isThreadHistoryHydrationAttemptActive(hydrationAttempt,
-            threadHistoryLoadGenerationRef.current[threadId], foregroundHydrationGeneration))
-        (hydrationAttempt.botNotices ??= []).push(message)
-      rememberDurableMessageIds(threadId, [message])
-      getThreadActions(threadId).appendMessage(message)
+      if (acceptLiveDurableNotice(threadId, message)) getThreadActions(threadId).appendMessage(message)
     })
-  }, [foregroundHydrationGeneration, getThreadActions, rememberDurableMessageIds])
+  }, [acceptLiveDurableNotice, getThreadActions])
 
   useEffect(() => {
     return window.api.agent.onManagedAutoSendStreamStart((event) => {

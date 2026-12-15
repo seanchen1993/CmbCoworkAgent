@@ -1,9 +1,23 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { Worker, type WorkerOptions } from "node:worker_threads"
+import { transformSync } from "esbuild"
+import sharp from "sharp"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+import type { AttachmentFileSelectionResult } from "../../shared/file-attachment"
 
 type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>
+
+vi.mock("../chat-image-worker?nodeWorker", () => ({
+  default(options: WorkerOptions) {
+    const file = fileURLToPath(new URL("../chat-image-worker.ts", import.meta.url))
+    const code = transformSync(readFileSync(file, "utf8"), { loader: "ts", format: "cjs" }).code
+    const load = `require("module").createRequire(${JSON.stringify(file)})`
+    return new Worker(`(function(require) {${code}})(${load})`, { ...options, eval: true })
+  }
+}))
 
 const mocks = vi.hoisted(() => {
   const settingsMap = new Map<string, unknown>()
@@ -241,6 +255,63 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
   })
 
   const makeValidEvent = () => ({ sender: mocks.sender, senderFrame: mocks.mainFrame })
+
+  it("normalizes picker-selected PNG and JPEG to inline WebP without a chat thread", async () => {
+    const fixtureRoot = realpathSync(tempHome)
+    const fixtures = [join(fixtureRoot, "reference.png"), join(fixtureRoot, "reference.jpg")]
+    const pixels = sharp({ create: { width: 9, height: 4, channels: 3, background: "blue" } })
+    await pixels.clone().png().toFile(fixtures[0])
+    await pixels.clone().jpeg().toFile(fixtures[1])
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: fixtures })
+    const selection = await mocks.handlers.get("file:select")!(makeValidEvent()) as AttachmentFileSelectionResult
+    expect(selection.files).toHaveLength(2)
+    for (const file of selection.files) {
+      const response = await mocks.handlers.get("file:parseSelectedImage")!(makeValidEvent(), file) as {
+        success: boolean
+        image: { base64: string; mimeType: string; previewUrl: string; width: number; height: number }
+      }
+      expect(response.success).toBe(true)
+      expect(response.image).toMatchObject({ mimeType: "image/webp", width: 9, height: 4 })
+      expect(response.image.previewUrl).toBe(`data:image/webp;base64,${response.image.base64}`)
+      expect(await sharp(Buffer.from(response.image.base64, "base64")).metadata()).toMatchObject({ format: "webp", width: 9, height: 4 })
+    }
+  })
+
+  it("rejects out-of-scope image reads, unsupported files, and non-main-frame callers", async () => {
+    const { issueExternalFileReadGrant } = await import("../services/external-file-read-tokens")
+    const fixtureRoot = realpathSync(tempHome)
+    const frames = await Promise.all(["red", "blue"].map((background) =>
+      sharp({ create: { width: 2, height: 2, channels: 3, background } }).png().toBuffer()
+    ))
+    const animated = await sharp(frames, { join: { animated: true } }).webp({ delay: 100 }).toBuffer()
+    expect((await sharp(animated).metadata()).pages).toBe(2)
+    const fixtures = {
+      "corrupt.png": Buffer.from("not an image"),
+      "oversized.png": Buffer.alloc(5 * 1024 * 1024 + 1),
+      "document.txt": Buffer.from("document"),
+      "animated.webp": animated
+    }
+    for (const [name, content] of Object.entries(fixtures)) writeFileSync(join(fixtureRoot, name), content)
+    const parse = mocks.handlers.get("file:parseSelectedImage")!
+    const request = (name: string, scope = "attachment-picker:test", senderId = mocks.sender.id) => {
+      const issued = issueExternalFileReadGrant(fixtureRoot, senderId, [name], scope)
+      if (!("grant" in issued)) throw new Error(issued.error)
+      return { filePath: join(fixtureRoot, name), grant: issued.grant }
+    }
+    await expect(parse(makeValidEvent(), request("corrupt.png", "knowledge-preview:test")))
+      .resolves.toMatchObject({ success: false, error: expect.stringContaining("scope mismatch") })
+    await expect(parse(makeValidEvent(), request("corrupt.png", "attachment-picker:test", 999)))
+      .resolves.toMatchObject({ success: false, error: "Sender mismatch" })
+    await expect(parse({ sender: mocks.sender, senderFrame: { url: mocks.mainFrame.url } }, request("corrupt.png")))
+      .resolves.toMatchObject({ success: false })
+    await expect(parse(makeValidEvent(), request("document.txt")))
+      .resolves.toMatchObject({ success: false, error: expect.stringContaining("不支持的图片类型") })
+    await expect(parse(makeValidEvent(), request("oversized.png")))
+      .resolves.toMatchObject({ success: false, error: expect.stringContaining("文件过大") })
+    await expect(parse(makeValidEvent(), request("corrupt.png"))).resolves.toMatchObject({ success: false })
+    await expect(parse(makeValidEvent(), request("animated.webp")))
+      .resolves.toMatchObject({ success: false, error: expect.stringContaining("帧数") })
+  })
 
   it("prevents stale thread selection from clobbering a newer thread selection's recent workspacePath", async () => {
     const dirA = join(tempHome, "ws-a")

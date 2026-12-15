@@ -301,11 +301,9 @@ export function SearchableRankingPanel({
   renderNameAddon,
   showMatchedTotalCalls = false,
   className,
-  metricNote,
   callTotalLabel
 }: {
   title: string
-  metricNote?: string
   /** Replaces "共 N 次调用" when the counts are not invocations. */
   callTotalLabel?: string
   totalKinds: number
@@ -366,7 +364,6 @@ export function SearchableRankingPanel({
         </div>
         {headerActions}
       </div>
-      {metricNote ? <p className="mb-2 text-[10px] text-muted-foreground">{metricNote}</p> : null}
 
       <div className="mb-3 flex shrink-0 items-center gap-2">
         <div className="relative flex-1">
@@ -1121,19 +1118,10 @@ export function ToolRankingPanel({
   ).map((item) => ({ name: item.tool, count: item.count }))
   const totalKinds = showAll ? totalTools : (toolUsageCoverage?.filteredTools ?? searchItems.length)
   const totalCalls = showAll ? totalToolCalls : (toolUsageCoverage?.filteredCalls ?? 0)
-  const metricNote = calls
-    ? `按实际记录的工具调用次数统计；完整采集 ${calls.completeTraceCount}/${calls.traceCount} 条 Trace。` +
-      (calls.completeTraceCount < calls.traceCount
-        ? "旧版或采集不完整的 Trace 未计入，当前为已知下限。"
-        : "") +
-      (calls.rankingTruncated ? "排行仅返回前 1000 种工具，合计包含全部工具。" : "")
-    : "当前范围没有完整的调用次数数据，排行按用过该工具的 Trace 数统计，不是调用次数。" +
-      (toolUsageCoverage?.rankingTruncated ? "排行仅返回前 1000 种工具。" : "")
 
   return (
     <SearchableRankingPanel
       title="Tool 使用"
-      metricNote={metricNote}
       callTotalLabel={calls ? undefined : "按 Trace 数排行"}
       totalKinds={totalKinds}
       totalCalls={totalCalls}

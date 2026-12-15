@@ -76,6 +76,11 @@ import {
   mergeCheckpointAuthorityTranscriptMessage
 } from "../../shared/checkpoint-transcript"
 import { isSerializedSummarizationMessage } from "../../shared/context-compaction-messages"
+import {
+  isSyntheticContinuationTurnId,
+  isUserInterruptedForkBoundary,
+  readForkBoundaryMarker
+} from "../../shared/checkpoint-forkability"
 import { findExactCheckpointToolReplays } from "../../shared/tool-transcript-replay"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import {
@@ -102,6 +107,7 @@ const CHECKPOINT_TRANSCRIPT_PRESENCE_BYTE_BUDGET = 8 * 1024 * 1024
 const CHECKPOINT_TRANSCRIPT_PRESENCE_CHAIN_LIMIT = 4_096
 const CHECKPOINT_RUNTIME_SOURCE_FIELDS_CHAR_LIMIT = 4 * 1024 * 1024
 const CHECKPOINT_RUNTIME_PROJECTION_BYTE_LIMIT = 512 * 1024
+const CHECKPOINT_STOP_MARKER_BYTE_LIMIT = 64 * 1024
 // checkpoint_ts was added after the original base table. Worker reads preserve
 // that deployed layout by using checkpoint_id, exactly as the later saver migration does.
 const CHECKPOINT_REQUIRED_COLUMNS = [
@@ -1246,6 +1252,113 @@ export function readLatestCheckpointRuntimeTuple(
       })
     }
     throw new Error("[CheckpointRuntimeWorker] Checkpoint changed during runtime projection read")
+  } finally {
+    database.close()
+  }
+}
+
+/** Restore compact stop labels using the retained root fork markers and exact durable message IDs. */
+export function readCheckpointInterruptedTurnUserIds(
+  databasePath: string,
+  threadId: string,
+  messageDatabasePath?: string,
+  cancellationBuffer?: SharedArrayBuffer
+): string[] {
+  const cancellation = cancellationBuffer ? new Int32Array(cancellationBuffer) : undefined
+  throwIfCancelled(cancellation)
+  const sourcePath = hasSqliteRecoverySidecar(databasePath)
+    ? findNativeSqliteRecoverySource(databasePath, SEARCH_LEGACY_MAX_SOURCE_BYTES, {
+      indexedLiveRead: true,
+      // A locked live file can still hold newer stop markers than its backup.
+      failFastOnContention: true
+    })
+    : databasePath
+  if (!sourcePath || !existsSync(sourcePath)) return []
+  throwIfCancelled(cancellation)
+  const database = new DatabaseSync(sourcePath, { readOnly: true, timeout: 0 })
+  try {
+    // Older databases have no persisted marker index. Runtime hydration can
+    // continue to use its ordinary legacy read; this optional read never migrates it.
+    const markerIndex = database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_checkpoints_fork_scan'"
+    ).get()
+    if (!markerIndex) return []
+    // The normal saver retains 30 archived boundaries. Limit the read even
+    // for older archives and order by the monotonic checkpoint ID in this index.
+    // Saved durable reply references may make metadata large. Project only
+    // the marker in SQLite, with separate limits for source and marker bytes.
+    const markers = database.prepare(
+      `SELECT CASE WHEN COALESCE(type, 'json') = 'json'
+                         AND octet_length(metadata) <= ?
+                         AND json_valid(CAST(metadata AS TEXT))
+                   THEN substr(CAST(CAST(metadata AS TEXT) -> '$.cmb_fork_boundary' AS BLOB), 1, ?)
+              END AS marker_payload
+       FROM checkpoints INDEXED BY idx_checkpoints_fork_scan
+       WHERE thread_id = ? AND checkpoint_ns = '' AND fork_boundary_marker = 1
+       ORDER BY checkpoint_id DESC LIMIT 64`
+    ).iterate(SEARCH_LEGACY_MAX_SOURCE_BYTES, CHECKPOINT_STOP_MARKER_BYTE_LIMIT + 1, threadId)
+    const settledUsers = new Set<string>()
+    const interruptions: { userId: string; replyId?: string }[] = []
+    for (const { marker_payload: payload } of markers) {
+      throwIfCancelled(cancellation)
+      if (!(payload instanceof Uint8Array) || payload.byteLength > CHECKPOINT_STOP_MARKER_BYTE_LIMIT) continue
+      let marker
+      try {
+        marker = readForkBoundaryMarker({ cmb_fork_boundary: parseTypedJson("json", payload, "fork marker") })
+      } catch {
+        continue
+      }
+      if (!marker) continue
+      const userId = typeof marker.turnUserMessageId === "string" && marker.turnUserMessageId
+        ? marker.turnUserMessageId
+        : typeof marker.turnId === "string" && !isSyntheticContinuationTurnId(marker.turnId)
+          ? marker.turnId
+          : undefined
+      if (!userId || settledUsers.has(userId)) continue
+      if (isUserInterruptedForkBoundary(marker)) {
+        const replyId = typeof marker.lastVisibleMessageId === "string"
+          ? marker.lastVisibleMessageId
+          : undefined
+        interruptions.push({ userId, replyId })
+      } else if (marker.source !== "agent_run_complete" && marker.outcome !== "completed") {
+        continue
+      }
+      settledUsers.add(userId)
+    }
+    if (!messageDatabasePath || !interruptions.some(({ replyId }) => replyId)) {
+      return interruptions.map(({ userId }) => userId)
+    }
+    throwIfCancelled(cancellation)
+    const messages = new DatabaseSync(messageDatabasePath, { readOnly: true, timeout: 0 })
+    try {
+      // The fork boundary belongs to the original turn. Find which committed
+      // guide actually precedes the marked reply, even if a newer guide is unanswered.
+      const userForReply = messages.prepare(`
+        SELECT preceding.message_id FROM turn_file_guidance AS guidance
+        CROSS JOIN thread_messages AS origin
+        CROSS JOIN thread_messages AS guide
+        CROSS JOIN thread_messages AS reply
+        CROSS JOIN thread_messages AS preceding
+        WHERE guidance.thread = ? AND guidance.turn = ?
+          AND origin.thread_id = guidance.thread AND origin.message_id = guidance.turn AND origin.role = 'user'
+          AND guide.thread_id = guidance.thread AND guide.message_id = guidance.last_guide AND guide.role = 'user'
+          AND reply.thread_id = guidance.thread AND reply.message_id = ? AND reply.role IN ('assistant', 'tool')
+          AND preceding.thread_id = guidance.thread AND preceding.message_id = (
+            SELECT nearest.message_id FROM thread_messages AS nearest
+            WHERE nearest.thread_id = guidance.thread AND nearest.role = 'user'
+              AND (nearest.ordinal, nearest.message_id) < (reply.ordinal, reply.message_id)
+            ORDER BY nearest.ordinal DESC, nearest.message_id DESC LIMIT 1
+          )
+          AND (preceding.ordinal, preceding.message_id) > (origin.ordinal, origin.message_id)
+          AND (preceding.ordinal, preceding.message_id) <= (guide.ordinal, guide.message_id)`)
+      return interruptions.map(({ userId, replyId }) => {
+        throwIfCancelled(cancellation)
+        const guide = replyId ? userForReply.get(threadId, userId, replyId)?.message_id : undefined
+        return typeof guide === "string" ? guide : userId
+      })
+    } finally {
+      messages.close()
+    }
   } finally {
     database.close()
   }

@@ -25,10 +25,7 @@ import {
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_MAX_TOKENS,
-  DEFAULT_TEMPERATURE,
   DEFAULT_THINKING_EFFORT,
-  DEFAULT_TOP_K,
-  DEFAULT_TOP_P,
   MAX_MAX_OUTPUT_TOKENS,
   MAX_MAX_TOKENS,
   MAX_TEMPERATURE,
@@ -136,14 +133,14 @@ function requireUrl(value: unknown): string {
   return normalized
 }
 
-function optionalNumber(
+function optionalNumber<T extends number | undefined>(
   value: unknown,
-  fallback: number,
+  fallback: T,
   min: number,
   max: number,
   integer = false,
   exclusiveMin = false
-): number {
+): number | T {
   if (value === undefined || value === null) return fallback
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error("模型数值参数必须是有限数字")
@@ -168,9 +165,6 @@ function modelPreset(
     CustomModelConfig,
     | "maxTokens"
     | "maxOutputTokens"
-    | "temperature"
-    | "topP"
-    | "topK"
     | "interleavedThinking"
     | "enableThinking"
     | "enableThinkingEffort"
@@ -183,9 +177,6 @@ function modelPreset(
   return {
     maxTokens: DEFAULT_MAX_TOKENS,
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-    temperature: isMiniMax ? 1 : DEFAULT_TEMPERATURE,
-    topP: DEFAULT_TOP_P,
-    topK: DEFAULT_TOP_K,
     enableThinking: isMiniMax,
     enableThinkingEffort: false,
     interleavedThinking: isMiniMax,
@@ -235,16 +226,6 @@ function normalizeDefinition(
       MAX_MAX_OUTPUT_TOKENS,
       true
     ),
-    temperature: optionalNumber(
-      item.temperature,
-      preset.temperature,
-      0,
-      MAX_TEMPERATURE,
-      false,
-      true
-    ),
-    topP: optionalNumber(item.topP, preset.topP, 0, MAX_TOP_P, false, true),
-    topK: optionalNumber(item.topK, preset.topK, MIN_TOP_K, MAX_TOP_K, true),
     enableThinking,
     enableThinkingEffort,
     interleavedThinking,
@@ -331,16 +312,9 @@ function normalizeOverride(
       MAX_MAX_OUTPUT_TOKENS,
       true
     ),
-    temperature: optionalNumber(
-      override.temperature,
-      base.temperature!,
-      0,
-      MAX_TEMPERATURE,
-      false,
-      true
-    ),
-    topP: optionalNumber(override.topP, base.topP!, 0, MAX_TOP_P, false, true),
-    topK: optionalNumber(override.topK, base.topK!, MIN_TOP_K, MAX_TOP_K, true),
+    temperature: optionalNumber(override.temperature, undefined, 0, MAX_TEMPERATURE, false, true),
+    topP: optionalNumber(override.topP, undefined, 0, MAX_TOP_P, false, true),
+    topK: optionalNumber(override.topK, undefined, MIN_TOP_K, MAX_TOP_K, true),
     enableThinking,
     enableThinkingEffort:
       enableThinking &&

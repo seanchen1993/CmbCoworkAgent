@@ -36,7 +36,7 @@ declare global {
       mountSearch(kind: SearchCase): void
       mountFileLinks(): void
       mountPreviewDrawer(historical: boolean): void
-      mountTurnTabs(workspacePath?: string, withDirectory?: boolean): void
+      mountTurnTabs(workspacePath?: string, withDirectory?: boolean, compact?: boolean, withPendingReview?: boolean): void
       hideRow?: () => void
       tick?: () => void
       finishHydration?: () => void
@@ -326,6 +326,7 @@ function PreviewDrawerFixture({ historical }: { historical: boolean }): React.JS
 }
 
 const twoFileTurn = { turnId: "turn", files: 2, added: 2, removed: 2, unknown: 0, reverted: false }
+const pendingReviewTurn = { ...twoFileTurn, turnId: "pending-turn", files: 1, added: 1, removed: 0 }
 function PreviewDirectoryFixture() {
   const [expanded, setExpanded] = useState(false)
   const [page, setPage] = useState(1)
@@ -340,7 +341,9 @@ function PreviewDirectoryFixture() {
   </>
 }
 
-function TurnTabsFixture({ workspacePath, withDirectory }: { workspacePath: string; withDirectory: boolean }) {
+function TurnTabsFixture({ workspacePath, withDirectory, compact, withPendingReview }: {
+  workspacePath: string; withDirectory: boolean; compact: boolean; withPendingReview: boolean
+}) {
   const [owner] = useState(() => ({}))
   const [reloadToken, setReloadToken] = useState(0)
   const [request, setRequest] = useState<OpenResourcePreviewDetail | null>(null)
@@ -348,10 +351,11 @@ function TurnTabsFixture({ workspacePath, withDirectory }: { workspacePath: stri
   const [fullscreen, setFullscreen] = useState(false)
   useEffect(() => onOpenResourcePreview(next => { setRequest(next); setVisible(true) }), [])
   return <>
-    {!fullscreen && <TurnFileCard thread="thread" summary={twoFileTurn} busy={false} readOnly refresh={noop} />}
+    {!fullscreen && <TurnFileCard thread="thread" summary={twoFileTurn} compact={compact} busy={false} readOnly refresh={noop} />}
+    {!fullscreen && withPendingReview && <TurnFileCard thread="thread" summary={pendingReviewTurn} compact={compact} busy={false} readOnly refresh={noop} />}
     <button type="button" data-turn-file-focus-fallback onClick={() => setVisible(!visible)}>切换文件面板</button>
     <div data-testid="preview-width" style={{ width: 680 }}>
-      {visible && request && <TurnFilePreview request={request} owner={owner} workspacePath={workspacePath}
+      {visible && request && <TurnFilePreview request={request} owner={owner} workspacePath={workspacePath} restoreThreadPreview={compact}
         onReload={() => setReloadToken(value => value + 1)} reloadToken={reloadToken}
         onClose={() => setVisible(false)} onFullscreenChange={setFullscreen} renderNavigation={(_, select) => withDirectory ? (
           <PreviewDirectoryFixture />
@@ -377,8 +381,8 @@ window.chatNavigationFixture = {
   mountSearch: (kind) => mount(<SearchFixture kind={kind} />),
   mountFileLinks: () => mount(<FileLinkFixture />),
   mountPreviewDrawer: (historical) => mount(<PreviewDrawerFixture historical={historical} />),
-  mountTurnTabs: (workspacePath = "C:/workspace", withDirectory = false) => mount(
-    <TurnTabsFixture workspacePath={workspacePath} withDirectory={withDirectory} />
+  mountTurnTabs: (workspacePath = "C:/workspace", withDirectory = false, compact = false, withPendingReview = false) => mount(
+    <TurnTabsFixture workspacePath={workspacePath} withDirectory={withDirectory} compact={compact} withPendingReview={withPendingReview} />
   ),
   async stressSearch() {
     const body = `needle\n\n${"A **formatted** paragraph with `code`.\n\n".repeat(8000)}`

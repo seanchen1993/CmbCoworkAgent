@@ -5,35 +5,24 @@ import type {
   ManagedRunPolicyResult,
   ManagedRunSnapshot
 } from "../../shared/harness-board-types"
-import {
-  MAX_MANAGED_PROVIDER_RETRIES,
-  MAX_MANAGED_RUN_RETRIES
-} from "../../shared/managed-run-retry"
+import { MAX_MANAGED_RUN_RETRIES } from "../../shared/managed-run-retry"
 
 export interface ManagedRunPolicyEvaluation {
   policyResult: ManagedRunPolicyResult
   summary: string
-  providerRetryPlan?: ManagedProviderRetryPlan
-}
-
-export interface ManagedProviderRetryPlan {
-  retryNumber: number
-  delayMs: number
 }
 
 export interface ManagedRunPolicyConfig {
   incompleteStageRetryMode: "adaptive" | ManagedBizRetryMode
-  maxProviderRetries: number
   maxContextReuseRatio: number
 }
 
 export const DEFAULT_MANAGED_RUN_POLICY: ManagedRunPolicyConfig = {
   incompleteStageRetryMode: "adaptive",
-  maxProviderRetries: MAX_MANAGED_PROVIDER_RETRIES,
   maxContextReuseRatio: 0.9
 }
 
-export const MANAGED_RUN_RETRY_LIMIT_MESSAGE = `本次托管已达到累计重试上限（${MAX_MANAGED_RUN_RETRIES} 次），请处理问题后重新开启托管`
+export const MANAGED_RUN_RETRY_LIMIT_MESSAGE = `本次托管的业务重试已达到累计重试上限（${MAX_MANAGED_RUN_RETRIES} 次），请处理问题后重新开启托管`
 
 export function resolveManagedRunRetryLimit(
   run: ManagedRunSnapshot
@@ -44,22 +33,10 @@ export function resolveManagedRunRetryLimit(
       type: "run_termination",
       proposedAction: "fail_managed_run",
       reasonCode: "total_retry_limit_exceeded",
-      rule: `同一次托管累计最多执行 ${MAX_MANAGED_RUN_RETRIES} 次重试，达到上限后结束托管运行。`
+      rule: `同一次托管累计最多执行 ${MAX_MANAGED_RUN_RETRIES} 次业务重试，达到上限后结束托管运行。`
     },
     summary: MANAGED_RUN_RETRY_LIMIT_MESSAGE
   }
-}
-
-export const MANAGED_PROVIDER_RETRY_DELAYS_MS = [5_000, 30_000, 120_000] as const
-
-export function resolveProviderRetryPlan(
-  providerRetryCount: number,
-  maxRetries = DEFAULT_MANAGED_RUN_POLICY.maxProviderRetries
-): ManagedProviderRetryPlan | null {
-  const retryNumber = providerRetryCount + 1
-  if (retryNumber > maxRetries) return null
-  const delayMs = MANAGED_PROVIDER_RETRY_DELAYS_MS[retryNumber - 1]
-  return delayMs === undefined ? null : { retryNumber, delayMs }
 }
 
 export function resolveContextUsageRatio(
@@ -202,13 +179,16 @@ export function resolveManagedRunDecision(input: {
     }
   }
 
-  if (terminal?.endReason.code === "provider_error" && terminal.endReason.retryable === false) {
+  if (terminal?.endReason.code === "provider_error") {
     return {
       policyResult: {
         type: "run_termination",
         proposedAction: "fail_managed_run",
-        reasonCode: "provider_error_not_retryable",
-        rule: "模型服务返回不可重试错误时，结束托管，不创建新会话或继续重试。"
+        reasonCode:
+          terminal.endReason.retryable === false
+            ? "provider_error_not_retryable"
+            : "provider_error",
+        rule: "会话报告模型调用最终失败时，结束托管并保留失败原因。"
       },
       summary: terminal.endReason.message || "模型服务不可用，需处理后重新开启托管"
     }
@@ -229,36 +209,6 @@ export function resolveManagedRunDecision(input: {
     run.decisionBaseline && run.decisionBaseline.nodeId !== feature.currentNodeId
   )
   const nodeCompleted = isCompletedNodeStatus(feature.currentNodeStatus)
-  if (terminal?.endReason.code === "provider_error") {
-    // Older terminal events do not carry retryable; retain bounded retries for them.
-    const limit = resolveManagedRunRetryLimit(run)
-    if (limit) return limit
-    const providerRetryPlan = resolveProviderRetryPlan(
-      run.providerRetryCount,
-      config.maxProviderRetries
-    )
-    if (!providerRetryPlan) {
-      return {
-        policyResult: {
-          type: "run_termination",
-          proposedAction: "fail_managed_run",
-          reasonCode: "provider_retry_limit_exceeded",
-          rule: `模型服务重试最多 ${config.maxProviderRetries} 次，达到上限后结束托管运行。`
-        },
-        summary: "模型服务重试已达到上限"
-      }
-    }
-    return {
-      policyResult: {
-        type: "provider_retry",
-        proposedAction: "schedule_provider_retry",
-        reasonCode: "provider_error",
-        rule: "模型服务调用失败且允许重试时，不因阶段完成或切换创建新会话，只在原会话按退避计划重试。"
-      },
-      summary: "模型服务调用失败，计划在原会话重试",
-      providerRetryPlan
-    }
-  }
 
   if (
     feature.isFinalNode &&

@@ -3,7 +3,8 @@ import {
   readHarnessCatalogPage,
   readHarnessDialogTips,
   readHarnessLeanToken,
-  readHarnessProjectContexts
+  readHarnessProjectContexts,
+  readSidebarFeatureCreationTimes
 } from "./catalog-reader"
 import type { HarnessCatalogWorkerRequest, HarnessCatalogWorkerResponse } from "./catalog-protocol"
 
@@ -16,6 +17,16 @@ workerPort.on("message", (request: HarnessCatalogWorkerRequest) => {
     return
   }
   try {
+    if (request.type === "read-sidebar-feature-times") {
+      if (Atomics.load(new Int32Array(request.cancelBuffer), 0)) return
+      workerPort.postMessage({
+        type: "read-sidebar-feature-times-result",
+        requestId: request.requestId,
+        ok: true,
+        result: readSidebarFeatureCreationTimes(request.featureBindingStorePath)
+      } satisfies HarnessCatalogWorkerResponse)
+      return
+    }
     if (request.type === "read-dialog-tips") {
       const result = readHarnessDialogTips(
         request.projectStorePath,
@@ -88,14 +99,7 @@ workerPort.on("message", (request: HarnessCatalogWorkerRequest) => {
     const normalized = error instanceof Error ? error : new Error(String(error))
     const code = (normalized as Error & { code?: unknown }).code
     workerPort.postMessage({
-      type:
-        request.type === "read-dialog-tips"
-          ? "read-dialog-tips-result"
-          : request.type === "read-lean-token"
-          ? "read-lean-token-result"
-          : request.type === "read-project-contexts"
-          ? "read-project-contexts-result"
-          : "read-page-result",
+      type: `${request.type}-result`,
       requestId: request.requestId,
       ok: false,
       error: {

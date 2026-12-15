@@ -25,7 +25,6 @@ vi.mock("../bots/runtime-adapter", () => ({
     throw new Error("Downloading must not initialize an execution thread")
   }
 }))
-vi.mock("../file-parser", () => ({ isSupportedFile: () => false }))
 vi.mock("../file-attachment-parser/client", () => ({ getFileAttachmentParserClient: vi.fn() }))
 vi.mock("../workspace-file-scan/manager", () => ({
   openWorkspaceFileScan: vi.fn(),

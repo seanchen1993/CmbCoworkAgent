@@ -1,4 +1,5 @@
 import type { StructuredPatch } from "diff"
+import type { CompactWriteCall } from "../../shared/turn-file-changes"
 import { setImmediate as yieldWorker } from "node:timers/promises"
 import type { DatabaseSync } from "node:sqlite"
 import { isMainThread } from "node:worker_threads"
@@ -11,16 +12,24 @@ import { createHash } from "node:crypto"
 import { promisify } from "node:util"
 import { AsyncSemaphore } from "../agent/async-lock"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
-import { findProtectedMarketRootAsync } from "./market-content"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import {
+  findArchivedToolFiles, findToolFileResult, findToolFileTurn, type ArchivedToolOccurrence
+} from "./turn-file-tool-history"
+import { isStreamedToolResultCopySql } from "../thread-message-hydration/tool-replay-evidence"
+import { findProtectedMarketRootAsync, hasMarketContentMarker, marketContentAncestors } from "./market-content"
 import { withoutGitRepositoryOverrides } from "./git-environment"
 import { normalizeGitDirPath } from "./git-worktree-write-gate"
 import { openStableFileHandle, readStableFileHandleBounded } from "./stable-file-handle"
 import {
+  CREATION_TOOL_PATCH_KEY,
   evidenceIdentity,
   isPrivateTurnFile,
   MAX_IMAGE_BYTES,
   MAX_TURN_FILES,
   TURN_FILE_PATCH_TIMEOUT_MS,
+  TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH,
+  TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES,
   parseFileGuard,
   safeRelativePath,
   threadIncarnationSql,
@@ -30,6 +39,7 @@ import {
 
 const MAX_TURN_BYTES = 4 * 1024 * 1024
 const RETAINED_IMAGE_PAIRS = 1024
+const REPEATED_EDIT_COUNT_TIMEOUT_MS = 8
 const MIXED_SHELL_NOTE = "混有 Shell 和文件工具的修改"
 const EMPTY_SQLITE_BLOB = new Uint8Array(1).subarray(0, 0)
 
@@ -41,6 +51,12 @@ export function bindFileSnapshot(bytes: Uint8Array | null): Uint8Array | null {
 export interface CaptureRepository {
   root: string
   marker: string
+}
+
+const captureFailureNotes = {
+  identity: "无法验证实际写入的文件身份",
+  protected: "文件受市场资源保护",
+  unverified: "无法验证文件的市场资源保护状态"
 }
 
 export interface FileObservation {
@@ -55,13 +71,17 @@ export interface FileObservation {
   target: FileGuard | null
   baseline?: FileGuard | null
   identity?: FileIdentity
+  verifyDelayedIdentity?: boolean
   /** Verified Windows timestamps after close. Checkout still uses the write handle's earlier evidence. */
   closedIdentity?: FileIdentity
   beforeIdentity?: FileIdentity
   encoding?: string
+  edit?: { call: string; capturedAt: number }
   absentGitParent?: string
   checkoutAt?: { gitRoot: CaptureRepository | null; startedAt: number }
+  windowsEditStartedAt?: number
   checkoutVerified?: boolean
+  captureFailure?: keyof typeof captureFailureNotes
 }
 
 export type CaptureMarker = Pick<FileObservation, "thread" | "turn"> & {
@@ -129,6 +149,40 @@ export async function filePathGuard(
   }
 }
 
+export async function matchesWindowsWrittenFile(
+  root: string,
+  relative: string,
+  guard: FileGuard,
+  written: FileIdentity,
+  expected: Uint8Array,
+  verification: TurnFileVerification
+): Promise<boolean> {
+  if (!guard.file) return false
+  const [device, inode, changedNs, modifiedNs] = guard.file
+  if (device !== written[0] || inode !== written[1] || inode === "0") return false
+  return verification.read(async () => {
+    const file = await openStableFileHandle(root, path.join(root, relative), { serialPathResolution: true })
+    try {
+      const { identity } = file
+      return file.filePath === path.join(guard.identity[0], relative) &&
+        String(identity.device) === device && String(identity.inode) === inode &&
+        String(identity.changedNs) === changedNs && String(identity.modifiedNs) === modifiedNs &&
+        (await readStableFileHandleBounded(file, MAX_IMAGE_BYTES)).equals(expected)
+    } finally {
+      await file.handle.close()
+    }
+  })
+}
+
+export async function verifyDelayedWindowsWriteIdentity(
+  { root, path, identity, after }: FileObservation,
+  verification: TurnFileVerification
+) {
+  if (!identity || !after) return null
+  const target = await filePathGuard(root, path, false, { deferMarketCheck: true, verification })
+  return (await matchesWindowsWrittenFile(root, path, target, identity, after, verification)) ? target : null
+}
+
 type CheckoutGuard = Pick<Required<FileGuard>, "gitDir" | "head">
 type CheckoutCheck = (verification?: TurnFileVerification) => Promise<void>
 type CheckoutObservation = { checkout?: CheckoutGuard; check: CheckoutCheck }
@@ -147,7 +201,7 @@ const gitDiscoveryDisk = new AsyncSemaphore(1)
 const captureWorkspaces = new Map<string, {
   reads: AsyncSemaphore; users: number; stalled: AbortController
 }>()
-const HISTORY_DISK_TIMEOUT_MS = 2000
+export const HISTORY_DISK_TIMEOUT_MS = 2000
 const CAPTURE_METADATA_TIMEOUT_MS = 150
 const CAPTURE_QUEUE_LIMIT_MS = 1500
 const PROTECTION_RECHECK_TIMEOUT_MS = 500
@@ -214,13 +268,20 @@ export function verifyTurnFileCapture<T>(
   signal?: AbortSignal,
   timeoutMs = CAPTURE_METADATA_TIMEOUT_MS
 ): Promise<T> {
+  const protectionRecheck = timeoutMs === PROTECTION_RECHECK_TIMEOUT_MS
   const workspace = captureWorkspaces.get(root) ??
     { reads: new AsyncSemaphore(1), users: 0, stalled: new AbortController() }
-  if (workspace.stalled.signal.aborted) return Promise.reject(workspace.stalled.signal.reason)
+  // Background policy checks can wait for a transient native read to drain.
+  // Foreground evidence still gives up promptly so the tool can continue.
+  if (!protectionRecheck && workspace.stalled.signal.aborted) {
+    return Promise.reject(workspace.stalled.signal.reason)
+  }
   captureWorkspaces.set(root, workspace)
   workspace.users++
   const queued = AbortSignal.any([
-    workspace.stalled.signal, AbortSignal.timeout(CAPTURE_QUEUE_LIMIT_MS), ...(signal ? [signal] : [])
+    AbortSignal.timeout(CAPTURE_QUEUE_LIMIT_MS),
+    ...(protectionRecheck ? [] : [workspace.stalled.signal]),
+    ...(signal ? [signal] : [])
   ])
   const result = Promise.withResolvers<T>()
 
@@ -229,30 +290,44 @@ export function verifyTurnFileCapture<T>(
     const deadline = signal ? AbortSignal.any([signal, active.signal]) : active.signal
     const reads = new AsyncSemaphore(1)
     let pending: Promise<unknown> | undefined
-    function expire() {
+    function expire(nativeStall = false) {
       const error = new TurnFileVerificationTimeoutError()
       active.abort(error)
-      workspace.stalled.abort(error)
+      if (nativeStall) workspace.stalled.abort(error)
       result.reject(error)
     }
-    const timeout = setTimeout(expire, timeoutMs)
-    timeout.unref()
+    const readTimeoutMs = protectionRecheck ? timeoutMs / 2 : CAPTURE_METADATA_TIMEOUT_MS
+    function scheduleExpiry(ms: number, nativeStall = false) {
+      let checkPhase: NodeJS.Immediate | undefined
+      const timer = setTimeout(() => {
+        if (protectionRecheck) {
+          // Let any ready disk callbacks run first after a busy main event loop.
+          checkPhase = setImmediate(() => expire(nativeStall))
+          checkPhase.unref()
+        } else expire(nativeStall)
+      }, ms)
+      timer.unref()
+      return () => {
+        clearTimeout(timer)
+        clearImmediate(checkPhase)
+      }
+    }
+    const cancelExpiry = scheduleExpiry(timeoutMs)
     try {
       result.resolve(await verify({
         signal: deadline,
         read: (read) => reads.run(async () => {
           const reading = read()
           pending = reading
-          // A longer compound check still can't hold the lane on a stuck syscall.
-          const limit = timeoutMs > CAPTURE_METADATA_TIMEOUT_MS
-            ? setTimeout(expire, CAPTURE_METADATA_TIMEOUT_MS) : undefined
-          limit?.unref()
+          // Compound expiry rejects this check. Only a stalled native read
+          // can keep the lane occupied long enough to reject foreground checks.
+          const cancelReadExpiry = scheduleExpiry(readTimeoutMs, true)
           try {
             const value = await reading
             deadline.throwIfAborted()
             return value
           } finally {
-            clearTimeout(limit)
+            cancelReadExpiry()
             pending = undefined
           }
         }, deadline)
@@ -260,7 +335,7 @@ export function verifyTurnFileCapture<T>(
     } catch (error) {
       result.reject(error)
     } finally {
-      clearTimeout(timeout)
+      cancelExpiry()
       active.abort()
       // Keep the workspace and shared permits until any entered native read drains.
       await pending?.catch(() => undefined)
@@ -273,13 +348,36 @@ export function verifyTurnFileCapture<T>(
   return result.promise
 }
 
-/** Verify policy again after the write, using the main process' existing I/O budget. */
+/** Recheck the lexical and physical path after the write, before saving any bytes. */
 export function canKeepTurnFileSnapshot(root: string, relative: string, target: FileGuard) {
+  const ancestors = marketContentAncestors([path.resolve(root, relative), path.join(target.identity[0], relative)])
+  return withHistoryDeadline(async (signal) => {
+    for (;;) {
+      const allowed = await verifyTurnFileCapture(root, async ({ read }) => {
+        // Fast lookups share one disk turn. Leave room for one more native
+        // read within its deadline, then yield to queued writes on slow disks.
+        const yieldAt = performance.now() + PROTECTION_RECHECK_TIMEOUT_MS / 2
+        do {
+          const next = ancestors.next()
+          if (next.done) return true
+          if (await read(() => hasMarketContentMarker(next.value))) return false
+        } while (performance.now() < yieldAt)
+        return undefined
+      }, signal, PROTECTION_RECHECK_TIMEOUT_MS)
+      if (allowed !== undefined) return allowed
+    }
+  }, HISTORY_DISK_TIMEOUT_MS)
+}
+
+export async function checkTurnFileSnapshotProtection(
+  root: string,
+  relative: string,
+  target: FileGuard,
+  { read, signal }: TurnFileVerification
+) {
   const lexical = path.join(root, relative)
   const physical = path.join(target.identity[0], relative)
-  return verifyTurnFileCapture(root, async ({ read, signal }) =>
-    (await findProtectedMarketRootAsync(lexical, physical, signal, read)) === null,
-  undefined, PROTECTION_RECHECK_TIMEOUT_MS)
+  return (await findProtectedMarketRootAsync(lexical, physical, signal, read)) === null
 }
 
 export async function fileGuard(
@@ -303,7 +401,7 @@ export async function captureForWrite(
   context: FileGuard,
   relative: string,
   startedAt: number,
-  originalGitRoot: CaptureRepository | null
+  originalGitRoot?: CaptureRepository | null
 ): Promise<{ context: FileGuard; verified: boolean }> {
   try {
     const parent = path.dirname(path.join(context.identity[0], relative))
@@ -478,7 +576,7 @@ function readCheckoutGit(args: string[], key: string, check: CheckoutCheck): Pro
 /** Read the files backend for ordinary Git repositories, submodules and linked worktrees. */
 async function readCheckout(
   parent: string,
-  capture?: { startedNs: bigint; repository: CaptureRepository | null },
+  capture?: { startedNs: bigint; repository?: CaptureRepository | null },
   verification?: TurnFileVerification
 ): Promise<CheckoutObservation> {
   const startedNs = capture?.startedNs
@@ -538,8 +636,15 @@ async function readCheckout(
     })
   }
 
-  const repo = await findGitDirectory(parent, observe)
-  if (capture && (
+  const repo = await findGitDirectory(parent, async (marker) => {
+    // An in-place write leaves directory entries unchanged. When discovery
+    // missed the write boundary, also rule out a marker being moved into
+    // place or a nearer repository disappearing.
+    if (capture && capture.repository === undefined &&
+        !(await observe(path.dirname(marker), true))?.isDirectory()) checkoutUnverified()
+    return observe(marker)
+  })
+  if (capture?.repository !== undefined && (
     repo?.dir !== capture.repository?.root ||
     (repo && checkoutStamp(repo.stat, false) !== capture.repository?.marker)
   )) checkoutUnverified()
@@ -552,6 +657,9 @@ async function readCheckout(
   let gitDir = marker
   let common = marker
   if (markerStat.isFile()) {
+    // A later lookup cannot show that the pointer's external target was in
+    // place when the edit happened. Keep the diff without a checkout guard.
+    if (capture && capture.repository === undefined) checkoutUnverified()
     const pointer = /^gitdir: ([^\r\n]+)$/.exec(await read(dir, ".git") ?? "")?.[1]
     if (!pointer) checkoutUnverified()
     const indicatedGitDir = normalizeGitDirPath(pointer, dir)
@@ -780,7 +888,7 @@ function rewriteHunks({ oldLines, newLines, spans }: NonNullable<Awaited<ReturnT
 
 async function textPatch(
   name: string, original: Uint8Array | null, result: Uint8Array | null, encodings: SnapshotEncodings,
-  wholeRewriteOnly = false
+  wholeRewriteOnly = false, timeoutMs = TURN_FILE_PATCH_TIMEOUT_MS
 ) {
   const texts = await snapshotTexts(original, result, encodings)
   if (!texts) return
@@ -795,10 +903,29 @@ async function textPatch(
   const { structuredPatch } = await import("diff")
   return structuredPatch(headerName, headerName, before, after, "", "", {
     // Pure additions and deletions have a single linear path within the same size and line caps.
-    timeout: before && after ? TURN_FILE_PATCH_TIMEOUT_MS : undefined,
+    timeout: before && after ? timeoutMs : undefined,
     maxEditLength: MAX_PATCH_EDITS,
     context: 3
   })
+}
+
+function patchLineCounts(patch: StructuredPatch) {
+  let added = 0
+  let removed = 0
+  for (const hunk of patch.hunks) {
+    for (const line of hunk.lines) {
+      if (line.startsWith("+")) added++
+      if (line.startsWith("-")) removed++
+    }
+  }
+  return { added, removed }
+}
+
+function serializeEditPatch(event: string, patch: StructuredPatch) {
+  if (!patch.hunks.length) return null
+  const encoded = JSON.stringify({ [event]: patch.hunks })
+  // All edit previews for this file share one snapshot-sized budget.
+  return Buffer.byteLength(encoded) <= MAX_IMAGE_BYTES ? encoded : null
 }
 
 function canReadHistoricalText(encodings: unknown, original: Uint8Array | null, result: Uint8Array | null) {
@@ -807,29 +934,160 @@ function canReadHistoricalText(encodings: unknown, original: Uint8Array | null, 
     (!!original && !!result && isAscii(original) && isAscii(result))
 }
 
+/** Read display paths by exact assistant occurrence. No preview capability is issued. */
+export function readCompactWriteTargets(
+  db: DatabaseSync,
+  thread: string,
+  calls: readonly CompactWriteCall[],
+  oldestUpdatedAt: number
+): (string | null)[] {
+  const paths: (string | null)[] = calls.map(() => null)
+  // Extract only the top-level call fields. Extracting them from each JSON
+  // object would repeatedly copy the potentially large file text in args.
+  // The receipt cutoff walks the existing updated_at index once, in the same read snapshot.
+  const rows = db.prepare(
+    `WITH requests AS MATERIALIZED (
+       SELECT key AS request_index, json_extract(value,'$[0]') AS owner_id,
+              json_extract(value,'$[1]') AS call_id FROM json_each(?)
+     ), owner_occurrences AS (
+       SELECT owner.thread_id, owner.message_id, owner.ordinal, owner.created_at,
+              max(field.atom) FILTER (WHERE field.key='id') AS call_id,
+              CASE WHEN count(*) FILTER (WHERE field.key='name')=1
+                THEN max(field.atom) FILTER (WHERE field.key='name') END AS tool_name
+       FROM (SELECT DISTINCT owner_id FROM requests) AS wanted
+       CROSS JOIN thread_messages AS owner
+       CROSS JOIN json_tree(
+         CASE WHEN json_valid(owner.tool_calls_json) THEN owner.tool_calls_json ELSE '[]' END
+       ) AS field
+       WHERE owner.thread_id=? AND owner.message_id=wanted.owner_id AND owner.role='assistant'
+         AND field.key IN ('id','name') AND field.type='text'
+         AND field.path=printf('$[%d]', CAST(substr(field.path, 3) AS INTEGER))
+       GROUP BY owner.message_id,field.parent
+       HAVING count(*) FILTER (WHERE field.key='id')=1
+     ), owner_calls AS MATERIALIZED (
+       SELECT thread_id,message_id,ordinal,created_at,call_id,min(tool_name) AS tool_name
+       FROM owner_occurrences WHERE call_id IS NOT NULL
+       GROUP BY message_id,call_id HAVING count(*)=1
+     ), receipt_cutoff AS MATERIALIZED (
+       SELECT updated_at, rowid FROM trusted_tool_file_preview_sources
+       WHERE updated_at>=? ORDER BY updated_at DESC, rowid DESC LIMIT 1 OFFSET ?
+     )
+     SELECT request.request_index, source.file_path, NULL AS ordinal, NULL AS created_at, NULL AS tool_name
+     FROM requests AS request
+     CROSS JOIN owner_calls AS owner ON owner.message_id=request.owner_id AND owner.call_id=request.call_id
+     CROSS JOIN trusted_tool_file_preview_sources AS source
+     CROSS JOIN thread_messages AS result ON result.rowid=(
+       SELECT copy.rowid FROM thread_messages AS copy
+       WHERE copy.thread_id=owner.thread_id AND copy.role='tool' AND copy.tool_call_id=owner.call_id
+         AND (copy.ordinal,copy.message_id)>(owner.ordinal,owner.message_id)
+         AND NOT (${isStreamedToolResultCopySql})
+       ORDER BY copy.ordinal,copy.message_id LIMIT 1
+     )
+     WHERE COALESCE(result.is_error,0)=0 AND COALESCE(result.status,'')<>'error'
+       AND source.thread_id=owner.thread_id AND source.tool_call_id=owner.call_id
+       AND source.tool_name=owner.tool_name AND source.tool_name IN ('write_file','edit_file')
+       AND source.updated_at>=?
+       AND NOT EXISTS (
+         SELECT 1 FROM receipt_cutoff AS cutoff WHERE (source.updated_at, source.rowid)<(cutoff.updated_at, cutoff.rowid)
+       )
+       AND typeof(result.created_at) IN ('integer','real')
+       AND owner.created_at<=source.updated_at AND source.updated_at<=result.created_at
+       AND NOT EXISTS (
+         SELECT 1 FROM trusted_tool_file_preview_sources AS other
+         WHERE other.thread_id=source.thread_id AND other.tool_call_id=source.tool_call_id
+           AND other.file_path_key<>source.file_path_key AND other.updated_at>=?
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM thread_messages AS copy
+         WHERE copy.thread_id=result.thread_id AND copy.role='tool'
+           -- A call ID usually matches a single result, even in a long thread.
+           AND unlikely(copy.tool_call_id=result.tool_call_id) AND copy.message_id<>result.message_id
+           -- Older uses of this ID are harmless only if they ended before this request.
+           AND ((copy.ordinal,copy.message_id)>=(owner.ordinal,owner.message_id)
+             OR typeof(copy.created_at)<>'integer' OR copy.created_at>=owner.created_at)
+           AND NOT (${isStreamedToolResultCopySql})
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM thread_messages AS boundary
+         WHERE boundary.thread_id=owner.thread_id AND boundary.role IN ('user','assistant')
+           AND (boundary.ordinal,boundary.message_id)>(owner.ordinal,owner.message_id)
+           AND (boundary.ordinal,boundary.message_id)<(result.ordinal,result.message_id)
+           AND (boundary.role='user' OR (boundary.tool_calls_json IS NOT NULL
+             AND CASE WHEN json_valid(boundary.tool_calls_json) THEN EXISTS (
+               SELECT 1 FROM json_each(boundary.tool_calls_json) AS call
+               WHERE CASE WHEN call.type='object' THEN json_extract(call.value,'$.id') END=result.tool_call_id
+             ) ELSE 1 END))
+       )
+     UNION ALL
+     SELECT request.request_index, NULL, owner.ordinal, owner.created_at, owner.tool_name
+     FROM requests AS request JOIN owner_calls AS owner ON owner.message_id=request.owner_id AND owner.call_id=request.call_id
+     WHERE owner.tool_name IN ('edit_file','write_file')`
+  ).all(JSON.stringify(calls), thread, oldestUpdatedAt, TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES - 1,
+    oldestUpdatedAt, oldestUpdatedAt)
+  for (const { request_index: index, file_path: filePath } of rows) {
+    if (typeof index === "number" && typeof filePath === "string" &&
+        path.isAbsolute(filePath) && !filePath.includes("\0") &&
+        filePath.length <= TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH) paths[index] = filePath
+  }
+  if (paths.every(Boolean) || !db.prepare(
+    "SELECT 1 FROM turn_file_capture_events WHERE thread=? LIMIT 1"
+  ).get(thread)) return paths
+  const history = new NativeSqliteAdapter(db)
+  const byTurn = new Map<string, { index: number; occurrence: ArchivedToolOccurrence }[]>()
+  for (const { request_index: index, ordinal, created_at: createdAt, tool_name: name } of rows) {
+    if (typeof index !== "number" || paths[index] || typeof ordinal !== "number" ||
+        typeof createdAt !== "number" || typeof name !== "string") continue
+    const [messageId, callId] = calls[index]
+    const local = findToolFileResult(history, thread, messageId, callId, ordinal)
+    if (!local || local[0] === 1 || typeof local[1] !== "number" ||
+        typeof local[2] !== "string" || typeof local[3] !== "number") continue
+    const turn = findToolFileTurn(history, thread, messageId, ordinal)
+    if (!turn) continue
+    const group = byTurn.get(turn) ?? []
+    group.push({ index, occurrence: { messageId, toolCallId: callId, name, createdAt,
+      resultCreatedAt: local[1], resultId: local[2], resultOrdinal: local[3] } })
+    byTurn.set(turn, group)
+  }
+  for (const [turn, group] of byTurn) {
+    const archives = findArchivedToolFiles(history, thread, turn, group.map(({ occurrence }) => occurrence))
+    archives.forEach((archive, index) => {
+      if (archive) paths[group[index].index] = path.join(archive.root, archive.relative)
+    })
+  }
+  return paths
+}
+
 // Old cards stored NULL counts when jsdiff timed out. Inspect only the requested turn's
 // retained snapshots, off the UI thread, without rewriting the user's history.
 export async function historicalReplacementCounts(
-  db: DatabaseSync, thread: string, turn: string, current: () => boolean = () => true
+  db: DatabaseSync,
+  thread: string,
+  turn: string,
+  { id, current = () => true }: { id?: number; current?: () => boolean } = {}
 ) {
   const counts: Record<number, { added: number; removed: number }> = {}
   if (!current()) return counts
-  const ids = db.prepare(`SELECT id FROM turn_file_changes WHERE thread=? AND turn=? AND added IS NULL
-    AND note='' AND bytes>=? AND original IS NOT NULL AND result IS NOT NULL`)
-    .all(thread, turn, MIN_BULK_DIFF_BYTES)
+  const ids = id === undefined
+    ? db.prepare(`SELECT id FROM turn_file_changes WHERE thread=? AND turn=? AND added IS NULL
+        AND note='' AND bytes>=? AND original IS NOT NULL AND result IS NOT NULL`)
+        .all(thread, turn, MIN_BULK_DIFF_BYTES).map(row => Number(row.id))
+    : [id]
   const read = db.prepare(`SELECT original,result,text_encodings FROM turn_file_changes
-    WHERE id=? AND thread=? AND turn=? AND added IS NULL AND note='' AND original IS NOT NULL AND result IS NOT NULL`)
-  for (const { id } of ids) {
+    WHERE id=? AND thread=? AND turn=? AND added IS NULL AND note='' AND bytes>=?
+      AND original IS NOT NULL AND result IS NOT NULL`)
+  for (const fileId of ids) {
     await yieldWorker()
     if (!current()) break
-    const row = read.get(id, thread, turn)
+    const row = read.get(fileId, thread, turn, MIN_BULK_DIFF_BYTES)
     if (!row) continue
     const original = row.original as Uint8Array, result = row.result as Uint8Array
     if (!canReadHistoricalText(row.text_encodings, original, result)) continue
     const texts = await snapshotTexts(original, result,
       storedSnapshotEncodings(row.text_encodings))
+    if (!current()) break
     const rewrite = texts && await wholeRewrite(...texts)
-    if (rewrite) counts[Number(id)] = { added: rewrite.added, removed: rewrite.removed }
+    if (!current()) break
+    if (rewrite) counts[fileId] = { added: rewrite.added, removed: rewrite.removed }
   }
   return counts
 }
@@ -938,7 +1196,8 @@ export async function storeObservation(
   const { target } = input
   if (!current()) return false
   const previous = db
-    .prepare("SELECT * FROM turn_file_changes WHERE thread=? AND turn=? AND path=?")
+    .prepare(`SELECT id,state,root,original,result,guard,note,shell,bytes,predecessor,text_encodings
+              FROM turn_file_changes WHERE thread=? AND turn=? AND path=?`)
     .get(thread, turn, relative)
   const usage = db
     .prepare(
@@ -959,6 +1218,7 @@ export async function storeObservation(
   let original = previous ? (previous.original as Uint8Array | null) : (input.before ?? null)
   let result = input.after ?? null
   if (overflow) note = "其余文件超过本轮记录上限"
+  else if (input.captureFailure) note ||= captureFailureNotes[input.captureFailure]
   else if (
     tooBig ||
     Number(usage.used) -
@@ -985,7 +1245,7 @@ export async function storeObservation(
       !sameLocation(base, target) ||
       !sameIdentity(input.closedIdentity ?? input.identity, target.file)
     ) {
-      note = "无法验证实际写入的文件身份"
+      note = captureFailureNotes.identity
     } else if (
       (priorGuard && !sameIdentity(input.beforeIdentity, priorGuard.file) &&
         !(original !== null && sameIdentity(input.beforeIdentity, base.file) &&
@@ -1017,18 +1277,17 @@ export async function storeObservation(
     result && (input.encoding ?? null)
   ]
   const patch = !note && (await textPatch(relative, original, result, encodings))
-  let added: number | null = null
-  let removed: number | null = null
-  if (patch) {
-    added = 0
-    removed = 0
-    for (const hunk of patch.hunks)
-      for (const line of hunk.lines) {
-        if (line.startsWith("+")) added++
-        if (line.startsWith("-")) removed++
-      }
-  }
+  const totals = patch ? patchLineCounts(patch) : undefined
+  const added = totals?.added ?? null
+  const removed = totals?.removed ?? null
+  const edit = !note && input.edit
+  const firstEditCounts = edit && !previous && totals
+    ? JSON.stringify({ ...edit, path: relative, ...totals })
+    : null
+  const firstEditPatch = firstEditCounts && patch
+    ? serializeEditPatch(input.before === null ? CREATION_TOOL_PATCH_KEY : event, patch) : null
   if (!current()) return false
+  let didStore: boolean
   db.exec("BEGIN IMMEDIATE")
   try {
     if (!current()) {
@@ -1041,13 +1300,14 @@ export async function storeObservation(
       predecessor = previous ? (previous.predecessor as string | null) : findPredecessor(db, input)
     }
     const stored = db.prepare(
-      `INSERT INTO turn_file_changes(thread,turn,root,path,original,result,guard,note,shell,added,removed,bytes,predecessor,text_encodings)
-      SELECT ?,?,?,?,?,?,?,?,0,?,?,?,?,? WHERE EXISTS (
+      `INSERT INTO turn_file_changes(thread,turn,root,path,original,result,guard,note,shell,added,removed,bytes,predecessor,text_encodings,edit_patches)
+      SELECT ?,?,?,?,?,?,?,?,0,?,?,?,?,?,? WHERE EXISTS (
         SELECT 1 FROM threads WHERE thread_id=? AND ${threadIncarnationSql}=?
       ) ON CONFLICT(thread,turn,path) DO UPDATE SET original=excluded.original,result=excluded.result,
         guard=excluded.guard,note=excluded.note,shell=excluded.shell,added=excluded.added,
         removed=excluded.removed,bytes=excluded.bytes,predecessor=excluded.predecessor,
-        text_encodings=excluded.text_encodings
+        text_encodings=excluded.text_encodings,
+        edit_patches=CASE WHEN excluded.note<>'' THEN NULL ELSE turn_file_changes.edit_patches END
       WHERE turn_file_changes.state='active'`
     ).run(
       thread,
@@ -1063,6 +1323,7 @@ export async function storeObservation(
       (original?.length ?? 0) + (result?.length ?? 0),
       predecessor,
       encodings.some(encoding => encoding !== null) ? JSON.stringify(encodings) : null,
+      firstEditPatch,
       thread,
       input.incarnation
     )
@@ -1092,12 +1353,12 @@ export async function storeObservation(
       }
     }
     db.prepare(
-      "UPDATE turn_file_capture_events SET state='recorded' WHERE thread=? AND turn=? AND event=?"
-    ).run(thread, turn, event)
+      "UPDATE turn_file_capture_events SET state='recorded',edit_counts=? WHERE thread=? AND turn=? AND event=?"
+    ).run(firstEditCounts, thread, turn, event)
     // After undo, the live-file link only needs to know whether the original existed.
     db.prepare(
       `UPDATE turn_file_changes SET original=CASE WHEN state='reverted' AND original IS NOT NULL THEN x'' END,
-      result=NULL,guard=NULL,text_encodings=NULL,
+      result=NULL,guard=NULL,text_encodings=NULL,edit_patches=NULL,
       note='历史快照已清理',bytes=0
       WHERE result IS NOT NULL AND state IN ('active','reverted') AND id <= (
         SELECT id FROM turn_file_changes WHERE result IS NOT NULL AND state IN ('active','reverted')
@@ -1109,9 +1370,53 @@ export async function storeObservation(
       return false
     }
     db.exec("COMMIT")
-    return Number(stored.changes) > 0
+    didStore = Number(stored.changes) > 0
   } catch (error) {
     db.exec("ROLLBACK")
     throw error
   }
+
+  // A later edit's preimage differs from the turn's original. The turn record
+  // has already committed, so optional counts cannot make it incomplete.
+  if (didStore && previous && edit && current() && input.before !== undefined && input.after !== undefined) {
+    const encoding = input.encoding ?? null
+    const editPatch = await textPatch(relative, input.before, input.after, [encoding, encoding], false,
+      REPEATED_EDIT_COUNT_TIMEOUT_MS).catch(() => undefined)
+    if (editPatch && current()) {
+      const counts = JSON.stringify({ ...edit, path: relative, ...patchLineCounts(editPatch) })
+      const preview = serializeEditPatch(event, editPatch)
+      const timeout = Number(db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0)
+      db.exec("PRAGMA busy_timeout=0")
+      try {
+        db.exec("BEGIN IMMEDIATE")
+        db.prepare("UPDATE turn_file_capture_events SET edit_counts=? WHERE thread=? AND turn=? AND event=? AND state='recorded'")
+          .run(counts, thread, turn, event)
+        if (preview) {
+          const remaining = MAX_IMAGE_BYTES - Buffer.byteLength(preview)
+          const saved = db.prepare(
+            `UPDATE turn_file_changes SET edit_patches=json_patch(COALESCE(edit_patches,'{}'),?)
+             WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
+               AND COALESCE(length(CAST(edit_patches AS BLOB)),0)<=?`
+          ).run(preview, Number(previous.id), thread, turn, remaining)
+          // Creation previews must not displace edits that fit within the existing budget.
+          if (!saved.changes) {
+            const creation = `$.${CREATION_TOOL_PATCH_KEY}`
+            db.prepare(
+              `UPDATE turn_file_changes SET edit_patches=json_patch(json_remove(edit_patches,?),?)
+               WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
+                 AND json_type(edit_patches,?)='array'
+                 AND length(CAST(json_remove(edit_patches,?) AS BLOB))<=max(2,?)`
+            ).run(creation, preview, Number(previous.id), thread, turn, creation, creation, remaining)
+          }
+        }
+        db.exec("COMMIT")
+      } catch {
+        if (db.isTransaction) db.exec("ROLLBACK")
+        // The turn record is already committed if the optional preview cannot be stored.
+      } finally {
+        db.exec(`PRAGMA busy_timeout=${timeout}`)
+      }
+    }
+  }
+  return didStore
 }

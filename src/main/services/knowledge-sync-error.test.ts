@@ -31,6 +31,8 @@ describe("friendly knowledge synchronization errors", () => {
     ["fatal: Authentication failed", "仓库认证失败"],
     ["remote: Error Code: git023", "仓库认证失败"],
     [branch.message, "配置的知识库分支不存在"],
+    ["fatal: 'invalid..branch' is not a valid branch name", "知识库分支名称无效"],
+    ["致命错误：'invalid..branch' 不是一个有效的分支名", "知识库分支名称无效"],
     ["DevOps账号或密码不正确, 亦或是密码过期", "仓库认证失败"],
     ["fatal: could not read Username: terminal prompts disabled", "仓库认证失败"],
     ["fatal: Cannot prompt because user interactivity has been disabled.", "仓库认证失败"],
@@ -46,6 +48,8 @@ describe("friendly knowledge synchronization errors", () => {
     ["RPC failed; early EOF", "连接仓库失败"],
     ["fatal: Could not read from remote repository.", "无法访问仓库"],
     ["No space left on device", "磁盘空间不足"],
+    ["error: unable to create file long/file.md: Filename too long", "本地文件路径过长"],
+    ["error: unable to create file long/file.md: 文件名或扩展名太长", "本地文件路径过长"],
     ["fatal: could not create work tree dir 'local': Permission denied", "本地知识库目录"],
     ["unknown failure with private local paths and secrets", "知识库更新失败，请稍后重试"]
   ])("converts %s to an actionable message", (text, expected) => {
@@ -57,6 +61,7 @@ describe("friendly knowledge synchronization errors", () => {
 
   it.each([
     [{ code: "ENOSPC" }, "磁盘空间不足"],
+    [{ code: "ENAMETOOLONG" }, "本地文件路径过长"],
     [{ code: "EACCES" }, "本地知识库目录"],
     [{ code: "EPERM" }, "本地知识库目录"],
     [{ code: "EBUSY" }, "本地知识库目录"],
