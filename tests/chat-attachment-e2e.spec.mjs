@@ -290,8 +290,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   })
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
   try {
-    const title = "Sent image history"
-    const threadId = await page.evaluate(async ({ baseUrl, workspacePath, title }) => {
+    await page.evaluate(async baseUrl => {
       const api = window.api
       await api.models.setCustomConfig({ id: "image-history", name: "Image history", baseUrl,
         model: "image-history", apiKey: "fixture", maxTokens: 64000, maxOutputTokens: 2048,
@@ -302,10 +301,16 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const model = "custom:image-history"
       await api.models.setDefault(model)
       await api.routing.setMode("pinned")
-      const thread = await api.threads.create({ title, workspacePath, model, agentMode: "normal" })
+    }, `http://127.0.0.1:${server.address().port}/v1`)
+    // History assertions navigate to questions 1 and 2, independent of the mixed-paste turn.
+    const createThread = title => page.evaluate(async ({ title, workspacePath }) => {
+      const api = window.api
+      const thread = await api.threads.create({
+        title, workspacePath, model: "custom:image-history", agentMode: "normal"
+      })
       await api.workspace.set(thread.thread_id, workspacePath)
       return thread.thread_id
-    }, { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, workspacePath, title })
+    }, { title, workspacePath })
     if (botMatrixOnly) {
       await configureTextEndpoint(page, server.address().port)
       await verifyBotTextDelivery(page, bytes, modelRequests)
@@ -313,7 +318,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       return
     }
     if (botInlineOnly) return await verifyBotJobs({ page, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
-    if (!matrixOnly) await verifyInlineAttachment({ page, threadId, title, png: bytes, requests: modelRequests,
+    const inlineTitle = "Mixed paste draft"
+    if (!matrixOnly) await verifyInlineAttachment({
+      page, threadId: await createThread(inlineTitle), title: inlineTitle, png: bytes, requests: modelRequests,
       rollback: rollbackOnly, reopen: inlineOnly ? async () => {
         const initial = await app.evaluate(() => process.pid)
         await app.close()
@@ -328,6 +335,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     if (inlineOnly) return
     if (!matrixOnly) await verifyFileJobs({ app, page, workspacePath, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
     if (onlyFileJobs) return
+    const title = "Sent image history"
+    const threadId = await createThread(title)
+    receivedImage = false
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(title, { exact: true }).first().click()
     const chat = page.locator(`[data-chat-thread-id="${threadId}"]`)
