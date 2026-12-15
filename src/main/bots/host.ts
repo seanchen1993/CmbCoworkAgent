@@ -1670,6 +1670,7 @@ export class LocalBotHost {
       items: [...works.values()].slice(0, 8).map((work) => ({
         workId: work.id,
         title: work.title,
+        ...(!task.spaceId && work.userControl ? { userHasControl: true } : {}),
         ...this.workStatusForModel(work)
       })),
       hasMore: works.size > 8 || page.hasMore
