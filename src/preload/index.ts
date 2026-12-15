@@ -1,3 +1,4 @@
+import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
@@ -4041,6 +4042,11 @@ const api = {
       ipcRenderer.invoke("dashboard:isTraceEvolverReviewAdmin"),
     isUncommittedAnalysisAllowed: (): Promise<boolean> =>
       ipcRenderer.invoke("dashboard:isUncommittedAnalysisAllowed"),
+    isCommitPushAdmin: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isCommitPushAdmin"),
+    previewCommitPush: (target: CommitPushTarget) =>
+      ipcRenderer.invoke("dashboard:previewCommitPush", target),
+    markCommitPushed: (ticket: string, pushedAt?: string) =>
+      ipcRenderer.invoke("dashboard:markCommitPushed", ticket, pushedAt),
     isAwardsAdmin: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isAwardsAdmin"),
     isSkillEvalAllowed: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isSkillEvalAllowed"),
     awardsSkillContributions: (

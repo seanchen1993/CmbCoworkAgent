@@ -1,3 +1,4 @@
+import { registerCommitPushAdmin } from "./dashboard-commit-push"
 import { fetchUserGenerationSplit } from "./user-generation-split"
 import { aggregateProductOperations, PRODUCT_EVENTS, type ProductEventFact } from "../../shared/product-mode-operations"
 import { projectAgentProgress } from "./project-agent-progress"
@@ -16782,7 +16783,55 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
   return aggregateProductOperations(events, range)
 }
 
-export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
+// The automatic Push relay matches SHA alone. Manual corrections must also
+// pin the owner, event IDs and versions seen by the operator.
+async function writeCommitPushMark(body: Record<string, unknown>): Promise<unknown> {
+  const index = getEsIndex("event")
+  const node = getEsNodes()[0]?.replace(/\/+$/, "")
+  if (!node || !/^[a-z0-9][a-z0-9._-]*$/.test(index)) throw new Error("请检查事件索引配置")
+  const headers: Record<string, string> = { "Content-Type": "application/json" }
+  const auth = getEsAuth()
+  if (auth)
+    headers.Authorization =
+      "Basic " + Buffer.from(auth.username + ":" + auth.password).toString("base64")
+  const params =
+    "conflicts=proceed&refresh=true&filter_path=updated,version_conflicts,timed_out,failures.status"
+  // Do not replay a write on another node after an ambiguous timeout.
+  try {
+    const response = await fetch(`${node}/${index}/_update_by_query?${params}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000)
+    })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error(`ES HTTP ${response.status}`)
+    }
+    return JSON.parse(
+      new TextDecoder().decode(await readBoundedFallbackBytes(response, 128 * 1024))
+    )
+  } catch (error) {
+    console.warn(
+      "[Dashboard] Push mark write failed",
+      error instanceof Error ? error.message : "unknown"
+    )
+    throw new Error("未能确认补标结果，请刷新明细核对后再试")
+  }
+}
+
+export function registerDashboardHandlers(
+  _ipcMain: typeof ipcMain,
+  getMainWindow: () => BrowserWindow | null = () => null
+): void {
+  registerCommitPushAdmin(
+    _ipcMain,
+    import.meta.env.DEV ? () => null : getMainWindow,
+    (body) => esQuery(getEsIndex("event"), body, { outputByteLimit: 4 * 1024 * 1024 }),
+    writeCommitPushMark
+  )
+
   registerProjectReportHandlers({
     register: (channel, handler, latest) => {
       if (latest) registerLatestDashboardHandler(_ipcMain, channel, handler)

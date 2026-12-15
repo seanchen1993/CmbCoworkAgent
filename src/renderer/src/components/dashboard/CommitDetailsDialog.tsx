@@ -26,6 +26,7 @@ import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { TraceExplorer } from "./TraceHistoryDialog"
+import { CommitPushDialog } from "./CommitPushDialog"
 import { CommitShaButton } from "./CopyIdButton"
 import { DrilldownArrow } from "./DrilldownArrow"
 import { CommitAdoptionTraceDialog } from "./CommitAdoptionTraceDialog"
@@ -123,12 +124,14 @@ function CommitRow({
   item,
   onOpenExternal,
   onViewThread,
-  onViewTrace
+  onViewTrace,
+  onMarkPushed
 }: {
   item: DashboardCommitDetail
   onOpenExternal: (url: string) => void
   onViewThread: (item: DashboardCommitDetail) => void
   onViewTrace: (item: DashboardCommitDetail) => void
+  onMarkPushed?: (item: DashboardCommitDetail) => void
 }): React.JSX.Element {
   const externalUrl = item.pushed ? item.commitUrl || item.repositoryWebUrl || "" : ""
   const displayRepo = repoName(item)
@@ -237,6 +240,23 @@ function CommitRow({
           <span className="text-xs text-muted-foreground">-</span>
         )}
       </td>
+      {onMarkPushed && (
+        <td className="sticky right-0 border-l border-border/60 bg-background px-3 py-2 text-center">
+          {item.pushed ? (
+            <span className="text-xs text-muted-foreground">—</span>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 whitespace-nowrap px-2 text-xs"
+              disabled={!item.commitSha || !(item.sapId || item.ystId)}
+              onClick={() => onMarkPushed(item)}
+            >
+              标记为已 Push
+            </Button>
+          )}
+        </td>
+      )}
     </tr>
   )
 }
@@ -1014,6 +1034,25 @@ export function CommitDetailsDialog({
   const toIndex = Math.min(total, page * pageSize)
   const canPrev = page > 1 && !loading
   const canNext = page < pageCount && !loading
+  const [canMarkPush, setCanMarkPush] = useState(false)
+  const [pushTarget, setPushTarget] = useState<DashboardCommitDetail | null>(null)
+  useEffect(() => {
+    if (!open) {
+      setPushTarget(null)
+      setCanMarkPush(false)
+      return
+    }
+    let active = true
+    void window.api.dashboard
+      .isCommitPushAdmin?.()
+      .then((allowed) => {
+        if (active) setCanMarkPush(allowed)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [open])
   const [threadCommit, setThreadCommit] = useState<DashboardCommitDetail | null>(null)
   const [traceCommit, setTraceCommit] = useState<DashboardCommitDetail | null>(null)
   const [activeTab, setActiveTab] = useState<"commits" | "nonGit" | "uncommitted">("commits")
@@ -1108,6 +1147,11 @@ export function CommitDetailsDialog({
                     </span>
                   </th>
                   <th className="whitespace-nowrap px-3 py-2 font-medium">对话记录</th>
+                  {canMarkPush && (
+                    <th className="sticky right-0 border-l border-border/60 bg-background px-3 py-2 text-center font-medium">
+                      操作
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -1118,6 +1162,7 @@ export function CommitDetailsDialog({
                     onOpenExternal={onOpenExternal}
                     onViewThread={setThreadCommit}
                     onViewTrace={setTraceCommit}
+                    onMarkPushed={canMarkPush ? setPushTarget : undefined}
                   />
                 ))}
               </tbody>
@@ -1129,7 +1174,9 @@ export function CommitDetailsDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
-      <DialogContent className="flex h-[75vh] max-w-[1000px] flex-col gap-0 p-0">
+      <DialogContent
+        className={`flex h-[75vh] flex-col gap-0 p-0 ${canMarkPush ? "max-w-[min(1240px,calc(100vw-32px))]" : "max-w-[1000px]"}`}
+      >
         <DialogHeader className="border-b border-border px-5 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
             <GitCommit className="size-4 text-muted-foreground" />
@@ -1188,6 +1235,16 @@ export function CommitDetailsDialog({
           commitContent
         )}
       </DialogContent>
+      {open && canMarkPush && pushTarget && (
+        <CommitPushDialog
+          item={pushTarget}
+          onClose={() => setPushTarget(null)}
+          onSuccess={() => {
+            setPushTarget(null)
+            onPageChange(page)
+          }}
+        />
+      )}
       <ThreadConversationDialog
         commit={threadCommit}
         threadScope={threadScope}

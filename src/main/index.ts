@@ -1271,7 +1271,7 @@ if (browserNativeMessagingHostLaunch) {
     registerTerminalHandlers(ipcMain)
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
-    registerDashboardHandlers(ipcMain)
+    registerDashboardHandlers(ipcMain, getChatWindow)
     registerDesignHandlers()
     registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
