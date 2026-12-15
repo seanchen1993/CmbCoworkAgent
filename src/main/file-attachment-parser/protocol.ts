@@ -1,6 +1,6 @@
 import type { ParsedDocument } from "../file-parser"
 import type { DocumentPreviewPage } from "../document-attachment-images"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
+import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../../shared/file-attachment"
 
 export const FILE_ATTACHMENT_PARSE_CANCELLED = "FILE_ATTACHMENT_PARSE_CANCELLED"
 export const FILE_ATTACHMENT_PARSE_TIMEOUT = "FILE_ATTACHMENT_PARSE_TIMEOUT"
@@ -16,7 +16,23 @@ export function isBoundedParseResponse(attachment: ParsedDocument): boolean {
     documentImages.reduce((total, image) => total + image.bytes.byteLength, 0) <= MAX_ATTACHMENT_FILE_BYTES
 }
 
-export type FileAttachmentParserSource = {
+export interface LegacyDocumentOptions {
+  legacyImageLimit?: 3
+  legacySheetLayout?: true
+}
+
+/** Rebuild the admitted representation before comparing it to an unmodified old receipt. */
+export function legacyDocumentOptions(file?: FileAttachment): LegacyDocumentOptions {
+  if (!file || file.embeddedImageSources) return {}
+  const options: LegacyDocumentOptions = {}
+  const count = file.embeddedImageCount ?? file.embeddedImages?.length
+  if (count === 3 && file.visualNotice?.startsWith("部分文档视觉内容未读取：") &&
+      file.visualNotice.includes("超过图片数量上限")) options.legacyImageLimit = 3
+  if (!file.textSource && /\.xlsx$/i.test(file.filename)) options.legacySheetLayout = true
+  return options
+}
+
+export type FileAttachmentParserSource = LegacyDocumentOptions & {
   kind: "bytes"
   fileName: string
   bytes: ArrayBuffer

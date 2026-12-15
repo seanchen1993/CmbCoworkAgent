@@ -43,7 +43,8 @@ export class DocumentImages {
 
   constructor(private readonly selected?: ReadonlyMap<number, number>,
     private readonly checkCancelled?: () => void,
-    private readonly figureLabel = (index: number) => `【图 ${index + 1}】`) {}
+    private readonly figureLabel = (index: number) => `【图 ${index + 1}】`,
+    private readonly legacyImageLimit?: 3) {}
 
   omit(reason: string) {
     this.omissions.add(reason)
@@ -60,6 +61,7 @@ export class DocumentImages {
     if (!extension) return this.omit("图片格式不支持")
     const sourceIndex = this.candidates++
     if (this.selected && !this.selected.has(sourceIndex)) return "【附图】"
+    if (this.legacyImageLimit === 3 && this.count >= 3) return this.omit("超过图片数量上限")
     if (this.count >= MAX_CHAT_IMAGE_REFERENCES) return this.omit("超过客户端图片处理上限")
     return { extension, sourceIndex }
   }

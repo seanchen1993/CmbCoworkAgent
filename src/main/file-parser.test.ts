@@ -2,6 +2,7 @@ import { MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
 import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
+import { legacyDocumentOptions } from "./file-attachment-parser/protocol"
 import { DocumentImages } from "./document-attachment-images"
 import { encode } from "iconv-lite"
 import AdmZip from "adm-zip"
@@ -184,6 +185,12 @@ describe("document visuals", () => {
     archive.updateFile(drawing, Buffer.from(archive.readAsText(drawing).replace("<xdr:row>4", "<xdr:row>0")))
     const parsed = await parseFileBytes("rows.xlsx", buffer(archive.toBuffer()), undefined, true)
     expect(parsed.content).toMatch(/147[\s\S]*C1 附近 【图 1】[\s\S]*39277/)
+    const legacy = legacyDocumentOptions({ ...parsed, textSource: undefined })
+    const restored = await parseFileBytes("rows.xlsx", buffer(archive.toBuffer()),
+      undefined, false, false, undefined, legacy)
+    expect(restored.content).toMatch(/147[\s\S]*39277[\s\S]*C1 附近 【图 1】/)
+    expect(restored.textSource).toEqual(parsed.textSource)
+    expect(legacyDocumentOptions(parsed)).toEqual({})
     expect(parsed.figureAnchors?.map(a => parsed.content.slice(a.start, a.end))).toEqual(["【图 1】"])
   })
 
@@ -243,6 +250,30 @@ describe("document visuals", () => {
     expect(Buffer.from(parsed.documentImages![0].bytes)).toEqual(second)
     const preview = await parseFileBytes("case.docx", doc, 1, { count: 1, indices: [0] })
     expect(Buffer.from(preview.documentImages![0].bytes)).toEqual(second)
+  })
+
+  it.each(["legacy.docx", "legacy.html"])("replays only the three admitted figures in %s", async name => {
+    const pixels = Array.from({ length: 4 }, (_, index) => Buffer.concat([image, Buffer.from([index])]))
+    const doc = buffer(name.endsWith(".docx") ? visualDocx(pixels) : Buffer.from(
+      "<p>Report</p>" + pixels.map(data => '<img src="data:image/png;base64,' + data.toString("base64") + '">').join("")
+    ))
+    const read = (selection: Parameters<typeof parseFileBytes>[3], limit?: 3) =>
+      parseFileBytes(name, doc, undefined, selection, false, undefined, { legacyImageLimit: limit })
+    const old = await read(true, 3)
+    expect(old.content).toContain("【图片未读取：超过图片数量上限】")
+    expect(old.visualNotice).toContain("超过图片数量上限")
+    expect(old.embeddedImageCount).toBe(3)
+    const page = { indices: [2], count: 3 }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const third = await read(page, 3)
+      expect(third.documentImages?.map(part => Buffer.from(part.bytes))).toEqual([pixels[2]])
+    }
+    // The same bytes can have a current, an old capped, or a mismatched receipt.
+    await expect(read(page)).rejects.toThrow("清单与原件不一致")
+    await expect(read({ indices: [1], count: 2 }, 3)).rejects.toThrow("清单与原件不一致")
+    const fourth = await read({ indices: [3], count: 4 })
+    expect(fourth.documentImages?.map(part => Buffer.from(part.bytes))).toEqual([pixels[3]])
+    expect((await read(true)).embeddedImageCount).toBe(4)
   })
 
   it("opens only selected image payloads, including after an omission in a retained document", async () => {

@@ -1,3 +1,4 @@
+import { legacyDocumentOptions } from "../file-attachment-parser/protocol"
 import type { BotAttachmentRecipient, BotAttachmentSubmission, BotTask } from "../../shared/bots/contracts"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotInputFile } from "../../shared/bots/input-files"
@@ -52,7 +53,7 @@ export async function recoverBotTextSource(file: BotInputFile) {
       throw new BotError("CONFLICT", "旧附件的保留版本已变化，请重新选择")
     const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
     const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: attachment.filename,
-      bytes: Uint8Array.from(bytes).buffer }, excerpt.length, "bot-attachment-source:" + file.id)
+      bytes: Uint8Array.from(bytes).buffer, ...legacyDocumentOptions(attachment) }, excerpt.length, "bot-attachment-source:" + file.id)
     if (parsed.content !== excerpt || !parsed.textSource)
       throw new BotError("CONFLICT", "旧附件正文与已选版本不一致，请重新选择")
     const offset = parsed.textSource.firstAuthorOffset

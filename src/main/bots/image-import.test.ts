@@ -41,6 +41,33 @@ it("retains four document previews in order and closes the source descriptor", a
   expect(images.every(image => image.group === "report.docx（input-00000000-0000-0000-0000-000000000001）")).toBe(true)
   expect(fixture.close).toHaveBeenCalledOnce()
 })
+it("uses the old admission limit for Bot page reads and draft budget checks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bot-old-figures-"))
+  fixture.path = join(root, "original")
+  try {
+    writeFileSync(fixture.path, Buffer.from([1]))
+    const file = { id: "old", blockHash: "receipt", file: { filename: "old.docx", size: 1 },
+      attachment: { embeddedImageCount: 3, visualNotice: "部分文档视觉内容未读取：超过图片数量上限" }
+    } as BotInputFile
+    const remember = vi.fn()
+    fixture.decode.mockResolvedValue({ data: Uint8Array.of(1) })
+    fixture.parse.mockImplementation(({ legacyImageLimit }, _length, _key, selection) => {
+      expect(legacyImageLimit).toBe(3)
+      const indices: number[] = selection === true ? [0, 1, 2] : selection.indices
+      return { documentImages: indices.map(index => ({ index, extension: ".png", bytes: new ArrayBuffer(1) })) }
+    })
+    const manifest = await previewBotFigures(() => [file], { kind: "manifest" }, remember)
+    expect(manifest).toHaveLength(3)
+    const page = await previewBotFigures(() => [file], { kind: "thumbnail", ids: [manifest[2].id] }, remember)
+    expect(page[0]).toMatchObject({ available: true, figureIndex: 2 })
+    await measureBotDraftImages([file.id], () => file, remember)
+    expect(fixture.parse).toHaveBeenCalledTimes(2)
+    expect(fixture.decode).toHaveBeenCalledTimes(4)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 it("measures twenty small older figures once during concurrent uploads and rejects revoked originals", async () => {
   const file = { id: "older", blockHash: "selected", file: { filename: "report.docx", size: 1 },
     attachment: { embeddedImageCount: 20 } } as BotInputFile

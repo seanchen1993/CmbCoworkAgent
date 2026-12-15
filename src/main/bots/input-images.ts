@@ -1,3 +1,4 @@
+import { legacyDocumentOptions } from "../file-attachment-parser/protocol"
 import { createHash } from "node:crypto"
 import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { taskInputAttachment } from "./input-files"
@@ -148,7 +149,8 @@ export async function prepareBotInputImages(
             ])
             const key = "bot-visual:" + botStageKey(task, file)
             const client = getFileAttachmentParserClient()
-            const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input },
+            const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input,
+              ...legacyDocumentOptions(file.attachment) },
               undefined, key, true, signal)
             if (parsed.documentImages?.length !== botInputImageCount(file))
               throw new Error("文档内嵌图片与上传版本不一致，请重新上传")

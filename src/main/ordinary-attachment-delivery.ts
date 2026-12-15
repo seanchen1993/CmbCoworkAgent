@@ -1,3 +1,4 @@
+import { legacyDocumentOptions } from "./file-attachment-parser/protocol"
 import { randomUUID } from "node:crypto"
 import { readBtwReferences } from "../shared/btw-references"
 import { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX } from "../shared/user-input-transport"
@@ -74,7 +75,8 @@ async function readLegacySource(file: FileAttachment, scope: DraftScope) {
           kind: "bytes",
           fileName: file.filename,
           bytes: Uint8Array.from(bytes).buffer,
-          allowHtmlSource: true
+          allowHtmlSource: true,
+          ...legacyDocumentOptions(file)
         },
         undefined,
         "legacy-document:" + randomUUID(),

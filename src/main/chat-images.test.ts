@@ -345,7 +345,7 @@ describe("chat image input", () => {
     }
   }, 90_000)
 
-  it("restores legacy source evidence only from matching authorized workspace bytes", async () => {
+  it.each([1, 4])("restores %i legacy candidates only from matching authorized workspace bytes", async count => {
     const { parseFileBytes } = await import("./file-parser")
     const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
     const { preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")
@@ -353,19 +353,22 @@ describe("chat image input", () => {
     const candidates = await import("./models/image-candidates")
     const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint").mockReturnValue({ modelId: "custom:plain", capability: "text" })
     const parser = vi.spyOn(getFileAttachmentParserClient(), "parse").mockImplementation(async (source, maxLength) =>
-      parseFileBytes(source.fileName, source.bytes, maxLength, false, source.allowHtmlSource))
-    const threadId = "legacy-evidence", workspace = join(directory, "workspace")
+      parseFileBytes(source.fileName, source.bytes, maxLength, false, source.allowHtmlSource, undefined, source))
+    const threadId = "legacy-evidence-" + count, workspace = join(directory, threadId)
     await nativeFs.mkdir(workspace)
     db.createThread(threadId, { workspacePath: workspace })
     try {
       const pixels = await sharp({ create: { width: 2, height: 2, channels: 3, background: "cyan" } }).png().toBuffer()
-      const html = Buffer.from('<img src="data:image/png;base64,' + pixels.toString("base64") + '"><figcaption>原图注</figcaption>')
+      const tag = '<img src="data:image/png;base64,' + pixels.toString("base64") + '">'
+      const html = Buffer.from(tag.repeat(count) + "<figcaption>原图注</figcaption>")
       const filePath = join(workspace, "figure.html")
       await nativeFs.writeFile(filePath, html)
-      const parsed = await parseFileBytes("figure.html", Uint8Array.from(html).buffer, undefined, true)
+      const parsed = await parseFileBytes("figure.html", Uint8Array.from(html).buffer,
+        undefined, true, false, undefined, { legacyImageLimit: 3 })
       const file = await stageOrdinaryDocument(threadId, { ...parsed, filePath },
         captureOrdinaryImageDraft(threadId, workspace, () => {}))
-      const legacy = { ...file, textSource: undefined, sourceSeal: undefined }
+      const legacy = { ...file, textSource: undefined, sourceSeal: undefined, embeddedImageSources: undefined }
+      expect(legacy.embeddedImages).toHaveLength(Math.min(3, count))
       const request = { threadId, workspacePath: workspace, modelId: "custom:plain", files: [legacy], userText: "", allowTextOnly: false }
       expect((await preflightOrdinaryAttachmentDelivery(request, () => {})).textAttachmentBlocks).toContain("原图注")
       expect(parser).toHaveBeenCalledTimes(1)

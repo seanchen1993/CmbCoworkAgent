@@ -44,7 +44,8 @@ parentPort.on("message", (request: FileAttachmentParserWorkerRequest) => {
         request.maxLength,
         request.includeImageBytes,
         request.source.allowHtmlSource,
-        () => throwIfCancelled(cancellation)
+        () => throwIfCancelled(cancellation),
+        request.source
       )
       throwIfCancelled(cancellation)
       if (!isBoundedParseResponse(attachment)) {

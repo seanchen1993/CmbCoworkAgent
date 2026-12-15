@@ -270,9 +270,9 @@ it("acknowledges and withdraws an exact visual request while another private tur
 
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
-    parse: ({ fileName, bytes }: { fileName: string; bytes: ArrayBuffer },
-      maxLength?: number, _key?: string, includeImageBytes?: boolean) =>
-      parseFileBytes(fileName, bytes, maxLength, includeImageBytes),
+    parse: (source: import("../file-attachment-parser/protocol").FileAttachmentParserSource,
+      maxLength?: number, _key?: string, includeImageBytes?: Parameters<typeof parseFileBytes>[3]) =>
+      parseFileBytes(source.fileName, source.bytes, maxLength, includeImageBytes, false, undefined, source),
     cancelLatest: () => undefined
   })
 }))
@@ -311,7 +311,7 @@ it.each(["legacy.docx", "literal.html"])("recovers author offsets without changi
   }
 })
 
-it("extracts ordered pixels from the authorized immutable Word version and binds their resume identities", async () => {
+it.each([3, 4])("binds only the %i figures admitted from the immutable Word version", async count => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const root = await mkdtemp(join(tmpdir(), "bot-visual-doc-"))
   try {
@@ -324,10 +324,17 @@ it("extracts ordered pixels from the authorized immutable Word version and binds
     await mkdir(dir, { recursive: true })
     const path = join(dir, "report.docx")
     await writeFile(path, data)
-    const parsed = await parseFileBytes("report.docx", Uint8Array.from(data).buffer)
+    const parsed = await parseFileBytes("report.docx", Uint8Array.from(data).buffer,
+      undefined, false, false, undefined, count === 3 ? { legacyImageLimit: 3 } : undefined)
+    if (count === 3) {
+      expect(parsed.visualNotice).toContain("超过图片数量上限")
+      delete parsed.textSource
+      delete parsed.figureAnchors
+    }
     const selected = store.retainInputFile(bot.id, parsed, path)
     const [file] = store.inputFiles(bot.id, [selected.botInputId!])
     const body = buildAttachmentMessageParts([selected], true).attachmentModelBlocks
+    if (count === 3) expect(await recoverBotTextSource(file)).toBeDefined()
     const task = store.enqueue({ botId: bot.id, requestId: "word", message: body, inputFileIds: [file.id] })
     const approved = [...botBoundImageIds(task, [file])]
     const signal = new AbortController().signal
@@ -343,6 +350,8 @@ it("extracts ordered pixels from the authorized immutable Word version and binds
     expect(await invoke(body + body)).toEqual([])
     expect(stage).not.toHaveBeenCalled()
     const images = await invoke(body)
+    expect(images).toHaveLength(count)
+    expect(stage.mock.calls.map(args => Buffer.from(args[2]))).toEqual(pixels.slice(0, count))
     expect(images.map(item => item.id)).toEqual(approved)
     expect(images[0].filename).toContain("report.docx · 图 1")
     expect(images[1].filename).toContain("report.docx · 图 2")
