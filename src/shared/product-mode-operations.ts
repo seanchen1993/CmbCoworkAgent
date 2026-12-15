@@ -30,6 +30,8 @@ export interface ProductEventFact {
   }
 }
 
+export type ProductRankingMetric = "created" | "prd" | "published"
+
 export interface ProductOperationsData {
   totals: {
     created: number
@@ -47,7 +49,9 @@ export interface ProductOperationsData {
     localDevelopmentOfPrd: number | null
   }
   users: Array<{ id: string; name: string; count: number }>
+  usersByMetric: Record<ProductRankingMetric, Array<{ id: string; name: string; count: number }>>
   orgs: Array<{ name: string; count: number }>
+  orgsByMetric: Record<ProductRankingMetric, Array<{ name: string; count: number }>>
   orgDetails: Array<{
     name: string
     created: number
@@ -80,8 +84,9 @@ export function aggregateProductOperations(
   const spaceDevelopment = new Set<string>()
   const prototypes = new Set<string>()
   const prototypeRequirements = new Set<string>()
-  const users = new Map<string, { id: string; name: string; ids: Set<string> }>()
-  const orgs = new Map<string, Set<string>>()
+  const metrics: ProductRankingMetric[] = ["created", "prd", "published"]
+  const usersByMetric = Object.fromEntries(metrics.map((metric) => [metric, new Map<string, { id: string; name: string; ids: Set<string> }>()])) as Record<ProductRankingMetric, Map<string, { id: string; name: string; ids: Set<string> }>>
+  const orgsByMetric = Object.fromEntries(metrics.map((metric) => [metric, new Map<string, Set<string>>()])) as Record<ProductRankingMetric, Map<string, Set<string>>>
   const orgDetails = new Map<string, ProductOperationsData["orgDetails"][number]>()
   const orgMetricIds = new Map<string, Set<string>>()
   const firstPrd = new Map<string, ProductEventFact>()
@@ -134,7 +139,10 @@ export function aggregateProductOperations(
       spaceDevelopment: 0
     }
     orgDetails.set(org, detail)
-    if (event.eventName === PRODUCT_EVENTS.created) {
+    const rankingMetric = metrics.find((metric) => event.eventName === PRODUCT_EVENTS[metric])
+    if (rankingMetric) {
+      const users = usersByMetric[rankingMetric]
+      const orgs = orgsByMetric[rankingMetric]
       const key = event.sapId?.trim() || event.userName?.trim() || "unknown"
       const user = users.get(key) ?? {
         id: key,
@@ -196,6 +204,8 @@ export function aggregateProductOperations(
   const prdCohort = [...firstPrd.keys()].filter((id) => inRange(firstPrd.get(id)!))
   const ratio = (numerator: number, denominator: number): number | null =>
     denominator ? numerator / denominator : null
+  const rankedUsers = Object.fromEntries(metrics.map((metric) => [metric, [...usersByMetric[metric].values()].map((user) => ({ id: user.id, name: user.name, count: user.ids.size })).sort((a, b) => b.count - a.count)])) as ProductOperationsData["usersByMetric"]
+  const rankedOrgs = Object.fromEntries(metrics.map((metric) => [metric, [...orgsByMetric[metric]].map(([name, ids]) => ({ name, count: ids.size })).sort((a, b) => b.count - a.count)])) as ProductOperationsData["orgsByMetric"]
   return {
     totals: {
       created: created.size,
@@ -221,13 +231,10 @@ export function aggregateProductOperations(
         prdCohort.length
       )
     },
-    users: [...users.values()]
-      .map((user) => ({ id: user.id, name: user.name, count: user.ids.size }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 20),
-    orgs: [...orgs]
-      .map(([name, ids]) => ({ name, count: ids.size }))
-      .sort((a, b) => b.count - a.count),
+    users: rankedUsers.created,
+    usersByMetric: rankedUsers,
+    orgs: rankedOrgs.created,
+    orgsByMetric: rankedOrgs,
     orgDetails: [...orgDetails.values()].sort((a, b) => b.created - a.created)
   }
 }

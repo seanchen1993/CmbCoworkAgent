@@ -50,6 +50,32 @@ describe("aggregateProductOperations", () => {
     expect(result.orgDetails[0].prototypes).toBe(1)
   })
 
+  it("ranks users and organizations separately for each requirement milestone", () => {
+    const event = (name: string, id: string, user: string, org: string): ProductEventFact => ({
+      ...at(name, id, "2026-12-02"), sapId: user, userName: user, upperOrgLv1: org
+    })
+    const result = aggregateProductOperations([
+      event("product.requirement.created", "r1", "u1", "第一室"),
+      event("product.prd.generated", "r1", "u2", "第二室"),
+      event("product.prd.generated", "r1", "u2", "第二室"),
+      event("product.requirement.published", "r1", "u3", "第三室")
+    ], range)
+    expect(result.usersByMetric.created).toMatchObject([{ id: "u1", count: 1 }])
+    expect(result.usersByMetric.prd).toMatchObject([{ id: "u2", count: 1 }])
+    expect(result.usersByMetric.published).toMatchObject([{ id: "u3", count: 1 }])
+    expect(result.orgsByMetric.prd).toEqual([{ name: "第二室", count: 1 }])
+    expect(result.orgsByMetric.published).toEqual([{ name: "第三室", count: 1 }])
+  })
+
+  it("keeps all ranked users for pagination", () => {
+    const events = Array.from({ length: 25 }, (_, index): ProductEventFact => ({
+      ...at("product.requirement.created", `r${index}`, "2026-12-02"),
+      sapId: `u${index}`, userName: `用户${index}`
+    }))
+    const result = aggregateProductOperations(events, range)
+    expect(result.usersByMetric.created).toHaveLength(25)
+  })
+
   it("compares timestamps as instants across timezone offsets", () => {
     const result = aggregateProductOperations(
       [at("product.requirement.created", "r1", "2026-12-01")],
