@@ -12,11 +12,17 @@ const { submittedAttachmentImages } = requireTypeScript("../src/shared/file-atta
 const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachment-message-parts.ts", import.meta.url)
 
 import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.mjs"
-import { verifyBotJobs, verifyFileJobs, verifyInlineAttachment } from "./support/file-jobs-e2e.mjs"
+import { verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
-const botInlineOnly = process.argv.includes("--bot-inline")
+const botStopEarly = process.argv.includes("--bot-stop-early")
+const botInlineOnly = botStopEarly || process.argv.includes("--bot-inline")
 const rollbackOnly = process.argv.includes("--rollback")
 const inlineOnly = rollbackOnly || process.argv.includes("--inline")
+const stopEarly = process.argv.includes("--stop-early")
+const stopCards = stopEarly || process.argv.includes("--stop-cards")
+const stopQuestion = "STOP_AFTER_SEND 能看到吗"
+const cardsOnly = stopCards || process.argv.includes("--cards")
+const largeFiles = process.argv.includes("--large-files")
 const onlyFileJobs = process.argv.includes("--file-jobs")
 const matrixOnly = process.argv.includes("--attachment-matrix")
 const botMatrixOnly = process.argv.includes("--bot-matrix")
@@ -69,7 +75,7 @@ try {
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
-  if (onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
+  if (cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
   else await verifyAllAttachments(page, bytes)
 } finally {
   try {
@@ -237,6 +243,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   const modelRequests = []
   const skillQuestion = "A2 selected skill attachment inspection"
   let releaseSkillWorker
+  let releasePrivate
+  const privateGate = new Promise(resolve => { releasePrivate = resolve })
   const skillWorkerGate = new Promise(resolve => { releaseSkillWorker = resolve })
   const server = createServer(async (request, response) => {
     try {
@@ -244,6 +252,10 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
       modelRequests.push(body)
+      const latest = body.messages?.filter(m => m.role === "user").at(-1)?.content
+      if ((stopCards || botInlineOnly) && JSON.stringify(latest ?? "").includes(stopQuestion)) return
+      const livePrivate = botInlineOnly && raw.includes("private 能看到吗")
+      if (livePrivate) await privateGate
       if (JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes("A2 rejected desktop input")) {
         response.writeHead(400, { "content-type": "application/json" })
         response.end(JSON.stringify({ error: { message: "Fixture rejects the desktop attachment" } }))
@@ -263,7 +275,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
-      const content = raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ? "(pass)" : answer
+      const content = livePrivate ? "Private card reply completed." : raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ? "(pass)" : answer
       const base = { id: "inline-image-reply", created: 1, model: body.model }
       const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
         name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
@@ -302,6 +314,20 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await api.models.setDefault(model)
       await api.routing.setMode("pinned")
     }, `http://127.0.0.1:${server.address().port}/v1`)
+    if (cardsOnly) {
+      await configureTextEndpoint(page, server.address().port)
+      await verifyAttachmentCards(page, workspacePath, bytes, modelRequests)
+      return
+    }
+    if (largeFiles) {
+      const { verifyLargeFileJobs } = await import("./support/large-attachment-e2e.mjs")
+      const context = { app, page, workspacePath, png: bytes, requests: modelRequests, large: true,
+        baseUrl: "http://127.0.0.1:" + server.address().port + "/v1" }
+      await verifyLargeFileJobs(context)
+      await verifyProjectJobs(context)
+      await verifyBotJobs(context)
+      return
+    }
     // History assertions navigate to questions 1 and 2, independent of the mixed-paste turn.
     const createThread = title => page.evaluate(async ({ title, workspacePath }) => {
       const api = window.api
@@ -317,7 +343,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
       return
     }
-    if (botInlineOnly) return await verifyBotJobs({ page, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
+    if (botInlineOnly) return await verifyBotJobs({ releasePrivate, stopQuestion, botStopEarly, page, png: bytes, requests: modelRequests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` })
     const inlineTitle = "Mixed paste draft"
     if (!matrixOnly) await verifyInlineAttachment({
       page, threadId: await createThread(inlineTitle), title: inlineTitle, png: bytes, requests: modelRequests,
@@ -526,6 +552,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     console.error("Image history fixture rows and receipts:", JSON.stringify(history))
     throw error
   } finally {
+    releasePrivate()
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
@@ -618,7 +645,7 @@ async function writeTypedBotFiles(root, folder, label) {
     kept: `${label}_${name}_KEPT`, omitted: `${label}_${name}_OMITTED`
   }))
   for (const file of files) {
-    const text = (file.head.padEnd(11_000, "x") + file.kept).padEnd(12_300, "y") + file.omitted
+    const text = (file.head.padEnd(22_000, "x") + file.kept).padEnd(23_500, "y") + file.omitted
     await writeFile(join(root, file.path), text.padEnd(29_000, "z"))
   }
   return files
@@ -665,12 +692,12 @@ async function verifyTypedBotWorkspaceFiles(
     assert.ok(heading > last, `@${path} must own its own excerpt`)
     assert.match(text.slice(heading + filename.length, offset), /^\nOriginal file retained (?:in your workspace:|at )[^\n]+\.\n\n$/)
     assert.doesNotMatch(text, /<\/?attachment\b/)
-    const prefix = head.padEnd(11_000, "x") + kept
-    assert.ok(text.startsWith(prefix, offset), `@${path} must retain at least 11,000 original characters`)
+    const prefix = head.padEnd(22_000, "x") + kept
+    assert.ok(text.startsWith(prefix, offset), `@${path} must retain at least 22,000 original characters`)
     assert.ok(!text.includes(omitted), `@${path} must stay within its excerpt budget`)
     // Count the original fixture bytes independently of the transport delimiters.
     const chars = prefix.length + (text.slice(offset + prefix.length).match(/^y*/)?.[0].length ?? 0)
-    assert.ok(chars >= 11_000 && chars <= 12_000, `@${path} delivered ${chars} original characters`)
+    assert.ok(chars >= 22_000 && chars <= 23_357, `@${path} delivered ${chars} original characters`)
     lengths.push(chars)
     last = offset
   }
@@ -683,7 +710,8 @@ function linkedWorkEditor(chat) {
 
 async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const title = "A2 linked excerpt draft", botName = "A2 excerpt recipient"
-  const text = "A2 saved excerpt without an original file.".padEnd(24_000, "x")
+  // 64k context minus 2048 output, 1000 safety, 20% reserve and 2048 for the question.
+  const text = "A2 saved excerpt without an original file.".padEnd(46_713, "x")
   const docName = "budget-mention.docx"
   await writeFile(join(workspacePath, docName), visualDocx([png]))
   const typedWork = await writeTypedBotFiles(workspacePath, "nested-work", "WORK_TYPED_1481")
@@ -1845,7 +1873,7 @@ async function submitDocuments(page, drop, composer, files, question) {
   try {
     await drop.dispatchEvent("drop", { dataTransfer })
     for (const count of [1, 20])
-      await page.getByRole("button", { name: `含 ${count} 张图`, exact: true }).waitFor()
+      await page.getByRole("button", { name: `illustrated-report.docx · 含 ${count} 张图`, exact: true }).waitFor()
     await typeWithFiles(page, composer, question)
     // Each job becomes ready independently. Submit after the last file's scope is visible.
     await page.getByRole("status").filter({ hasText: /附件 4 · illustrated-report\.docx .*20 张图/ }).first().waitFor()
@@ -1968,6 +1996,8 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     ipcMain.removeHandler("agent:cancel")
     ipcMain.handle("agent:cancel", (event, request) => {
       if (!fixture.runs.some(run => run.request.threadId === request.threadId)) return originalCancel(event, request)
+      if (fixture.cancelMode === "reject") throw new Error("Simulated cancel IPC failure")
+      if (fixture.cancelMode === "unsettled") return
       fixture.cancelled = true
     })
     ipcMain.removeAllListeners("agent:invoke")
@@ -2113,7 +2143,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await preview.waitFor({ state: "detached" })
 
   await dropFile("draft-preview.docx", visualDocx([bytes, bytes]))
-  const docToggle = chat.getByRole("button", { name: "含 2 张图", exact: true })
+  const docToggle = chat.getByRole("button", { name: "draft-preview.docx · 含 2 张图", exact: true })
   await docToggle.waitFor()
   await docToggle.click()
   await chat.getByRole("button", { name: /预览图片.*draft-preview\.docx/ }).nth(1).waitFor()
@@ -2209,9 +2239,23 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await chat.getByText("图片消息正在处理…", { exact: true }).waitFor()
   await queue.getByRole("button", { name: "删除", exact: true }).click()
   await queue.waitFor({ state: "hidden" })
-  await chat.getByRole("button", { name: "停止生成" }).click()
+  const recoveredStop = chat.getByRole("button", { name: "停止生成" })
+  const processing = chat.getByText("图片消息正在处理…", { exact: true })
+  // Keep a real recovery action when cancellation fails or never settles.
+  await app.evaluate(() => { globalThis.attachmentQueueFixture.cancelMode = "reject" })
+  await recoveredStop.click()
+  await page.getByText("停止失败，请重试", { exact: true }).first().waitFor({ timeout: 3000 })
+  await recoveredStop.waitFor({ timeout: 1000 })
+  await app.evaluate(() => { globalThis.attachmentQueueFixture.cancelMode = "unsettled" })
+  await recoveredStop.click()
+  await processing.waitFor({ state: "hidden", timeout: 1000 })
+  await recoveredStop.waitFor({ timeout: 8000 })
+  await app.evaluate(() => { globalThis.attachmentQueueFixture.cancelMode = "success" })
+  await recoveredStop.click()
   await waitForFixture(() => globalThis.attachmentQueueFixture.cancelled)
-  await chat.getByText("图片消息正在处理…", { exact: true }).waitFor({ state: "hidden" })
+  await processing.waitFor({ state: "hidden" })
+  await page.waitForFunction(id => !JSON.parse(localStorage.getItem("cmbcowork:message-queue:" + id) || "[]").length,
+    threadId, { timeout: 5000 })
   assert.equal(await queue.count(), 0, "a confirmed stop clears the outbox")
   const total = await app.evaluate(() => globalThis.attachmentQueueFixture.runs.length)
   assert.equal(total, 1, "cancelling the preparation or deleting the waiting image never invokes the model")
@@ -2247,4 +2291,140 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length === 2)
   assert.match(await app.evaluate(() => globalThis.attachmentQueueFixture.runs[1].request.message),
     /Successor in new workspace/)
+}
+
+async function verifyAttachmentCards(page, workspacePath, png, requests) {
+  const threadId = await page.evaluate(async workspacePath => {
+    await window.api.routing.setMode("auto")
+    const thread = await window.api.threads.create({
+      title: "Attachment cards", workspacePath, model: "custom:attachment-text", agentMode: "normal"
+    })
+    await window.api.workspace.set(thread.thread_id, workspacePath)
+    return thread.thread_id
+  }, workspacePath)
+  await page.setViewportSize({ width: 1120, height: 820 })
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText("Attachment cards", { exact: true }).first().click()
+  const chat = page.locator('[data-chat-thread-id="' + threadId + '"]')
+  const editor = chat.locator("textarea.composer-textarea")
+  await editor.waitFor()
+  const files = [
+    ["创新之星奖提案申请表与年度项目总结.docx", Array.from(visualDocx([png, png]))],
+    ["历史创新文档.docx", Array.from(visualDocx([png]))],
+    ["图文说明.png", Array.from(await page.screenshot())]
+  ]
+  const dataTransfer = await page.evaluateHandle(files => {
+    const data = new DataTransfer()
+    for (const [name, bytes] of files) data.items.add(new File([Uint8Array.from(bytes)], name))
+    return data
+  }, files)
+  try { await editor.dispatchEvent("drop", { dataTransfer }) } finally { await dataTransfer.dispose() }
+  await chat.getByRole("button", { name: "预览图片 图文说明.png" }).waitFor()
+  const cards = chat.locator("[data-draft-attachment]")
+  await cards.nth(2).waitFor()
+  const status = chat.getByRole("status").filter({ hasText: "图文说明.png — 发送独立图片" }).first()
+  await status.waitFor()
+  const question = stopCards ? stopQuestion : "能看到吗"
+  await typeWithFiles(page, editor, question)
+  await status.waitFor()
+  if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "draft.png") })
+  assert.doesNotMatch(await status.innerText(), /custom:/)
+  assert.match(await status.innerText(), /本次.*将使用/)
+  assert.equal(await editor.inputValue(), question)
+  const widths = await cards.evaluateAll(list => list.map(el => el.getBoundingClientRect().width))
+  assert.ok(widths.length === 3 && widths.every(w => w >= 110 && w <= 130), String(widths))
+  const started = Date.now()
+  await editor.press("Enter")
+  if (stopCards) {
+    const matches = () => requests.filter(r => JSON.stringify(
+      r.messages.filter(m => m.role === "user").at(-1).content).includes(question))
+    const stop = chat.getByRole("button", { name: "停止生成" })
+    if (stopEarly) await stop.waitFor()
+    else {
+      while (!matches().length && Date.now() - started < 15000) await new Promise(r => setTimeout(r, 20))
+      assert.equal(matches().length, 1)
+    }
+    // A stopped stream can hand off to receipt reconciliation between two
+    // Playwright assertions. Watch the whole transition, including the first paint.
+    const stopWatch = await stop.evaluateHandle(button => {
+      const chat = button.closest("[data-chat-thread-id]")
+      const seen = new Set()
+      let started
+      const check = () => {
+        if (started === undefined) return
+        for (const node of chat.querySelectorAll('[role="status"],button')) {
+          if (node === button) continue
+          const label = node.getAttribute("aria-label") || node.textContent.trim()
+          if (/^(图片消息正在处理…|正在发送图片消息…|停止生成)$/.test(label) && node.getClientRects().length)
+            seen.add(label)
+        }
+      }
+      const observer = new MutationObserver(check)
+      button.addEventListener("click", () => {
+        started = performance.now()
+        observer.observe(chat, { subtree: true, childList: true, characterData: true })
+      }, { capture: true, once: true })
+      return () => {
+        observer.disconnect()
+        return { clicked: started !== undefined, seen: [...seen] }
+      }
+    })
+    const stopping = Date.now()
+    if (stopEarly) await stop.evaluate(button => button.click())
+    else await stop.click()
+    await stop.waitFor({ state: "hidden", timeout: 10000 })
+    const stopped = Date.now()
+    const next = "FOLLOW_UP_AFTER_STOP"
+    await editor.fill(next)
+    assert.equal(await editor.inputValue(), next)
+    const calls = matches().length
+    assert.equal(calls, stopEarly ? 0 : 1)
+    console.log("Stopped attachment", { calls, sendToStopMs: stopping - started, stopMs: stopped - stopping,
+      inputMs: Date.now() - stopped })
+    const checkStopped = async () => {
+      const bubble = chat.locator('[data-message-bubble="user"]').filter({ hasText: question })
+      await editor.waitFor()
+      assert.equal(matches().length, calls)
+      assert.doesNotMatch(await page.locator("body").innerText(), /代理出错|附件投递结果待核对|排队中 1 条/)
+      // Before admission the thread may have no durable user row.
+      if (stopEarly && !calls && !(await bubble.count())) return
+      await bubble.waitFor()
+      const label = calls ? "已停止，未收到投递确认" : /已停止，未发送|已停止，未收到投递确认/
+      await bubble.locator("[data-attachment-receipt]").filter({ hasText: label })
+        .waitFor({ timeout: 5000 })
+      assert.equal(await bubble.locator("[data-user-message-text]").innerText(), question)
+      assert.equal(await bubble.locator("[data-file-card]").count(), 2)
+    }
+    await checkStopped()
+    const transition = await stopWatch.evaluate(finish => finish())
+    await stopWatch.dispose()
+    assert.deepEqual(transition, { clicked: true, seen: [] }, "a stopped attachment must not offer a second Stop")
+    if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
+      path: join(process.env.ATTACHMENT_SCREENSHOTS, "stopped.png")
+    })
+    await editor.press("Enter")
+    await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
+    assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /Row 1|image_url|STOP_AFTER_SEND/)
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await page.getByText("Attachment cards", { exact: true }).first().click()
+    await checkStopped()
+    return
+  }
+  const bubble = chat.locator('[data-message-bubble="user"]').filter({ hasText: question }).last()
+  await bubble.getByRole("button", { name: "预览图片 图文说明.png" }).waitFor()
+  const check = async () => {
+    await bubble.locator("[data-file-card]").nth(1).waitFor()
+    assert.equal(await bubble.locator("[data-file-card]").count(), 2)
+    await bubble.locator("[data-message-actions] summary").filter({ hasText: "端点已确认" }).waitFor()
+    assert.equal(await bubble.locator("[data-user-message-text]").innerText(), question)
+    assert.equal(await bubble.locator("[data-message-body] [data-file-card]").count(), 0)
+    assert.ok((await bubble.getByRole("button", { name: "预览图片 图文说明.png" }).boundingBox()).width <= 84)
+  }
+  await check()
+  if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "sent.png") })
+  await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.getByText("Attachment cards", { exact: true }).first().click()
+  await check()
+  console.log("Attachment draft tiles, readable automatic routing, separate sent cards and reloaded message passed")
 }

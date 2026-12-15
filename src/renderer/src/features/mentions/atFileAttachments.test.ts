@@ -243,7 +243,7 @@ describe("bounded @file attachment reads", () => {
     names, remaining, expected
   }) => {
     const existing: FileAttachment = { filename: "previous.txt", filePath: "", mimeType: "text/plain",
-      size: 24_000, content: "x".repeat(24_000 - remaining), truncated: false }
+      size: 96_000, content: "x".repeat(96_000 - remaining), truncated: false }
     const paths = names.map(name => "/" + name)
     const endpoint = { modelId: "text", capability: "text" as const }
     const inspect = vi.fn(async (path: string, chars: number) => ({
@@ -259,13 +259,13 @@ describe("bounded @file attachment reads", () => {
     const result = await resolveAtFileAttachments({
       rawMessage: names.map(name => "@" + name).join(" "), attachments: [existing], mentionedFiles: [],
       workspacePath: "C:/w", workspaceFiles: names.map(path => ({ path, is_dir: false } as FileInfo)),
-      maxAttachments: 256, maxTotalChars: 24_000, readWorkspaceFile: vi.fn(), readWorkspaceAttachment: staged
+      maxAttachments: 256, maxTotalChars: 96_000, readWorkspaceFile: vi.fn(), readWorkspaceAttachment: staged
     })
     const calls = paths.map((path, i) => [path, expected[i]])
-    expect(inspect.mock.calls).toEqual(calls)
+    expect(inspect.mock.calls).toEqual(calls.map((call, i) => [...call, existing.size + i * 80]))
     expect(staged.mock.calls).toEqual(calls)
     expect(result.attachments.map(file => file.filename)).toEqual(["previous.txt", ...names])
-    expect(result.attachments.reduce((sum, file) => sum + file.content.length, 0)).toBe(24_000)
+    expect(result.attachments.reduce((sum, file) => sum + file.content.length, 0)).toBe(96_000)
     const { planAttachmentDelivery, summarizeAttachmentFiles, mentionForDisplay } = await import("../../../../shared/attachment-delivery")
     const text = planAttachmentDelivery(result.attachments, "", endpoint, true)
     const vision = planAttachmentDelivery(result.attachments, "", { modelId: "visual", capability: "vision" })
@@ -276,21 +276,36 @@ describe("bounded @file attachment reads", () => {
   })
 
   it("retains the draft if a zero-budget workspace document has no images or its grant was revoked", async () => {
-    const file = { filename: "previous.txt", filePath: "", content: "x".repeat(24_000),
-      size: 24_000, mimeType: "text/plain", truncated: false }
+    const file = { filename: "previous.txt", filePath: "", content: "x".repeat(96_000),
+      size: 96_000, mimeType: "text/plain", truncated: false }
     const inspect = vi.fn(async () => ({ filename: "empty.docx", mimeType: "application/docx",
       size: 80, chars: 0, firstAuthorOffset: null, imageCount: 0, endpoint: { modelId: "text", capability: "text" as const } }))
     await expect(inspectDraftWorkspaceMentions([file], ["/empty.docx"], true, inspect)).rejects.toThrow("上限")
-    expect(inspect).toHaveBeenCalledWith("/empty.docx", 0)
+    expect(inspect).toHaveBeenCalledWith("/empty.docx", 0, file.size)
     inspect.mockClear()
     await expect(inspectDraftWorkspaceMentions([file], ["/photo.png", "/note.txt"], true, inspect)).rejects.toThrow("上限")
     expect(inspect).not.toHaveBeenCalled()
     const staged = vi.fn(async () => { throw new Error("文件授权已撤销") })
     await expect(resolveAtFileAttachments({ rawMessage: "@photo.png", attachments: [file], mentionedFiles: [],
       workspacePath: "C:/w", workspaceFiles: [{ path: "photo.png", is_dir: false } as FileInfo],
-      maxAttachments: 256, maxTotalChars: 24_000, readWorkspaceFile: vi.fn(), readWorkspaceAttachment: staged
+      maxAttachments: 256, maxTotalChars: 96_000, readWorkspaceFile: vi.fn(), readWorkspaceAttachment: staged
     })).rejects.toThrow("授权已撤销")
     expect(staged).toHaveBeenCalledWith("/photo.png", 0)
+  })
+
+  it("stops a legacy workspace read before adding the preview of an oversized source", async () => {
+    const size = 50 * 1024 * 1024 + 1
+    const readPage = vi.fn(async () => ({
+      success: true as const, content: "prefix", contentBytes: 6, size, modified_at: "2026-08-25T00:00:00.000Z",
+      offset: 0, nextOffset: 6, hasMore: true, hasPrevious: false, truncated: true, lineCount: 1
+    }))
+    await expect(resolveAtFileAttachments({
+      rawMessage: "@big.txt", attachments: [], mentionedFiles: [], workspacePath: "C:/w",
+      workspaceFiles: [{ path: "big.txt", is_dir: false, size } as FileInfo],
+      maxAttachments: 256, maxTotalChars: 24_000,
+      readWorkspaceFile: (_, maxChars) => readBoundedWorkspaceMentionFile({ maxChars, readPage })
+    })).rejects.toThrow("50 MiB")
+    expect(readPage).toHaveBeenCalledOnce()
   })
 
   it("stops paging as soon as the remaining character budget is filled", async () => {

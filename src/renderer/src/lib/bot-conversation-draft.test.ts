@@ -807,11 +807,11 @@ describe("drafts that remain with an unlinked native thread", () => {
   })
 
   it.each(["txt", "csv"])("preserves the ordinary parser's full truncated %s attachment through association", async extension => {
-    const bytes = new TextEncoder().encode("field,value\n".repeat(6_000)).buffer
-    const attachment = await parseFileBytes(`reading.${extension}`, bytes)
+    const bytes = new TextEncoder().encode("field,value\n".repeat(10_000)).buffer
+    const attachment = await parseFileBytes(`reading.${extension}`, bytes, 96_000)
     expect(attachment.truncated).toBe(true)
-    expect(attachment.content.length).toBeGreaterThan(23_900)
-    expect(attachment.content.length).toBeLessThanOrEqual(24_000)
+    expect(attachment.content.length).toBeGreaterThan(95_900)
+    expect(attachment.content.length).toBeLessThanOrEqual(96_000)
     const f = associationFixture()
     f.original.publish({ draftInput: "Use this attachment", draftAttachments: [attachment], draftSkill: skill })
     await f.complete()
@@ -824,7 +824,7 @@ describe("drafts that remain with an unlinked native thread", () => {
       draftSkill: { ...skillIdentity, restored: true } })
     unbind()
     const stored = [...values.values()]
-    cold.actions.setDraftAttachments([{ ...attachment, content: "x".repeat(25_001) }])
+    cold.actions.setDraftAttachments([{ ...attachment, content: "x".repeat(96_001) }])
     expect(saveBotConversationDraft(cold.context, "local", "owner", ref.threadId, "old-work")).toContain("暂未保存")
     expect([...values.values()]).toEqual(stored)
   })

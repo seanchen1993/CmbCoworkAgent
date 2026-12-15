@@ -68,6 +68,16 @@ it("uses the old admission limit for Bot page reads and draft budget checks", as
   }
 })
 
+it("preserves the old embedded byte limit even when the receipt includes image source positions", async () => {
+  const file = { id: "older", blockHash: "selected", file: { filename: "report.docx", size: 1 },
+    attachment: { embeddedImageCount: 1, embeddedImageSources: [2],
+      visualNotice: "部分文档视觉内容未读取：内嵌图片合计超过上限" } } as BotInputFile
+  fixture.parse.mockResolvedValue({ documentImages: [{ index: 0, extension: ".png", bytes: new ArrayBuffer(1) }] })
+  await measureBotDraftImages([file.id], () => file, vi.fn())
+  expect(fixture.parse).toHaveBeenCalledWith(expect.objectContaining({ legacyEmbeddedBytes: true }),
+    1, expect.any(String), { indices: [0], count: 1, sources: [2] }, undefined)
+})
+
 it("measures twenty small older figures once during concurrent uploads and rejects revoked originals", async () => {
   const file = { id: "older", blockHash: "selected", file: { filename: "report.docx", size: 1 },
     attachment: { embeddedImageCount: 20 } } as BotInputFile

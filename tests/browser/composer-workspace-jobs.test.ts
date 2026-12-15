@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { FileJobManager } from "../../src/main/file-job-manager"
 import type { FileJobScope, FileJobsApi } from "../../src/shared/file-jobs"
-import { MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../../src/shared/file-attachment"
+import { DEFAULT_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../../src/shared/file-attachment"
 import { ComposerFileJobs, fileJobId, workspaceCandidateInput } from "../../src/renderer/src/lib/composer-file-jobs"
 import { toMentionedWorkspaceFile, workspaceMentionDraftView } from "../../src/renderer/src/features/mentions/atFileAttachments"
 import type { FileInfo } from "../../src/renderer/src/types"
@@ -9,14 +9,14 @@ import type { FileInfo } from "../../src/renderer/src/types"
 const workspace = "W:/fixture"
 const thread = { kind: "thread", threadId: "thread", workspacePath: workspace } as const
 
-function setup(scope: FileJobScope, sizes: number[], restored: boolean) {
+function setup(scope: FileJobScope, sizes: number[], restored: boolean, textLimit = DEFAULT_ATTACHMENT_TOTAL_CHARS) {
   const owner = 1
   const manager = new FileJobManager()
   const files = sizes.map((size, i) => ({ path: `/file${i}.txt`, size, is_dir: false } as FileInfo))
   let mentions = restored ? files.map(file => ({
     ...toMentionedWorkspaceFile({ id: file.path, workspaceFilePath: file.path, displayPath: file.path.slice(1),
       filename: file.path.slice(1), size: file.size }, workspace),
-    contentChars: Math.min(file.size ?? 0, MAX_ATTACHMENT_TOTAL_CHARS)
+    contentChars: Math.min(file.size ?? 0, textLimit)
   })) : []
   let ready: FileAttachment[] = []
   const reads = vi.fn<(filename: string, cap: number) => void>()
@@ -29,6 +29,7 @@ function setup(scope: FileJobScope, sizes: number[], restored: boolean) {
       const size = files.find(file => file.path === "/" + filename)!.size ?? 0
       return {
         item, handoffScope: "draft", size, assertCurrent: vi.fn(), recordHandoff, rollback,
+        textBudget: () => textLimit,
         async run(_bytes, cap) {
           reads(filename, cap)
           return { filename, filePath: "", mimeType: "text/plain", content: "x".repeat(Math.min(size, cap)),
@@ -173,6 +174,14 @@ describe("workspace references through the composer and host quota manager", () 
     await f.jobs.retry(row.id)
     expect(f.jobs.hasUnresolved()).toBe(false)
     expect(f.ready().map(file => [file.filename, file.content.length])).toEqual([["file0.txt", 24_000]])
+    expect(await f.submit()).toEqual([])
+  })
+  it.each([46_713, MAX_ATTACHMENT_TOTAL_CHARS])("applies the host model budget of %i to workspace jobs", async limit => {
+    const f = setup({ kind: "bot", botId: "private" }, [64_000, 64_000], false, limit)
+    await f.submit()
+    const first = Math.floor(limit / 2)
+    expect(f.ready().map(file => file.content.length)).toEqual([first, limit - first])
+    expect(f.jobs.hasUnresolved()).toBe(false)
     expect(await f.submit()).toEqual([])
   })
   it("keeps one copy of the successful excerpt while retrying a failed neighbor", async () => {

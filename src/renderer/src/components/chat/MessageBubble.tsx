@@ -5,6 +5,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { botReplyDisplayText, formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
+import { PlainAttachmentCards } from "./AttachmentFigureList"
+import { splitAttachmentCards } from "@/lib/attachment-cards"
 import { attachmentDisplayBlock, attachmentDisplayText, attachmentEditText, displayControls } from "../../../../shared/user-attachment-display"
 import {
   ContextMenu,
@@ -496,14 +498,16 @@ function MessageBubbleImpl({
     const { body, quotes } = isBtwThreadId(threadId)
       ? readBtwReferences(visibleText, { legacyAttachments: attachmentText === undefined })
       : { body: visibleText, quotes: [] }
+    const cards = splitAttachmentCards(message.content, body)
     return {
-      body,
+      body: cards?.body ?? body,
+      names: cards?.names,
       quotes,
       browserSelected,
       skillName: skill.skillName,
       copyText: quotes.length ? formatBtwMessageForCopy(body, quotes) : null
     }
-  }, [displayMessageContent, isUser, threadId, attachmentText, controls?.skill, controls?.browser])
+  }, [displayMessageContent, isUser, threadId, attachmentText, controls?.skill, controls?.browser, message.content])
   const editUserMessage = () => {
     if (!onEditUserMessage || replyActions?.editReady === false) return
     const transferredQuote = staticReply ?? (activeReply?.sourceThreadId ? activeReply : undefined)
@@ -729,6 +733,7 @@ function MessageBubbleImpl({
   )
 
   const expansionMessageId = rememberMarkdownExpansion && presentation === "default" ? message.id : undefined
+  const contextualSkillName = message.contextLabel === "requirement-workbench" ? "requirement-workbench" : null
   const renderContent = (): React.ReactNode => {
     if (goalUserSetMessage) {
       return renderGoalUserSetContent(goalUserSetMessage)
@@ -739,8 +744,6 @@ function MessageBubbleImpl({
 
     if (typeof displayMessageContent === "string") {
       const displayContent = displayMessageContent
-      const contextualSkillName =
-        message.contextLabel === "requirement-workbench" ? "requirement-workbench" : null
       // Empty content (after potentially stripping the trailing skill-use block below)
       if (!displayContent.trim() && !historicalSkillName && !contextualSkillName) {
         return null
@@ -782,7 +785,7 @@ function MessageBubbleImpl({
               data-chat-search-source-start={0}
               data-chat-search-source-end={displayContent.length}
             >
-              {presentUserText?.(message, body) ?? body}
+              {presentUserText?.(message, body, Boolean(userText.names)) ?? body}
             </span>
           </div>
         )
@@ -990,19 +993,24 @@ function MessageBubbleImpl({
     )
 
   if (isUser) {
+    const names = userText?.names
+    const presentationMedia = presentUserImages?.(message, names)
+    const media = presentationMedia?.gallery ?? (names && <PlainAttachmentCards names={names} />)
+    const cardsOnly = names && !userText.body.trim() && !userText.browserSelected && !userText.skillName &&
+      !historicalSkillName && !contextualSkillName && !userText.quotes.length && !quotedReply
     return withReplyMenu(
       <div data-message-bubble="user" className="group flex justify-end overflow-hidden py-4">
         <div className="flex min-w-0 max-w-[80%] flex-col items-end gap-1">
-          <div
+          {media && <div data-message-attachments className="flex max-w-full flex-col items-end gap-2">{media}</div>}
+          {!cardsOnly && <div
             data-message-body
             className={cn(
               "min-w-0 max-w-full overflow-hidden rounded-lg p-3",
               goalUserSetMessage || goalUserControlMessage
                 ? "border border-border bg-background-elevated/90 shadow-[0_14px_42px_rgba(0,0,0,0.16)] dark:shadow-[0_14px_42px_rgba(0,0,0,0.30)]"
-                : "bg-primary/10"
+                : media ? "mt-1 rounded-3xl bg-muted px-4 py-2" : "bg-primary/10"
             )}
           >
-            {presentUserImages?.(message)}
             {staticReply && (
               <div className="bot-group-reply-preview" aria-label="原消息引用">
                 <Reply size={14} />
@@ -1059,11 +1067,12 @@ function MessageBubbleImpl({
                 )}
               </button>
             )}
-          </div>
+          </div>}
           <div
             data-message-actions
             className="flex max-w-full flex-wrap items-center justify-end gap-1"
           >
+            {presentationMedia?.receipt}
             {userSendTimeLabel && (
               <time
                 dateTime={userSendTimeLabel}

@@ -13,6 +13,8 @@ export type ObservedFileJobBudget = FileJobBudget & {
 
 export interface PreparedFileJob {
   item: FileJobItem
+  imageOnly?: boolean
+  textBudget?(images: number): number | Promise<number>
   trustedBudget?(budget: FileJobBudget): ObservedFileJobBudget
   handoffScope: string
   begin?(token: string): void
@@ -20,7 +22,8 @@ export interface PreparedFileJob {
   recordHandoff?(tickets: FileJobTicket[], durable: boolean): void
   size: number
   assertCurrent(): void
-  run(bytes: ArrayBuffer | undefined, maxLength: number, signal: AbortSignal, token: string): Promise<FileAttachment>
+  run(bytes: ArrayBuffer | undefined, maxLength: number, signal: AbortSignal, token: string,
+    textLimitWithImages?: (newImages: number) => Promise<number>): Promise<FileAttachment>
   rollback(file: FileAttachment): Promise<void>
 }
 
@@ -39,6 +42,7 @@ interface Entry {
   draft: string
   budget: DraftBudget
   task: PreparedFileJob
+  pendingText: Set<PreparedFileJob>
   ticket: FileJobTicket
   controller: AbortController
   phase: "reserved" | "waiting" | "measuring" | "active" | "running" | "ready" | "checking"
@@ -63,6 +67,7 @@ export function validateFileJobBudget(budget: FileJobBudget) {
   const imageBytes = budget?.imageBytes ?? 0
   if (!Number.isSafeInteger(imageBytes) || imageBytes < 0 || imageBytes > MAX_MODEL_REQUEST_IMAGE_BYTES)
     throw new Error("草稿图片累计超过 24 MiB")
+  if (budget?.bytes > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error("附件原始大小合计超过 100 MiB")
   for (const key of ["count", "bytes", "chars", "images"] as const) {
     if (!Number.isSafeInteger(budget?.[key]) || budget[key] < 0 || budget[key] > budgetLimits[key])
       throw new Error("附件数量、原始大小、正文或图片超过草稿额度")
@@ -75,6 +80,7 @@ export class FileJobManager {
   private entries = new Map<string, Entry>()
   private drafts = new Map<string, DraftBudget>()
   private active = 0
+  private activeBytes = 0
 
   constructor(private readonly concurrency = 4) {}
 
@@ -149,11 +155,14 @@ export class FileJobManager {
     Object.assign(ledger, next)
     ledger.references += tasks.length
     this.drafts.set(draft, ledger)
+    // Share a batch across its remaining documents. A finished short excerpt
+    // immediately returns unused capacity to subsequent reads (notably @file).
+    const pendingText = new Set(tasks.filter(task => task.textBudget && !task.imageOnly))
     return tasks.map(task => {
       const ticket = { token: randomUUID(), attachmentId: task.item.attachmentId, attempt: task.item.attempt }
       let release!: () => void
       const removed = new Promise<void>(resolve => { release = resolve })
-      this.entries.set(ticket.token, { owner, draft, task, ticket, budget: ledger, removed, release,
+      this.entries.set(ticket.token, { owner, draft, task, pendingText, ticket, budget: ledger, removed, release,
         phase: "reserved", controller: new AbortController(), created: Date.now(), expires: Date.now() + 300_000 })
       return ticket
     })
@@ -183,15 +192,21 @@ export class FileJobManager {
     entry.task.assertCurrent()
   }
 
+  private releaseSlot(entry: Entry) {
+    this.active--
+    this.activeBytes -= entry.task.size
+  }
+
   private pump() {
     for (const entry of this.entries.values()) {
       if (this.active >= this.concurrency) break
-      if (entry.phase !== "waiting") continue
+      if (entry.phase !== "waiting" || this.activeBytes + entry.task.size > MAX_ATTACHMENT_TOTAL_BYTES) continue
       const wait = entry.wait!
       entry.wait = undefined
       try {
         entry.task.assertCurrent()
         this.active++
+        this.activeBytes += entry.task.size
         if (entry.budget.measureMissing) {
           entry.phase = "measuring"
           entry.expires = Date.now() + 120_000
@@ -218,7 +233,7 @@ export class FileJobManager {
       entry.expires = Date.now() + 60_000
       wait.resolve()
     } catch (error) {
-      this.active--
+      this.releaseSlot(entry)
       this.remove(entry, false)
       wait.reject(error instanceof Error ? error : new Error("草稿图片读取失败"))
       this.pump()
@@ -265,18 +280,44 @@ export class FileJobManager {
       while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
       validateFileJobBudget(entry.budget)
       entry.controller.signal.throwIfAborted()
+      // A selected photo consumes model context even when a text job finishes first.
+      const imageCount = () => {
+        let count = entry.budget.images
+        for (const other of this.entries.values()) {
+          if (other.budget === entry.budget && other.task.imageOnly && !other.result) count++
+        }
+        return count
+      }
+      const textLimit = entry.task.textBudget
+        ? await entry.task.textBudget(imageCount()) : MAX_ATTACHMENT_TOTAL_CHARS
+      entry.controller.signal.throwIfAborted()
+      entry.task.assertCurrent()
+      const share = (limit: number) => Math.max(0, Math.floor(
+        (limit - entry.budget.chars) / Math.max(1, entry.pendingText.size)
+      ))
+      const remaining = Math.min(maxLength, share(textLimit))
       entry.task.begin?.(entry.ticket.token)
       pending = true
-      result = await entry.task.run(bytes, Math.min(maxLength, MAX_ATTACHMENT_TOTAL_CHARS - entry.budget.chars),
-        entry.controller.signal, entry.ticket.token)
+      // Embedded images are known only after parsing. Size the final excerpt before sealing it.
+      const textLimitWithImages = async (newImages: number) => {
+        if (!entry.task.textBudget || !newImages) return remaining
+        const adjusted = await entry.task.textBudget(imageCount() + newImages)
+        entry.controller.signal.throwIfAborted()
+        return Math.min(remaining, share(adjusted))
+      }
+      result = await entry.task.run(bytes, remaining,
+        entry.controller.signal, entry.ticket.token, textLimitWithImages)
       entry.controller.signal.throwIfAborted()
       entry.task.assertCurrent()
       while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
       const chars = entry.budget.chars + result.content.length
       const images = entry.budget.images + attachmentVisualCount(result)
+      if (result.content.length && (chars > textLimit || result.content.length > remaining))
+        throw new Error("附件正文合计超过可用上下文额度，请减少附件或切换模型后重试")
       const imageBytes = (entry.budget.imageBytes ?? 0) + measuredBytes(result)
       validateFileJobBudget({ ...entry.budget, chars, images, imageBytes })
       Object.assign(entry.budget, { chars, images, imageBytes })
+      entry.pendingText.delete(entry.task)
       entry.result = result
       entry.phase = "ready"
       // The draft now owns a bounded result until handoff, explicit release or scope loss.
@@ -290,7 +331,7 @@ export class FileJobManager {
       }
       throw error
     } finally {
-      this.active--
+      this.releaseSlot(entry)
       this.pump()
     }
   }
@@ -336,6 +377,7 @@ export class FileJobManager {
 
   private remove(entry: Entry, accepted: boolean) {
     if (!this.entries.delete(entry.ticket.token)) return
+    entry.pendingText.delete(entry.task)
     if (!accepted) {
       entry.budget.count--
       entry.budget.bytes -= entry.task.size
@@ -349,7 +391,8 @@ export class FileJobManager {
     entry.release()
     console.info("[FileJob]", { outcome: accepted ? "accepted" : entry.controller.signal.aborted ? "cancelled" : "failed",
       phase: entry.phase, elapsedMs: Date.now() - entry.created, remaining: this.entries.size,
-      sourceSize: entry.task.size <= 256 * 1024 ? "up-to-256KiB" : entry.task.size <= 1024 * 1024 ? "up-to-1MiB" : "up-to-5MiB" })
+      sourceSize: entry.task.size <= 256 * 1024 ? "up-to-256KiB" : entry.task.size <= 1024 * 1024 ? "up-to-1MiB" :
+        entry.task.size <= 5 * 1024 * 1024 ? "up-to-5MiB" : entry.task.size <= 20 * 1024 * 1024 ? "up-to-20MiB" : "up-to-50MiB" })
   }
 
   async cancel(owner: number, ticket: FileJobTicket) {
@@ -358,7 +401,7 @@ export class FileJobManager {
     entry.controller.abort(new Error("文件作业已取消，请重试或重新选择"))
     if (entry.phase === "running" || entry.phase === "measuring") return
     entry.wait?.reject(entry.controller.signal.reason)
-    if (entry.phase === "active") this.active--
+    if (entry.phase === "active") this.releaseSlot(entry)
     this.remove(entry, false)
     this.pump()
     if (entry.result) {

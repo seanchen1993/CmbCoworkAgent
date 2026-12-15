@@ -33,6 +33,21 @@ describe("private Bot history mention projection", () => {
       { start: label.length, end: label.length + 2, botId: "selected", label: "A" }
     ])
     expect(projectPrivateBotMentions(origin, content, "@A").mentions).toEqual([])
+    expect(projectPrivateBotMentions(origin, content, "@A", true).mentions).toEqual([
+      { start: 0, end: 2, botId: "selected", label: "A" }
+    ])
+  })
+
+  it("keeps verified mentions next to a typed paperclip when labels move to cards", () => {
+    const label = "📎 @A.txt"
+    const author = "@A 看一下 📎 示例"
+    const block = { type: "text", text: label + author, attachmentLayoutVersion: 2 }
+    const origin: BotTaskOrigin = { kind: "user", mentions: [
+      { start: 0, end: 2, botId: "selected", label: "A" }
+    ] }
+    const valid = [{ ...block, attachmentLabelRanges: [[0, label.length]] }]
+    expect(projectPrivateBotMentions(origin, valid, author, true).mentions).toEqual(origin.mentions)
+    expect(projectPrivateBotMentions(origin, [block], author, true).mentions).toEqual([])
   })
   it.each(
     [false, true].flatMap((builtinBrowser) =>

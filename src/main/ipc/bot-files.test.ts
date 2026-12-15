@@ -1,4 +1,4 @@
-import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_DOCUMENT_BYTES } from "../../shared/file-attachment"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -334,6 +334,25 @@ it.each(["private", "group"] as const)("issues four ordered image receipts only 
     await expect(register()("attach-bytes", "a", bad, 500, groupId)).rejects.toThrow()
     expect(await readdir(join(dir, "bot-image-inputs"))).toHaveLength(4)
     expect(fixture.retainImageSelection).toHaveBeenCalledTimes(1)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it("normalizes a real PNG above the old 5 MiB limit and retains the private group original", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-large-group-photo-"))
+  fixture.dataRoot.mockReturnValue(dir)
+  const png = await sharp({ create: { width: 1600, height: 1400, channels: 3, background: "#0077cc" } })
+    .png({ compressionLevel: 0 }).toBuffer()
+  expect(png.byteLength).toBeGreaterThan(5 * 1024 * 1024)
+  try {
+    const call = register()
+    const [file] = await call("attach-bytes", "a",
+      [{ fileName: "large.png", bytes: Uint8Array.from(png).buffer }], 0, "g") as FileAttachment[]
+    expect(file).toMatchObject({ filePath: "", mimeType: "image/png", size: png.length })
+    expect(file.previewImageBytes![0]).toBeLessThanOrEqual(2 * 1024 * 1024)
+    const path = fixture.retainImageSelection.mock.calls[0][3][0].path
+    expect(createHash("sha256").update(await readFile(path)).digest("hex"))
+      .toBe(createHash("sha256").update(png).digest("hex"))
+    expect(fixture.publishEditable).not.toHaveBeenCalled()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -948,10 +967,10 @@ describe("Bot file IPC group scope", () => {
       "/selected/report.md",
       "/private/a/.staging/shared/copy.md",
       undefined,
-      5 * 1024 * 1024
+      MAX_ATTACHMENT_DOCUMENT_BYTES
     )
     expect(fixture.stableOpen).toHaveBeenCalledWith("/private/a/.staging", "/private/a/.staging/.bot-deliveries/hash/copy.md")
-    expect(fixture.stableRead).toHaveBeenCalledWith(expect.anything(), 5 * 1024 * 1024)
+    expect(fixture.stableRead).toHaveBeenCalledWith(expect.anything(), MAX_ATTACHMENT_DOCUMENT_BYTES)
     expect(fixture.parse).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "bytes",
@@ -973,17 +992,17 @@ describe("Bot file IPC group scope", () => {
 
   it("does not retain or parse a file rejected by the parser-size copy bound", async () => {
     const call = register()
-    fixture.copy.mockImplementation(async (_root, _source, _target, _signal, maxBytes) => {
-      if (maxBytes === 5 * 1024 * 1024) throw new Error("单个文件不能超过 5 MiB")
+    fixture.copy.mockImplementationOnce(async (_root, _source, _target, _signal, maxBytes) => {
+      if (maxBytes === MAX_ATTACHMENT_DOCUMENT_BYTES) throw new Error("单个文件不能超过 50 MiB")
     })
-    await expect(call("attach", "a", 1, 500)).rejects.toThrow("5 MiB")
+    await expect(call("attach", "a", 1, 500)).rejects.toThrow("50 MiB")
     expect(fixture.snapshot).not.toHaveBeenCalled()
     expect(fixture.retainInputFile).not.toHaveBeenCalled()
     expect(fixture.parse).not.toHaveBeenCalled()
     await expect(call("import", "a")).resolves.toEqual(["shared/copy.md"])
     fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/archive.zip"] })
     await expect(call("attach", "a", 1, 500)).resolves.toHaveLength(1)
-    expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md")
+    expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md", undefined, MAX_ATTACHMENT_DOCUMENT_BYTES)
     expect(fixture.parse).not.toHaveBeenCalled()
   })
 
@@ -1214,11 +1233,55 @@ describe("Bot file IPC group scope", () => {
 })
 
 
+it.each([
+  ["large.docx", MAX_ATTACHMENT_DOCUMENT_BYTES, "50 MiB"],
+  ["large.PNG", MAX_ATTACHMENT_IMAGE_BYTES, "20 MiB"]
+] as const)("bounds %s at both picker and drop before staging", async (fileName, limit, message) => {
+  const call = register()
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/" + fileName] })
+  fixture.stableOpen.mockResolvedValue({ size: limit + 1, handle: { close: fixture.stableClose } })
+  await expect(call("attach", "a", 1, 96_000)).rejects.toThrow(message)
+  await expect(call("attach-bytes", "a", [{ fileName, bytes: new ArrayBuffer(limit + 1) }], 96_000))
+    .rejects.toThrow(message)
+  expect(fixture.stableClose).toHaveBeenCalledOnce()
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.copy).not.toHaveBeenCalled()
+  expect(fixture.copyBytes).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("keeps the 50 MiB boundary and permits larger excerpts without changing library import limits", async () => {
+  const call = register()
+  const size = MAX_ATTACHMENT_DOCUMENT_BYTES
+  fixture.stableOpen.mockResolvedValue({ size, handle: { close: fixture.stableClose } })
+  fixture.parse.mockResolvedValue({ truncated: true, content: "文".repeat(40_000), mimeType: "text/markdown" })
+  const [file] = await call("attach", "a", 1, 96_000) as FileAttachment[]
+  expect(file.content).toContain("文".repeat(40_000))
+  expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/report.md",
+    "/private/a/.staging/shared/copy.md", undefined, size)
+  await expect(call("attach", "a", 1, 96_001)).rejects.toThrow("预算")
+  await call("import", "a")
+  expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/report.md", "/private/a/shared/copy.md")
+})
+
+it("rolls back a picker batch whose staged size grows beyond 100 MiB", async () => {
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/a.txt", "/selected/b.txt", "/selected/c.txt"] })
+  const handle = { close: fixture.stableClose }
+  fixture.stableOpen.mockResolvedValueOnce({ size: 1, handle })
+    .mockResolvedValueOnce({ size: MAX_ATTACHMENT_DOCUMENT_BYTES, handle })
+    .mockResolvedValueOnce({ size: MAX_ATTACHMENT_DOCUMENT_BYTES - 1, handle })
+    .mockResolvedValueOnce({ size: 2, handle })
+  await expect(register()("attach", "a", 3, 96_000)).rejects.toThrow("100 MiB")
+  expect(fixture.publishEditable).not.toHaveBeenCalled()
+  expect(fixture.publishSnapshot).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
 it("rejects aggregate dropped source bytes before decoding, parsing or retaining any file", async () => {
-  const bytes = new ArrayBuffer(MAX_ATTACHMENT_FILE_BYTES)
+  const bytes = new ArrayBuffer(MAX_ATTACHMENT_IMAGE_BYTES)
   await expect(register()("attach-bytes", "a", Array.from({ length: 7 }, (_, i) => ({
     fileName: `photo${i}.png`, bytes
-  })), 0)).rejects.toThrow("32 MiB")
+  })), 0)).rejects.toThrow("100 MiB")
   expect(fixture.parse).not.toHaveBeenCalled()
   expect(fixture.copyBytes).not.toHaveBeenCalled()
   expect(fixture.retainImageSelection).not.toHaveBeenCalled()
@@ -1226,10 +1289,26 @@ it("rejects aggregate dropped source bytes before decoding, parsing or retaining
 
 it("checks selected source sizes before copying a batch and accepts the expanded attachment picker limit", async () => {
   fixture.open.mockResolvedValue({ canceled: false, filePaths: Array.from({ length: 7 }, (_, i) => `/selected/photo${i}.png`) })
-  fixture.stableOpen.mockResolvedValue({ size: MAX_ATTACHMENT_FILE_BYTES, handle: { close: fixture.stableClose } })
-  await expect(register()("attach", "a", MAX_ATTACHMENT_PICKER_FILES, 0)).rejects.toThrow("32 MiB")
-  expect(fixture.stableClose).toHaveBeenCalledTimes(7)
+  fixture.stableOpen.mockResolvedValue({ size: MAX_ATTACHMENT_IMAGE_BYTES, handle: { close: fixture.stableClose } })
+  await expect(register()("attach", "a", MAX_ATTACHMENT_PICKER_FILES, 0)).rejects.toThrow("100 MiB")
+  expect(fixture.stableClose).toHaveBeenCalledTimes(6)
   expect(fixture.stableRead).not.toHaveBeenCalled()
   expect(fixture.copy).not.toHaveBeenCalled()
   expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("refuses an over-budget Bot workspace mention before reading any document bytes", async () => {
+  const leases = await import("./thread-run-mutation-lock")
+  const acquire = vi.spyOn(leases, "requireThreadMutationLease")
+    .mockReturnValue({ threadId: "private-b" } as import("./thread-run-mutation-lock").ThreadMutationLease)
+  const current = vi.spyOn(leases, "isThreadMutationLeaseCurrent").mockReturnValue(true)
+  try {
+    await expect(register()("attach-workspace", "b", "private-b", "extra.docx", 24_000, undefined,
+      true, 100 * 1024 * 1024 - 11)).rejects.toThrow("100 MiB")
+  } finally {
+    acquire.mockRestore()
+    current.mockRestore()
+  }
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.stableClose).toHaveBeenCalledOnce()
 })

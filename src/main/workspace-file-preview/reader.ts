@@ -14,7 +14,8 @@ import {
   readStableFileHandleBounded,
   type StableFileHandle
 } from "../services/stable-file-handle"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
+
+const MAX_OFFICE_PREVIEW_BYTES = 5 * 1024 * 1024
 
 export interface ResolvedPreviewFile {
   resolvedPath: string
@@ -278,7 +279,7 @@ export async function readPreviewTextPage(
         import("./office-preview")
       ])
       throwIfCancelled(cancellation)
-      const bytes = await readStableFileHandleBounded(file, MAX_ATTACHMENT_FILE_BYTES)
+      const bytes = await readStableFileHandleBounded(file, MAX_OFFICE_PREVIEW_BYTES)
       assertBoundedOfficeArchive(bytes)
       throwIfCancelled(cancellation)
       const office = await parseOfficePreview(bytes, file.filePath, () =>

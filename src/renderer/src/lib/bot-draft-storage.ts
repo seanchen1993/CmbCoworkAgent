@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
 import { BOT_INPUT_FILE_ID_PATTERN } from "../../../shared/bots/input-files"
 
 export const BOT_CONVERSATION_DRAFT_PREFIX = "cmb-bot-conversation-draft-v1:"
@@ -52,9 +52,8 @@ export const botDraftContentSchema = z.object({
         draftJobWorkspace: z.string().max(32_768).optional(),
         previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
         filePath: z.string().max(4096),
-        // Ordinary attachment parsing appends its truncation notice after the
-        // 24k content budget. Preserve that valid output when linking a draft.
-        content: z.string().max(25_000),
+        // Retain the parsed excerpt, never the original file bytes.
+        content: z.string().max(MAX_ATTACHMENT_TOTAL_CHARS),
         mimeType: z.string().max(256),
         size: z.number().int().nonnegative(),
         truncated: z.boolean(),

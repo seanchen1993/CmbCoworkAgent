@@ -552,7 +552,12 @@ export function getChatImageSubmissionStatus(threadId: string, messageId: string
   const key = imageSubmissionKey(threadId, record.receipt.submissionId ?? messageId)
   const active = pendingImageSubmissions.has(key)
   const executing = active || continuingImageSubmissions.has(key)
-  if (record.receipt.deliveryStatus === "pending") return executing ? "running" : "unknown"
+  // A stopped run is terminal for the outbox even if the endpoint never
+  // acknowledged it. Keep the pending transport receipt for replay checks.
+  if (record.receipt.deliveryStatus === "pending") {
+    if (executing) return "running"
+    return record.phase === "cancelled" ? "cancelled" : "unknown"
+  }
   if (record.receipt.deliveryStatus === "rejected") return executing ? "running" : "rejected"
   if (record.digest.startsWith("v4:") && !record.receipt.deliveryStatus &&
       record.phase !== "awaiting" && record.phase !== "cancelled") {
@@ -846,8 +851,10 @@ export function getChatImageHistoryProjections(threadId: string, ids: readonly s
     const key = imageSubmissionKey(threadId, receipt?.submissionId ?? String(id))
     let projected: ChatImageHistoryReceipt | null = receipt
     if (receipt?.attachmentDelivery && !pendingImageSubmissions.has(key) && !continuingImageSubmissions.has(key)) {
-      if (receipt.deliveryStatus === "pending") projected = { ...receipt, deliveryStatus: "unknown" }
-      else if (!receipt.deliveryStatus && record.phase !== "awaiting") projected = { ...receipt, deliveryStatus: "not-attempted" }
+      if (receipt.deliveryStatus === "pending")
+        projected = { ...receipt, deliveryStatus: record.phase === "cancelled" ? "stopped-unconfirmed" : "unknown" }
+      else if (!receipt.deliveryStatus && record.phase !== "awaiting")
+        projected = { ...receipt, deliveryStatus: record.phase === "cancelled" ? "stopped-unsent" : "not-attempted" }
     }
     results.set(String(id), projected)
   }

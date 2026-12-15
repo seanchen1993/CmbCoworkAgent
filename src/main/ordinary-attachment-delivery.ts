@@ -15,7 +15,8 @@ import { buildAttachmentMessageParts } from "../shared/attachment-message-parts"
 import {
   isVisualDocumentPath,
   submittedAttachmentImages,
-  MAX_ATTACHMENT_FILE_BYTES,
+  MAX_ATTACHMENT_DOCUMENT_BYTES,
+  DEFAULT_ATTACHMENT_TOTAL_CHARS,
   type FileAttachment,
   type SubmittedChatImage
 } from "../shared/file-attachment"
@@ -30,6 +31,7 @@ import {
   chatImageSubmissionReceipt,
   type ChatImageReceipt
 } from "./chat-images"
+import { modelAttachmentTextBudget } from "./models/attachment-text-budget"
 import { resolveAttachmentEndpoint } from "./models/image-candidates"
 import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
@@ -67,7 +69,7 @@ async function readLegacySource(file: FileAttachment, scope: DraftScope) {
     )
     const handle = await openStableFileHandle(scope.root, candidate)
     try {
-      const bytes = await readStableFileHandleBounded(handle, MAX_ATTACHMENT_FILE_BYTES)
+      const bytes = await readStableFileHandleBounded(handle, MAX_ATTACHMENT_DOCUMENT_BYTES)
       scope.assertCurrent()
       const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
       const parsed = await getFileAttachmentParserClient().parse(
@@ -126,6 +128,22 @@ export async function ordinaryAttachmentEndpoint(threadId: string, scope: DraftS
   }
 }
 
+export async function ordinaryAttachmentTextBudget(
+  threadId: string, scope: DraftScope,
+  hints: { modelId?: string; userTextChars?: number; usedInputTokens?: number },
+  images: number
+) {
+  const current = await ordinaryAttachmentEndpoint(threadId, scope, hints.modelId)
+  scope.assertCurrent()
+  let endpoint
+  try {
+    endpoint = current(images > 0)
+  } catch {
+    return DEFAULT_ATTACHMENT_TOTAL_CHARS
+  }
+  return modelAttachmentTextBudget(endpoint, images, hints.userTextChars, hints.usedInputTokens)
+}
+
 async function prepare(
   request: AttachmentPreflightRequest,
   assertSender: () => void,
@@ -136,7 +154,9 @@ async function prepare(
   validateOrdinaryAttachmentInputs(request)
   if (
     (request.workspacePath !== null && typeof request.workspacePath !== "string") ||
-    (request.modelId !== undefined && typeof request.modelId !== "string")
+    (request.modelId !== undefined && typeof request.modelId !== "string") ||
+    (request.usedInputTokens !== undefined &&
+      (!Number.isSafeInteger(request.usedInputTokens) || request.usedInputTokens < 0))
   )
     throw new Error(invalid)
   const scope = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
@@ -187,6 +207,10 @@ async function prepare(
   }
   assertOwnership()
   const delivery = planAttachmentDelivery(files, request.userText, endpoint, request.allowTextOnly)
+  const chars = files.reduce((sum, file) => sum + file.content.length, 0)
+  if (!frozen && !recovered && chars > 0 &&
+      chars > modelAttachmentTextBudget(endpoint, refs.length, request.userText.length, request.usedInputTokens))
+    throw new Error("附件正文超过当前模型的可用上下文，请调整模型、移除附件或重新选择以缩短摘录。")
   if (
     frozen &&
     (delivery.version !== frozen.version ||

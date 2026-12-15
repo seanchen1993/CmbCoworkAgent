@@ -10,6 +10,51 @@ function task(id: string, attempt = 1): PreparedFileJob {
 }
 
 describe("main process draft file jobs", () => {
+  it("bounds active bytes across drafts, including cancellation and subsequent release", async () => {
+    const manager = new FileJobManager(4)
+    const large = (id: string) => ({ ...task(id), size: 50 * 1024 * 1024 })
+    const [a, b] = manager.reserve(1, "left", [large("a"), large("b")], empty)
+    const [c] = manager.reserve(2, "right", [large("c")], empty)
+    await Promise.all([manager.activate(1, a), manager.activate(1, b)])
+    const granted = manager.activate(2, c)
+    await expect(manager.run(2, c)).rejects.toThrow("许可")
+    await manager.cancel(1, a)
+    await granted
+    await manager.run(2, c)
+    await manager.accept(2, c)
+    await manager.cancel(1, b)
+  })
+
+  it("sizes new excerpts from current model headroom and rolls back a late excess", async () => {
+    const manager = new FileJobManager()
+    const first = task("a"), second = task("b")
+    first.textBudget = second.textBudget = vi.fn(() => 50_000)
+    const [a] = manager.reserve(1, "draft", [first], { ...empty, chars: 49_994 })
+    const [b] = manager.reserve(1, "draft", [second], empty)
+    await Promise.all([manager.activate(1, a), manager.activate(1, b)])
+    await manager.run(1, a)
+    expect(first.run).toHaveBeenCalledWith(undefined, 6, expect.anything(), a.token, expect.any(Function))
+    await expect(manager.run(1, b)).rejects.toThrow("上下文")
+    expect(second.rollback).toHaveBeenCalledWith(file)
+    await manager.accept(1, a)
+  })
+
+  it("shares the model excerpt budget across documents and returns unused shares", async () => {
+    const manager = new FileJobManager()
+    const docs = [task("a"), task("b"), task("photo")]
+    docs.forEach(item => { item.textBudget = images => 46_713 - images * 4096 })
+    docs[2].imageOnly = true
+    const [a, b, photo] = manager.reserve(1, "draft", docs, empty)
+    for (const ticket of [a, b]) {
+      await manager.activate(1, ticket)
+      await manager.run(1, ticket)
+      await manager.accept(1, ticket)
+    }
+    expect(docs[0].run).toHaveBeenCalledWith(undefined, 21_308, expect.anything(), a.token, expect.any(Function))
+    expect(docs[1].run).toHaveBeenCalledWith(undefined, 42_611, expect.anything(), b.token, expect.any(Function))
+    await manager.cancel(1, photo)
+  })
+
   it("reserves a whole batch and concurrent batches before any read", async () => {
     const manager = new FileJobManager(1)
     const first = task("one"), next = task("two")
@@ -39,7 +84,7 @@ describe("main process draft file jobs", () => {
         ...file, content: "x".repeat(Math.min(maxLength, length)), truncated: length > maxLength
       })
     })
-    const [a, b] = manager.reserve(1, "draft", [textTask("a", 23_999), textTask("b", 25)], snapshot)
+    const [a, b] = manager.reserve(1, "draft", [textTask("a", 95_999), textTask("b", 25)], snapshot)
     await manager.activate(1, a)
     await manager.run(1, a)
     await manager.accept(1, a)
@@ -48,8 +93,8 @@ describe("main process draft file jobs", () => {
     await expect(manager.run(1, c)).resolves.toMatchObject({ content: "x".repeat(25), truncated: false })
     await manager.accept(1, c)
 
-    // The UI first adds 23,999 chars outside the manager, then deletes them while B is pending.
-    const [d] = manager.reserve(1, "draft", [task("d")], { ...snapshot, count: 1, chars: 23_999 })
+    // The UI first adds 95,999 chars outside the manager, then deletes them while B is pending.
+    const [d] = manager.reserve(1, "draft", [task("d")], { ...snapshot, count: 1, chars: 95_999 })
     await manager.activate(1, b)
     await expect(manager.run(1, b, undefined, undefined, snapshot)).resolves.toMatchObject({
       content: "x".repeat(25), truncated: false
@@ -65,7 +110,7 @@ describe("main process draft file jobs", () => {
     const [first, second] = manager.reserve(1, "draft", [a, b], empty)
     await manager.activate(1, first)
     await manager.run(1, first)
-    const full = { count: 255, bytes: MAX_ATTACHMENT_TOTAL_BYTES - 6, chars: 23_994,
+    const full = { count: 255, bytes: MAX_ATTACHMENT_TOTAL_BYTES - 6, chars: 95_994,
       images: 1, imageBytes: 24 * 1024 * 1024, jobIds: ["a"] }
     await manager.activate(1, second)
     // The UI already counts the first result plus 254 unrelated files. B fits exactly.
@@ -173,7 +218,7 @@ describe("main process draft file jobs", () => {
   it("settles normalized pixels and text against other concurrently completed files", async () => {
     const manager = new FileJobManager()
     const first = task("a"), other = task("b")
-    const [a, b] = manager.reserve(1, "draft", [first, other], { ...empty, chars: 23_993 })
+    const [a, b] = manager.reserve(1, "draft", [first, other], { ...empty, chars: 95_993 })
     await Promise.all([manager.activate(1, a), manager.activate(1, b)])
     await manager.run(1, b)
     await manager.accept(1, b)

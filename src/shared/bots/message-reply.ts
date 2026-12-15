@@ -25,6 +25,9 @@ export function botAttachmentReceiptStatus(
 ): BotAttachmentReceiptStatus {
   if (origin.attachmentDeliveryConfirmed) return "confirmed"
   if (origin.attachmentTransport === "rejected") return "rejected"
+  if (state === "cancelled" && !origin.attachmentTargetTaskId)
+    return origin.attachmentTransport === "unknown" || origin.attachmentTransport === "started"
+      ? "stopped-unconfirmed" : "stopped-unsent"
   const active = origin.attachmentTargetTaskId ? workerActive :
     state === "queued" || state === "running" || state === "waiting_user"
   if (origin.attachmentTransport === "unknown" ||

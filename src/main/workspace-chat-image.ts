@@ -11,7 +11,7 @@ import { discardChatDraftImage, stageChatImage } from "./chat-images"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "./services/thread-incarnation"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import { resolveWorkspacePreviewCandidate } from "./workspace-file-preview/reader"
-import { isChatImagePath, isVisualDocumentPath, MAX_ATTACHMENT_FILE_BYTES,
+import { isChatImagePath, isVisualDocumentPath, attachmentFileByteLimit, attachmentFileLimitError, attachmentSourceBudgetError, MAX_ATTACHMENT_TOTAL_CHARS, DEFAULT_ATTACHMENT_TOTAL_CHARS,
   type WorkspaceChatImageRequest } from "../shared/file-attachment"
 import { isSameGitWorkspacePath, normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { getProjectThreadSearchRoute } from "../shared/thread-search-scope"
@@ -123,7 +123,7 @@ export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest
   if (!request || typeof request.filePath !== "string" || request.filePath.length > 32_768 ||
       (!inspect && !(isChatImagePath(request.filePath) || isVisualDocumentPath(request.filePath))) ||
       (request.maxLength !== undefined && (!Number.isSafeInteger(request.maxLength) ||
-        request.maxLength < 0 || request.maxLength > 24_000)) || typeof request.workspacePath !== "string" ||
+        request.maxLength < 0 || request.maxLength > MAX_ATTACHMENT_TOTAL_CHARS)) || typeof request.workspacePath !== "string" ||
       !isAbsolute(request.workspacePath)) throw new Error("@图片请求无效")
   const { threadId, workspacePath, filePath } = request
   const scope = captureOrdinaryImageDraft(threadId, workspacePath, assertSender)
@@ -132,18 +132,21 @@ export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest
   const { candidate } = resolveWorkspacePreviewCandidate(filePath, root, "relative")
   const opened = await openStableFileHandle(root, candidate)
   try {
+    const error = attachmentFileLimitError(candidate, opened.size) ??
+      attachmentSourceBudgetError([opened], request.existingBytes)
+    if (error) throw new Error(error)
     const resolveEndpoint = inspect && await (await import("./ordinary-attachment-delivery")).ordinaryAttachmentEndpoint(threadId, scope, inspect.modelId)
     // The mention preview uses this endpoint only if the whole draft contains images.
     const endpoint = resolveEndpoint?.(true)
     assertCurrent()
     if (endpoint && !isVisualDocumentPath(candidate) && !isChatImagePath(candidate)) {
       const { readRetainedWorkspaceText } = await import("./workspace-mention-inspection")
-      const parsed = await readRetainedWorkspaceText(threadId, root, candidate, request.maxLength ?? 24_000, AbortSignal.timeout(3000))
+      const parsed = await readRetainedWorkspaceText(threadId, root, candidate, request.maxLength ?? DEFAULT_ATTACHMENT_TOTAL_CHARS, AbortSignal.timeout(3000))
       assertCurrent()
       return { filename: basename(candidate), mimeType: parsed.mimeType, size: opened.size,
         chars: parsed.content.length, firstAuthorOffset: parsed.textSource.firstAuthorOffset, imageCount: 0, endpoint }
     }
-    const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+    const bytes = await readStableFileHandleBounded(opened, attachmentFileByteLimit(candidate))
     assertCurrent()
     if (isVisualDocumentPath(candidate)) {
       const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")

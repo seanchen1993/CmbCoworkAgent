@@ -103,6 +103,8 @@ describe("renderer attachment delivery decisions", () => {
   })
 
   it("distinguishes an unsent budget failure, HTTP refusal, uncertain handoff, and endpoint confirmation", () => {
+    expect(deliveryReceiptLabel("stopped-unconfirmed")).toBe("已停止，未收到投递确认")
+    expect(deliveryReceiptLabel("stopped-unsent")).toBe("已停止，未发送")
     expect((["not-attempted", "rejected", "pending", "confirmed"] as const).map(deliveryReceiptLabel))
       .toEqual(["未向端点发送", "投递已拒绝", "投递范围待确认", "端点已确认"])
   })

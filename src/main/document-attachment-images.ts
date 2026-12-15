@@ -1,7 +1,7 @@
 import { basename, extname, posix } from "node:path"
 import { DOMParser, type Options } from "@xmldom/xmldom"
 import type AdmZip from "adm-zip"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_EMBEDDED_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 
 function encodeExcelCell(row: number, col: number): string {
   let column = ""
@@ -44,7 +44,8 @@ export class DocumentImages {
   constructor(private readonly selected?: ReadonlyMap<number, number>,
     private readonly checkCancelled?: () => void,
     private readonly figureLabel = (index: number) => `【图 ${index + 1}】`,
-    private readonly legacyImageLimit?: 3) {}
+    private readonly legacyImageLimit?: 3,
+    private readonly legacyEmbeddedBytes = false) {}
 
   omit(reason: string) {
     this.omissions.add(reason)
@@ -68,8 +69,11 @@ export class DocumentImages {
 
   private accept({ extension, sourceIndex }: { extension: string; sourceIndex: number }, bytes: Buffer) {
     if (!bytes.length) return this.omit("内嵌图片为空")
-    if (bytes.length + this.totalBytes > MAX_ATTACHMENT_FILE_BYTES)
+    if (this.legacyEmbeddedBytes && bytes.length + this.totalBytes > 5 * 1024 * 1024)
       return this.omit("内嵌图片合计超过上限")
+    if (bytes.length > MAX_ATTACHMENT_IMAGE_BYTES) return this.omit("单张内嵌图片超过 20 MiB")
+    if (bytes.length + this.totalBytes > MAX_ATTACHMENT_EMBEDDED_BYTES)
+      return this.omit("内嵌图片合计超过 24 MiB")
     const index = this.selected?.get(sourceIndex) ?? this.count
     this.count++
     this.totalBytes += bytes.length

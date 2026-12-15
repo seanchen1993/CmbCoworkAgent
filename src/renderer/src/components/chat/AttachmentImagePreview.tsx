@@ -25,5 +25,5 @@ export function AttachmentImagePreview({ attachment, read }: { attachment: FileA
     setBinding({ source, version: binding.version + 1 })
     return null
   }
-  return <AttachmentFigureList key={binding.version} figures={source.figures} read={source.pixels} />
+  return <AttachmentFigureList key={binding.version} draftName={attachment.filename} figures={source.figures} read={source.pixels} />
 }

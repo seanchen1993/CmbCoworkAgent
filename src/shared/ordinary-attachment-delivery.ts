@@ -3,7 +3,7 @@ import {
   attachmentSourceBudgetError,
   isChatImagePath,
   isVisualDocumentPath,
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileLimitError,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_CHAT_IMAGE_REFERENCES,
@@ -23,6 +23,7 @@ export interface AttachmentPreflightRequest extends OrdinaryAttachmentInputs {
   threadId: string
   workspacePath: string | null
   modelId?: string
+  usedInputTokens?: number
   messageId?: string
 }
 
@@ -60,7 +61,7 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
       typeof file.truncated !== "boolean" ||
       typeof file.filePath !== "string" ||
       file.filePath.length > 32768 ||
-      file.size > MAX_ATTACHMENT_FILE_BYTES ||
+      attachmentFileLimitError(file.filename, file.size) ||
       (file.sourceSeal !== undefined &&
         (typeof file.sourceSeal !== "string" || !/^[a-f0-9]{64}$/.test(file.sourceSeal))) ||
       (file.figureAnchors !== undefined && (!Array.isArray(file.figureAnchors) ||

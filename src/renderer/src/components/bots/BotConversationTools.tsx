@@ -1,7 +1,6 @@
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
-import { deliveryReceiptLabel, describeDelivery } from "@/lib/attachment-preflight"
-import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
+import { AttachmentReceipt, MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { BotHistorySources } from "./BotHistorySources"
 import { BotWorkInstruction } from "./BotWorkInstruction"
 import { toast } from "sonner"
@@ -242,7 +241,7 @@ export function BotConversationTools({
           },
     [client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
   )
-  const presentUserImages = useCallback((message: Message) => {
+  const presentUserImages = useCallback((message: Message, names?: string[]) => {
     const read = client.previewFigures
     if (!read || !threadId || groupId || imConversationId) return null
     const task = taskByMessage.get(message.id)
@@ -251,18 +250,19 @@ export function BotConversationTools({
     const ids = origin.visualInputFileIds ?? origin.inputFileIds
     if (!ids?.length) return null
     const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
-    return <>{origin.attachmentDelivery &&
-      <div className="text-xs text-muted-foreground">{deliveryReceiptLabel(task.attachmentDeliveryStatus ??
-        botAttachmentReceiptStatus(origin, task.state))} · {describeDelivery(origin.attachmentDelivery)}</div>}
-      <MessageImageGallery key={key} sourceKey={key}
-        read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} /></>
+    return {
+      receipt: origin.attachmentDelivery && <AttachmentReceipt scope={origin.attachmentDelivery}
+        status={task.attachmentDeliveryStatus ?? botAttachmentReceiptStatus(origin, task.state)} />,
+      gallery: <MessageImageGallery names={names} key={key} sourceKey={key}
+        read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} />
+    }
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
   const presentUserText = useCallback(
-    (message: Message, text: string) => {
+    (message: Message, text: string, cards?: boolean) => {
       if (groupId) return text
       const origin = taskByMessage.get(message.id)?.origin
       if (origin?.kind !== "user" || !origin.mentions?.length) return text
-      const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text)
+      const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text, cards)
       if (reason && !mentionProjectionWarnings.current.has(message.id)) {
         mentionProjectionWarnings.current.add(message.id)
         console.warn("[Bots] Private mention display unavailable:", reason)

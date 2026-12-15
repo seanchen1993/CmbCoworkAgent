@@ -1608,10 +1608,10 @@ button.bot-json-caret:focus-visible {
   margin-top: 2px;
   transition: opacity 120ms ease;
 }
-/* User rows wrap the toolbar and persistent reactions in one actions container. */
+/* Keep receipts and reactions in flow while only the toolbar fades on hover. */
 [data-chat-surface="bot"]
   [data-message-bubble="user"]
-  [data-message-actions]:has(> [data-message-reactions]) {
+  [data-message-actions]:has(> [data-message-reactions], > [data-attachment-receipt]) {
   position: static;
   height: auto;
   margin: 0;
@@ -1619,7 +1619,7 @@ button.bot-json-caret:focus-visible {
 }
 [data-chat-surface="bot"]
   [data-message-bubble="user"]
-  [data-message-actions]:has(> [data-message-reactions])
+  [data-message-actions]:has(> [data-message-reactions], > [data-attachment-receipt])
   > [data-message-actions] {
   position: static;
   height: auto;
@@ -1627,18 +1627,18 @@ button.bot-json-caret:focus-visible {
 }
 [data-chat-surface="bot"]
   [data-message-bubble="user"]
-  [data-message-actions]:has(> [data-message-reactions])
+  [data-message-actions]:has(> [data-message-reactions], > [data-attachment-receipt])
   > time {
   opacity: 0;
   transition: opacity 120ms ease;
 }
 [data-chat-surface="bot"]
   [data-message-bubble="user"]:is(:hover, :focus-within)
-  [data-message-actions]:has(> [data-message-reactions])
+  [data-message-actions]:has(> [data-message-reactions], > [data-attachment-receipt])
   > time,
 [data-chat-surface="bot"]
   [data-message-bubble="user"]
-  [data-message-actions]:has(> [data-message-reactions])
+  [data-message-actions]:has(> [data-message-reactions], > [data-attachment-receipt])
   > [data-message-actions][data-open="true"] {
   opacity: 1;
 }
@@ -3416,6 +3416,9 @@ button.bot-json-caret:focus-visible {
 .bot-group-editor p {
   margin: 0;
 }
+/* Attachment anchors occupy the document but have no visible text. */
+.bot-group-input[data-empty-draft] .bot-group-editor[contenteditable="true"]
+  > p:first-child:has(> [data-bot-attachment])::before,
 .bot-group-editor .is-editor-empty:first-child::before {
   content: var(--bot-group-placeholder, attr(data-placeholder));
   float: left;
@@ -4057,13 +4060,13 @@ button.bot-inline-mention:focus-visible {
 
 /* Private chat uses the same atomic mention editor inside the original composer. */
 .bot-private-input {
-  padding: 14px 94px 14px 46px;
   line-height: 22px;
 }
 .bot-private-input .bot-group-editor {
-  min-height: 20px;
-  max-height: 176px;
-  padding: 0;
+  /* Keep the entire input row clickable, including the space beside the buttons. */
+  min-height: 50px;
+  max-height: 204px;
+  padding: 14px 94px 14px 46px;
 }
 .bot-private-input .bot-group-editor[contenteditable="false"] {
   opacity: 0.7;

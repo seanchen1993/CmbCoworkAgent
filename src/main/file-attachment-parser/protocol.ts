@@ -1,30 +1,40 @@
 import type { ParsedDocument } from "../file-parser"
 import type { DocumentPreviewPage } from "../document-attachment-images"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../../shared/file-attachment"
+import {
+  MAX_ATTACHMENT_EMBEDDED_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_CHARS,
+  MAX_CHAT_IMAGE_REFERENCES, type FileAttachment
+} from "../../shared/file-attachment"
 
 export const FILE_ATTACHMENT_PARSE_CANCELLED = "FILE_ATTACHMENT_PARSE_CANCELLED"
 export const FILE_ATTACHMENT_PARSE_TIMEOUT = "FILE_ATTACHMENT_PARSE_TIMEOUT"
 export const FILE_ATTACHMENT_PARSE_TIMEOUT_MS = 15_000
-export const FILE_ATTACHMENT_PARSE_MAX_RESPONSE_BYTES = 256 * 1024
+// Every UTF-16 unit can expand to six bytes in JSON. Reserve 64 KiB for labels and anchors.
+export const FILE_ATTACHMENT_PARSE_MAX_RESPONSE_BYTES = 6 * MAX_ATTACHMENT_TOTAL_CHARS + 64 * 1024
 
 export function isBoundedParseResponse(attachment: ParsedDocument): boolean {
   const { documentImages = [], ...metadata } = attachment
-  return attachment.content.length <= 32_000 &&
+  return attachment.content.length <= MAX_ATTACHMENT_TOTAL_CHARS &&
     Buffer.byteLength(JSON.stringify(metadata), "utf8") <= FILE_ATTACHMENT_PARSE_MAX_RESPONSE_BYTES &&
     documentImages.length <= MAX_CHAT_IMAGE_REFERENCES &&
-    documentImages.every(image => image.bytes instanceof ArrayBuffer) &&
-    documentImages.reduce((total, image) => total + image.bytes.byteLength, 0) <= MAX_ATTACHMENT_FILE_BYTES
+    documentImages.every(image => image.bytes instanceof ArrayBuffer &&
+      image.bytes.byteLength > 0 && image.bytes.byteLength <= MAX_ATTACHMENT_IMAGE_BYTES) &&
+    documentImages.reduce((total, image) => total + image.bytes.byteLength, 0) <= MAX_ATTACHMENT_EMBEDDED_BYTES
 }
 
 export interface LegacyDocumentOptions {
   legacyImageLimit?: 3
+  legacyEmbeddedBytes?: true
   legacySheetLayout?: true
 }
 
 /** Rebuild the admitted representation before comparing it to an unmodified old receipt. */
 export function legacyDocumentOptions(file?: FileAttachment): LegacyDocumentOptions {
-  if (!file || file.embeddedImageSources) return {}
+  if (!file) return {}
   const options: LegacyDocumentOptions = {}
+  // A pre-D1 receipt may already have source ordinals but still omit figures above 5 MiB.
+  if (file.visualNotice?.startsWith("部分文档视觉内容未读取：") &&
+      file.visualNotice.includes("内嵌图片合计超过上限")) options.legacyEmbeddedBytes = true
+  if (file.embeddedImageSources) return options
   const count = file.embeddedImageCount ?? file.embeddedImages?.length
   if (count === 3 && file.visualNotice?.startsWith("部分文档视觉内容未读取：") &&
       file.visualNotice.includes("超过图片数量上限")) options.legacyImageLimit = 3

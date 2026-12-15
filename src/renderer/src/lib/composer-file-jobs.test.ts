@@ -12,7 +12,7 @@ function deferred<T>() {
   const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
   return { promise, resolve, reject }
 }
-function fixture() {
+function fixture(context?: () => { modelId?: string; userTextChars: number; usedInputTokens?: number }) {
   const names = new Map<string, string>()
   const api = {
     reserveJobs: vi.fn(async (_scope, items: FileJobItem[]): Promise<FileJobTicket[]> => items.map(item => {
@@ -36,7 +36,7 @@ function fixture() {
   const jobs = new ComposerFileJobs("current")
   jobs.configure({
     scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" }, key: "current",
-    budget: () => budget,
+    context, budget: () => budget,
     publish: (_file, insert) => { files = insert(files) },
     retract: id => { files = files.filter(file => fileJobId(file) !== id) }
   })
@@ -336,12 +336,38 @@ describe("ordered composer file jobs", () => {
     expect(localStorage.getItem("attachment-jobs:v1:current")).toBeNull()
   })
 
+  it.each([["folder.txt", 50], ["large.docx", 50], ["photo.JPEG", 20], ["photo.PNG. ", 20]] as const)(
+    "checks the %s source limit before asking for a read permit",
+    async (name, mib) => {
+      const { jobs, api } = fixture()
+      const input = upload(name)
+      const read = vi.spyOn(input.file, "arrayBuffer")
+      Object.defineProperty(input.file, "size", { value: mib * 1024 * 1024 + 1 })
+      await expect(jobs.add([input])).rejects.toThrow(`${mib} MiB`)
+      expect(api.reserveJobs).not.toHaveBeenCalled()
+      expect(read).not.toHaveBeenCalled()
+    }
+  )
+
+  it("reserves exactly 100 MiB, reading current context without changing the draft identity", async () => {
+    let modelId = "long"
+    const { jobs, api } = fixture(() => ({ modelId, userTextChars: 16, usedInputTokens: 91 }))
+    const pair = [upload("left.docx"), upload("right.txt")]
+    for (const input of pair) Object.defineProperty(input.file, "size", { value: 50 * 1024 * 1024 })
+    await jobs.add(pair)
+    expect(api.reserveJobs.mock.calls[0][0]).toMatchObject({ modelId, usedInputTokens: 91, userTextChars: 16 })
+    modelId = "short"
+    await jobs.add([upload("small.txt")])
+    expect(api.reserveJobs.mock.calls[1][0]).toMatchObject({ modelId })
+    expect(jobs.snapshot().every(row => row.state === "ready")).toBe(true)
+  })
+
   it("rejects large selections before reserve or ArrayBuffer", async () => {
     const { jobs, api, budget } = fixture()
     budget.bytes = MAX_ATTACHMENT_TOTAL_BYTES
     const input = upload("extra.txt")
     const read = vi.spyOn(input.file, "arrayBuffer")
-    await expect(jobs.add([input])).rejects.toThrow(/32 MiB/)
+    await expect(jobs.add([input])).rejects.toThrow(/100 MiB/)
     expect(api.reserveJobs).not.toHaveBeenCalled()
     expect(read).not.toHaveBeenCalled()
   })

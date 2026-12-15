@@ -1,7 +1,7 @@
 import { ipcRenderer } from "electron"
 import { readFileJobBytes } from "../shared/read-file-job"
 import type { FileJobsApi } from "../shared/file-jobs"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_BYTES } from "../shared/file-attachment"
 
 /** Keep the OS clipboard in the isolated world. The page can claim a bitmap once,
  * during a real paste, and receives its bytes only after the host reserves its size. */
@@ -35,7 +35,9 @@ export function createFileJobsBridge(): FileJobsApi {
         const mime = item.types.find(type => ["image/png", "image/webp", "image/jpeg"].includes(type))
         if (!mime) continue
         const data = await item.getType(mime)
-        if (!data.size || data.size > MAX_ATTACHMENT_FILE_BYTES) throw new Error("剪贴板图片不能为空或超过 5 MiB")
+        if (!data.size || data.size > MAX_ATTACHMENT_IMAGE_BYTES) throw new Error("剪贴板图片不能为空或超过 20 MiB")
+        if ([...held.values()].reduce((sum, image) => sum + image.size, data.size) > MAX_ATTACHMENT_TOTAL_BYTES)
+          throw new Error("待处理的剪贴板图片合计超过 100 MiB")
         const token = crypto.randomUUID()
         held.set(token, data)
         setTimeout(() => held.delete(token), 120_000)

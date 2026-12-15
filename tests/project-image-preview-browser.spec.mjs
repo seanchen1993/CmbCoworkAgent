@@ -72,8 +72,9 @@ try {
     import React, { useCallback, useState } from "react"
     import { createRoot } from "react-dom/client"
     import "/src/renderer/src/index.css"
+    import "/src/renderer/src/components/bots/bots.css"
     import { THREAD_ATTACHMENT_SURFACES } from "/src/renderer/src/lib/composer-file-jobs.ts"
-    import { MessageImageGallery } from "/src/renderer/src/components/chat/MessageImageGallery.tsx"
+    import { AttachmentReceipt, MessageImageGallery } from "/src/renderer/src/components/chat/MessageImageGallery.tsx"
     import { AttachmentImagePreview } from "/src/renderer/src/components/chat/AttachmentImagePreview.tsx"
     import { MessageBubble } from "/src/renderer/src/components/chat/MessageBubble.tsx"
     import { ChatUserImagePresentationContext } from "/src/renderer/src/components/chat/chat-presentation-context.ts"
@@ -87,9 +88,12 @@ try {
       const desktopWorkId = undefined
       const linkedImageHistory = false
       const parentImagePresentation = surface === "bot"
-        ? () => <div data-testid="bot-images">Bot-owned images</div> : undefined
+        ? () => ({ gallery: <div data-testid="bot-images">Bot-owned images</div>, receipt: (
+            <AttachmentReceipt scope={{version: 1, mode: "text", capability: "text", modelId: "test", omittedImages: 2}}
+              status="rejected" />
+          ) }) : undefined
       ${productionDeclarations}
-      return <div data-surface={surface} data-workspace-images={String(allowWorkspaceImages)}>
+      return <div data-chat-surface={surface} data-surface={surface} data-workspace-images={String(allowWorkspaceImages)}>
         <ChatUserImagePresentationContext.Provider value={presentUserImages}>
           <MessageBubble threadId={threadId} isLoading={false} isStreaming={false}
             message={{ id: "project-image-message", role: "user", content: "请查看项目图片",
@@ -215,7 +219,7 @@ try {
   const path = relative(root, join(fixture, "index.html")).replaceAll("\\", "/")
   await page.goto(origin + path + "?draft", { waitUntil: "domcontentloaded", timeout: 90_000 })
   const report = page.locator('[data-draft="1"]')
-  const toggle = report.getByRole("button", { name: "含 20 张图", exact: true })
+  const toggle = report.getByRole("button", { name: "报告.docx · 含 20 张图", exact: true })
   await page.getByRole("button", { name: "预览图片 photo.png", exact: true }).waitFor()
   assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo"])
   await toggle.click()
@@ -292,6 +296,15 @@ try {
   const reads = await page.evaluate(() => window.imageReads.length)
   await page.getByLabel("会话类型").selectOption("bot")
   await page.getByTestId("bot-images").waitFor()
+  await page.mouse.move(0, 0)
+  const warning = page.getByText(/投递已拒绝.*省略 2 张图/)
+  await warning.waitFor()
+  assert.ok(await warning.evaluate(node => {
+    const bubble = node.closest("[data-message-bubble]")
+    return !bubble.matches(":hover, :focus-within") &&
+      node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+      node.getBoundingClientRect().bottom <= bubble.getBoundingClientRect().bottom
+  }), "Bot delivery warnings must remain visible and in flow without hover or focus")
   assert.equal(await page.getByTestId("message-image-gallery").count(), 0)
   assert.equal(await page.evaluate(() => window.imageReads.length), reads)
   for (const surface of ["btw", "requirement-session"]) {

@@ -34,6 +34,15 @@ describe("ordinary workspace image attachment", () => {
   })
   afterEach(async () => { await rm(root, { recursive: true, force: true }) })
 
+  it("checks the existing draft bytes before reading the next workspace document", async () => {
+    const full = 100 * 1024 * 1024
+    await writeFile(join(root, "extra.docx"), "bad")
+    await expect(stageWorkspaceChatImage({ ...request(), filePath: "/extra.docx",
+      existingBytes: full - 2 }, sender, {})).rejects.toThrow("100 MiB")
+    await expect(stageWorkspaceChatImage({ ...request(), existingBytes: full - 3 }, sender, {}))
+      .resolves.toMatchObject({ imageCount: 1 })
+  })
+
   const projectScopes = [
     { harnessProjectSession: { projectId: "project", kind: "chat" } },
     { harnessFeature: { projectId: "project", slug: "feature" } }

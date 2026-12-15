@@ -12,7 +12,7 @@ import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { inputAttachmentHash, inputFileSnapshot, taskInputAttachment } from "./input-files"
 import { createHash } from "node:crypto"
-import { MAX_ATTACHMENT_FILE_BYTES, isVisualDocumentPath } from "../../shared/file-attachment"
+import { MAX_ATTACHMENT_DOCUMENT_BYTES, isVisualDocumentPath } from "../../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
 export { withoutOriginalReference }
@@ -48,7 +48,7 @@ export async function recoverBotTextSource(file: BotInputFile) {
   const { path, directory, digest } = inputFileSnapshot(file)
   const opened = await openStableFileHandle(directory, path)
   try {
-    const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+    const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)
     if (bytes.length !== file.file.size || createHash("sha256").update(bytes).digest("hex") !== digest)
       throw new BotError("CONFLICT", "旧附件的保留版本已变化，请重新选择")
     const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")

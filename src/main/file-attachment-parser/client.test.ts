@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { build } from "esbuild"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
+import { MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../shared/file-attachment"
 import { closeFileAttachmentParserWorker, FileAttachmentParserClient, getFileAttachmentParserClient } from "./client"
 import { FILE_ATTACHMENT_PARSE_CANCELLED } from "./protocol"
 import { FILE_ATTACHMENT_PARSE_TIMEOUT } from "./protocol"
@@ -41,7 +41,10 @@ afterAll(() => {
 
 function createClient(): FileAttachmentParserClient {
   const client = new FileAttachmentParserClient(
-    async () => new Worker(workerBundlePath, { name: "file-attachment-parser-test" })
+    async () => new Worker(workerBundlePath, {
+      name: "file-attachment-parser-test",
+      resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
+    })
   )
   clients.push(client)
   return client
@@ -89,9 +92,8 @@ describe("file attachment parser worker", () => {
   })
 
   it("parses a near-limit dropped CSV while the main-thread ticker advances", async () => {
-    const content = "row,value\n".repeat(450_000)
-    const payload = textBytes(content)
-    expect(payload.byteLength).toBeLessThanOrEqual(MAX_ATTACHMENT_FILE_BYTES)
+    const payload = new ArrayBuffer(MAX_ATTACHMENT_DOCUMENT_BYTES)
+    new Uint8Array(payload).fill(65)
     let ticks = 0
     const ticker = setInterval(() => {
       ticks += 1
@@ -109,6 +111,38 @@ describe("file attachment parser worker", () => {
     }
     expect(ticks).toBeGreaterThan(0)
   }, 30_000)
+
+  it("fits a 50 MiB HTML text node and large inline image in the production heap", async () => {
+    const client = createClient()
+    const bytes = new ArrayBuffer(MAX_ATTACHMENT_DOCUMENT_BYTES)
+    const text = Buffer.from(bytes)
+    text.fill("x")
+    text.write("<p>Start &amp; ")
+    text.write("</p>", text.length - 4)
+    const file = await client.parse({ kind: "bytes", fileName: "text.html", bytes },
+      MAX_ATTACHMENT_TOTAL_CHARS, "large-html")
+    expect(file.content.startsWith("Start & x")).toBe(true)
+    expect(file.content).toHaveLength(MAX_ATTACHMENT_TOTAL_CHARS)
+    expect(file.truncated).toBe(true)
+
+    const image = Buffer.alloc(6 * 1024 * 1024, 65)
+    const html = "<p>left<img alt='中文' src='data:image/png;base64," + image.toString("base64") + "'>right</p>"
+    const visual = await client.parse({ kind: "bytes", fileName: "image.html", bytes: textBytes(html) },
+      MAX_ATTACHMENT_TOTAL_CHARS, "large-inline", true)
+    expect(visual.content).toBe("left【图 1】 中文right")
+    expect(visual.documentImages?.[0].bytes.byteLength).toBe(image.length)
+    expect(Buffer.from(visual.documentImages![0].bytes).equals(image)).toBe(true)
+  }, 30_000)
+
+  it("allows the maximum escaped metadata and rejects oversized worker images", async () => {
+    const { isBoundedParseResponse } = await import("./protocol")
+    const base = { filename: "x.txt", filePath: "", mimeType: "text/plain", size: 1, truncated: false,
+      content: "\u0000".repeat(MAX_ATTACHMENT_TOTAL_CHARS) }
+    expect(isBoundedParseResponse(base)).toBe(true)
+    expect(isBoundedParseResponse({ ...base, content: base.content + "x" })).toBe(false)
+    const image = { index: 0, sourceIndex: 0, extension: ".png", bytes: new ArrayBuffer(MAX_ATTACHMENT_IMAGE_BYTES + 1) }
+    expect(isBoundedParseResponse({ ...base, documentImages: [image] })).toBe(false)
+  })
 
   it("supersedes an older request in the same sender lane", async () => {
     const client = createClient()
@@ -224,13 +258,13 @@ describe("file attachment parser worker", () => {
     const client = new FileAttachmentParserClient(async () => new Worker("while(true) {}", { eval: true }))
     clients.push(client)
     const upload = (id: string) => client.parse({ kind: "bytes", fileName: "large.txt",
-      bytes: new ArrayBuffer(MAX_ATTACHMENT_FILE_BYTES) }, 20, id)
-    const jobs = Array.from({ length: 6 }, (_, i) => upload(String(i)))
+      bytes: new ArrayBuffer(MAX_ATTACHMENT_DOCUMENT_BYTES) }, 20, id)
+    const jobs = Array.from({ length: 2 }, (_, i) => upload(String(i)))
     const settled = Promise.allSettled(jobs)
-    const excess = { kind: "bytes" as const, fileName: "too-large.txt", bytes: new ArrayBuffer(MAX_ATTACHMENT_FILE_BYTES) }
+    const excess = { kind: "bytes" as const, fileName: "too-large.txt", bytes: new ArrayBuffer(1) }
     await expect(client.parse(excess, 20, "excess")).rejects.toThrow("队列已满")
-    expect(excess.bytes.byteLength).toBe(MAX_ATTACHMENT_FILE_BYTES)
-    client.cancelLatest("5")
+    expect(excess.bytes.byteLength).toBe(1)
+    client.cancelLatest("1")
     const replacement = client.parse(excess, 20, "replacement")
     client.cancelLatest("replacement")
     await expect(replacement).rejects.toMatchObject({ name: FILE_ATTACHMENT_PARSE_CANCELLED })

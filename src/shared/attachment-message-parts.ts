@@ -54,7 +54,7 @@ export function chatAttachmentBudgetError(message: string, images: number | read
     match = opener.exec(message)
   }
   if (files > MAX_ATTACHMENT_PICKER_FILES) return `附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`
-  if (chars > MAX_ATTACHMENT_TOTAL_CHARS) return "附件文本合计超过 24,000 字符"
+  if (chars > MAX_ATTACHMENT_TOTAL_CHARS) return "附件文本合计超过 96,000 字符"
   return undefined
 }
 

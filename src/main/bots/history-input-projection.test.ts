@@ -185,7 +185,7 @@ it("keeps attachment transport outcomes after unlink and after archiving the liv
       title: "Read report", goal: "Review the figures" })
     store.conversations.bound(bot.id, work.id, ref)
     store.attachmentEndpoint = () => ({ modelId: "custom:text", capability: "text" })
-    const expected = ["rejected", "unknown", "not-attempted", "confirmed"] as const
+    const expected = ["rejected", "unknown", "not-attempted", "confirmed", "stopped-unconfirmed", "stopped-unsent"] as const
     for (const outcome of expected) {
       const file = store.retainInputFile(bot.id, { filename: "report.docx", filePath: "", content: "42",
         size: 16, mimeType: "application/docx", truncated: false, embeddedImageCount: 1,
@@ -195,10 +195,10 @@ it("keeps attachment transport outcomes after unlink and after archiving the liv
       const task = store.enqueue({ botId: bot.id, workId: work.id, requestId: outcome, inputFileIds: ids,
         message: buildAttachmentMessageParts([file]).attachmentModelBlocks.trim(), attachmentSubmission: { userText: "", recipients } })
       store.transition(task.id, "running")
-      if (outcome !== "not-attempted") store.attachmentTransportEvent(task.id, "attempt")
+      if (outcome !== "not-attempted" && outcome !== "stopped-unsent") store.attachmentTransportEvent(task.id, "attempt")
       if (outcome === "rejected") store.attachmentTransportEvent(task.id, "rejected", 400)
       if (outcome === "confirmed") store.attachmentTransportEvent(task.id, "confirmed")
-      store.transition(task.id, outcome === "confirmed" ? "completed" : "failed")
+      store.transition(task.id, outcome.startsWith("stopped-") ? "cancelled" : outcome === "confirmed" ? "completed" : "failed")
       const live = store.getTask(task.id)
       assert.ok(live.origin.kind === "user")
       expect(botAttachmentReceiptStatus(live.origin, live.state)).toBe(outcome)
@@ -225,7 +225,7 @@ it("keeps attachment transport outcomes after unlink and after archiving the liv
       store.transition(later.id, "completed")
     }
     expect(store.pruneTaskHistory()).toBeGreaterThanOrEqual(expected.length)
-    expect(db.exec("SELECT count(*) FROM bot_exchange_archive WHERE work_id=?", [work.id])[0].values[0][0]).toBe(4)
+    expect(db.exec("SELECT count(*) FROM bot_exchange_archive WHERE work_id=?", [work.id])[0].values[0][0]).toBe(expected.length)
     await check()
   } finally { db.close() }
 })

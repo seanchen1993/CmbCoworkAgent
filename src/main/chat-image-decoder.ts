@@ -1,6 +1,6 @@
 import { extname } from "node:path"
 import {
-  chatImageExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_BYTES
+  chatImageExtensions, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_BYTES
 } from "../shared/file-attachment"
 
 class ImageDecodeSlots {
@@ -67,7 +67,7 @@ export function decodePreviewImage(name: string, bytes: ArrayBuffer, preview?: P
 async function decode(name: string, bytes: ArrayBuffer, signal?: AbortSignal, tempPath?: string,
   includeData = false, preview?: Preview, history = false) {
   const extension = extname(name).toLowerCase()
-  if (!chatImageExtensions.includes(extension) || !bytes.byteLength || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
+  if (!chatImageExtensions.includes(extension) || !bytes.byteLength || bytes.byteLength > MAX_ATTACHMENT_IMAGE_BYTES)
     throw new Error("图片格式或大小超限")
   const slots = history ? previewSlots : sendSlots
   return slots.run(bytes.byteLength, history || !!signal, signal, async () => {

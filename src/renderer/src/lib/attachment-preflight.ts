@@ -1,9 +1,11 @@
-import { attachmentVisualCount, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
+import { attachmentVisualCount, type AttachmentDeliveryScope, type AttachmentReceiptStatus } from "../../../shared/attachment-delivery"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { withoutOriginalReference } from "../../../shared/attachment-message-parts"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 
-export function deliveryReceiptLabel(status?: "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted") {
+export function deliveryReceiptLabel(status?: AttachmentReceiptStatus) {
+  if (status === "stopped-unconfirmed") return "已停止，未收到投递确认"
+  if (status === "stopped-unsent") return "已停止，未发送"
   if (status === "confirmed") return "端点已确认"
   if (status === "rejected") return "投递已拒绝"
   if (status === "not-attempted") return "未向端点发送"
@@ -30,8 +32,24 @@ export function describeDelivery(scope: AttachmentDeliveryScope): string {
   return `文字和可读附件，发送 0 张图，省略 ${scope.omittedImages} 张图（${reason}）`
 }
 
+export function attachmentModelName(ref: string, models?: readonly { id: string; name: string }[]) {
+  const readable = (name: string) => name.trim().replace(/^(?:custom|builtin|remote):/i, "")
+  const configured = models?.find(model => model.id === ref)
+  const label = readable(configured?.name || ref) || "当前模型"
+  if (configured) {
+    const duplicates = models?.filter(m => m.id !== ref && readable(m.name || m.id) === label)
+    if (!duplicates?.length) return label
+    const source = ref.split(":", 1)[0]
+    if (duplicates.some(model => model.id.startsWith(source + ":")))
+      return label + "（" + readable(ref) + "）"
+  }
+  if (ref.startsWith("custom:")) return label + "（自定义）"
+  if (ref.startsWith("builtin:")) return label + "（内置）"
+  return label
+}
+
 export function describeRecipientDelivery(recipient: BotAttachmentRecipient, name?: (id: string) => string) {
-  const lines = [`${name?.(recipient.botId) ?? recipient.scope.modelId}：${describeDelivery(recipient.scope)}`]
+  const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${describeDelivery(recipient.scope)}`]
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${file.filename}`
     if (file.excerptOnly) {

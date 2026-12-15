@@ -711,7 +711,7 @@ describe("chat image input", () => {
     await unpinQueuedChatImages("parent", fresh, null)
   })
 
-  it.each(["not-attempted", "rejected", "unknown", "confirmed"] as const)(
+  it.each(["not-attempted", "rejected", "unknown", "confirmed", "stopped-unsent", "stopped-unconfirmed"] as const)(
     "separates provider state, history, preview and editable ownership after %s", async outcome => {
       const threadId = "projection-" + outcome, messageId = crypto.randomUUID(), alias = crypto.randomUUID()
       db.createThread(threadId)
@@ -727,13 +727,15 @@ describe("chat image input", () => {
       claim.owner.start()
       expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, [messageId])).toEqual(new Set([messageId]))
       expect(getUnconfirmedDesktopAttachmentMessageIds(threadId, [messageId], messageId)).toEqual(new Set())
-      if (outcome !== "not-attempted") {
+      const stopped = outcome.startsWith("stopped-")
+      if (outcome !== "not-attempted" && outcome !== "stopped-unsent") {
         claim.owner.dispatching()
         expect(getChatImageHistoryProjections(threadId, [messageId]).get(messageId)?.deliveryStatus).toBe("pending")
       }
       if (outcome === "confirmed") claim.owner.confirmed()
       if (outcome === "rejected") claim.owner.deliveryRejected()
-      claim.owner.finish(outcome === "confirmed" ? "awaiting" : "error")
+      if (stopped) expect(getChatImageSubmissionStatus(threadId, messageId)).toBe("running")
+      claim.owner.finish(stopped ? "cancelled" : outcome === "confirmed" ? "awaiting" : "error")
       claim.owner.release()
       if (outcome === "confirmed") {
         const release = trackContinuedChatImageSubmission(threadId, messageId)
@@ -746,7 +748,10 @@ describe("chat image input", () => {
       }
       db.getDb().run("UPDATE chat_image_messages SET message_id=? WHERE thread_id=? AND message_id=?", [alias, threadId, messageId])
       const editable = outcome === "not-attempted" || outcome === "rejected"
-      expect(getChatImageSubmissionStatus(threadId, messageId)).toBe(editable ? "rejected" : outcome === "unknown" ? "unknown" : "failed")
+      expect(getChatImageSubmissionStatus(threadId, messageId)).toBe(
+        stopped ? "cancelled" : editable ? "rejected" : outcome === "unknown" ? "unknown" : "failed"
+      )
+      if (stopped) expect(getChatImageSubmissionStatus(threadId, alias)).toBe("cancelled")
       expect(beginChatImageSubmission(request)).toHaveProperty("replay")
       expect(getChatImageHistoryProjections(threadId, [alias]).get(alias)?.deliveryStatus)
         .toBe(outcome)

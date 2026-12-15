@@ -1,4 +1,11 @@
-import { MAX_CHAT_IMAGE_REFERENCES, MAX_ATTACHMENT_TOTAL_BYTES, attachmentFallbackText } from "../../shared/file-attachment"
+import {
+  DEFAULT_ATTACHMENT_TOTAL_CHARS,
+  MAX_ATTACHMENT_TOTAL_CHARS,
+  MAX_CHAT_IMAGE_REFERENCES,
+  attachmentFallbackText,
+  attachmentFileLimitError,
+  attachmentSourceBudgetError
+} from "../../shared/file-attachment"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import { BotWorkInvalidations } from "./work-invalidation"
@@ -9,7 +16,7 @@ import type { AgentRunTerminal } from "../agent/agent-run-service"
 import type { BotConversationToolSource, BotThreadRenameInput, BotThreadSummary } from "../../shared/bots/thread-history"
 import type { BotWorkDeletionIdentity, BotWorkDeletionRecord } from "./work-deletion"
 import type { BotInputHistoryResolver } from "./attachment-storage"
-import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
+import type { AttachmentDeliveryScope, AttachmentEndpoint } from "../../shared/attachment-delivery"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
@@ -428,10 +435,49 @@ function displayWorkAssignment(text: string): string {
   }
 }
 
+function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAttachmentPreflight["excerpts"]) {
+  const sources = [...files.map(file => file.file), ...(excerpts ?? [])]
+  const error = attachmentSourceBudgetError(sources)
+  if (error) throw new BotError("INVALID_INPUT", error)
+  for (const { filename, size } of sources) {
+    const reason = attachmentFileLimitError(filename, size)
+    if (reason) throw new BotError("INVALID_INPUT", reason)
+  }
+}
+
 export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
-  attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) =>
-    import("../../shared/attachment-delivery").AttachmentEndpoint
+  attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) => AttachmentEndpoint
+  attachmentTextBudget?: (endpoint: AttachmentEndpoint, images: number, userTextChars: number) => number
+  private checkAttachmentText(bot: BotDefinition, endpoint: AttachmentEndpoint, images: number,
+    files: BotInputFile[], questionChars: number, excerpts?: BotAttachmentPreflight["excerpts"]) {
+    const chars = files.reduce((sum, file) => sum + (file.attachment?.content.length ?? 0), 0)
+      + (excerpts ?? []).reduce((sum, file) => sum + file.content.length, 0)
+    if (chars > 0) {
+      const budget = this.attachmentTextBudget?.(endpoint, images, questionChars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+      if (chars > Math.min(budget, MAX_ATTACHMENT_TOTAL_CHARS))
+        throw new BotError("CONFLICT", `附件正文超过 ${bot.name} 当前模型可用额度，请调整模型或重新选择附件。`)
+    }
+  }
+
+  // V1 text-only writes can carry retained IDs without a structured submission.
+  // Check them after request deduplication, without changing the stored message.
+  private checkLegacyText(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[], body: string) {
+    if (!this.attachmentEndpoint || !files.some(file => file.attachment?.content)) return
+    const images = files.reduce((sum, file) => sum + botInputImageCount(file), 0)
+    const blocks = buildAttachmentMessageParts(files.flatMap(file => file.attachment ?? [])).attachmentModelBlocks.trim()
+    const message = body.trimEnd()
+    const question = blocks && message.endsWith(blocks) ? message.slice(0, -blocks.length).trimEnd() : message
+    let endpoint: AttachmentEndpoint
+    try {
+      endpoint = this.attachmentEndpoint(bot, work, images > 0)
+    } catch {
+      // Legacy runtime admission still owns unavailable-model and visual errors.
+      endpoint = { modelId: "", capability: "catalog-unavailable" }
+    }
+    this.checkAttachmentText(bot, endpoint, images, files, question.length)
+  }
+
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
     userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false) {
     if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
@@ -440,7 +486,10 @@ export class BotStore {
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
     if (!displayOnly && botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
       throw new BotError("CONFLICT", "草稿图片累计超过 24 MiB，请调整附件后重试")
-    const endpoint = this.attachmentEndpoint(bot, work, files.some(hasBotInputImages))
+    checkDesktopFileLimits(files, excerpts)
+    const images = files.reduce((sum, file) => sum + botInputImageCount(file), 0)
+    const endpoint = this.attachmentEndpoint(bot, work, images > 0)
+    this.checkAttachmentText(bot, endpoint, images, files, userText.length, excerpts)
     return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts)
   }
 
@@ -4649,8 +4698,7 @@ export class BotStore {
         ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId) : []
       if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
         throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
-      if (files.reduce((total, file) => total + file.file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
-        throw new BotError("INVALID_INPUT", "附件原始大小合计超过 32 MiB")
+      if (!input.attachmentSubmission) checkDesktopFileLimits(files)
       if (origin.kind === "user" && files.some(hasBotInputImages) &&
           !selectedMainBotSkill({ workId: input.workId, origin: { ...origin, explicitSkill }, message: input.message }))
         origin = { ...origin, imageAdmission: "pending" }
@@ -4718,6 +4766,7 @@ export class BotStore {
       const bot = this.getBot(input.botId)
       if (bot.archived) throw new BotError("CONFLICT", "请先恢复已归档的 Bot")
       const work = input.workId ? this.getWork(bot.id, input.workId) : null
+      if (!input.attachmentSubmission && files.length) this.checkLegacyText(bot, work, files, input.message)
       if (origin.kind === "work" && work && origin.attachmentDelivery) {
         const source = this.getTask(origin.sourceTaskId)
         if (source.origin.kind !== "user" || !source.origin.attachmentDelivery || !selectedMainBotSkill(source))
@@ -5003,7 +5052,9 @@ export class BotStore {
       return []
     const tasks = this.rows(
       `SELECT id,state,origin_json,
-       CASE WHEN json_extract(origin_json,'$.kind') IN ('user','work')
+       CASE WHEN json_extract(origin_json,'$.attachmentDelivery') IS NOT NULL
+         AND json_extract(origin_json,'$.attachmentDeliveryConfirmed') IS NOT 1 THEN ''
+       WHEN json_extract(origin_json,'$.kind') IN ('user','work')
          AND (mock_source_json IS NULL OR (json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.personal')=1))
          AND json_extract(origin_json,'$.allowedInputFileIds') IS NULL THEN ''
        WHEN json_extract(origin_json,'$.kind')='mock' AND json_extract(mock_source_json,'$.transport')='im'
@@ -5323,12 +5374,18 @@ export class BotStore {
       if (matches.some(row => row.origin_json && JSON.parse(String(row.origin_json)).imageAdmission === "withdrawn"))
         return { requestId, state: "withdrawn" }
       const preparing = matches.find(row => row.origin_json && JSON.parse(String(row.origin_json)).imageAdmission === "pending")
-      if (preparing) return {
-        requestId,
-        state: preparing.state === "queued" ? "queued"
-          : preparing.state === "running" || preparing.state === "waiting_user" ||
-            this.awaitingSkillAttachment(JSON.parse(String(preparing.origin_json))) ? "admitting"
-          : ["started","unknown"].includes(JSON.parse(String(preparing.origin_json)).attachmentTransport) ? "unknown" : "rejected"
+      if (preparing) {
+        const origin = JSON.parse(String(preparing.origin_json)) as Extract<BotTaskOrigin, { kind: "user" }>
+        if (preparing.state === "queued") return { requestId, state: "queued" }
+        if (preparing.state === "running" || preparing.state === "waiting_user" || this.awaitingSkillAttachment(origin))
+          return { requestId, state: "admitting" }
+        // The host owns the stopped request. Retire its outbox entry without
+        // granting model history access or changing the transport receipt.
+        if (preparing.state === "cancelled" && origin.attachmentDelivery &&
+            !origin.attachmentTargetTaskId && origin.attachmentTransport !== "rejected")
+          return { requestId, state: "accepted" }
+        return { requestId, state: origin.attachmentTransport === "started" ||
+          origin.attachmentTransport === "unknown" ? "unknown" : "rejected" }
       }
       return { requestId, state: "accepted" }
     })
@@ -11664,8 +11721,10 @@ export class BotStore {
         }
         if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
           throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
-        if (files.reduce((total, file) => total + file.file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
-          throw new BotError("INVALID_INPUT", "附件原始大小合计超过 32 MiB")
+        if (!submission) {
+          checkDesktopFileLimits(files)
+          for (const id of recipients) this.checkLegacyText(this.getBot(id), null, files, input.text)
+        }
         if (submission?.parts) {
           assertBotParts(submission, files, input.text)
           const raw = submission.parts.map(p => p.type === "text" ? p.text : "").join("")

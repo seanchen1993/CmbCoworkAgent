@@ -46,6 +46,7 @@ export interface WorkspaceMentionInspection {
 }
 
 export interface WorkspaceChatImageRequest {
+  existingBytes?: number
   maxLength?: number
   threadId: string
   workspacePath: string
@@ -110,11 +111,30 @@ export interface DraftChatImageRequest {
 
 /** Client metadata/decoding work guard, independent of model image capabilities. */
 export const MAX_CHAT_IMAGE_REFERENCES = 256
-export const MAX_ATTACHMENT_FILE_BYTES = 5 * 1024 * 1024
-export const MAX_ATTACHMENT_TOTAL_CHARS = 24_000
+// Source bytes, extracted image bytes and the final model request have separate budgets.
+const MIB = 1024 * 1024
+export const MAX_ATTACHMENT_DOCUMENT_BYTES = 50 * MIB
+export const MAX_ATTACHMENT_IMAGE_BYTES = 20 * MIB
+export const MAX_ATTACHMENT_EMBEDDED_BYTES = 24 * MIB
+export const MAX_ATTACHMENT_TOTAL_BYTES = 100 * MIB
+export const MAX_REQUIREMENT_DRAFT_BYTES = 5 * MIB
+export const DEFAULT_ATTACHMENT_TOTAL_CHARS = 24_000
+export const MAX_ATTACHMENT_TOTAL_CHARS = 96_000
+
+export function attachmentFileByteLimit(filename: string) {
+  return isChatImagePath(filename) ? MAX_ATTACHMENT_IMAGE_BYTES : MAX_ATTACHMENT_DOCUMENT_BYTES
+}
+
+export function attachmentFileLimitError(filename: string, size: number): string | undefined {
+  if (!Number.isSafeInteger(size) || size < 0) return "附件大小无效"
+  const limit = attachmentFileByteLimit(filename)
+  if (size > limit)
+    return (isChatImagePath(filename) ? "单张图片" : "单个文档") + "不能超过 " + limit / MIB + " MiB"
+  return undefined
+}
+
 /** Client attachment work guard; model admission uses the actual request budget. */
 export const MAX_ATTACHMENT_PICKER_FILES = 256
-export const MAX_ATTACHMENT_TOTAL_BYTES = 32 * 1024 * 1024
 export const MAX_ATTACHMENT_FILE_NAME_LENGTH = 512
 export const MAX_REQUIREMENT_BACKGROUND_FILE_BYTES = 10 * 1024 * 1024
 export const MAX_REQUIREMENT_BACKGROUND_FILES = 10
@@ -225,11 +245,11 @@ export function attachmentFallbackText(files: readonly FileAttachment[]): string
 export function attachmentSourceBudgetError(files: readonly { size: number }[], existingBytes = 0): string | undefined {
   if (!Number.isSafeInteger(existingBytes) || existingBytes < 0) return "附件大小无效"
   let total = existingBytes
-  if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 32 MiB"
+  if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 100 MiB"
   for (const file of files) {
     if (!Number.isSafeInteger(file.size) || file.size < 0) return "附件大小无效"
     total += file.size
-    if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 32 MiB"
+    if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 100 MiB"
   }
   return undefined
 }

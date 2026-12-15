@@ -673,7 +673,7 @@ export interface BotClient {
   readAttachmentImages?(
     botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string
   ): Promise<import("../file-attachment").DraftAttachmentImage[]>
-  inspectWorkspaceMention?(botId: string, threadId: string, fileId: string, maxChars: number, workId?: string):
+  inspectWorkspaceMention?(botId: string, threadId: string, fileId: string, maxChars: number, workId?: string, existingBytes?: number):
     Promise<import("../file-attachment").WorkspaceMentionInspection>
   /** Retain a selected file from the exact local Bot conversation's workspace. */
   attachWorkspaceFile?(

@@ -57,10 +57,17 @@ describe("new Bot chat attachment handoff", () => {
     vi.stubGlobal("localStorage", { getItem: (k: string) => values.get(k), setItem: (k: string,v: string) => values.set(k,v),
       removeItem: (k: string) => values.delete(k) })
     try {
-      newChatFileLabels("local", [{ kind: "clipboard", name: "p.png", size: 1, token: "private-token" }])
+      newChatFileLabels("local", [
+        { kind: "clipboard", name: "p.png", size: 20 * 1024 * 1024, token: "private-token" },
+        { kind: "reselect", name: "book.docx", size: 50 * 1024 * 1024 },
+        { kind: "reselect", name: "oversized.webp", size: 20 * 1024 * 1024 + 1 }
+      ])
       expect([...values.values()].join("")).not.toContain("private-token")
       const files = newChatFileLabels("local")
-      expect(files).toEqual([{ kind: "reselect", name: "p.png", size: 1 }])
+      expect(files).toEqual([
+        { kind: "reselect", name: "p.png", size: 20 * 1024 * 1024 },
+        { kind: "reselect", name: "book.docx", size: 50 * 1024 * 1024 }
+      ])
       await expect(new BotDraftFileTransfer().retain({ hostId: "local" } as BotClient, "b", undefined, files, [], () => true))
         .rejects.toThrow("重新选择")
       newChatFileLabels("local", [])
@@ -137,9 +144,10 @@ describe("new Bot chat attachment handoff", () => {
     vi.stubGlobal("window", { api: { file: api } })
     try {
       const transfer = new BotDraftFileTransfer(), client = { hostId: "local" } as BotClient
-      const first = transfer.retain(client, "bot", "group", files, [], () => true)
+      const first = transfer.retain(client, "bot", "group", files, [], () => true, 37)
       await vi.waitFor(() => expect(transfer.state(fast)?.phase).toBe("ready"))
       expect(api.reserveJobs).toHaveBeenCalledTimes(1)
+      expect(api.reserveJobs.mock.calls[0][0]).toMatchObject({ userTextChars: 37, groupId: "group" })
       expect(readSlow).not.toHaveBeenCalled()
       transfer.cancel(slow)
       release()
@@ -202,7 +210,7 @@ describe("new Bot chat attachment handoff", () => {
     const result = await transfer.retain(client, "a", undefined, [a, b], [], () => true)
     expect(result.map((file) => file.filename)).toEqual(["a.txt", "b.txt"])
     expect(attachFileBytes).toHaveBeenCalledTimes(3)
-    expect(attachFileBytes.mock.calls[2][2]).toBe(23_998)
+    expect(attachFileBytes.mock.calls[2][2]).toBe(95_998)
     await transfer.retain(client, "b", "group", [a, b], [], () => true)
     expect(attachFileBytes).toHaveBeenCalledTimes(5)
     expect(attachFileBytes.mock.calls[3][0]).toBe("b")
@@ -211,8 +219,9 @@ describe("new Bot chat attachment handoff", () => {
 
   it("rejects oversized and too many attachments before reading bytes or invoking IPC", async () => {
     const file = new File(["42"], "a.txt")
-    const large = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "large")
-    expect(() => validateNewChatFiles([large])).toThrow("5 MiB")
+    const large = { kind: "reselect", name: "large.txt", size: 50 * 1024 * 1024 + 1 } as const
+    expect(() => validateNewChatFiles([large])).toThrow("50 MiB")
+    expect(() => validateNewChatFiles([{ ...large, name: "large.JPG. " }])).toThrow("20 MiB")
     const attachFileBytes = vi.fn()
     const client = { hostId: "local", attachFileBytes } as unknown as BotClient
     await expect(
@@ -243,7 +252,7 @@ describe("new Bot chat attachment handoff", () => {
 
   it("allows a visual selection when existing attachments leave no text budget", async () => {
     const file = new File(["photo"], "photo.png")
-    const existing = [{ ...retained("existing.txt"), content: "x".repeat(24_000) }]
+    const existing = [{ ...retained("existing.txt"), content: "x".repeat(96_000) }]
     const image = { ...retained(file.name), content: "", mimeType: "image/png" }
     const attachFileBytes = vi.fn().mockResolvedValue([image])
     const client = { hostId: "local", attachFileBytes } as unknown as BotClient
@@ -270,10 +279,10 @@ describe("new Bot chat attachment handoff", () => {
         "b",
         "group",
         [file],
-        [{ ...retained("existing"), content: "x".repeat(23_999) }],
+        [{ ...retained("existing"), content: "x".repeat(95_999) }],
         () => true
       )
-    ).rejects.toThrow("24,000")
+    ).rejects.toThrow("96,000")
     transfer.keep([])
     await transfer.retain(client, "b", "group", [file], [], () => true)
     expect(attachFileBytes).toHaveBeenCalledTimes(2)
@@ -283,10 +292,10 @@ describe("new Bot chat attachment handoff", () => {
 
 it("rejects a large complete source selection before reading any File or calling IPC", async () => {
   const arrayBuffer = vi.fn()
-  const files = Array.from({ length: 7 }, (_, i) => ({ name: `photo${i}.png`, size: 5 * 1024 * 1024, arrayBuffer }) as unknown as File)
+  const files = Array.from({ length: 6 }, (_, i) => ({ name: `photo${i}.png`, size: 20 * 1024 * 1024, arrayBuffer }) as unknown as File)
   const attachFileBytes = vi.fn()
   await expect(new BotDraftFileTransfer().retain({ hostId: "local", attachFileBytes } as unknown as BotClient,
-    "owner", undefined, files, [], () => true)).rejects.toThrow("32 MiB")
+    "owner", undefined, files, [], () => true)).rejects.toThrow("100 MiB")
   expect(arrayBuffer).not.toHaveBeenCalled()
   expect(attachFileBytes).not.toHaveBeenCalled()
 })

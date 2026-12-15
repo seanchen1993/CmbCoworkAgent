@@ -287,7 +287,7 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     expect((await sharp(animated).metadata()).pages).toBe(2)
     const fixtures = {
       "corrupt.png": Buffer.from("not an image"),
-      "oversized.png": Buffer.alloc(5 * 1024 * 1024 + 1),
+      "oversized.png": Buffer.alloc(20 * 1024 * 1024 + 1),
       "document.txt": Buffer.from("document"),
       "animated.webp": animated
     }

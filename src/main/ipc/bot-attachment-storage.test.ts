@@ -40,6 +40,7 @@ vi.mock("../storage", () => ({
   getDbPath: () => join(fixtures.root, "threads.sqlite"),
   getOpenworkDir: () => join(fixtures.root, "app"),
   getBuiltinRobotSettings: () => ({ enabled: false }),
+  getStoredBotContextBudget: () => 500_000,
   getMemorySessionOptInMigrationState: () => ({ migrated: true }),
   markMemorySessionOptInMigrated: vi.fn(),
   isMemoryEnabled: () => false

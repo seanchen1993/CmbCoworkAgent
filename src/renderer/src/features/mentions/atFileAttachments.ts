@@ -3,7 +3,7 @@
  * 同时收口这类文件专用的去重、扩展名过滤、数量/字符上限控制和路径转换。
  */
 import type { FileAttachment, FileInfo } from "@/types"
-import { attachmentImages, isChatImagePath, isVisualDocumentPath, MAX_ATTACHMENT_PICKER_FILES,
+import { attachmentFileLimitError, attachmentImages, isChatImagePath, isVisualDocumentPath, MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS, attachmentSourceBudgetError, type WorkspaceMentionInspection } from "../../../../shared/file-attachment"
 import type { WorkspaceFilePreviewReadResult } from "../../../../shared/workspace-file-preview"
 import { normalizeGitWorkspacePathKey, normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
@@ -232,6 +232,7 @@ export async function readBoundedWorkspaceMentionFile(params: {
     const result = await params.readPage(offset)
     if (!result.success) return { success: false }
     size = result.size
+    if (attachmentFileLimitError("", size)) return { success: false, size }
     const remaining = maxChars - content.length
     content += result.content.slice(0, remaining)
     if (result.content.length > remaining || content.length >= maxChars) {
@@ -291,22 +292,24 @@ export function botMentionTextBudgets(paths: readonly string[], initialRemaining
 
 /** Only facts enter the draft notice. Submission rereads every original under its own current grant. */
 export async function inspectDraftWorkspaceMentions(files: readonly FileAttachment[], paths: readonly string[], bot: boolean,
-  inspect: (path: string, maxChars: number) => Promise<WorkspaceMentionInspection>) {
+  inspect: (path: string, maxChars: number, existingBytes: number) => Promise<WorkspaceMentionInspection>) {
   if (paths.length + files.length > MAX_ATTACHMENT_PICKER_FILES) throw new Error("附件超过客户端处理上限")
   const inspections: WorkspaceMentionInspection[] = []
+  let existingBytes = files.reduce((sum, file) => sum + file.size, 0)
   let remaining = MAX_ATTACHMENT_TOTAL_CHARS - files.reduce((sum, file) => sum + file.content.length, 0)
   const budgetFor = bot ? botMentionTextBudgets(paths, remaining) : undefined
   for (const path of paths) {
     const visual = isChatImagePath(path) || isVisualDocumentPath(path)
     if (!bot && remaining <= 0 && !visual) continue
     const budget = budgetFor?.(path, remaining) ?? Math.max(0, remaining)
-    const result = await inspect(path, budget)
+    const result = await inspect(path, budget, existingBytes)
+    const error = attachmentSourceBudgetError([result], existingBytes)
+    if (error) throw new Error(error)
+    existingBytes += result.size
     if (!bot && !visual && result.firstAuthorOffset === null) continue
     if (visual && budget === 0 && !result.imageCount) throw new Error("附件内容已达上限，请调整附件后重试。")
     inspections.push(result)
     remaining -= result.chars
-    const error = attachmentSourceBudgetError([...files, ...inspections])
-    if (error) throw new Error(error)
   }
   return inspections
 }
@@ -541,6 +544,10 @@ export async function resolveAtFileAttachments(
           warningMessage = "@文件部分处理失败，已按普通消息继续发送。"
           continue
         }
+        if (readResult.size !== undefined) {
+          const limit = attachmentFileLimitError(mentionFile.filename, readResult.size)
+          if (limit) throw new RangeError(`@文件“${mentionFile.filename}”${limit}`)
+        }
         if (!readResult.success || typeof readResult.content !== "string") {
           // 失败文件不带入附件，但也不影响其它消息/附件继续发送。
           warningMessage = "@文件部分处理失败，已按普通消息继续发送。"
@@ -575,7 +582,7 @@ export async function resolveAtFileAttachments(
       warningMessage
     }
   } catch (error) {
-    if (readWorkspaceAttachment || hasImageMention) throw error
+    if (error instanceof RangeError || readWorkspaceAttachment || hasImageMention) throw error
     return {
       cleanedMessage: rawMessage,
       textEdits: [],

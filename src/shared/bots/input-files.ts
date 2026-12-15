@@ -1,5 +1,5 @@
 import { BotError } from "./contracts"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../file-attachment"
+import { MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../file-attachment"
 
 export const BOT_INPUT_FILE_ID_PATTERN = /^input-[a-f0-9-]{36}$/
 
@@ -16,7 +16,7 @@ export interface BotInputFile {
 }
 
 export function botImageMime(name: string, size: number): string | undefined {
-  if (size <= 0 || size > MAX_ATTACHMENT_FILE_BYTES) return
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_ATTACHMENT_IMAGE_BYTES) return
   switch (name.slice(name.lastIndexOf(".")).toLowerCase()) {
     case ".png": return "image/png"
     case ".jpg":

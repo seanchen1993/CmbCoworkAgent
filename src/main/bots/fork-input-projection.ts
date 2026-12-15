@@ -116,7 +116,7 @@ export function copyForkInputProjections(input: {
     const text = typeof admitted === "string" ? projectBotReplyInput(admitted, reply) : null
     // Bound this sparse private column even when a Hook returns an unusually large
     // string. Omit such model excerpts instead of falling back to unapproved raw text.
-    // A validated desktop input is already durable and can contain 24,000 multi-byte document characters.
+    // A validated desktop input is already durable and can exceed the UTF-8 limit for Hook outputs.
     const alreadyStored = inherited.has(message.id) && inherited.get(message.id) === text
     const value = typeof text === "string" && (alreadyStored || Buffer.byteLength(text, "utf8") <= 64 * 1024) ? text : ""
     const display = typeof visible === "string" && verifiedBotMessageReply(visible, reply) && reply

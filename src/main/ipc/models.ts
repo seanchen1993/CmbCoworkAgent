@@ -93,7 +93,10 @@ import {
   chatImageExtensions,
   chatUploadExtensions,
   chatUploadLabel,
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileByteLimit,
+  attachmentFileLimitError,
+  MAX_ATTACHMENT_IMAGE_BYTES,
+  MAX_ATTACHMENT_TOTAL_CHARS,
   isVisualDocumentPath,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_ATTACHMENT_PICKER_FILES,
@@ -7374,7 +7377,7 @@ export function registerModelHandlers(
     maxLength === undefined ||
     (Number.isSafeInteger(maxLength) &&
       (maxLength as number) >= 0 &&
-      (maxLength as number) <= 24_000)
+      (maxLength as number) <= MAX_ATTACHMENT_TOTAL_CHARS)
 
   // Parse only a file capability returned by the main-process native picker.
   ipcMain.handle(
@@ -7416,15 +7419,10 @@ export function registerModelHandlers(
         }
         const opened = await openStableFileHandle(resolved.rootPath, resolved.filePath)
         try {
-          if (opened.size > MAX_ATTACHMENT_FILE_BYTES) {
-            return { success: false, error: "文件过大，单文件不超过 5MB" }
-          }
-          const buffer = Buffer.allocUnsafe(MAX_ATTACHMENT_FILE_BYTES + 1)
-          const { bytesRead } = await opened.handle.read(buffer, 0, buffer.byteLength, 0)
-          if (bytesRead > MAX_ATTACHMENT_FILE_BYTES) {
-            return { success: false, error: "文件过大，单文件不超过 5MB" }
-          }
-          const payload = Uint8Array.from(buffer.subarray(0, bytesRead)).buffer
+          const error = attachmentFileLimitError(opened.filePath, opened.size)
+          if (error) return { success: false, error }
+          const buffer = await readStableFileHandleBounded(opened, attachmentFileByteLimit(opened.filePath))
+          const payload = Uint8Array.from(buffer).buffer
           attachAttachmentParserCleanup(event)
           if (chatImageExtensions.includes(path.extname(opened.filePath).toLowerCase())) {
             if (!imageScope) throw new Error("所选图片已变更，请重新选择。")
@@ -7505,7 +7503,7 @@ export function registerModelHandlers(
             return { success: false, error: "不支持的图片类型，仅支持 png、jpg、jpeg、webp" }
           }
           openedFilePath = opened.filePath
-          bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+          bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_IMAGE_BYTES)
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7534,7 +7532,7 @@ export function registerModelHandlers(
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
         ) {
-          return { success: false, error: "文件过大，单文件不超过 5MB" }
+          return { success: false, error: "文件过大，单张图片不能超过 20 MiB" }
         }
         return {
           success: false,
@@ -7561,7 +7559,7 @@ export function registerModelHandlers(
           request.fileName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH ||
           request.fileName.includes("\0") ||
           !(request.bytes instanceof ArrayBuffer) ||
-          request.bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES ||
+          request.bytes.byteLength > attachmentFileByteLimit(request.fileName) ||
           !supportedAttachmentExtension(request.fileName) ||
           !validAttachmentMaxLength(request.maxLength)
         ) {
@@ -7615,7 +7613,8 @@ export function registerModelHandlers(
     for (const filePath of result.filePaths) {
       try {
         const info = await fs.stat(filePath)
-        const error = attachmentSourceBudgetError([{ size: info.size }], selectedBytes)
+        const error = attachmentFileLimitError(filePath, info.size) ??
+          attachmentSourceBudgetError([{ size: info.size }], selectedBytes)
         if (!info.isFile() || error)
           return { canceled: false, files: [], error: error ?? "请选择普通文件" }
         selectedBytes += info.size

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { DocumentImages } from "./document-attachment-images"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_EMBEDDED_BYTES, MAX_ATTACHMENT_IMAGE_BYTES } from "../shared/file-attachment"
 
 describe("document image admission budget", () => {
   it("accepts images within the request budget and labels them in order", () => {
@@ -28,18 +28,23 @@ describe("document image admission budget", () => {
 
   it("accepts an image exactly at the single-file limit", () => {
     const images = new DocumentImages()
-    expect(images.add("image/png", () => Buffer.alloc(MAX_ATTACHMENT_FILE_BYTES))).toBe("【图 1】")
+    expect(images.add("image/png", () => Buffer.alloc(MAX_ATTACHMENT_IMAGE_BYTES))).toBe("【图 1】")
     expect(images.images).toHaveLength(1)
     expect(images.notice).toBeUndefined()
   })
 
-  it("rejects images whose aggregate exceeds the single-file budget", () => {
+  it("enforces independent single-image and cumulative embedded limits", () => {
     const images = new DocumentImages()
-    images.add("image/png", () => Buffer.alloc(MAX_ATTACHMENT_FILE_BYTES))
+    images.add("image/png", () => Buffer.alloc(MAX_ATTACHMENT_IMAGE_BYTES))
     expect(images.images).toHaveLength(1)
     expect(images.notice).toBeUndefined()
-    images.add("image/jpeg", () => Buffer.alloc(MAX_ATTACHMENT_FILE_BYTES))
+    images.add("image/jpeg", () => Buffer.alloc(MAX_ATTACHMENT_IMAGE_BYTES + 1))
     expect(images.images).toHaveLength(1)
-    expect(images.notice).toContain("内嵌图片合计超过上限")
+    expect(images.notice).toContain("单张内嵌图片超过 20 MiB")
+    images.add("image/jpeg", () => Buffer.alloc(MAX_ATTACHMENT_EMBEDDED_BYTES - MAX_ATTACHMENT_IMAGE_BYTES))
+    expect(images.images.map(image => image.sourceIndex)).toEqual([0, 2])
+    images.add("image/png", () => Buffer.alloc(1))
+    expect(images.images).toHaveLength(2)
+    expect(images.notice).toContain("内嵌图片合计超过 24 MiB")
   })
 })

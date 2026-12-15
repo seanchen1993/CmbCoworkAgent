@@ -187,6 +187,7 @@ it.each([true, false])("persists an empty-guide stop only after foreground confi
     const recordCompactTurnOutcome = vi.fn()
     const bindings = {
       threadId, stream, window, recordCompactTurnOutcome, rememberCompactStopBeforeGuideReply,
+      isLoading: true, imageReceiptCandidates: [],
       managedTurn: null, scheduledTaskLoading: false, goalUi: {}, isManagedRunSessionActive: false, compactEnabled: false,
       threadContext: { suppressCoordinatorNotificationAutoRun: vi.fn() }, setQueueAutoDrainSuppressed: vi.fn()
     }
@@ -445,6 +446,36 @@ it.each([
   expect(bindings.revalidateOrdinaryBotReply).not.toHaveBeenCalled()
   expect(bindings.loadResolvedAgentMode).not.toHaveBeenCalled()
   expect(deleted).toHaveBeenCalledWith(queued.id)
+})
+
+it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
+  "keeps queued text when the replacement model is smaller (V2=%s, chars=%s)", async (ordered, chars) => {
+  const file = { filename: "report.txt", content: "x".repeat(chars), attachmentId: "source" }
+  const inputs = {
+    files: [file], userText: "summary", allowTextOnly: false,
+    ...(ordered ? { partsV2: [{ type: "attachment", attachmentId: "source" }] } : {})
+  }
+  const queued = { id: "long", text: "summary", modelId: "removed", attachmentInputs: inputs }
+  const preflight = vi.fn().mockRejectedValue(new Error("当前模型的上下文不足"))
+  const bindings = {
+    threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
+    isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
+    models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
+    getQueuedModelContent: () => file.content, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
+    window: { api: { file: { preflightAttachmentDelivery: preflight } } },
+    threadContext: { getThreadState: () => ({ tokenUsage: { inputTokens: 12345 } }) }
+  }
+  const script = ts.transpileModule(`const submit = ${findCallback("submitQueuedMessage")};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
+  await submit(queued)
+  expect(preflight).toHaveBeenCalledExactlyOnceWith({
+    ...inputs, threadId: "thread", workspacePath: "/work", modelId: "small", usedInputTokens: 12345
+  })
+  expect(bindings.setError).toHaveBeenCalledWith("当前模型的上下文不足")
+  expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+  expect(bindings.stream.submit).not.toHaveBeenCalled()
 })
 
 function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string, unknown> = {}) {
@@ -1362,6 +1393,8 @@ describe("Chat composer rendered decision guards", () => {
       scheduledTaskLoading: false,
       threadId: "thread",
       threadContext: { suppressCoordinatorNotificationAutoRun: vi.fn() },
+      isLoading: true,
+      imageReceiptCandidates: [],
       setQueueAutoDrainSuppressed: vi.fn(),
       compactEnabled,
       stream: { getActiveUserMessageId: () => undefined, stop: vi.fn(async () => {}), stopWithOutcome: vi.fn(() => browser.promise) },

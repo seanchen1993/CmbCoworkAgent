@@ -16,16 +16,17 @@ function FullPreview({ figure, read }: { figure: PreviewFigure; read: PixelReade
   return <img src={url} alt={figure.filename} className="max-h-[78vh] max-w-full justify-self-center object-contain" />
 }
 
-export function AttachmentPreviewButton({ figure, thumbnail, read, inline }: {
-  figure: PreviewFigure; thumbnail: string; read: PixelReader; inline: boolean
+export function AttachmentPreviewButton({ figure, thumbnail, read, inline, tile }: {
+  figure: PreviewFigure; thumbnail: string; read: PixelReader; inline: boolean; tile?: boolean
 }) {
   const [open, setOpen] = useState(false)
   return <Dialog open={open} onOpenChange={setOpen}>
     <DialogTrigger asChild>
       <button type="button" aria-label={`预览图片 ${figure.filename}`} title={figure.filename}
-        className={`overflow-hidden border border-border bg-background focus-visible:ring-2 focus-visible:ring-ring ${inline ? "max-w-full cursor-zoom-in rounded-lg" : "size-9 rounded"}`}>
+        className={`overflow-hidden border border-border bg-background focus-visible:ring-2 focus-visible:ring-ring ${tile ? "size-[120px] rounded-xl" : inline ? "size-20 rounded-[10px]" : "size-10 rounded-md"}`}>
+        {(tile || !figure.parentAttachmentId) && <span className="sr-only" data-chat-search-text>{figure.filename}</span>}
         <img src={thumbnail} alt={inline ? figure.filename : ""} draggable={false}
-          className={inline ? "block h-auto max-h-60 w-56 max-w-full object-contain" : "size-full object-cover"} />
+          className="block size-full cursor-zoom-in object-cover" />
       </button>
     </DialogTrigger>
     <DialogContent aria-describedby={undefined} className="w-[calc(100%-2rem)] max-w-5xl gap-3 rounded-lg p-4">

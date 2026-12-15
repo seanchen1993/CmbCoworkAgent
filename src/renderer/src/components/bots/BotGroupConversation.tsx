@@ -2,13 +2,14 @@ import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
 import { attachmentV2WriteEnabled } from "@/lib/attachment-write-rollout"
 import { FileJobChip } from "@/components/chat/FileJobChip"
-import { draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
 import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
-import { AttachmentImagePreview, type DraftFigureReader } from "@/components/chat/AttachmentImagePreview"
+import { DraftAttachmentCard } from "@/components/chat/AttachmentCard"
+import { type DraftFigureReader } from "@/components/chat/AttachmentImagePreview"
 import { BotGroupMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import {
   displayedGroupMentions,
@@ -83,7 +84,6 @@ import {
   readGroupHistoryRefresh
 } from "@/lib/bot-group-history"
 import {
-  MAX_ATTACHMENT_FILE_BYTES,
   attachmentSourceBudgetError,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
@@ -238,6 +238,7 @@ export function BotGroupConversation({
   [client.hostId, attachmentBotId, group.id])
   const jobs = useComposerFileJobs({
     scope: jobScope,
+    context: () => ({ userTextChars: useBotGroupDrafts.getState().drafts[draftKey]?.text.length ?? 0 }),
     deferRecovery: true,
     holds: ticket => holdsFileJob(useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? [], ticket),
     key: "bot-group:" + draftKey,
@@ -327,12 +328,8 @@ export function BotGroupConversation({
     setAttaching(true)
     setError(null)
     try {
-      if (
-        dropped &&
-        (dropped.length > count || dropped.some((file) => file.size > MAX_ATTACHMENT_FILE_BYTES))
-      )
-        throw new Error(`一次最多再添加 ${count} 个附件，单个拖入文件不能超过 5 MiB。`)
-      const budgetError = dropped && attachmentSourceBudgetError(dropped,
+      if (dropped && dropped.length > count) throw new Error(`一次最多再添加 ${count} 个附件。`)
+      const budgetError = dropped && browserFileBudgetError(dropped,
         currentDraft.attachments.reduce((total, file) => total + file.size, 0))
       if (budgetError) throw new Error(budgetError)
       const added = dropped
@@ -1287,31 +1284,23 @@ function GroupComposer({
       {!retrying && draft.attachments.some(attachmentVisualCount) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       {(draft.attachments.length > 0 || jobs.blocked) && (
-        <ul className="flex flex-wrap gap-2 pb-2">
+        <ul
+          className="flex max-h-64 flex-wrap items-start gap-2 overflow-y-auto p-0.5 pb-2"
+          aria-label="群附件"
+          onClick={event => {
+            if (event.target === event.currentTarget) inputRef.current?.focus()
+          }}
+        >
           {orderedComposerFileRows(draft.attachments, jobs.rows).map(row => {
             if ("job" in row) return <FileJobChip key={row.job.id} job={row.job} controller={jobs} onReselect={onReselect} />
             const file = row.file
-            return (
-            <li
-              key={botAttachmentIdentity(file)}
-              className="inline-flex max-w-full items-center gap-2 rounded-xl bg-muted px-3 py-1.5 text-xs"
-            >
-              <AttachmentImagePreview attachment={file} read={readAttachmentImages} />
-              <span className="truncate">{file.filename}</span>
-              <button
-                type="button"
-                className="bot-icon-button"
-                aria-label={`移除附件 ${file.filename}`}
-                disabled={attaching || draft.sending}
-                onClick={() => {
+            return <DraftAttachmentCard key={botAttachmentIdentity(file)}
+              file={file} read={readAttachmentImages} disabled={attaching || draft.sending}
+              onRemove={() => {
                   if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
                   editDraft({ attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file)) })
-                }}
-              >
-                <X size={13} />
-              </button>
-            </li>
-          )})}
+                }} />
+          })}
         </ul>
       )}
       <div

@@ -6,19 +6,19 @@ import { Transform, Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { openStableFileHandle } from "../services/stable-file-handle"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
+import { attachmentFileLimitError } from "../../shared/file-attachment"
 import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
 
 export const MAX_BOT_IMPORT_FILE_BYTES = 100 * 1024 * 1024
 
 /**
  * Persist renderer-provided drag data without ever accepting a renderer path.
- * The composer has already bounded files to the parser's 5 MiB limit; repeat
- * that bound at the IPC boundary before materialising an ArrayBuffer on disk.
+ * Check again against the final destination name before writing to disk.
  */
 export async function copyBotFileBytes(destination: string, bytes: ArrayBuffer, signal?: AbortSignal): Promise<void> {
-  if (!(bytes instanceof ArrayBuffer) || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
-    throw new Error("拖入文件无效或超过 5 MiB")
+  if (!(bytes instanceof ArrayBuffer)) throw new Error("拖入文件无效")
+  const error = attachmentFileLimitError(basename(destination), bytes.byteLength)
+  if (error) throw new Error(error)
   const temporary = join(dirname(destination), `.${randomUUID()}.part`)
   try {
     await writeFile(temporary, new Uint8Array(bytes), { flag: "wx", mode: 0o600, signal })

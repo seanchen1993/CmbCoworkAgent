@@ -480,8 +480,8 @@ export function BotConversation({
       botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
       userText, allowTextOnly, ...(displayOnly ? { displayOnly } : {}), ...botDraftExcerpts(files)
     }), [client, bot.id, workId])
-  const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number) =>
-    client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars), [client, bot.id, threadId])
+  const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number, existingBytes: number) =>
+    client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars, undefined, existingBytes), [client, bot.id, threadId])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       allowedSkillNames: bot.allowedSkillNames,

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
+import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
   attachmentImages, attachmentSourceBudgetError, chatUploadExtensions, isChatImagePath } from "../../../shared/file-attachment"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
@@ -10,6 +10,17 @@ import { botMentionTextBudgets } from "../features/mentions/atFileAttachments"
 export const THREAD_ATTACHMENT_SURFACES: readonly string[] = [
   "default", "requirement-session", "harness-project", "harness-feature-session"
 ]
+
+/** Check the complete batch before reading a browser File into an ArrayBuffer. */
+export function browserFileBudgetError(files: readonly { name: string; size: number }[], existingBytes = 0) {
+  const totalError = attachmentSourceBudgetError(files, existingBytes)
+  if (totalError) return totalError
+  for (const file of files) {
+    const limit = attachmentFileLimitError(file.name.replace(/[. ]+$/, ""), file.size)
+    if (limit) return `文件“${file.name}”${limit}`
+  }
+  return undefined
+}
 
 function supportsThreadUpload(file: File) {
   const dot = file.name.lastIndexOf(".")
@@ -54,6 +65,8 @@ export function holdsFileJob(files: readonly FileAttachment[], ticket: FileJobTi
 interface JobOptions {
   scope: FileJobScope | null
   key: string
+  /** Keep changing observations out of the stable draft key and handoff receipt. */
+  context?(): Pick<FileJobScope, "modelId" | "usedInputTokens" | "userTextChars">
   budget(): Budget
   holds?(ticket: FileJobTicket): boolean
   deferRecovery?: boolean
@@ -284,11 +297,13 @@ export class ComposerFileJobs {
       forgetPaste(inputs)
       throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`)
     }
-    const bytes = inputs.flatMap((input): { size: number }[] => input.kind === "file" ? [input.file] : input.kind === "clipboard" ? [input] : [])
-    const error = attachmentSourceBudgetError(bytes, budget.bytes)
-    if (error || bytes.some(file => file.size > MAX_ATTACHMENT_FILE_BYTES)) {
+    const bytes = inputs.flatMap((input): { name: string; size: number }[] =>
+      input.kind === "file" ? [input.file] :
+        input.kind === "clipboard" ? [{ name: input.filename, size: input.size }] : [])
+    const error = browserFileBudgetError(bytes, budget.bytes)
+    if (error) {
       forgetPaste(inputs)
-      throw new Error(error ?? "单文件不超过 5MB")
+      throw new Error(error)
     }
     // Earlier ready entries are already in the draft in selection order.
     const retained = pending.length ? this.rows : []
@@ -364,7 +379,7 @@ export class ComposerFileJobs {
       }) : []
       let remaining = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - budget().chars)
       const nextBudget = paths.length ? botMentionTextBudgets(paths, remaining) : undefined
-      const tickets = await window.api.file.reserveJobs(scope, current.map(row => ({
+      const tickets = await window.api.file.reserveJobs({ ...scope, ...this.options().context?.() }, current.map(row => ({
         attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
       })), budget())
       let priorText = Promise.resolve()

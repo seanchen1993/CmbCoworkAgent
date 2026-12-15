@@ -3,12 +3,11 @@ import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { botDraftContentSchema } from "./bot-draft-storage"
 import { loadBotEditorLayout, restoreTransferredBotLayout, type BotEditorLayout } from "./bot-editor-layout"
-import { draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
+import { browserFileBudgetError, draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
   isChatImagePath,
   isVisualDocumentPath,
-  MAX_ATTACHMENT_FILE_BYTES,
-  attachmentSourceBudgetError,
+  attachmentFileLimitError,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES,
   type FileAttachment
@@ -80,7 +79,7 @@ export function newChatFileLabels(hostId: string, files?: readonly NewChatFile[]
     if (!Array.isArray(saved) || saved.length > MAX_ATTACHMENT_PICKER_FILES) return []
     return saved.flatMap(item => {
       if (typeof item?.name !== "string" || item.name.length > 512 || !Number.isSafeInteger(item.size) ||
-          item.size < 0 || item.size > MAX_ATTACHMENT_FILE_BYTES) return []
+          attachmentFileLimitError(item.name.replace(/[. ]+$/, ""), item.size)) return []
       const file = { kind: "reselect" as const, name: item.name, size: item.size }
       if (typeof item.id === "string") labelIds.set(file, item.id)
       return [file]
@@ -209,10 +208,8 @@ export function isNewChatVisualFile(file: NewChatFile): boolean {
 export function validateNewChatFiles(files: readonly NewChatFile[], existingCount = 0, existingBytes = 0): void {
   if (files.length + existingCount > MAX_ATTACHMENT_PICKER_FILES)
     throw new Error(`一次最多添加 ${MAX_ATTACHMENT_PICKER_FILES} 个附件。`)
-  const budgetError = attachmentSourceBudgetError(files, existingBytes)
+  const budgetError = browserFileBudgetError(files, existingBytes)
   if (budgetError) throw new Error(budgetError)
-  if (files.some((file) => file.size > MAX_ATTACHMENT_FILE_BYTES))
-    throw new Error("单个附件不能超过 5 MiB。")
 }
 
 type NewChatTarget = { text: string; attachments: FileAttachment[] }
@@ -265,7 +262,7 @@ export class BotDraftFileTransfer {
   }
   private retained = new Map<NewChatFile, FileAttachment>()
   private states = new Map<NewChatFile, TransferState>()
-  private retryContext?: { client: BotClient; botId: string; groupId?: string; existing: readonly FileAttachment[]; isCurrent: () => boolean }
+  private retryContext?: { userTextChars: number; client: BotClient; botId: string; groupId?: string; existing: readonly FileAttachment[]; isCurrent: () => boolean }
   private revision = 0
   private listeners = new Set<() => void>()
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
@@ -351,7 +348,7 @@ export class BotDraftFileTransfer {
       return
     }
     const others = [...this.retained.entries()].filter(([other]) => other !== file).map(([, value]) => value)
-    await this.prepare(scope.client, scope.botId, scope.groupId, [file], [...scope.existing, ...others], scope.isCurrent)
+    await this.prepare(scope.client, scope.botId, scope.groupId, [file], [...scope.existing, ...others], scope.isCurrent, scope.userTextChars)
   }
 
   clear(): void {
@@ -399,7 +396,8 @@ export class BotDraftFileTransfer {
     groupId: string | undefined,
     files: readonly NewChatFile[],
     existing: readonly FileAttachment[],
-    isCurrent: () => boolean
+    isCurrent: () => boolean,
+    userTextChars = 0
   ): Promise<FileAttachment[]> {
     if (this.blocked(files)) throw new Error("请等待附件就绪，或逐项重试、重新选择或移除。")
     validateNewChatFiles(files, existing.length, existing.reduce((total, file) => total + file.size, 0))
@@ -410,14 +408,14 @@ export class BotDraftFileTransfer {
     }
     // Removed files must not keep their blobs alive for the rest of the workspace session.
     this.keep(files)
-    this.retryContext = { client, botId, groupId, existing, isCurrent }
-    return this.prepare(client, botId, groupId, files, existing, isCurrent)
+    this.retryContext = { client, botId, groupId, existing, isCurrent, userTextChars }
+    return this.prepare(client, botId, groupId, files, existing, isCurrent, userTextChars)
   }
 
   private async prepare(client: BotClient, botId: string, groupId: string | undefined, files: readonly NewChatFile[],
-    existing: readonly FileAttachment[], isCurrent: () => boolean): Promise<FileAttachment[]> {
+    existing: readonly FileAttachment[], isCurrent: () => boolean, userTextChars: number): Promise<FileAttachment[]> {
     if (client.hostId === "local" && typeof window !== "undefined" && typeof window.api?.file?.reserveJobs === "function") {
-      return this.retainLocal(botId, groupId, files, existing, isCurrent)
+      return this.retainLocal(botId, groupId, files, existing, isCurrent, userTextChars)
     }
     let remaining = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - existing.reduce((sum, file) => sum + file.content.length, 0))
     const result: FileAttachment[] = []
@@ -450,7 +448,7 @@ export class BotDraftFileTransfer {
         } finally { this.notify() }
       }
       if (attachment.content.length > remaining)
-        throw new Error("附件正文超过 24,000 字符，请减少附件后重试。")
+        throw new Error("附件正文超过 96,000 字符，请减少附件后重试。")
       remaining -= attachment.content.length
       result.push(attachment)
     }
@@ -458,7 +456,7 @@ export class BotDraftFileTransfer {
   }
 
   private async retainLocal(botId: string, groupId: string | undefined, files: readonly NewChatFile[],
-    existing: readonly FileAttachment[], isCurrent: () => boolean): Promise<FileAttachment[]> {
+    existing: readonly FileAttachment[], isCurrent: () => boolean, userTextChars: number): Promise<FileAttachment[]> {
     const api = window.api.file
     const needed = files.filter(file => !this.retained.has(file))
     const states = needed.map(file => this.begin(file))
@@ -487,7 +485,7 @@ export class BotDraftFileTransfer {
     if (needed.length) {
       let tickets
       try {
-        const scope = { kind: "bot" as const, botId, groupId }
+        const scope = { kind: "bot" as const, botId, groupId, userTextChars }
         if (!isCurrent()) throw new Error("草稿已变更，请重新选择附件")
         tickets = await api.reserveJobs(scope, needed.map((file,i) => ({
           attachmentId: states[i].id, attempt: states[i].attempt,

@@ -179,6 +179,7 @@ describe("Bot and Harness chat surface boundaries", () => {
           botPreflightFiles: (files: unknown[]) => files, anchorOrder: "[]",
           threadId: "thread", workspacePath: "/work", currentModel: "vision",
           ordinarySubmissionFile: (file: unknown) => file, deliveryScope: (result: unknown) => result,
+          threadContext: { getThreadState: () => ({ tokenUsage: { inputTokens: 1234 } }) },
           window: { api: { file: { preflightAttachmentDelivery } } }
         })
       const files = [{ filename: "image.png", mimeType: "image/png" }]
@@ -188,7 +189,8 @@ describe("Bot and Harness chat surface boundaries", () => {
       if (botPreflight) expect(botPreflight).toHaveBeenCalledOnce()
       if (surface === "btw" || botPreflight) expect(preflightAttachmentDelivery).not.toHaveBeenCalled()
       else expect(preflightAttachmentDelivery).toHaveBeenCalledExactlyOnceWith({
-        threadId: "thread", workspacePath: "/work", modelId: "vision", files, userText: "what", allowTextOnly: false
+        threadId: "thread", workspacePath: "/work", modelId: "vision", files, userText: "what", allowTextOnly: false,
+        usedInputTokens: 1234
       })
     }
   )

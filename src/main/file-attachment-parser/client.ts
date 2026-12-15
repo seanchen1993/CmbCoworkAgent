@@ -1,6 +1,6 @@
 import type { Worker } from "node:worker_threads"
 import { extname } from "node:path"
-import { attachmentExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES,
+import { attachmentExtensions, attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_BYTES } from "../../shared/file-attachment"
 import type { ParsedDocument } from "../file-parser"
 import type { DocumentPreviewPage } from "../document-attachment-images"
@@ -83,8 +83,9 @@ export class FileAttachmentParserClient {
   ): Promise<ParsedDocument> {
     if (this.closing) throw cancelledError("File attachment parser is closing")
     if (signal?.aborted) throw cancelledError()
-    if (!(source.bytes instanceof ArrayBuffer) || source.bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
-      throw new Error("文件过大，单文件不超过 5MB")
+    if (!(source.bytes instanceof ArrayBuffer)) throw new Error("无效的附件内容")
+    const limitError = attachmentFileLimitError(source.fileName, source.bytes.byteLength)
+    if (limitError) throw new Error(limitError)
     this.cancelLatest(latestKey)
     const size = source.bytes.byteLength
     if (this.count + (this.smallTextLane?.count ?? 0) >= MAX_ATTACHMENT_PICKER_FILES ||
@@ -159,7 +160,7 @@ export class FileAttachmentParserClient {
     const result = Promise.withResolvers<ParsedDocument>()
     const timeout = () => {
       terminate = true
-      const error = new Error(`File attachment parsing exceeded ${this.requestTimeoutMs}ms`)
+      const error = new Error(`文件解析超时，已超过 ${this.requestTimeoutMs}ms`)
       error.name = FILE_ATTACHMENT_PARSE_TIMEOUT
       result.reject(error)
     }
@@ -193,6 +194,10 @@ export class FileAttachmentParserClient {
         maxLength: job.maxLength, includeImageBytes: job.includeImageBytes,
         cancellationBuffer: cancellation.buffer }, [job.source.bytes])
       return await result.promise
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ERR_WORKER_OUT_OF_MEMORY")
+        throw new Error("附件解析超过内存上限，请拆分文档后重试", { cause: error })
+      throw error
     } finally {
       clearTimeout(timer)
       job.interrupt = undefined

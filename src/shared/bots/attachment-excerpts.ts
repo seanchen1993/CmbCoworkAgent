@@ -1,4 +1,4 @@
-import { attachmentMimeTypes, isChatImagePath, MAX_ATTACHMENT_PICKER_FILES, isVisualDocumentPath, type FileAttachment } from "../file-attachment"
+import { attachmentMimeTypes, isChatImagePath, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, isVisualDocumentPath, type FileAttachment } from "../file-attachment"
 import { BotError } from "./contracts"
 
 /** Inline draft text only. No path, ID, image, tool grant or original-file capability. */
@@ -37,7 +37,7 @@ export function parseBotExcerpts(value: unknown): { excerpts?: BotAttachmentExce
       typeof item.truncated !== "boolean" || (item.literalXml !== undefined && item.literalXml !== true)) throw invalid()
     previous = item.position
     chars += item.content.length
-    if (chars > 24_000) throw invalid()
+    if (chars > MAX_ATTACHMENT_TOTAL_CHARS) throw invalid()
     return { position: item.position, filename: item.filename, mimeType: item.mimeType, size: item.size,
       content: item.content, truncated: item.truncated, ...(item.literalXml ? { literalXml: true as const } : {}) }
   })

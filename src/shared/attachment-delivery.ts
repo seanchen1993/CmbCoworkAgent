@@ -2,7 +2,9 @@ import { buildAttachmentMessageParts } from "./attachment-message-parts"
 import { isVisualDocumentPath, type WorkspaceMentionInspection, type FileAttachment } from "./file-attachment"
 import type { ImageCapability } from "./model-catalog"
 
-export type AttachmentReceiptStatus = "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
+export type AttachmentReceiptStatus =
+  | "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
+  | "stopped-unconfirmed" | "stopped-unsent"
 export type AttachmentEndpoint = { modelId: string; capability: ImageCapability }
 export type AttachmentDeliveryScope = AttachmentEndpoint & {
   version: 1

@@ -11,7 +11,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, extname, join } from "node:path"
 import type { DraftAttachmentImage, FileAttachment } from "../../shared/file-attachment"
-import { isVisualDocumentPath, MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
+import { isVisualDocumentPath, attachmentFileByteLimit } from "../../shared/file-attachment"
 import { decodeChatImage, decodePreviewImage } from "../chat-image-decoder"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
@@ -32,7 +32,7 @@ export async function managedRoot(create: boolean): Promise<string> {
 export async function readBotImageSelection(directory: string, path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const opened = await openStableFileHandle(directory, path)
   try {
-    return Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES, signal)).buffer
+    return Uint8Array.from(await readStableFileHandleBounded(opened, attachmentFileByteLimit(path), signal)).buffer
   } finally {
     await opened.handle.close()
   }
@@ -266,7 +266,7 @@ export class BotImageImportBatch {
   async add(index: number, name: string, bytes: ArrayBuffer, signal?: AbortSignal) {
     const filename = basename(name).replace(/[. ]+$/, "")
     const mimeType = botImageMime(filename, bytes.byteLength)
-    if (!mimeType) throw new Error("请选择非空且不超过 5 MiB 的 PNG、JPEG 或 WebP 图片")
+    if (!mimeType) throw new Error("请选择非空且不超过 20 MiB 的 PNG、JPEG 或 WebP 图片")
     const { normalizedBytes } = await decodeChatImage(filename, bytes.slice(0), undefined, signal)
     signal?.throwIfAborted()
     await this.addManaged(index, { filename, filePath: "", mimeType, size: bytes.byteLength,
@@ -283,7 +283,7 @@ export class BotImageImportBatch {
   }
 
   async addManaged(index: number, attachment: FileAttachment, bytes: ArrayBuffer) {
-    if (bytes.byteLength !== attachment.size || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
+    if (bytes.byteLength !== attachment.size || bytes.byteLength > attachmentFileByteLimit(attachment.filename))
       throw new BotError("INVALID_INPUT", "原件大小已变化，请重选附件")
     const dir = await this.createSelectionDirectory()
     const digest = createHash("sha256").update(Buffer.from(bytes)).digest("hex")

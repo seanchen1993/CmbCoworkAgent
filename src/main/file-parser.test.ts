@@ -1,4 +1,4 @@
-import { MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
 import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
@@ -8,7 +8,6 @@ import { encode } from "iconv-lite"
 import AdmZip from "adm-zip"
 import {
   MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES,
-  MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_TEXT_LENGTH,
   getSupportedExtensions,
   isSupportedFile,
@@ -20,6 +19,14 @@ function bytes(value: string): ArrayBuffer {
 }
 
 describe("bounded attachment byte parser", () => {
+  it("never emits part of a generated figure label or removes lookalike author text", async () => {
+    const doc = bytes('<p>Hello<img src="data:image/png;base64,AAAA"></p>')
+    const cut = await parseFileBytes("test.html", doc, 8, true)
+    expect(cut).toMatchObject({ content: "Hello", figureAnchors: [], truncated: true, embeddedImageCount: 1 })
+    expect((await parseFileBytes("test.html", doc, 10, true)).content).toBe("Hello【图 1】")
+    expect((await parseFileBytes("test.html", bytes("<p>Hello【图 1】</p>"), 8)).content).toBe("Hello【图 ")
+  })
+
   it("parses user-dropped text bytes without accepting a host file path", async () => {
     const result = await parseFileBytes("../../notes.md", bytes("# safe drop\ncontent"), 1_000)
     expect(result).toMatchObject({
@@ -33,8 +40,8 @@ describe("bounded attachment byte parser", () => {
 
   it("hard-bounds input bytes before format parsing", async () => {
     await expect(
-      parseFileBytes("oversized.txt", new ArrayBuffer(MAX_ATTACHMENT_FILE_BYTES + 1))
-    ).rejects.toThrow(/单文件不超过 5MB/)
+      parseFileBytes("oversized.txt", new ArrayBuffer(MAX_ATTACHMENT_DOCUMENT_BYTES + 1))
+    ).rejects.toThrow(/单个文档不能超过 50 MiB/)
   })
 
   it("hard-bounds output text and validates the requested character budget", async () => {
@@ -47,6 +54,16 @@ describe("bounded attachment byte parser", () => {
     await expect(parseFileBytes("bad.txt", bytes("x"), 0)).rejects.toThrow(
       /字符预算无效/
     )
+  })
+
+  it("decodes only the required prefix without breaking a multibyte sequence or surrogate pair", async () => {
+    const text = "a".repeat(32767) + "中😀" + "z".repeat(100000)
+    const short = await parseFileBytes("short.txt", bytes(text), 32769)
+    expect(short.content).toBe("a".repeat(32767) + "中")
+    expect(short.truncated).toBe(true)
+    const long = await parseFileBytes("long.txt", bytes(text), 200_000)
+    expect(long.content).toBe(text.slice(0, MAX_ATTACHMENT_TEXT_LENGTH))
+    expect((await parseFileBytes("exact.txt", bytes("😀"), 2)).truncated).toBe(false)
   })
 
   it("rejects unsupported extensions without interpreting bytes", async () => {
@@ -84,6 +101,15 @@ describe("bounded attachment byte parser", () => {
     )
     expect(botFilesSource).not.toMatch(/from\s+["']\.\.\/file-parser["']/)
     expect(documentImagesSource).not.toMatch(/from\s+["']xlsx["']/)
+  })
+
+  it("rejects misleading ZIP expansion lengths before the Office library loads data", async () => {
+    const archive = new AdmZip()
+    archive.addFile("xl/workbook.xml", Buffer.alloc(1024 * 1024, 65))
+    const payload = archive.toBuffer()
+    const centralHeader = payload.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]))
+    payload.writeUInt32LE(1, centralHeader + 24)
+    await expect(parseFileBytes("under.xlsx", Uint8Array.from(payload).buffer)).rejects.toThrow("实际解压")
   })
 
   it("rejects an Office archive whose declared expansion exceeds the hard budget", async () => {
@@ -173,6 +199,63 @@ describe("document visuals", () => {
     const short = await parseFileBytes("literal.html", bytes(source), 5, true)
     expect(short.figureAnchors).toEqual([])
     expect(short.visualNotice).toContain("截断")
+  })
+
+  it("preserves parsing across HTML tokenizer batches and discovers figures beyond the excerpt", async () => {
+    const data = "data:image/png;base64," + image.toString("base64")
+    const body = '<title>甲&amp;乙</title><script>excluded</script><template>hidden</template>' +
+      '<p>报告😀\r\nvalue &lt;x&gt; &amp; text</p><img alt="&quot;caption&quot;" src="' + data + '">' +
+      '<table><tr><td>第一列</td><td>second</td></tr></table><img src=' + data + '>'
+    const plain = await parseFileBytes("demo.html", bytes(body), 96_000, true)
+    const batched = await parseFileBytes("demo.html", bytes(" ".repeat(300_000) + body), 96_000, true)
+    expect(batched).toEqual({ ...plain, size: batched.size })
+    const long = await parseFileBytes("demo.html", bytes("<p>" + "line &amp; word\r\n".repeat(32_000) +
+      "</p><img src='" + data + "'>"), 96_000, true)
+    expect(long.content.startsWith("line & word\nline & word")).toBe(true)
+    expect(long.truncated).toBe(true)
+    expect(long.documentImages).toHaveLength(1)
+    expect(long.visualNotice).toContain("已截断")
+  })
+
+  it("checks ZIP-formatted .xls without publishing unsupported .xls image references", async () => {
+    const parsed = await parseFileBytes("compat.xls", buffer(visualXlsx(image)), 24_000, true)
+    expect(parsed.content).toContain("Code,147")
+    expect(parsed.documentImages).toBeUndefined()
+  })
+
+  it("limits sparse spreadsheet traversal to the visible excerpt without losing drawings", async () => {
+    const archive = new AdmZip(visualXlsx(image))
+    const path = "xl/worksheets/sheet1.xml"
+    archive.updateFile(path, Buffer.from(archive.readAsText(path)
+      .replace(/<dimension ref="[^"]+"/, '<dimension ref="A1:XFD1048576"')))
+    const parsed = await parseFileBytes("sparse.xlsx", buffer(archive.toBuffer()), 24_000, true)
+    expect(parsed.content).toContain("Code,147")
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.documentImages).toHaveLength(1)
+  })
+
+  it("does not promote omitted values or a later sheet across a clipped blank prefix", async () => {
+    const XLSX = await import("xlsx")
+    const book = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["tail"]]), "First")
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["next"]]), "Second")
+    const archive = new AdmZip(XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
+    const path = "xl/worksheets/sheet1.xml"
+    const xml = archive.readAsText(path)
+      .replace(/<dimension ref="[^"]+"/, '<dimension ref="A1:A1048576"')
+      .replace('<row r="1"', '<row r="1048576"')
+      .replace('<c r="A1"', '<c r="A1048576"')
+    archive.updateFile(path, Buffer.from(xml))
+    const sparse = await parseFileBytes("sparse.xlsx", buffer(archive.toBuffer()), 96_000)
+    expect(sparse.truncated).toBe(true)
+    expect(sparse.content).toContain("## Sheet: First")
+    expect(sparse.content).not.toMatch(/tail|Second|next/)
+    expect(sparse.textSource?.firstAuthorOffset).toBeNull()
+
+    archive.updateFile(path, Buffer.from(xml.replace(/<sheetData>[\s\S]*?<\/sheetData>/, "<sheetData/>")))
+    const empty = await parseFileBytes("empty.xlsx", buffer(archive.toBuffer()), 96_000)
+    expect(empty.content).toBe("## Sheet: Second\nnext")
+    expect(empty.textSource?.firstAuthorOffset).toBe(empty.content.indexOf("next"))
   })
 
   it("locates spreadsheet pictures between their source row and the next row", async () => {
@@ -302,6 +385,28 @@ describe("document visuals", () => {
       expect(loads).toHaveBeenCalledOnce()
     } finally { spy.mockRestore() }
   })
+
+  it("replays only pre-D1 figures when the original 5 MiB cumulative limit skipped a middle entry", async () => {
+    const first = Buffer.alloc(4 * 1024 * 1024, 1)
+    const middle = Buffer.alloc(2 * 1024 * 1024, 2)
+    const doc = buffer(visualDocx([first, middle, image]))
+    const latest = await parseFileBytes("demo.docx", doc, 200, true)
+    expect(latest.documentImages).toHaveLength(3)
+    const old = await parseFileBytes("demo.docx", doc, 200, true, false, undefined, { legacyEmbeddedBytes: true })
+    expect(old.documentImages?.map(item => item.sourceIndex)).toEqual([0, 2])
+    expect(old.visualNotice).toContain("内嵌图片合计超过上限")
+    for (const sources of [undefined, [0, 2]]) {
+      const options = legacyDocumentOptions({ ...old, embeddedImageSources: sources })
+      const full = await parseFileBytes("demo.docx", doc, 200, true, false, undefined, options)
+      expect(full.content).toBe(old.content)
+      expect(full.documentImages).toHaveLength(2)
+      const page = await parseFileBytes("demo.docx", doc, 1, { count: 2, indices: [1], sources },
+        false, undefined, options)
+      expect(Buffer.from(page.documentImages![0].bytes)).toEqual(image)
+    }
+    await expect(parseFileBytes("demo.docx", doc, 1, { count: 2, indices: [1] }))
+      .rejects.toThrow("清单与原件不一致")
+  }, 30_000)
 
   it("accepts image-only documents, labels omissions, and reports corrupted relationships", async () => {
     const parsed = await parseFileBytes("pictures.docx",

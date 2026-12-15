@@ -3,7 +3,7 @@ import { managedRoot, BotImageImportBatch, measureBotDraftImages, previewBotFigu
 import type { BotPreviewScope, PreviewQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
-import { registerBotFileJobAdapter } from "../file-jobs"
+import { fitDocumentExcerpt, registerBotFileJobAdapter } from "../file-jobs"
 
 import { botImageMime, botInputImageCount, storedBotFigureSizes } from "../../shared/bots/input-files"
 
@@ -11,7 +11,11 @@ import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "el
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import {
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileByteLimit,
+  attachmentFileLimitError,
+  DEFAULT_ATTACHMENT_TOTAL_CHARS,
+  MAX_ATTACHMENT_DOCUMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_CHARS,
   attachmentSourceBudgetError,
   isSupportedAttachmentExtension,
   isVisualDocumentPath,
@@ -33,7 +37,7 @@ import { prepareBotThread } from "../bots/runtime-adapter"
 import { resolveBotWorkspaceFile } from "../bots/workspace-file"
 import {
   botImportDestination, botImportFilename, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
-  MAX_BOT_IMPORT_FILE_BYTES, publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
+  publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
   withBotDeliverySnapshotBatch
 } from "../bots/file-copy"
 import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
@@ -99,9 +103,9 @@ function finalSnapshotReference(attachment: FileAttachment, filePath: string, ma
     ? { textSource: { firstAuthorOffset: offset + actual.length - reference.length } } : {}) }
 }
 
-// Existing composer formats reject an oversized picker copy before publication.
-function hasLegacyParserCopyLimit(filename: string): boolean {
-  return /\.(?:txt|md|csv|docx|xlsx?)$/i.test(filename)
+function checkChatSource(filename: string, size: number) {
+  const error = attachmentFileLimitError(filename, size)
+  if (error) throw new BotError("INVALID_INPUT", error)
 }
 
 type AttachmentText = Pick<FileAttachment, "content" | "mimeType" | "truncated" |
@@ -146,7 +150,8 @@ async function retainedAttachment(input: {
     truncated: false
   }
   const budget = Math.max(0, input.maxChars - prefix.length)
-  const canParse = input.size <= MAX_ATTACHMENT_FILE_BYTES && isSupportedAttachmentExtension(extname(input.filename))
+  checkChatSource(input.filename, input.size)
+  const canParse = isSupportedAttachmentExtension(extname(input.filename))
   const discoverVisual = Boolean(input.assertVisualInput && canParse && isVisualDocumentPath(input.filename))
   if (!imageMime && (discoverVisual || (budget > 0 && ("readText" in input || canParse)))) {
     let parsed: AttachmentText
@@ -216,14 +221,8 @@ async function stageSelectedAttachment(input: {
   const target = await botImportDestination(batch.staging, name)
   input.assertCurrent()
   const filename = "path" in source ? basename(name) : basename(target.path)
-  const referencePath = input.snapshotReference
-    ? join(batch.storage, ".bot-deliveries", "0".repeat(64), basename(target.path)) : target.id
   if ("path" in source) {
-    const parsesContent = input.visualOnly || (hasLegacyParserCopyLimit(name) &&
-      input.maxChars > (input.group ? 0 : retainedAttachmentReference(referencePath, batch.managed).length + 2))
-    if (parsesContent)
-      await copyBotFile(dirname(source.path), source.path, target.path, undefined, MAX_ATTACHMENT_FILE_BYTES)
-    else await copyBotFile(dirname(source.path), source.path, target.path)
+    await copyBotFile(dirname(source.path), source.path, target.path, undefined, attachmentFileByteLimit(filename))
   } else await copyBotFileBytes(target.path, source.bytes)
 
   const signal = new AbortController().signal
@@ -239,7 +238,7 @@ async function stageSelectedAttachment(input: {
       target: { id: path, path }, filename, size: opened.size, maxChars: input.maxChars,
       owner: input.owner, managed: batch.managed, visualOnly: input.visualOnly, privateGroupInput: input.group,
       assertVisualInput: input.assertVisualInput,
-      readBytes: async () => Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)).buffer
+      readBytes: async () => Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
     })
   } finally {
     await opened.handle.close().catch(() => undefined)
@@ -416,7 +415,7 @@ export function registerBotFileHandlers(
     groupId: unknown,
     maxFiles: unknown,
     asAttachments: boolean,
-    maxChars: unknown = 24_000,
+    maxChars: unknown = DEFAULT_ATTACHMENT_TOTAL_CHARS,
     workId?: unknown
   ): Promise<string[] | FileAttachment[]> => {
     const limit = maxFiles === undefined ? 20 : maxFiles
@@ -427,7 +426,7 @@ export function registerBotFileHandlers(
       typeof maxChars !== "number" ||
       !Number.isSafeInteger(maxChars) ||
       maxChars < 0 ||
-      maxChars > 24_000
+      maxChars > MAX_ATTACHMENT_TOTAL_CHARS
     )
       throw new BotError("INVALID_INPUT", "附件字符预算无效")
     const { host, bot, workspace, group, work, validate } = context(hostId, botId, groupId, workId)
@@ -460,11 +459,17 @@ export function registerBotFileHandlers(
       return imported
     }
     const sizes: { size: number }[] = []
-    for (const source of selected.filePaths) {
-      const opened = await openStableFileHandle(dirname(source), source)
-      try { sizes.push({ size: opened.size }) } finally { await opened.handle.close() }
+    // Legacy picker paths can change before their private copies are made.
+    // Recheck the running batch against the actual staged sizes before publishing.
+    const checkSize = (index: number, size: number) => {
+      checkChatSource(basename(selected.filePaths[index]), size)
+      sizes[index] = { size }
       const budgetError = attachmentSourceBudgetError(sizes)
       if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
+    }
+    for (const [index, source] of selected.filePaths.entries()) {
+      const opened = await openStableFileHandle(dirname(source), source)
+      try { checkSize(index, opened.size) } finally { await opened.handle.close() }
     }
     let remainingChars = maxChars
     const retain = !work?.source
@@ -477,7 +482,9 @@ export function registerBotFileHandlers(
         for (const [index, source] of selected.filePaths.entries()) {
           if (!work?.source && botImageMime(source, 1)) {
             imageWindow(event)
-            await images.add(index, basename(source), await readBotImageSelection(dirname(source), source))
+            const bytes = await readBotImageSelection(dirname(source), source)
+            checkSize(index, bytes.byteLength)
+            await images.add(index, basename(source), bytes)
             continue
           }
           assertCurrent()
@@ -487,6 +494,7 @@ export function registerBotFileHandlers(
             assertCurrent, assertVisualInput: work?.source ? undefined : () => imageWindow(event),
             source: { path: source }
           })
+          checkSize(index, item.attachment.size)
           staged.push(item)
           remainingChars -= item.attachment.content.length
         }
@@ -499,19 +507,19 @@ export function registerBotFileHandlers(
     } finally { await images.close() }
   }
   ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId) =>
-    importFiles(event, hostId, botId, groupId, maxFiles, false, 24_000, workId)
+    importFiles(event, hostId, botId, groupId, maxFiles, false, DEFAULT_ATTACHMENT_TOTAL_CHARS, workId)
   )
   ipcMain.handle("bots:files:attach", (event, hostId, botId, maxFiles, maxChars, groupId, workId) =>
     importFiles(event, hostId, botId, groupId, maxFiles, true, maxChars, workId)
   )
   ipcMain.handle("bots:files:attach-workspace", async (event, hostId: unknown, botId: unknown,
-    threadId: unknown, value: unknown, maxChars: unknown, workId: unknown, inspectOnly?: boolean) => {
+    threadId: unknown, value: unknown, maxChars: unknown, workId: unknown, inspectOnly?: boolean, existingBytes?: number) => {
     desktopWindow(event)
     const id = fileId(value)
     if (botImageMime(id, 1)) imageWindow(event)
     if (id.startsWith("/") || id.includes("\\") || /^[a-z]:/i.test(id) ||
         id.split("/").some(part => !part || part === "." || part === "..") ||
-        typeof maxChars !== "number" || !Number.isSafeInteger(maxChars) || maxChars < 0 || maxChars > 24_000)
+        typeof maxChars !== "number" || !Number.isSafeInteger(maxChars) || maxChars < 0 || maxChars > MAX_ATTACHMENT_TOTAL_CHARS)
       throw new BotError("INVALID_INPUT", "工作区文件引用或附件字符预算无效")
     const host = hostFor(hostId)
     const owner = host.getBot(botIdentifier(botId))
@@ -535,10 +543,13 @@ export function registerBotFileHandlers(
       try {
         const size = opened.size
         const filename = basename(id)
+        checkChatSource(filename, size)
+        const budgetError = attachmentSourceBudgetError([opened], existingBytes)
+        if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
         const mime = botImageMime(id, size)
         const endpoint = host.workspaceMentionEndpoint(bot.id, work?.id)
         if (!mime && botImageMime(id, 1))
-          throw new BotError("INVALID_INPUT", "请选择非空且不超过 5 MiB 的图片")
+          throw new BotError("INVALID_INPUT", "请选择非空且不超过 20 MiB 的图片")
         if (mime) {
           validateInspection()
           return { filename, mimeType: mime, size, chars: 0, firstAuthorOffset: null, imageCount: 1, endpoint }
@@ -548,9 +559,9 @@ export function registerBotFileHandlers(
           "0".repeat(64), filename) : join(workspace, id)
         const prefix = retainedAttachmentReference(path, managed)
         const budget = Math.max(0, maxChars - prefix.length - 2)
-        const visual = isVisualDocumentPath(id) && size <= MAX_ATTACHMENT_FILE_BYTES
+        const visual = isVisualDocumentPath(id)
         const parsed: AttachmentText | undefined = visual ? await getFileAttachmentParserClient("preview").parse({
-          kind: "bytes", fileName: filename, bytes: Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)).buffer
+          kind: "bytes", fileName: filename, bytes: Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
         }, Math.max(1, budget), "bot-mention-preview:" + randomUUID(), false)
           : budget ? await readRetainedWorkspaceText(threadId, workspace, source, budget, AbortSignal.timeout(30_000))
           : undefined
@@ -586,17 +597,17 @@ export function registerBotFileHandlers(
         }
         const root = batch.staging
         const snapshot = await snapshotBotDeliveryFile(root, source, signal, workspace,
-          maxChars === 0 ? MAX_ATTACHMENT_FILE_BYTES : MAX_BOT_IMPORT_FILE_BYTES)
+          MAX_ATTACHMENT_DOCUMENT_BYTES)
         const path = work ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : join(workspace, id)
         const attachment = await retainedAttachment({
           target: { id: path, path }, filename: basename(id), size: snapshot.size, maxChars,
           owner: event.sender.id, managed: batch.managed,
           assertVisualInput: () => imageWindow(event), visualOnly: maxChars === 0,
-          ...(isVisualDocumentPath(id) && snapshot.size <= MAX_ATTACHMENT_FILE_BYTES ? {
+          ...(isVisualDocumentPath(id) ? {
             readBytes: async () => {
               const opened = await openStableFileHandle(root, snapshot.attachmentPath)
               try {
-                return Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)).buffer
+                return Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
               } finally {
                 await opened.handle.close()
               }
@@ -643,7 +654,7 @@ export function registerBotFileHandlers(
         typeof maxChars !== "number" ||
         !Number.isSafeInteger(maxChars) ||
         maxChars < 0 ||
-        maxChars > 24_000
+        maxChars > MAX_ATTACHMENT_TOTAL_CHARS
       )
         throw new BotError("INVALID_INPUT", "附件字符预算无效")
       const files = values.map((value) => {
@@ -654,10 +665,10 @@ export function registerBotFileHandlers(
           !fileName ||
           fileName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH ||
           /[\0/\\]/.test(fileName) ||
-          !(bytes instanceof ArrayBuffer) ||
-          bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES
+          !(bytes instanceof ArrayBuffer)
         )
-          throw new BotError("INVALID_INPUT", "拖入文件无效或超过 5 MiB")
+          throw new BotError("INVALID_INPUT", "拖入文件无效")
+        checkChatSource(fileName.replace(/[. ]+$/, ""), bytes.byteLength)
         return { fileName, bytes }
       })
       const budgetError = attachmentSourceBudgetError(files.map(file => ({ size: file.bytes.byteLength })))
@@ -736,6 +747,7 @@ export function registerBotFileHandlers(
     return {
       receiptOwner: { threadId, workspacePath: workspace, incarnation: lease.incarnation },
       assertCurrent: assertOwner,
+      textBudget: images => host.attachmentTextBudget(bot.id, group, work?.id, images, scope.userTextChars),
       measureDraftImages: (ids, signal) => measureBotDraftImages(ids, lookupDraftInput,
         (file, sizes) => host.rememberPreviewSizes(file, sizes), signal),
       draftImages: ids => {
@@ -756,11 +768,12 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
         return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
       },
-      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken }) {
+      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
         check()
         const filename = item.source.kind === "bytes" ? botImportFilename(sourceName) : sourceName
         const name = botImportFilename(filename)
+        checkChatSource(filename, bytes.byteLength)
         assertCanAttachWithoutText(maxLength, [filename], true)
         const directImage = !!botImageMime(filename, 1)
         const privateInput = directImage || !!group
@@ -778,7 +791,7 @@ export function registerBotFileHandlers(
           check()
           imageWindow(event)
           const mimeType = botImageMime(filename, bytes.byteLength)
-          if (!mimeType) throw new Error("请选择非空且不超过 5 MiB 的 PNG、JPEG 或 WebP 图片")
+          if (!mimeType) throw new Error("请选择非空且不超过 20 MiB 的 PNG、JPEG 或 WebP 图片")
           const { normalizedBytes } = await decodeChatImage(filename, bytes, undefined, signal)
           attachment = { filename, filePath: "", mimeType, size: prepared.size, content: "", truncated: false,
             textSource: { firstAuthorOffset: null }, previewImageBytes: [normalizedBytes] }
@@ -791,6 +804,11 @@ export function registerBotFileHandlers(
               ? { readText: (budget: number) => readRetainedWorkspaceText(threadId, prepared.staging, prepared.path, budget, signal) }
               : { readBytes: async () => bytes })
           })
+          if (textLimitWithImages && attachment.embeddedImageCount) {
+            const limit = await textLimitWithImages(attachment.embeddedImageCount)
+            const prefix = reference ? retainedAttachmentReference(reference, managed).length : 0
+            attachment = fitDocumentExcerpt(attachment, limit < prefix ? 0 : limit)
+          }
         }
         return locked(async () => {
           await prepared.publish(check)

@@ -4,7 +4,8 @@ import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
-import { getGlobalRoutingMode } from "../storage"
+import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
+import { modelAttachmentTextBudget } from "../models/attachment-text-budget"
 import { botPublicationLease } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
 import { createHash } from "node:crypto"
@@ -42,7 +43,7 @@ import { botHistoryInputProjection } from "./history-input-projection"
 import { localWorkConversationRef } from "./conversation-link-validation"
 import type { ThreadIncarnationRow } from "../services/thread-incarnation"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
-import { MAX_ATTACHMENT_TOTAL_BYTES, type FileAttachment } from "../../shared/file-attachment"
+import { DEFAULT_ATTACHMENT_TOTAL_CHARS, attachmentFileByteLimit, type FileAttachment } from "../../shared/file-attachment"
 import type {
   BotWorkHistoryInput,
   BotWorkHistoryPort,
@@ -288,6 +289,8 @@ export class LocalBotHost {
         getGlobalRoutingMode() === "pinned"
       return resolveAttachmentEndpoint(requested, pinned, hasImages)
     }
+    store.attachmentTextBudget = (endpoint, images, userTextChars) =>
+      modelAttachmentTextBudget(endpoint, images, userTextChars, undefined, getStoredBotContextBudget())
     store.recover()
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
     const unsubscribeAvailable = runtime.onAvailable(() => { this.admissionExcluded = undefined; this.wake() })
@@ -874,7 +877,7 @@ export class LocalBotHost {
     const { path, directory, digest } = inputFileSnapshot(file)
     const opened = await openStableFileHandle(directory, path)
     try {
-      const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_TOTAL_BYTES)
+      const bytes = await readStableFileHandleBounded(opened, attachmentFileByteLimit(file.file.filename))
       if (bytes.length !== file.file.size || createHash("sha256").update(bytes).digest("hex") !== digest)
         throw new BotError("CONFLICT", "群附件原件已变化，请重新选择")
       lookup()
@@ -2101,6 +2104,29 @@ export class LocalBotHost {
     if (fresh) this.changed()
     return fresh
   }
+  /** Before recipients are frozen a group upload may be sent to any active member. */
+  attachmentTextBudget(botId: string, groupId: string | undefined, workId: string | undefined,
+    images: number, userTextChars = 0): number {
+    const work = workId ? this.getWork(botId, workId) : null
+    const members = groupId ? this.getGroup(groupId).memberIds : undefined
+    const bots = members
+      ? this.store.listBots().filter(bot => members.includes(bot.id) && !bot.archived && !bot.deleting)
+      : [this.getBot(botId)]
+    if (!bots.length) throw new BotError("CONFLICT", "群内没有可接收任务的 Bot")
+    const budgets = bots.map(bot => {
+      try {
+        const endpoint = this.store.attachmentEndpoint!(bot, work, images > 0)
+        return this.store.attachmentTextBudget!(endpoint, images, userTextChars)
+      } catch {
+        // Import remains usable while the model catalog is unavailable. Send checks the actual audience.
+        return DEFAULT_ATTACHMENT_TOTAL_CHARS
+      }
+    }).filter(budget => budget > 0)
+    // A full candidate cannot block an upload intended for another member.
+    // The exact audience (including zero budgets) is enforced at send time.
+    return budgets.length ? Math.min(...budgets) : 0
+  }
+
   workspaceMentionEndpoint(botId: string, workId?: string) {
     this.requireRunning()
     // The mention preview uses this endpoint only if the whole draft contains images.

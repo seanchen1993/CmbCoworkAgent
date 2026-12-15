@@ -1,8 +1,14 @@
 import type { FileAttachment } from "./file-attachment"
 
-export type FileJobScope =
+export type FileJobScope = (
   | { kind: "thread"; threadId: string; workspacePath: string | null }
   | { kind: "bot"; botId: string; groupId?: string; workId?: string; threadId?: string }
+) & {
+  /** Optional observations for excerpt sizing only. Never grant access or identify a draft. */
+  modelId?: string
+  usedInputTokens?: number
+  userTextChars?: number
+}
 
 export type FileJobSource =
   | { kind: "bytes"; filename: string; size: number }

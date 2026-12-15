@@ -1,5 +1,6 @@
 import * as path from "path"
 import { createHash, randomUUID } from "node:crypto"
+import { inflateRawSync } from "node:zlib"
 import * as chardet from "jschardet"
 import * as iconv from "iconv-lite"
 import AdmZip from "adm-zip"
@@ -10,19 +11,19 @@ import {
   attachmentFormatLabel,
   attachmentMimeTypes,
   isSupportedAttachmentExtension,
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileLimitError,
+  DEFAULT_ATTACHMENT_TOTAL_CHARS,
+  MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_FILE_NAME_LENGTH
 } from "../shared/file-attachment"
-
-export { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
 
 /** Parsed result returned to the renderer. */
 import type { FileAttachment } from "../shared/file-attachment"
 export type ParsedAttachment = FileAttachment
 export type ParsedDocument = FileAttachment & { documentImages?: DocumentImage[] }
 
-/** Max text length (characters) to inject into context. ~24k chars ≈ ~6-7k tokens */
-export const MAX_ATTACHMENT_TEXT_LENGTH = 24_000
+/** Local hard ceiling. Each submission may ask for a smaller context-aware excerpt. */
+export const MAX_ATTACHMENT_TEXT_LENGTH = MAX_ATTACHMENT_TOTAL_CHARS
 export const MAX_ATTACHMENT_ARCHIVE_ENTRIES = 4_096
 export const MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES = 32 * 1024 * 1024
 export const MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
@@ -52,7 +53,10 @@ function truncateContent(
     return { content, truncated: false }
   }
 
-  const prefix = content.slice(0, maxLen)
+  // Keep a Unicode scalar intact when the excerpt ends between its UTF-16 units.
+  const splitPair = /[\uD800-\uDBFF]/.test(content[maxLen - 1]) &&
+    /[\uDC00-\uDFFF]/.test(content[maxLen])
+  const prefix = content.slice(0, splitPair ? maxLen - 1 : maxLen)
   const boundary = prefix.lastIndexOf("\n")
   return {
     content: boundary > 0 && (isLineBased || boundary > maxLen * 0.8)
@@ -102,24 +106,27 @@ async function parseAttachmentBuffer(
   ) {
     throw new Error("附件字符预算无效")
   }
-  if (buffer.byteLength > MAX_ATTACHMENT_FILE_BYTES) {
-    throw new Error(
-      `文件过大（${(buffer.byteLength / 1024 / 1024).toFixed(1)}MB），单文件不超过 5MB`
-    )
-  }
+  const limitError = attachmentFileLimitError(filename, buffer.byteLength)
+  if (limitError) throw new Error(limitError)
+  const limit = Math.min(maxLength ?? DEFAULT_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TEXT_LENGTH)
   const ext = path.extname(filename).toLowerCase()
   if (!SUPPORTED_EXTENSIONS.has(ext)) {
     throw new Error(`不支持的文件类型: ${ext}，仅支持 ${attachmentFormatLabel}`)
   }
-  const archive = ext === ".docx" || ext === ".xlsx" ? assertBoundedOfficeArchive(buffer) : undefined
+  const officeZip = ext === ".docx" || ext === ".xlsx" ||
+    (ext === ".xls" && buffer.length >= 4 && buffer.readUInt32LE(0) === 0x04034b50)
+  const archive = officeZip ? assertBoundedOfficeArchive(buffer) : undefined
   const page = typeof includeImageBytes === "object" ? includeImageBytes : undefined
   const legacyKey = page && !page.sources
-    ? [ext, page.count, legacy?.legacyImageLimit, createHash("sha256").update(buffer).digest("hex")].join(":")
+    ? [ext, page.count, legacy?.legacyImageLimit, legacy?.legacyEmbeddedBytes, createHash("sha256").update(buffer).digest("hex")].join(":")
     : undefined
   const sources = page?.sources ?? (legacyKey ? legacyPreviewIndices.get(legacyKey) : undefined)
+  // Office libraries use their own ZIP readers. Validate actual output before they expand
+  // XML. For previews, only the selected media may be inflated.
+  if (archive) verifyOfficeEntries(archive, Boolean(page), checkCancelled)
   const figurePrefix = `cmb-figure-${randomUUID()}-`
   const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined,
-    checkCancelled, index => `${figurePrefix}${index};`, legacy?.legacyImageLimit)
+    checkCancelled, index => `${figurePrefix}${index};`, legacy?.legacyImageLimit, legacy?.legacyEmbeddedBytes)
 
   let content: string
   const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
@@ -155,12 +162,12 @@ async function parseAttachmentBuffer(
     case ".xlsx":
     case ".xls":
       {
-        const labels = archive && spreadsheetImageLabels(archive, images)
+        const labels = ext === ".xlsx" && archive ? spreadsheetImageLabels(archive, images) : undefined
         content = page ? "" : await parseExcel(buffer, textSource, labels, checkCancelled, legacy?.legacySheetLayout)
       }
       break
     default:
-      content = decodeTextFileAutoEncoding(buffer)
+      content = decodeTextFileAutoEncoding(buffer, limit, checkCancelled)
       textSource.firstAuthorOffset = content.search(/\S/u)
   }
 
@@ -180,10 +187,6 @@ async function parseAttachmentBuffer(
       embeddedImageCount: page.count, documentImages: images.images }
   }
 
-  const limit =
-    maxLength !== undefined
-      ? Math.min(maxLength, MAX_ATTACHMENT_TEXT_LENGTH)
-      : MAX_ATTACHMENT_TEXT_LENGTH
   // Only parser events carry the nonce. Identical-looking authored text stays literal.
   const anchors: NonNullable<FileAttachment["figureAnchors"]> = []
   let removed = 0
@@ -197,7 +200,9 @@ async function parseAttachmentBuffer(
     anchors.push({ index, start, end: start + label.length })
     return label
   })
-  const { content: finalContent, truncated } = truncateContent(content, isLineBased, limit)
+  // A generated label is indivisible. Never remove an author's identical literal.
+  const partial = anchors.find(anchor => anchor.start < limit && limit < anchor.end)
+  const { content: finalContent, truncated } = truncateContent(content, isLineBased, partial?.start ?? limit)
   const retainedAnchors = anchors.filter(anchor => anchor.end <= finalContent.length)
   const hasUnmappedImages = truncated &&
     retainedAnchors.length < images.count
@@ -232,7 +237,8 @@ export function assertBoundedOfficeArchive(buffer: Buffer): AdmZip {
   let entries: ReturnType<AdmZip["getEntries"]>
   try {
     archive = new AdmZip(buffer)
-    entries = archive.getEntries()
+    // Avoid allocating thousands of entry objects for oversized central directories.
+    entries = archive.getEntryCount() <= MAX_ATTACHMENT_ARCHIVE_ENTRIES ? archive.getEntries() : []
   } catch {
     throw new Error("Office 附件不是有效的 ZIP 文档")
   }
@@ -256,6 +262,24 @@ export function assertBoundedOfficeArchive(buffer: Buffer): AdmZip {
   return archive
 }
 
+function verifyOfficeEntries(archive: AdmZip, page: boolean, checkCancelled?: () => void) {
+  for (const entry of archive.getEntries()) {
+    checkCancelled?.()
+    const { size, method } = entry.header
+    // AdmZip caps inflation at the declared size, except when the header says zero.
+    if (page && size > 0 && /^(?:xl|word)\/media\//i.test(entry.entryName)) continue
+    const compressed = entry.getCompressedData()
+    if (method === 0 && compressed.length === size) continue
+    if (method !== 8) throw new Error("Office 附件压缩方式或条目长度无效")
+    try {
+      const bytes = inflateRawSync(compressed, { maxOutputLength: Math.max(1, size) })
+      if (bytes.length !== size) throw new Error("解压长度不匹配")
+    } catch (cause) {
+      throw new Error("Office 附件实际解压长度与声明不一致或数据已损坏", { cause })
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Encoding detection (reuses jschardet + iconv-lite from local-sandbox)
 // ---------------------------------------------------------------------------
@@ -273,9 +297,18 @@ function detectEncoding(buffer: Buffer): string {
   return "utf-8"
 }
 
-function decodeTextFileAutoEncoding(buffer: Buffer): string {
-  const encoding = detectEncoding(buffer)
-  return iconv.decode(buffer, encoding)
+function decodeTextFileAutoEncoding(buffer: Buffer, limit: number, checkCancelled?: () => void) {
+  // One additional character distinguishes an exact fit from a truncated excerpt.
+  // Stateful encodings and partial multibyte sequences are handled by the decoder.
+  const decoder = iconv.getDecoder(detectEncoding(buffer))
+  const chunkBytes = 32 * 1024
+  let prefix = ""
+  for (let start = 0; start < buffer.length; start += chunkBytes) {
+    checkCancelled?.()
+    prefix += decoder.write(buffer.subarray(start, start + chunkBytes))
+    if (prefix.length > limit) return prefix
+  }
+  return prefix + (decoder.end() ?? "")
 }
 
 // ---------------------------------------------------------------------------
@@ -334,11 +367,34 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
   for (const sheetName of workbook.SheetNames) {
     checkCancelled?.()
     const sheet = workbook.Sheets[sheetName]
+    const range = sheet["!ref"] ? XLSX.utils.decode_range(sheet["!ref"]) : undefined
+    let clipped = false
+    if (range) {
+      // SheetJS traverses even empty cells. Each exported row contributes at least
+      // (columns - 1) separators and a line break, so a larger rectangle cannot
+      // affect the excerpt. Keep the first row past the ceiling to signal truncation.
+      const columns = range.e.c - range.s.c + 1
+      if (!Number.isSafeInteger(columns) || columns < 1 || columns > 16_384 ||
+          range.s.r < 0 || range.e.r > 1_048_575 || range.e.r < range.s.r)
+        throw new Error("工作表行列范围无效")
+      const end = range.s.r + Math.ceil((MAX_ATTACHMENT_TEXT_LENGTH + 1) / columns)
+      if (range.e.r > end) {
+        clipped = true
+        range.e.r = end
+        sheet["!ref"] = XLSX.utils.encode_range(range)
+      }
+    }
     const csv = XLSX.utils.sheet_to_csv(sheet)
     const labels = imageLabels?.get(sheetName) ?? []
-    if (csv.trim() || labels.length) {
+    // A single-column sheet may start with more blank rows than fit in the excerpt.
+    // Preserve its position if a real cell follows, without counting that cell as sent.
+    if (csv.trim() || labels.length || (clipped && Object.keys(sheet).some(address => {
+      if (address.startsWith("!")) return false
+      const cell = sheet[address]
+      return cell.v != null ? Boolean(XLSX.utils.format_cell(cell).trim()) : Boolean(cell.f)
+    }))) {
       const heading = "## Sheet: " + sheetName
-      const startRow = sheet["!ref"] ? XLSX.utils.decode_range(sheet["!ref"]).s.r : 0
+      const startRow = range?.s.r ?? 0
       const byRow = new Map<number, string[]>()
       const appendix: string[] = []
       for (const label of labels) {
@@ -381,6 +437,7 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
       if (textSource.firstAuthorOffset === null && first >= 0) textSource.firstAuthorOffset =
         parts.reduce((length, part) => length + part.length + 2, 0) + heading.length + 1 + first
       parts.push([heading, body, ...appendix].filter(Boolean).join("\n"))
+      if (clipped) break
     }
   }
 

@@ -21,8 +21,10 @@ export async function readRetainedWorkspaceText(
       const { result } = await client.readText(source, root, offset, key)
       signal.throwIfAborted()
       const remaining = budget - content.length
-      content += result.content.slice(0, remaining)
-      if (!result.hasMore || content.length >= budget)
+      const splitPair = remaining > 0 && /[\uD800-\uDBFF]/.test(result.content[remaining - 1]) &&
+        /[\uDC00-\uDFFF]/.test(result.content[remaining])
+      content += result.content.slice(0, splitPair ? remaining - 1 : remaining)
+      if (splitPair || !result.hasMore || content.length >= budget)
         return { content, textSource: plainTextSource(content), mimeType: "text/plain", truncated: result.hasMore || result.content.length > remaining }
       if (result.nextOffset === null || result.nextOffset <= offset) throw new Error("无法读取原文件的保存版本。")
       offset = result.nextOffset

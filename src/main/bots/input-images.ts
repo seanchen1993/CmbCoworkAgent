@@ -9,7 +9,7 @@ import type { BotTask } from "../../shared/bots/contracts"
 import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
 export { botImageMime, hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
 import {
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileByteLimit,
   attachmentSourceBudgetError,
   MAX_CHAT_IMAGE_REFERENCES,
   type SubmittedChatImage
@@ -136,7 +136,7 @@ export async function prepareBotInputImages(
     const { path, directory, digest } = inputFileSnapshot(file)
     const opened = await openStableFileHandle(directory, path)
     try {
-      const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+      const bytes = await readStableFileHandleBounded(opened, attachmentFileByteLimit(file.file.filename), signal)
       if (bytes.byteLength !== file.file.size || createHash("sha256").update(bytes).digest("hex") !== digest)
         throw new Error("图片原件已变化，请重新选择")
       signal.throwIfAborted()

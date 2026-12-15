@@ -1,3 +1,4 @@
+import type { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import type { BrowserWindow } from "electron"
 import type { AgentRunDelivery } from "./agent-run-service"
 import { broadcastToRenderers, mirrorStandardTurnStreamToRenderer } from "./renderer-stream-mirror"
@@ -159,12 +160,14 @@ function explainUnsupportedWindowMembers<T extends object>(shim: T): T {
  */
 export function announceManagedTurnUserMessage(
   threadId: string,
-  message: { id: string; content: string },
+  message: { id: string; content: ReturnType<typeof checkpointDisplayContent> },
   mirror: typeof mirrorStandardTurnStreamToRenderer = mirrorStandardTurnStreamToRenderer
 ): void {
-  if (!message.content.trim()) return
+  const text = typeof message.content === "string" ? message.content : message.content[0]?.text
+  if (!text?.trim()) return
   mirror(threadId, {
     type: "turn-messages",
+    userPreview: true,
     messages: [{ id: message.id, role: "user", content: message.content }]
   })
 }

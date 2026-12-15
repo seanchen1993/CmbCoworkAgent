@@ -1,10 +1,12 @@
 import { useEffect, useLayoutEffect, useState } from "react"
-import { describeRecipientDelivery, inspectAttachmentDelivery, type DeliveryCheck } from "@/lib/attachment-preflight"
+import { attachmentModelName, describeRecipientDelivery, inspectAttachmentDelivery, type DeliveryCheck } from "@/lib/attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 
 /** Submission and dequeue query the Host again before freezing. */
-export function AttachmentDeliveryNotice({ check, name, onPresented }: {
+export function AttachmentDeliveryNotice({ check, name, onPresented, models, selectedModel }: {
   onPresented: (recipients: BotAttachmentRecipient[] | undefined) => void
+  models?: readonly { id: string; name: string }[]
+  selectedModel?: string
   check: DeliveryCheck
   name?: (id: string) => string
 }) {
@@ -28,13 +30,18 @@ export function AttachmentDeliveryNotice({ check, name, onPresented }: {
   return <div role="status" className="text-xs text-muted-foreground">
     {state?.check !== check ? "正在核对附件发送范围…" : state.error ||
       <>{state.recipients?.map(recipient => {
-        const [summary, ...files] = describeRecipientDelivery(recipient, name)
+        const model = attachmentModelName(recipient.scope.modelId, models)
+        const [summary, ...files] = describeRecipientDelivery(recipient, name ?? (() => model))
+        const switched = !name && selectedModel && selectedModel !== recipient.scope.modelId
         const needsAttention = recipient.scope.omittedImages > 0 ||
           recipient.fileSummaries?.some(file => file.excerptOnly || file.mode === "omitted")
         if (needsAttention || !files.length)
           return <div key={recipient.botId} className="whitespace-pre-line">{[summary, ...files].join("\n")}</div>
-        return <details key={recipient.botId}>
-          <summary className="cursor-pointer">{summary} · 查看投递详情</summary>
+        return <details key={recipient.botId} className="max-w-full text-xs">
+          <summary className="w-fit max-w-full cursor-pointer break-words hover:text-foreground">
+            {switched ? `本次消息将使用 ${model} 处理` : name ? summary : "附件详情"}
+          </summary>
+          {!name && <div>{summary}</div>}
           <div className="whitespace-pre-line">{files.join("\n")}</div>
         </details>
       })}

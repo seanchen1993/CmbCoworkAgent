@@ -753,6 +753,8 @@ export interface ThreadState {
    * undo the suppression the moment the user glances at an open file and back.
    */
   queueAutoDrainSuppressed: boolean
+  /** Renderer only. A submitted attachment can outlive its stopped foreground stream. */
+  stoppingImage?: { id: string }
   /** Recent per-user-turn outcomes observed by this renderer, kept across tab switches. */
   compactTurnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   goalUi: GoalUiState
@@ -1032,6 +1034,7 @@ export interface ThreadActions {
   reorderQueuedMessages: (orderedIds: string[]) => void
   promoteQueuedMessage: (messageId: string) => void
   setQueueAutoDrainSuppressed: (suppressed: boolean) => void
+  markImageStopping: (id: string) => () => void
   recordCompactTurnOutcome: (userMessageId: string, outcome: CompactTurnOutcome | undefined) => void
   setGoalUi: (goalUi: GoalUiState) => void
   refreshGoalUi: (options?: { includeEvents?: boolean }) => Promise<void>
@@ -6133,6 +6136,20 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             return { queuedMessages: next }
           })
         },
+        markImageStopping: (id) => {
+          const request = { id }
+          updateThreadState(threadId, () => ({ stoppingImage: request }))
+          const restore = () => updateThreadState(threadId, state =>
+            state.stoppingImage === request ? { stoppingImage: undefined } : {}
+          )
+          // Restore recovery controls if cancellation stalls. Never release
+          // the queue lock or decide the delivery outcome on a UI timeout.
+          const timer = window.setTimeout(restore, 5000)
+          return () => {
+            window.clearTimeout(timer)
+            restore()
+          }
+        },
         setQueueAutoDrainSuppressed: (suppressed: boolean) => {
           updateThreadState(threadId, () => ({ queueAutoDrainSuppressed: suppressed }))
         },
@@ -7550,11 +7567,14 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         return
       }
 
-      // Mark as loading on first data event
-      updateThreadState(threadId, (prev) => {
-        if (prev.scheduledTaskLoading) return {}
-        return { scheduledTaskLoading: true }
-      })
+      // A managed user preview can be cancelled before the first stream
+      // frame. Only the stream itself can pair a loading state with done.
+      if (event.type !== "turn-messages" || event.userPreview !== true) {
+        updateThreadState(threadId, (prev) => {
+          if (prev.scheduledTaskLoading) return {}
+          return { scheduledTaskLoading: true }
+        })
+      }
 
       switch (event.type) {
         // Reuse handleCustomEvent for workspace / subagents / token_usage / interrupt

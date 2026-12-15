@@ -1,21 +1,30 @@
 import { describe, expect, it } from "vitest"
 import {
-  attachmentSourceBudgetError, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENT_FILE_BYTES,
-  submittedAttachmentImages, type FileAttachment
+  attachmentSourceBudgetError, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENT_DOCUMENT_BYTES,
+  attachmentFileLimitError, submittedAttachmentImages, type FileAttachment
 } from "./file-attachment"
 
 describe("attachment source allocation budget", () => {
   it("admits four small images and checks the complete source batch before reading it", () => {
     expect(attachmentSourceBudgetError(Array.from({ length: 4 }, () => ({ size: 1024 })))).toBeUndefined()
     expect(attachmentSourceBudgetError([{ size: MAX_ATTACHMENT_TOTAL_BYTES }])).toBeUndefined()
-    expect(attachmentSourceBudgetError([{ size: MAX_ATTACHMENT_TOTAL_BYTES }], 1)).toContain("32 MiB")
-    expect(attachmentSourceBudgetError(Array.from({ length: 7 }, () => ({ size: MAX_ATTACHMENT_FILE_BYTES })))).toContain("32 MiB")
+    expect(attachmentSourceBudgetError([{ size: MAX_ATTACHMENT_TOTAL_BYTES }], 1)).toContain("100 MiB")
+    expect(attachmentSourceBudgetError(Array.from({ length: 3 }, () => ({ size: MAX_ATTACHMENT_DOCUMENT_BYTES })))).toContain("100 MiB")
   })
+
+  it.each([["报告.docx", 50], ["raw.TXT", 50], ["scan.JPEG", 20], ["x.png", 20]] as const)(
+    "enforces the exact source limit for %s", (name, mib) => {
+      const limit = mib * 1024 * 1024
+      expect(attachmentFileLimitError(name, limit)).toBeUndefined()
+      expect(attachmentFileLimitError(name, limit + 1)).toContain(mib + " MiB")
+      expect(attachmentFileLimitError(name, NaN)).toContain("无效")
+    }
+  )
 
   it("rejects invalid restored sizes and an already exhausted budget", () => {
     for (const size of [-1, NaN, Infinity, 1.5])
       expect(attachmentSourceBudgetError([{ size }])).toContain("无效")
-    expect(attachmentSourceBudgetError([], MAX_ATTACHMENT_TOTAL_BYTES + 1)).toContain("32 MiB")
+    expect(attachmentSourceBudgetError([], MAX_ATTACHMENT_TOTAL_BYTES + 1)).toContain("100 MiB")
   })
 })
 

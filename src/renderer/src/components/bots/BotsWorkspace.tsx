@@ -1169,7 +1169,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           group.id,
           files,
           replacePrepared ? [] : (current?.attachments ?? []),
-          isCurrent
+          isCurrent,
+          newChatDraftRef.current.length + (!replacePrepared && current?.text ? current.text.length + 2 : 0)
         )
       : []
     if (!isCurrent()) return
@@ -1177,6 +1178,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     if (useBotGroupDrafts.getState().drafts[key]?.revision !== current?.revision)
       throw new Error("群聊草稿已变化，请重试。")
     const text = newChatDraftRef.current
+    if (attachments.some(file => file.truncated)) toast.warning("部分附件正文超出可用额度，仅发送已截取的部分。")
     if (!text.trim() && !attachments.length) return
     const staged = {
       text: replacePrepared
@@ -1388,11 +1390,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           undefined,
           selectedFiles,
           send ? [] : threadContext.getThreadState(bot.threadId).draftAttachments,
-          () => attempt === newChatAttempt.current
+          () => attempt === newChatAttempt.current,
+          newChatDraftRef.current.length + (send ? 0 : threadContext.getThreadState(bot.threadId).draftInput.length + 2)
         )
         if (attempt !== newChatAttempt.current) return
         if (selectedFiles !== newChatFilesRef.current) throw new Error("附件已变化，已保留新聊天草稿，请重试。")
         const text = newChatDraftRef.current
+        if (attachments.some(file => file.truncated)) toast.warning("部分附件正文超出可用额度，仅发送已截取的部分。")
         const actions = threadContext.getThreadActions(bot.threadId)
         if (send) {
           if (

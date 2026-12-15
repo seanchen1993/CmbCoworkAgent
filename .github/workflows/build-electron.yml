@@ -83,6 +83,12 @@ jobs:
           src/main/bots/image-import.test.ts
           src/main/bots/delivery-receipt-path.test.ts
           src/main/file-parser.test.ts
+          src/main/file-job-manager.test.ts
+          tests/browser/composer-workspace-jobs.test.ts
+          src/main/document-attachment-images.test.ts
+          src/main/models/attachment-text-budget.test.ts
+          src/main/bots/attachment-delivery.test.ts
+          src/renderer/src/lib/composer-file-jobs.test.ts
           src/main/file-attachment-parser/client.test.ts
           src/main/chat-images.test.ts
           src/main/agent/chat-image-plan.test.ts
@@ -113,6 +119,9 @@ jobs:
 
       - name: Exercise image send and cancellation in Electron
         run: npm run test:chat-attachments:e2e
+
+      - name: Exercise large attachments against local HTTP
+        run: node tests/chat-attachment-e2e.spec.mjs --large-files
 
   # ------------------------------------------------------------------
   # Linux 专用:在老 glibc 容器里编 node-pty 原生模块

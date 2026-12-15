@@ -20,6 +20,7 @@ import { lstatSync, realpathSync } from "node:fs"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { createThread, getThreadCore, updateThread } from "../db"
 import { boundChatImageReceipt } from "../chat-images"
+import { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { hasBotInputImages, prepareBotInputImages, botBoundImageIds, botTaskParts, botV2InputIds, compileBotParts, literalBotSkillMarker } from "./input-images"
 import { botInputImageCount } from "../../shared/bots/input-files"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
@@ -1527,6 +1528,14 @@ export function createLocalBotRunPort(
           const parts = botTaskParts(task)
           const wireText = parts?.map(p => p.type === "text" ? p.text : "").join("").trim() || "📎 附件"
           const compiled = parts ? compileBotParts(task, parts, files) : undefined
+          // The initial live echo precedes the first graph snapshot. Keep both
+          // on the same display text, never the expanded provider prompt.
+          const presentation = compiled ? {
+            botAttachmentPresentation: compiled.displayMessage,
+            botAttachmentLabelRanges: compiled.labelRanges,
+            botAttachmentBrowser: compiled.prefix.startsWith(BOT_BROWSER_PROMPT_PREFIX)
+          } : (task.origin.kind === "user" || task.origin.kind === "group") && task.origin.attachmentLayoutVersion === 2
+            ? { botAttachmentPresentation: task.message } : undefined
           const toolReferences = routingAttachments ? undefined : compiled?.toolReferences
           const v2 = parts && routingAttachments ? parts.map(p => p.type === "text" ? p.text :
             botSkillAttachmentLabel(files.find(f => f.id === p.attachmentId)!)).join("") : compiled?.message
@@ -1612,7 +1621,10 @@ export function createLocalBotRunPort(
                   ? botWorkResultLabel(task.origin.executionState) + " · " + task.origin.workTitle
                   : task.origin.kind === "notification"
                     ? "后台命令结果"
-                    : message
+                    : presentation
+                      ? checkpointDisplayContent(presentation.botAttachmentPresentation, 2,
+                          presentation.botAttachmentLabelRanges, { browser: presentation.botAttachmentBrowser })
+                      : message
             })
           const promptMemories = isBotMemoryEnabled(bot) ? memory.forPrompt(bot.id, memoryContext) : []
           const eventContext =
@@ -1777,10 +1789,7 @@ export function createLocalBotRunPort(
               {
                 source: "bot",
                 botAttachmentInput: hasInputFiles || files.length > 0 || !!botFrozenScope(task),
-                ...(compiled ? { botAttachmentPresentation: compiled.displayMessage, botAttachmentLabelRanges: compiled.labelRanges,
-                  botAttachmentBrowser: compiled.prefix.startsWith(BOT_BROWSER_PROMPT_PREFIX) } :
-                  (task.origin.kind === "user" || task.origin.kind === "group") && task.origin.attachmentLayoutVersion === 2
-                    ? { botAttachmentPresentation: task.message } : {}),
+                ...presentation,
                 ...(frozenScope ? {
                   botAttachmentDelivery: frozenScope, validateBotChatImageAccess,
                   onBotAttachmentDeliveryAttempt: () => getHost().attachmentTransportEvent(task.id, "attempt"),

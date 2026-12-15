@@ -190,6 +190,89 @@ describe("frozen Bot attachment delivery", () => {
     } finally { db.close() }
   })
 
+  it("budgets large Bot excerpts per audience, honors the context setting and keeps retries frozen", async () => {
+    const f = fixture()
+    const { store, a, b, group } = f
+    const large: registry.ResolvedModelConfig = { id: "large", name: "large", model: "large",
+      source: "custom", ref: "custom:large", apiKey: "fixture", baseUrl: "https://example.test",
+      inputModalities: ["text", "image"], maxTokens: 200_000, maxOutputTokens: 4_000 }
+    const small: registry.ResolvedModelConfig = { ...large, id: "small", name: "small", model: "small",
+      ref: "custom:small", inputModalities: ["text"], maxTokens: 40_000 }
+    const catalog = vi.spyOn(registry, "getModelConfigs").mockReturnValue([large, small])
+    const resolve = vi.spyOn(registry, "getModelConfigByRef").mockImplementation(ref =>
+      ref === small.ref ? small : large)
+    const fallback = vi.spyOn(registry, "getAvailableModelConfigOrDefault").mockReturnValue(large)
+    const routing = vi.spyOn(storage, "getGlobalRoutingMode").mockReturnValue("auto")
+    const limit = vi.spyOn(storage, "getStoredBotContextBudget").mockReturnValue(500_000)
+    const host = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+    try {
+      store.update({ ...b, expectedVersion: b.version, modelRef: small.ref })
+      const privateBudget = (images = 0) => host.attachmentTextBudget(a.id, undefined, undefined, images)
+      expect(privateBudget()).toBe(96_000)
+      expect(privateBudget(20)).toBeLessThan(privateBudget())
+      const tiny = { ...small, maxTokens: 4096, maxOutputTokens: 1024 }
+      resolve.mockImplementation(ref => ref === small.ref ? tiny : large)
+      expect(host.attachmentTextBudget(b.id, undefined, undefined, 0)).toBe(0)
+      expect(host.attachmentTextBudget(a.id, group.id, undefined, 0)).toBe(96_000)
+      resolve.mockImplementation(ref => ref === small.ref ? small : large)
+      expect(host.attachmentTextBudget(a.id, group.id, undefined, 0)).toBe(25_952)
+      expect(host.attachmentTextBudget(a.id, group.id, undefined, 0, 30_000)).toBe(96_000)
+      expect(host.attachmentTextBudget(b.id, undefined, undefined, 0, 30_000)).toBe(0)
+      expect(host.attachmentTextBudget(a.id, group.id, undefined, 0, 200_000)).toBe(0)
+      const notes: FileAttachment = { filename: "report.txt", size: 50 * 1024 * 1024, truncated: true,
+        filePath: "", mimeType: "text/plain", content: "文".repeat(40_000), textSource: { firstAuthorOffset: 0 } }
+      const short = store.retainInputFile(a.id, { ...notes, content: "文".repeat(20_000) }, "/private/short")
+      const smaller = { botId: a.id, userText: "读", inputIds: [short.botInputId!] }
+      await expect(host.preflightAttachments(smaller)).resolves.toHaveLength(1)
+      limit.mockReturnValue(16_000)
+      await expect(host.preflightAttachments(smaller)).rejects.toThrow("A 当前模型")
+      limit.mockReturnValue(500_000)
+      const file = store.retainGroupImage(group.id, notes, "/private/large")
+      const ids = [file.botInputId!]
+      const input = { groupId: group.id, userText: "读", inputIds: ids, targetBotIds: [a.id] }
+      await expect(host.preflightAttachments({ ...input, targetBotIds: [a.id, b.id] })).rejects.toThrow("B 当前模型")
+      const recipients = await host.preflightAttachments(input)
+      const parts = [{ type: "text" as const, text: input.userText }, { type: "attachment" as const, attachmentId: ids[0] }]
+      const request = { ...f.request, replyToId: undefined, targetBotIds: [a.id], inputImageIds: ids,
+        text: input.userText, attachmentSubmission: { userText: input.userText, recipients, parts } }
+      limit.mockReturnValue(32_000)
+      expect(privateBudget()).toBe(23_552)
+      expect(() => store.sendGroup(request)).toThrow("A 当前模型")
+      limit.mockReturnValue(500_000)
+      expect(store.sendGroup(request)).toBe(true)
+      limit.mockReturnValue(32_000)
+      expect(store.sendGroup(request)).toBe(false)
+      store.transition(f.tasks(a.id)[0].id, "failed")
+      store.retryGroupAttachment(group.id, request.requestId, a.id, 1)
+      expect(f.tasks(a.id)[1].origin).toMatchObject({ attachmentDelivery: recipients[0].scope })
+      const own = store.retainInputFile(a.id, notes, "/private/large")
+      await expect(host.preflightAttachments({ botId: a.id, userText: "读", inputIds: [own.botInputId!] }))
+        .rejects.toThrow("A 当前模型")
+    } finally {
+      limit.mockRestore()
+      routing.mockRestore()
+      fallback.mockRestore()
+      resolve.mockRestore()
+      catalog.mockRestore()
+      await host.stop()
+      f.db.close()
+    }
+  })
+
+  it("checks the combined size of all retained, independently authorized documents before delivery", () => {
+    const f = fixture()
+    try {
+      const add = (size: number) => f.store.retainGroupImage(f.group.id, {
+        filename: "report.txt", size, truncated: true, filePath: "", mimeType: "text/plain", content: "text"
+      }, "/private/large").botInputId!
+      const limit = 50 * 1024 * 1024
+      const inputIds = [add(limit), add(limit)]
+      expect(f.store.preflightAttachments({ ...f.input, inputIds })).toHaveLength(2)
+      expect(() => f.store.preflightAttachments({ ...f.input, inputIds: [...inputIds, add(1)] })).toThrow("100 MiB")
+      expect(() => f.store.preflightAttachments({ ...f.input, inputIds: [add(limit + 1)] })).toThrow("50 MiB")
+    } finally { f.db.close() }
+  })
+
   it("uses the default for TXT through skill dispatch and preserves each group's route on retry", async () => {
     const f = fixture()
     const { store, a, b, c } = f
@@ -653,7 +736,8 @@ describe("frozen Bot attachment delivery", () => {
     } finally { f.db.close() }
   })
 
-  it("binds a zero-image private submission to the actual endpoint, preserves preview and uncertain receipts", () => {
+  it.each(["unknown", "stopped-unsent", "stopped-unconfirmed", "rejected"] as const)(
+    "separates private outbox ownership from the transport receipt after %s", outcome => {
     const f = fixture()
     try {
       const file = f.store.retainInputFile(f.b.id, report, "/private/report.docx")
@@ -665,14 +749,52 @@ describe("frozen Bot attachment delivery", () => {
       const check = { requestId: task.requestId, messageHash: createHash("sha256")
         .update(canonicalBotMessageInput(message, undefined, ids, undefined, attachmentSubmission)).digest("hex") }
       f.store.transition(task.id, "running")
-      f.store.attachmentTransportEvent(task.id, "attempt")
+      f.store.recordPreparedInput(task.id, message)
+      if (outcome !== "stopped-unsent") f.store.attachmentTransportEvent(task.id, "attempt")
       expect(f.store.requestReceipts(f.b.id, [check])[0].state).toBe("admitting")
-      f.store.transition(task.id, "outcome_unknown")
-      expect(f.store.requestReceipts(f.b.id, [check])[0].state).toBe("unknown")
+      if (outcome === "rejected") f.store.attachmentTransportEvent(task.id, "rejected", 400)
+      f.store.transition(task.id, outcome === "unknown" ? "outcome_unknown" : "cancelled")
+      expect(f.store.getTask(task.id).attachmentDeliveryStatus).toBe(outcome)
+      expect(f.store.requestReceipts(f.b.id, [check])[0].state)
+        .toBe(outcome.startsWith("stopped-") ? "accepted" : outcome)
+      expect(f.store.requestReceipts(f.a.id, [check])[0].state).toBe("conflict")
+      if (outcome !== "unknown") {
+        const next = f.store.enqueue({ botId: f.b.id, requestId: "next", message: "hello" })
+        expect(f.store.stoppedTaskContext(next.id)).toEqual([
+          { taskId: task.id, state: "cancelled", source: "user", messagePreview: "" }
+        ])
+      }
       expect(f.store.desktopMessageImageInputs(f.b.id, task.requestId)).toHaveLength(1)
       expect(f.store.enqueue(request).id).toBe(task.id)
       expect(() => f.store.enqueue({ ...request, attachmentSubmission: { ...attachmentSubmission,
         recipients: [{ botId: f.b.id, scope: { ...recipients[0].scope, mode: "images" } }] } })).toThrow("另一条")
     } finally { f.db.close() }
   })
+})
+
+it("checks V1 private and group text after deduplication using the actual recipients", () => {
+  const { store, db, a, b, group } = fixture()
+  try {
+    const notes = { filename: "notes.txt", filePath: "", mimeType: "text/plain", truncated: false,
+      content: "x".repeat(1024), size: 1024, textSource: { firstAuthorOffset: 0 } }
+    const own = store.retainInputFile(a.id, notes, "/private/notes.txt")
+    const shared = store.retainGroupImage(group.id, notes, "/private/snapshot-notes.txt")
+    const send = () => store.enqueue({ botId: a.id, requestId: "private-legacy", inputFileIds: [own.botInputId!],
+      message: "read" + buildAttachmentMessageParts([own]).attachmentModelBlocks })
+    const broadcast = (targetBotIds: string[]) => store.sendGroup({ groupId: group.id, requestId: "legacy-group",
+      inputImageIds: [shared.botInputId!], targetBotIds,
+      text: "read" + buildAttachmentMessageParts([shared]).attachmentModelBlocks })
+    store.attachmentTextBudget = () => 5
+    expect(send).toThrow("A 当前模型")
+    store.attachmentTextBudget = (endpoint, _images, chars) =>
+      endpoint.modelId === "model-A" && chars === 4 ? 1024 : 5
+    expect(() => broadcast([a.id, b.id])).toThrow("B 当前模型")
+    const first = send()
+    expect(broadcast([a.id])).toBe(true)
+    store.attachmentTextBudget = () => 0
+    expect(send().id).toBe(first.id)
+    expect(broadcast([a.id])).toBe(false)
+  } finally {
+    db.close()
+  }
 })

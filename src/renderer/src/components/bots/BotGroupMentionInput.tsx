@@ -400,15 +400,17 @@ function BotMentionInput<M extends Mention>({
         })
         if (!missing.size) return
         const append = !range && appendAtBotCards(editor.state, [...missing])
-        if (append) {
-          editor.view.dispatch(append)
-          return
+        if (append) editor.view.dispatch(append)
+        else {
+          const atoms = [...missing].map(attachmentId => ({
+            type: "botAttachment", attrs: { attachmentId, label: "附件" }
+          }))
+          if (range) editor.commands.insertContentAt({ from: range.start, to: range.end }, atoms)
+          else editor.commands.insertContent(atoms)
         }
-        const atoms = [...missing].map(attachmentId => ({
-          type: "botAttachment", attrs: { attachmentId, label: "附件" }
-        }))
-        if (range) editor.chain().focus().insertContentAt({ from: range.start, to: range.end }, atoms).run()
-        else editor.commands.insertContent(atoms)
+        // Focus at admission, never when a background file read completes.
+        const { view } = editor
+        if (view.editable && !view.hasFocus() && view.dom.getClientRects().length) view.focus()
       },
       focus: () => {
         if (!editor.isDestroyed) editor.commands.focus()
@@ -537,6 +539,7 @@ function BotMentionInput<M extends Mention>({
   return (
     <div
       className={`bot-group-input${privateChat ? " bot-private-input" : ""} ${privateChat?.className ?? ""}`}
+      data-empty-draft={!text && !composing || undefined}
       style={{ "--bot-group-placeholder": JSON.stringify(placeholder) } as CSSProperties}
     >
       {open && (

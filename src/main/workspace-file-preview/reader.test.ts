@@ -4,7 +4,6 @@ import { tmpdir } from "node:os"
 import { afterEach, describe, expect, it } from "vitest"
 import AdmZip from "adm-zip"
 import * as XLSX from "xlsx"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
 import {
   WORKSPACE_FILE_PREVIEW_CANCELLED,
   WORKSPACE_FILE_PREVIEW_MAX_TEXT_BYTES,
@@ -92,7 +91,7 @@ describe("workspace file preview reader", () => {
   })
 
   it("enforces the existing raw and declared ZIP budgets before Office parsing", async () => {
-    const tooBig = await tempFile("large.xlsx", Buffer.alloc(MAX_ATTACHMENT_FILE_BYTES + 1))
+    const tooBig = await tempFile("large.xlsx", Buffer.alloc(5 * 1024 * 1024 + 1))
     await expect(
       readPreviewTextPage(externalSource(tooBig), undefined, 0, cancellation(), true)
     ).rejects.toMatchObject({ failure: "initial-too-large" })

@@ -121,7 +121,8 @@ function projectMentions(
 export function projectPrivateBotMentions(
   origin: BotTaskOrigin | undefined,
   nativeContent: unknown,
-  visibleText: string
+  visibleText: string,
+  cards = false
 ): ReturnType<typeof projectMentions> {
   if (typeof nativeContent === "string") return projectMentions(origin, nativeContent, visibleText)
   const text = attachmentDisplayText(nativeContent)
@@ -129,7 +130,9 @@ export function projectPrivateBotMentions(
   const authored = attachmentEditText(nativeContent)!
   const ranges = Array.isArray(nativeContent) ? nativeContent[0].attachmentLabelRanges : undefined
   const mismatch = { mentions: [], reason: "projection-mismatch" as const }
-  if (authored === text && (ranges?.length || text.includes("📎 "))) return mismatch
+  if (authored === text && (cards || ranges?.length || text.includes("📎 "))) return mismatch
+  // With cards, validated compiler labels no longer occupy offsets in the bubble.
+  const displayed = cards ? authored : text
   // Wire coordinates include the browser/reply prefix but exclude leading
   // whitespace and attachment labels. Restore them before removing the envelope.
   const parsed = origin.replyTo && parseBotMessageReply(authored)
@@ -140,13 +143,15 @@ export function projectPrivateBotMentions(
   try {
     const mentions = origin.mentions.map(mention => {
       let shift = leading
-      for (const [start, end] of ranges ?? []) {
+      for (const [start, end] of cards ? [] : ranges ?? []) {
         if (start > mention.start + shift) break
         shift += end - start
       }
       return { ...mention, start: mention.start + shift, end: mention.end + shift }
     })
-    const result = project({ text, mentions: parseBotMessageMentions(text, mentions) }, origin, displayControls(nativeContent))
+    const result = project({
+      text: displayed, mentions: parseBotMessageMentions(displayed, mentions)
+    }, origin, displayControls(nativeContent))
     if (result?.text !== visibleText) return mismatch
     return { mentions: parseBotMessageMentions(visibleText, result.mentions) }
   } catch { return mismatch }
