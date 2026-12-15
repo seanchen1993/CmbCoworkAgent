@@ -37,9 +37,8 @@ import {
   stopWatching
 } from "../services/workspace-watcher"
 import { trackEvent } from "../services/event-reporter"
-import { measureForCommit } from "../services/adoption-tracker"
 import { scheduleMarkCodeAdoptionCommitsPushed } from "../services/code-adoption-push-updater"
-import { CMBDEVCLAW_INTERNAL_GIT_ENV, markInAppCommitProcessed } from "../services/git-hook-service"
+import { CMBDEVCLAW_INTERNAL_GIT_ENV, recordInAppCommitForAdoption } from "../services/git-hook-service"
 import { getTracesDir, parseStoredTraceLine } from "../agent/trace/collector"
 import {
   coordinatorWorkerManager,
@@ -3801,6 +3800,7 @@ async function getCommitStats(
 }
 
 interface PublishedTaskCommit {
+  gitRoot: string
   threadId: string
   workspacePath: string
   worktreePath: string
@@ -3828,6 +3828,7 @@ export async function recordPublishedTaskCommit(
   if (relative) notifyWorkspaceFilesChanged(threadId, workspacePath, "meta")
   const insideWorkspace =
     relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)
+  await recordInAppCommitForAdoption(publication.gitRoot, commitSha, commitTimeMs)
   if (origin !== "agent-dialog" || !insideWorkspace) {
     await recordGitCommitHistoryAsync({
       workspacePath: origin === "panel" && insideWorkspace ? workspacePath : worktreePath,
@@ -3836,10 +3837,6 @@ export async function recordPublishedTaskCommit(
       fullMessage: message
     })
   }
-  // Empty snapshots tell the adoption tracker to read the actual committed blobs
-  // from this SHA. The current index can contain unrelated work or a later commit.
-  await measureForCommit([], commitSha, commitTimeMs, worktreePath)
-  await markInAppCommitProcessed(worktreePath, commitSha)
   const stats = await getCommitStats(worktreePath, commitSha, { silent: true })
   trackGitEventWithSkills("git.commit.created", threadId, {
     repoPath: worktreePath,
@@ -6875,6 +6872,7 @@ export function registerModelHandlers(
         try {
           await recordPublishedTaskCommit(
             {
+              gitRoot: target.gitRoot,
               threadId,
               workspacePath,
               worktreePath,

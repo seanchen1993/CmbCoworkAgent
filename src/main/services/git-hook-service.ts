@@ -1,4 +1,8 @@
-import { backgroundGitExecutable, findBackgroundGitExecutable } from "./background-git"
+import {
+  ADOPTION_GIT_TIMEOUT_MS,
+  backgroundGitExecutable,
+  findBackgroundGitExecutable
+} from "./background-git"
 import { execFile } from "child_process"
 import { createHash, randomUUID } from "crypto"
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
@@ -20,11 +24,13 @@ import {
   getWorktreeTransferPathsForCommit,
   isCodeFile,
   measureForCommit,
+  queuePublishedCommit,
   type CommitMeasurementSnapshot,
   type StagedSnapshot
 } from "./adoption-tracker"
 import { scheduleMarkCodeAdoptionCommitsPushed } from "./code-adoption-push-updater"
 import { trackEvent } from "./event-reporter"
+import { getAdoptionPush } from "./adoption-index"
 import { getRemoteRefsSignature } from "./git-refs"
 
 const execFileAsync = promisify(execFile)
@@ -47,7 +53,9 @@ const PUSH_RECHECK_INTERVAL_MS = 30_000
 // Bounded to the adoption attribution window so we never backfill ancient history.
 const COMMIT_RECONCILE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
 const COMMIT_RECONCILE_MAX_COMMITS = 50
-const RECONCILE_STAGED_BLOB_MAX_BYTES = 8 * 1024 * 1024
+const COMMIT_RETRY_MAX_DELAY_MS = 10 * 60_000
+const COMMIT_RETRY_BATCH_SIZE = 5
+const COMMIT_SWEEP_BUDGET_MS = 30_000
 
 export type GitHookState =
   | "not_git"
@@ -165,7 +173,20 @@ const autoInstallInFlight = new Set<string>()
 // "nothing changed" gate is a single fs.stat, no git spawn), and repoKey → the
 // last-seen commit cursor (HEAD sha + reflog mtime) used to detect new commits.
 const reflogPathCache = new Map<string, string>()
-const repoCommitCursor = new Map<string, { headSha: string; reflogMtimeMs: number }>()
+interface PendingCommit {
+  sha: string
+  commitTimeMs: number
+  attempts: number
+  retryAt: number
+}
+
+interface CommitCursor {
+  headSha: string
+  reflogMtimeMs: number
+  pending: PendingCommit[]
+}
+
+const repoCommitCursor = new Map<string, CommitCursor>()
 // Push reconciler state: repoKey → last-seen remote-tracking ref tips
 // ({ refName → sha }). Used to detect commits newly arrived on the remote even
 // when the pre-push hook never fired or the in-app push marking failed.
@@ -393,7 +414,9 @@ async function resolveGitContext(workspacePath: string): Promise<GitContext | nu
   if (!workspace) return null
 
   try {
-    const gitRoot = await runGit(workspace, ["rev-parse", "--show-toplevel"])
+    const gitRoot = await runGit(workspace, ["rev-parse", "--show-toplevel"], {
+      timeoutMs: ADOPTION_GIT_TIMEOUT_MS
+    })
     const gitCommonDir = await resolveGitCommonDir(gitRoot)
     const hookPaths = {} as Record<HookName, string>
     let hasExternalHookPath = false
@@ -428,7 +451,9 @@ async function resolveGitRoot(workspacePath: string): Promise<string | null> {
   if (await isPathMissing(cached ?? workspace)) return null
   if (cached) return cached
   try {
-    const gitRoot = await runGit(workspace, ["rev-parse", "--show-toplevel"])
+    const gitRoot = await runGit(workspace, ["rev-parse", "--show-toplevel"], {
+      timeoutMs: ADOPTION_GIT_TIMEOUT_MS
+    })
     if (!gitRoot) return null
     gitRootCache.set(cacheKey, gitRoot)
     return gitRoot
@@ -1201,10 +1226,17 @@ export function scheduleAutoInstallGitHooksForPath(workspacePath: string, filePa
   }, 0).unref?.()
 }
 
-async function readJsonFile<T>(filePath: string): Promise<T | null> {
+async function readJsonFile<T>(filePath: string, retryIoErrors = false): Promise<T | null> {
   try {
     return JSON.parse(await readFile(filePath, "utf-8")) as T
-  } catch {
+  } catch (error) {
+    if (
+      retryIoErrors &&
+      !(error instanceof SyntaxError) &&
+      (error as NodeJS.ErrnoException).code !== "ENOENT"
+    ) {
+      throw error
+    }
     return null
   }
 }
@@ -1234,45 +1266,53 @@ async function saveProcessedCommitSet(repoDir: string, commits: Set<string>): Pr
 // the marker's file write (stale in-memory set, or the sweep's save clobbering
 // the marker's). Marker and sweeps run in the same process, so this overlay
 // makes the dedup deterministic regardless of file-write interleaving.
-const inAppProcessedOverlay = new Map<string, Set<string>>()
+// "reported" only suppresses a second event. A successful enqueue also lets
+// the backstop skip measurement, since the job worker now owns retries.
+type InAppCommitState = "reported" | "queued"
+const inAppProcessedOverlay = new Map<string, Map<string, InAppCommitState>>()
 const IN_APP_OVERLAY_MAX_PER_REPO = 200
 
-function rememberInAppCommit(gitRoot: string, sha: string): void {
+function rememberInAppCommit(gitRoot: string, sha: string, state: InAppCommitState): void {
   const key = normalizePathForKey(gitRoot)
-  let set = inAppProcessedOverlay.get(key)
-  if (!set) {
-    set = new Set()
-    inAppProcessedOverlay.set(key, set)
+  let entries = inAppProcessedOverlay.get(key)
+  if (!entries) {
+    entries = new Map()
+    inAppProcessedOverlay.set(key, entries)
   }
-  set.add(sha)
-  for (const value of set) {
-    if (set.size <= IN_APP_OVERLAY_MAX_PER_REPO) break
-    set.delete(value)
+  if (entries.get(sha) !== "queued") entries.set(sha, state)
+  for (const value of entries.keys()) {
+    if (entries.size <= IN_APP_OVERLAY_MAX_PER_REPO) break
+    entries.delete(value)
   }
 }
 
-function isInAppProcessedCommit(gitRoot: string, sha: string): boolean {
-  return inAppProcessedOverlay.get(normalizePathForKey(gitRoot))?.has(sha) ?? false
+function inAppCommitState(gitRoot: string, sha: string): InAppCommitState | undefined {
+  return inAppProcessedOverlay.get(normalizePathForKey(gitRoot))?.get(sha)
 }
 
-/**
- * Record an in-app commit (git panel / agent auto-commit) as already reported.
- *
- * Those paths emit their own `git.commit.created` and measure adoption at
- * commit time, which leaves a durable commit job behind. The hook/reconcile
- * backstop treats an existing job as "recovered adoption commit that still
- * needs its event" (see processReadyCommitSnapshot / reconcileOneCommit), so
- * without this marker every in-app commit with adoption measurements would be
- * re-emitted by the backstop as a duplicate `git.commit.created` — carrying
- * `repoPath` = resolved git root instead of the worktree, which in monorepos
- * also surfaces as a different repository name in the dashboard.
- *
- * Must be called AFTER the in-app `measureForCommit` attempt: a pending
- * measurement is retried by the adoption tracker's own commit-job queue, but a
- * commit marked here before any job exists would never be measured at all.
- *
- * Best-effort: a failure only degrades back to the duplicate event.
- */
+/** The app already has the canonical checkout root and the SHA returned by Git.
+ * Never suppress the hook/backstop until the measurement is safely on disk. */
+export async function recordInAppCommitForAdoption(
+  gitRoot: string,
+  commitSha: string | null,
+  commitTimeMs: number
+): Promise<void> {
+  if (!commitSha) return
+  try {
+    rememberInAppCommit(gitRoot, commitSha.toLowerCase(), "reported")
+    if (!queuePublishedCommit(gitRoot, commitSha, commitTimeMs)) {
+      console.warn("[GitHook] in-app adoption job not persisted; leaving commit eligible", {
+        gitRoot,
+        commitSha
+      })
+      return
+    }
+    await markQueuedCommit(gitRoot, commitSha.toLowerCase())
+  } catch (error) {
+    console.warn("[GitHook] failed to queue published commit", { gitRoot, commitSha }, error)
+  }
+}
+
 export async function markInAppCommitProcessed(
   worktreePath: string,
   commitSha: string | null | undefined
@@ -1281,23 +1321,26 @@ export async function markInAppCommitProcessed(
   if (!sha || !/^[0-9a-f]{7,64}$/.test(sha)) return
   try {
     const gitRoot = await resolveGitRoot(worktreePath)
-    if (!gitRoot) return
-    rememberInAppCommit(gitRoot, sha)
-    const repoDir = getRepoEventsDir(gitRoot)
-    await ensureDir(repoDir)
-    const processed = await getProcessedCommitSet(repoDir)
-    if (processed.has(sha)) return
-    processed.add(sha)
-    await saveProcessedCommitSet(repoDir, processed)
+    if (gitRoot) await markQueuedCommit(gitRoot, sha)
   } catch (e) {
     console.warn("[GitHook] failed to record in-app commit as processed:", e)
   }
 }
 
+async function markQueuedCommit(gitRoot: string, sha: string): Promise<void> {
+  rememberInAppCommit(gitRoot, sha, "queued")
+  const repoDir = getRepoEventsDir(gitRoot)
+  await ensureDir(repoDir)
+  const processed = await getProcessedCommitSet(repoDir)
+  if (processed.has(sha)) return
+  processed.add(sha)
+  await saveProcessedCommitSet(repoDir, processed)
+}
+
 async function getCommitStats(gitRoot: string, commitSha: string): Promise<{ fileCount: number; additions: number; deletions: number }> {
   try {
     const output = await runGit(gitRoot, ["show", "--numstat", "--format=", commitSha], {
-      timeoutMs: GIT_EXEC_TIMEOUT_MS
+      timeoutMs: ADOPTION_GIT_TIMEOUT_MS
     })
     let fileCount = 0
     let additions = 0
@@ -1440,6 +1483,36 @@ async function resolveSnapshotGitCwd(meta: HookSnapshotMeta): Promise<string | n
   return commonDir
 }
 
+function trackExternalCommit(
+  gitRoot: string,
+  commitSha: string,
+  branch: string,
+  stats: Awaited<ReturnType<typeof getCommitStats>>,
+  remoteUrl: string,
+  triggeredBy: "external-hook" | "external-reconcile"
+): void {
+  // The app may have published this SHA while the Git reads were in flight.
+  if (inAppCommitState(gitRoot, commitSha)) return
+  const remoteInfo = parseGitRemoteInfo(remoteUrl)
+  trackEvent("git.commit.created", "git", {
+    repoPath: gitRoot,
+    branch,
+    commitSha,
+    filesChanged: stats.fileCount,
+    insertions: stats.additions,
+    deletions: stats.deletions,
+    triggeredBy,
+    remoteUrl,
+    repositoryName: remoteInfo?.repositoryName ?? "",
+    repositoryFullName: remoteInfo?.repositoryFullName ?? "",
+    repositoryHost: remoteInfo?.repositoryHost ?? "",
+    repositoryWebUrl: remoteInfo?.repositoryWebUrl ?? "",
+    ...getAdoptionPush(commitSha),
+    usedSkills: [],
+    skillCount: 0
+  })
+}
+
 async function processReadyCommitSnapshot(repoDir: string, name: string): Promise<void> {
   const snapshotDir = join(repoDir, "ready", name)
   const meta = await readJsonFile<HookSnapshotMeta>(join(snapshotDir, "meta.json"))
@@ -1455,7 +1528,7 @@ async function processReadyCommitSnapshot(repoDir: string, name: string): Promis
   }
   // In-app commit whose marker write raced this sweep's file read — treat as
   // processed and repair the on-disk set.
-  if (isInAppProcessedCommit(meta.gitRoot, meta.commitSha)) {
+  if (inAppCommitState(meta.gitRoot, meta.commitSha) === "queued") {
     processed.add(meta.commitSha)
     await saveProcessedCommitSet(repoDir, processed)
     await moveEventDir(snapshotDir, join(repoDir, "processed"), name)
@@ -1586,23 +1659,14 @@ async function processReadyCommitSnapshot(repoDir: string, name: string): Promis
       ? getRemoteUrl(gitCwd, "origin")
       : Promise.resolve(meta.remoteUrl ?? "")
   ])
-  const remoteInfo = parseGitRemoteInfo(remoteUrl)
-  trackEvent("git.commit.created", "git", {
-    repoPath: gitRoot,
-    branch: meta.branch || branch,
-    commitSha: meta.commitSha,
-    filesChanged: stats.fileCount,
-    insertions: stats.additions,
-    deletions: stats.deletions,
-    triggeredBy: "external-hook",
+  trackExternalCommit(
+    gitRoot,
+    meta.commitSha,
+    meta.branch || branch,
+    stats,
     remoteUrl,
-    repositoryName: remoteInfo?.repositoryName ?? "",
-    repositoryFullName: remoteInfo?.repositoryFullName ?? "",
-    repositoryHost: remoteInfo?.repositoryHost ?? "",
-    repositoryWebUrl: remoteInfo?.repositoryWebUrl ?? "",
-    usedSkills: [],
-    skillCount: 0
-  })
+    "external-hook"
+  )
 
   processed.add(meta.commitSha)
   await saveProcessedCommitSet(repoDir, processed)
@@ -1790,25 +1854,9 @@ async function processPushIntent(repoDir: string, fileName: string): Promise<voi
 // blob content is fetched only for files that already have a pending gen row.
 // ─────────────────────────────────────────────────────────
 
-async function runGitBuffer(
-  cwd: string,
-  args: string[],
-  options?: { timeoutMs?: number }
-): Promise<Buffer> {
-  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
-    cwd,
-    encoding: "buffer",
-    timeout: options?.timeoutMs ?? GIT_EXEC_TIMEOUT_MS,
-    maxBuffer: RECONCILE_STAGED_BLOB_MAX_BYTES,
-    windowsHide: true,
-    env: { ...process.env, GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0" }
-  })
-  return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout as unknown as string)
-}
-
 async function getHeadSha(gitRoot: string): Promise<string> {
   try {
-    const sha = await runGit(gitRoot, ["rev-parse", "HEAD"], { timeoutMs: GIT_EXEC_TIMEOUT_MS })
+    const sha = await runGit(gitRoot, ["rev-parse", "HEAD"], { timeoutMs: ADOPTION_GIT_TIMEOUT_MS })
     return /^[0-9a-f]{40}$/i.test(sha) ? sha : ""
   } catch {
     return ""
@@ -1833,41 +1881,41 @@ function commitCursorPath(gitRoot: string): string {
   return join(getRepoEventsDir(gitRoot), "commit-cursor.json")
 }
 
-async function loadCommitCursor(
-  gitRoot: string,
-  key: string
-): Promise<{ headSha: string; reflogMtimeMs: number } | null> {
+async function loadCommitCursor(gitRoot: string, key: string): Promise<CommitCursor | null> {
   const cached = repoCommitCursor.get(key)
   if (cached) return cached
-  const raw = await readJsonFile<{ headSha?: string; reflogMtimeMs?: number }>(
-    commitCursorPath(gitRoot)
-  )
-  if (!raw || typeof raw.headSha !== "string" || !/^[0-9a-f]{40}$/i.test(raw.headSha)) return null
-  const cursor = { headSha: raw.headSha, reflogMtimeMs: Number(raw.reflogMtimeMs) || 0 }
+  // A temporary file lock must not reset the cursor and discard pending SHAs.
+  const raw = await readJsonFile<CommitCursor>(commitCursorPath(gitRoot), true)
+  if (!raw || !/^[0-9a-f]{40}$/i.test(raw.headSha)) return null
+  const pending = Array.isArray(raw.pending)
+    ? raw.pending.filter(
+        (entry) =>
+          entry &&
+          /^[0-9a-f]{40}$/i.test(entry.sha) &&
+          Number.isFinite(entry.commitTimeMs) &&
+          Number.isSafeInteger(entry.attempts) &&
+          entry.attempts >= 0 &&
+          Number.isFinite(entry.retryAt)
+      )
+    : []
+  const cursor = { headSha: raw.headSha, reflogMtimeMs: Number(raw.reflogMtimeMs) || 0, pending }
   repoCommitCursor.set(key, cursor)
   return cursor
 }
 
-async function saveCommitCursor(
-  gitRoot: string,
-  key: string,
-  headSha: string,
-  reflogMtimeMs: number
-): Promise<void> {
-  repoCommitCursor.set(key, { headSha, reflogMtimeMs })
+// The cursor and unfinished SHAs are one checkpoint. A failed write must leave
+// the old cursor readable, otherwise a restart would baseline past the failure.
+async function saveCommitCursor(gitRoot: string, key: string, cursor: CommitCursor): Promise<void> {
+  const target = commitCursorPath(gitRoot)
+  const temp = target + "." + randomUUID() + ".tmp"
+  await ensureDir(getRepoEventsDir(gitRoot))
   try {
-    await ensureDir(getRepoEventsDir(gitRoot))
-    await writeFile(
-      commitCursorPath(gitRoot),
-      JSON.stringify(
-        { schemaVersion: 1, headSha, reflogMtimeMs, updatedAt: nowIsoLocal() },
-        null,
-        2
-      ),
-      "utf-8"
-    )
-  } catch {
-    // Cursor persistence is best-effort; the in-memory cursor still gates this run.
+    await writeFile(temp, JSON.stringify({ schemaVersion: 1, ...cursor, updatedAt: nowIsoLocal() }))
+    await rename(temp, target)
+    repoCommitCursor.set(key, cursor)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined)
+    throw error
   }
 }
 
@@ -1892,7 +1940,7 @@ async function listNewCommitsOnHead(
   gitRoot: string,
   lastSha: string,
   headSha: string
-): Promise<string[]> {
+): Promise<PendingCommit[]> {
   const sinceIso = new Date(Date.now() - COMMIT_RECONCILE_MAX_AGE_MS).toISOString()
   const useRange =
     !!lastSha &&
@@ -1902,6 +1950,7 @@ async function listNewCommitsOnHead(
   const args = [
     "rev-list",
     "--no-merges",
+    "--timestamp",
     "--reverse",
     `--max-count=${COMMIT_RECONCILE_MAX_COMMITS}`,
     `--since=${sinceIso}`
@@ -1910,52 +1959,46 @@ async function listNewCommitsOnHead(
   // range; otherwise (branch switch, rebase, gc'd cursor) fall back to a capped
   // recent-history scan. `processed-commits.json` keeps the fallback idempotent.
   args.push(useRange ? `${lastSha}..${headSha}` : headSha)
-  try {
-    const out = await runGit(gitRoot, args, { timeoutMs: GIT_EXEC_TIMEOUT_MS })
-    return out
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((sha) => /^[0-9a-f]{40}$/i.test(sha))
-  } catch {
-    return []
-  }
+  // A failed enumeration is not an empty range: keep the old cursor.
+  const out = await runGit(gitRoot, args, { timeoutMs: ADOPTION_GIT_TIMEOUT_MS })
+  if (!out) return []
+  return out.split(/\r?\n/).map((line) => {
+    const match = /^(\d+) ([0-9a-f]{40})$/i.exec(line.trim())
+    if (!match) throw new Error("Unexpected git rev-list --timestamp output")
+    return { sha: match[2], commitTimeMs: Number(match[1]) * 1000, attempts: 0, retryAt: 0 }
+  })
 }
 
 async function reconcileOneCommit(
   gitRoot: string,
   repoDir: string,
-  commitSha: string,
+  { sha: commitSha, commitTimeMs }: PendingCommit,
   processed: Set<string>
 ): Promise<void> {
   if (processed.has(commitSha)) return
   // In-app commit whose marker write raced this sweep's file read — treat as
   // processed and repair the on-disk set.
-  if (isInAppProcessedCommit(gitRoot, commitSha)) {
+  if (inAppCommitState(gitRoot, commitSha) === "queued") {
     processed.add(commitSha)
     await saveProcessedCommitSet(repoDir, processed)
     return
   }
 
-  let rawNameStatus = ""
-  try {
-    rawNameStatus = await runGit(
-      gitRoot,
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff-tree",
-        "--no-commit-id",
-        "--name-status",
-        "-r",
-        "-z",
-        "--root",
-        commitSha
-      ],
-      { timeoutMs: GIT_EXEC_TIMEOUT_MS }
-    )
-  } catch {
-    return
-  }
+  const rawNameStatus = await runGit(
+    gitRoot,
+    [
+      "-c",
+      "core.quotepath=false",
+      "diff-tree",
+      "--no-commit-id",
+      "--name-status",
+      "-r",
+      "-z",
+      "--root",
+      commitSha
+    ],
+    { timeoutMs: ADOPTION_GIT_TIMEOUT_MS }
+  )
 
   const entries = parseNameStatusZ(rawNameStatus).filter((entry) =>
     isCodeFile(resolvePath(gitRoot, entry.relPath))
@@ -1979,7 +2022,6 @@ async function reconcileOneCommit(
   // job behind but already emitted their own git.commit.created — they are
   // excluded from this bypass via markInAppCommitProcessed(), which puts their
   // sha into processed-commits.json (checked at the top of this function).
-  const commitTimeMs = await getCommitTimeMs(gitRoot, commitSha)
   const existingJobStatus = await getCommitMeasurementStatus(gitRoot, commitSha)
   let transferPaths: Set<string> | undefined
   if (!existingJobStatus && !hasPendingGenerationsForCommit(probe, commitTimeMs)) {
@@ -1991,27 +2033,13 @@ async function reconcileOneCommit(
     }
   }
 
+  // The tracker reads blobs by SHA only after the durable job exists. A timeout
+  // then retries the whole measurement instead of dropping one file permanently.
   const snapshots: CommitMeasurementSnapshot[] = []
   for (const entry of entries) {
     const absPath = resolvePath(gitRoot, entry.relPath)
-    // Transfers read their added lines from one bounded diff for the commit.
-    if (transferPaths) {
-      if (transferPaths.has(absPath))
-        snapshots.push({ absPath, stagedContent: entry.status.startsWith("D") ? null : undefined })
-      continue
-    }
-    if (entry.status.startsWith("D")) {
-      snapshots.push({ absPath, stagedContent: null })
-      continue
-    }
-    try {
-      const content = await runGitBuffer(gitRoot, ["show", `${commitSha}:${entry.relPath}`], {
-        timeoutMs: GIT_EXEC_TIMEOUT_MS
-      })
-      snapshots.push({ absPath, stagedContent: content })
-    } catch {
-      // Binary / too large / unreadable — skip this file, keep measuring the rest.
-    }
+    if (transferPaths && !transferPaths.has(absPath)) continue
+    snapshots.push({ absPath, stagedContent: entry.status.startsWith("D") ? null : undefined })
   }
 
   if (snapshots.length === 0 && !existingJobStatus) {
@@ -2033,23 +2061,7 @@ async function reconcileOneCommit(
     getCurrentBranch(gitRoot),
     getRemoteUrl(gitRoot, "origin")
   ])
-  const remoteInfo = parseGitRemoteInfo(remoteUrl)
-  trackEvent("git.commit.created", "git", {
-    repoPath: gitRoot,
-    branch,
-    commitSha,
-    filesChanged: stats.fileCount,
-    insertions: stats.additions,
-    deletions: stats.deletions,
-    triggeredBy: "external-reconcile",
-    remoteUrl,
-    repositoryName: remoteInfo?.repositoryName ?? "",
-    repositoryFullName: remoteInfo?.repositoryFullName ?? "",
-    repositoryHost: remoteInfo?.repositoryHost ?? "",
-    repositoryWebUrl: remoteInfo?.repositoryWebUrl ?? "",
-    usedSkills: [],
-    skillCount: 0
-  })
+  trackExternalCommit(gitRoot, commitSha, branch, stats, remoteUrl, "external-reconcile")
 
   processed.add(commitSha)
   await saveProcessedCommitSet(repoDir, processed)
@@ -2075,36 +2087,82 @@ async function reconcileCommitsForRepo(gitRoot: string): Promise<void> {
   // scope (the pending-gen rows that would match them are recent anyway).
   if (!cursor) {
     const head = await getHeadSha(gitRoot)
-    if (head) await saveCommitCursor(gitRoot, key, head, reflogMtimeMs)
+    if (head) await saveCommitCursor(gitRoot, key, { headSha: head, reflogMtimeMs, pending: [] })
     return
   }
 
-  // Fast gate: when the HEAD reflog is available and untouched since the last
-  // sweep, nothing was committed — a single fs.stat, no git process.
-  if (reflogPath && reflogMtimeMs > 0 && reflogMtimeMs === cursor.reflogMtimeMs) return
-
-  const head = await getHeadSha(gitRoot)
-  if (!head) return
-  if (head === cursor.headSha) {
-    // Reflog moved (checkout / reset / fetch) but the HEAD commit is unchanged —
-    // just refresh the gate so we don't re-enter this branch every sweep.
-    if (reflogMtimeMs !== cursor.reflogMtimeMs) {
-      await saveCommitCursor(gitRoot, key, head, reflogMtimeMs)
+  const now = Date.now()
+  const expiredBefore = now - COMMIT_RECONCILE_MAX_AGE_MS
+  const pending = new Map(
+    cursor.pending.filter((c) => c.commitTimeMs >= expiredBefore).map((c) => [c.sha, c])
+  )
+  const changed = !reflogMtimeMs || reflogMtimeMs !== cursor.reflogMtimeMs
+  let headSha = cursor.headSha
+  let nextMtime = cursor.reflogMtimeMs
+  if (changed) {
+    try {
+      const head = await getHeadSha(gitRoot)
+      if (head && head !== cursor.headSha) {
+        for (const commit of await listNewCommitsOnHead(gitRoot, cursor.headSha, head)) {
+          if (!pending.has(commit.sha)) pending.set(commit.sha, commit)
+        }
+        headSha = head
+      }
+      if (head) nextMtime = reflogMtimeMs
+    } catch (error) {
+      console.warn("[GitHook] commit enumeration failed; keeping cursor", gitRoot, error)
     }
-    return
   }
 
+  const checkpoint = () =>
+    saveCommitCursor(gitRoot, key, {
+      headSha,
+      reflogMtimeMs: nextMtime,
+      pending: [...pending.values()]
+    })
+  if (
+    headSha !== cursor.headSha ||
+    nextMtime !== cursor.reflogMtimeMs ||
+    pending.size !== cursor.pending.length
+  ) {
+    await checkpoint()
+  }
+
+  // Even with an unchanged HEAD (or after switching branches), retry the
+  // original SHA. Keep idle sweeps free of Git processes and disk writes.
+  const due = [...pending.values()].filter((c) => c.retryAt <= now)
+  if (!due.length) return
   const repoDir = getRepoEventsDir(gitRoot)
   const processed = await getProcessedCommitSet(repoDir)
-  const newCommits = await listNewCommitsOnHead(gitRoot, cursor.headSha, head)
-  for (const sha of newCommits) {
-    try {
-      await reconcileOneCommit(gitRoot, repoDir, sha, processed)
-    } catch (e) {
-      console.warn("[GitHook] failed to reconcile commit:", sha, e)
+  let retries = 0
+  const deadline = Date.now() + COMMIT_SWEEP_BUDGET_MS
+  for (const commit of due) {
+    if (Date.now() >= deadline) break
+    if (commit.attempts > 0) {
+      if (retries >= COMMIT_RETRY_BATCH_SIZE) continue
+      retries++
     }
+    try {
+      await reconcileOneCommit(gitRoot, repoDir, commit, processed)
+    } catch (error) {
+      console.warn("[GitHook] failed to reconcile commit:", commit.sha, error)
+    }
+    if (processed.has(commit.sha)) {
+      pending.delete(commit.sha)
+      continue
+    }
+    const delay = Math.min(COMMIT_RETRY_MAX_DELAY_MS, 30_000 * 2 ** commit.attempts)
+    pending.set(commit.sha, {
+      ...commit,
+      attempts: commit.attempts + 1,
+      retryAt: Date.now() + delay
+    })
+    console.warn("[GitHook] commit retained for retry", { gitRoot, commitSha: commit.sha, delay })
+    // Give the original commit the first chance to consume its generations.
+    // On persistent failure the backoff leaves room for newer work.
+    if (!commit.attempts) break
   }
-  await saveCommitCursor(gitRoot, key, head, reflogMtimeMs)
+  await checkpoint()
 }
 
 // ─────────────────────────────────────────────────────────
