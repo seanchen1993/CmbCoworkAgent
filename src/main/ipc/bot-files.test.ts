@@ -2,7 +2,7 @@ import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_FILE_BYTES } from "../../sh
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, sep } from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -417,8 +417,11 @@ it("retains group document images outside the shared workspace through the picke
   expect(fixture.retainImageSelection).toHaveBeenCalledTimes(3)
   const snapshots = fixture.retainImageSelection.mock.calls.flatMap(([, , , inputs]) =>
     inputs as { path: string; attachment: FileAttachment }[])
-  for (const item of snapshots.filter(item => item.attachment.embeddedImageCount)) {
-    expect(item.path.startsWith(join(dir, "bot-image-inputs"))).toBe(true)
+  const documents = snapshots.filter(item => item.attachment.embeddedImageCount)
+  expect(documents).toHaveLength(3)
+  const privateRoot = join(await realpath(dir), "bot-image-inputs") + sep
+  for (const item of documents) {
+    expect((await realpath(item.path)).startsWith(privateRoot)).toBe(true)
     expect(item.attachment.filePath).toBe("")
     expect(await readFile(item.path)).toEqual(Buffer.from([1, 2]))
   }
