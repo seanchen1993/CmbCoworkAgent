@@ -366,6 +366,18 @@ export const useAppStore = create(() => ({
     assert.equal(await previewDialog.getAttribute("data-thread-preview-split"), "")
     assert.equal(await drawerPanel.evaluate(node => (node as HTMLElement).style.width), "100%")
 
+    // Closing a remembered preview must leave the drawer closed through its exit animation.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await previewDialog.getByRole("button", { name: "关闭面板" }).click()
+      await previewDialog.waitFor({ state: "detached" })
+      await page.evaluate(() => new Promise(r => setTimeout(r, 250)))
+      assert.equal(await previewDialog.count(), 0)
+      if (attempt < 2) {
+        await page.evaluate(() => window.overlayFixture.emitPreview("parent-1", "notes.md"))
+        await previewDialog.waitFor()
+      }
+    }
+
     assert.deepEqual(errors, [])
   } finally {
     await browser.close()

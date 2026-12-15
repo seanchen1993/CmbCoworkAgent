@@ -92,8 +92,6 @@ export function ResourcePanelOverlay({
       console.error("[ResourcePanelOverlay] Failed to detach Browser panel:", error)
     })
   }, [])
-  const detachBrowserRef = useRef(detachBrowser)
-  detachBrowserRef.current = detachBrowser
   const handlePreviewRequest = useCallback((request: OpenResourcePreviewDetail): boolean | void => {
     const selectedRoute = useAppStore.getState()
     if (mainPreviewThreadId && (selectedRoute.mainView !== "thread" ||
@@ -111,7 +109,7 @@ export function ResourcePanelOverlay({
         Boolean(request.turnFileSource && selectedRoute.openWorkflowInspectorSource(request, getThreadState(request.threadId).workspacePath)))
     if (restoreThreadPreview && request.threadId === mainPreviewThreadId)
       updateThreadPreview(request.threadId, { drawerOpen: !openedInInspector })
-    detachBrowserRef.current()
+    detachBrowser()
     setDrawerOwner(openedInInspector ? null : request.threadId)
     setMode("preview")
     setBrowserUrl(null)
@@ -120,13 +118,13 @@ export function ResourcePanelOverlay({
     setFilePreviewThreadId(null)
     setOpen(!openedInInspector)
     return openedInInspector
-  }, [getThreadState, mainPreviewThreadId, renderedMainView, restoreThreadPreview, workflowInspectorThreadId])
-  const parentPreview = useResourcePreviewRequest(
+  }, [detachBrowser, getThreadState, mainPreviewThreadId, renderedMainView, restoreThreadPreview, workflowInspectorThreadId])
+  const { request: parentPreviewRequest, clear: clearParentPreview } = useResourcePreviewRequest(
     activeThreadId,
     usePreviewDrawer,
     handlePreviewRequest
   )
-  const sidePreview = useResourcePreviewRequest(btwThreadId, btwPaneVisible, handlePreviewRequest)
+  const { request: sidePreviewRequest, clear: clearSidePreview } = useResourcePreviewRequest(btwThreadId, btwPaneVisible, handlePreviewRequest)
   const drawerFromSide = drawerOwner !== null && drawerOwner === btwThreadId
   const browserRequestThreadId = btwPaneVisible ? btwThreadId : activeThreadId
   const drawerInScope = drawerOwner === null || drawerFromSide ||
@@ -139,7 +137,8 @@ export function ResourcePanelOverlay({
     !isAgentFocusActive && !btwTabsVisible
   const dockFilePreview = canDockPreview && previewsMainFile
   const overlayThreadId = drawerFromSide ? btwThreadId : (filePreviewThreadId ?? activeThreadId)
-  const preview = drawerFromSide ? sidePreview : parentPreview
+  const previewRequest = drawerFromSide ? sidePreviewRequest : parentPreviewRequest
+  const clearPreviewRequest = drawerFromSide ? clearSidePreview : clearParentPreview
 
   const close = useCallback(() => {
     setOpen(false)
@@ -149,10 +148,10 @@ export function ResourcePanelOverlay({
     setInlinePreview(null)
     setFilePreview(null)
     setFilePreviewThreadId(null)
-    parentPreview.clear()
-    sidePreview.clear()
+    clearParentPreview()
+    clearSidePreview()
     detachBrowser()
-  }, [detachBrowser, parentPreview.clear, sidePreview.clear])
+  }, [clearParentPreview, clearSidePreview, detachBrowser])
   const closeFromUser = useCallback(() => {
     if (mode === "browser") getBrowserPageConfirmation()?.onCancel()
     if (mode === "preview" && drawerOwner) updateThreadPreview(drawerOwner, { drawerOpen: false })
@@ -184,8 +183,8 @@ export function ResourcePanelOverlay({
     // request, but clearing the parent request here can race with mounting the
     // panel for a different thread (notably from the requirement design page),
     // leaving an open drawer with its empty preview state.
-    preview.clear()
-  }, [preview.clear])
+    clearPreviewRequest()
+  }, [clearPreviewRequest])
 
   useEffect(
     () =>
@@ -227,7 +226,7 @@ export function ResourcePanelOverlay({
       close()
       return
     }
-    if (!usePreviewDrawer || !drawerInScope) close()
+    if (open && (!usePreviewDrawer || !drawerInScope)) close()
     if (!usePreviewDrawer && drawerOwner === mainPreviewThreadId && mainPreviewThreadId) {
       updateThreadPreview(mainPreviewThreadId, { drawerOpen: false })
     }
@@ -395,7 +394,7 @@ export function ResourcePanelOverlay({
           browserInitialUrl={mode === "browser" ? browserUrl : null}
           inlinePreview={mode === "preview" ? inlinePreview : null}
           resourcePreviewRequest={
-            mode === "preview" || mode === "browser" ? (filePreview ?? preview.request) : null
+            mode === "preview" || mode === "browser" ? (filePreview ?? previewRequest) : null
           }
           onResourcePreviewRequestHandled={clearHandledPreviewRequest}
           listenForResourcePreview={false}

@@ -17,10 +17,6 @@ import {
 import { PageEntryGuide } from "@/components/guides/PageEntryGuide"
 import projectModeGuideImage from "@/assets/guides/feature-create-guide-v5.png"
 import {
-  Briefcase,
-  Eye,
-  GitBranch,
-  Globe2,
   GripVertical,
   Loader2,
   MoveLeft,
@@ -34,6 +30,7 @@ import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
 import { CmbDevClawLogo } from "@/components/branding/CmbDevClawLogo"
 import { TabbedPanel } from "@/components/tabs"
 import { RightPanel } from "@/components/panels/RightPanel"
+import { RightPanelModuleSelect } from "@/components/panels/RightPanelModuleSelect"
 import { getWorkflowBrowserPanelFlex, useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
 import { useRightPanelModule } from "@/components/panels/useRightPanelModule"
 import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
@@ -285,10 +282,7 @@ function App(): React.JSX.Element {
     setShowCustomizeView,
     setEvolutionTab,
     setCloudEvolutionUpdates,
-    pluginVersion,
-    gitChangeNoticePendingByThread,
-    gitWorkspaceByThread,
-    setGitChangeNoticePending
+    pluginVersion
   } = useAppStore(
     useShallow((state) => ({
       currentThreadId: state.currentThreadId,
@@ -314,10 +308,7 @@ function App(): React.JSX.Element {
       setShowCustomizeView: state.setShowCustomizeView,
       setEvolutionTab: state.setEvolutionTab,
       setCloudEvolutionUpdates: state.setCloudEvolutionUpdates,
-      pluginVersion: state.pluginVersion,
-      gitChangeNoticePendingByThread: state.gitChangeNoticePendingByThread,
-      gitWorkspaceByThread: state.gitWorkspaceByThread,
-      setGitChangeNoticePending: state.setGitChangeNoticePending
+      pluginVersion: state.pluginVersion
     }))
   )
   const { ownedSkillKeys } = useMyUploadedSkills()
@@ -396,9 +387,6 @@ function App(): React.JSX.Element {
   const [claudeCodeMounted, setClaudeCodeMounted] = useState(false)
   const panelToggleBaseClass =
     "group inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-transparent px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 outline-none focus-visible:ring-1 focus-visible:ring-border focus-visible:ring-offset-0 active:scale-95"
-  const moduleActiveClass =
-    "text-status-warning bg-status-warning/15 border-status-warning/45 hover:bg-status-warning/20"
-  const moduleInactiveClass = "text-foreground hover:bg-muted/45"
   const sidebarToggleText = sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
   const rightPanelToggleText = rightPanelCollapsed ? "显示右侧面板" : "隐藏右侧面板"
   const {
@@ -750,22 +738,13 @@ function App(): React.JSX.Element {
     [renderedRightPanelThreadId, workerSplitLeftPercent, workflowBrowserFlex]
   )
 
-  const selectPreviewModule = useCallback(() => {
-    openResourcePanelOverlay("preview")
-  }, [])
+  const selectPreviewModule = useCallback(() => openResourcePanelOverlay("preview"), [])
+  const selectWorkModule = useCallback(() => setRightModule("work"), [setRightModule])
 
   const requestThreadPreviewModule = useCallback(() => {
     const route = useAppStore.getState()
     if (route.mainView === "thread" && route.currentThreadId === renderedThreadId) selectPreviewModule()
   }, [renderedThreadId, selectPreviewModule])
-
-  const selectWorkModule = useCallback(() => {
-    setRightModule("work")
-  }, [setRightModule])
-
-  const selectBrowserModule = useCallback(() => {
-    openResourcePanelOverlay("browser")
-  }, [])
 
   useEffect(() => {
     if (!rightPanelWorkRequest) return
@@ -777,14 +756,6 @@ function App(): React.JSX.Element {
   }, [])
 
   useGitChangeNoticeListener(activeRightPanelThreadId, selectedRightModule, restoreThreadPreview)
-  const isActiveRightPanelThreadGit = activeRightPanelThreadId
-    ? Boolean(gitWorkspaceByThread[activeRightPanelThreadId])
-    : false
-  const hasPendingGitDiff = activeRightPanelThreadId
-    ? Boolean(
-        gitChangeNoticePendingByThread[activeRightPanelThreadId] && isActiveRightPanelThreadGit
-      )
-    : false
   const showRightPanelModuleControls =
     mainView === "thread" || (mainView === "harness" && Boolean(harnessSessionThreadId))
 
@@ -801,13 +772,6 @@ function App(): React.JSX.Element {
   const mainTabVisible = sideFull && fullSideView.showMain
   const sideChatSplit = showBtwTabs && !sideFull
   const sidePanelStyle = sideFull ? undefined : fullscreenRightPanelStyle
-  const selectGitModule = useCallback(() => {
-    if (activeRightPanelThreadId) {
-      setGitChangeNoticePending(activeRightPanelThreadId, false)
-    }
-    openResourcePanelOverlay("git")
-  }, [activeRightPanelThreadId, setGitChangeNoticePending])
-
   const closeStandardBrowser = useCallback(() => {
     if (useAppStore.getState().rightModule !== "browser") return
     const side = useBtwChat.getState()
@@ -1180,65 +1144,10 @@ function App(): React.JSX.Element {
               showRightPanelModuleControls &&
               !rightPanelCollapsed &&
               !isAgentFocusActive && !sideFull && (
-                <>
-                  <button
-                    type="button"
-                    className={`${panelToggleBaseClass} ${
-                      rightModule === "preview" ? moduleActiveClass : moduleInactiveClass
-                    }`}
-                    onClick={selectPreviewModule}
-                    data-turn-file-focus-fallback
-                    title="文件预览"
-                    aria-label="文件预览"
-                    aria-pressed={rightModule === "preview"}
-                  >
-                    <Eye size={16} className="shrink-0" strokeWidth={1.8} />
-                    <span>文件预览</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${panelToggleBaseClass} ${
-                      rightModule === "git"
-                        ? moduleActiveClass
-                        : hasPendingGitDiff
-                          ? "text-foreground border-status-warning/40 hover:bg-muted/45"
-                          : moduleInactiveClass
-                    }`}
-                    onClick={selectGitModule}
-                    title="Git 面板"
-                    aria-label="Git 面板"
-                    aria-pressed={rightModule === "git"}
-                  >
-                    <GitBranch size={16} className="shrink-0" strokeWidth={1.8} />
-                    <span>Git 面板</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${panelToggleBaseClass} ${
-                      rightModule === "browser" ? moduleActiveClass : moduleInactiveClass
-                    }`}
-                    onClick={selectBrowserModule}
-                    title="内置浏览器"
-                    aria-label="内置浏览器"
-                    aria-pressed={rightModule === "browser"}
-                  >
-                    <Globe2 size={16} className="shrink-0" strokeWidth={1.8} />
-                    <span>浏览器</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`${panelToggleBaseClass} ${
-                      rightModule === "work" ? moduleActiveClass : moduleInactiveClass
-                    }`}
-                    onClick={selectWorkModule}
-                    title="工作目录"
-                    aria-label="工作目录"
-                    aria-pressed={rightModule === "work"}
-                  >
-                    <Briefcase size={16} className="shrink-0" strokeWidth={1.8} />
-                    <span>工作目录</span>
-                  </button>
-                </>
+                <RightPanelModuleSelect
+                  value={rightModule}
+                  activeThreadId={activeRightPanelThreadId}
+                />
               )}
             {!showCustomizeView && showRightPanelModuleControls && !isAgentFocusActive && (
               <button
