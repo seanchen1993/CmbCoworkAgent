@@ -4,10 +4,10 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardPage, BotBoardPendingApproval, BotBoardWorkSummary } from "../../../../shared/bots/work"
-import { ACTIVE_BOARD_COLUMNS, formatBoardRelativeTime } from "./board-format"
+import { BOARD_COLUMNS, BOARD_LABELS, formatBoardRelativeTime } from "./board-format"
 import type { OpenWorkThread } from "./board-actions"
 import { TaskDetailContent } from "./TaskDetailContent"
-import { useBoardRead, useBoardWork } from "./use-task-board"
+import { nextBoardQuery, useBoardRead, useBoardWork } from "./use-task-board"
 
 export interface AttentionPill {
   label: string
@@ -22,6 +22,8 @@ export function attentionPillForWork(
   work: Pick<BotBoardWorkSummary, "boardStatus" | "pendingApprovalRequestId" | "blockedInfo" | "featureSnapshot">,
   approvalKind?: BotBoardPendingApproval["kind"]
 ): AttentionPill {
+  if (work.boardStatus === "done" || work.boardStatus === "cancelled")
+    return { label: BOARD_LABELS[work.boardStatus], tone: "primary" }
   if (work.pendingApprovalRequestId != null) {
     return approvalKind === "git_commit"
       ? { label: "Git 提交确认", tone: "warning" }
@@ -59,8 +61,9 @@ export function attentionPillForWork(
 export function projectAttentionInboxItems(page: BotBoardPage | undefined): BotBoardWorkSummary[] {
   if (!page) return []
   const byId = new Map<string, BotBoardWorkSummary>()
-  for (const status of ACTIVE_BOARD_COLUMNS) {
+  for (const status of BOARD_COLUMNS) {
     for (const work of page[status]?.items ?? []) {
+      if ((status === "done" || status === "cancelled") && !work.unreadEventId) continue
       if (!byId.has(work.id)) byId.set(work.id, work)
     }
   }
@@ -112,13 +115,22 @@ export function TaskAttentionInbox({
 }: TaskAttentionInboxProps) {
   const board = client.board
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(initialSelectedWorkId)
-  const previousIdsRef = useRef<string[]>([])
+  const [readTarget, setReadTarget] = useState<{ id: string; eventId: number; terminal: boolean }>()
+  const [previousIds, setPreviousIds] = useState<string[]>([])
   const detailPaneRef = useRef<HTMLDivElement>(null)
 
   const readInbox = useMemo(() => {
     if (!board) return null
-    return async (): Promise<AttentionInboxData> => {
+    return async (signal: AbortSignal): Promise<AttentionInboxData> => {
       const page = await board.query({ scope: "attention" })
+      for (const status of BOARD_COLUMNS) {
+        const column = page[status]
+        while (column.nextCursor && !signal.aborted) {
+          const more = await board.query(nextBoardQuery({ scope: "attention" }, status, column.nextCursor))
+          column.items.push(...more[status].items)
+          column.nextCursor = more[status].nextCursor
+        }
+      }
       const items = projectAttentionInboxItems(page)
       const approvalKinds: Record<string, BotBoardPendingApproval["kind"]> = {}
       if (board.pendingApproval) {
@@ -153,23 +165,12 @@ export function TaskAttentionInbox({
   const items = inboxData?.items ?? []
   const approvalKinds = inboxData?.approvalKinds ?? {}
 
-  const activeWorkId = resolveNextInboxSelection(items, selectedWorkId, previousIdsRef.current)
+  // Reading removes a terminal row. Keep its detail open until the user selects another task.
+  const activeWorkId = readTarget?.terminal ? readTarget.id : resolveNextInboxSelection(items, selectedWorkId, previousIds)
 
   useEffect(() => {
-    previousIdsRef.current = items.map(item => item.id)
-    if (inboxData && activeWorkId !== selectedWorkId) {
-      setSelectedWorkId(activeWorkId)
-      onSelectWork?.(activeWorkId)
-    }
-  }, [inboxData, items, activeWorkId, selectedWorkId, onSelectWork])
-
-  const selectWork = useCallback(
-    (workId: string | null) => {
-      setSelectedWorkId(workId)
-      onSelectWork?.(workId)
-    },
-    [onSelectWork]
-  )
+    if (inboxData && activeWorkId !== initialSelectedWorkId) onSelectWork?.(activeWorkId)
+  }, [inboxData, activeWorkId, initialSelectedWorkId, onSelectWork])
 
   const detail = useBoardWork(client, activeWorkId)
 
@@ -203,7 +204,7 @@ export function TaskAttentionInbox({
     return <p className="p-5 text-sm text-muted-foreground">当前 Bot 服务未提供任务看板。</p>
   }
 
-  if (inboxData && items.length === 0 && !listError) {
+  if (inboxData && items.length === 0 && !listError && !readTarget?.terminal) {
     return (
       <section
         aria-label="待处理收件箱"
@@ -269,7 +270,14 @@ export function TaskAttentionInbox({
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  onClick={() => selectWork(work.id)}
+                  onClick={() => {
+                    setReadTarget(work.unreadEventId ? {
+                      id: work.id, eventId: work.unreadEventId,
+                      terminal: work.boardStatus === "done" || work.boardStatus === "cancelled"
+                    } : undefined)
+                    setPreviousIds(items.map(item => item.id))
+                    setSelectedWorkId(work.id)
+                  }}
                   className={cn(
                     "group relative flex w-full flex-col gap-1.5 rounded-lg px-3 py-2.5 text-left transition-colors",
                     selected
@@ -285,6 +293,7 @@ export function TaskAttentionInbox({
                   )}
                   {/* Line 1: title + compact waiting time */}
                   <div className="flex items-center justify-between gap-2">
+                    {work.unreadEventId && <span aria-label="未读" className="size-2 shrink-0 rounded-full bg-primary" />}
                     <span className="min-w-0 flex-1 truncate text-sm font-medium leading-snug">
                       {work.title}
                     </span>
@@ -333,6 +342,7 @@ export function TaskAttentionInbox({
             work={detail.value}
             projectName={projectNameFor(detail.value)}
             inDialog={false}
+            readEventId={!detail.error && readTarget?.id === detail.value.id ? readTarget.eventId : undefined}
             onChanged={refreshAll}
             onResolved={refreshAll}
             onDeleted={refreshAll}

@@ -5451,7 +5451,7 @@ describe("desktop messages to a Zhaohu group", () => {
           await host.createWork({ botId: task.botId, operationId: "check", title: "核账", goal: "核账" },
             { taskId: task.id, key: "check", callId: "check" })
         } else if (task.origin.kind === "work") {
-          const outcome = { summary: workerText, waitingExternal: variant !== "ready", status: variant === "ready" ? "complete_request" as const : "in_progress" as const }
+          const outcome = { summary: workerText, waitingExternal: variant !== "ready", status: variant === "ready" ? "in_review" as const : "in_progress" as const }
           await Promise.all([host.reportGroupDeliveryChange(task.id, change, outcome), host.reportGroupDeliveryChange(task.id, change, outcome)])
           if (variant !== "ready") await host.beforeGroupQuestion(task.id, "核准交期已调整为九点。")
           reviewed = true

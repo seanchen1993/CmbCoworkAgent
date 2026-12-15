@@ -1041,7 +1041,7 @@ describe("read-only scheduled work observations", () => {
         outcome === "changed" ? "The updated report passed its checksum check" : BOT_ROUTINE_SILENT, files)
       expect.soft(activity().unread).toBe(!quiet)
       if (failed)
-        expect(resolveBotWorkStatus(f.store.getWork(f.bot.id, f.work.id)).label).toBe("执行失败")
+        expect(resolveBotWorkStatus(f.store.getWork(f.bot.id, f.work.id)).label).toBe("进行中")
       settleReports(f)
 
       const expectedResult = quiet
@@ -1071,8 +1071,8 @@ describe("read-only scheduled work observations", () => {
   )
 
   it.each([
-    { returnKind: "peer", state: "failed", kind: "ready", status: "成果已就绪" },
-    { returnKind: "command", state: "interrupted", kind: "blocked", status: "成果待核对" }
+    { returnKind: "peer", state: "failed", kind: "ready", status: "进行中" },
+    { returnKind: "command", state: "interrupted", kind: "blocked", status: "已阻塞" }
   ] as const)(
     "keeps showing and observing the current $kind result after a late $returnKind return is $state",
     ({ returnKind, state, kind, status }) => {
@@ -1114,7 +1114,7 @@ describe("read-only scheduled work observations", () => {
         workId: f.work.id, origin: { kind: "bot", rootTaskId: trigger.id, expectsReply: false }
       })
       f.store.transition(callback.id, "running")
-      expect(resolveBotWorkStatus(f.store.getWork(f.bot.id, f.work.id)).label).toBe("正在处理")
+      expect(resolveBotWorkStatus(f.store.getWork(f.bot.id, f.work.id)).label).toBe(kind === "ready" ? "进行中 · 正在执行" : status)
       const commandId = "old-report-check"
       let lateResult = callback
       if (returnKind === "command") {
@@ -1994,7 +1994,7 @@ describe("read-only scheduled work observations", () => {
       expect(publication.state).toBe("queued")
       const pendingWork = f.store.getWork(f.bot.id, f.work.id)
       expect(pendingWork.resultConclusion).toBeUndefined()
-      if (failed) expect(resolveBotWorkStatus(pendingWork).label).toBe("执行失败")
+      if (failed) expect(resolveBotWorkStatus(pendingWork).label).toBe("进行中")
 
       f.host.stopWork(f.bot.id, f.work.id)
       expect(f.store.getTask(publication.id).state).toBe("cancelled")
@@ -2227,8 +2227,8 @@ describe("read-only scheduled work observations", () => {
 
     const revision = beginReviewedRevision(f, "interrupted-report")
     f.store.recover()
-    expect(resolveBotWorkStatus(f.store.getWork(f.bot.id, f.work.id))).toEqual({
-      label: "需要核对结果", tone: "error", icon: "alert"
+    expect(resolveBotWorkStatus(f.store.getWork(f.bot.id, f.work.id))).toMatchObject({
+      label: "已阻塞", tone: "error", icon: "alert"
     })
     f.store.flushReplies()
     const interrupted = f.store.nextQueued([])!
@@ -2245,7 +2245,7 @@ describe("read-only scheduled work observations", () => {
     const waiting = f.store.changeWork(f.bot.id, f.work.id, f.store.getWork(f.bot.id, f.work.id).version,
       source.callId, "continue", source)
     expect(waiting).toMatchObject({ executionState: "interrupted", resultReviewState: "waiting" })
-    expect.soft(resolveBotWorkStatus(waiting).label).toBe("等待回传")
+    expect.soft(resolveBotWorkStatus(waiting).label).toBe("已阻塞 · 排队中")
     f.store.settle(user.id, "completed", null)
     f.store.flushReplies()
     const resumed = f.store.nextQueued([])!
@@ -2255,7 +2255,7 @@ describe("read-only scheduled work observations", () => {
     f.store.transition(resumed.id, "running")
     const checking = f.store.getWork(f.bot.id, f.work.id)
     expect(checking).toMatchObject({ executionState: "interrupted", resultReviewState: "checking" })
-    expect.soft(resolveBotWorkStatus(checking).label).toBe("正在整理结果")
+    expect.soft(resolveBotWorkStatus(checking).label).toBe("已阻塞 · 正在执行")
     expect(f.store.getWorkResultReview(resumed.id)?.outcome.state).toBe("interrupted")
     const summary = kind === "ready" ? "The saved report checks out" : "The saved report is missing its final page"
     expect(f.store.commitWorkResultReview(resumed.id,
@@ -2267,7 +2267,7 @@ describe("read-only scheduled work observations", () => {
     expect(publication.state).toBe("queued")
     const pending = f.store.getWork(f.bot.id, f.work.id)
     expect(pending.resultConclusion).toBeUndefined()
-    expect(resolveBotWorkStatus(pending)).toEqual({ label: "需要核对结果", tone: "error", icon: "alert" })
+    expect(resolveBotWorkStatus(pending)).toMatchObject({ label: "已阻塞", tone: "error", icon: "alert" })
 
     const check = () => {
       const schedule = f.store.schedules().find(item => item.id === monitor.id)!
@@ -2284,8 +2284,8 @@ describe("read-only scheduled work observations", () => {
     const published = f.store.getWork(f.bot.id, f.work.id)
     expect(published).toMatchObject({ executionState: "interrupted", resultConclusion: { kind, summary } })
     expect.soft(resolveBotWorkStatus(published)).toMatchObject({
-      label: kind === "ready" ? "成果已就绪" : "成果待核对",
-      summary
+      label: "已阻塞",
+      summary: published.blockedInfo?.reason
     })
     expect(check()).toMatchObject({
       executionState: "interrupted", result: { taskId: revision.id, state: "interrupted", review: kind }

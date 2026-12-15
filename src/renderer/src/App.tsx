@@ -1,5 +1,5 @@
 import {
-  DEFAULT_BOT_VIEW, boardWorkConversation, useBotViewStore, type HarnessBoardReturn
+  DEFAULT_BOT_VIEW, boardWorkConversation, restoreBoardReturn, useBotViewStore, type HarnessBoardReturn
 } from "@/components/bots/view-store"
 import type { OpenWorkThread } from "@/components/task-board/board-actions"
 import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
@@ -378,6 +378,14 @@ function App(): React.JSX.Element {
   // and user-info refreshes every time a thread surface remounts.
   useEffect(() => {
     const { ipcRenderer } = window.electron
+    const removeBoardListener = ipcRenderer.on("bots:board:open", (hostId, workId) => {
+      if (hostId !== window.api.bots.hostId || typeof workId !== "string" || !workId) return
+      useBotViewStore.getState().update(window.api.bots.hostId, {
+        ...restoreBoardReturn(null), boardScope: "all", boardProjectId: null,
+        boardProjectTab: "tasks", selectedBoardWorkId: workId
+      })
+      useAppStore.getState().setMainView("bots")
+    })
     const removeVersionListener = ipcRenderer.on("version", (version: unknown) => {
       if (typeof version !== "string" || !version) return
       localStorage.setItem("version", version)
@@ -402,6 +410,7 @@ function App(): React.JSX.Element {
     ])
 
     return () => {
+      if (typeof removeBoardListener === "function") removeBoardListener()
       if (typeof removeVersionListener === "function") removeVersionListener()
       if (typeof removeIpListener === "function") removeIpListener()
     }

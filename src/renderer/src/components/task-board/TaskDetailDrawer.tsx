@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "@/components/ui/dialog"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkItem } from "../../../../shared/bots/work"
-import type { OpenWorkThread } from "./board-actions"
+import type { BoardMovePrompt, OpenWorkThread } from "./board-actions"
 import { TaskDetailContent, type TaskDetailTab } from "./TaskDetailContent"
 
 export function TaskDetailDrawer({
@@ -13,6 +13,7 @@ export function TaskDetailDrawer({
   work,
   projectName,
   initialTab,
+  initialPrompt,
   error,
   onClose,
   onChanged,
@@ -22,6 +23,7 @@ export function TaskDetailDrawer({
   work?: BotBoardWorkItem
   projectName?: string
   initialTab?: TaskDetailTab
+  initialPrompt?: BoardMovePrompt
   error?: string
   onClose(): void
   onChanged(): void
@@ -69,11 +71,12 @@ export function TaskDetailDrawer({
           )}
           {work ? (
             <TaskDetailContent
-              key={work.id}
+              key={`${work.id}:${initialPrompt ?? ""}`}
               client={client}
               work={work}
               projectName={projectName}
               initialTab={initialTab}
+              initialPrompt={initialPrompt}
               inDialog
               closeButton={closeButton}
               onMetaSave={saving => {

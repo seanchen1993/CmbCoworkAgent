@@ -309,6 +309,34 @@ describe("Bot work result runtime", () => {
     expect(f.invoke).not.toHaveBeenCalled()
   })
 
+  it("suppresses main-chat attention and desktop notification when acknowledgement triggered a board milestone", async () => {
+    const pub = {
+      id: "stable-result",
+      workId: work.id,
+      workThreadId: work.threadId,
+      incarnation: incarnation(),
+      kind: "ready",
+      summary: "Verified",
+      attachments: []
+    }
+    const acknowledge = vi.fn((_taskId: string, onBoardMilestone?: () => void) => {
+      onBoardMilestone?.()
+      return true
+    })
+    const host = {
+      workResultPublication: () => pub,
+      getWork: () => work,
+      acknowledgeWorkResultPublication: acknowledge
+    } as unknown as LocalBotHost
+    claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+    f.write.mockReturnValueOnce(1)
+    await publishWorkResult(host, bot, task, new AbortController().signal, vi.fn())
+    expect(f.mirror.mock.calls.map(([, event]) => event.type)).toEqual(["turn-messages", "done"])
+    expect(f.attention).not.toHaveBeenCalled()
+    expect(f.notify).not.toHaveBeenCalled()
+    expect(f.pet).toHaveBeenCalledTimes(1)
+  })
+
   it("retries an uncertain transcript write or acknowledgement without replaying the message or attention", async () => {
     const publication = {
       id: "stable-result", workId: work.id, workThreadId: work.threadId, incarnation: incarnation(),

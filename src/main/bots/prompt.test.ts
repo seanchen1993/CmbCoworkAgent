@@ -35,6 +35,38 @@ const task: BotTask = {
   updatedAt: 1,
   origin: { kind: "user" }
 }
+it("only the independent executor gets the board delivery contract without conflicting reply guidance", () => {
+  const manualPrompt = buildBotPrompt(bot, { ...task, workId: "w" }, "/tmp", [], undefined, undefined,
+    { boardStatus: "in_review", taskOriginKind: "manual" })
+  expect(manualPrompt).toContain("bot_work_comment_add")
+  expect(manualPrompt).toContain("Skip bot_work_report_outcome")
+  expect(manualPrompt).toContain("BEFORE starting the revision")
+  expect(manualPrompt).toContain("CANNOT see your normal assistant replies")
+  expect(manualPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
+  expect(manualPrompt).not.toContain("delivery channel")
+
+  const chatPrompt = buildBotPrompt(bot, { ...task, workId: "w" }, "/tmp", [], undefined, undefined,
+    { boardStatus: "in_progress", taskOriginKind: "chat" })
+  expect(chatPrompt).toContain("delivery channel")
+  expect(chatPrompt).toContain("Q&A-only replies during in_review are NOT forwarded")
+  expect(chatPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
+
+  const commentTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc" }, "/tmp", [], undefined, undefined,
+    { boardStatus: "in_review", taskOriginKind: "manual" })
+  expect(commentTurn).toContain("Task Detail page")
+  expect(commentTurn).toContain("you MUST reply via bot_work_comment_add")
+  expect(commentTurn).not.toContain("direct user request in your private conversation")
+
+  const rejectTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-reject-xyz" }, "/tmp", [], undefined, undefined,
+    { boardStatus: "in_progress", taskOriginKind: "manual" })
+  expect(rejectTurn).toContain("Task Detail page")
+  expect(rejectTurn).toContain("you MUST reply via bot_work_comment_add")
+
+  const mainPrompt = buildBotPrompt(bot, task, "/tmp")
+  expect(mainPrompt).not.toContain("bot_work_comment_add")
+  expect(mainPrompt).toContain("Use normal assistant replies for user-visible progress and delivery.")
+})
+
 const payload = (prompt: string): Array<{ id: string; content: string }> =>
   JSON.parse(prompt.split("\n").find((line) => line.startsWith("["))!)
 
@@ -94,11 +126,15 @@ describe("Bot asynchronous assignment guidance", () => {
     expect(projectMainPrompt).toContain("bot_feature_update")
     expect(projectMainPrompt).toContain("NEVER implement Feature code or PRDs yourself")
     expect(projectMainPrompt).toContain("request_user_input, human_gate, biz_retry, approval, or git_commit")
+    expect(projectMainPrompt).toContain("「收件箱」")
+    expect(projectMainPrompt).not.toContain("「待我介入」")
 
     const projectWork: BotTask = { ...task, spaceId: "space-1", workId: "w-1" }
     const projectWorkPrompt = buildBotPrompt(bot, projectWork, "/workspace")
     expect(projectWorkPrompt).toContain("Project-mode Feature boundary")
     expect(projectWorkPrompt).toContain("never make human decisions")
+    expect(projectWorkPrompt).toContain("「收件箱」")
+    expect(projectWorkPrompt).not.toContain("「待我介入」")
 
     const nonProjectWork: BotTask = { ...task, workId: "w-2" }
     const nonProjectWorkPrompt = buildBotPrompt(bot, nonProjectWork, "/workspace")

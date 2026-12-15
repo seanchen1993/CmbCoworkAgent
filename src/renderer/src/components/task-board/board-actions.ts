@@ -6,17 +6,13 @@ import type {
   BotBoardWorkOperation,
   BotBoardWorkSummary,
   BotProjectConfig,
+  BotWorkBoardStatus,
   BotWorkFeatureSnapshot,
   BotWorkQuestion
 } from "../../../../shared/bots/work"
 import type { ManagedRunModelSelection } from "../../../../shared/managed-run-model"
-import { isBotRoutineSilent } from "../../../../shared/bots/routine-silence"
-import { projectCoordinatorTranscriptNoise } from "../../../../shared/internal-notification-turn"
-import { isVisibleTranscriptMessage } from "../../../../shared/transcript-visibility"
-import type { Message, UserInputResponse } from "@/types"
-import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
-import { buildManagedSessionPreview } from "@/lib/managed-session-preview"
-import { hasUnfinishedBoardExecution, isAgedChatWork } from "./board-format"
+import type { UserInputResponse } from "@/types"
+import { boardStatusTargets, hasUnfinishedBoardExecution, isAgedChatWork } from "./board-format"
 
 export interface BoardPreferences {
   search: string
@@ -44,7 +40,7 @@ export function splitBoardColumn(items: BotBoardWorkSummary[], hideChatOrigin: b
   const aged: BotBoardWorkSummary[] = []
   for (const work of items) {
     if (hideChatOrigin && work.taskOriginKind === "chat") continue
-    if (work.boardStatus === "in_progress" && work.pendingApprovalRequestId == null &&
+    if (work.boardStatus === "in_progress" && work.pendingApprovalRequestId == null && work.nextWakeupAt == null &&
         !hasUnfinishedBoardExecution(work) && isAgedChatWork(work, now)) aged.push(work)
     else visible.push(work)
   }
@@ -77,6 +73,19 @@ export type OpenWorkThread = (work: BotBoardWorkItem, target?: "execution" | "pa
 export function openBoardExecution(work: BotBoardWorkItem, open: OpenWorkThread): void {
   if (work.threadInitialized) open(work)
 }
+
+export function boardMoveAction(work: BotBoardWorkSummary, target: BotWorkBoardStatus) {
+  if (!boardStatusTargets(work).includes(target)) return null
+  if (target === "cancelled") return "cancel"
+  if (target === "done") return work.boardStatus === "in_review" ? "acceptReview" : "complete"
+  if (target === "blocked") return "block"
+  if (target === "in_review") return "review"
+  if (work.boardStatus === "todo") return "start"
+  if (work.boardStatus === "done") return "reopen"
+  return work.boardStatus === "in_review" ? "revise" : "unblock"
+}
+
+export type BoardMovePrompt = "cancel" | "block" | "revise" | "finish"
 
 export function boardOperation(work: Pick<BotBoardWorkItem, "id" | "version">): BotBoardWorkOperation {
   return { workId: work.id, expectedVersion: work.version, operationId: crypto.randomUUID() }
@@ -211,20 +220,4 @@ export async function sendBoardProgress(
   return result.blockedInfo?.kind === "user_input"
     ? "评论已排队。回答当前问题后，Bot 会继续处理。"
     : "评论已发送。"
-}
-
-export const BOARD_COMMENT_HISTORY_LIMIT = 20
-
-export function projectBoardCommentHistory(messages: Message[]) {
-  const publicMessages = messages.flatMap(message => {
-    if ((message.role !== "user" && message.role !== "assistant") || message.subagent_tool_call_id ||
-        !isVisibleTranscriptMessage(message.role, message.content)) return []
-    const visible = projectCoordinatorTranscriptNoise(message.role, message.content, message.tool_calls)
-    return visible.hidden ? [] : [visible.contentChanged ? { ...message, content: visible.contentText } : message]
-  })
-  return buildManagedSessionPreview(publicMessages, BOARD_COMMENT_HISTORY_LIMIT).flatMap(message => {
-    const content = splitBotInlineReasoning(message.content).body
-    if (!content.trim() || (message.role === "assistant" && isBotRoutineSilent(content))) return []
-    return [{ ...message, content }]
-  })
 }

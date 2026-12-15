@@ -162,14 +162,8 @@ describe("T05 定时计划抽屉交互", () => {
     expect(f.board.deleteWakeup).toHaveBeenCalledExactlyOnceWith({ workId: f.work.id, scheduleId: followup.id })
   })
 
-  it("空闲进行中任务可以立即检查，忙碌或终态隐藏该操作", async () => {
-    const f = setup()
-    await click(f.section(), "立即检查")
-    expect(f.board.checkNow).toHaveBeenCalledExactlyOnceWith({
-      workId: f.work.id, expectedVersion: f.work.version, operationId: expect.any(String)
-    })
-    const busy = setup(boardWork({ executionState: "queued" }))
-    expect(action(busy.section(), "立即检查")).toBeUndefined()
+  it("定时计划不重复提供执行按钮，终态禁止修改计划", () => {
+    expect(action(setup().section(), "立即执行一次")).toBeUndefined()
     const ended = setup(boardWork({ boardStatus: "done" }))
     for (const text of ["立即检查", "＋ 添加定时计划", "编辑", "删除", "改期", "取消预约"])
       expect(action(ended.section(), text)).toBeUndefined()

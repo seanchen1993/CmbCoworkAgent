@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent, type Ref } from "react"
+import { useState, type FormEvent, type Ref } from "react"
 import { SendHorizontal, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
@@ -7,87 +7,51 @@ import { botErrorMessage } from "@/lib/bot-error-message"
 import type { UserInputResponse } from "@/types"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotFeatureSession } from "../../../../shared/bots/feature"
-import type { BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
+import { BOARD_LABELS, formatBoardTime } from "./board-format"
+import type { BotBoardEvent, BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
 import {
-  BOARD_COMMENT_HISTORY_LIMIT,
   boardOperation,
   FEATURE_SESSION_PHASE_LABELS,
   isFeatureBoardWork,
   NEW_FEATURE_SESSION_TARGET,
-  projectBoardCommentHistory,
   sendBoardProgress
 } from "./board-actions"
-import { useBoardRead } from "./use-task-board"
 
-export type BoardCommentMessage = ReturnType<typeof projectBoardCommentHistory>[number]
-
-export function useBoardCommentHistory(
-  client: BotClient,
-  work: Pick<BotBoardWorkItem, "threadId" | "threadInitialized" | "updatedAt" | "projectId" | "featureSlug">
-) {
-  const { threadId, threadInitialized, updatedAt } = work
-  const isFeatureCard = isFeatureBoardWork(work)
-  const historyScope = useMemo(() => ({ client, threadId }), [client, threadId])
-  const history = useMemo(() => ({ threadId, updatedAt }), [threadId, updatedAt])
-  const readHistory = useCallback(async () => {
-    const messages = await window.api.threads.getMessagesPage(history.threadId, {
-      limit: BOARD_COMMENT_HISTORY_LIMIT, byteBudget: 128 * 1024
-    })
-    return projectBoardCommentHistory(messages.messages)
-  }, [history])
-  return useBoardRead(client, !isFeatureCard && threadInitialized ? readHistory : null, "无法读取任务进展。", historyScope)
-}
-
-export function TaskCommentTimeline({
-  messages,
-  threadInitialized,
-  error,
-  onRetry
-}: {
-  messages?: BoardCommentMessage[]
-  threadInitialized: boolean
+export function TaskCommentTimeline({ messages, error, onRetry, onMore }: {
+  messages?: BotBoardEvent[]
   error?: string
   onRetry(): void
+  onMore?: () => void
 }) {
   return (
     <section className="space-y-3" aria-label="进展与讨论">
-      {error && (
-        <div className="flex items-center gap-2 text-sm text-destructive" role="alert">
-          <span>{error}</span>
-          <Button size="sm" variant="outline" onClick={onRetry}>重试</Button>
-        </div>
-      )}
-      {!error && !messages?.length && (
-        <p className="rounded-xl border border-dashed border-border/80 bg-muted/20 px-4 py-6 text-center text-sm text-muted-foreground">
-          {threadInitialized && !messages ? "正在读取任务进展…" : "暂无进展与讨论记录。"}
-        </p>
-      )}
-      {Boolean(messages?.length) && (
-        <ol className="space-y-3">
-          {messages?.map(({ id, role, content }) => (
-            <li
-              key={id}
-              className={cn(
-                "space-y-1.5 rounded-xl border px-3.5 py-2.5",
-                role === "user"
-                  ? "border-primary/20 bg-primary/5"
-                  : "border-border/80 bg-muted/25"
-              )}
-            >
-              <span className="text-xs font-medium text-muted-foreground">
-                {role === "user" ? "你" : "Bot"}
-              </span>
-              <MarkdownPreview
-                content={content}
-                showHeader={false}
-                showModeToggle={false}
-                botDelivery
-                className="[&_.markdown-preview]:p-0 text-sm"
-              />
+      {error && <div className="flex items-center gap-2 text-sm text-destructive" role="alert">
+        {error}<Button size="sm" variant="outline" onClick={onRetry}>重试</Button>
+      </div>}
+      {onMore && <Button variant="ghost" size="sm" onClick={onMore}>查看更早记录</Button>}
+      {!error && !messages?.length && <p className="py-6 text-center text-sm text-muted-foreground">
+        {messages ? "暂无进展与讨论记录。" : "正在读取任务进展…"}
+      </p>}
+      <ol className="space-y-3">
+        {messages?.map(event => {
+          const author = event.actor === "user" ? "你" : event.actor === "bot" ? "Bot" : "系统"
+          const time = <time className="shrink-0 tabular-nums" title={formatBoardTime(event.createdAt)}>
+            {formatBoardTime(event.createdAt).slice(5, 16)}
+          </time>
+          if (event.kind === "status" && event.fromStatus && event.toStatus) {
+            return <li key={event.id} className="flex justify-between gap-2 px-2 text-xs text-muted-foreground">
+              <span>{author}将状态从「{BOARD_LABELS[event.fromStatus]}」改为「{BOARD_LABELS[event.toStatus]}」</span>
+              {time}
             </li>
-          ))}
-        </ol>
-      )}
+          }
+          return <li key={event.id} className={cn("space-y-1.5 rounded-xl border px-3.5 py-2.5",
+            event.actor === "user" ? "border-primary/20 bg-primary/5" : "border-border/80 bg-muted/25")}>
+            <div className="flex justify-between text-xs text-muted-foreground">{author}{time}</div>
+            <MarkdownPreview content={event.body} showHeader={false} showModeToggle={false}
+              botDelivery className="[&_.markdown-preview]:p-0 text-sm" />
+          </li>
+        })}
+      </ol>
     </section>
   )
 }
@@ -145,7 +109,7 @@ export function TaskStickyComposer({
   let placeholder = isRevision
     ? "输入修改意见，发送后退回给 Bot 返工…"
     : boardStatus === "in_review"
-      ? "输入修改意见，或直接补充说明…"
+      ? "提问或补充要求…"
       : featureTarget
         ? "发送补充说明或纠偏指令到目标项目会话…"
         : "给 Bot 补充说明或指令…"
@@ -286,41 +250,5 @@ export function TaskStickyComposer({
       {sendError && <p role="alert" className="text-xs text-destructive">{sendError}</p>}
       {sendStatus && <p role="status" className="text-xs text-muted-foreground">{sendStatus}</p>}
     </form>
-  )
-}
-
-export function TaskProgressComments({
-  client, work, onChanged, question, onAnswer, inputRef, disabled
-}: {
-  client: BotClient
-  work: BotBoardWorkItem
-  onChanged(): void
-  question: BotWorkQuestion | null
-  onAnswer(response: UserInputResponse): Promise<void>
-  inputRef: Ref<HTMLTextAreaElement>
-  disabled: boolean
-}) {
-  const { value: messages, error: historyError, refresh } = useBoardCommentHistory(client, work)
-  const canComment = Boolean(client.board) && canCommentOnWork(work)
-  if (!work.threadInitialized && !canComment) return null
-  return (
-    <div className="space-y-3 border-t border-border pt-4">
-      <TaskCommentTimeline
-        messages={messages}
-        threadInitialized={work.threadInitialized}
-        error={historyError}
-        onRetry={refresh}
-      />
-      <TaskStickyComposer
-        client={client}
-        work={work}
-        onChanged={onChanged}
-        onSent={() => { if (work.threadInitialized) refresh() }}
-        question={question}
-        onAnswer={onAnswer}
-        inputRef={inputRef}
-        disabled={disabled}
-      />
-    </div>
   )
 }

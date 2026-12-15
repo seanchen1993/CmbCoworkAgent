@@ -94,7 +94,7 @@ describe("M3 Feature 看板入口", () => {
         projectId: "p", slug: "linked", updatedAt: 2, attentions: [], sessionRunning: true
       } })
       const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp, onQuickStart: noOp }))
-      expect(card).toContain("正在处理中…")
+      expect(card).toContain("正在执行")
       expect(card).not.toContain("开始")
     }
   })

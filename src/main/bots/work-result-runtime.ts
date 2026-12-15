@@ -407,6 +407,7 @@ export async function publishWorkResult(
   ].join("\n\n")
   const withLinks = (text: string) => [text, ...(suffix ? [suffix] : [])].join("\n\n")
   const content = withLinks(summary)
+  let boardNotified = false
   try {
     prepareMainThread()
     if (publication.responseMessageId) {
@@ -416,7 +417,7 @@ export async function publishWorkResult(
     } else {
       persistBotResultMessage(task.threadId, publication.id, content, task.createdAt, written)
     }
-    if (!host.acknowledgeWorkResultPublication(task.id)) return
+    if (!host.acknowledgeWorkResultPublication(task.id, () => { boardNotified = true })) return
   } catch (error) {
     if (signal.aborted || error instanceof BotError) throw error
     throw new RetryableBotWorkPublicationError({ cause: error })
@@ -425,6 +426,7 @@ export async function publishWorkResult(
   const ready = publication.kind === "ready"
   const reported = publication.kind === "reported"
   await announceBotResultMessage({
+    notify: !boardNotified,
     threadId: task.threadId,
     id: publication.responseMessageId ?? publication.id,
     content,

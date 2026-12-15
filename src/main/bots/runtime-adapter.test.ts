@@ -844,7 +844,7 @@ describe("Bot Runtime integration", () => {
       })
       else expect(receipt).toMatchObject({ deliveryScope: { kind: "task", threadId: source.threadId, onwardPublication: "retained" } })
       context.onFinalAssistant?.({ messageId: "real-final", finalText: "Report exists" })
-      expect(context.shouldRaiseCompletionAttention?.()).toBe(!reviewExpected)
+      expect(context.shouldRaiseCompletionAttention?.()).toBe(false)
       context.onRunTerminated?.({ outcome: "success", code: "done" })
       return { completion: Promise.resolve() }
     })
@@ -1876,10 +1876,7 @@ describe("Bot Runtime integration", () => {
       expect(context.extraSystemPrompt).not.toContain("旧审批快照")
       expect(context.extraSystemPrompt).not.toContain("任务唤醒来源")
       expect(context.additionalTools?.map(tool => tool.name)).toEqual(reference.additionalTools?.map(tool => tool.name))
-      expect(context.shouldRaiseCompletionAttention?.()).toBe(true)
-      fixture.isQuietTaskWakeup.mockReturnValueOnce(true)
       expect(context.shouldRaiseCompletionAttention?.()).toBe(false)
-      expect(fixture.isQuietTaskWakeup).toHaveBeenLastCalledWith(scheduled[index + 1].scheduleId)
     }
   })
 

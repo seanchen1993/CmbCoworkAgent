@@ -91,8 +91,7 @@ export class TaskBoardService {
       const context = [input.scope, input.projectId ?? "", search, status, input.hideChatOrigin ? "hide-chat" : ""]
       const before = readCursor(cursor, context)
       const limit = terminal(status) ? 30 : 50
-      const excluded = (kind === "running" && terminal(status)) ||
-        (kind === "attention" && terminal(status))
+      const excluded = kind === "running" && terminal(status)
       const rows = excluded ? [] : this.store.boardPageRows(scope, [status], limit + 1, search, before)
       const last = rows.length > limit ? rows[limit - 1] : undefined
       return [status, {
@@ -163,6 +162,8 @@ export class TaskBoardService {
   async get(workId: string) {
     if (typeof workId !== "string" || !workId.trim() || workId.length > 512)
       throw new BotError("INVALID_INPUT", "任务标识无效")
-    return this.projectItem(this.store.getBoardWork(workId))
+    const work = this.store.getBoardWork(workId)
+    const attachments = this.store.boardAttachments(work)
+    return this.projectItem(attachments?.length ? { ...work, attachments } : work)
   }
 }

@@ -75,6 +75,9 @@ const fixture = vi.hoisted(() => ({
   workSummaries: vi.fn(),
   batchComplete: vi.fn(),
   boardDeleteWork: vi.fn(),
+  boardTimeline: vi.fn(),
+  markBoardRead: vi.fn(),
+  correctBoardStatus: vi.fn(),
   commentBoardWork: vi.fn(),
   controlFeatureWork: vi.fn(),
   listBoardWorkWakeups: vi.fn(),
@@ -183,6 +186,21 @@ it("forwards batch completion only from the local desktop frame", () => {
   expect(() => register()("bots:board:batchComplete", "local", input)).toThrow("本机桌面")
   expect(call("bots:board:batchComplete", "local", input)).toEqual(result)
   expect(fixture.batchComplete).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("restricts timeline, read acknowledgements and status changes to the local desktop", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  for (const [key, handler, args] of [
+    ["timeline", fixture.boardTimeline, ["w", 45]],
+    ["markRead", fixture.markBoardRead, ["w", 22]],
+    ["correctStatus", fixture.correctBoardStatus, [{ workId: "w", status: "in_review" }]]
+  ] as const) {
+    const channel = "bots:board:" + key
+    expect(() => register()(channel, "local", ...args)).toThrow("本机桌面")
+    expect(handler).not.toHaveBeenCalled()
+    call(channel, "local", ...args)
+    expect(handler).toHaveBeenCalledExactlyOnceWith(...args)
+  }
 })
 it("forwards board comments only from the local desktop frame", () => {
   const frame = {}

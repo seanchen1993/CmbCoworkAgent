@@ -1410,6 +1410,7 @@ export function createLocalBotRunPort(
           const replyFiles = new Map<string, BotDeliveredFile>()
           // A tool call's assistant frame and its verified receipt can arrive in either order.
           // null means the receipt arrived first. A tool result releases an unmatched anchor.
+          const manualFiles = new Map<string, BotDeliveredFile[]>()
           const reviewDeliveryCalls = new Map<string, string | null>()
           const storageRoot = workAttachmentStorage(workspacePath, work)
           const historyStorage = work && !mock && !scope?.groupScopeId
@@ -1589,9 +1590,11 @@ export function createLocalBotRunPort(
           }
           const scheduledDelivery = task.origin.kind === "schedule" && task.origin.explicitSkill ? task.origin.delivery : undefined
           const armParentDelivery = () => {
-            if (reviewOwned || !work || simulated || process.env.CMB_BOT_WORK_RESULT_REVIEW === "0") return
+            if (reviewOwned || !work || work.taskOriginKind === "manual" || simulated || process.env.CMB_BOT_WORK_RESULT_REVIEW === "0") return
             const identity = verifiedWorkResultThread(getHost().getWork(bot.id, work.id))
-            reviewOwned = getHost().armWorkResultReview(task.id, identity.incarnation, true)
+            reviewOwned = work.boardStatus === "in_review"
+              ? getHost().armWorkResultReview(task.id, identity.incarnation, true, () => { reviewOwned = true })
+              : getHost().armWorkResultReview(task.id, identity.incarnation, true)
           }
           const captureDeliveredFiles = (files: BotDeliveredFile[], callId: string, _content?: string, selectedPaths?: readonly BotSelectedLocalFile[], selectedPeers?: readonly BotSelectedPeerFile[], disposition?: { interim?: boolean; selectionReason?: string }): BotFileCaptureReceipt | void => {
             if (scheduledDelivery) armParentDelivery()
@@ -1604,6 +1607,11 @@ export function createLocalBotRunPort(
               if (assistantMessageId) reviewDeliveryCalls.delete(callId)
               else reviewDeliveryCalls.set(callId, null)
             }
+            else if (work?.taskOriginKind === "manual" && ownWorkDelivery && !disposition?.interim) {
+              const messageId = reviewDeliveryCalls.get(callId)
+              if (messageId) getHost().recordBoardDelivery(task.id, { files, callId, messageId })
+              else manualFiles.set(callId, files)
+            }
             else if (!work && !peerResultOwner) getHost().publishImFiles(task.id, callId, files)
             if (ownWorkDelivery && files.length) getHost().recordBoardDelivery?.(task.id)
             captureReplyFiles(files, true, selectedPaths, selectedPeers)
@@ -1612,7 +1620,8 @@ export function createLocalBotRunPort(
                 if (file.attachmentPath) currentDeliverySnapshots.set(file.attachmentPath, file)
             if (work) return {
               deliveryScope: { kind: "task", threadId: task.threadId, onwardPublication: reviewOwned ? "pending_review" : "retained" },
-              deliveryNote: "Files are retained in this task. Only the parent Bot's selected deliverables can be published to the original audience. This receipt confirms local retention."
+              deliveryNote: work.taskOriginKind === "manual" ? "Files are retained in this task for the user."
+                : "Files are retained in this task. Only the parent Bot's selected deliverables can be published to the original audience. This receipt confirms local retention."
             }
           }
           const captureReturnedFiles = (files: BotDeliveredFile[], selectedPaths?: readonly BotSelectedLocalFile[], selectedPeers?: readonly BotSelectedPeerFile[]): void => {
@@ -1812,8 +1821,9 @@ export function createLocalBotRunPort(
             roomReference
           const workInputs = task.origin.kind === "work" && task.origin.sourceContext
             ? host.workInputContext(task.id) : undefined
-          const allowWorkOutcome = Boolean(task.workId && (!simulated ||
-            (work?.completionPolicy && work.completionPolicy !== "chat_continuous")))
+          const allowWorkOutcome = Boolean(task.workId && !work?.featureSlug &&
+            (task.origin.kind === "user" || task.origin.kind === "work" || task.origin.kind === "schedule") &&
+            (work?.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
           const channelPolicy = simulated
               ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome, Boolean(task.workId))
               : {
@@ -2005,7 +2015,7 @@ export function createLocalBotRunPort(
               },
               createManagedTransportAgentRunDelivery({
                 mirror(threadId, event) {
-                  if ((reviewOwned || scheduledDelivery) && !signal.aborted && threadId === task.threadId &&
+                  if ((reviewOwned || scheduledDelivery || work?.taskOriginKind === "manual") && !signal.aborted && threadId === task.threadId &&
                       event.type === "turn-messages") {
                     for (const message of event.messages) {
                       if (message.role === "tool" && message.tool_call_id &&
@@ -2015,7 +2025,11 @@ export function createLocalBotRunPort(
                       for (const call of message.tool_calls ?? []) {
                         if (!call || typeof call !== "object" || !("name" in call) || call.name !== "bot_deliver_files" ||
                             !("id" in call) || typeof call.id !== "string") continue
-                        if (reviewDeliveryCalls.get(call.id) === null) {
+                        const files = manualFiles.get(call.id)
+                        if (files) {
+                          getHost().recordBoardDelivery(task.id, { files, callId: call.id, messageId: message.id })
+                          manualFiles.delete(call.id)
+                        } else if (reviewDeliveryCalls.get(call.id) === null) {
                           getHost().recordWorkResultEvidence(task.id, { callId: call.id, assistantMessageId: message.id })
                           reviewDeliveryCalls.delete(call.id)
                         } else {
@@ -2126,7 +2140,8 @@ export function createLocalBotRunPort(
                     const forwardedFollowUp = task.origin.kind === "work" && task.origin.dispatch === "follow_up"
                     const assigned = forwardedFollowUp || (task.origin.kind === "work" && task.origin.dispatch === "create") ||
                       (task.origin.kind === "user" && work?.completionPolicy !== "auto_on_criteria" &&
-                        (task.requestId === `work-start-${work?.id}` || work?.resultReviewState || task.origin.groupReplySource))
+                        (task.requestId === `work-start-${work?.id}` || task.requestId.startsWith("board-reject-") ||
+                          work?.resultReviewState || work?.boardStatus === "in_review" || task.origin.groupReplySource))
                     if (assigned) armParentDelivery()
                     // A Hook rewrite does not carry a verified mapping to the original selection.
                     // Keep selected identities out of the user text, memory, and attachment receipt.
@@ -2259,7 +2274,8 @@ export function createLocalBotRunPort(
                     waiting(false)
                   }
                 },
-                extraSystemPrompt: buildBotPrompt(bot, task, workspacePath, promptMemories, work ? getHost().workPromptGoal(bot.id, work.id) : undefined, workflowHandoff) +
+                extraSystemPrompt: buildBotPrompt(bot, task, workspacePath, promptMemories, work ? getHost().workPromptGoal(bot.id, work.id) : undefined, workflowHandoff,
+                  allowWorkOutcome ? work : undefined) +
                   (communication ? "" : eventContext),
                 botTurnContext: communication || projectKnowledgeContext ? {
                   event: resultContext ? "task_result_review" : reporting ? "task_result" : task.origin.kind === "introduction" ? "introduction" : "user_request",
@@ -2534,9 +2550,7 @@ export function createLocalBotRunPort(
                       ? { processMessageId: output.messageId } : { finalMessageId: output.messageId })
                 },
                 shouldRaiseCompletionAttention: () => {
-                  if (workflowRegistrationError || reviewOwned || resultContext) return false
-                  if (task.origin.kind === "schedule" && task.origin.taskWakeup && getHost().isQuietTaskWakeup(task.id))
-                    return false
+                  if (task.workId || workflowRegistrationError || reviewOwned || resultContext) return false
                   if (replyFiles.size || hasPublicContribution) return true
                   if (dispatchAcknowledged) return false
                   if (

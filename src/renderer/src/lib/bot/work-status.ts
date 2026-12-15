@@ -1,4 +1,4 @@
-import type { BotWorkSummary } from "../../../../shared/bots/work"
+import type { BotWorkBoardStatus, BotWorkSummary } from "../../../../shared/bots/work"
 import { splitBotInlineReasoning } from "../bot-inline-reasoning"
 
 interface BotWorkStatusPresentation {
@@ -15,66 +15,78 @@ export function getConversationTaskLifecycleAction(
   return work.state === "completed" || work.dispatchStopped ? "continue" : "complete"
 }
 
-export function resolveBotWorkStatus(work: BotWorkSummary): BotWorkStatusPresentation {
-  const { executionState, resultReviewState } = work
+export const BOARD_LABELS: Record<BotWorkBoardStatus, string> = {
+  todo: "待办",
+  in_progress: "进行中",
+  in_review: "审核中",
+  blocked: "已阻塞",
+  done: "已完成",
+  cancelled: "已取消"
+}
 
-  if (work.boardStatus === "cancelled") return { label: "已取消", tone: "idle", icon: "stopped" }
-  if (work.deletionPending) return { label: "删除待完成", tone: "error", icon: "alert" }
-  if (work.state === "completed") return { label: "已完成", tone: "complete", icon: "complete" }
-  const live = work.execution
-  if (live && !["idle", "not_started", "unavailable"].includes(live.phase)) {
-    if (live.phase.startsWith("waiting_")) return { label: live.label, tone: "attention", icon: "waiting" }
-    if (live.runActive || live.phase === "background") return { label: live.label, tone: "active", icon: "running" }
-    if (["failed", "interrupted", "outcome_unknown"].includes(live.phase)) return { label: live.label, tone: "error", icon: "alert" }
-    if (live.phase === "cancelled") return { label: live.label, tone: "idle", icon: "stopped" }
+export function isBoardWorkRunning(work: BotWorkSummary): boolean {
+  if (work.pendingApprovalRequestId != null || work.boardStatus === "blocked") return false
+  if (work.projectId && work.featureSlug && work.featureSnapshot) {
+    const hasBlockingAttention = work.featureSnapshot.attentions.some(
+      attention =>
+        attention.kind === "approval" ||
+        attention.kind === "question" ||
+        attention.kind === "human_gate" ||
+        attention.kind === "biz_retry"
+    )
+    if (hasBlockingAttention) return false
+    if (work.featureSnapshot.sessionRunning || work.featureSnapshot.managedRun?.status === "running") return true
+    if (work.featureSnapshot.sessions?.some(session => session.phase === "running")) return true
   }
-  // An explicit user turn can still execute while automatic dispatch is stopped.
-  if (executionState === "waiting_user") return { label: "等待你处理", tone: "attention", icon: "waiting" }
-  if (executionState === "running") return { label: "正在处理", tone: "active", icon: "running" }
-  if (executionState === "queued") return { label: "等待执行", tone: "idle", icon: "queued" }
-  const uncertainOutcome = executionState === "outcome_unknown" || executionState === "interrupted"
-  // A resumed review can verify saved results without rewriting the execution's history.
-  const hasReviewUpdate = resultReviewState === "waiting" || resultReviewState === "checking" ||
-    work.resultNeedsUser || work.resultConclusion?.unavailableDependency ||
-    (!work.userControl && !!work.resultConclusion && work.resultConclusion.kind !== "reported")
-  if (uncertainOutcome && (work.dispatchStopped || !hasReviewUpdate))
-    return { label: "需要核对结果", tone: "error", icon: "alert" }
-  if (work.dispatchStopped) {
-    const label = work.backgroundBusy || work.pendingPeers > 0 ? "正在停止" : "已停止"
-    return { label, tone: "idle", icon: "stopped" }
-  }
-  if (work.pendingPeers > 0) return { label: "协作中", tone: "active", icon: "idle" }
-  if (work.resultNeedsUser)
-    return { label: "成果需确认", tone: "attention", icon: "alert" }
-  // Old/bounded receipts can retain a leading, even truncated, reasoning block.
-  // Use the same visible body as Bot chat without rewriting the saved result.
-  const summary = work.resultConclusion ? splitBotInlineReasoning(work.resultConclusion.summary).body : undefined
-  if (work.resultConclusion?.unavailableDependency)
-    return { label: "成果待核对", tone: "attention", icon: "alert", summary }
-  const blockedSummary = !work.userControl && work.resultConclusion?.kind === "blocked"
-    ? { summary } : {}
-  const deliveredWithServices = !work.userControl && work.resultConclusion?.kind === "ready" &&
-    work.resultConclusion.backgroundServicesOnly === true
-  if (work.backgroundBusy && !work.readyServiceState && !deliveredWithServices)
-    return { label: "后台处理中", tone: "active", icon: "idle", ...blockedSummary }
-  if (resultReviewState === "checking") return { label: "正在整理结果", tone: "active", icon: "running" }
-  if (resultReviewState === "waiting") return { label: "等待回传", tone: "idle", icon: "queued" }
-  if (resultReviewState === "interrupted") return { label: "回传已中断", tone: "error", icon: "alert" }
-  if (work.userControl && work.userControl.heldInputs > 0)
-    return { label: "等待归还", tone: "idle", icon: "queued" }
-  if (work.resultConclusion && !work.userControl && (executionState === "completed" || uncertainOutcome ||
-      (executionState === "failed" && work.resultConclusion.kind === "ready"))) {
-    const { kind } = work.resultConclusion
-    if (kind === "reported") return { label: "结果已回传", tone: "idle", icon: "idle", summary }
-    return kind === "ready"
-      ? { label: "成果已就绪", tone: "complete", icon: "ready", summary }
-      : { label: "成果待核对", tone: "attention", icon: "alert", summary }
-  }
-  if (work.readyServiceState === "result_ready")
-    return { label: "成果已就绪", tone: "complete", icon: "ready" }
-  // A turn can complete silently or produce no visible reply.
-  if (executionState === "completed" || live?.phase === "idle") return { label: live?.phase === "idle" ? "已回复" : "本轮已结束", tone: "idle", icon: "idle" }
-  if (executionState === "failed") return { label: "执行失败", tone: "error", icon: "alert", ...blockedSummary }
-  if (executionState === "cancelled") return { label: "已停止", tone: "idle", icon: "stopped" }
-  return { label: "空闲", tone: "idle", icon: "idle" }
+  return work.execution ? work.execution.phase === "running" : work.executionState === "running"
+}
+
+export function boardRuntimeLabel(work: BotWorkSummary) {
+  const running = isBoardWorkRunning(work)
+  if (work.featureSlug && running) return "正在执行"
+  if (work.boardStatus === "cancelled" || work.boardStatus === "done" || work.state === "completed") return
+  if (work.pendingApprovalRequestId || work.execution?.waitingFor?.length || work.executionState === "waiting_user" ||
+      work.resultNeedsUser || work.featureSnapshot?.attentions.length) return "待你处理"
+  const serviceOnly = work.readyServiceState === "result_ready" ||
+    (work.resultConclusion?.kind === "ready" && work.resultConclusion.backgroundServicesOnly)
+  if (running || work.resultReviewState === "checking") return "正在执行"
+  if (work.executionState === "queued" || work.execution?.phase === "queued" ||
+      work.resultReviewState === "waiting" || work.userControl?.heldInputs) return "排队中"
+  if (work.pendingPeers > 0 || (!serviceOnly && (work.backgroundBusy || work.execution?.phase === "background")))
+    return "正在执行"
+  return undefined
+}
+
+export function boardProgress(work: BotWorkSummary): string | undefined {
+  if (work.pendingApprovalRequestId) return "待你批准本机操作"
+  if (work.blockedInfo?.kind === "user_input") return "需要你回答问题"
+  if (work.blockedInfo?.kind === "browser") return "浏览器等待接管"
+  if (work.boardStatus === "blocked") return work.blockedInfo?.reason ?? "需要你处理"
+  if (work.boardStatus === "in_review") return work.reviewInfo?.summary || work.lastCheck?.summary || "待你验收"
+  if (work.resultNeedsUser) return work.resultNeedsUser
+  if (work.resultConclusion?.unavailableDependency) return splitBotInlineReasoning(work.resultConclusion.summary).body
+  if (work.state !== "completed" && work.dispatchStopped) return "已暂停"
+  if (work.userControl) return "人工接管中"
+  const previous = isBoardWorkRunning(work) ? undefined : work.resultConclusion?.summary
+  const raw = work.lastCheck?.summary || work.latestComment?.summary || previous
+  return raw ? splitBotInlineReasoning(raw).body.trim().split("\n")[0] : undefined
+}
+
+export function resolveBotWorkStatus(work: BotWorkSummary): BotWorkStatusPresentation {
+  const status = work.boardStatus ?? (work.state === "completed" ? "done" : "in_progress")
+  const runtime = boardRuntimeLabel(work)
+  const summary = boardProgress(work)
+  const label = runtime ? BOARD_LABELS[status] + " · " + runtime : BOARD_LABELS[status]
+  const base = { label, ...(summary !== undefined ? { summary } : {}) }
+  if (status === "cancelled") return { ...base, tone: "idle", icon: "stopped" }
+  if (status === "done") return { ...base, tone: "complete", icon: "complete" }
+  if (runtime === "正在执行") return { ...base, tone: "active", icon: "running" }
+  if (runtime === "排队中") return { ...base, tone: "idle", icon: "queued" }
+  if (runtime === "待你处理") return { ...base, tone: "attention", icon: "waiting" }
+  if (work.deletionPending || work.resultReviewState === "interrupted" ||
+      work.resultConclusion?.unavailableDependency || work.executionState === "failed" ||
+      work.executionState === "interrupted" || work.executionState === "outcome_unknown")
+    return { ...base, tone: "error", icon: "alert" }
+  if (status === "in_review" || status === "blocked") return { ...base, tone: "attention", icon: "waiting" }
+  return { ...base, tone: "idle", icon: work.dispatchStopped ? "stopped" : "idle" }
 }

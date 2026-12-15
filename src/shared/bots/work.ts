@@ -1,3 +1,4 @@
+import type { BotDeliveredFile, BotDeliveredFileSource } from "./file-delivery"
 import type { BotWorkConversationLink } from "./conversation"
 import type { BotTask, BotTaskState, BotConversationActivity, BotMessageMention, BotSchedule, BotScheduleInput, BotTaskWakeup } from "./contracts"
 import type { BotMockSource } from "./mock-channel"
@@ -86,7 +87,25 @@ export interface BotBoardFeatureCutoverNotice {
   dismissed: boolean
 }
 
+export type BotBoardActor = "user" | "bot" | "system"
+export interface BotBoardEvent {
+  id: number
+  createdAt: number
+  actor: BotBoardActor
+  body: string
+  kind: "comment" | "status"
+  fromStatus: BotWorkBoardStatus | null
+  toStatus: BotWorkBoardStatus | null
+}
+export interface BotBoardTimeline {
+  items: BotBoardEvent[]
+  beforeId: number | null
+  commentCount: number
+}
+
 export interface BotWorkBoardProjection {
+  readonly latestComment?: { summary: string; createdAt: number }
+  readonly unreadEventId?: number
   readonly spaceId: string | null
   readonly entityType?: BotSpaceEntityType | null
   readonly entityId?: string | null
@@ -252,7 +271,11 @@ export function matchesBotWorkAudience(work: Pick<BotWorkItem, "source" | "audie
 }
 
 export type BotBoardWorkSummary = BotWorkSummary & BotWorkBoardProjection
-export type BotBoardWorkItem = BotWorkItem & BotWorkBoardProjection
+export interface BotBoardAttachment {
+  file: BotDeliveredFile
+  source: BotDeliveredFileSource
+}
+export type BotBoardWorkItem = BotWorkItem & BotWorkBoardProjection & { attachments?: BotBoardAttachment[] }
 export type BotBoardScope = "all" | "running" | "attention" | "unassigned" | "project" | "archived_history"
 export interface BotBoardQuery {
   scope: BotBoardScope
@@ -378,7 +401,15 @@ export interface BotBoardPendingApproval {
   gitCommit?: BotBoardPendingApprovalGitCommit
 }
 
+export type BotBoardCorrection = BotBoardWorkOperation & (
+  | { status: "blocked"; reason: string }
+  | { status: "in_review" | "in_progress" }
+)
+
 export interface BotBoardClient {
+  correctStatus(input: BotBoardCorrection): Promise<BotBoardWorkItem>
+  markRead(workId: string, throughEventId: number): Promise<void>
+  timeline(workId: string, beforeId?: number): Promise<BotBoardTimeline>
   featureWorkId(projectId: string, slug: string): Promise<string | null>
   getFeatureDetail(workId: string): Promise<BotWorkFeatureSnapshot | null>
   listWakeups(workId: string): Promise<BotSchedule[]>

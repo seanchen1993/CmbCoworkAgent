@@ -10,7 +10,7 @@ import { TaskCard } from "./TaskCard"
 import { TaskCreateDialog } from "./TaskCreateDialog"
 import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
-import { answerBoardQuestion, boardCreationState, completeAgedBoardWorks, openBoardExecution, projectBoardCommentHistory, readBoardQuestion, sendBoardProgress, splitBoardColumn, taskDraftFields } from "./board-actions"
+import { answerBoardQuestion, boardCreationState, completeAgedBoardWorks, openBoardExecution, readBoardQuestion, sendBoardProgress, splitBoardColumn, taskDraftFields } from "./board-actions"
 import { makeBoardQuery, nextBoardQuery } from "./use-task-board"
 
 vi.mock("@radix-ui/react-dialog", async importOriginal => ({
@@ -69,7 +69,7 @@ const multiQuestion: BotWorkQuestion = {
 }
 
 describe("任务看板交互", () => {
-  it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即检查，并在概览显示最近核查", () => {
+  it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即执行一次，并在概览显示最新进展", () => {
     const plan: BotSchedule = {
       id: "human-plan", botId: "bot-a", workId: "work-1", frequency: "weekdays", runAtTime: "09:00",
       name: "任务定时计划", message: "跟进财务", enabled: true, version: 1,
@@ -87,15 +87,17 @@ describe("任务看板交互", () => {
         client, work, onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
       }))
       expect(overviewMarkup).toContain('aria-label="任务要求"')
-      expect(overviewMarkup).toContain('aria-label="最近核查"')
+      expect(overviewMarkup).toContain('aria-label="最新进展"')
       expect(overviewMarkup).toContain("此前没有变化")
+      expect(overviewMarkup).not.toContain("标记完成")
+      expect(overviewMarkup.match(/立即执行一次/g)).toHaveLength(1)
 
       const scheduleMarkup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
         client, work, initialTab: "schedule", onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
       }))
       expect(scheduleMarkup).toContain('aria-label="定时计划"')
       for (const label of ["仅提醒我", "工作日 09:00", "跟进财务", "2026-12-03 09:00:00", "Bot 预约的下一次检查",
-        "2026-12-03 10:00:00", "等待审批结果", "立即检查", "编辑", "删除", "改期", "取消预约", "添加定时计划"]) {
+        "2026-12-03 10:00:00", "等待审批结果", "立即执行一次", "编辑", "删除", "改期", "取消预约", "添加定时计划"]) {
         expect(scheduleMarkup).toContain(label)
       }
       const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: vi.fn() }))
@@ -210,23 +212,18 @@ describe("任务看板交互", () => {
     expect(markup).not.toContain("折叠之外的结论")
     expect(markup).toContain("确认完成")
     expect(markup).toContain("提修改意见")
-    expect(markup).toContain("输入修改意见，或直接补充说明…")
+    expect(markup).toContain("提问或补充要求…")
   })
 
-  it("评论历史只展示公开的用户与 Bot 文本", () => {
-    const created_at = new Date(0)
-    const history = projectBoardCommentHistory([
-      { id: "system", role: "system", content: "内部系统提示", created_at },
-      { id: "user", role: "user", content: "请核对验收材料", created_at },
-      { id: "tools", role: "assistant", content: "", created_at },
-      { id: "tool", role: "tool", content: "内部工具结果", created_at },
-      { id: "bot", role: "assistant", content: "<think>内部思考</think>已核对两份材料", created_at },
-      { id: "silent", role: "assistant", content: "BOT_ROUTINE_SILENT", created_at }
-    ])
-    expect(history).toEqual([
-      { id: "user", role: "user", content: "请核对验收材料" },
-      { id: "bot", role: "assistant", content: "已核对两份材料" }
-    ])
+  it("拖拽时在详情确认停用定时计划、填写阻塞原因或输入返工意见", () => {
+    const render = (initialPrompt: "finish" | "block" | "revise") => renderToStaticMarkup(createElement(TaskDetailDrawer, {
+      client, work: boardWork({ boardStatus: initialPrompt === "revise" ? "in_review" : "in_progress",
+        nextWakeupAt: 2000, nextWakeupMode: "check_in" }), initialPrompt,
+      onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(render("finish")).toContain("完成并停用")
+    expect(render("block")).toContain('aria-label="阻塞原因"')
+    expect(render("revise")).toContain("输入修改意见，发送后退回给 Bot 返工")
   })
 
   it("七天以上的待审批或运行中聊天任务留在进行中列", () => {

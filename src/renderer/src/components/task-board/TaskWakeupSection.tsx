@@ -5,8 +5,7 @@ import { Input } from "@/components/ui/input"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient, BotSchedule, BotScheduleInput, BotTaskWakeup } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkItem, SaveBotWorkWakeupInput } from "../../../../shared/bots/work"
-import { boardOperation } from "./board-actions"
-import { formatBoardTime, hasUnfinishedBoardExecution } from "./board-format"
+import { formatBoardTime } from "./board-format"
 import { useBoardRead } from "./use-task-board"
 
 const modes: Record<BotTaskWakeup["mode"], string> = {
@@ -127,7 +126,6 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
   if (!board) return null
   const locked = busy || disabled
   const editable = work.boardStatus !== "done" && work.boardStatus !== "cancelled"
-  const canCheck = work.boardStatus === "in_progress" && !hasUnfinishedBoardExecution(work)
   const followup = value?.find(schedule => schedule.enabled && schedule.taskWakeup?.createdBy === "bot")
   const plans = value?.filter(schedule => schedule.taskWakeup?.createdBy === "user") ?? []
   const run = async (action: () => Promise<unknown>, closeForm = false) => {
@@ -151,9 +149,6 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
     <section className="space-y-3 border-t border-border pt-4 first:border-t-0 first:pt-0" aria-label="定时计划">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">定时计划</h3>
-        {canCheck && <Button type="button" size="sm" variant="outline" disabled={locked || work.dispatchStopped}
-          title={work.dispatchStopped ? "任务已暂停" : undefined}
-          onClick={() => void run(() => board.checkNow(boardOperation(work)))}>立即检查</Button>}
       </div>
       {(error || readError) && <p role="alert" className="text-xs text-destructive">{error || readError}</p>}
       {!value && !readError && <p role="status" className="text-xs text-muted-foreground">正在读取定时计划…</p>}

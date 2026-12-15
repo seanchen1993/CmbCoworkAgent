@@ -1,5 +1,5 @@
 import "../bots/bots.css"
-import { useCallback, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -18,6 +18,8 @@ import {
   Trash2,
   XCircle
 } from "lucide-react"
+import { BotDeliveredFile } from "../bots/BotDeliveredFile"
+import { BotMessageFilePreview } from "../bots/BotMessageFilePreview"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DialogTitle } from "@/components/ui/dialog"
@@ -25,6 +27,7 @@ import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import { AgentGitCommitDialog } from "@/components/chat/AgentGitCommitDialog"
+import { Input } from "@/components/ui/input"
 import { UserInputRequestDialog } from "@/components/chat/UserInputRequestDialog"
 import { BizRetryDecisionCard } from "@/components/harness-board/BizRetryNotice"
 import { refreshAppNotifications } from "@/lib/harness-notifications"
@@ -42,10 +45,13 @@ import {
   type BotWorkFeatureAttention
 } from "../../../../shared/bots/work"
 import { BotBrowserHelpCard } from "../bots/BotBrowserHelpCard"
-import { BOARD_LABELS, formatBoardTime, hasUnfinishedBoardExecution } from "./board-format"
+import { boardRuntimeLabel, boardProgress } from "@/lib/bot/work-status"
+import { boardStatusTargets, BOARD_LABELS, formatBoardTime, hasUnfinishedBoardExecution } from "./board-format"
 import {
   answerBoardQuestion,
   boardOperation,
+  boardMoveAction,
+  type BoardMovePrompt,
   FEATURE_MODEL_OPTIONS,
   FEATURE_SESSION_PHASE_LABELS,
   isFeatureBoardWork,
@@ -57,9 +63,28 @@ import {
   type OpenWorkThread
 } from "./board-actions"
 import { useBoardRead, useProjectBotConfig } from "./use-task-board"
-import { TaskCommentTimeline, TaskStickyComposer, useBoardCommentHistory } from "./TaskProgressComments"
+import { TaskCommentTimeline, TaskStickyComposer } from "./TaskProgressComments"
 import { decideFeatureHumanGate, openBoardFeature, TaskFeatureSection } from "./TaskFeatureSection"
 import { TaskWakeupSection } from "./TaskWakeupSection"
+
+function useBoardCommentHistory(client: BotClient, work: BotBoardWorkItem) {
+  const id = work.id
+  const scope = useMemo(() => ({ client, id }), [client, id])
+  const [pages, setPages] = useState(1)
+  const read = useCallback(async () => {
+    const board = client.board!
+    const page = await board.timeline(id)
+    for (let i = 1; i < pages && page.beforeId; i++) {
+      const older = await board.timeline(id, page.beforeId)
+      page.items.unshift(...older.items)
+      page.beforeId = older.beforeId
+    }
+    return page
+  }, [client, id, pages])
+  const history = useBoardRead(client, !isFeatureBoardWork(work) && client.board ? read : null,
+    "无法读取任务进展。", scope)
+  return { ...history, loadMore: () => setPages(count => count + 1) }
+}
 
 export type TaskDetailTab = "overview" | "discussion" | "schedule"
 
@@ -123,6 +148,8 @@ export interface TaskDetailContentProps {
   work: BotBoardWorkItem
   projectName?: string
   initialTab?: TaskDetailTab
+  initialPrompt?: BoardMovePrompt
+  readEventId?: number
   inDialog?: boolean
   closeButton?: ReactNode
   onOpenWorkThread: OpenWorkThread
@@ -137,6 +164,8 @@ export function TaskDetailContent({
   work: currentWork,
   projectName,
   initialTab = "overview",
+  initialPrompt,
+  readEventId,
   inDialog = false,
   closeButton,
   onOpenWorkThread,
@@ -154,9 +183,12 @@ export function TaskDetailContent({
   const [menuOpen, setMenuOpen] = useState(false)
   const [featureStartMenuOpen, setFeatureStartMenuOpen] = useState(false)
   const [selectedFeatureThreadId, setSelectedFeatureThreadId] = useState<string | null>(null)
-  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [statusOpen, setStatusOpen] = useState(false)
+  const [confirmFinish, setConfirmFinish] = useState(initialPrompt === "finish")
+  const [blockReason, setBlockReason] = useState<string | null>(initialPrompt === "block" ? "" : null)
+  const [confirmCancel, setConfirmCancel] = useState(initialPrompt === "cancel")
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [revisionMode, setRevisionMode] = useState(false)
+  const [revisionMode, setRevisionMode] = useState(initialPrompt === "revise")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [answering, setAnswering] = useState(false)
@@ -168,7 +200,16 @@ export function TaskDetailContent({
   const commentInput = useRef<HTMLTextAreaElement>(null)
 
   const board = client.board
+  const [initialUnread] = useState(currentWork.unreadEventId)
+  const through = inDialog ? initialUnread : readEventId
+  useEffect(() => {
+    if (!through || through !== currentWork.unreadEventId || !board) return
+    void board.markRead(currentWork.id, through).catch(cause => setError(botErrorMessage(cause, "无法标为已读。")))
+  }, [board, currentWork.id, currentWork.unreadEventId, through])
   const status = work.boardStatus
+  const targets = boardStatusTargets(work)
+  const runtime = boardRuntimeLabel(work)
+  const progress = boardProgress(work)
   const isFeatureCard = isFeatureBoardWork(work)
   const canEditGoal = status === "todo" || (isFeatureCard && status === "in_progress")
   const canEditTitle = !isFeatureCard && status !== "cancelled"
@@ -240,8 +281,7 @@ export function TaskDetailContent({
     ? questionSendError?.message
     : undefined
 
-  const { value: messages, error: historyError, refresh: refreshHistory } = useBoardCommentHistory(client, work)
-  const latestBotReply = messages ? [...messages].reverse().find(msg => msg.role === "assistant") : undefined
+  const { value: timeline, error: historyError, refresh: refreshHistory, loadMore } = useBoardCommentHistory(client, work)
 
   const answerQuestion = async (response: UserInputResponse) => {
     if (!question || answering || response.requestId !== question.request.requestId)
@@ -288,7 +328,7 @@ export function TaskDetailContent({
   const showDisabledDeleteHint = status === "in_progress" && runningOrBusy
   const canCancel = !isFeatureCard && status !== "done" && status !== "cancelled"
   const showCheckNow = !isFeatureCard && status === "in_progress" && !runningOrBusy && !work.dispatchStopped &&
-    (work.nextWakeupAt != null || work.lastCheck?.status === "waiting_external")
+    (effectiveTab === "schedule" || work.nextWakeupAt != null || work.lastCheck?.status === "waiting_external")
   const resolvedProjectName = projectName ?? (work.workspace?.kind === "project" ? work.workspace.projectName : undefined)
 
   const handledAttentionKinds = new Set<BotWorkFeatureAttention["kind"]>()
@@ -320,6 +360,7 @@ export function TaskDetailContent({
     if (!board) return
     void run(() => board[action](boardOperation(work)), () => {
       setConfirmCancel(false)
+      setConfirmFinish(false)
       setRevisionMode(false)
       if (isFeatureCard) refreshFeatureDetail()
       if (action === "acceptReview") onResolved?.()
@@ -429,6 +470,22 @@ export function TaskDetailContent({
     requestAnimationFrame(() => commentInput.current?.focus())
   }
 
+  const move = (target: BotWorkBoardStatus) => {
+    setStatusOpen(false)
+    const action = boardMoveAction(work, target)
+    if (!action || !board) return
+    setBlockReason(null)
+    setConfirmFinish(false)
+    setConfirmCancel(false)
+    if (action === "cancel") setConfirmCancel(true)
+    else if (action === "block") setBlockReason("")
+    else if (action === "revise") focusRevisionInput()
+    else if (action === "review" || action === "unblock") {
+      void run(() => board.correctStatus({ ...boardOperation(work), status: action === "review" ? "in_review" : "in_progress" }))
+    } else if (target === "done" && work.nextWakeupAt != null) setConfirmFinish(true)
+    else act(action)
+  }
+
   const saveField = (field: TaskTextField, value: string) => {
     if (!board || busy || drafts[field] === undefined) return
     const text = value.trim()
@@ -486,7 +543,7 @@ export function TaskDetailContent({
 
   const detailTabs: Array<{ id: TaskDetailTab; label: string; count?: number }> = [
     { id: "overview", label: "概览" },
-    { id: "discussion", label: "进展与讨论", count: isFeatureCard ? featureSessions.length : messages?.length },
+    { id: "discussion", label: "进展与讨论", count: isFeatureCard ? featureSessions.length : timeline?.commentCount },
     ...(showScheduleTab
       ? [{ id: "schedule" as const, label: isFeatureCard ? "同步设置" : "定时与同步" }]
       : [])
@@ -497,9 +554,23 @@ export function TaskDetailContent({
       {/* Clean single-row top header */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <Badge variant="outline" className={cn("shrink-0 rounded-full px-2 py-0.5 text-xs font-medium", STATUS_BADGE_STYLES[status])}>
+          {board && targets.length ? (
+            <Popover open={statusOpen} onOpenChange={setStatusOpen}>
+              <PopoverTrigger asChild>
+                <button aria-label="切换任务状态" disabled={busy}
+                  className={cn("inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium", STATUS_BADGE_STYLES[status])}>
+                  {BOARD_LABELS[status]}<ChevronDown className="size-3" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-36 p-1">
+                {targets.map(target => <button key={target} className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
+                  onClick={() => move(target)}>{BOARD_LABELS[target]}</button>)}
+              </PopoverContent>
+            </Popover>
+          ) : <Badge variant="outline" className={cn("shrink-0 rounded-full", STATUS_BADGE_STYLES[status])}>
             {BOARD_LABELS[status]}
-          </Badge>
+          </Badge>}
+          {runtime && <span className="shrink-0 text-xs text-muted-foreground">{runtime}</span>}
           <span className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">{work.taskKey}</span>
           {resolvedProjectName && (
             <>
@@ -616,6 +687,27 @@ export function TaskDetailContent({
         )}
         {canEditTitle && board ? renderField("title") : !inDialog && (
           <h2 className="break-words text-lg font-semibold leading-snug tracking-tight">{work.title}</h2>
+        )}
+
+        {blockReason !== null && targets.includes("blocked") && board && (
+          <form className="flex gap-2" onSubmit={event => {
+            event.preventDefault()
+            if (blockReason.trim()) void run(() => board.correctStatus({
+              ...boardOperation(work), status: "blocked", reason: blockReason.trim()
+            }), () => setBlockReason(null))
+          }}>
+            <Input required maxLength={1000} placeholder="阻塞原因" aria-label="阻塞原因" value={blockReason}
+              onChange={event => setBlockReason(event.target.value)} className="min-w-0 flex-1 rounded-md border px-2 text-sm" />
+            <Button size="sm" disabled={busy || !blockReason.trim()}>确认阻塞</Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setBlockReason(null)}>取消</Button>
+          </form>
+        )}
+        {confirmFinish && targets.includes("done") && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
+            <span className="mr-auto">完成任务将停用后续定时计划。</span>
+            <Button size="sm" disabled={busy} onClick={() => act(status === "in_review" ? "acceptReview" : "complete")}>完成并停用</Button>
+            <Button size="sm" variant="ghost" onClick={() => setConfirmFinish(false)}>返回</Button>
+          </div>
         )}
 
         {/* Inline cancel confirmation */}
@@ -1099,7 +1191,7 @@ export function TaskDetailContent({
               </Button>
             ) : (
               <>
-                <Button
+                {work.nextWakeupAt == null && <Button
                   size="sm"
                   className="rounded-lg"
                   data-board-primary-action={!hasFocusedDecisionCard ? "complete" : undefined}
@@ -1108,11 +1200,11 @@ export function TaskDetailContent({
                 >
                   <CheckCircle2 className="size-3.5" aria-hidden="true" />
                   标记完成
-                </Button>
+                </Button>}
                 {showCheckNow && (
                   <Button size="sm" variant="outline" className="rounded-lg" disabled={busy || !board} onClick={() => act("checkNow")}>
                     <RefreshCw className="size-3.5" aria-hidden="true" />
-                    立即核查
+                    立即执行一次
                   </Button>
                 )}
               </>
@@ -1133,13 +1225,13 @@ export function TaskDetailContent({
                 size="sm"
                 className="rounded-lg"
                 data-board-primary-action={!hasFocusedDecisionCard ? "accept-review" : undefined}
-                disabled={busy || !board}
-                onClick={() => act("acceptReview")}
+                disabled={busy || !board || pending}
+                onClick={() => move("done")}
               >
                 <CheckCircle2 className="size-3.5" aria-hidden="true" />
                 确认完成
               </Button>
-              <Button size="sm" variant="outline" className="rounded-lg" disabled={busy} onClick={focusRevisionInput}>
+              <Button size="sm" variant="outline" className="rounded-lg" disabled={busy || pending} onClick={focusRevisionInput}>
                 提修改意见
               </Button>
             </div>
@@ -1197,6 +1289,21 @@ export function TaskDetailContent({
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
         {effectiveTab === "overview" && (
           <>
+            {!isFeatureCard && status !== "in_review" && status !== "blocked" &&
+              (!work.resultConclusion || work.lastCheck || work.latestComment || work.nextWakeupAt != null) &&
+              <section aria-label="最新进展" className="space-y-2">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span className="font-medium">最新进展</span>
+                {work.lastCheck && <span>{formatBoardTime(work.lastCheck.checkedAt)}</span>}
+              </div>
+              <p className="break-words text-sm">{progress || (status === "todo" ? "尚未开始" : "暂无进展")}</p>
+              {status === "in_progress" && !work.dispatchStopped && work.nextWakeupAt != null && (
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Clock className="size-3.5" />
+                  {work.nextWakeupMode === "remind_only" ? "下次提醒" : "下次执行"} {formatBoardTime(work.nextWakeupAt)}
+                </div>
+              )}
+            </section>}
             <section aria-label="任务要求" className="rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
               <button
                 type="button"
@@ -1209,7 +1316,7 @@ export function TaskDetailContent({
                 ) : (
                   <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
                 )}
-                任务要求
+                {work.taskOriginKind === "chat" ? "任务说明" : "任务要求"}
               </button>
               {canEditGoal && board ? renderField("goal") : (
                 <p className={cn("mt-1.5 whitespace-pre-wrap break-words text-sm text-foreground/90", !goalExpanded && "line-clamp-2")}>
@@ -1234,11 +1341,18 @@ export function TaskDetailContent({
               />
             )}
 
-            {/* Delivery or latest Bot progress */}
+            {Boolean(work.attachments?.length) && <section aria-label="交付附件" className="space-y-2">
+              {work.attachments?.map(({ file, source }) => (
+                <BotDeliveredFile key={source.callId + ":" + source.fileIndex} client={client} botId={botId}
+                  threadId={work.threadId} filePath={file.filePath} attachmentPath={file.attachmentPath}
+                  size={file.size} source={source} />
+              ))}
+              <BotMessageFilePreview client={client} botId={botId} threadId={work.threadId} name={work.title} />
+            </section>}
             {work.resultConclusion ? (
               <TaskMarkdownBlock
                 key={work.resultPublicationId ?? "delivery"}
-                title="交付成果"
+                title={work.lastCheck || work.latestComment || status === "in_review" ? "交付成果" : "最新进展"}
                 rawText={work.resultConclusion.detail ?? work.resultConclusion.summary}
                 warning={
                   work.resultConclusion.unavailableDependency && work.resultConclusion.detail
@@ -1246,28 +1360,8 @@ export function TaskDetailContent({
                     : undefined
                 }
               />
-            ) : !isFeatureCard && work.threadInitialized && latestBotReply ? (
-              <TaskMarkdownBlock
-                key={latestBotReply.id}
-                title="最新进展"
-                rawText={latestBotReply.content}
-              />
             ) : null}
 
-            {/* Single-line subtle lastCheck strip */}
-            {work.lastCheck && (
-              <div
-                aria-label="最近核查"
-                className="flex items-center gap-2 rounded-lg bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
-              >
-                <Clock className="size-3.5 shrink-0" aria-hidden="true" />
-                <span className="shrink-0 font-medium">最近核查</span>
-                <span className="min-w-0 flex-1 truncate text-foreground/80" title={work.lastCheck.summary}>
-                  {work.lastCheck.summary}
-                </span>
-                <span className="shrink-0 tabular-nums">{formatBoardTime(work.lastCheck.checkedAt)}</span>
-              </div>
-            )}
           </>
         )}
 
@@ -1342,8 +1436,8 @@ export function TaskDetailContent({
             </section>
           ) : (
             <TaskCommentTimeline
-              messages={messages}
-              threadInitialized={work.threadInitialized}
+              messages={timeline?.items}
+              onMore={timeline?.beforeId ? loadMore : undefined}
               error={historyError}
               onRetry={refreshHistory}
             />

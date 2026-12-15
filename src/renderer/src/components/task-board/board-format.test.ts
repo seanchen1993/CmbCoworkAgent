@@ -3,6 +3,7 @@ import {
   BOARD_COLUMNS, BOARD_LABELS, ORIGIN_LABELS,
   formatBoardRelativeTime, formatBoardTime, isAgedChatWork, projectBoardCard
 } from "./board-format"
+import { boardMoveAction } from "./board-actions"
 import { boardWork } from "./board-test-fixture"
 
 describe("任务看板展示", () => {
@@ -39,18 +40,18 @@ describe("任务看板展示", () => {
     })
     expect(work.boardStatus).toBe("in_progress")
     expect(projectBoardCard({ ...work, pendingApprovalRequestId: null })).toMatchObject({
-      approval: null, subtitle: "正在处理中…", running: true
+      approval: null, subtitle: "暂无进展", running: true
     })
   })
 
   it("展示等待外部、核查、验收、人工控制和阻塞原因", () => {
     const lastCheck = { checkedAt: 1, status: "waiting_external" as const, summary: "待批复", waitingOn: "财务审批" }
-    expect(projectBoardCard(boardWork({ lastCheck })).subtitle).toBe("等待外部：财务审批")
+    expect(projectBoardCard(boardWork({ lastCheck })).subtitle).toBe("待批复")
     expect(projectBoardCard(boardWork({ lastCheck: { ...lastCheck, status: "progressed" } })).subtitle)
-      .toBe("最近核查进展：待批复")
+      .toBe("待批复")
     expect(projectBoardCard(boardWork({ boardStatus: "in_review" })).subtitle).toBe("待你验收")
     expect(projectBoardCard(boardWork({ boardStatus: "in_review", reviewInfo: { kind: "delivery", sinceAt: 1, summary: "已经提交报告" } })).subtitle)
-      .toBe("待你验收 · 已经提交报告")
+      .toBe("已经提交报告")
     for (const [kind, subtitle] of [
       ["user_input", "需要你回答问题"], ["browser", "浏览器等待接管"], ["business", "等待业务确认"]
     ] as const) {
@@ -59,4 +60,16 @@ describe("任务看板展示", () => {
     expect(projectBoardCard(boardWork({ dispatchStopped: true })).subtitle).toBe("已暂停")
     expect(projectBoardCard(boardWork({ userControl: { settling: false, heldInputs: 0 } })).subtitle).toBe("人工接管中")
   })
+})
+
+it("拖拽和下拉共用状态操作，不能绕过审批、运行或用户接管", () => {
+  const review = boardWork({ boardStatus: "in_review" })
+  expect(boardMoveAction(review, "in_progress")).toBe("revise")
+  expect(boardMoveAction(review, "done")).toBe("acceptReview")
+  expect(boardMoveAction({ ...review, executionState: "running" }, "done")).toBeNull()
+  expect(boardMoveAction(boardWork({ pendingApprovalRequestId: "a" }), "done")).toBeNull()
+  expect(boardMoveAction(boardWork({ boardStatus: "done" }), "in_progress")).toBe("reopen")
+  expect(boardMoveAction(boardWork({ boardStatus: "cancelled" }), "in_progress")).toBeNull()
+  expect(boardMoveAction(boardWork({ boardStatus: "blocked",
+    blockedInfo: { kind: "browser", reason: "接管", sinceAt: 1 } }), "in_progress")).toBeNull()
 })

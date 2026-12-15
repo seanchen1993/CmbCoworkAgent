@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { resolveBotWorkStatus } from "../../renderer/src/lib/bot/work-status"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
 import { LocalBotHost } from "./host"
 import { createBotDeliveryTools } from "./tools"
 import { projectWorkResultProcess } from "./work-result-process"
@@ -152,6 +153,9 @@ describe("private work result settlement", () => {
 
   it("respects a declined confirmation after restart and never queues the frozen file", () => {
     const f = dispatched({ confirmBeforeSending: true })
+    f.store.addBoardBotComment(f.store.getBoardWork(f.work.id), f.task, "pending", "审批前不可见")
+    f.store.recordBoardReviewIntent(f.task, "ready_for_review", "等待确认")
+    expect(f.store.boardTimeline(f.work.id).items).toEqual([])
     f.store.settle(f.task.id, "completed", null, "private preview")
     const report = privateReview(f.store)
     f.store.commitWorkResultReview(report.id, null, [], [], undefined, { messageId: "private", finalText: "私有的汇报预览" })
@@ -161,11 +165,14 @@ describe("private work result settlement", () => {
     f.store.transition(confirmation.id, "running")
     const reopened = new BotStore(f.db)
     expect(reopened.pendingResultConfirmation(confirmation.id)?.summary).toBe("私有的汇报预览")
+    expect(reopened.boardTimeline(f.work.id).items).toEqual([])
     reopened.resolveResultConfirmation(confirmation.id, false)
     expect(() => reopened.resolveResultConfirmation(confirmation.id, true)).toThrow()
     reopened.settle(confirmation.id, "completed", null)
     reopened.flushReplies()
     expect(notices(reopened).some(item => item.origin.kind === "work_result" && item.origin.review?.phase === "publish")).toBe(false)
+    expect(reopened.boardTimeline(f.work.id).items).toEqual([])
+    expect(reopened.getBoardWork(f.work.id).boardStatus).toBe("in_progress")
   })
 
   it("routes a missing mandatory file to review and withholds unresolved candidate versions", () => {
@@ -535,7 +542,13 @@ describe("private work result settlement", () => {
     shown()
     const continued = store.changeWork(bot.id, work.id, stopped.version, "continue-decision", "continue")
     shown(summary)
-    const completed = store.changeWork(bot.id, work.id, continued.version, "complete-decision", "complete")
+    if (continued.boardStatus === "blocked") {
+      expect(() => store.changeWork(bot.id, work.id, continued.version, "bypass", "complete")).toThrow("请先在任务详情处理")
+      new BotWorkBoardLifecycle(store).correctStatus({
+        workId: work.id, expectedVersion: continued.version, operationId: "resume", status: "in_progress"
+      })
+    }
+    const completed = store.changeWork(bot.id, work.id, store.getWork(bot.id, work.id).version, "complete-decision", "complete")
     shown()
     store.changeWork(bot.id, work.id, completed.version, "reopen-decision", "continue")
     shown(summary)
@@ -691,17 +704,17 @@ describe("private work result settlement", () => {
       const pending = store.getWork(bot.id, work.id)
       expect(pending.executionState).toBe("failed")
       expect(pending.resultConclusion).toBeUndefined()
-      expect(resolveBotWorkStatus(pending)).toEqual({ label: "执行失败", tone: "error", icon: "alert" })
+      expect(resolveBotWorkStatus(pending)).toEqual({ label: "进行中", tone: "error", icon: "alert" })
 
       expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
       store.settle(publication.id, "completed", null)
       const published = store.getWork(bot.id, work.id)
       expect(published).toMatchObject({ executionState: "failed", resultConclusion: { kind: "ready", summary } })
       expect(store.getTask(task.id)).toMatchObject({ state: "failed", error: "Connection closed after file delivery" })
-      expect.soft(resolveBotWorkStatus(published)).toEqual({ label: "成果已就绪", tone: "complete", icon: "ready", summary })
-      expect(resolveBotWorkStatus({ ...published, backgroundBusy: true }).label).toBe("后台处理中")
-      expect(resolveBotWorkStatus({ ...published, userControl: { settling: false, heldInputs: 1 } }).label).toBe("等待归还")
-      expect(resolveBotWorkStatus({ ...published, dispatchStopped: true }).label).toBe("已停止")
+      expect.soft(resolveBotWorkStatus(published)).toEqual({ label: "进行中", tone: "error", icon: "alert", summary })
+      expect(resolveBotWorkStatus({ ...published, backgroundBusy: true }).label).toBe("进行中 · 正在执行")
+      expect(resolveBotWorkStatus({ ...published, userControl: { settling: false, heldInputs: 1 } }).label).toBe("进行中 · 排队中")
+      expect(resolveBotWorkStatus({ ...published, dispatchStopped: true }).label).toBe("进行中")
     } finally {
       await rm(workspace, { recursive: true, force: true })
     }
@@ -1383,7 +1396,7 @@ describe("private work result settlement", () => {
     const reopened = new BotStore(f.db)
     expect(reopened.getWork(f.bot.id, f.work.id).resultConclusion?.kind).toBe("reported")
     expect(reopened.getTask(held.id).state).toBe("queued")
-    expect(resolveBotWorkStatus(reopened.getWork(f.bot.id, f.work.id)).label).toBe("等待执行")
+    expect(resolveBotWorkStatus(reopened.getWork(f.bot.id, f.work.id)).label).toBe("进行中 · 排队中")
     f.store.flushReplies()
     expect(notices(f.store)).toHaveLength(1)
   })
@@ -2318,7 +2331,7 @@ describe("private work result settlement", () => {
       expect(projected).toMatchObject({ backgroundBusy: true, executionState: "completed",
         resultConclusion: { kind: "ready", backgroundServicesOnly: true } })
       expect(projected.readyServiceState).toBeUndefined()
-      expect(resolveBotWorkStatus(projected)).toMatchObject({ label: "成果已就绪", summary: ready.summary })
+      expect(resolveBotWorkStatus(projected)).toMatchObject({ label: "进行中", summary: ready.summary })
     }
   })
 
@@ -2333,7 +2346,7 @@ describe("private work result settlement", () => {
       expect(projected.backgroundBusy).toBe(true)
       expect(projected.readyServiceState).toBeUndefined()
       expect(projected.resultConclusion?.backgroundServicesOnly).toBe(true)
-      expect(resolveBotWorkStatus(projected).label).toBe("成果已就绪")
+      expect(resolveBotWorkStatus(projected).label).toBe("进行中")
     }
   })
 
@@ -2359,7 +2372,7 @@ describe("private work result settlement", () => {
       for (const projected of serviceProjections(f)) {
         expect(projected.backgroundBusy).toBe(true)
         expect(projected.resultConclusion?.backgroundServicesOnly).toBeUndefined()
-        expect(resolveBotWorkStatus(projected).label).toBe(pending === "new input" ? "等待执行" : "后台处理中")
+        expect(resolveBotWorkStatus(projected).label).toBe(pending === "new input" ? "进行中 · 排队中" : "进行中 · 正在执行")
       }
     }
   )

@@ -348,7 +348,7 @@ describe("Bot task preview navigation", () => {
       resultConclusion: { kind, summary }
     })
     expect(html).toContain(summary)
-    expect(html).toContain(kind === "ready" ? "成果已就绪" : "成果待核对")
+    expect(html).toContain("进行中")
     expect(html).toContain("前往主对话")
     expect(html).toContain("打开聊天")
     expect(html).not.toContain("服务运行中")
@@ -358,7 +358,7 @@ describe("Bot task preview navigation", () => {
     const html = renderPreview({ text: "Original work reply", partial: false }, {
       resultNeedsUser: "请确认要采用哪个发布口径。"
     })
-    expect(html).toContain("成果需确认")
+    expect(html).toContain("进行中 · 待你处理")
     expect(html).toContain("请确认要采用哪个发布口径。")
     expect(html).toContain("前往主对话")
     expect(html).toContain("打开聊天")
@@ -369,14 +369,14 @@ describe("Bot task preview navigation", () => {
     const html = renderPreview({ text: "A new execution", partial: false }, {
       executionState: "running", resultConclusion: { kind: "ready", summary: "Previous result is ready" }
     })
-    expect(html).toContain("正在处理")
+    expect(html).toContain("进行中 · 正在执行")
     expect(html).not.toContain("Previous result is ready")
     expect(html).not.toContain("成果已就绪")
   })
 
   it.each([
-    { executionState: "failed" as const, backgroundBusy: false, label: "执行失败" },
-    { executionState: "completed" as const, backgroundBusy: true, label: "后台处理中" }
+    { executionState: "failed" as const, backgroundBusy: false, label: "进行中" },
+    { executionState: "completed" as const, backgroundBusy: true, label: "进行中 · 正在执行" }
   ])("keeps $label and the published blocking reason together", ({ label, ...status }) => {
     const html = renderPreview({ text: "Original response", partial: false }, {
       ...status, resultConclusion: { kind: "blocked", summary: "已有结果仍缺一项核验。" }
@@ -388,7 +388,7 @@ describe("Bot task preview navigation", () => {
 
   it("shows when the service stays running after the result is ready", () => {
     const html = renderPreview(null, { backgroundBusy: true, readyServiceState: "result_ready" })
-    expect(html).toContain("成果已就绪")
+    expect(html).toContain("进行中")
     expect(html).toContain("服务运行中")
   })
 

@@ -18,7 +18,11 @@ import { announceBotResultMessage, persistScheduledBotResultMessage } from "./wo
 import { BotMemoryService } from "./memory"
 import { computeNextRunAt } from "../storage"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
-import { notifyAlways } from "../services/notify"
+import { notifyAlways, notifyIfBackground } from "../services/notify"
+import { emitAppAttention } from "../app-attention-events"
+import { botImReplyText } from "../services/im/bot-reply-text"
+import { openBoardHandoff } from "./feature-window"
+import { WORK_IM_MILESTONES } from "./work-im-sync"
 import { BotBrowserService } from "./browser"
 import { botDirectory } from "./paths"
 import { createBotMemoryMaintainer } from "./memory-summary-adapter"
@@ -380,6 +384,18 @@ export function getLocalBotHost(): LocalBotHost {
           desktopMainFrame: true,
           reason: "已在原交办对话处理此问题。"
         }),
+        notifyBoardHandoff: event => {
+          const { workId, eventId, status, threadId } = event
+          const clean = (text: string) => botImReplyText(splitBotInlineReasoning(text).body)
+            .split("\n")[0].replace(/[`*_#]/g, "").trim()
+          const summary = clean(event.summary)
+          const label = status === "in_review" ? "审核中" : WORK_IM_MILESTONES[status]
+          emitAppAttention({ threadId, key: "board:" + eventId,
+            kind: status === "blocked" ? "task-error" : status === "in_review" ? "interaction" : "task-complete" })
+          notifyIfBackground(event.taskKey + " · " + clean(event.title).slice(0, 80),
+            summary && !/^(?:\{|\[|<|bot_)/.test(summary) ? label + " · " + summary : label,
+            () => openBoardHandoff(workId, eventId))
+        },
         notifyTaskReminder: reminder => notifyAlways(reminder.title, reminder.message),
         scheduleObservationPublication: {
           persist: (bot, publication) => {

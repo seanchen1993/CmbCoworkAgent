@@ -212,12 +212,13 @@ describe("V2.1 任务详情主体与原位拍板", () => {
 
   it("进展与讨论时间流使用 Markdown 完整渲染加粗与行内代码，不泄露原始星号或嵌套滚动条", () => {
     const html = renderToStaticMarkup(createElement(TaskCommentTimeline, {
-      threadInitialized: true,
       onRetry: vi.fn(),
       messages: [
-        { id: "m1", role: "assistant", content: "已完成 **核心检查**，详见 `src/main/bots/host.ts`。" }
+        { id: 1, actor: "bot", kind: "status", fromStatus: "in_progress", toStatus: "in_review", createdAt: 1, body: "" },
+        { id: 2, actor: "bot", kind: "comment", createdAt: 2, fromStatus: null, toStatus: null, body: "已完成 **核心检查**，详见 `src/main/bots/host.ts`。" }
       ]
     }))
+    expect(html).toContain("Bot将状态从「进行中」改为「审核中」")
     expect(html).toContain("<strong>核心检查</strong>")
     expect(html).toContain("<code>src/main/bots/host.ts</code>")
     expect(html).not.toContain("**核心检查**")

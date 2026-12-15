@@ -39,7 +39,7 @@ export function TaskCard({
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [confirmMode, setConfirmMode] = useState<"cancel" | "delete" | null>(null)
-  const { approval, origin, running, subtitle, statusSubtitle, nextWakeup } = projectBoardCard(work)
+  const { approval, origin, running, subtitle, runtime, nextWakeup } = projectBoardCard(work)
   const accent = cardAccentBorder(work, running, approval)
   const canQuickStart = !work.featureSlug && work.boardStatus === "todo" && Boolean(onQuickStart)
   const runningOrBusy = running ||
@@ -77,19 +77,14 @@ export function TaskCard({
           <Badge variant="secondary">{origin}</Badge>
         </span>
         <span className="mt-2 block break-words text-sm font-medium">{work.title}</span>
-        {subtitle && <span title={subtitle} className="mt-1 block text-xs text-muted-foreground">
-          {statusSubtitle && nextWakeup ? <span className="flex min-w-0 items-baseline gap-1">
-            <span className="min-w-0 truncate">{statusSubtitle}</span>
-            <span aria-hidden="true">·</span>
-            <span className="shrink-0">{nextWakeup}</span>
-          </span> : <span className="line-clamp-2">{subtitle}</span>}
-        </span>}
+        <span title={subtitle} className="mt-1 block truncate text-xs text-muted-foreground">{subtitle}</span>
+        {nextWakeup && <span className="mt-1 block text-xs text-muted-foreground">{nextWakeup}</span>}
         {work.featureSnapshot && <FeatureBadges snapshot={work.featureSnapshot} />}
-        {approval && <Badge variant="outline" className="mt-2 border-status-warning/40 bg-status-warning/10 text-status-warning">{approval}</Badge>}
         <span className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
           {bot && <BotAvatar color={bot.color} shape={bot.shape} size={21} animated={running} busy={running} />}
           <span className="min-w-0 flex-1 truncate">{bot?.name ?? "负责 Bot"}</span>
-          {running && <span className="size-1.5 shrink-0 rounded-full bg-status-nominal motion-safe:animate-pulse" aria-label="正在运行" />}
+          {running && <span className="size-1.5 shrink-0 rounded-full bg-status-nominal motion-safe:animate-pulse" aria-hidden="true" />}
+          {runtime && <span title={approval ?? undefined} className="shrink-0">{runtime}</span>}
           <span className="shrink-0" title={formatBoardTime(work.updatedAt)}>{formatBoardRelativeTime(work.updatedAt)}</span>
         </span>
       </button>

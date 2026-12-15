@@ -29,7 +29,7 @@ export function createBotWorkTools(
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void,
   allowWorkOutcome = false,
-  _work?: { projectId: string | null; featureSlug?: string | null }
+  work?: { projectId: string | null; featureSlug?: string | null; completionPolicy?: string }
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const canReadFeatures = canReadBotFeatures(task)
@@ -188,7 +188,7 @@ export function createBotWorkTools(
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "Directly control a project-mode Feature in this project (the host atomically links or creates its active Feature proxy card without spawning a Bot subsession). manage starts native automated Feature stages (default modelSelection='default', optional 'ultra' or 'idle-ultra'). session opens a native project session and auto-injects the current stage slashSkill. continue steers a running native session at a safe boundary or continues an idle session. stop stops automatic progression; interrupt stops the current turn. Never make human decisions (request_user_input, human_gate, biz_retry, approval, git_commit) on the user's behalf; direct the user to Task Board「待我介入」/ Feature drawer or Zhaohu card. Reuse requestKey for retries.",
+                "Directly control a project-mode Feature in this project (the host atomically links or creates its active Feature proxy card without spawning a Bot subsession). manage starts native automated Feature stages (default modelSelection='default', optional 'ultra' or 'idle-ultra'). session opens a native project session and auto-injects the current stage slashSkill. continue steers a running native session at a safe boundary or continues an idle session. stop stops automatic progression; interrupt stops the current turn. Never make human decisions (request_user_input, human_gate, biz_retry, approval, git_commit) on the user's behalf; direct the user to Task Board「收件箱」/ Feature drawer or Zhaohu card. Reuse requestKey for retries.",
               schema: z.object({
                 action: z.enum(["session", "continue", "manage", "stop", "interrupt"]),
                 remainingRequest,
@@ -224,15 +224,25 @@ export function createBotWorkTools(
       }
     )] : []),
     ...(task.workId && allowWorkOutcome ? [tool(
+      async (input, config) => invoke("bot_work_comment_add", config, host => host.addBoardComment(taskId, input)),
+      {
+        name: "bot_work_comment_add",
+        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        description: "Submit a user-facing task comment with the actual result, answer, or blocker. Users viewing the Task Detail page or Inbox cannot see normal assistant replies—you MUST call this tool for anything the user needs to see. Reuse the same requestKey for retries, or pass a new requestKey to replace/update the staged comment if a correction is needed. When review or approval is required, publication waits for confirmation. Attach files with bot_deliver_files.",
+        schema: z.object({ requestKey: key, body: z.string().trim().min(1).max(30000) }).strict()
+      }
+    ), tool(
       async (input, config) => invoke("bot_work_report_outcome", config, host =>
         input.deliveryChange ? host.reportGroupDeliveryChange(taskId, deliveryChange.parse(input.deliveryChange), input)
           : host.reportBoardOutcome(taskId, input)),
       {
         name: "bot_work_report_outcome",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-        description: "Record this round's progress, external waiting, a blocker needing user action, or a delivery or completion request. Give concrete findings and evidence. The host applies the task's completion policy at settlement.",
+        description: "Record this round's progress, external waiting, a blocker needing user action, or a delivery or completion request. Give concrete findings and evidence. During in_review, do NOT call this tool when only answering a follow-up question (reply via bot_work_comment_add only); when revisions are requested, report status='in_progress' BEFORE starting the revision. The host applies the task's completion policy at settlement.",
         schema: z.object({
-          status: z.enum(["in_progress", "blocked", "in_review", "complete_request"]),
+          status: work?.completionPolicy === "auto_on_criteria"
+            ? z.enum(["in_progress", "blocked", "in_review", "complete_request"])
+            : z.enum(["in_progress", "blocked", "in_review"]),
           summary: z.string().trim().min(1).max(2000),
           evidence: z.string().trim().min(1).max(6000).optional(),
           ...(!task.spaceId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? {
@@ -662,6 +672,7 @@ export function createBotWorkTools(
       (task.origin?.kind !== "notification" || entry.name !== "bot_work_stop") &&
       (ordinaryConversationTools || !(entry.name.startsWith("bot_thread_") || entry.name === "bot_work_unlink")) &&
       (workManagement || entry.name !== "bot_work_delete") &&
+      (!task.workId || !["bot_work_complete", "bot_work_continue"].includes(entry.name)) &&
       (!task.workId || (task.spaceId && ["bot_work_create", "bot_work_projects"].includes(entry.name)) ||
         !["bot_work_create", "bot_work_projects", "bot_work_rename", "bot_work_stop"].includes(entry.name)) &&
       (!task.mockSource ||

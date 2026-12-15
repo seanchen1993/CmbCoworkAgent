@@ -97,13 +97,13 @@ describe("T01 任务唤醒模式和状态门禁", () => {
     expect(f.store.listBoardWorkWakeups(work.id)).toMatchObject([{ id: schedule.id, enabled: false, nextRunAt: null }])
   })
 
-  it.each([["remind_only", "in_review"], ["check_in", "in_progress"]] as const)(
-    "有 %s 计划的待验收任务完成执行后进入 %s", (mode, status) => {
+  it.each([["remind_only", "in_progress"], ["check_in", "in_progress"]] as const)(
+    "有 %s 计划且未上报审核的任务保持 %s", (mode, status) => {
       const f = fixture()
       const work = f.work()
       f.save(work.id, { mode })
       const task = f.store.enqueue({ botId: f.bot.id, workId: work.id, requestId: "deliver", message: "交付" }, { kind: "user" })
-      new BotWorkBoardLifecycle(f.store).settle(task, "completed", f.now(), undefined, { delivered: true })
+      new BotWorkBoardLifecycle(f.store).settle(task, "completed", f.now())
       expect(f.store.getBoardWork(work.id).boardStatus).toBe(status)
     }
   )
@@ -328,7 +328,7 @@ describe("T05 终态、休眠合并与立即检查", () => {
     const { work, task } = f.store.createWork({
       botId: f.bot.id, operationId: "chat-work", title: "跟进审批", goal: "核对审批状态"
     })
-    expect(work).toMatchObject({ taskOriginKind: "chat", completionPolicy: "chat_continuous" })
+    expect(work).toMatchObject({ taskOriginKind: "chat", completionPolicy: "review_required" })
     f.store.transition(task.id, "running")
     const followup = f.store.setBotWorkFollowup(task, { runAt: f.at(fiveMinutes * 2), reason: "再核查" })
     f.store.settle(task.id, "completed", null)

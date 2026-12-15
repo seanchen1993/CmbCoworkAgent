@@ -32,6 +32,8 @@ export function BotWorkHeader({
   const operation = useRef<{ fingerprint: string; id: string } | undefined>(undefined)
   const busy =
     ["running", "queued", "waiting_user"].includes(work.executionState ?? "") ||
+    ["checking", "executing", "waiting"].includes(work.resultReviewState ?? "") ||
+    Boolean(work.pendingApprovalRequestId) ||
     work.backgroundBusy ||
     work.pendingPeers > 0 ||
     work.execution?.runActive === true ||
@@ -89,7 +91,8 @@ export function BotWorkHeader({
       setSaving(false)
     }
   }
-  const canChange = work.boardStatus !== "cancelled" && !disabled && !saving && !busy && work.conversation?.state !== "detached"
+  const canChange = !work.featureSlug && work.boardStatus !== "blocked" && work.boardStatus !== "todo" &&
+    work.boardStatus !== "cancelled" && !disabled && !saving && !busy && work.conversation?.state !== "detached"
   const renderMoreMenu = (modelPicker?: ReactNode) => (
     <Popover open={menuOpen} onOpenChange={setMenuOpen}>
       <PopoverTrigger asChild>
@@ -109,7 +112,7 @@ export function BotWorkHeader({
             在对话模式打开
           </button>
         )}
-        {work.boardStatus !== "cancelled" && work.state !== "completed" && work.executionState !== "completed" && (
+        {!work.featureSlug && work.boardStatus !== "cancelled" && work.state !== "completed" && work.boardStatus !== "in_review" && (
           <button
             className="flex w-full items-center gap-2 rounded-md p-2 text-left text-sm hover:bg-accent disabled:opacity-40"
             disabled={!canChange}
@@ -134,17 +137,17 @@ export function BotWorkHeader({
         <span className="bot-task-status" role="status">
           {botWorkStatus(work)}
         </span>
-        {!busy && work.executionState === "completed" && work.state !== "completed" && (
+        {!busy && !work.featureSlug && work.boardStatus === "in_review" && (
           <button
             className="bot-task-finish"
             disabled={!canChange}
             onClick={() => void apply()}
           >
             <Check size={14} />
-            完成任务
+            确认完成
           </button>
         )}
-        {work.state === "completed" && work.boardStatus !== "cancelled" && (
+        {!work.featureSlug && work.state === "completed" && work.boardStatus !== "cancelled" && (
           <button
             className="bot-task-finish"
             disabled={!canChange}

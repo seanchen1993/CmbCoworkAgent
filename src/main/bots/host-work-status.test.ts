@@ -170,3 +170,19 @@ it("lists Feature tasks through the same scoped work directory as general projec
   expect(result.items.map(item => item.id)).not.toContain(foreign.id)
   expect(f.host.workStatusContext(turn.id)).not.toHaveProperty("projectTasks")
 })
+
+it("includes boardStatus and blockedReason in model work status snapshots", async () => {
+  const f = await fixture()
+  const initial = f.host.workStatusContext(f.source.id).items[0]
+  expect(initial).toMatchObject({ workId: f.created.work.id, boardStatus: "in_progress" })
+  expect(initial).not.toHaveProperty("blockedReason")
+  expect((await f.read()).work).toMatchObject({ boardStatus: "in_progress" })
+
+  const current = f.store.getBoardWork(f.created.work.id)
+  f.store.transitionBoardStatusWithCas(current.id, current.boardEpoch, "in_progress", "blocked", {
+    actor: "bot", blocked: { kind: "business", reason: "等待业务审批", sinceAt: 2000 }
+  })
+  const blocked = f.host.workStatusContext(f.source.id).items[0]
+  expect(blocked).toMatchObject({ workId: f.created.work.id, boardStatus: "blocked", blockedReason: "等待业务审批" })
+  expect((await f.read()).work).toMatchObject({ boardStatus: "blocked", blockedReason: "等待业务审批" })
+})

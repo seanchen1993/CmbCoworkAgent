@@ -214,6 +214,11 @@ export function registerBotHandlers(
   })
   ipcMain.handle("bots:board:createDraft", (event, hostId, input) => desktopHost(event, hostId).createDraftWork(input))
   ipcMain.handle("bots:board:start", (event, hostId, input) => desktopHost(event, hostId).startWork(input))
+  ipcMain.handle("bots:board:correctStatus", (event, hostId, input) => desktopHost(event, hostId).correctBoardStatus(input))
+  ipcMain.handle("bots:board:markRead", (event, hostId, id, through) =>
+    desktopHost(event, hostId).markBoardRead(id, through))
+  ipcMain.handle("bots:board:timeline", (event, hostId, id, beforeId) =>
+    desktopHost(event, hostId).boardTimeline(id, beforeId))
   ipcMain.handle("bots:board:comment", (event, hostId, input) => desktopHost(event, hostId).commentBoardWork(input))
   ipcMain.handle("bots:board:controlFeature", (event, hostId, input) => desktopHost(event, hostId).controlFeatureWork(input))
   ipcMain.handle("bots:board:updateMeta", (event, hostId, input) => desktopHost(event, hostId).updateBoardWorkMeta(input))

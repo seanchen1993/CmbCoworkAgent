@@ -158,10 +158,10 @@ const boundTask = {
 } as BotWorkConversationResolution
 
 it.each([
-  { executionState: "running", label: "正在处理" },
-  { executionState: "waiting_user", label: "等待你处理" },
-  { executionState: "failed", label: "执行失败" },
-  { executionState: "completed", label: "本轮已结束" }
+  { executionState: "running", label: "进行中 · 正在执行" },
+  { executionState: "waiting_user", label: "进行中 · 待你处理" },
+  { executionState: "failed", label: "进行中" },
+  { executionState: "completed", label: "进行中" }
 ] as const)("shows $label for a still-open task with execution state $executionState", ({ executionState, label }) => {
   vi.stubGlobal("window", { api: { bots: {} } })
   const html = renderToStaticMarkup(createElement(ConversationTaskControls, {

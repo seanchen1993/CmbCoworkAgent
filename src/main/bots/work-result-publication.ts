@@ -82,6 +82,7 @@ export async function announceBotResultMessage(input: {
   notificationTitle: string
   notificationBody: string
   petTitle?: string
+  notify?: boolean
   mirrorTranscript?: boolean
   preserveActiveTurn?: boolean
 }): Promise<void> {
@@ -94,10 +95,12 @@ export async function announceBotResultMessage(input: {
         messages: [{ id, role: "assistant", content }]
       })
       if (!input.preserveActiveTurn) mirrorStandardTurnStreamToRenderer(threadId, { type: "done" })
-    }]),
+    }])
+  ]
+  if (input.notify !== false) send.push(
     () => emitAppAttention({ kind: input.attention, threadId, key: `bot:${id}` }),
     () => notifyIfBackground(input.notificationTitle, input.notificationBody)
-  ]
+  )
   if (input.petTitle) {
     const title = input.petTitle
     send.push(async () => {

@@ -8,12 +8,14 @@ import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotBoardScope, BotBoardWorkSummary } from "../../../../shared/bots/work"
-import { ACTIVE_BOARD_COLUMNS, BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
+import type { BotBoardScope, BotBoardWorkSummary, BotWorkBoardStatus } from "../../../../shared/bots/work"
+import { ACTIVE_BOARD_COLUMNS, BOARD_COLUMNS, BOARD_LABELS, boardStatusTargets } from "./board-format"
 import { TaskCard } from "./TaskCard"
 import {
   boardCreationState,
   boardOperation,
+  boardMoveAction,
+  type BoardMovePrompt,
   completeAgedBoardWorks,
   EMPTY_BOARD_PREFERENCES,
   splitBoardColumn,
@@ -60,6 +62,7 @@ export function ProjectTaskBoard({
   const [showAged, setShowAged] = useState(false)
   const [batching, setBatching] = useState(false)
   const [dragged, setDragged] = useState<BotBoardWorkSummary | null>(null)
+  const [movePrompt, setMovePrompt] = useState<{ id: string; prompt: BoardMovePrompt }>()
   const [starting, setStarting] = useState(false)
   const [mutatingCardId, setMutatingCardId] = useState<string | null>(null)
   const board = client.board
@@ -77,6 +80,28 @@ export function ProjectTaskBoard({
       toast.error(botErrorMessage(cause, "无法启动任务。"))
     } finally {
       setStarting(false)
+      refresh()
+    }
+  }
+  const move = async (work: BotBoardWorkSummary, target: BotWorkBoardStatus) => {
+    const action = boardMoveAction(work, target)
+    if (!board || !action || mutatingCardId || deletedProject) return
+    const prompt = target === "done" && work.nextWakeupAt != null ? "finish" : action
+    if (prompt === "cancel" || prompt === "block" || prompt === "revise" || prompt === "finish") {
+      setMovePrompt({ id: work.id, prompt })
+      update({ selectedWorkId: work.id })
+      return
+    }
+    setMutatingCardId(work.id)
+    try {
+      const input = boardOperation(work)
+      if (action === "review" || action === "unblock")
+        await board.correctStatus({ ...input, status: action === "review" ? "in_review" : "in_progress" })
+      else if (action !== "cancel" && action !== "block" && action !== "revise") await board[action](input)
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "无法更新任务状态。"))
+    } finally {
+      setMutatingCardId(null)
       refresh()
     }
   }
@@ -125,7 +150,7 @@ export function ProjectTaskBoard({
       onQuickStart={work.boardStatus === "todo" && !deletedProject && !starting ? () => void start(work) : undefined}
       onCancel={board && !deletedProject ? () => void cancelCard(work) : undefined}
       onDelete={board?.delete ? () => void deleteCard(work) : undefined}
-      onDragStart={work.boardStatus === "todo" && !starting ? event => {
+      onDragStart={!deletedProject && !mutatingCardId && !starting && boardStatusTargets(work).length ? event => {
         event.dataTransfer.effectAllowed = "move"
         event.dataTransfer.setData("application/x-cmb-board-task", work.id)
         setDragged(work)
@@ -189,7 +214,7 @@ export function ProjectTaskBoard({
         {columns.map(status => {
           const column = page?.[status]
           const { visible, aged } = splitBoardColumn(column?.items ?? [], appliedHideChatOrigin)
-          const acceptsDrag = status === "in_progress" && dragged !== null
+          const acceptsDrag = dragged !== null && boardStatusTargets(dragged).includes(status)
           return (
             <section key={status} aria-label={BOARD_LABELS[status]}
               className={cn(
@@ -203,7 +228,7 @@ export function ProjectTaskBoard({
               } : undefined}
               onDrop={acceptsDrag ? event => {
                 event.preventDefault()
-                if (event.dataTransfer.getData("application/x-cmb-board-task") === dragged.id) void start(dragged)
+                if (event.dataTransfer.getData("application/x-cmb-board-task") === dragged.id) void move(dragged, status)
                 setDragged(null)
               } : undefined}>
               <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
@@ -238,7 +263,8 @@ export function ProjectTaskBoard({
             query.refresh()
           }} />}
         {selectedWorkId && <TaskDetailDrawer client={client} work={detail.value} error={detail.error}
-          onClose={() => update({ selectedWorkId: null })} onChanged={refresh}
+          initialPrompt={movePrompt?.id === selectedWorkId ? movePrompt.prompt : undefined}
+          onClose={() => { setMovePrompt(undefined); update({ selectedWorkId: null }) }} onChanged={refresh}
           onOpenWorkThread={(work, target) => {
             if (target === "parent" && work.projectId && onOpenProjectChat) onOpenProjectChat(work.projectId)
             else onOpenWorkThread(work, target)

@@ -801,17 +801,7 @@ describe("work Runtime tools", () => {
       args: { requestKey: "recursive", title: "B", goal: "B", contextMessageIds: [] }
     })
     expect((result as { status: string }).status).toBe("error")
-    const complete = tools.find((t) => t.name === "bot_work_complete")!
-    expect(
-      (
-        (await complete.invoke({
-          type: "tool_call",
-          id: "complete",
-          name: complete.name,
-          args: { requestKey: "complete", workId: work.work.id, expectedVersion: work.work.version }
-        })) as { status: string }
-      ).status
-    ).toBe("error")
+    expect(tools.some(t => t.name === "bot_work_complete" || t.name === "bot_work_continue")).toBe(false)
     expect(f.store.getWork(f.bot.id, work.work.id).state).toBe("active")
     expect(f.store.listWorks(f.bot.id).items).toHaveLength(1)
   })
@@ -862,4 +852,25 @@ it("only a successful read of that review's evidence settles a failed attempt", 
   expect(String((await invoke("missing", "a".repeat(64))).id)).not.toMatch(/^bot-recovery-/)
   expect(String((await invoke("other-file", "b".repeat(64))).id)).not.toMatch(/^bot-recovery-/)
   expect((await invoke("original", "a".repeat(64))).id).toBe(failed.id.replace("bot-attempt-", "bot-recovery-"))
+})
+
+it("documents inbox wording, comment visibility, requestKey replacement, and in_review outcome rules", async () => {
+  const f = fixture()
+  await tick()
+  f.store.setProjectConfig("proj", f.bot.id)
+  const mainThread = f.store.ensureProjectMainThread("proj", () => {}).mainThreadId!
+  const mainTask = f.store.enqueue({ botId: f.bot.id, requestId: "proj-main", message: "查看特性" }, { kind: "user" }, undefined, mainThread)
+  const mainTools = createBotWorkTools(mainTask, () => f.host, new AbortController().signal, undefined, false)
+  const featureUpdate = mainTools.find(t => t.name === "bot_feature_update")!
+  expect(featureUpdate.description).toContain("「收件箱」")
+  expect(featureUpdate.description).not.toContain("「待我介入」")
+
+  const work = await f.host.createWork({ botId: f.bot.id, operationId: "desc", title: "说明", goal: "说明" })
+  const workTools = createBotWorkTools(work.task, () => f.host, new AbortController().signal, undefined, true)
+  const commentTool = workTools.find(t => t.name === "bot_work_comment_add")!
+  const outcomeTool = workTools.find(t => t.name === "bot_work_report_outcome")!
+  expect(commentTool.description).toContain("cannot see normal assistant replies")
+  expect(commentTool.description).toContain("new requestKey")
+  expect(outcomeTool.description).toContain("do NOT call this tool when only answering a follow-up question")
+  expect(outcomeTool.description).toContain("status='in_progress' BEFORE starting the revision")
 })

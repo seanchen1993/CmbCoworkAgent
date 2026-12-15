@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { z } from "zod"
 import { BotError, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
-  BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardCommentInput,
+  BotBoardCorrection, BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardCommentInput,
   BotBoardControlFeatureInput, BotBoardStartWorkInput, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation,
   BotWorkBlockedInfo, BotWorkCompletionRule, BotWorkItem, BotWorkLastCheck, BotWorkOutcomeReport, CreateBotDraftWorkInput
 } from "../../shared/bots/work"
@@ -62,6 +62,12 @@ export function parseBoardOperation(input: unknown): BotBoardWorkOperation {
 }
 export function parseBoardStartWork(input: unknown): BotBoardStartWorkInput {
   return parse(operation.extend({ featureStart: featureStartSchema.optional() }).strict(), input)
+}
+export function parseBoardCorrection(input: unknown): BotBoardCorrection {
+  return parse(z.union([
+    operation.extend({ status: z.literal("blocked"), reason: z.string().trim().min(1).max(1000) }).strict(),
+    operation.extend({ status: z.enum(["in_progress", "in_review"]) }).strict()
+  ]), input)
 }
 export function parseBoardComment(input: unknown): BotBoardCommentInput {
   return parse(operation.extend({
@@ -126,7 +132,7 @@ export class BotWorkBoardLifecycle {
     return this.apply("start", input, work => {
       this.requireStatus(work, "todo")
       if (work.featureSlug) return
-      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
+      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress", { actor: "user" })
       this.enqueue(work, work.goal, "start", input.operationId)
     })
   }
@@ -144,10 +150,11 @@ export class BotWorkBoardLifecycle {
       if (status === "blocked" && work.blockedInfo?.kind === "browser")
         throw new BotError("CONFLICT", "请先在上方完成或跳过浏览器接管")
 
+      this.store.recordBoardComment(work.id, "user", "comment:" + input.operationId, input.message)
       // The queued user turn stays behind the original question until it is answered.
-      if (status === "in_review" || (status === "blocked" && work.blockedInfo?.kind !== "user_input")) {
+      if (status === "blocked" && work.blockedInfo?.kind !== "user_input") {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, "in_progress",
-          { bumpEpoch: true, clearDispatchStop: true })
+          { actor: "user", bumpEpoch: true, clearDispatchStop: true })
       } else if (status === "in_progress" && work.dispatchStopped) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, status,
           { clearDispatchStop: true })
@@ -173,6 +180,33 @@ export class BotWorkBoardLifecycle {
         throw new BotError("CONFLICT", "任务已启动，请通过新消息补充任务要求")
       this.store.updateBoardMetadata(work, meta)
     })
+  }
+
+  correctStatus(input: BotBoardCorrection): BotBoardWorkItem {
+    return this.apply("correctStatus", input, work => {
+      if (work.featureSlug) throw new BotError("CONFLICT", "特性卡状态由项目模式管理")
+      this.requireIdle(work)
+      const sinceAt = this.store.boardTimestamp()
+      const options = { actor: "user" as const, bumpEpoch: true }
+      if (input.status === "in_progress") {
+        this.requireStatus(work, "blocked")
+        if (work.blockedInfo?.kind === "user_input" || work.blockedInfo?.kind === "browser")
+          throw new BotError("CONFLICT", "请先处理当前问题或浏览器接管")
+        this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress",
+          { ...options, clearDispatchStop: true })
+        return
+      }
+      this.requireStatus(work, "in_progress")
+      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", input.status,
+        input.status === "blocked"
+          ? { ...options, blocked: { kind: "business", reason: input.reason, sinceAt } }
+          : { ...options, review: { kind: "delivery", sinceAt,
+              summary: work.lastCheck?.summary ?? work.latestComment?.summary ?? work.resultConclusion?.summary } })
+    })
+  }
+
+  private requireIdle(work: BotBoardWorkItem): void {
+    if (this.store.boardWorkPending(work)) throw new BotError("CONFLICT", "请先处理待办或停止当前执行")
   }
 
   completeWorkManually(input: BotBoardWorkOperation, pending: boolean): BotBoardWorkItem {
@@ -211,21 +245,22 @@ export class BotWorkBoardLifecycle {
     this.requireStatus(work, "in_progress")
     if (pending || this.store.boardWorkPending(work))
       throw new BotError("CONFLICT", "请先处理待办或停止当前执行后再完成工作")
-    this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "done", { bumpEpoch: true })
+    this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "done", { actor: "user", bumpEpoch: true })
   }
 
   acceptWorkReview(input: BotBoardWorkOperation): BotBoardWorkItem {
     return this.apply("acceptReview", input, work => {
       this.requireDeliveryReview(work)
-      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "done", { bumpEpoch: true })
+      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "done", { actor: "user", bumpEpoch: true })
     })
   }
 
   rejectWorkReview(input: BotBoardWorkOperation & { feedback: string }): BotBoardWorkItem {
     return this.apply("rejectReview", input, work => {
       this.requireDeliveryReview(work)
+      this.store.recordBoardComment(work.id, "user", "reject:" + input.operationId, input.feedback)
       this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "in_progress",
-        { bumpEpoch: true, clearDispatchStop: true })
+        { actor: "user", bumpEpoch: true, clearDispatchStop: true })
       this.enqueue(work, input.feedback, "reject", input.operationId)
     })
   }
@@ -234,7 +269,7 @@ export class BotWorkBoardLifecycle {
     return this.apply("reopen", input, work => {
       this.requireStatus(work, "done")
       this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "done", "in_progress",
-        { bumpEpoch: true, clearDispatchStop: true })
+        { actor: "user", bumpEpoch: true, clearDispatchStop: true })
     })
   }
 
@@ -242,7 +277,7 @@ export class BotWorkBoardLifecycle {
     return this.apply("cancel", input, work => {
       if (work.boardStatus === "done" || work.boardStatus === "cancelled")
         throw new BotError("CONFLICT", "只能取消未结单的任务")
-      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, "cancelled", { bumpEpoch: true })
+      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, "cancelled", { actor: "user", bumpEpoch: true })
       this.store.cancelBoardQueue(work)
     })
   }
@@ -259,6 +294,7 @@ export class BotWorkBoardLifecycle {
 
   private requireDeliveryReview(work: BotBoardWorkItem): void {
     this.requireStatus(work, "in_review")
+    this.requireIdle(work)
     if (!work.reviewInfo) throw new BotError("CONFLICT", "当前任务没有待验收交付")
   }
 
@@ -268,7 +304,9 @@ export class BotWorkBoardLifecycle {
     const work = this.store.boardSettlementWork(workId, task.botId)
     if (!work) return undefined
     if (!work.deletionPending && !work.deletionCommitted && task.claimedBoardEpoch === work.boardEpoch &&
-        task.boundBoardStatus === "in_progress" && work.boardStatus === "in_progress") return work
+        task.boundBoardStatus === work.boardStatus &&
+        (work.boardStatus === "in_progress" || (work.boardStatus === "in_review" && task.workId)) &&
+        (!work.featureSlug || work.completionPolicy === "auto_on_criteria")) return work
     return undefined
   }
 
@@ -290,18 +328,20 @@ export class BotWorkBoardLifecycle {
 
   settle(
     task: BotTask, state: BotTaskState, now: number, report?: BotWorkOutcomeReport,
-    options: { delivered?: boolean; reviewPending?: boolean; output?: boolean;
+    options: { attachments?: BotBoardWorkItem["attachments"]; reviewPending?: boolean;
       error?: string | null; verification?: BotWorkCompletionVerificationResult; runtimePending?: boolean } = {}
   ): void {
     const work = this.workForSettlement(task)
     if (!work) return
-    const { delivered, reviewPending, output, verification, runtimePending, error } = options
+    const { reviewPending, verification, runtimePending, error } = options
     const transition = (to: BotBoardWorkItem["boardStatus"], fields?: {
       lastCheck?: BotWorkLastCheck
       blocked?: BotWorkBlockedInfo
       review?: NonNullable<BotBoardWorkItem["reviewInfo"]>
-    }) => this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", to, fields)
+    }) => this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, to,
+      { ...fields, actor: state === "completed" ? "bot" : "system" })
     if (state === "failed" || state === "interrupted" || state === "outcome_unknown") {
+      if (work.boardStatus === "in_review") return
       const summary = error || "执行未正常结束，请检查已有结果"
       const keepLastCheck = state === "failed" && (work.lastCheck?.lastSuccessAt != null ||
         (task.origin.kind === "schedule" && task.origin.taskWakeup?.mode === "check_in"))
@@ -314,7 +354,11 @@ export class BotWorkBoardLifecycle {
       return
     }
     if (state !== "completed") return
-    const check: BotWorkLastCheck | undefined = report && {
+    if (options.attachments?.length && work.taskOriginKind === "manual" && work.boardStatus === "in_progress" &&
+        !reviewPending && !task.mockSource && ["user", "schedule", "notification"].includes(task.origin.kind))
+      this.store.saveBoardAttachments(task.id, options.attachments)
+    if (!report) return
+    const check: BotWorkLastCheck = {
       checkedAt: now, summary: verification?.reason || report.summary,
       status: verification?.verified === false || report.status === "blocked" ? "failed"
         : report.waitingExternal ? "waiting_external"
@@ -326,7 +370,11 @@ export class BotWorkBoardLifecycle {
         ? work.lastCheck?.lastSuccessAt == null ? {} : { lastSuccessAt: work.lastCheck.lastSuccessAt }
         : { lastSuccessAt: now })
     }
-    if (report?.status === "blocked") {
+    if (report.status === "blocked") {
+      if (reviewPending) {
+        this.store.recordBoardReviewIntent(task, "blocked", report.blockedReason || report.summary, report.actionHint)
+        return
+      }
       transition("blocked", { lastCheck: check, blocked: { kind: "business",
         reason: report.blockedReason || report.summary, actionHint: report.actionHint, sinceAt: now } })
       return
@@ -340,31 +388,25 @@ export class BotWorkBoardLifecycle {
       if (verification.verified && meaningful(verification.evidence ?? report.evidence) && !runtimePending &&
           !this.store.boardWorkPending(work, task.id)) {
         transition("done", { lastCheck: check })
-      } else if (check) {
+      } else {
         transition("in_progress", { lastCheck: { ...check, status: "failed",
           summary: "结单条件尚未全部满足", lastSuccessAt: work.lastCheck?.lastSuccessAt } })
       }
       return
     }
-    const requiresEvidence = work.completionPolicy === "auto_on_criteria" && report?.status === "complete_request"
-    const requested = work.completionPolicy !== "chat_continuous" &&
-      (report?.status === "in_review" || report?.status === "complete_request") &&
-      (!requiresEvidence || meaningful(report?.evidence))
-    if (reviewPending) {
-      if (requested) this.store.recordBoardReviewIntent(task, "ready_for_review")
-      if (check) transition("in_progress", { lastCheck: check })
+    if (report.status === "complete_request") {
+      transition("in_progress", { lastCheck: { ...check, status: "failed",
+        summary: "未配置有效的完成校验器", lastSuccessAt: work.lastCheck?.lastSuccessAt } })
       return
     }
-    const hasFollowup = work.completionPolicy === "review_required" && this.store.boardWorkHasSchedule(work.id)
-    if (requested || (work.completionPolicy === "review_required" && !hasFollowup && delivered)) {
-      transition("in_review", { lastCheck: check,
-        review: { kind: "delivery", summary: report?.summary, sinceAt: now } })
-    } else if (check) {
-      transition("in_progress", { lastCheck: requiresEvidence
-        ? { ...check, status: "failed", summary: "结单申请缺少明确依据" } : check })
-    } else if (!output && !delivered && task.workId &&
-        work.completionPolicy === "review_required" && !hasFollowup) {
-      transition("blocked", { blocked: { kind: "execution_failed", reason: "本轮未产生有效结果", sinceAt: now } })
+    if (report.status === "in_review") {
+      if (reviewPending) {
+        this.store.recordBoardReviewIntent(task, "ready_for_review", report.summary)
+        return
+      }
+      transition("in_review", { lastCheck: check, review: { kind: "delivery", summary: report.summary, sinceAt: now } })
+    } else {
+      transition("in_progress", { lastCheck: check })
     }
   }
 }

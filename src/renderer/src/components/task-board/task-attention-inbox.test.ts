@@ -337,3 +337,13 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
     expect(emptyHtml).toContain("查看全部任务")
   })
 })
+
+it("收件箱只保留未读终态并按任务去重", () => {
+  const work = boardWork({ boardStatus: "done", unreadEventId: 2 })
+  const cancelled = boardWork({ id: "cancel", boardStatus: "cancelled", unreadEventId: 3 })
+  const items = projectAttentionInboxItems(emptyPage({
+    done: { items: [work, work, boardWork({ id: "read", boardStatus: "done" })], nextCursor: null },
+    cancelled: { items: [cancelled], nextCursor: null }
+  }))
+  expect(items.map(item => attentionPillForWork(item).label).sort()).toEqual(["已取消", "已完成"])
+})
