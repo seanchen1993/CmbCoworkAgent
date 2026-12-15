@@ -280,7 +280,7 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
   signal?: AbortSignal
   browserService?: PlaywrightBrowserTargetService | null
 }): Promise<boolean> {
-  if (!shouldAutoSelectPlaywrightInAppBrowserTab(options.tool)) return false
+  if (!shouldPreparePlaywrightInAppBrowser(options.tool)) return false
 
   const { capabilityService, signal, tabsTool } = options
   signal?.throwIfAborted()
@@ -292,13 +292,7 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
     )
     return false
   }
-  if (!tabsTool) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select for ${options.tool.toolId} because browser_tabs is unavailable.`
-    )
-    return false
-  }
-
+  if (options.tool.toolName === "browser_close" && !tabsTool) return false
   await preparePlaywrightInAppBrowser({
     toolName: options.tool.toolName,
     workspacePath: options.workspacePath,
@@ -307,6 +301,12 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
     service: browserService
   })
   if (options.tool.toolName === "browser_tabs" || options.tool.toolName === "browser_resize") return true
+  if (!tabsTool) {
+    console.warn(
+      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select for ${options.tool.toolId} because browser_tabs is unavailable.`
+    )
+    return true
+  }
 
   signal?.throwIfAborted()
   const state = browserService.getState()
