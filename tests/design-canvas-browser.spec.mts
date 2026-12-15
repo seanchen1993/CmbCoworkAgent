@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { build } from "esbuild"
 import { chromium, type Browser, type Page } from "playwright"
@@ -8,6 +8,7 @@ import type { CanvasThemeUpdate } from "../src/shared/design-canvas-theme"
 type ThemeEvent = ["attach", Omit<CanvasThemeUpdate, "sequence">] | ["theme", CanvasThemeUpdate] | ["show"]
 
 const origin = "https://canvas-fixture.invalid"
+const chromeCss = readFileSync("src/renderer/src/components/design/design-chrome.css", "utf8")
 const fixture = await build({
   stdin: {
     resolveDir: process.cwd(),
@@ -135,11 +136,14 @@ async function verifyCanvas(page: Page): Promise<void> {
     if (path === "/api/leanstar/namespaces/tree") {
       return route.fulfill({ json: { namespaceTreeList: [] } })
     }
+    if (path === "/design-chrome.css") {
+      return route.fulfill({ contentType: "text/css", body: chromeCss })
+    }
     return path === "/app.js"
       ? route.fulfill({ contentType: "text/javascript", body: fixture.outputFiles[0].text })
       : route.fulfill({
           contentType: "text/html; charset=utf-8",
-          body: '<!doctype html><div id="root"></div><script src="/app.js"></script>'
+          body: '<!doctype html><link rel="stylesheet" href="/design-chrome.css"><div id="root"></div><script src="/app.js"></script>'
         })
   })
   await page.goto(origin)
@@ -192,8 +196,14 @@ async function verifyCanvas(page: Page): Promise<void> {
   await page.getByRole("dialog").waitFor()
   await page.getByRole("button", { name: "关闭对话框" }).click()
   await page.getByRole("button", { name: /新建空白画布/ }).click()
-  const host = page.getByTestId("design-canvas-host")
+  const host = page.getByTestId("design-canvas-host").and(page.locator(".design-chrome-canvas-preview"))
   await host.waitFor()
+  const assertLightBackdrop = async (): Promise<void> => {
+    assert.equal(
+      await host.evaluate((element) => getComputedStyle(element).backgroundColor),
+      "rgb(245, 245, 245)"
+    )
+  }
   assert.equal(await page.getByText("HTML 对话夹具").count(), 0)
   const waitVisible = async (visible: boolean): Promise<void> => {
     await page.waitForFunction(
@@ -205,9 +215,14 @@ async function verifyCanvas(page: Page): Promise<void> {
   }
   const themeEvents = (): Promise<ThemeEvent[]> => page.evaluate(() => Reflect.get(window, "themeEvents"))
   await page.waitForFunction(() => typeof Reflect.get(window, "releaseAttach") === "function")
+  await assertLightBackdrop()
   await page.evaluate(() => {
     Reflect.get(window, "setThemePreference")("codex-dark")
     Reflect.get(window, "setThemePreference")("ayu-dark")
+  })
+  await assertLightBackdrop()
+  assert.deepEqual((await themeEvents()).map(([event]) => event), ["attach"])
+  await page.evaluate(() => {
     Reflect.set(window, "blockAttach", false)
     Reflect.get(window, "releaseAttach")()
   })
@@ -220,13 +235,17 @@ async function verifyCanvas(page: Page): Promise<void> {
   assert.equal(opening[1][1].theme.tokens.background, "#10141c")
   await page.getByRole("button", { name: "切换对话框" }).click()
   await waitVisible(false)
+  assert.equal(await host.getAttribute("data-occluded"), "true")
+  await assertLightBackdrop()
   await page.emulateMedia({ colorScheme: "light" })
   await page.evaluate(() => {
     Reflect.get(window, "setThemePreference")("catppuccin-light")
     Reflect.get(window, "setThemeModePreference")("system")
   })
+  await assertLightBackdrop()
   await page.emulateMedia({ colorScheme: "dark" })
   await page.waitForFunction(() => Reflect.get(window, "themeEvents").at(-1)?.[1]?.theme.colorScheme === "dark")
+  await assertLightBackdrop()
   assert.deepEqual((await themeEvents()).flatMap(([event, update]) => event === "theme" ? [update.sequence] : []), [1, 2, 3])
   await page.getByRole("button", { name: "切换菜单" }).click()
   await page.getByRole("button", { name: "切换资源抽屉" }).click()

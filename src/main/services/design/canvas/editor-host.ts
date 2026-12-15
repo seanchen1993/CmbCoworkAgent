@@ -18,7 +18,7 @@ import { CanvasFontCatalog } from "./font-catalog"
 import type { CanvasFontResult } from "../../../../shared/design-canvas"
 import { installCanvasEditorProtocol, type CanvasEditorProtocol } from "./editor-protocol"
 import {
-  canvasThemeProperties,
+  DESIGN_CANVAS_DEFAULT_BACKGROUND,
   type CanvasEditorThemeUpdate,
   type CanvasThemeUpdate
 } from "../../../../shared/design-canvas-theme"
@@ -46,7 +46,6 @@ interface ActiveEditor {
 interface EditorAttachmentOptions {
   bounds: CanvasBounds
   theme?: CanvasThemeUpdate
-  blankDocument?: boolean
   onChange: (change: CanvasEditorChange) => void
   onClosed: () => void
 }
@@ -84,7 +83,6 @@ export class DesignCanvasEditorHost {
     if (!active?.theme || active.closing || active.view.webContents.isDestroyed() ||
       update.sequence <= active.theme.sequence) return
     active.theme = { ...active.theme, ...update }
-    active.view.setBackgroundColor(canvasThemeProperties(update.theme)["--design-ui-pasteboard"])
     if (active.themeSubscribed) this.sendTheme(active)
   }
 
@@ -114,6 +112,7 @@ export class DesignCanvasEditorHost {
         allowRunningInsecureContent: false
       }
     })
+    view.setBackgroundColor(DESIGN_CANVAS_DEFAULT_BACKGROUND)
     const epoch = randomUUID()
     const ready = Promise.withResolvers<CanvasEditorReadyPayload>()
     const active: ActiveEditor = {
@@ -126,7 +125,7 @@ export class DesignCanvasEditorHost {
       tail: Promise.resolve(),
       closing: false,
       themeSubscribed: false,
-      theme: options?.theme && { ...options.theme, editorEpoch: epoch, blankDocument: options.blankDocument === true },
+      theme: options?.theme && { ...options.theme, editorEpoch: epoch },
       closed: options?.onClosed,
       rejectReady: ready.reject
     }
@@ -137,7 +136,6 @@ export class DesignCanvasEditorHost {
       active.removeListeners.push(() => ipcMain.removeListener(channel, handler))
     }
     if (active.theme) {
-      view.setBackgroundColor(canvasThemeProperties(active.theme.theme)["--design-ui-pasteboard"])
       listen<string>(DESIGN_CANVAS_CHANNELS.themeRequest, (event, epoch) => {
         if (!this.accept(active, event, epoch) || active.closing) return
         active.themeSubscribed = true

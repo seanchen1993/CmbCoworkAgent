@@ -5,7 +5,7 @@ body,
   height: 100%;
   margin: 0;
   overflow: hidden;
-  background: var(--design-ui-pasteboard, #f3f4f6);
+  background: var(--design-ui-toolbar, #f5f5f5);
 }
 
 .design-canvas {
@@ -68,10 +68,16 @@ body,
 .editor-sidebar { overflow: auto; padding: 8px; }
 .editor-layers { border-right: 1px solid var(--design-ui-divider, #d8dfe8); }
 .editor-properties { border-left: 1px solid var(--design-ui-divider, #d8dfe8); }
-.editor-stage { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.editor-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--design-canvas-surface, #f5f5f5);
+}
 .editor-stage canvas { width: 100%; height: 100%; }
 .editor-stage canvas:focus-visible {
-  outline: 2px solid var(--design-ui-ring, #2563eb);
+  outline: 2px solid var(--design-canvas-ring, #2563eb);
   outline-offset: -2px;
 }
 .canvas-tool-dock {
@@ -236,7 +242,7 @@ body,
 [data-canvas-theme] .editor-shell :is(input, select):disabled { opacity: .55; }
 [data-canvas-theme] .editor-shell input[type="color"] { cursor: pointer; }
 [data-canvas-theme] .editor-sidebar .editor-empty { color: var(--design-ui-panel-muted); }
-[data-canvas-theme] .editor-stage { background: var(--design-ui-pasteboard); }
+[data-canvas-theme] .editor-stage { background: var(--design-canvas-surface); }
 
 .paint-editor {
   min-width: 0;

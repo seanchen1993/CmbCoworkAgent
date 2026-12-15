@@ -148,9 +148,12 @@ describe("canvas IPC", () => {
       .rejects.toThrow("画布主题无效")
     const result = await attach(senderEvent, { ...requestBase, theme: light }) as { attachmentId: string }
     expect(result).toMatchObject({ status: "ready", revision: 3 })
-    expect(host.attach).toHaveBeenCalledWith(sender.owner, expect.objectContaining({
-      theme: { sequence: 0, theme: light }, blankDocument: true
-    }))
+    expect(host.attach).toHaveBeenCalledExactlyOnceWith(sender.owner, {
+      bounds,
+      theme: { sequence: 0, theme: light },
+      onChange: expect.any(Function),
+      onClosed: expect.any(Function)
+    })
     const setTheme = handlers.get(CANVAS_API.setTheme)!
     const themeRequest = { sessionId: "ds_allowed", attachmentId: result.attachmentId, sequence: 2, theme: dark }
     expect(() => setTheme({ sender, senderFrame: {} }, themeRequest)).toThrow("无效窗口")

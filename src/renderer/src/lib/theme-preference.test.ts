@@ -229,20 +229,24 @@ describe("theme preference", () => {
     expect(getDarkThemePreference()).toBe("dracula-dark")
     expect(getThemePreference()).toBe("github-light")
     expect(root.dataset.theme).toBe("github-light")
-    const lightPasteboard = variables.get("--design-ui-pasteboard")
+    expect(variables.get("--design-canvas-surface")).toBe("#f5f5f5")
+    const lightToolbar = variables.get("--design-ui-toolbar")
 
     setSystemDark(true)
     expect(getThemePreference()).toBe("dracula-dark")
     expect(root.dataset.theme).toBe("dracula-dark")
     const definition = THEME_DEFINITIONS.find(({ id }) => id === "dracula-dark")!
-    expect(variables.get("--design-ui-pasteboard")).toBe(
-      canvasThemeProperties(createCanvasThemeSnapshot(definition))["--design-ui-pasteboard"]
+    expect(variables.get("--design-canvas-surface")).toBe("#f5f5f5")
+    expect(variables.get("--design-ui-toolbar")).toBe(
+      canvasThemeProperties(createCanvasThemeSnapshot(definition))["--design-ui-toolbar"]
     )
+    expect(variables.get("--design-ui-toolbar")).not.toBe(lightToolbar)
 
     setSystemDark(false)
     expect(getThemePreference()).toBe("github-light")
     expect(root.dataset.theme).toBe("github-light")
-    expect(variables.get("--design-ui-pasteboard")).toBe(lightPasteboard)
+    expect(variables.get("--design-canvas-surface")).toBe("#f5f5f5")
+    expect(variables.get("--design-ui-toolbar")).toBe(lightToolbar)
     unsubscribe()
   })
 

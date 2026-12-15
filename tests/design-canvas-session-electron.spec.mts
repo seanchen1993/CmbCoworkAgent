@@ -26,7 +26,15 @@ import type { DesignCanvasEditorHost } from "../src/main/services/design/canvas/
 import type { CanvasHead } from "../src/main/services/design/session-store"
 import type { BrowserWindow } from "electron"
 
-type ThemePresentation = { scheme: string; toolbar: string; panel: string; ink: string }
+type ThemePresentation = {
+  scheme: string
+  toolbar: string
+  layers: string
+  properties: string
+  dock: string
+  ink: string
+}
+type CanvasSample = "left" | "right" | "ruler"
 
 declare global {
   var canvasFixture: {
@@ -283,22 +291,32 @@ try {
     if (!contents || contents.isDestroyed()) return null
     return contents.executeJavaScript(`(() => {
       const toolbar = document.querySelector(".editor-toolbar");
-      const panel = document.querySelector(".editor-properties");
-      return !toolbar || !panel ? null : {
+      const layers = document.querySelector(".editor-layers");
+      const properties = document.querySelector(".editor-properties");
+      const dock = document.querySelector(".canvas-tool-dock");
+      return !toolbar || !layers || !properties || !dock ? null : {
         scheme: getComputedStyle(document.documentElement).colorScheme,
         toolbar: getComputedStyle(toolbar).backgroundColor,
-        panel: getComputedStyle(panel).backgroundColor,
-        ink: getComputedStyle(panel).color
+        layers: getComputedStyle(layers).backgroundColor,
+        properties: getComputedStyle(properties).backgroundColor,
+        dock: getComputedStyle(dock).backgroundColor,
+        ink: getComputedStyle(properties).color
       };
     })()`).catch(() => null)
   })
+  const rgbChannels = (color: string): number[] =>
+    [1, 3, 5].map((index) => parseInt(color.slice(index, index + 2), 16))
   const waitTheme = async (id: string): Promise<void> => {
     const theme = themeFor(id)
     const colors = canvasThemeProperties(theme)
-    const rgb = (color: string): string => "rgb(" + [1, 3, 5].map((index) => parseInt(color.slice(index, index + 2), 16)).join(", ") + ")"
+    const rgb = (color: string): string => "rgb(" + rgbChannels(color).join(", ") + ")"
     const expected = {
-      scheme: theme.colorScheme, toolbar: rgb(colors["--design-ui-toolbar"]),
-      panel: rgb(colors["--design-ui-panel"]), ink: rgb(colors["--design-ui-panel-text"])
+      scheme: theme.colorScheme,
+      toolbar: rgb(colors["--design-ui-toolbar"]),
+      layers: rgb(colors["--design-ui-panel"]),
+      properties: rgb(colors["--design-ui-panel"]),
+      dock: rgb(colors["--design-ui-elevated"]),
+      ink: rgb(colors["--design-ui-panel-text"])
     }
     for (let i = 0; i < 120; i++) {
       const actual = await readTheme()
@@ -307,15 +325,42 @@ try {
     }
     assert.deepEqual(await readTheme(), expected)
   }
-  const capturePasteboard = (): Promise<number[]> => app!.evaluate(async () => {
-    const child = globalThis.canvasFixture.host.webContents!
-    const rect = await child.executeJavaScript(`(() => {
-      const stage = document.querySelector(".editor-stage").getBoundingClientRect();
-      return { x: Math.floor(stage.right - 24), y: Math.floor(stage.bottom - 24), width: 1, height: 1 };
-    })()`)
-    const image = await child.capturePage(rect, { stayHidden: true })
-    return [...image.toBitmap().subarray(0, 4)]
-  })
+  const captureCanvasPixel = async (sample: CanvasSample = "right"): Promise<number[]> => {
+    const png = await app!.evaluate(async (_electron, sample) => {
+      const child = globalThis.canvasFixture.host.webContents!
+      const rect = await child.executeJavaScript(`(() => {
+        const canvas = document.querySelector(".design-canvas").getBoundingClientRect();
+        const sample = ${JSON.stringify(sample)};
+        const x = sample === "ruler" ? canvas.left + 6
+          : sample === "left" ? canvas.left + 80 : canvas.right - 24;
+        const y = sample === "ruler" ? canvas.top + 6 : canvas.bottom - 24;
+        return { x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 };
+      })()`)
+      return (await child.capturePage(rect, { stayHidden: true })).toPNG()
+    }, sample)
+    const rgba = await sharp(Buffer.from(png)).ensureAlpha().raw().toBuffer()
+    return [...rgba.subarray(0, 4)]
+  }
+  const waitCanvasPixel = async (color: string, sample: CanvasSample = "right"): Promise<number[]> => {
+    const expected = [...rgbChannels(color), 255]
+    let pixel: number[] = []
+    for (let i = 0; i < 80; i++) {
+      pixel = await captureCanvasPixel(sample)
+      if (
+        pixel[3] === 255 &&
+        expected.slice(0, 3).every((channel, index) => Math.abs(pixel[index] - channel) <= 1)
+      )
+        return pixel
+      await new Promise((done) => setTimeout(done, 50))
+    }
+    assert.fail(`Canvas ${sample} pixel ${pixel.join(",")} did not match ${expected.join(",")}`)
+  }
+  const waitRuler = (id: string): Promise<number[]> =>
+    waitCanvasPixel(canvasThemeProperties(themeFor(id))["--design-ui-toolbar"], "ruler")
+  const applyTheme = (id: string, sequence: number): Promise<{ applied: boolean }> => page.evaluate(
+    (update) => window.api.design.canvas.setTheme(update),
+    { ...lease, sequence, theme: themeFor(id) }
+  )
   await waitTheme("codex-light")
   const dock = await app!.evaluate(() => globalThis.canvasFixture.host.webContents!.executeJavaScript(`(() => {
     const stage = document.querySelector(".editor-stage");
@@ -338,13 +383,29 @@ try {
     }));
   })()`))
   assert.deepEqual(dock, { centered: true, aboveBottom: true, topDraw: true, before: "true", handActive: "true" })
-  const lightPixel = await capturePasteboard()
+  await waitRuler("codex-light")
+  const lightPixel = await waitCanvasPixel("#f5f5f5")
+  assert.deepEqual(await applyTheme("codex-dark", 1), { applied: true })
+  await waitTheme("codex-dark")
+  await waitRuler("codex-dark")
+  assert.deepEqual(await waitCanvasPixel("#f5f5f5"), lightPixel)
+  assert.deepEqual(await applyTheme("codex-light", 2), { applied: true })
+  await waitTheme("codex-light")
+
+  const solidPageColor = "#36546a"
   const initial = await state()
   const batch: CanvasBatchRequest = {
     protocol: DESIGN_CANVAS_PROTOCOL,
     commandId: "first-batch",
     baseRevision: initial.revision,
     operations: [
+      {
+        type: "update_paint",
+        target: "page_background",
+        nodeId: initial.pageId,
+        index: 0,
+        paint: { color: solidPageColor }
+      },
       {
         type: "create_frame",
         parentId: initial.pageId,
@@ -363,6 +424,7 @@ try {
   )
   assert.equal(applied.status, "committed")
   const firstRevision = await waitForRevision(1)
+  await waitCanvasPixel(solidPageColor)
   const frame = firstRevision.nodes.find((node) => node.name === "可编辑画板")
   const title = firstRevision.nodes.find((node) => node.text === marker)
   assert.ok(frame)
@@ -446,23 +508,18 @@ try {
     return readFigPaints(fig.bytes)
   })
   const beforeFig = await figPaints()
-  const applyTheme = (id: string, sequence: number): Promise<{ applied: boolean }> => page.evaluate(
-    (update) => window.api.design.canvas.setTheme(update),
-    { ...lease, sequence, theme: themeFor(id) }
-  )
-  assert.deepEqual(await applyTheme("codex-dark", 1), { applied: true })
+  assert.deepEqual(await applyTheme("codex-dark", 3), { applied: true })
   await waitTheme("codex-dark")
-  const darkPixel = await capturePasteboard()
-  assert.ok(lightPixel.length === 4 && darkPixel.length === 4 && lightPixel[0] > darkPixel[0] + 80,
-    JSON.stringify({ lightPixel, darkPixel }))
-  assert.deepEqual(await applyTheme("catppuccin-light", 2), { applied: true })
+  await waitRuler("codex-dark")
+  await waitCanvasPixel(solidPageColor)
+  assert.deepEqual(await applyTheme("catppuccin-light", 4), { applied: true })
   await waitTheme("catppuccin-light")
-  assert.deepEqual(await applyTheme("ayu-dark", 3), { applied: true })
+  assert.deepEqual(await applyTheme("ayu-dark", 5), { applied: true })
   await waitTheme("ayu-dark")
-  assert.deepEqual(await applyTheme("codex-light", 2), { applied: false })
+  assert.deepEqual(await applyTheme("codex-light", 4), { applied: false })
   await app!.evaluate((_electron, [channel, theme]) => {
     globalThis.canvasFixture.host.webContents!.mainFrame.send(channel, {
-      editorEpoch: "previous-epoch", sequence: 99, theme, blankDocument: true
+      editorEpoch: "previous-epoch", sequence: 99, theme
     })
   }, [DESIGN_CANVAS_CHANNELS.themeUpdate, themeFor("codex-light")] as const)
   await waitTheme("ayu-dark")
@@ -475,7 +532,7 @@ try {
     child.forcefullyCrashRenderer()
     return id
   })
-  assert.deepEqual(await applyTheme("catppuccin-light", 4), { applied: true })
+  assert.deepEqual(await applyTheme("catppuccin-light", 6), { applied: true })
   await waitTheme("catppuccin-light")
   assert.notEqual(await app!.evaluate(() => globalThis.canvasFixture.host.webContents?.id), oldId)
   assert.deepEqual((await waitForRevision(4)).selection, [frame.id])
@@ -531,12 +588,13 @@ try {
   const importedLease = { sessionId: imported.id, attachmentId: importedView.attachmentId }
   await invoke(CANVAS_API.setViewport, { ...importedLease, bounds, viewportSeq: 1, visible: true })
   await waitTheme("codex-light")
-  const importedPagePixel = await capturePasteboard()
+  const importedPagePixel = await waitCanvasPixel(solidPageColor)
   assert.deepEqual(await invoke(CANVAS_API.setTheme, {
     ...importedLease, sequence: 1, theme: themeFor("codex-dark")
   }), { applied: true })
   await waitTheme("codex-dark")
-  assert.deepEqual(await capturePasteboard(), importedPagePixel)
+  await waitRuler("codex-dark")
+  assert.deepEqual(await waitCanvasPixel(solidPageColor), importedPagePixel)
   await invoke(CANVAS_API.detach, {
     sessionId: imported.id,
     attachmentId: importedView.attachmentId
@@ -661,6 +719,7 @@ try {
 
   const editable = await invoke<{ attachmentId: string }>(CANVAS_API.attach, { ...attaching, sessionId: blank.id })
   const imageLease = { sessionId: blank.id, attachmentId: editable.attachmentId }
+  await invoke(CANVAS_API.setViewport, { ...imageLease, bounds, viewportSeq: 1, visible: true })
   await sharp({ create: { width: 40, height: 20, channels: 4, background: "#dd2211" } }).png().toFile(picture)
   await app!.evaluate(({ dialog }, file) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] })
@@ -726,6 +785,20 @@ try {
   await waitForRevision(6)
   const pageGradientSnapshot = await app!.evaluate(() => globalThis.canvasFixture.host.command({ type: "export_scene_json" }))
   assert.ok("json" in pageGradientSnapshot && pageGradientSnapshot.json.includes("page-gradient-rect"))
+  // Place the image and its page gradient anchor between the two canvas samples.
+  await app!.evaluate(
+    (_electron, viewport) => globalThis.canvasFixture.host.command({ type: "set_viewport", viewport }),
+    { x: 220 - layer.x, y: 160 - layer.y, zoom: 1 }
+  )
+  await waitRuler("codex-light")
+  const lightGradient = [await captureCanvasPixel("left"), await captureCanvasPixel()]
+  assert.notDeepEqual(lightGradient[0], lightGradient[1])
+  assert.deepEqual(await invoke(CANVAS_API.setTheme, {
+    ...imageLease, sequence: 1, theme: themeFor("codex-dark")
+  }), { applied: true })
+  await waitTheme("codex-dark")
+  await waitRuler("codex-dark")
+  assert.deepEqual([await captureCanvasPixel("left"), await captureCanvasPixel()], lightGradient)
   const addFontText = (family: string, baseRevision: number): Promise<CanvasBatchResult> => app!.evaluate(
     (_electron, [request, operations]) => {
       const { controller, window } = globalThis.canvasFixture

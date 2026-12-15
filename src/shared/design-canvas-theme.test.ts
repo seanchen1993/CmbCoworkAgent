@@ -5,6 +5,7 @@ import {
   canvasContrast,
   canvasThemeProperties,
   compositeCanvasColor,
+  DESIGN_CANVAS_DEFAULT_BACKGROUND,
   isCanvasEditorThemeUpdate,
   isCanvasThemeSequence,
   isCanvasThemeSnapshot
@@ -35,10 +36,10 @@ describe("interactive canvas theme", () => {
     for (const sequence of [-1, 1.2, Infinity, NaN, 2 ** 53, "2"])
       expect(isCanvasThemeSequence(sequence)).toBe(false)
     expect(
-      isCanvasEditorThemeUpdate({ editorEpoch: "test", sequence: 0, theme, blankDocument: true })
+      isCanvasEditorThemeUpdate({ editorEpoch: "test", sequence: 0, theme })
     ).toBe(true)
     expect(
-      isCanvasEditorThemeUpdate({ editorEpoch: "test", sequence: 0, theme, blankDocument: "true" })
+      isCanvasEditorThemeUpdate({ editorEpoch: "test", sequence: 0, theme, blankDocument: true })
     ).toBe(false)
   })
 
@@ -54,6 +55,7 @@ describe("interactive canvas theme", () => {
       const theme = createCanvasThemeSnapshot(definition)
       expect(isCanvasThemeSnapshot(theme)).toBe(true)
       const properties = canvasThemeProperties(theme)
+      expect(properties["--design-canvas-surface"]).toBe(DESIGN_CANVAS_DEFAULT_BACKGROUND)
       type Variable = keyof typeof properties
       const verify = (pairs: Array<[Variable, Variable]>, threshold: number) => {
         for (const [ink, surface] of pairs)
@@ -80,6 +82,7 @@ describe("interactive canvas theme", () => {
       )
       verify(
         [
+          ["--design-canvas-ring", "--design-canvas-surface"],
           ["--design-ui-ring", "--design-ui-toolbar"],
           ["--design-ui-panel-ring", "--design-ui-panel"],
           ["--design-ui-elevated-ring", "--design-ui-elevated"],

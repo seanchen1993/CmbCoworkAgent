@@ -115,7 +115,7 @@
   border-color: var(--design-ui-input-border, var(--border-emphasis));
 }
 .design-chrome-canvas-preview {
-  background: var(--design-ui-pasteboard, var(--background-secondary));
+  background: var(--design-canvas-surface, var(--background-secondary));
 }
 
 .design-chrome-canvas-status,

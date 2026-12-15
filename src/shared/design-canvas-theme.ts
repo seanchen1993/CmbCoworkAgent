@@ -1,3 +1,5 @@
+export const DESIGN_CANVAS_DEFAULT_BACKGROUND = "#f5f5f5"
+
 export const CANVAS_THEME_TOKENS = [
   "background",
   "backgroundSecondary",
@@ -34,7 +36,6 @@ export interface CanvasThemeUpdate {
 
 export interface CanvasEditorThemeUpdate extends CanvasThemeUpdate {
   editorEpoch: string
-  blankDocument: boolean
 }
 
 const canonicalHex = /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/
@@ -73,9 +74,8 @@ export function isCanvasThemeSequence(value: unknown): value is number {
 
 export function isCanvasEditorThemeUpdate(value: unknown): value is CanvasEditorThemeUpdate {
   return (
-    hasExactKeys(value, ["editorEpoch", "sequence", "theme", "blankDocument"]) &&
+    hasExactKeys(value, ["editorEpoch", "sequence", "theme"]) &&
     typeof value.editorEpoch === "string" &&
-    typeof value.blankDocument === "boolean" &&
     isCanvasThemeSequence(value.sequence) &&
     isCanvasThemeSnapshot(value.theme)
   )
@@ -148,7 +148,8 @@ export function canvasThemeProperties({ colorScheme, tokens }: CanvasThemeSnapsh
   const primary = compositeCanvasColor(tokens.primary, elevated)
   return {
     "--design-ui-background": background,
-    "--design-ui-pasteboard": toolbar,
+    "--design-canvas-surface": DESIGN_CANVAS_DEFAULT_BACKGROUND,
+    "--design-canvas-ring": readableCanvasColor(tokens.ring, DESIGN_CANVAS_DEFAULT_BACKGROUND, 3),
     "--design-ui-toolbar": toolbar,
     "--design-ui-toolbar-text": readableCanvasColor(tokens.foreground, toolbar),
     "--design-ui-panel": panel,

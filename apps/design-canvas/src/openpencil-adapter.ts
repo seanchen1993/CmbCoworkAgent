@@ -1,7 +1,7 @@
 import { captureCanvasTarget, inspectCanvas } from "./agent-inspection"
 import { checkCanvasImagePixels } from "../../../src/shared/design-canvas-image"
 import { createDefaultEditorState, createDocumentGraph, createEditor } from "@open-pencil/core"
-import { CANVAS_BG_COLOR, PAGE_DEFAULT_BACKGROUNDS } from "@open-pencil/core/constants"
+import { PAGE_DEFAULT_BACKGROUNDS } from "@open-pencil/core/constants"
 import { getPageBackgrounds, setPageBackgrounds } from "@open-pencil/core/figma-api"
 import { worldRectToScreen } from "@open-pencil/core/geometry"
 import { createSVGNodes } from "@open-pencil/core/io/formats/svg"
@@ -37,11 +37,6 @@ import type { CanvasPresentationTheme } from "./theme"
 export { prepareOfflineFonts as prepareCanvasEngine } from "./offline-fonts"
 
 const MAX_FIG_BYTES = 32 * 1024 * 1024
-
-function isDefaultLightPaint(color: { r: number; g: number; b: number; a: number }): boolean {
-  const defaultColor = PAGE_DEFAULT_BACKGROUNDS.light
-  return (["r", "g", "b", "a"] as const).every((key) => Math.abs(color[key] - defaultColor[key]) < 0.000001)
-}
 
 function solid(value: unknown) {
   if (typeof value !== "string" || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error("无效颜色")
@@ -526,32 +521,24 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   let pagePaint: {
     fields: SceneNode["source"]["fig"]["rawNodeFields"]
     color: ReturnType<typeof solid> | undefined
-    isDefault: boolean
   } | undefined
   let selection: { surface: string; theme: CanvasPresentationTheme; color: ReturnType<typeof solid>; foreground: ReturnType<typeof solid> } | undefined
 
   function getRenderState() {
     const state = editor.state
     if (!presentation) return state
-    const { properties, blankDocument, theme } = presentation
+    const { properties, theme } = presentation
     const page = editor.graph.getNode(state.currentPageId)
     const fields = page?.source.fig.rawNodeFields
     if (!page || !fields) pagePaint = undefined
     else if (pagePaint?.fields !== fields) {
-      const fills = getPageBackgrounds(page)
-      const paint = fills.find((fill) => fill.visible && fill.type === "SOLID")
+      const paint = getPageBackgrounds(page).find((fill) => fill.visible && fill.type === "SOLID")
       pagePaint = {
         fields,
-        color: paint && { ...paint.color, a: paint.color.a * paint.opacity },
-        isDefault: Boolean(fills.length === 1 && paint?.opacity === 1 && isDefaultLightPaint(paint.color))
+        color: paint && { ...paint.color, a: paint.color.a * paint.opacity }
       }
     }
-    const stored = Array.isArray(fields?.backgroundPaints)
-      ? fields.backgroundPaints.length > 0
-      : fields?.backgroundColor !== undefined
-    const themePasteboard = editor.graph.documentKind === "design" && (!stored || (blankDocument && pagePaint?.isDefault))
-    const pageColor = themePasteboard ? solid(properties["--design-ui-pasteboard"])
-      : pagePaint?.color ?? (stored ? CANVAS_BG_COLOR : state.pageColor)
+    const pageColor = pagePaint?.color ?? PAGE_DEFAULT_BACKGROUNDS.light
     const surface = canvasRgbHex([pageColor.r * 255, pageColor.g * 255, pageColor.b * 255])
     if (selection?.surface !== surface || selection.theme !== presentation) {
       const accent = readableCanvasColor(theme.tokens.primary, surface, 3)

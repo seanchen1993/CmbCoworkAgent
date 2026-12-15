@@ -3,9 +3,13 @@ import { getPageBackgrounds } from "../../apps/design-canvas/node_modules/@open-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PaintEditor } from "../../apps/design-canvas/src/components/PaintEditor"
 import { createOpenPencilAdapter } from "../../apps/design-canvas/src/openpencil-adapter"
+import { createCanvasThemeSnapshot } from "../../src/renderer/src/lib/design-canvas-theme"
+import { getThemeDefinition } from "../../src/renderer/src/lib/theme-registry"
+import { canvasContrast, canvasRgbHex, canvasThemeProperties } from "../../src/shared/design-canvas-theme"
 
 vi.mock("../../apps/design-canvas/src/offline-fonts", () => ({
   diagnoseFonts: async () => [],
+  loadOfflineFace: vi.fn(),
   prepareOfflineFonts: async () => []
 }))
 
@@ -61,7 +65,7 @@ const all = (root: Element, tag: string): Element[] => [
 const fire = (element: Element, event: string, target?: object) =>
   (element.props[event] as (event: { target?: object }) => void)({ target })
 
-describe("gradient property controls", () => {
+describe("canvas paint editing and rendering", () => {
   let adapter: ReturnType<typeof createOpenPencilAdapter>
   beforeEach(() => {
     vi.stubGlobal("cancelAnimationFrame", vi.fn())
@@ -70,6 +74,53 @@ describe("gradient property controls", () => {
   afterEach(() => {
     adapter.dispose()
     vi.unstubAllGlobals()
+  })
+
+  it("uses the page paint for the surface and selection contrast across Claw themes", () => {
+    const hex = (color: { r: number; g: number; b: number }) =>
+      canvasRgbHex([color.r * 255, color.g * 255, color.b * 255])
+    const checkTheme = (id: string, surface: string, alpha = 1) => {
+      const theme = createCanvasThemeSnapshot(getThemeDefinition(id))
+      const properties = canvasThemeProperties(theme)
+      adapter.setPresentationTheme({ editorEpoch: "test", sequence: 0, theme, properties })
+      const { pageColor, selectionTheme, rulerTheme } = adapter.getRenderState()
+      expect(hex(pageColor)).toBe(surface)
+      expect(pageColor.a).toBe(alpha)
+      expect(canvasContrast(hex(selectionTheme!.color), surface)).toBeGreaterThanOrEqual(3)
+      expect(
+        canvasContrast(hex(selectionTheme!.foreground), hex(selectionTheme!.color))
+      ).toBeGreaterThanOrEqual(4.5)
+      expect(hex(rulerTheme!.background)).toBe(properties["--design-ui-toolbar"])
+    }
+    checkTheme("codex-light", "#f5f5f5")
+    checkTheme("codex-dark", "#f5f5f5")
+
+    const nodeId = adapter.editor.state.currentPageId
+    const update = { type: "update_paint", target: "page_background", nodeId, index: 0 } as const
+    adapter.mutate([{ ...update, paint: { color: { r: 0, g: 0, b: 0, a: 0.8 }, opacity: 0.5 } }])
+    checkTheme("codex-light", "#000000", 0.4)
+    checkTheme("codex-dark", "#000000", 0.4)
+    adapter.mutate([{ ...update, paint: { color: "#000000", visible: false } }])
+    expect(hex(adapter.getRenderState().pageColor)).toBe("#f5f5f5")
+    adapter.mutate([{ ...update, paint: null }])
+    expect(hex(adapter.getRenderState().pageColor)).toBe("#f5f5f5")
+    adapter.history("undo")
+    adapter.history("undo")
+    expect(hex(adapter.getRenderState().pageColor)).toBe("#000000")
+
+    const { graph } = adapter.editor
+    const page = graph.getNode(nodeId)!
+    graph.updateNode(nodeId, {
+      source: {
+        ...page.source,
+        fig: {
+          ...page.source.fig,
+          rawNodeFields: { backgroundColor: { r: 0, g: 1, b: 0, a: 1 } }
+        }
+      }
+    })
+    checkTheme("codex-light", "#00ff00")
+    checkTheme("codex-dark", "#00ff00")
   })
 
   it("adds a gradient beside an image and clears handles when switching to the Hand tool", async () => {
@@ -125,6 +176,14 @@ describe("gradient property controls", () => {
       await nextTick()
       const saved = editor.graph.getNode(page.id)!
       expect(getPageBackgrounds(saved)[0].type).toBe("GRADIENT_RADIAL")
+      const theme = createCanvasThemeSnapshot(getThemeDefinition("codex-dark"))
+      adapter.setPresentationTheme({
+        editorEpoch: "test",
+        sequence: 0,
+        theme,
+        properties: canvasThemeProperties(theme)
+      })
+      expect(adapter.getRenderState().pageColor).toEqual({ r: 0.96, g: 0.96, b: 0.96, a: 1 })
       expect(saved.pluginData).toContainEqual(
         expect.objectContaining({ key: "page-gradient-rect" })
       )

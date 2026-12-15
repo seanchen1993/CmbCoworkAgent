@@ -74,7 +74,6 @@ interface CanvasLease extends CanvasAttachment {
   readOnly?: boolean
   removeCloseListener?: () => void
   theme?: CanvasThemeUpdate
-  blankDocument: boolean
 }
 
 export function normalizeCanvasBounds(
@@ -182,7 +181,6 @@ export class DesignCanvasController {
     const ready = await this.host.attach(lease.window, {
       bounds: lease.bounds,
       theme: lease.theme,
-      blankDocument: lease.blankDocument,
       onChange: (change) => this.onChange(lease, change),
       onClosed: () => this.recover(lease)
     })
@@ -207,7 +205,7 @@ export class DesignCanvasController {
     return this.duringTransition(async () => {
       if (theme !== undefined && (this.execution || !isCanvasThemeSnapshot(theme)))
         throw new Error("画布主题无效")
-      const { head } = this.documents.current(sessionId)
+      this.documents.current(sessionId)
       if (
         this.lease?.window !== undefined &&
         this.lease.window !== window &&
@@ -224,7 +222,6 @@ export class DesignCanvasController {
         bounds: normalizeCanvasBounds(bounds, width, height, window.webContents.getZoomFactor()),
         ready: false,
         theme: theme && { sequence: 0, theme },
-        blankDocument: head.source === "blank",
         closing: false,
         visible: false,
         pending: Promise.resolve(),
