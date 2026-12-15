@@ -2513,13 +2513,6 @@ export class BotStore {
       WHERE a.kind IN ('bot','group') AND a.attention_version>a.seen_version
       UNION ALL SELECT 1 FROM bot_activity a JOIN bot_spaces s ON s.main_thread_id=a.id
         WHERE a.kind='project' AND a.attention_version>a.seen_version
-      UNION ALL SELECT 1 FROM bot_activity a JOIN bot_work_items w ON w.id=a.id
-      JOIN bot_activity clock ON clock.kind='work-bot' AND clock.id=w.bot_id
-      JOIN bots b ON b.id=w.bot_id
-      WHERE a.kind='work' AND a.attention_version>a.seen_version AND w.detached=0
-        AND a.attention_version>clock.seen_version
-        AND (COALESCE(json_extract(w.source_json,'$.transport'),'')!='im'
-          OR json_extract(w.source_json,'$.personal')=1)
       UNION ALL SELECT 1 FROM bot_activity a JOIN bot_im_routes r ON r.id=a.id
       JOIN bot_im_bindings g ON g.id=r.id JOIN bots b ON b.id=r.bot_id
       WHERE a.kind='im' AND a.attention_version>a.seen_version AND g.kind='group'

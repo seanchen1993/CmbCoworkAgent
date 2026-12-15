@@ -3091,7 +3091,7 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.host.snapshot().imConversations![0].title).toBe("恢复后的群名")
   })
 
-  it("aggregates private, group, work and IM activity into the local unread indicator", async () => {
+  it("aggregates private, group and IM conversation activity into the local unread indicator without work sub-sessions", async () => {
     const f = fixture(undefined, undefined, () => false)
     const expectUnread = (unread: boolean) => {
       const revision = f.store.revision()
@@ -3116,8 +3116,10 @@ describe("authenticated IM on the existing Bot host", () => {
     })
     f.store.transition(task.id, "running")
     f.store.settle(task.id, "completed", null, "Draft ready")
-    expectUnread(true)
+    expect(f.store.getWork(f.bot.id, work.id).activity!.unread).toBe(true)
+    expectUnread(false)
     f.host.markRead("work", work.id, f.store.getWork(f.bot.id, work.id).activity!.version)
+    expect(f.store.getWork(f.bot.id, work.id).activity!.unread).toBe(false)
     expectUnread(false)
 
     const binding = await f.binding()

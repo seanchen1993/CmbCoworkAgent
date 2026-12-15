@@ -728,26 +728,10 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     if (!legacySelection || !snapshot) return
     useBotViewStore.getState().update(client.hostId, { selectedId: visible[0]?.id ?? null })
   }, [client.hostId, legacySelection, snapshot, visible])
-  const mainActivityByConversation = useMemo(
+  const activityByConversation = useMemo(
     () => new Map((snapshot?.activities ?? []).map((item) => [`${item.kind}:${item.id}`, item])),
     [snapshot?.activities]
   )
-  const activityByConversation = useMemo(() => {
-    const result = new Map(mainActivityByConversation)
-    for (const work of snapshot?.workActivity ?? []) {
-      const key = `bot:${work.botId}`,
-        main = result.get(key)
-      result.set(key, {
-        kind: "bot",
-        id: work.botId,
-        version: main?.version ?? 0,
-        updatedAt: Math.max(main?.updatedAt ?? 0, work.updatedAt),
-        preview: work.updatedAt > (main?.updatedAt ?? 0) ? work.preview : (main?.preview ?? ""),
-        unread: Boolean(main?.unread || work.unread)
-      })
-    }
-    return result
-  }, [mainActivityByConversation, snapshot?.workActivity])
   const sidebarSelectionKey = newChat
     ? null
     : selectedIm
@@ -1143,18 +1127,10 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     ? selectedWork?.activity
     : selectedIm
       ? undefined
-      : mainActivityByConversation.get(selectedConversationKey)
+      : activityByConversation.get(selectedConversationKey)
   useBotReadState(client, conversationActivity, canAcknowledge)
 
   const privateMainId = !selectedIm && !activeWorkId ? selected?.id : undefined
-  const overview = privateMainId
-    ? snapshot?.workActivity?.find((item) => item.botId === privateMainId)
-    : undefined
-  useBotReadState(
-    client,
-    overview && { kind: "work-bot", id: overview.botId, version: overview.version, unread: overview.unread },
-    canAcknowledge
-  )
   const personalIm = privateMainId
     ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId)
     : undefined
@@ -1484,13 +1460,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     if (!activity?.unread) setSuppressedRead(key)
     try {
       if (activity?.unread) {
-        const main = mainActivityByConversation.get(key)
-        const work =
-          kind === "bot" ? snapshot?.workActivity?.find((item) => item.botId === id) : undefined
-        await Promise.all([
-          ...(main?.version ? [client.markRead(kind, id, main.version)] : []),
-          ...(work?.version && client.works ? [client.works.markAllRead(id, work.version)] : [])
-        ])
+        if (activity.version) await client.markRead(kind, id, activity.version)
         setSuppressedRead((previous) => (previous === key ? null : previous))
       } else await client.markUnread(kind, id)
     } catch (cause) {
