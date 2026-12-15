@@ -88,6 +88,8 @@ function getStatusBadge(
   className?: string
 } {
   switch (status) {
+    case "result_unloaded":
+      return { variant: "outline", label: "结果未载入" }
     case "completed":
       return { variant: "nominal", label: "OK" }
     case "failed":

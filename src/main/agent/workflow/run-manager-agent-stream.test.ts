@@ -76,7 +76,7 @@ test.each(["unsubscribe", "navigation", "crash", "destroy", "another viewer"] as
           parentThreadId: threadId,
           createRuntime: async () => { throw new Error("Unexpected real subagent") },
           cleanupThread: async () => undefined,
-          isRetryableApiError: () => false
+          isResumableStreamFailure: () => false
         }
       })
       expect(await launch.whenInitialPersisted).toBe(true)

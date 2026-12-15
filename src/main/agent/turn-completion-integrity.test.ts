@@ -5,6 +5,7 @@ import {
   isWorkflowPlumbingTranscriptContent
 } from "../../shared/checkpoint-transcript"
 import {
+  DEFAULT_MAX_COMPLETION_RETRIES,
   clearTurnCompletionGateState,
   collectUnfinishedTodos,
   createTurnCompletionGateMiddleware,
@@ -103,7 +104,7 @@ describe("opt-in transport delivery check", () => {
     const options = {
       checkFinalDelivery: () => "Send the actual result through the provided tool."
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < DEFAULT_MAX_COMPLETION_RETRIES; attempt++) {
       const result = await runGate(state, options)
       expect(jumpedToModel(result)).toBe(true)
       const reminder = injectedHumanText(result)
@@ -113,7 +114,7 @@ describe("opt-in transport delivery check", () => {
     }
     expect(await runGate(state, options)).toBeUndefined()
     expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
-      retriesUsed: 2,
+      retriesUsed: DEFAULT_MAX_COMPLETION_RETRIES,
       unresolved: { defect: "missing_delivery" }
     })
   })
@@ -214,6 +215,41 @@ describe("final message inspection", () => {
       })
     )
     expect(inspection.defect).toBe("reasoning_only")
+  })
+
+  it.each([
+    "<think>pending</think>",
+    "<think>unfinished",
+    "<think>one</think> <think>two</think>",
+    [{ type: "text", text: "<think>cross-" }, { type: "text", text: "block</think>" }]
+  ].map(content => ({ content })))("recognizes inline reasoning without an answer", ({ content }) => {
+    expect(inspectFinalAssistantMessage(aiMessage(content)).defect).toBe("reasoning_only")
+  })
+
+  it.each(["reasoning", "reasoning_content"])("recognizes reasoning in additional_kwargs.%s", key => {
+    const msg = aiMessage("", {}, { additional_kwargs: { [key]: "considering" } })
+    expect(inspectFinalAssistantMessage(msg).defect).toBe("reasoning_only")
+  })
+
+  it.each(["<think>considering</think>Done", "Use `<think>` here", "```xml\n<think>sample</think>\n```"])(
+    "accepts an actual answer or literal markup", text => {
+      expect(inspectFinalAssistantMessage(aiMessage(text)).defect).toBeNull()
+    }
+  )
+
+  it("stops a length-capped loop immediately without prompting the model to repeat it", async () => {
+    const text = "我需要继续确认文件是否已经更新。".repeat(75) + "我需要"
+    for (const content of [text, `<think>${text}</think>`]) {
+      const msg = aiMessage(content, { finish_reason: "length" })
+      expect(await runGate({ messages: [msg] })).toBeUndefined()
+      expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
+        retriesUsed: 0, unresolved: { defect: "repetitive_truncation" }
+      })
+    }
+    for (const answer of [`\`\`\`js\n${"longVariable++\n".repeat(100)}`, "| 合计 | 2 |\n".repeat(100)]) {
+      expect(inspectFinalAssistantMessage(aiMessage(answer, { finish_reason: "length" })).defect).toBe("length_truncated")
+    }
+    expect(inspectFinalAssistantMessage(aiMessage(text, { finish_reason: "stop" })).defect).toBeNull()
   })
 
   it("flags a length-truncated answer", () => {
@@ -428,6 +464,30 @@ describe("gate: reported reproductions", () => {
 })
 
 describe("gate: bounded retries", () => {
+  it("shares the truncation chance across defect types and restores it after a clean end", async () => {
+    const empty = { messages: [aiMessage("", { finish_reason: "stop" })] }
+    const thinking = { messages: [aiMessage("<think>还在推理", { finish_reason: "length" })] }
+    const cutoff = { messages: [aiMessage("写到一半", { stop_reason: "max_tokens" })] }
+    expect(injectedHumanText(await runGate(empty))).toContain("1/5")
+    expect(injectedHumanText(await runGate(thinking))).toContain("1/1")
+    expect(injectedHumanText(await runGate(empty))).toContain("3/5")
+    expect(await runGate(cutoff)).toBeUndefined()
+    expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
+      retriesUsed: 3, unresolved: { defect: "length_truncated" }
+    })
+
+    await runGate({ messages: [aiMessage("完成", { finish_reason: "stop" })] })
+    expect(injectedHumanText(await runGate(cutoff))).toContain("1/1")
+  })
+
+  it("cannot use the truncation chance after the overall budget is exhausted", async () => {
+    const options = { maxRetries: 1 }
+    await runGate({ messages: [aiMessage("", { finish_reason: "stop" })] }, options)
+    expect(await runGate({ messages: [aiMessage("半句", { finish_reason: "length" })] }, options))
+      .toBeUndefined()
+    expect(readTurnCompletionGateReport(THREAD, RUN)?.retriesUsed).toBe(1)
+  })
+
   it("stops retrying and records the defect so the turn cannot report success", async () => {
     const empty = { messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) }
 
@@ -443,9 +503,9 @@ describe("gate: bounded retries", () => {
   })
 
   it("clears the defect as soon as the model recovers", async () => {
-    await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
-    await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
-    await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
+    for (let attempt = 0; attempt <= DEFAULT_MAX_COMPLETION_RETRIES; attempt++) {
+      await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
+    }
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved).not.toBeNull()
 
     const recovered = await runGate({
@@ -497,7 +557,7 @@ describe("gate: bounded retries", () => {
       { messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) },
       { onRecovery: (input) => seen.push(`${input.kind}:${input.attempt}/${input.maxAttempts}`) }
     )
-    expect(seen).toEqual(["defect:1/2"])
+    expect(seen).toEqual(["defect:1/5"])
   })
 })
 

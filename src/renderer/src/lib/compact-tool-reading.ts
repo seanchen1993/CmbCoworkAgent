@@ -1,4 +1,4 @@
-import { setCompactHistoryOpen } from "./compact-tool-projection"
+import { setCompactHistoryOpen, type CompactToolProjection } from "./compact-tool-projection"
 import { hashString } from "./stream-message-ids"
 
 export interface CompactGroupScrollAnchor {
@@ -41,6 +41,14 @@ export class CompactToolReadingStore {
 
   private publish(): void {
     for (const listener of this.listeners) listener()
+  }
+
+  revealMessageBody(projection: CompactToolProjection, messageId: string, index: number): boolean {
+    if (projection.rows.get(index)?.showBody !== false) return false
+    const key = projection.historyByMessageId.get(messageId)
+    if (!key || this.histories?.has(key)) return false
+    this.setHistoryOpen(key, true, messageId)
+    return true
   }
 
   setHistoryOpen(key: string, open: boolean, messageId: string): void {

@@ -64,6 +64,36 @@ function previewTrigger(surface: "main" | "side" | "bot" = "main"): HTMLButtonEl
 
 afterEach(() => vi.unstubAllGlobals())
 describe("compact edit file preview", () => {
+  it("keeps other conversations responsive while a stopped edit holds its thread's review queue", async () => {
+    const { reviewForTool } = setup()
+    const slowStop = Promise.withResolvers<TurnFileToolReviewResult>()
+    const recorded = { trustedPreviewPath: "/repo/notes.txt", editCounts: { added: 2, removed: 1 } }
+    reviewForTool.mockImplementationOnce(() => slowStop.promise).mockResolvedValue(recorded)
+    const leaving = new AbortController()
+    const skipped = new AbortController()
+    const visible = new AbortController().signal
+    const old = readCompactFileReview("A", "old", "first", undefined, leaving.signal)
+    await Promise.resolve()
+    leaving.abort()
+    const cancelled = readCompactFileReview("A", "hidden", "second", undefined, skipped.signal)
+    skipped.abort()
+    const next = readCompactFileReview("A", "next", "third", undefined, visible)
+    const other = readCompactFileReview("B", "visible", "fourth", undefined, visible)
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(reviewForTool.mock.calls).toEqual([["A", "old", "first"], ["B", "visible", "fourth"]])
+      await expect(other).resolves.toEqual({ path: recorded.trustedPreviewPath, counts: recorded.editCounts })
+    } finally {
+      slowStop.resolve(recorded)
+      await Promise.all([old, cancelled, next, other])
+    }
+    expect(await old).toBeNull()
+    expect(await cancelled).toBeNull()
+    expect(await next).toEqual({ path: recorded.trustedPreviewPath, counts: recorded.editCounts })
+    expect(reviewForTool.mock.calls.at(-1)).toEqual(["A", "next", "third"])
+    expect(reviewForTool).toHaveBeenCalledTimes(3)
+  })
+
   it("discards the turn patch when a second edit changes ownership during the read", async () => {
     const { patch, reviewForTool } = setup()
     patch.mockImplementation(async () => {

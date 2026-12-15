@@ -8,6 +8,7 @@ import {
   attachmentExtensions,
   attachmentFormatLabel,
   attachmentMimeTypes,
+  isSupportedAttachmentExtension,
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH
 } from "../shared/file-attachment"
@@ -30,8 +31,7 @@ const SUPPORTED_EXTENSIONS = new Set(attachmentExtensions)
 const legacyPreviewIndices = new Map<string, number[]>()
 
 export function isSupportedFile(filePath: string): boolean {
-  const ext = path.extname(filePath).toLowerCase()
-  return SUPPORTED_EXTENSIONS.has(ext)
+  return isSupportedAttachmentExtension(path.extname(filePath))
 }
 
 export function getSupportedExtensions(): string[] {

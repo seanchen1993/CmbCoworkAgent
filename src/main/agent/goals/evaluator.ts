@@ -5,13 +5,12 @@ import { ChatOpenAI } from "@langchain/openai"
 import {
   DEFAULT_MAX_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  DEFAULT_TEMPERATURE,
   getGoalSettings,
   type CustomModelConfig
 } from "../../storage"
 import { getModelConfigs } from "../../models/registry"
 import type { GoalJudgeDecision, GoalLedger, ThreadGoal } from "./types"
-import { samplingFields } from "../../models/sampling-params"
+import { samplingFields, topKModelKwargs } from "../../models/sampling-params"
 
 const GOAL_EVALUATOR_CONTEXT_RATIO = 0.25
 const GOAL_EVALUATOR_MIN_BUDGET_TOKENS = 1_000
@@ -592,9 +591,7 @@ export async function evaluateGoalWithModel(
     apiKey: config.apiKey,
     ...getModelClientOptions(config),
     maxTokens: Math.min(config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS, 1200),
-    ...samplingFields(config.model, {
-      temperature: Math.min(config.temperature ?? DEFAULT_TEMPERATURE, 0.1)
-    }),
+    ...samplingFields(config),
     maxRetries: 0,
     // 与主链路 buildCustomChatOpenAI 对齐:显式关闭 thinking,不把开关留给
     // 网关默认值。裁决输出是 ≤1200 token 的 JSON,思维链只会拖慢到撞总时长闸门。
@@ -602,6 +599,7 @@ export async function evaluateGoalWithModel(
     // thinking.type 是 glm(智谱 bigmodel)的开关——只发前者时 glm 会忽略、
     // 思维链照开(实测裁决因此慢到 30~112s)。
     modelKwargs: {
+      ...topKModelKwargs(config.topK),
       chat_template_kwargs: { enable_thinking: false },
       thinking: { type: "disabled" }
     }

@@ -197,12 +197,12 @@ function activityOf(item: CompactItem, props: GroupProps, actualPath?: string) {
     ? path.split(props.group.windowsPaths ? /[/\\]/ : "/").filter(Boolean).at(-1) || path
     : compactToolActionText(name, arg) || filename
   const status = statusOf(item, props.group.running, props.toolStates, props.toolResults)
-  const inProgress = status === "running" || status === "queued"
   const applied = item.category === "change" && status === "completed" &&
     hasCompactFileMutationReceipt(name, props.toolResults?.get(item.key)?.content)
-  const label = (issues[status] && verbs[name]?.[1].replace(/^已/, "")) ||
+  const label = (status === "queued" && "等待执行") ||
+    ((issues[status] || status === "result_unloaded") && verbs[name]?.[1].replace(/^已/, "")) ||
     (name === "edit_file" && isInFlightEdit(status) && "正在编辑") ||
-    verbs[name]?.[inProgress || (item.category === "change" && !applied) ? 0 : 1] || name
+    verbs[name]?.[status === "running" || (item.category === "change" && !applied) ? 0 : 1] || name
   const search = ["grep", "glob", "web_search"].includes(name)
   return {
     label,
@@ -484,6 +484,7 @@ export function CompactWorkflowToolRow({ call, result, status, draftContext, exp
   if (submission) {
     if (failed) label = "提交被驳回"
     else if (stopped) label = "提交已停止"
+    else if (status === "result_unloaded") label = "提交结果"
     else label = pending ? "正在提交结果" : "已提交结果"
   } else if (draft) label = "工作流草稿"
   else if (status === "awaiting_approval") label = "工作流待确认"
@@ -521,6 +522,7 @@ export function CompactWorkflowToolRow({ call, result, status, draftContext, exp
             <span>未运行</span>
           </span>
         ) : failed && <ToolFailure label="失败" result={result} />}
+        {status === "result_unloaded" && <span className="shrink-0 whitespace-nowrap">结果未载入</span>}
         {stopped && !submission && <span>{status === "rejected" ? "已拒绝" : "已停止"}</span>}
       </div>
       {expanded && expandable && (
@@ -848,6 +850,7 @@ function CompactItemRow({
         <RequestedEditLineCounts item={item} context={context} />
       )}
       {fileDisclosure && disclosure}
+      {status === "result_unloaded" && <span className="shrink-0 whitespace-nowrap">结果未载入</span>}
       {issue && (
         <ToolFailure label={issue} result={result} state={context.toolStates?.get(item.key)} />
       )}
@@ -1648,7 +1651,7 @@ function CompactToolGroupView(props: GroupProps) {
     for (const item of items) {
       const status = statusOf(item, running, toolStates, toolResults)
       if (issues[status]) (issueCategories ??= new Set()).add(item.category)
-      if (!running && (status === "running" || status === "queued" || status === "awaiting_approval")) {
+      if (!running && (status === "running" || status === "queued" || status === "awaiting_approval" || status === "result_unloaded")) {
         (pendingCategories ??= new Set()).add(item.category)
       }
       if (item.category === "change") {

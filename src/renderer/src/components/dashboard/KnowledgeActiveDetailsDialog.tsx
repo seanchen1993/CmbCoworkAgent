@@ -1,4 +1,5 @@
-import { useMemo, useState, type ReactNode } from "react"
+import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
+import { useCallback, useMemo, useState, type ReactNode } from "react"
 import {
   BookOpen,
   ChevronLeft,
@@ -29,8 +30,6 @@ import type {
 
 const loadUpdates = (rooms: string[]) =>
   window.api.dashboard.knowledgeActiveDetails({ upperOrgLv1: rooms })
-const loadReads = (rooms: string[]) =>
-  window.api.dashboard.knowledgeReadDetails({ upperOrgLv1: rooms })
 
 const fileName = (path: string): string => path.split(/[\\/]/).pop() || path
 const text = (value: string): string => value || "—"
@@ -208,11 +207,13 @@ const readFileKey = (row: KnowledgeReadFile): string =>
 function ReadRow({
   row,
   rooms,
+  selectedGroups,
   expanded,
   onToggle
 }: {
   row: KnowledgeReadFile
   rooms: string[]
+  selectedGroups?: ProjectMetricGroup[]
   expanded: boolean
   onToggle: () => void
 }): React.JSX.Element {
@@ -244,7 +245,9 @@ function ReadRow({
           className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${expanded ? "rotate-90" : ""}`}
         />
       </button>
-      {expanded && <KnowledgeReadReaders file={row} rooms={rooms} />}
+      {expanded && (
+        <KnowledgeReadReaders file={row} rooms={rooms} selectedGroups={selectedGroups} />
+      )}
     </>
   )
 }
@@ -252,11 +255,13 @@ function ReadRow({
 export function KnowledgeActiveDetailsDialog({
   open,
   onOpenChange,
-  rooms
+  rooms,
+  selectedGroups
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   rooms: string[]
+  selectedGroups?: ProjectMetricGroup[]
 }): React.JSX.Element {
   const [expandedFile, setExpandedFile] = useState<string | null>(null)
   const updates = useKnowledgeDetails<KnowledgeActiveDetails>(
@@ -265,11 +270,21 @@ export function KnowledgeActiveDetailsDialog({
     "dashboard:knowledgeActiveDetails",
     loadUpdates
   )
+  const loadReads = useCallback(
+    (scope: string[]) =>
+      window.api.dashboard.knowledgeReadDetails({
+        upperOrgLv1: scope,
+        ...(selectedGroups?.length ? { selectedGroups } : {})
+      }),
+    [selectedGroups]
+  )
   const reads = useKnowledgeDetails<KnowledgeReadDetails>(
     open,
     rooms,
     "dashboard:knowledgeReadDetails",
-    loadReads
+    loadReads,
+    0,
+    selectedGroups
   )
   const updateError =
     updates.error ??
@@ -286,7 +301,7 @@ export function KnowledgeActiveDetailsDialog({
         </DialogHeader>
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-2 lg:overflow-hidden">
           <DetailList
-            title="更新明细"
+            title={selectedGroups?.length ? "更新明细（室）" : "更新明细"}
             icon={<RefreshCw className="size-4 text-emerald-500" />}
             items={updates.data?.items ?? []}
             loading={updates.loading}
@@ -314,6 +329,7 @@ export function KnowledgeActiveDetailsDialog({
               <ReadRow
                 row={row}
                 rooms={rooms}
+                selectedGroups={selectedGroups}
                 expanded={expandedFile === readFileKey(row)}
                 onToggle={() =>
                   setExpandedFile(expandedFile === readFileKey(row) ? null : readFileKey(row))

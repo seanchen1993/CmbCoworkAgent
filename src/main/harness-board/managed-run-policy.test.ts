@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest"
-import {
-  resolveContextUsageRatio,
-  resolveManagedRunDecision,
-  resolveProviderRetryPlan
-} from "./managed-run-policy"
+import { resolveContextUsageRatio, resolveManagedRunDecision } from "./managed-run-policy"
 import type {
   ManagedFeatureStatusSnapshot,
   ManagedRunSnapshot
@@ -58,24 +54,6 @@ const successTerminal = {
 }
 
 describe("resolveManagedRunDecision", () => {
-  it("returns a terminal decision when the local provider retry budget is exhausted", () => {
-    expect(
-      resolveManagedRunDecision({
-        run: runWithBaseline({ providerRetryCount: 3, totalRetryCount: 3 }),
-        feature: {
-          ...feature,
-          isFinalNode: true,
-          featureStatus: "done",
-          currentNodeStatus: "done"
-        },
-        terminal: { outcome: "error", endReason: { code: "provider_error", retryable: true } }
-      }).policyResult
-    ).toMatchObject({
-      proposedAction: "fail_managed_run",
-      reasonCode: "provider_retry_limit_exceeded"
-    })
-  })
-
   it.each([0, 5])(
     "does not complete a final feature after a transient model error, retries=%s",
     (totalRetryCount) => {
@@ -89,9 +67,10 @@ describe("resolveManagedRunDecision", () => {
         },
         terminal: { outcome: "error", endReason: { code: "provider_error", retryable: true } }
       })
-      expect(decision.policyResult.proposedAction).toBe(
-        totalRetryCount === 5 ? "fail_managed_run" : "schedule_provider_retry"
-      )
+      expect(decision.policyResult).toMatchObject({
+        proposedAction: "fail_managed_run",
+        reasonCode: "provider_error"
+      })
     }
   )
 
@@ -113,17 +92,6 @@ describe("resolveManagedRunDecision", () => {
     ).toBe("agent_error")
   })
 
-  it("retains bounded retry behavior for older terminal events without retryable metadata", () => {
-    const terminal = { outcome: "error" as const, endReason: { code: "provider_error" as const } }
-    expect(
-      resolveManagedRunDecision({ run: runWithBaseline(), feature, terminal }).policyResult.type
-    ).toBe("provider_retry")
-    expect(
-      resolveManagedRunDecision({ run: runWithBaseline({ totalRetryCount: 5 }), feature, terminal })
-        .policyResult.reasonCode
-    ).toBe("total_retry_limit_exceeded")
-  })
-
   it.each(["done", "archived", "skipped"] as const)(
     "never advances a completed stage after a provider error: %s",
     (currentNodeStatus) => {
@@ -136,9 +104,7 @@ describe("resolveManagedRunDecision", () => {
             endReason: { code: "provider_error", retryable, message: "当前时段不允许调用该接口" }
           }
         })
-        expect(decision.policyResult.proposedAction).toBe(
-          retryable ? "schedule_provider_retry" : "fail_managed_run"
-        )
+        expect(decision.policyResult.proposedAction).toBe("fail_managed_run")
       }
     }
   )
@@ -158,14 +124,14 @@ describe("resolveManagedRunDecision", () => {
     expect(decision.policyResult.reasonCode).toBe("provider_error_not_retryable")
   })
 
-  it("retries a transient model failure in the same thread even when the stage changed", () => {
+  it("stops after a final model failure even when the stage changed", () => {
     expect(
       resolveManagedRunDecision({
         run: runWithBaseline(),
         feature: { ...feature, currentNodeId: "dev.code" },
         terminal: { outcome: "error", endReason: { code: "provider_error", retryable: true } }
       }).policyResult.type
-    ).toBe("provider_retry")
+    ).toBe("run_termination")
   })
 
   it("does not count changes between completed states as normal progress", () => {
@@ -180,14 +146,8 @@ describe("resolveManagedRunDecision", () => {
     ).toBe("biz_retry")
   })
 
-  it.each(["provider", "business"])("bounds cumulative %s retries at five", (kind) => {
-    const terminal =
-      kind === "provider"
-        ? {
-            outcome: "error" as const,
-            endReason: { code: "provider_error" as const, retryable: true }
-          }
-        : successTerminal
+  it("bounds cumulative business retries at five", () => {
+    const terminal = successTerminal
     const allowed = resolveManagedRunDecision({
       run: runWithBaseline({ totalRetryCount: 4 }),
       feature,
@@ -226,20 +186,6 @@ describe("resolveManagedRunDecision", () => {
         terminal: successTerminal
       }).policyResult.proposedAction
     ).toBe("complete_managed_run")
-  })
-
-  it("uses bounded provider retry backoff", () => {
-    expect(resolveProviderRetryPlan(0)).toEqual({ retryNumber: 1, delayMs: 5_000 })
-    expect(resolveProviderRetryPlan(1)).toEqual({ retryNumber: 2, delayMs: 30_000 })
-    expect(resolveProviderRetryPlan(2)).toEqual({ retryNumber: 3, delayMs: 120_000 })
-    expect(resolveProviderRetryPlan(3)).toBeNull()
-    expect(
-      resolveManagedRunDecision({
-        run: runWithBaseline({ providerRetryCount: 2 }),
-        feature,
-        terminal: { outcome: "error", endReason: { code: "provider_error", retryable: true } }
-      }).providerRetryPlan
-    ).toEqual({ retryNumber: 3, delayMs: 120_000 })
   })
 
   it("calculates reusable context only from valid token limits", () => {
@@ -393,7 +339,7 @@ describe("resolveManagedRunDecision", () => {
     })
   })
 
-  it("keeps Provider Retry on the current Thread regardless of context usage", () => {
+  it("does not start another thread for a model error without retry metadata", () => {
     expect(
       resolveManagedRunDecision({
         run: runWithBaseline(),
@@ -406,8 +352,8 @@ describe("resolveManagedRunDecision", () => {
       })
     ).toMatchObject({
       policyResult: {
-        type: "provider_retry",
-        proposedAction: "schedule_provider_retry",
+        type: "run_termination",
+        proposedAction: "fail_managed_run",
         reasonCode: "provider_error"
       }
     })

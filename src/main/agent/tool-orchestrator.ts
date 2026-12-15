@@ -48,7 +48,7 @@ export type RawExecuteFn = (
   command: string,
   sandboxMode?: string,
   cwd?: string
-) => Promise<ExecuteResponse & { capReached?: boolean }>
+) => Promise<ExecuteResponse & { capReached?: boolean; notExecuted?: true }>
 
 export interface OrchestratedExecuteOptions {
   rawExecute: RawExecuteFn
@@ -830,12 +830,12 @@ export class ToolOrchestrator {
     command: string,
     cwd: string,
     sandboxMode: string,
-    result: ExecuteResponse & { capReached?: boolean },
+    result: ExecuteResponse & { capReached?: boolean; notExecuted?: true },
     outsideShellSyntax: CommandShellSyntax = process.platform === "win32" ? "powershell" : "posix",
     execution?: OrchestratedExecuteOptions
   ): Promise<ExecuteResponse> {
     if (sandboxMode === "none" || !this.sandboxEscapeAllowed) return result
-    if (result.capReached || result.exitCode === 130 || execution?.signal.aborted) return result
+    if (result.notExecuted || result.capReached || result.exitCode === 130 || execution?.signal.aborted) return result
     // Single Codex-style bypass check — covers piped-spawn EPERM, git .git writes,
     // dubious ownership, ssh auth, generic EACCES/Access-is-denied/拒绝访问, etc.
     return this.maybeRequestSandboxBypass(

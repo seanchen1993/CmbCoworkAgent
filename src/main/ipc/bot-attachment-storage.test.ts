@@ -46,7 +46,6 @@ vi.mock("../storage", () => ({
 }))
 vi.mock("../bots/runtime-adapter", () => ({ prepareBotThread: () => fixtures.workspace }))
 vi.mock("../bots/local-service", () => ({ getLocalBotHost: () => fixtures.mediaHost }))
-vi.mock("../file-parser", () => ({ isSupportedFile: (name: string) => /\.(txt|docx)$/i.test(name) }))
 vi.mock("../chat-image-worker?nodeWorker", () => ({
   default(options: WorkerOptions) {
     const file = fileURLToPath(new URL("../chat-image-worker.ts", import.meta.url))

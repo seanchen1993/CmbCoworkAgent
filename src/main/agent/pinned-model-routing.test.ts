@@ -9,8 +9,6 @@ const state = vi.hoisted(() => ({
 vi.mock("../storage", () => ({
   getGlobalRoutingMode: () => "pinned",
   DEFAULT_MAX_TOKENS: 128000,
-  DEFAULT_TOP_P: 0.95,
-  DEFAULT_TOP_K: 40
 }))
 vi.mock("../models/registry", () => ({
   getModelConfigByRef: (ref: string) =>

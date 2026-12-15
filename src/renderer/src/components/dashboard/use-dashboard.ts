@@ -2347,13 +2347,13 @@ export function useDashboard(initialOrgLv1List: string[]) {
   const [range, setRange] = useState<TimeRange>(() => getDefaultRange("day"))
   // 首次查询直接带入主进程按当前账号解析的默认室；后续仍支持多选和清除。
   const [selectedOrgLv1List, setSelectedOrgLv1List] = useState<string[]>(initialOrgLv1List)
+  const [selectedGroups, setSelectedGroups] = useState<ProjectMetricGroup[]>([])
   // 项目运营概览「仅精益项目」全局开关：仅统计绑定了企业（精益）项目的项目。
   const [fromLeanProjectsOnly, setFromLeanProjectsOnly] = useState(false)
   // 项目运营概览「仅本期新建」全局开关：仅统计创建时间落在当前所选时间范围内的项目。
   // 默认开启以收窄查询范围，和「仅精益项目」互相独立，可叠加，也可手动关闭。
   const [createdInRangeProjectsOnly, setCreatedInRangeProjectsOnly] = useState(true)
   const [loading, setLoading] = useState(false)
-  const [userStatsLoading, setUserStatsLoading] = useState(false)
   const [skillEvalLoading, setSkillEvalLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -2397,7 +2397,6 @@ export function useDashboard(initialOrgLv1List: string[]) {
   const [orgOptions, setOrgOptions] = useState<string[]>(initialOrgLv1List)
 
   const fetchIdRef = useRef(0)
-  const userStatsFetchIdRef = useRef(0)
   const skillEvalFetchIdRef = useRef(0)
   const orgOptionsFetchIdRef = useRef(0)
   const projectModeFetchIdRef = useRef(0)
@@ -2413,7 +2412,6 @@ export function useDashboard(initialOrgLv1List: string[]) {
   useEffect(() => {
     return () => {
       fetchIdRef.current += 1
-      userStatsFetchIdRef.current += 1
       skillEvalFetchIdRef.current += 1
       orgOptionsFetchIdRef.current += 1
       projectModeFetchIdRef.current += 1
@@ -2434,7 +2432,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
     setLoading(true)
     setError(null)
 
-    const orgOpts = { upperOrgLv1: orgList }
+    const orgOpts = { upperOrgLv1: orgList, selectedGroups }
     const errors: unknown[] = []
     const runEndpoint = async (
       request: Promise<{ success: boolean; data?: unknown; error?: string }>,
@@ -2490,31 +2488,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
       setError(firstError instanceof Error ? firstError.message : String(firstError))
     }
     setLoading(false)
-  }, [])
-
-  const fetchUserStatsOnly = useCallback(
-    async (r: TimeRange, g: Granularity, orgLv1: string | null) => {
-      const id = ++userStatsFetchIdRef.current
-      setUserStatsLoading(true)
-      setError(null)
-
-      try {
-        const result = await window.api.dashboard.userStats(r, g, { upperOrgLv1: orgLv1 })
-        if (id !== userStatsFetchIdRef.current) return
-        if (isCancelledDashboardResult(result)) return
-        if (!result.success) throw new Error(result.error ?? "获取用户数据失败")
-        setUserStats(
-          isUserStatsViewModel(result.data) ? result.data : parseUserStats(result.data, orgLv1)
-        )
-      } catch (e) {
-        if (id !== userStatsFetchIdRef.current) return
-        setError(e instanceof Error ? e.message : String(e))
-      } finally {
-        if (id === userStatsFetchIdRef.current) setUserStatsLoading(false)
-      }
-    },
-    []
-  )
+  }, [selectedGroups])
 
   // Project-mode + Lean scope stays fixed; only compute accepts stage/plugin filters.
   const fetchEfficiency = useCallback(
@@ -2559,6 +2533,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
     ) => {
       const listScope = JSON.stringify([
         orgList,
+        selectedGroups,
         leanOnly,
         createdInRangeOnly,
         createdInRangeOnly ? r : null
@@ -2597,6 +2572,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
       try {
         const result = await window.api.dashboard.projectMode(r, g, {
           upperOrgLv1: orgList,
+          selectedGroups,
           fromLeanOnly: leanOnly,
           createdInRangeOnly,
           refreshProjects,
@@ -2627,7 +2603,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
         }
       }
     },
-    []
+    [selectedGroups]
   )
 
   // 「生产效能代码指标」source 下拉切换：null（全部）→ 清 override 回退 projectMode 自带口径；
@@ -2653,6 +2629,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
           range,
           {
             upperOrgLv1: selectedOrgLv1List,
+            selectedGroups,
             fromLeanOnly: fromLeanProjectsOnly,
             createdInRangeOnly: createdInRangeProjectsOnly
           },
@@ -2669,7 +2646,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
         if (id === projectModeCodeStatsFetchIdRef.current) setProjectModeCodeStatsLoading(false)
       }
     },
-    [range, selectedOrgLv1List, fromLeanProjectsOnly, createdInRangeProjectsOnly]
+    [range, selectedOrgLv1List, selectedGroups, fromLeanProjectsOnly, createdInRangeProjectsOnly]
   )
 
   // 「知识文档入库率」随时间范围 / 室筛选重拉。旧值属于上一组筛选，开始取数时先清掉，
@@ -2711,6 +2688,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
       try {
         const result = await window.api.dashboard.projectModeProjects(range, {
           upperOrgLv1: selectedOrgLv1List,
+          selectedGroups,
           fromLeanOnly: fromLeanProjectsOnly,
           createdInRangeOnly: createdInRangeProjectsOnly,
           status,
@@ -2740,7 +2718,7 @@ export function useDashboard(initialOrgLv1List: string[]) {
         }
       }
     },
-    [range, selectedOrgLv1List, fromLeanProjectsOnly, createdInRangeProjectsOnly]
+    [range, selectedOrgLv1List, selectedGroups, fromLeanProjectsOnly, createdInRangeProjectsOnly]
   )
 
   const fetchSkillEvalPage = useCallback(
@@ -2963,6 +2941,11 @@ export function useDashboard(initialOrgLv1List: string[]) {
   // 室筛选（多选 LV1）：设置后由 effect 重新拉取所有面板数据。
   const setOrgFilter = useCallback((orgList: string[]) => {
     const normalized = Array.from(new Set(orgList.map((item) => item.trim()).filter(Boolean)))
+    setSelectedGroups((groups) =>
+      groups.some((g) => !normalized.includes(g.roomName))
+        ? groups.filter((g) => normalized.includes(g.roomName))
+        : groups
+    )
     setSelectedOrgLv1List(normalized)
   }, [])
 
@@ -2971,27 +2954,27 @@ export function useDashboard(initialOrgLv1List: string[]) {
     (orgLv1: string) => {
       const normalizedOrgLv1 = orgLv1.trim()
       if (!normalizedOrgLv1) return
-      setSelectedOrgLv1List([normalizedOrgLv1])
-      fetchUserStatsOnly(range, granularity, normalizedOrgLv1)
+      setOrgFilter([normalizedOrgLv1])
     },
-    [fetchUserStatsOnly, range, granularity]
+    [setOrgFilter]
   )
 
   const resetUserOrgDrilldown = useCallback(() => {
-    setSelectedOrgLv1List([])
-  }, [])
+    setOrgFilter([])
+  }, [setOrgFilter])
 
   return {
     granularity,
     range,
     selectedOrgLv1List,
+    selectedGroups,
+    setSelectedGroups,
     fromLeanProjectsOnly,
     setFromLeanProjectsOnly,
     createdInRangeProjectsOnly,
     setCreatedInRangeProjectsOnly,
     orgOptions,
     loading,
-    userStatsLoading,
     skillEvalLoading,
     error,
     overview,

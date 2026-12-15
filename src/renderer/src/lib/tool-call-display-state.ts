@@ -16,6 +16,30 @@ function withoutAppendedHookFeedback(content: string): string {
 
 export { hasCompactFileMutationReceipt }
 
+// Use display order: the newest tool call can still exist only in the live stream.
+export function compactToolTailIndex(
+  toolMessages: readonly Pick<Message, "id">[],
+  displayIndexes: ReadonlyMap<string, number>,
+  firstTailIndex: number
+): number {
+  const first = toolMessages.findIndex(({ id }) => (displayIndexes.get(id) ?? -1) >= firstTailIndex)
+  return first < 0 ? toolMessages.length : first
+}
+
+// A historical page can end at the call or between the replies to a parallel batch.
+export function compactGapToolKeys(
+  messages: readonly Message[],
+  lastIndex?: number,
+  hiddenIds?: ReadonlySet<string> | ReadonlyMap<string, string>
+): Set<string> | undefined {
+  if (lastIndex === undefined || !(lastIndex >= 0 && lastIndex < messages.length)) return
+  let index = lastIndex
+  while (index >= 0 && messages[index] && (messages[index].role === "tool" || hiddenIds?.has(messages[index].id))) index--
+  const owner = messages[index]
+  if (owner?.role !== "assistant" || !owner.tool_calls?.length) return
+  return new Set(owner.tool_calls.map((call, slot) => getWorkerToolUiKey(owner.id, call.id, slot)))
+}
+
 // The collapsed submission shows only the first 160 characters of the JSON payload.
 // Account for one extra character to distinguish an exact fit from a truncated preview.
 export function compactSubmissionPreview(args: Record<string, unknown>): string {

@@ -147,7 +147,7 @@ import {
   rememberCompactStopBeforeGuideReply,
   useCompactToolDisplay
 } from "@/lib/compact-tool-preference"
-import { findLegacyApprovalUserMessageId, getCompactToolResultStatus } from "@/lib/tool-call-display-state"
+import { compactGapToolKeys, compactToolTailIndex, findLegacyApprovalUserMessageId, getCompactToolResultStatus } from "@/lib/tool-call-display-state"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import {
   messageHasVisibleRow,
@@ -378,6 +378,7 @@ import {
 import { GitBranchSwitcher } from "./GitBranchSwitcher"
 import { ProcessingDuration } from "./ProcessingDuration"
 import { ContextCompactionCard } from "./ContextCompactionCard"
+import { ModelRetryProgress } from "./ModelRetryProgress"
 import { HookLogModal } from "./HookLogViews"
 import {
   shouldHydrateDurableSearchMatch,
@@ -3912,6 +3913,18 @@ export function ChatContainer({
     () => getThreadDisplayBaseline(threadMessages, messagesContentVersion),
     [messagesContentVersion, threadMessages]
   )
+  const retainedHistory = useMemo(() => {
+    if (!historyWindowGap) return undefined
+    return { messages: threadMessages, tailStart: findThreadMessageGapTailStart(threadMessages, historyWindowGap) }
+  }, [historyWindowGap, threadMessages])
+  const historyGapBeforeRawMessageId = retainedHistory && (threadMessages[retainedHistory.tailStart]?.id ?? null)
+  const compactEnabled = useCompactToolDisplay(captureCompactReadingAnchor) && surface !== "bot"
+  // Count visible rows in the retained prefix before live ordering can move a receipt.
+  const compactGapIndex = useMemo(() => {
+    if (!compactEnabled || historyGapBeforeRawMessageId === undefined) return undefined
+    return historyGapBeforeRawMessageId === null ? threadDisplayBaseline.length
+      : resolveChatSearchContiguousTailStart(threadMessages, threadDisplayBaseline, historyGapBeforeRawMessageId)
+  }, [compactEnabled, historyGapBeforeRawMessageId, threadDisplayBaseline, threadMessages])
   const liveDisplayProjection = threadProjectionRuntime.projectLiveDisplayMessages(
     threadMessages,
     streamData.liveMessages || []
@@ -3928,14 +3941,26 @@ export function ChatContainer({
     streamData.messages,
     messagesContentVersion,
     liveDisplayProjection,
-    streamData.stream?.messageOrderRevision
+    streamData.stream?.messageOrderRevision,
+    compactGapIndex,
+    retainedHistory
   )
   const displayMessages = displayMessageProjection.messages
   const displayMessagesContentVersion = displayMessageProjection.contentVersion
   const displayMessagesStructureVersion = displayMessageProjection.structureVersion
+  const historyGapMessageIndex = useMemo(() => {
+    if (compactEnabled || !historyGapBeforeRawMessageId) return compactGapIndex
+    const index = displayMessageProjection.indexById.get(historyGapBeforeRawMessageId)
+    if (index !== undefined) return index
+    const boundary = threadDisplayBaseline[resolveChatSearchContiguousTailStart(
+      threadMessages, threadDisplayBaseline, historyGapBeforeRawMessageId
+    )]
+    return boundary && displayMessageProjection.indexById.get(boundary.id)
+  }, [compactEnabled, compactGapIndex, historyGapBeforeRawMessageId, threadMessages, threadDisplayBaseline,
+    displayMessageProjection.indexById, displayMessagesStructureVersion])
   // Values hints can reorder results sharing one provider call ID. Prove the
   // pairs on the same order used by the tool cards before filtering any rows.
-  const replayProjection = threadProjectionRuntime.projectReplayAliases(displayMessageProjection)
+  const replayProjection = threadProjectionRuntime.projectReplayAliases(displayMessageProjection, compactGapIndex)
   const replayAliases = resolveChatReplayAliases(
     replayProjection.aliases,
     liveDisplayMessages,
@@ -4081,16 +4106,12 @@ export function ChatContainer({
         : parentToolPresentation?.(tool, result, assistantMessageId, deliveryScope),
     [showExecutionDetails, searchExpandsExecutionDetails, inlineQuestionCallId, parentToolPresentation]
   )
-  const toolResults = threadProjectionRuntime.projectToolResults(
-    toolDerivationMessages,
-    toolDerivationProjection.version
-  )
 
   const { assistantDurationMsById, userSendTimeLabelById } =
     threadProjectionRuntime.projectTimingMeta(displayMessages, displayMessagesStructureVersion)
 
   const presentedApproval = historyOnly ? null : pendingApproval
-  const compactPreference = useCompactToolDisplay(() => {
+  function captureCompactReadingAnchor() {
     if (surface === "bot") return
     if (pendingChatSessionAnchorRef.current?.loadingWindow) {
       cancelMessageWindowLoad()
@@ -4131,8 +4152,15 @@ export function ChatContainer({
     cancelWidthAnchorRef.current?.(true)
     pendingChatSessionAnchorRef.current = { ...anchor, threadId, attempt: 0, stableFrames: 0 }
     setChatSessionAnchorPhase("layout")
-  })
-  const compactEnabled = compactPreference && surface !== "bot"
+  }
+  const lastOldIndex = compactGapIndex === undefined ? undefined : compactGapIndex - 1
+  const compactToolTailStart = useMemo(() => {
+    if (compactGapIndex === undefined) return undefined
+    return compactToolTailIndex(toolDerivationMessages, displayMessageProjection.indexById, compactGapIndex)
+  }, [compactGapIndex, toolDerivationMessages, displayMessageProjection.indexById, displayMessagesStructureVersion])
+  const toolResults = threadProjectionRuntime.projectToolResults(
+    toolDerivationMessages, toolDerivationProjection.version, compactToolTailStart
+  )
   const restoringChatSessionAnchor = compactEnabled && (
     chatSessionAnchorPhase === "restoring" || chatSessionAnchorPhase === "window-loaded"
   )
@@ -4191,19 +4219,32 @@ export function ChatContainer({
       pendingApproval: presentedApproval,
       compactEnabled,
       isLoading,
+      historyGapIndex: compactGapIndex,
+      toolTailStart: compactToolTailStart,
       compute: () => {
+        const gapCalls = compactGapToolKeys(
+          displayMessages,
+          lastOldIndex,
+          replayAliases.size ? replayAliases : undefined
+        )
         const orderedToolCalls: Array<{
           key: string
           call: { id: string; name: string; args: Record<string, unknown> }
           historicalStatus?: ToolCallStatus
+          beforeGap: boolean
         }> = []
 
+        const lastOccurrenceKeyByCallId = new Map<string, string>()
         let deliveredFileKeys: Set<string> | undefined
-        for (const message of toolDerivationMessages) {
+        for (const [messageIndex, message] of toolDerivationMessages.entries()) {
           if (!Array.isArray(message.tool_calls)) continue
           message.tool_calls.forEach((toolCall, index) => {
             if (!toolCall?.id) return
             const key = getWorkerToolUiKey(message.id, toolCall.id, index)
+            // Live state and approvals carry only a raw call ID, so they belong to the contiguous tail.
+            if (compactToolTailStart === undefined || messageIndex >= compactToolTailStart) {
+              lastOccurrenceKeyByCallId.set(toolCall.id, key)
+            }
             if (compactEnabled && toolCall.name === "bot_deliver_files" && message.botHistoryDeliveryScope &&
                 window.api?.bots?.authorizeDeliveredFile) {
               const result = toolResults.get(key)
@@ -4215,15 +4256,13 @@ export function ChatContainer({
             orderedToolCalls.push({
               key,
               call: toolCall,
+              beforeGap: compactToolTailStart !== undefined && messageIndex < compactToolTailStart,
               historicalStatus: message.legacy_checkpoint_tool_outcomes?.find((outcome) =>
                 outcome.assistantId === message.id && outcome.slot === index && outcome.callId === toolCall.id
               )?.status
             })
           })
         }
-
-        const lastOccurrenceKeyByCallId = new Map<string, string>()
-        for (const { key, call } of orderedToolCalls) lastOccurrenceKeyByCallId.set(call.id, key)
 
         const currentApprovalIds = new Set<string>()
         if (presentedApproval?.pendingToolCallIds?.length) {
@@ -4243,7 +4282,7 @@ export function ChatContainer({
         const nextStates = new Map<string, ToolCallState>()
         let completedTodoKeys: Set<string> | undefined
 
-        for (const { key, call: toolCall, historicalStatus } of orderedToolCalls) {
+        for (const { key, call: toolCall, historicalStatus, beforeGap } of orderedToolCalls) {
           const baseState =
             lastOccurrenceKeyByCallId.get(toolCall.id) === key
               ? toolCallStates[toolCall.id]
@@ -4259,12 +4298,15 @@ export function ChatContainer({
             status = compactStatus ?? (result.is_error ? "failed" : "completed")
           } else if (historicalStatus) {
             status = historicalStatus
-          } else if (isTerminalToolCallStatus(baseState?.status)) {
+          } else if (isTerminalToolCallStatus(baseState?.status) && !(compactEnabled && approvalKeys.has(key))) {
             status = baseState!.status
           } else if (approvalKeys.has(key)) {
             status = "awaiting_approval"
             activeAssigned = true
-          } else if (!isLoading) {
+          } else if (gapCalls?.has(key)) {
+            status = "result_unloaded"
+          } else if (!isLoading || beforeGap) {
+            // An older-page call cannot be the active one, and must not flip state with the live run.
             status = "interrupted"
           } else if (!activeAssigned) {
             status = "running"
@@ -4356,29 +4398,6 @@ export function ChatContainer({
       displayMessagesStructureVersion
     ]
   )
-  const historyGapBeforeRawMessageId = useMemo(() => {
-    if (!historyWindowGap) return undefined
-    return threadMessages[findThreadMessageGapTailStart(threadMessages, historyWindowGap)]?.id ?? null
-  }, [historyWindowGap, threadMessages])
-  const historyGapMessageIndex = useMemo(() => {
-    const beforeMessageId = historyGapBeforeRawMessageId
-    if (!beforeMessageId) return undefined
-    let boundaryIndex = displayMessageProjection.indexById.get(beforeMessageId)
-    if (boundaryIndex === undefined) {
-      const tailStart = resolveChatSearchContiguousTailStart(
-        threadMessages, threadDisplayBaseline, beforeMessageId
-      )
-      const boundary = threadDisplayBaseline[tailStart]
-      boundaryIndex = boundary && displayMessageProjection.indexById.get(boundary.id)
-    }
-    return boundaryIndex
-  }, [
-    displayMessageProjection.indexById,
-    displayMessagesStructureVersion,
-    historyGapBeforeRawMessageId,
-    threadDisplayBaseline,
-    threadMessages
-  ])
   useLayoutEffect(() => {
     // Resolve ownership before mutating the approval, only when it will actually resume.
     legacyApprovalOwnerRef.current = surface !== "bot" && presentedApproval &&
@@ -5842,24 +5861,31 @@ export function ChatContainer({
     setDraftBotReplyTo(null)
     ;(botInputRef.current ?? inputRef.current)?.focus()
   }, [setDraftBotReplyTo])
-  const botReplyScrollRef = useRef(scrollToMessageById)
+  const revealSourceBody = useCallback((messageId: string): boolean => {
+    if (!compactProjection || !compactReading) return false
+    const id = resolveDisplayMessageId(messageId)
+    const index = displayMessageProjection.indexById.get(id)
+    return index !== undefined && compactReading.revealMessageBody(compactProjection, id, index)
+  }, [compactProjection, compactReading, displayMessageProjection.indexById, resolveDisplayMessageId])
+  const sourceNavigationRef = useRef({ revealSourceBody, scrollToMessageById })
   useLayoutEffect(() => {
-    botReplyScrollRef.current = scrollToMessageById
-  }, [scrollToMessageById])
+    sourceNavigationRef.current = { revealSourceBody, scrollToMessageById }
+  }, [revealSourceBody, scrollToMessageById])
   const jumpToBotReply = useCallback(
     (reply: Pick<BotMessageReply, "id" | "ordinal">) => {
       invalidateDurableMessageReveal()
       const revealed = revealDurableMessage({ messageId: reply.id, ordinal: reply.ordinal })
       const generation = durableMessageWindowGenerationRef.current
       void revealed
-        .then(async () => {
+        .then(async (loaded) => {
           // Hydration commits the transcript first; let Virtuoso commit its new item offsets.
           await waitForTranscriptCommit()
-          if (
-            chatViewMountedRef.current &&
-            generation === durableMessageWindowGenerationRef.current
-          )
-            botReplyScrollRef.current(reply.id, "auto")
+          const isCurrent = () => chatViewMountedRef.current && generation === durableMessageWindowGenerationRef.current
+          if (!isCurrent()) return
+          const id = loaded ?? reply.id
+          // A Bot history link can target progress text inside a folded ordinary conversation.
+          if (sourceNavigationRef.current.revealSourceBody(id)) await waitForTranscriptCommit()
+          if (isCurrent()) sourceNavigationRef.current.scrollToMessageById(id, "auto")
         })
         .catch((error) => {
           if (
@@ -10823,27 +10849,12 @@ export function ChatContainer({
       className="space-y-4 pt-4 pb-4"
     >
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
-      {modelRetry && (
+      {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
           <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
-          <div className="min-w-0 flex-1">
-            {modelRetry.retryKind === "completion_gate" ? (
-              // 门禁那边的 reason 已经是一句完整的话（含 n/m），不要再套一层「模型暂时不可用」：
-              // 这一类重试不是模型不可用，是模型答了但答得不成立。
-              <span>{modelRetry.reason}</span>
-            ) : (
-              <span>
-                模型暂时不可用（{modelRetry.reason}），正在重试 {modelRetry.attempt}/
-                {modelRetry.maxRetries}
-                {modelRetry.delayMs > 0 && (
-                  <>（等待 {Math.round(modelRetry.delayMs / 100) / 10}s）</>
-                )}
-                …
-              </span>
-            )}
-          </div>
+          <span>{modelRetry.reason}</span>
         </div>
-      )}
+      ) : <ModelRetryProgress retry={modelRetry} />)}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
           key={pendingUserInput?.requestId ?? "idle"}
@@ -13020,6 +13031,12 @@ export function ChatContainer({
                       />}
                       <UserInputRequestDialog
                         request={pendingUserInput}
+                        draft={userInputDraft}
+                        onDraftChange={
+                          pendingUserInput
+                            ? (update) => setUserInputDraft(pendingUserInput.requestId, update)
+                            : undefined
+                        }
                         onSubmit={handleUserInputSubmit}
                         onLayoutChange={handleUserInputDialogLayoutChange}
                         ownsEscape={surface === "default" || surface === "btw" ? ownsEscape : undefined}

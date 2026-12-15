@@ -88,6 +88,7 @@ describe("Harness catalog worker client", () => {
         summary: {
           totalProjects: 10_000,
           matchedProjects: 0,
+          matchedArchivedProjects: 0,
           activeProjects: 8_000,
           archivedProjects: 2_000,
           totalRegistry: 10_000

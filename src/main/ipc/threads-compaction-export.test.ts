@@ -232,7 +232,7 @@ return results`
       args: { pauseAfterReplay: true }, resumed: true, resumeJournal: saved!.journal,
       subagentDeps: {
         parentThreadId: threadId, createRuntime, cleanupThread: async () => undefined,
-        isRetryableApiError: () => false
+        isResumableStreamFailure: () => false
       },
       runExclusiveFileWrite: async (write) => {
         replayed.resolve()
@@ -319,7 +319,7 @@ return result`
             }
           },
           cleanupThread: async () => undefined,
-          isRetryableApiError: () => false
+          isResumableStreamFailure: () => false
         }
       })
       expect(await started.whenInitialPersisted).toBe(true)

@@ -203,6 +203,9 @@
   color: var(--destructive);
   white-space: nowrap;
 }
+.compact-line > .compact-issue {
+  flex-shrink: 0;
+}
 .compact-issue svg {
   width: 0.85rem;
   height: 0.85rem;

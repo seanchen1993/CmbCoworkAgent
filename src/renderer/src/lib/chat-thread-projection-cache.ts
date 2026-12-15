@@ -47,7 +47,8 @@ export interface ChatThreadProjectionRuntime {
   }) => HookLogBucket[]
   projectToolResults: (
     messages: readonly Message[],
-    projectionVersion: number
+    projectionVersion: number,
+    contiguousTailStart?: number
   ) => ReturnType<typeof buildToolResultAssociations>
   projectTimingMeta: (
     messages: Message[],
@@ -67,6 +68,8 @@ export interface ChatThreadProjectionRuntime {
     pendingApproval: object | null | undefined
     compactEnabled?: boolean
     isLoading: boolean
+    historyGapIndex?: number
+    toolTailStart?: number
     compute: () => T
   }) => T
 }
@@ -123,6 +126,7 @@ function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjecti
 
   let previousToolMessages: readonly Message[] | null = null
   let previousToolVersion = -1
+  let previousToolTailStart: number | undefined
   let toolResults: ReturnType<typeof buildToolResultAssociations> | undefined
 
   let previousTimingMessages: Message[] | null = null
@@ -144,6 +148,8 @@ function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjecti
         pendingApproval: object | null | undefined
         compactEnabled?: boolean
         isLoading: boolean
+        historyGapIndex?: number
+        toolTailStart?: number
       }
     | undefined
   let toolCallDisplayState: unknown
@@ -227,17 +233,27 @@ function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjecti
       )
       return detachedProjection
     },
-    projectToolResults: (messages, projectionVersion) => {
+    projectToolResults: (messages, projectionVersion, contiguousTailStart) => {
       if (
         toolResults &&
         messages === previousToolMessages &&
-        projectionVersion === previousToolVersion
+        projectionVersion === previousToolVersion &&
+        contiguousTailStart === previousToolTailStart
       ) {
         return toolResults
       }
       previousToolMessages = messages
       previousToolVersion = projectionVersion
-      toolResults = buildToolResultAssociations(messages)
+      previousToolTailStart = contiguousTailStart
+      // A result at the head of the retained tail may have its owner inside the gap.
+      if (contiguousTailStart !== undefined && contiguousTailStart < messages.length) {
+        toolResults = buildToolResultAssociations(messages.slice(0, contiguousTailStart))
+        for (const [key, receipt] of buildToolResultAssociations(messages.slice(contiguousTailStart))) {
+          toolResults.set(key, receipt)
+        }
+      } else {
+        toolResults = buildToolResultAssociations(messages)
+      }
       return toolResults
     },
     projectTimingMeta: (messages, structureVersion) => {
@@ -283,7 +299,9 @@ function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjecti
         input.toolCallStates === previousToolCallDisplayInput.toolCallStates &&
         input.pendingApproval === previousToolCallDisplayInput.pendingApproval &&
         input.compactEnabled === previousToolCallDisplayInput.compactEnabled &&
-        input.isLoading === previousToolCallDisplayInput.isLoading
+        input.isLoading === previousToolCallDisplayInput.isLoading &&
+        input.historyGapIndex === previousToolCallDisplayInput.historyGapIndex &&
+        input.toolTailStart === previousToolCallDisplayInput.toolTailStart
       ) {
         return toolCallDisplayState as ReturnType<typeof input.compute>
       }

@@ -135,13 +135,15 @@ export function telemetryShellSegments(
       }
       continue
     }
-    const operator = command.slice(i).match(/^(?:&>>?|\|&|&&|\|\||;;|>>|>&|<&|<<<|<<-?|<>|[;|&<>])/)
+    const operator = ";|&<>".includes(c)
+      ? command.slice(i).match(/^(?:&>>?|\|&|&&|\|\||;;|>>|>\||>&|<&|<<<|<<-?|<>|[;|&<>])/)
+      : undefined
     // Parentheses/braces are structural only at word boundaries; ordinary
     // Windows paths and expression arguments keep their punctuation.
     const group = ["(", ")"].includes(c) || (!active && ["{", "}"].includes(c))
     if (operator || group) {
       let value = operator?.[0] ?? c
-      if (/^[<>]/.test(value) && /^\d+$/.test(word)) {
+      if (/^[<>]/.test(value) && !quoted && /^\d+$/.test(word)) {
         value = word + value
         word = ""
         active = false
