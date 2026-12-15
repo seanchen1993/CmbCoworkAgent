@@ -18,18 +18,16 @@ import { PageEntryGuide } from "@/components/guides/PageEntryGuide"
 import projectModeGuideImage from "@/assets/guides/feature-create-guide-v5.png"
 import {
   Briefcase,
-  ClipboardList,
   Eye,
   GitBranch,
   Globe2,
   GripVertical,
   Loader2,
-  MessageSquare,
+  MoveLeft,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
-  PanelRightOpen,
-  Workflow
+  PanelRightOpen
 } from "lucide-react"
 import { ThreadSidebar } from "@/components/sidebar/ThreadSidebar"
 import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
@@ -228,13 +226,15 @@ function AnimatedThreadSidebar({
   activeChatSidebar = false,
   sidebarMode,
   width,
-  onResize
+  onResize,
+  onSelectProductMode
 }: {
   hidden: boolean
   activeChatSidebar?: boolean
   sidebarMode?: "chat" | "project"
   width: number
   onResize: (totalDelta: number) => void
+  onSelectProductMode: () => void
 }): React.JSX.Element {
   return (
     <div
@@ -247,7 +247,7 @@ function AnimatedThreadSidebar({
       style={{ width: hidden ? 0 : width + LEFT_RESIZE_HANDLE_WIDTH }}
     >
       <div style={{ width }} className="shrink-0">
-        <ThreadSidebar activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} />
+        <ThreadSidebar activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} onSelectProductMode={onSelectProductMode} />
       </div>
       <ResizeHandle onDrag={onResize} />
     </div>
@@ -279,7 +279,6 @@ function App(): React.JSX.Element {
     setRightModule,
     setBrowserCdpConfig,
     setPendingEvolution,
-    setMainView,
     workerFocusView,
     subagentFocusView,
     workflowAgentFocusView,
@@ -309,7 +308,6 @@ function App(): React.JSX.Element {
       setRightModule: state.setRightModule,
       setBrowserCdpConfig: state.setBrowserCdpConfig,
       setPendingEvolution: state.setPendingEvolution,
-      setMainView: state.setMainView,
       workerFocusView: state.workerFocusView,
       subagentFocusView: state.subagentFocusView,
       workflowAgentFocusView: state.workflowAgentFocusView,
@@ -403,7 +401,6 @@ function App(): React.JSX.Element {
   const moduleInactiveClass = "text-foreground hover:bg-muted/45"
   const sidebarToggleText = sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
   const rightPanelToggleText = rightPanelCollapsed ? "显示右侧面板" : "隐藏右侧面板"
-  const projectModeEnabled = true
   const {
     activeModeTab,
     productEntryKey,
@@ -413,10 +410,6 @@ function App(): React.JSX.Element {
     selectRequirementHistory,
     selectProductModeTab
   } = useProductModeController()
-  const selectDesignProjectMode = useCallback(() => {
-    if (!projectModeEnabled) return
-    setMainView("harness")
-  }, [projectModeEnabled, setMainView])
   // Keep the route consumed by the expensive center/right surfaces atomic. A
   // task click updates the lightweight sidebar immediately, while React may
   // finish the old surface and yield before committing the new task/mode as a
@@ -1155,52 +1148,18 @@ function App(): React.JSX.Element {
                 <ThreadSearchButton
                   className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
                 />
+                {renderedMainView === "design" && (
+                  <button
+                    type="button"
+                    onClick={openConversationMode}
+                    className={`${panelToggleBaseClass} text-muted-foreground hover:bg-muted/45 hover:text-foreground`}
+                  >
+                    <MoveLeft size={16} strokeWidth={1.8} aria-hidden="true" />
+                    <span>返回对话模式</span>
+                  </button>
+                )}
               </div>
             )}
-            <div role="tablist" aria-label="工作模式" className="ml-1 flex h-9 items-center gap-1">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mainView === "thread"}
-                onClick={openConversationMode}
-                className={`${panelToggleBaseClass} ${
-                  mainView === "thread" ? moduleActiveClass : moduleInactiveClass
-                }`}
-              >
-                <MessageSquare size={16} className="shrink-0" strokeWidth={1.8} />
-                <span>对话模式</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mainView === "harness"}
-                aria-disabled={!projectModeEnabled}
-                onClick={selectDesignProjectMode}
-                title={projectModeEnabled ? "切换到项目模式" : "项目模式暂未开放"}
-                className={`${panelToggleBaseClass} ${
-                  projectModeEnabled
-                    ? mainView === "harness"
-                      ? moduleActiveClass
-                      : moduleInactiveClass
-                    : "cursor-not-allowed text-muted-foreground/50"
-                }`}
-              >
-                <Workflow size={16} className="shrink-0" strokeWidth={1.8} />
-                <span>项目模式</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mainView === "design"}
-                onClick={selectRequirementHistory}
-                className={`${panelToggleBaseClass} ${
-                  mainView === "design" ? moduleActiveClass : moduleInactiveClass
-                }`}
-              >
-                <ClipboardList size={16} className="shrink-0" strokeWidth={1.8} />
-                <span>产品模式</span>
-              </button>
-            </div>
           </div>
           {/* Center: logo + title */}
           <div
@@ -1352,6 +1311,7 @@ function App(): React.JSX.Element {
                     activeChatSidebar={renderedMainView === "thread" && !showCustomizeView}
                     width={leftWidth}
                     onResize={handleLeftResize}
+                    onSelectProductMode={selectRequirementHistory}
                   />
                 )}
 
@@ -1526,7 +1486,7 @@ function App(): React.JSX.Element {
                       style={{ width: leftWidth }}
                       className="relative z-[60] shrink-0"
                     >
-                      <ThreadSidebar sidebarMode="chat" />
+                      <ThreadSidebar sidebarMode="chat" onSelectProductMode={selectRequirementHistory} />
                     </div>
                     <ResizeHandle onDrag={handleLeftResize} />
                   </>
@@ -1558,6 +1518,7 @@ function App(): React.JSX.Element {
                     sidebarMode="project"
                     width={leftWidth}
                     onResize={handleLeftResize}
+                    onSelectProductMode={selectRequirementHistory}
                   />
                 )}
                 <main
@@ -1663,7 +1624,7 @@ function App(): React.JSX.Element {
                       style={{ width: leftWidth }}
                       className="relative z-[60] shrink-0"
                     >
-                      <ThreadSidebar sidebarMode="chat" />
+                      <ThreadSidebar sidebarMode="chat" onSelectProductMode={selectRequirementHistory} />
                     </div>
                     <ResizeHandle onDrag={handleLeftResize} />
                   </>

@@ -1,6 +1,7 @@
 import { chatGenerationMode, readChatProject, type ChatProject } from "../../../../shared/chat-project"
 import { normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
 import { WorkspaceProjectButton } from "./WorkspaceProjectButton"
+import { ModeSelect } from "./ModeSelect"
 import { ChatProjectDialog, type ChatProjectTarget } from "./ChatProjectDialog"
 import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, memo, lazy, Suspense } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -945,8 +946,9 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
 // Settings visibility only changes the footer button, not the task list.
 export const ThreadSidebar = memo(function ThreadSidebar({
   activeChatSidebar = false,
-  sidebarMode
-}: { activeChatSidebar?: boolean; sidebarMode?: SidebarTab }): React.JSX.Element {
+  sidebarMode,
+  onSelectProductMode
+}: { activeChatSidebar?: boolean; sidebarMode?: SidebarTab; onSelectProductMode: () => void }): React.JSX.Element {
   const {
     threads,
     currentThreadId,
@@ -1710,6 +1712,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         className="p-1 pb-0.5 space-y-1.5"
         style={{ paddingTop: "max(4px, var(--sidebar-safe-padding, 0px))" }}
       >
+        <ModeSelect mainView={mainView} onSelectProductMode={onSelectProductMode} />
         {activeSidebarTab === "chat" ? (
           <>
             <Button
