@@ -219,12 +219,32 @@ describe("task creation and skill assignment keep the main Bot chat", () => {
 
     if (arrival.previews) {
       expect(setWorkPreview).toHaveBeenCalledExactlyOnceWith({
-        hostId: "local", botId: "bot", audience: "desktop", fromWorkId: null, workId: "created", title: "新任务"
+        hostId: "local", botId: "bot", audience: "desktop", fromWorkId: null, workId: "created", title: "新任务",
+        showProgress: false
       })
     } else {
       expect(setWorkPreview).not.toHaveBeenCalled()
     }
     expect(scope.setEditing).toHaveBeenCalledWith(false)
+  })
+
+  it("does not steal focus back from a composer activated while a preview is closing", () => {
+    const { workspace } = workspaceFixture()
+    const restore = vi.fn()
+    const doc: { activeElement: object | null; body: object } = { activeElement: null, body: {} }
+    const nextFrame = vi.fn<(callback: () => void) => void>()
+    const close = workspace("closeWorkPreview", {
+      document: doc, restoreBotWorkPreviewPosition: restore, detailTriggerRef: { current: null },
+      dismissWorkPreview: workspace("dismissWorkPreview"), requestAnimationFrame: nextFrame
+    })
+    close()
+    doc.activeElement = { tagName: "TEXTAREA" }
+    nextFrame.mock.calls[0][0]()
+    expect(restore).not.toHaveBeenCalled()
+    close()
+    doc.activeElement = doc.body
+    nextFrame.mock.calls[1][0]()
+    expect(restore).toHaveBeenCalledOnce()
   })
 
   it("settles a late creation without replacing another task preview", async () => {

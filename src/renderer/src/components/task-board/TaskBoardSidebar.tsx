@@ -24,14 +24,20 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwit
   ] as const
   const rowClass = "flex min-w-0 flex-1 items-center gap-3 rounded-xl px-2.5 py-2.5 text-left text-sm transition-colors hover:bg-muted"
   return (
-    <aside aria-label="任务看板导航" className="bots-sidebar max-sm:[--bot-sidebar-width:13rem] [--muted-foreground:var(--bot-muted)]">
+    <aside aria-label="任务看板导航" className="bots-sidebar [--muted-foreground:var(--bot-muted)]">
       <div className="app-drag-region h-10 shrink-0" />
-      <div className="flex items-center justify-between gap-1.5 px-3 pb-2">
-        {surfaceSwitcher ?? <h1 className="text-base font-semibold">任务看板</h1>}
-        <button type="button" className="bot-icon-button border border-border bg-card"
+      <div className="bot-hub-toolbar">
+        <button type="button" className="bot-icon-button bot-toolbar-action bot-toolbar-back"
           title="返回工作台" aria-label="返回工作台" onClick={onOpenWorkbench}>
-          <ArrowLeft size={19} />
+          <ArrowLeft size={17} aria-hidden="true" />
         </button>
+        {surfaceSwitcher ?? <h1 className="text-base font-semibold">任务看板</h1>}
+        {surfaceSwitcher && (
+          <>
+            <span className="bot-toolbar-action shrink-0 pointer-events-none" aria-hidden="true" />
+            <span className="bot-toolbar-action shrink-0 pointer-events-none" aria-hidden="true" />
+          </>
+        )}
       </div>
       <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {globalItems.map(({ scope: next, label, count, Icon }) => (

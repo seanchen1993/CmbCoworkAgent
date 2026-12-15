@@ -1,5 +1,6 @@
 import type { BotWorkReference } from "../../../shared/bots/work-reference"
 import type { BotGroupComposerIntent } from "../../../shared/bots/im-channel"
+import type { BotImMessageReply } from "../../../shared/bots/message-reply"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
 import {
   rebaseGroupMentions,
@@ -12,11 +13,12 @@ import { create } from "zustand"
 import type { BotClient, BotGroup, SendBotGroupMessageInput } from "../../../shared/bots/contracts"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
-import { loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts } from "./bot-group-draft-storage"
+import { loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts, switchGroupReference } from "./bot-group-draft-storage"
 import { parseGroupMessage } from "../../../shared/bots/validation"
 
 interface GroupDraft {
   workReference?: BotWorkReference
+  imReply?: BotImMessageReply
   text: string
   targets: string[] | null
   mentions: BotGroupMention[]
@@ -32,6 +34,7 @@ interface GroupDraft {
     targets: string
     inputFileIds?: string[]
     imIntent?: BotGroupComposerIntent
+    imReply?: BotImMessageReply
     workReference?: BotWorkReference
     referenceInParent?: true
     inputImageIds?: string[]
@@ -67,7 +70,7 @@ export const useBotGroupDrafts = create<{
   restore(key: string): void
   edit(
     key: string,
-    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo">>
+    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo" | "imReply">>
   ): void
   prune(hostId: string, groupIds: readonly string[]): void
 }>()((set) => ({
@@ -97,7 +100,19 @@ export const useBotGroupDrafts = create<{
     }),
   edit: (key, patch) =>
     set((state) => {
-      const previous = state.drafts[key] ?? EMPTY_GROUP_DRAFT
+      let previous = state.drafts[key] ?? EMPTY_GROUP_DRAFT
+      if ("workReference" in patch) {
+        if (previous.sending || hasUnchangedGroupRequest(previous)) return state
+        if (patch.workReference) {
+          const switched = switchGroupReference(key, previous, patch.workReference)
+          if (!switched.draft) return { drafts: { ...state.drafts, [key]: { ...previous, storageError: switched.error } } }
+          const next = switched.draft
+          previous = {
+            ...EMPTY_GROUP_DRAFT, ...next, revision: previous.revision, mentions: next.mentions ?? [],
+            replyTo: next.replyTo ? { ...next.replyTo, authorBotId: next.replyTo.authorBotId ?? null } : null
+          }
+        }
+      }
       const text = patch.text ?? previous.text
       const mentions = validGroupMentions(
         text,
@@ -241,17 +256,23 @@ export async function sendImGroupDraft(client: BotClient, botId: string, binding
   const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
     ...(draft.attachments.length ? { inputFileIds: draft.attachments.map(file => file.botInputId!) } : {}),
     id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: directOnce ? "group" as const : intent,
+    ...(draft.imReply ? { imReply: draft.imReply } : {}),
     ...(draft.workReference ? { workReference: draft.workReference, referenceInParent: true as const } : {})
   }
   const destination = request.imIntent ?? intent
   const reference = request.workReference
-  if (reference) {
+  if (reference || request.imReply) {
     return deliverGroupDraft(key, draft, request, async () => {
       // An older pending direct send never consented to publishing a group message.
-      if (!request.referenceInParent)
+      if (reference && !request.referenceInParent)
         throw new Error("旧版引用消息的发送结果待确认，请核对原任务后重新引用。")
-      if (reference.botId !== botId || reference.group?.id !== bindingId)
+      if (reference && (reference.botId !== botId || reference.group?.id !== bindingId))
         throw new Error("引用的任务不属于本群，请重新选择。")
+      if (request.imReply) {
+        if (request.imReply.bindingId !== bindingId)
+          throw new Error("引用的消息不属于本群，请重新选择。")
+        return send(botId, bindingId, request.id, request.text, destination, request.inputFileIds, reference, request.imReply)
+      }
       await send(botId, bindingId, request.id, request.text, destination, request.inputFileIds, reference)
     })
   }
@@ -288,6 +309,7 @@ async function deliverGroupDraft(
           sending: false,
           error,
           workReference: !error && current.revision === request.revision ? undefined : current.workReference,
+          imReply: !error && current.revision === request.revision ? undefined : current.imReply,
           text: !error && current.revision === request.revision ? "" : current.text,
           mentions: !error && current.revision === request.revision ? [] : current.mentions,
           replyTo: !error && current.revision === request.revision ? null : current.replyTo,

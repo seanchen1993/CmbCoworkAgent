@@ -23,6 +23,16 @@ function seed(database: string) {
       store.transition(intro.id, "running")
       store.transition(intro.id, "completed")
     }
+    const historyStart = Date.now() - 50 * 60_000
+    for (let i = 1; i <= 48; i++) {
+      const { work, task } = store.createWork({ botId: other.id, operationId: "history-" + i,
+        title: "交付核对 " + i, goal: "检查交付记录" })
+      store.transition(task.id, "running")
+      store.transition(task.id, "completed")
+      // The oldest task has a new result, beyond the first 40 directory entries.
+      db.run("UPDATE bot_activity SET preview=?,updated_at=? WHERE kind='work' AND id=?",
+        ["第 " + i + " 份交付已核对，详细结果请查看原任务。", historyStart + (i === 1 ? 49 : i) * 60_000, work.id])
+    }
     const titles = ["整理产品反馈", "准备演示材料", "已交付的周报"]
     const works = titles.map((title, i) => {
       const { work, task } = store.createWork({ botId: bot.id, operationId: "work-" + i, title, goal: title })
@@ -68,9 +78,15 @@ function seed(database: string) {
       store.transition(task.id, "completed")
       // Seed the same visible update as the original thread without starting a model review.
       db.run("UPDATE bot_activity SET preview=? WHERE kind='work' AND id=?", [marker + "已完成", work.id])
-      return { id: work.id, threadId: work.threadId, marker }
+      return { id: work.id, threadId: work.threadId, marker, imConversationId }
     })
-    return { bot, work: works[0], finished, group, imTitle, groupWork, sameName }
+    const target = works[0]
+    const request = store.enqueue({ botId: bot.id, requestId: "feedback-progress", message: "反馈里提到最多的是什么？",
+      workReference: { botId: bot.id, workId: target.id, threadId: target.threadId,
+        parentThreadId: bot.threadId, title: target.title } })
+    store.transition(request.id, "running")
+    store.transition(request.id, "completed")
+    return { bot, work: target, finished, group, imTitle, groupWork, sameName }
   } finally {
     db.close()
   }
@@ -178,7 +194,9 @@ async function main() {
           tool_calls: [{ id: "routine-save", name: "bot_schedule", args: { action: "save" } }] },
         { id: "routine-receipt", role: "tool", name: "bot_schedule", tool_call_id: "routine-save",
           content: JSON.stringify(target), created_at: now },
-        { id: "routine-reply", role: "assistant", content: "例行任务已安排。", created_at: now }
+        { id: "routine-reply", role: "assistant", content: "例行任务已安排。", created_at: now },
+        { id: "feedback-progress", role: "user", content: "反馈里提到最多的是什么？", created_at: now },
+        { id: "feedback-answer", role: "assistant", content: "主要是希望简化导出报表的步骤。", created_at: now }
       ])
       return { id: target.id, name: target.name, initialIds: routines.map(item => item.id) }
     }, { id: bot.id, threadId: bot.threadId })
@@ -189,7 +207,60 @@ async function main() {
     const pane = page.getByRole("complementary", { name: "Bot 详情" })
     const tasks = pane.getByRole("region", { name: "任务", exact: true })
     const settings = pane.getByRole("region", { name: "Bot 设置" })
+    await sidebar.getByText("小青", { exact: true }).first().click()
+    const history = pane.locator(".bot-detail-activity")
+    const rows = history.locator(".bot-recent-entry")
+    const more = history.getByRole("button", { name: "加载更多" })
+    await history.getByRole("button", { name: "查看任务：交付核对 1", exact: true }).waitFor()
+    assert.equal(await rows.count(), 2)
+    await more.press("Enter")
+    assert.equal(await rows.count(), 7)
+    assert.ok(await rows.nth(2).evaluate(row => row.contains(document.activeElement)))
+    const activityList = history.locator(".bot-recent-list")
+    const thumb = () => activityList.evaluate(el => getComputedStyle(el, "::-webkit-scrollbar-thumb").backgroundColor)
+    await activityList.hover()
+    assert.equal(await thumb(), "rgba(0, 0, 0, 0)")
+    const width = await activityList.evaluate(el => el.clientWidth)
+    await page.mouse.wheel(0, -85)
+    await history.locator(".bot-recent-list[data-scrolling]").waitFor()
+    assert.notEqual(await thumb(), "rgba(0, 0, 0, 0)")
+    assert.equal(await activityList.evaluate(el => el.clientWidth), width)
+    await history.locator(".bot-recent-list[data-scrolling]").waitFor({ state: "detached" })
+    assert.equal(await thumb(), "rgba(0, 0, 0, 0)")
+    await history.screenshot({ path: join(artifacts, "bot-activity-more.png"), animations: "disabled" })
+    await page.setViewportSize({ width: 1000, height: 750 })
+    await tasks.getByRole("button", { name: "搜索任务" }).click()
+    await tasks.getByRole("textbox", { name: "搜索任务" }).fill("交付核对 48")
+    await tasks.getByText("交付核对 48", { exact: true }).waitFor()
+    for (const count of [12, 17, 22, 27, 32, 37, 42, 47, 48]) {
+      await more.click()
+      await rows.nth(count - 1).waitFor()
+      assert.equal(await rows.count(), count)
+    }
+    assert.equal(await more.count(), 0)
+    assert.equal(new Set(await history.locator(".bot-recent-title").allTextContents()).size, 48)
+    assert.ok(await history.locator(".bot-recent-list").evaluate(el =>
+      el.scrollTop > 0 && el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth))
+    await history.screenshot({ path: join(artifacts, "bot-activity-history.png"), animations: "disabled" })
+    await rows.last().getByRole("button", { name: "引用任务：交付核对 2", exact: true }).press("Enter")
+    const reference = page.getByRole("group", { name: "引用的任务" })
+    await reference.getByText("交付核对 2", { exact: true }).waitFor()
+    await reference.getByRole("button", { name: "取消引用任务" }).click()
+    await history.getByRole("button", { name: "收起", exact: true }).click()
+    assert.equal(await rows.count(), 2)
+    assert.equal(await history.locator(".bot-recent-list").evaluate(el => el.scrollTop), 0)
+    await tasks.getByRole("textbox", { name: "搜索任务" }).press("Escape")
+    await more.click()
+    await sidebar.getByText(bot.name, { exact: true }).first().click()
+    await page.setViewportSize({ width: 1280, height: 800 })
+    console.log("PASS: activity pages across 48 works, keyboard, narrow scroll, independent search and collapse")
+    const audienceIds = await page.evaluate(async ({ id, groups }) => {
+      const api = window.api.bots.works!
+      return Promise.all(groups.map(async groupId =>
+        (await api.activityPage!(id, groupId)).items.map(item => item.id)))
+    }, { id: bot.id, groups: sameName.map(row => row.imConversationId) })
     for (const [index, current] of sameName.entries()) {
+      assert.deepEqual(audienceIds[index].filter(id => sameName.some(row => row.id === id)), [current.id])
       if (index) await sidebar.getByRole("button", { name: "招乎群聊：" + (index === 1 ? imTitle : "资料协作群") }).click()
       const targetPane = index ? page.getByRole("complementary", { name: "招乎群详情" }) : pane
       const row = targetPane.locator('[data-work-id="' + current.id + '"]')
@@ -199,6 +270,14 @@ async function main() {
       await row.locator(".bot-work-unread").waitFor()
       assert.equal(await targetPane.locator(".bot-work-list").getByText("同名周报", { exact: true }).count(), 1)
       const recent = targetPane.locator(".bot-detail-activity")
+      if (!index) {
+        const more = recent.getByRole("button", { name: "加载更多" })
+        await more.waitFor()
+        assert.equal(await recent.locator(".bot-recent-entry").count(), 2)
+        await more.press("Enter")
+        assert.ok(await recent.locator(".bot-recent-entry").count() > 2)
+        await recent.getByRole("button", { name: "收起", exact: true }).click()
+      }
       await recent.getByText(current.marker + "已完成", { exact: true }).waitFor()
       const chip = page.getByRole("group", { name: "引用的任务" })
       for (const entry of [row, recent]) {
@@ -238,8 +317,45 @@ async function main() {
         await preview.getByRole("button", { name: /返回任务列表|关闭任务预览/ }).click()
       }
       await recent.getByRole("button", { name: "查看任务：同名周报" }).click()
+      await preview.getByRole("button", { name: "任务进展", pressed: true }).waitFor()
+      await preview.getByRole("list", { name: "任务动态" }).getByText(current.marker + "已完成", { exact: true }).waitFor()
+      await preview.getByRole("button", { name: "最近回复" }).press("Enter")
       await preview.getByText(current.marker + "已完成", { exact: true }).waitFor()
       await preview.getByRole("button", { name: /返回任务列表|关闭任务预览/ }).click()
+      if (index < 2) {
+        const assertInput = async (text: string) => page.waitForFunction(expected => {
+          const editor = document.activeElement as HTMLElement
+          return editor?.matches("textarea, [contenteditable=true]") &&
+            (editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText).trim() === expected
+        }, text)
+        const second = index ? groupWork : work
+        const secondRow = targetPane.locator('[data-work-id="' + second.id + '"]')
+        const firstQuote = row.getByRole("button", { name: "引用任务：同名周报" })
+        const secondQuote = secondRow.getByRole("button", { name: "引用任务：" + second.title })
+        await firstQuote.press("Enter")
+        await assertInput("")
+        await page.keyboard.insertText("只给周报补充")
+        await secondQuote.press("Enter")
+        await assertInput("")
+        await page.keyboard.insertText("另一份要求")
+        await firstQuote.press("Enter")
+        await assertInput("只给周报补充")
+        await page.keyboard.press("Meta+a")
+        await page.keyboard.press("Backspace")
+        await secondQuote.press("Enter")
+        await assertInput("另一份要求")
+        await page.keyboard.press("Meta+a")
+        await page.keyboard.press("Backspace")
+        await chip.getByRole("button", { name: "取消引用任务" }).click()
+      }
+      if (!index) {
+        await recent.getByRole("button", { name: "查看任务：" + work.title }).click()
+        await preview.getByText("反馈里提到最多的是什么？", { exact: true }).waitFor()
+        await preview.getByRole("button", { name: "主对话讨论，回到原消息" }).click()
+        await preview.waitFor({ state: "hidden" })
+        await page.locator("main").getByText("反馈里提到最多的是什么？", { exact: true }).first().waitFor()
+        assert.ok(await origin.isVisible())
+      }
     }
     await sidebar.getByText(bot.name, { exact: true }).first().click()
     console.log("PASS: three identically named tasks, each preview reads only its own original thread")
@@ -249,7 +365,7 @@ async function main() {
     assert.equal(await tasks.getByText(groupWork.title, { exact: true }).count(), 0)
     const schedules = pane.getByRole("region", { name: "例行任务" })
     await schedules.locator(".bot-schedule-row").first().waitFor()
-    const privateLabels = ["Bot 设置", "任务", "例行任务", "最近活动"]
+    const privateLabels = ["Bot 设置", "最近活动", "任务", "例行任务"]
     await checkCards(pane, privateLabels, join(artifacts, "bot-details-private.png"))
     assert.equal(await schedules.locator(".bot-schedule-row").count(), 4)
     await schedules.getByRole("button", { name: "展开其余 1 项" }).click()
@@ -476,7 +592,7 @@ async function main() {
     const groupTasks = im.getByRole("region", { name: "群内任务" })
     await groupTasks.getByText(groupWork.title, { exact: true }).waitFor()
     assert.equal(await groupTasks.getByText(work.title, { exact: true }).count(), 0)
-    await checkCards(im, ["群聊设置", "群内任务", "例行任务", "最近活动"], join(artifacts, "bot-details-im-group.png"))
+    await checkCards(im, ["群聊设置", "最近活动", "群内任务", "例行任务"], join(artifacts, "bot-details-im-group.png"))
     await im.getByText("在群里安排一项定期工作，或点击 + 创建。", { exact: true }).waitFor()
     await im.getByRole("button", { name: "添加任务" }).click()
     await im.getByPlaceholder("留空使用本群默认目录").waitFor()

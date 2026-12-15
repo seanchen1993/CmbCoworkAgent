@@ -39,6 +39,7 @@ import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
 import { ImGroupComposer } from "./ImGroupComposer"
+import type { ImComposerTarget } from "./use-im-group-reply"
 import { BotContextBanner } from "./BotContextBanner"
 
 export function BotConversation({
@@ -109,6 +110,12 @@ export function BotConversation({
     group.contextMode === "connect_current" && group.state === "active") : undefined)
   const projectId = projectConversation?.projectId
   const threadId = projectConversation?.threadId ?? work?.threadId ?? bot.threadId
+  const imComposer: ImComposerTarget | undefined = directGroup && destination && !bot.archived && !bot.deleting
+    ? {
+        conversation: destination,
+        intent: ordinaryGroup ? destination.publicationMode === "sync_conversation" ? "sync" : "app" : "group"
+      }
+    : undefined
   const sendMessage = useCallback<BotClient["send"]>(async input => {
     const reference = input.workReference
     if (reference && (projectId || work || directGroup || reference.parentThreadId !== threadId || reference.botId !== bot.id))
@@ -711,7 +718,8 @@ export function BotConversation({
           onPreviewWork={onPreviewWork}
           scheduleAudience={projectConversation ? `space:${projectConversation.spaceId}` : work?.audienceKey}
           schedulesReadOnly={schedulesReadOnly}
-          allowReplies={!projectId}
+          allowReplies={!projectId || !!imComposer}
+          imComposer={imComposer}
           onOpenBot={onOpenBot}
           onOpenGroup={onOpenGroup}
           groups={mentionGroups}
@@ -724,9 +732,9 @@ export function BotConversation({
             surface="bot"
             allowUserInputInReadOnly={directGroup}
             managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
-              composerHeader: destination && !bot.archived && !bot.deleting
-                ? <ImGroupComposer client={client} conversation={destination} botName={bot.name}
-                    intent={ordinaryGroup ? destination.publicationMode === "sync_conversation" ? "sync" : "app" : "group"} />
+              composerHeader: imComposer
+                ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
+                    client={client} botName={bot.name} {...imComposer} />
                 : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
               {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}

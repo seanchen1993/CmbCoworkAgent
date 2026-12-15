@@ -38,7 +38,7 @@ import {
   mergeThreadDirectoryFirstPage
 } from "./thread-directory-pagination"
 import { queueStorageKey } from "./queued-message-content"
-import { botConversationDraftKey, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
+import { clearBotWorkDrafts, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
 import {
@@ -86,7 +86,7 @@ export function applyCommittedBotWorkDeletion(work: NonNullable<BotConversationD
   runBestEffortCommittedDeletionCleanups([
     {
       label: "Failed to remove deleted Bot work draft",
-      run: () => globalThis.localStorage.removeItem(botConversationDraftKey(LOCAL_BOT_HOST_ID, work.botId, work.workId))
+      run: () => clearBotWorkDrafts(LOCAL_BOT_HOST_ID, work.botId, work.workId)
     }
   ])
 }

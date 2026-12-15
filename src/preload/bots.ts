@@ -118,9 +118,11 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
     attachFiles: (botId, id, count, chars) =>
       ipcRenderer.invoke("bots:im:attach-files", LOCAL_BOT_HOST_ID, botId, id, count, chars),
-    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference) =>
+    messageReply: (botId, id, messageId) =>
+      ipcRenderer.invoke("bots:im:message-reply", LOCAL_BOT_HOST_ID, botId, id, messageId),
+    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference, quote) =>
       ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds,
-        ...(reference ? [reference] : [])),
+        ...(quote ? [reference, quote] : reference ? [reference] : [])),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
     questionGroupShare: (taskId, requestId, send) =>
@@ -153,6 +155,8 @@ export const localBotsApi: BotClient = {
   },
   works: {
     eligibleForGroupImport: (botId, ids) => ipcRenderer.invoke("bots:work:eligible-for-group-import", LOCAL_BOT_HOST_ID, botId, ids),
+    activityPage: (botId, groupId, cursor) =>
+      ipcRenderer.invoke("bots:work:activity-page", LOCAL_BOT_HOST_ID, botId, groupId, cursor),
     recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
     pendingQuestions: (botId, groupId, workId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId, workId),
     answerQuestion: (botId, taskId, response, groupId) =>

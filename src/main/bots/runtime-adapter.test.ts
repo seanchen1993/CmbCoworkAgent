@@ -102,7 +102,7 @@ const fixture = vi.hoisted(() => ({
   release: vi.fn(),
   summary: vi.fn(),
   preparedInput: vi.fn(),
-  workStatusContext: vi.fn(() => ({ items: [], hasMore: false })),
+  workStatusContext: vi.fn<LocalBotHost["workStatusContext"]>(() => ({ items: [], hasMore: false })),
   workRecall: vi.fn(),
   beginInputPreparation: vi.fn(),
   armResultReview: vi.fn(() => true),
@@ -5220,6 +5220,8 @@ describe("Bot Runtime integration", () => {
     } else if (inGroup) {
       expect(prompt).toContain("Use bot_send_message")
       expect(prompt).not.toContain("Use normal assistant replies")
+    } else if (origin.kind === "work") {
+      expect(prompt).not.toContain("Use normal assistant replies")
     } else expect(prompt).toContain("Use normal assistant replies")
     if (origin.kind !== "user" && origin.kind !== "introduction") {
     expect(prompt).toContain("requested format and level of detail take priority")
@@ -5609,6 +5611,36 @@ describe("Bot Runtime integration", () => {
     )
     lease.release()
     expect(fixture.release).toHaveBeenCalledWith("t", "bot", "task")
+  })
+  it("defers passive state to the input checkpoint but always includes explicitly quoted work", async () => {
+    const row = {
+      workId: "w", title: "采购进度", version: 1,
+      execution: {
+        observedAt: 1, phase: "running", label: "正在执行", businessState: "active",
+        runActive: true, waitingFor: [], pendingPeers: 0, lastExecution: null,
+        background: { commands: false, workflow: false, workers: false, pendingResults: false }
+      }
+    } satisfies ReturnType<LocalBotHost["workStatusContext"]>["items"][number]
+    fixture.workStatusContext.mockReturnValueOnce({ items: [row], hasMore: false })
+      .mockReturnValueOnce({ referencedWorkId: "w", items: [row], hasMore: false })
+    const workReference = {
+      botId: task.botId, parentThreadId: task.threadId, threadId: "worker", workId: row.workId, title: row.title
+    }
+    for (const origin of [task.origin, { kind: "user", workReference } as const]) {
+      const lease = port().acquire(bot, { ...task, origin })!
+      await lease.execute(new AbortController().signal, vi.fn())
+      lease.release()
+    }
+    const [plain, quoted] = fixture.start.mock.calls.map(call => call[2])
+    expect(plain.extraSystemPrompt).toEqual(quoted.extraSystemPrompt)
+    expect(plain.extraSystemPrompt).not.toContain(row.title)
+    expect(plain.botTurnContext?.text).not.toContain(row.title)
+    expect(plain.botTurnContext?.passiveWork).toMatchObject({
+      scope: JSON.stringify([task.botId, task.threadId, "desktop"]), snapshot: { items: [row] }
+    })
+    expect(quoted.botTurnContext?.text).toContain('"referencedWorkId":"w"')
+    expect(quoted.botTurnContext?.passiveWork).toBeNull()
+    expect(fixture.workStatusContext).toHaveBeenCalledTimes(2)
   })
   it("passes named matches in the current Bot turn only after input admission", async () => {
     const { formatBotMessageReply } = await import("../../shared/bots/message-reply")

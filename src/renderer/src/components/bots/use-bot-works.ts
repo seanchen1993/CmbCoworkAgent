@@ -18,7 +18,8 @@ export function useBotWorks(
   revision: number,
   audience = "desktop",
   previewId?: string,
-  workAudience = audience === "desktop" ? audience : `im:${audience}`
+  workAudience = audience === "desktop" ? audience : `im:${audience}`,
+  source: "directory" | "activity" = "directory"
 ) {
   const [items, setItems] = useState<BotWorkSummary[]>([])
   const [priority, setPriority] = useState<BotWorkSummary[]>([])
@@ -47,10 +48,11 @@ export function useBotWorks(
   const current = useRef({ botId, selectedId, audience })
   current.current = { botId, selectedId, audience }
   const listPage = useCallback((id: string, cursor?: string) => {
+    if (source === "activity") return client.works!.activityPage!(id, audience === "desktop" ? undefined : audience, cursor)
     if (audience === "desktop") return client.works!.list(id, cursor, query)
     if (!client.im?.conversationWorks) throw new BotError("UNSUPPORTED_HOST", "当前主机不支持查看招乎群任务")
     return client.im.conversationWorks(id, audience, cursor, query)
-  }, [client, audience, query])
+  }, [client, audience, query, source])
   const load = useCallback(
     async (changed: Set<string> | null) => {
       const token = ++generation.current
@@ -177,12 +179,13 @@ export function useBotWorks(
     }
   }, [])
   useEffect(() => {
+    if (!botId) return
     scopedEvents.current = false
     return client.subscribe((event) => {
       if (!event.workChanges) return
       scopedEvents.current = true
     })
-  }, [client])
+  }, [client, botId])
   useEffect(() => {
     loadedPages.current = 1
     removed.current.clear()
@@ -211,6 +214,7 @@ export function useBotWorks(
     if (!scopedEvents.current) void refresh()
   }, [revision, refresh])
   useEffect(() => {
+    if (!botId) return
     let timer: ReturnType<typeof setTimeout> | undefined
     const stop = client.subscribe((event) => {
       if (!event.workChanges) return // Legacy hosts still use the snapshot revision above.
@@ -258,6 +262,7 @@ export function useBotWorks(
       try {
         const page = await listPage(botId, cursor)
         if (token !== generation.current) return
+        if (page.nextCursor === cursor) throw new BotError("INVALID_INPUT", "任务分页游标重复")
         loadedPages.current++
         setItems((old) => {
           const ids = new Set(old.map((item) => item.id))
@@ -282,7 +287,7 @@ export function useBotWorks(
     priority: loadedScope === scope ? priority : [],
     items:
       loadedScope === scope
-        ? items.map((item) => (selected?.id === item.id ? selected : item))
+        ? selected ? items.map((item) => (selected.id === item.id ? selected : item)) : items
         : [],
     preview: preview?.botId === botId && preview?.id === previewId ? preview : null,
     previewError: previewId ? previewError : null,

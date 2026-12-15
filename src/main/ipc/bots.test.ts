@@ -936,6 +936,11 @@ describe("Bot IPC boundaries", () => {
         expect(() => call("bots:im:conversation-send", "remote", bot.id, localId, "post", "hello")).toThrow("本机")
         expect(() => call("bots:im:conversation-send", "local", other.id, localId, "post", "hello")).toThrow("不存在")
         expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad:id", "hello")).toThrow("标识")
+        expect(() => call("bots:im:message-reply", "remote", bot.id, localId, "msg")).toThrow("本机")
+        expect(() => call("bots:im:message-reply", "local", bot.id, localId, "")).toThrow("消息标识")
+        expect(() => call("bots:im:message-reply", "local", other.id, localId, "msg")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad-quote", "hello",
+          "group", undefined, undefined, { bindingId: localId, reply: { id: "x" } })).toThrow("引用的消息")
         expect(() => call("bots:im:conversation-stop", "remote", bot.id, localId)).toThrow("本机")
         expect(() => call("bots:im:conversation-stop", "local", other.id, localId)).toThrow(
           "不存在"

@@ -10,6 +10,7 @@ import { expect } from "playwright/test"
 import sharp from "sharp"
 
 import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.mjs"
+import { openBotChats } from "./support/open-bot-chats.cjs"
 const root = resolve(import.meta.dirname, "..")
 const profile = await mkdtemp(join(tmpdir(), "chat-attachment-e2e-"))
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -746,15 +747,7 @@ async function verifyInlineImage(page, message, filename, dimensions = [12, 6], 
 }
 
 async function openBotChat(page, conversationName) {
-  const chats = page.locator(".bots-sidebar .bots-list")
-  const manage = page.getByRole("button", { name: /^Bot 会话与管理/ })
-  const entry = page.getByRole("button", { name: "Bots 工作区", exact: true })
-  await chats.or(manage).or(entry).first().waitFor()
-  if (!await chats.isVisible()) {
-    if (!await manage.isVisible()) await entry.click()
-    await chats.or(manage).first().waitFor()
-    if (!await chats.isVisible()) await manage.click()
-  }
+  const chats = await openBotChats(page)
   await chats.getByRole("button", { name: conversationName, exact: true }).click()
 }
 

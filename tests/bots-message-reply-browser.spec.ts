@@ -76,17 +76,25 @@ state.renderHistoricalSkill=(text,trusted)=>{
 state.render();`
       },
       bundle: true,
+      outfile: join(dir, "reply.js"),
       write: false,
       format: "iife",
       platform: "browser",
       jsx: "automatic",
-      loader: { ".png": "dataurl" },
+      loader: { ".png": "dataurl", ".svg": "dataurl" },
       alias: { "@": resolve("src/renderer/src") },
       define: { "process.env.NODE_ENV": '"production"', "import.meta.env.DEV": "false" },
       plugins: [
         {
           name: "reply-fixture-isolation",
           setup(builder) {
+            // The code preview is not mounted here. Vite normally supplies the worker constructor.
+            builder.onResolve({ filter: /code-highlight-worker\?worker$/ }, args => ({
+              path: args.path, namespace: "reply-preview-worker"
+            }))
+            builder.onLoad({ filter: /.*/, namespace: "reply-preview-worker" }, () => ({
+              contents: 'export default class { constructor() { throw new Error("Unexpected code preview in reply fixture") } }'
+            }))
             builder.onResolve({ filter: /^@\/lib\/thread-context$/ }, () => ({
               path: "thread-state",
               namespace: "reply-thread-fixture"
@@ -138,13 +146,14 @@ state.render();`
             }))
           )
         )
-      ) + (await readFile("src/renderer/src/components/bots/bots.css", "utf8"))
+      ) + bundle.outputFiles.filter(file => file.path.endsWith(".css")).map(file => file.text).join("\n") +
+      (await readFile("src/renderer/src/components/bots/bots.css", "utf8"))
     await writeFile(
       join(dir, "index.html"),
       '<meta charset="utf-8"><style>' +
         productionStyles +
         '</style><style>body{margin:0}#viewport{height:100vh;overflow:auto}#root{display:block;max-width:760px;margin:auto;padding:24px}</style><div id="viewport"><div id="root" class="bots-workspace"></div></div><script>' +
-        bundle.outputFiles[0].text +
+        bundle.outputFiles.find(file => file.path.endsWith(".js"))!.text +
         "</script>"
     )
     const page = await browser.newPage({ viewport: { width: 960, height: 800 } })

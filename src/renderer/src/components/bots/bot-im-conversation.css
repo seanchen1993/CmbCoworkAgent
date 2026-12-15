@@ -433,6 +433,18 @@
 .bot-group-composer.bot-im-compose {
   padding: 7px 8px;
 }
+.bot-im-compose .bot-group-reply-draft {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  padding: 3px 4px 3px 10px;
+  border-radius: 12px;
+  background: var(--bot-hover);
+}
+.bot-im-compose .bot-group-reply-draft > .bot-icon-button {
+  width: 26px;
+  height: 26px;
+}
 .bot-im-compose:focus-within {
   border-color: var(--bot-muted);
 }

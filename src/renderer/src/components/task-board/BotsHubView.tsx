@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, type ReactNode } from "react"
+import { lazy, Suspense, useMemo, type CSSProperties, type ReactNode } from "react"
 import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -8,7 +8,7 @@ import { localBotClient } from "../bots/client"
 import { useLocalBotsUnread } from "../bots/use-bots"
 import { BoardBotConversation } from "../bots/BoardBotConversation"
 import {
-  DEFAULT_BOT_VIEW, boardPreferences, boardPreferencesPatch, boardReturnTarget, boardWorkConversation, botHubSurface, restoreBoardReturn, switchBotSurface,
+  DEFAULT_BOT_VIEW, boardPreferences, boardPreferencesPatch, boardReturnTarget, boardWorkConversation, botHubSurface, clampBotPanelWidth, restoreBoardReturn, switchBotSurface,
   useBotViewStore, type BotViewState, type HarnessBoardReturn
 } from "../bots/view-store"
 import { BotSurfaceSwitcher } from "./BotSurfaceSwitcher"
@@ -64,8 +64,13 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench }: 
     for (const item of sidebar?.historyProjects ?? []) names.set(item.projectId, item.name)
     return names
   }, [sidebar])
+  const clampedSidebarWidth = clampBotPanelWidth("sidebar", view.sidebarWidth)
+  const sidebarWidth = clampedSidebarWidth < 180 ? 264 : clampedSidebarWidth
   return (
-    <div className="bots-workspace min-h-0 [--background:var(--bot-canvas)] [--border:var(--bot-line)] [--card:var(--bot-elevated)] [--muted:var(--bot-hover)]">
+    <div
+      className="bots-workspace min-h-0 [--background:var(--bot-canvas)] [--border:var(--bot-line)] [--card:var(--bot-elevated)] [--muted:var(--bot-hover)]"
+      style={{ "--bot-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
+    >
       <TaskBoardSidebar data={sidebar} scope={view.boardScope} projectId={view.boardProjectId}
         expanded={view.expandedBoardProjects} surfaceSwitcher={surfaceSwitcher} onSelect={select}
         onExpand={id => update({ expandedBoardProjects: view.expandedBoardProjects.includes(id)

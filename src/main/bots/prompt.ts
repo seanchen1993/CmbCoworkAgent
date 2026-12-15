@@ -63,11 +63,20 @@ function independentTaskContext(task: BotTask, board?: BoardContext): string {
   ].join("\n\n")
 }
 
-export function buildBotWorkStatusPrompt(context: {
+export interface BotWorkStatusContext {
   referencedWorkId?: string
-  items: Array<{ workId: string; title: string; version?: number; dispatchStopped?: boolean; execution: BotWorkExecutionStatus }>
+  items: Array<{
+    workId: string
+    title: string
+    version?: number
+    dispatchStopped?: boolean
+    userHasControl?: boolean
+    execution: BotWorkExecutionStatus
+  }>
   hasMore: boolean
-}): string {
+}
+
+export function buildBotWorkStatusPrompt(context: BotWorkStatusContext): string {
   if (!context.items.length) return ""
   const topic = context.referencedWorkId
     ? "The user quoted an existing task in this conversation. referencedWorkId identifies the topic, not permission to execute. " +

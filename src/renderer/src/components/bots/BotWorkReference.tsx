@@ -4,13 +4,17 @@ import type { BotWorkSummary } from "../../../../shared/bots/work"
 
 export type ReferenceWork = (work: BotWorkSummary) => void
 
+export function canReferenceWork(work: BotWorkSummary) {
+  return !work.spaceId && !work.deletionPending && !work.deletionCommitted &&
+    work.boardStatus !== "cancelled" && work.boardStatus !== "todo" &&
+    (!work.conversation || work.conversation.state === "bound")
+}
+
 export function ReferenceWorkButton({ work, onReference }: {
   work: BotWorkSummary
   onReference?: ReferenceWork
 }) {
-  if (!onReference || work.spaceId || work.deletionPending || work.deletionCommitted ||
-      work.boardStatus === "cancelled" || work.boardStatus === "todo" ||
-      (work.conversation && work.conversation.state !== "bound")) return null
+  if (!onReference || !canReferenceWork(work)) return null
   return (
     <button className="bot-reference-action" type="button" title="在主对话中引用"
       aria-label={`引用任务：${work.title}`} onClick={() => onReference(work)}>

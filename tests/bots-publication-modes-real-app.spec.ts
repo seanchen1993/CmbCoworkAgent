@@ -14,6 +14,7 @@ import { _electron } from "playwright"
 import { startDevZhaohu } from "../scripts/dev-zhaohu"
 import { botTestAppOutput } from "./support/bot-test-app"
 import { selectedBotRoutingModel } from "./support/bot-routing-model"
+import { openBotChats } from "./support/open-bot-chats.cjs"
 import { splitBotInlineReasoning } from "../src/shared/bots/inline-reasoning"
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -277,11 +278,8 @@ async function main() {
       }
     }
     if (scenario === "composer") {
-      await page.getByText("Bots", { exact: true }).first().click()
-      const row = page.locator('[data-bot-row-key="bot:' + bot.id + '"]').first()
-      const open = page.getByRole("button", { name: "Bot 会话与管理" })
-      await row.or(open).first().waitFor({ timeout: 15000 })
-      if (!(await row.isVisible())) await open.click()
+      const chats = await openBotChats(page)
+      const row = chats.locator('[data-bot-row-key="bot:' + bot.id + '"]').first()
       await row.click({ timeout: 10000 })
       await page.getByRole("button", { name: "发群方式", exact: true }).waitFor({ timeout: 10000 })
     }

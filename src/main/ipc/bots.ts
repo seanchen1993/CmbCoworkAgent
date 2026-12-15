@@ -65,7 +65,7 @@ import {
   finishBotConversationTransition,
   listenBotConversationTransitions
 } from "../bots/conversation-transition"
-import { isBotMessageReply, isBotThreadMessageId } from "../../shared/bots/message-reply"
+import { isBotImMessageReply, isBotMessageReply, isBotThreadMessageId } from "../../shared/bots/message-reply"
 import {
   parseBotReactionTarget,
   parseBotReactionMessageIds,
@@ -409,14 +409,20 @@ export function registerBotHandlers(
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().history(botId, botImExternalId(id), historyCursor(before))
   })
-  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference) => {
+  ipcMain.handle("bots:im:message-reply", (event, hostId, botId, id, messageId) => {
+    if (!isBotThreadMessageId(messageId)) throw new BotError("INVALID_INPUT", "消息标识无效")
+    return desktopHost(event, hostId).imMessageReply(botIdentifier(botId), botIdentifier(id), messageId)
+  })
+  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference, quote) => {
     const host = desktopHost(event, hostId)
     const args = [botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent, inputFileIds] as const
-    if (reference === undefined) return host.sendImConversation(...args)
-    const parsed = botWorkReferenceSchema.safeParse(reference)
-    if (!parsed.success || parsed.data.botId !== botId || parsed.data.group?.id !== id)
+    if (quote !== undefined && (!isBotImMessageReply(quote) || quote.bindingId !== id))
+      throw new BotError("INVALID_INPUT", "引用的消息不属于本群，请重新选择。")
+    const parsed = reference === undefined ? undefined : botWorkReferenceSchema.safeParse(reference)
+    if (parsed && (!parsed.success || parsed.data.botId !== botId || parsed.data.group?.id !== id))
       throw new BotError("INVALID_INPUT", "引用的任务不属于本群，请重新选择。")
-    return host.sendImConversation(...args, parsed.data)
+    if (quote) return host.sendImConversation(...args, parsed?.data, quote)
+    return parsed ? host.sendImConversation(...args, parsed.data) : host.sendImConversation(...args)
   })
   ipcMain.handle("bots:im:publication-mode", (event, hostId, botId, id, mode) => {
     if (mode !== "key_updates" && mode !== "sync_conversation" && mode !== "manual")
@@ -680,6 +686,11 @@ export function registerBotHandlers(
         query as string | undefined
       )
     }
+  )
+  ipcMain.handle("bots:work:activity-page", (event, hostId, botId, groupId, cursor) =>
+    desktopHost(event, hostId).workActivityPage(
+      botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId), historyCursor(cursor)
+    )
   )
   ipcMain.handle("bots:work:recent-for-group-import", (event, hostId, botId) =>
     desktopHost(event, hostId).recentWorksForGroupImport(botIdentifier(botId))

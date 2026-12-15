@@ -710,8 +710,12 @@ describe("Bot conversation foundation", () => {
     const id = f.bot.id
     const previous = await f.host.createWork({ botId: id, operationId: "existing-work", title: "检查文件", goal: "读原文件" })
     originalWorkId = previous.work.id
-    await eventually(() => f.store.getTask(previous.task.id).state === "completed" &&
-      f.store.recentTasks().every(t => t.state === "completed"))
+    // Completion can precede delivery of the work result to the main conversation.
+    await eventually(() => {
+      const tasks = f.store.recentTasks()
+      return tasks.some(t => t.origin.kind === "work_result" && t.origin.workId === originalWorkId) &&
+        tasks.every(t => t.state === "completed")
+    })
     const dm = await f.binding("dm")
     const other = await f.binding()
     const selection = { mode: "connect_current" as const }

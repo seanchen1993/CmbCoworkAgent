@@ -1,17 +1,21 @@
-import { botWorkReferenceSchema } from "../../../shared/bots/work-reference"
+import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
+import { isBotImMessageReply, type BotImMessageReply } from "../../../shared/bots/message-reply"
 import { z } from "zod"
 import {
   botDraftContentSchema,
+  BOT_GROUP_DRAFT_PREFIX as prefix,
   loadBotDraftRecord,
   saveBotDraftRecord,
+  switchReferencedDraft,
   pruneBotDraftRecords
 } from "./bot-draft-storage"
 
-const prefix = "cmb-bot-group-draft-v1:"
 const identifier = z.string().min(1).max(128)
+const imReply = z.custom<BotImMessageReply>(isBotImMessageReply).optional()
 const savedDraft = botDraftContentSchema.extend({
   version: z.literal(1),
   workReference: botWorkReferenceSchema.optional(),
+  imReply,
   targets: z.array(identifier).max(8).nullable(),
   replyTo: z
     .object({
@@ -41,6 +45,7 @@ const savedDraft = botDraftContentSchema.extend({
       targets: z.string().max(4096),
       inputFileIds: z.array(identifier).max(3).optional(),
       workReference: botWorkReferenceSchema.optional(),
+      imReply,
       referenceInParent: z.literal(true).optional(),
       imIntent: z.enum(["app", "sync", "group"]).optional(),
       inputImageIds: z.array(identifier).max(3).optional(),
@@ -51,6 +56,14 @@ const savedDraft = botDraftContentSchema.extend({
     .nullable()
 })
 export type SavedGroupDraft = Omit<z.input<typeof savedDraft>, "version">
+
+export function switchGroupReference(key: string, current: SavedGroupDraft, target: BotWorkReference) {
+  const revision = current.revision
+  const active = { ...current, version: 1 as const, request: null }
+  const empty = { version: 1 as const, text: "", attachments: [], mentions: [], replyTo: null, targets: null, request: null, revision }
+  return switchReferencedDraft<z.input<typeof savedDraft>>(prefix + key, savedDraft, active, empty,
+    Boolean(current.text || current.attachments.length || current.replyTo || current.imReply), target)
+}
 
 /** Same per-conversation local storage strategy as the original pending-message queue.
  * Save only the edited group; never serialize every draft on each keystroke.
@@ -65,7 +78,7 @@ export function saveGroupDraft(key: string, draft: SavedGroupDraft): string | nu
       !draft.attachments.length &&
       draft.targets === null &&
       !draft.request &&
-      !draft.workReference && !draft.replyTo
+      !draft.workReference && !draft.replyTo && !draft.imReply
   )
 }
 

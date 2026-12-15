@@ -617,15 +617,20 @@ export class LocalBotHost {
     this.requireRunning()
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
+  imMessageReply(botId: string, bindingId: string, messageId: string) {
+    this.requireRunning()
+    return this.store.imMessageReply(botId, bindingId, messageId)
+  }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
-    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[], workReference?: BotWorkReference) {
+    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[],
+    workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply) {
     this.requireRunning()
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference, quote)
     this.changed()
     this.wake()
   }
@@ -1625,6 +1630,10 @@ export class LocalBotHost {
     }
     return result.slice(0, GROUP_IMPORT_RECENT_WORK.limit)
   }
+  workActivityPage(botId: string, groupId?: string, cursor?: string) {
+    const { audience } = this.featureScope(botId, groupId)
+    return this.withWorkExecution(this.store.workActivityPage(botId, audience, cursor))
+  }
   listWorks(botId: string, cursor?: string, query?: string) {
     this.getBot(botId)
     return this.withWorkExecution(
@@ -1696,6 +1705,7 @@ export class LocalBotHost {
       items: [...works.values()].slice(0, 8).map((work) => ({
         workId: work.id,
         title: work.title,
+        ...(!task.spaceId && work.userControl ? { userHasControl: true } : {}),
         ...this.workStatusForModel(work)
       })),
       hasMore: works.size > 8 || page.hasMore
