@@ -1323,9 +1323,9 @@ it("classifies desktop replacement picks before publishing a workspace copy or i
     fixture.prepare.mockReturnValue(workspace)
     fixture.dataRoot.mockReturnValue(dir)
     const { parseFileBytes } = await import("../file-parser")
-    fixture.parse.mockImplementation(async (source, limit) =>
-      parseFileBytes(source.fileName, source.bytes, limit, false, false, undefined, source))
-    const pick = async (name: string, body: string) => {
+    fixture.parse.mockImplementation(async (source, limit, _key, images) =>
+      parseFileBytes(source.fileName, source.bytes, limit, images, false, undefined, source))
+    const pick = async (name: string, body: string | Buffer) => {
       const path = join(dir, name)
       await writeFile(path, body)
       fixture.open.mockResolvedValue({ canceled: false, filePaths: [path] })
@@ -1335,6 +1335,12 @@ it("classifies desktop replacement picks before publishing a workspace copy or i
     expect(pdf).toMatchObject({ fileInfoOnly: true, content: "", filePath: "" })
     expect(fixture.retainImageSelection.mock.calls.at(-1)?.[3][0].path).toContain("bot-image-inputs")
     expect(fixture.publishEditable).not.toHaveBeenCalled()
+    const { visualPdf } = await import("../../../tests/support/document-attachment-fixtures.mjs")
+    const [readable] = await pick("archive.pdf", visualPdf())
+    expect(readable).toMatchObject({ filePath: "", embeddedImageCount: 1, embeddedImageSources: [0] })
+    expect(readable.content).toContain("D3_PAGE_1")
+    expect(readable.content).not.toContain(dir)
+    expect(fixture.retainImageSelection.mock.calls.at(-1)?.[3][0].path).toContain("bot-image-inputs")
     for (const name of ["bad.html", "bad.xls"]) {
       await expect(pick(name, "%PDF-1.7 SECRET")).rejects.toThrow("扩展名")
     }

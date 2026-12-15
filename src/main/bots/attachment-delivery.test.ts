@@ -10,7 +10,7 @@ import * as registry from "../models/registry"
 import * as storage from "../storage"
 import * as imageImport from "./image-import"
 import { BotStore } from "./store"
-import { projectTextBotAttachments } from "./attachment-delivery"
+import { botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { parseBotAttachmentPreflight, parseSendBotMessage } from "../../shared/bots/validation"
@@ -835,26 +835,59 @@ describe("information-only cards", () => {
     } finally { db.close() }
   })
 
-  it("forwards metadata but never grants a skill the opaque original", () => {
+  const paged = { ...report, filename: "sample.pdf", mimeType: "application/pdf",
+    content: "Published page 【图 1】", embeddedImageCount: 1, embeddedImageSources: [0], previewImageBytes: [120] }
+  it.each([true, false])("only authorizes internal figures for paged files (visual=%s)", async visual => {
     const { db, store, a } = fixture()
     try {
-      const privateFile = store.retainInputFile(a.id, opaque, "/private/opaque.pdf")
+      const { compileBotParts } = await import("./input-images")
+      const path = join(tmpdir(), ".bot-deliveries", "a".repeat(64), "sample.pdf")
+      const document = visual ? paged : { ...paged, embeddedImageCount: undefined, embeddedImageSources: undefined, previewImageBytes: undefined }
+      const id = store.retainInputFile(a.id, document, path).botInputId!
+      const userText = "compare"
+      const recipients = store.preflightAttachments({ botId: a.id, inputIds: [id], userText })
+      const parts = [{ type: "attachment" as const, attachmentId: id }, { type: "text" as const, text: userText }]
+      const task = store.enqueue({ botId: a.id, requestId: "paged", inputFileIds: [id],
+        message: userText, attachmentSubmission: { userText, recipients, parts } })
+      const compiled = compileBotParts(task, parts, store.inputFiles(a.id, [id]))
+      expect(compiled.message).toContain("Published page")
+      expect(compiled.message).not.toContain(path)
+      expect(compiled.toolReferences.resolve("document-1")).not.toBe(id)
+      store.transition(task.id, "running")
+      store.recordPreparedInput(task.id, compiled.message)
+      expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: visual ? [id] : [] })
+      for (const reference of [id, path]) expect(store.acceptedDesktopInputFile(task.id, reference)).toBeUndefined()
+      expect(() => store.workInputFiles(task.id, [id])).toThrow()
+    } finally { db.close() }
+  })
+
+  it.each([[opaque, false], [paged, false], [paged, true]] as const)(
+    "uses only excerpts for a text skill for %j (ordered=%s)", (source, ordered) => {
+    const { db, store, b: a } = fixture()
+    try {
+      const privateFile = store.retainInputFile(a.id, source,
+        join(tmpdir(), ".bot-deliveries", "e".repeat(64), "opaque.pdf"))
       const ids = [privateFile.botInputId!], userText = "Review"
       const recipients = store.preflightAttachments({ botId: a.id, userText, inputIds: ids })
+      const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: ids[0] }]
       const parent = store.enqueue({ botId: a.id, requestId: "private", inputFileIds: ids,
-        explicitSkill: { name: "review", path: "/skills/review" }, attachmentSubmission: { userText, recipients },
-        message: userText + buildAttachmentMessageParts([privateFile]).attachmentModelBlocks })
+        explicitSkill: { name: "review", path: "/skills/review" },
+        attachmentSubmission: { userText, recipients, ...(ordered ? { parts } : {}) },
+        message: ordered ? userText : userText + buildAttachmentMessageParts([privateFile]).attachmentModelBlocks })
       store.transition(parent.id, "running")
       store.beginInputPreparation(parent.id)
-      const body = projectTextBotAttachments(parent, store.inputFiles(a.id, ids), true)
-      expect(body).toContain("156 字节")
+      const inputs = store.inputFiles(a.id, ids)
+      const body = ordered ? userText + botSkillAttachmentLabel(inputs[0]) : projectTextBotAttachments(parent, inputs, true)
+      expect(body).toContain("sample.pdf")
       store.recordPreparedInput(parent.id, body)
       expect(store.getTask(parent.id).origin).toMatchObject({ allowedInputFileIds: [] })
       expect(() => store.workInputFiles(parent.id, ids)).toThrow()
       const { task } = store.createWork({ botId: a.id, operationId: "delegate", title: "Notes",
         goal: "Inspect notes", inputFileIds: [] }, { taskId: parent.id, callId: "delegate", key: "skill:private" })
-      expect(task.message).toContain("156 字节")
-      expect(task.message).not.toContain("/private/")
+      expect(task.message).toContain(source.fileInfoOnly ? "156 字节" : "Published page")
+      if (!source.fileInfoOnly) expect(task.message).toContain("图片未发送")
+      expect(task.origin).not.toHaveProperty("inputFileIds")
+      expect(task.message).not.toContain(".bot-deliveries")
     } finally { db.close() }
   })
 
@@ -862,7 +895,7 @@ describe("information-only cards", () => {
     const f = fixture()
     try {
       const legacy = { ...opaque, fileInfoOnly: undefined }
-      const files = [opaque, legacy].map((file, i) => f.store.retainGroupImage(f.group.id, file, "/private/" + i))
+      const files = [opaque, legacy, paged].map((file, i) => f.store.retainGroupImage(f.group.id, file, "/private/" + i))
       const inputIds = files.map(file => file.botInputId!)
       const userText = "compare"
       const recipients = f.store.preflightAttachments({ ...f.input, inputIds, userText })
@@ -875,6 +908,7 @@ describe("information-only cards", () => {
         const current = f.store.getTask(task.id)
         expect(() => f.store.groupOriginalForTask(current, inputIds[0])).toThrow()
         expect(f.store.groupOriginalForTask(current, inputIds[1]).id).toBe(inputIds[1])
+        expect(() => f.store.groupOriginalForTask(current, inputIds[2])).toThrow()
       }
       expect(f.store.groupImagesForTask(f.tasks(f.c.id)[0])).toEqual([])
     } finally { f.db.close() }

@@ -304,6 +304,8 @@ it("requires a first-send notice for private and group metadata receipts, regard
   const ordinary = retained("same.ts")
   const info = { ...ordinary, fileInfoOnly: true as const, content: "", filePath: "" }
   expect(newChatInfoNotice([ordinary])).toBeUndefined()
+  expect(newChatInfoNotice([{ ...ordinary, filename: "deck.PPTX", embeddedImageCount: 1 }])).toContain("裁剪")
+  expect(newChatInfoNotice([{ ...ordinary, filename: "deck.pptx" }])).toBeUndefined()
   expect(newChatInfoNotice([ordinary, info])).toContain("仅发送文件名和大小")
   expect(newChatInfoNotice([info, info])?.split("\n").slice(1)).toEqual(["same.ts", "same.ts"])
 })

@@ -126,3 +126,13 @@ describe("renderer attachment delivery decisions", () => {
     await expect(inspectAttachmentDelivery(async () => recipient)).resolves.toEqual({ recipients: recipient, allowTextOnly: false })
   })
 })
+
+it("warns about uncropped PowerPoint images only for visual recipients, including @file", () => {
+  const file = { position: 1, filename: "Slides.PPTX", kind: "document" as const, imageCount: 1 }
+  const describe = (mode: "images" | "text") => describeRecipientDelivery({
+    botId: "b", scope: { ...text, mode, capability: mode === "images" ? "vision" : "text" },
+    fileSummaries: [{ ...file, mode }]
+  })[0]
+  expect(describe("images")).toContain("裁剪")
+  expect(describe("text")).not.toContain("裁剪")
+})

@@ -2,13 +2,18 @@ import { createHash } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import type { BotTask } from "../../shared/bots/contracts"
-import type { FileAttachment } from "../../shared/file-attachment"
+import { isParsedPagedDocument, type FileAttachment } from "../../shared/file-attachment"
 import { hasBotInputImages, type BotInputFile } from "../../shared/bots/input-files"
 import { compileTextAttachmentParts } from "../../shared/attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { hashBotFile, MAX_BOT_IMPORT_FILE_BYTES, snapshotBotDeliveryFile } from "./file-copy"
 
 export const workInputPinKey = (workId: string): string => `work-${workId}`
+
+/** A private snapshot can back admitted figures without allowing original-file tools. */
+export function restrictBotOriginal(file: BotInputFile) {
+  return file.attachment?.fileInfoOnly || isParsedPagedDocument(file.attachment)
+}
 
 export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
@@ -21,7 +26,7 @@ export function projectWorkInputAttachment(file: BotInputFile, snapshotPath = fi
   const original = file.attachment
   if (!original || !file.blockHash || inputAttachmentHash(original) !== file.blockHash)
     throw new Error("原草稿附件已不可用，请重新选择")
-  if (original.fileInfoOnly) return { ...original, filePath: "" }
+  if (restrictBotOriginal(file)) return { ...original, filePath: "" }
   if (!original.filePath && /^image\/(png|jpeg|webp)$/.test(original.mimeType)) return { ...original }
   const quotedPath = JSON.stringify(original.filePath)
   const sourceReference = [

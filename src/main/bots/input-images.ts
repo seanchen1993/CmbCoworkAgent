@@ -1,7 +1,7 @@
-import { legacyDocumentOptions } from "../file-attachment-parser/protocol"
+import { botFigureRead } from "../file-attachment-parser/protocol"
 import { createHash } from "node:crypto"
 import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
-import { taskInputAttachment } from "./input-files"
+import { restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
 import { canReadGroupOriginal, withoutOriginalReference } from "./attachment-delivery"
 import { hasAuthoredAttachmentText } from "../../shared/attachment-delivery"
@@ -79,7 +79,7 @@ export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files:
     const withheld = textOnly && hasBotInputImages(file)
     if (withheld && (isBotImageInput(file) || !hasAuthoredAttachmentText(inputs[index]))) continue
     const selector = isBotImageInput(file) ? "photo-" + ++photos : "document-" + ++documents
-    if (!file.attachment?.fileInfoOnly && !withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
+    if (!restrictBotOriginal(file) && !withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
       selectors.set(selector, file.id)
   }
   // Match the private runtime's literal projection before binding the post-Hook
@@ -149,9 +149,9 @@ export async function prepareBotInputImages(
             ])
             const key = "bot-visual:" + botStageKey(task, file)
             const client = getFileAttachmentParserClient()
+            const read = botFigureRead(file.attachment, botInputImageCount(file))
             const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input,
-              ...legacyDocumentOptions(file.attachment) },
-              undefined, key, true, signal)
+              ...read.options }, undefined, key, read.page ?? true, signal)
             if (parsed.documentImages?.length !== botInputImageCount(file))
               throw new Error("文档内嵌图片与上传版本不一致，请重新上传")
             return parsed.documentImages.map(image => ({

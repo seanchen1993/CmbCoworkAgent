@@ -59,3 +59,60 @@ export function visualXlsx(png) {
   add(zip, "xl/media/p.png", png)
   return zip.toBuffer()
 }
+
+/** Real, self-contained page streams with a text layer and red vector figure. */
+export function visualPdf(count = 1, scan = false) {
+  const ids = Array.from({ length: count }, (_, i) => 4 + 2 * i)
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Count " + count + " /Kids [" + ids.map(id => id + " 0 R").join(" ") + "] >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  ]
+  for (const [index, id] of ids.entries()) {
+    const stream = (scan ? "" : "BT /F1 12 Tf 20 160 Td (D3_PAGE_" + (index + 1) + ") Tj ET\n") +
+      (scan ? "q 100 0 0 100 20 20 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID FF0000> EI Q\n"
+        : "1 0 0 rg 20 20 100 100 re f\n")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] " +
+      "/Resources << /Font << /F1 3 0 R >> >> /Contents " + (id + 1) + " 0 R >>",
+    "<< /Length " + stream.length + " >>\nstream\n" + stream + "endstream")
+  }
+  let pdf = "%PDF-1.7\n%D3_HIDDEN\n"
+  const xref = ["0000000000 65535 f "]
+  for (const object of objects) {
+    const offset = pdf.length
+    pdf += xref.length + " 0 obj\n" + object + "\nendobj\n"
+    xref.push(String(offset).padStart(10, "0") + " 00000 n ")
+  }
+  return Buffer.from(pdf + "xref\n0 " + xref.length + "\n" + xref.join("\n") +
+    "\ntrailer\n<< /Size " + xref.length + " /Root 1 0 R >>\nstartxref\n" + pdf.length + "\n%%EOF\n")
+}
+
+export function visualPptx(png, count = 1) {
+  const zip = new AdmZip()
+  const ids = Array.from({ length: count }, (_, i) => i + 1)
+  const ns = ' xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"' +
+    ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="' + office + '"'
+  const ppt = "application/vnd.openxmlformats-officedocument.presentationml."
+  add(zip, "[Content_Types].xml",
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="png" ContentType="image/png"/><Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/ppt/presentation.xml" ContentType="' + ppt + 'presentation.main+xml"/>' +
+    ids.map(i => '<Override PartName="/ppt/slides/slide' + i + '.xml" ContentType="' + ppt + 'slide+xml"/>').join("") + '</Types>')
+  add(zip, "_rels/.rels", relationships(relationship("doc", "officeDocument", "ppt/presentation.xml")))
+  add(zip, "ppt/presentation.xml", '<p:presentation' + ns + '><p:sldIdLst>' +
+    ids.map(i => '<p:sldId id="' + (255 + i) + '" r:id="s' + i + '"/>').join("") + '</p:sldIdLst></p:presentation>')
+  add(zip, "ppt/_rels/presentation.xml.rels", relationships(
+    ...ids.map(i => relationship("s" + i, "slide", "slides/slide" + i + ".xml"))))
+  add(zip, "ppt/media/image1.png", png)
+  add(zip, "ppt/notesSlides/notesSlide1.xml", '<p:notes' + ns + '><a:t>D3_HIDDEN</a:t></p:notes>')
+  for (const i of ids) {
+    add(zip, "ppt/slides/slide" + i + ".xml", '<p:sld' + ns + '><p:cSld><p:spTree>' +
+      '<p:sp><p:txBody><a:p><a:r><a:t>D3_SLIDE_' + i + '</a:t></a:r></a:p></p:txBody></p:sp>' +
+      '<p:pic><p:blipFill><a:blip r:embed="img"/></p:blipFill></p:pic>' +
+      '</p:spTree></p:cSld></p:sld>')
+    add(zip, "ppt/slides/_rels/slide" + i + ".xml.rels",
+      relationships(relationship("img", "image", "../media/image1.png")))
+  }
+  return zip.toBuffer()
+}

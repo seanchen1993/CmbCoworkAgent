@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
-import { visualDocx } from "./document-attachment-fixtures.mjs"
+import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
 
 function callsFor(requests, question, model) {
   return requests.filter(call => (!model || call.model === model) &&
@@ -478,10 +478,35 @@ async function verifyJobLifetime({ page, app, workspacePath }) {
   console.log("Host rejected the used grant, replaced original, full budget, old workspace and pre-reload ticket")
 }
 
+async function dropFormats(page, target, chat, png, name, marker) {
+  await dispatchFiles(page, target, [
+    ["payload.pdf", "BINARY_SENTINEL"], [name, marker],
+    ["report.pdf", Array.from(visualPdf())], ["slides.pptx", Array.from(visualPptx(png))]
+  ])
+  await chat.getByRole("button", { name: "移除附件 " + name }).waitFor()
+  for (const text of ["payload.pdf — 仅文件信息", "report.pdf — 发送文档内容和 1 张图", "slides.pptx — 发送文档内容和 1 张图"])
+    await chat.getByRole("status").filter({ hasText: text }).first().waitFor()
+}
+
+// The red PDF page must precede the blue slide. Count alone misses swapped or duplicated pictures.
+export async function checkPagedFigures(parts) {
+  const images = parts.filter(part => part.type === "image_url").slice(-2)
+  const decode = part => sharp(Buffer.from(part.image_url.url.split(",")[1], "base64"))
+    .removeAlpha().raw().toBuffer({ resolveWithObject: true })
+  const pdf = await decode(images[0])
+  const slide = await decode(images[1])
+  const { width, height, channels } = pdf.info
+  const pixel = (Math.floor(height * 0.65) * width + Math.floor(width * 0.25)) * channels
+  assert.ok(pdf.data[pixel] > 230 && pdf.data[pixel + 2] < 25, "red PDF rectangle")
+  assert.deepEqual([slide.info.width, slide.info.height], [12, 6])
+  assert.ok(slide.data[2] > 230 && slide.data[0] < 25, "blue PPTX image")
+}
+
 function checkFormats(body, marker) {
   const text = JSON.stringify(body)
   assert.ok(text.includes(marker) && text.includes("payload.pdf") && text.includes("仅文件信息"), marker)
-  assert.doesNotMatch(text, /BINARY_SENTINEL/)
+  assert.ok(text.includes("D3_PAGE_1") && text.includes("D3_SLIDE_1"), marker)
+  assert.doesNotMatch(text, /BINARY_SENTINEL|D3_HIDDEN|bot-image-inputs/)
 }
 
 export async function verifyProjectJobs({ page, workspacePath, requests, png, large = false, formats = false }) {
@@ -517,11 +542,7 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     await editor.fill(question + " ")
     await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
     await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
-    if (formats) {
-      await dispatchFiles(page, editor, [["payload.pdf", "BINARY_SENTINEL"], ["settings.toml", "D2_PROJECT_CONFIG"]])
-      await chat.getByRole("button", { name: "移除附件 settings.toml" }).waitFor()
-      await chat.getByRole("status").filter({ hasText: "payload.pdf — 仅文件信息" }).first().waitFor()
-    }
+    if (formats) await dropFormats(page, editor, chat, png, "settings.toml", "D2_PROJECT_CONFIG")
     if (large) {
       await dispatchFiles(page, editor, [["project.txt", { largeExcerpt: "D1_PROJECT" }]])
       await chat.getByRole("status").filter({ hasText: "project.txt — 发送文字和可读附件内容" }).first().waitFor()
@@ -530,11 +551,14 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     await page.keyboard.insertText(after)
     await editor.press("Enter")
     const content = await waitForCall(requests, question, "image-history")
-    assert.ok(Array.isArray(content) && content.filter(part => part.type === "image_url").length === 1)
+    assert.equal(content.filter(part => part.type === "image_url").length, formats ? 3 : 1)
     const image = content.findIndex(part => part.type === "image_url")
     const beforeImage = JSON.stringify(content.slice(0, image))
     assert.ok(beforeImage.includes(question) && beforeImage.includes("Row 1"))
-    if (formats) checkFormats(content, "D2_PROJECT_CONFIG")
+    if (formats) {
+      checkFormats(content, "D2_PROJECT_CONFIG")
+      await checkPagedFigures(content)
+    }
     if (large) assert.ok(JSON.stringify(content).includes("D1_LONG_BODY"))
     assert.ok(JSON.stringify(content.slice(image + 1)).includes(after))
   }
@@ -586,15 +610,16 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await privateEditor.click()
   await dispatchFiles(page, privateEditor, [["b-private.txt", large ? { largeExcerpt: "PRIVATE_SOURCE_318" } : "PRIVATE_SOURCE_318", "text/plain"]], privateQuestion, true)
   await privateChat.getByRole("button", { name: "移除附件 b-private.txt" }).waitFor()
-  if (formats) {
-    await dispatchFiles(page, privateEditor, [["payload.pdf", "BINARY_SENTINEL"], ["build.rs", "D2_PRIVATE_SOURCE"]])
-    await privateChat.getByRole("button", { name: "移除附件 build.rs" }).waitFor()
-    await privateChat.getByRole("button", { name: "移除附件 payload.pdf" }).waitFor()
-  }
+  if (formats) await dropFormats(page, privateEditor, privateChat, png, "build.rs", "D2_PRIVATE_SOURCE")
   await privateEditor.press("End")
   await page.keyboard.insertText(" private trailing question")
   await privateEditor.press("Enter")
-  const privateBody = JSON.stringify(await waitForCall(requests, privateQuestion, "image-history"))
+  const privateTurn = await waitForCall(requests, privateQuestion, "image-history")
+  if (formats) {
+    assert.equal(privateTurn.filter(part => part.type === "image_url").length, 2)
+    await checkPagedFigures(privateTurn)
+  }
+  const privateBody = JSON.stringify(privateTurn)
   assert.match(privateBody, /B private pasted content[\s\S]*PRIVATE_SOURCE_318[\s\S]*private trailing question/)
   assert.doesNotMatch(privateBody, /<attachment filename=/)
   if (formats) checkFormats(privateBody, "D2_PRIVATE_SOURCE")
@@ -637,11 +662,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await group.getByRole("textbox").press("End")
   await dispatchFiles(page, group, [["b-group.docx", Array.from(visualDocx([png]))]])
   await group.getByRole("status").filter({ hasText: "仅发送正文和表格，省略 1 张图" }).first().waitFor()
-  if (formats) {
-    await dispatchFiles(page, group, [["payload.pdf", "BINARY_SENTINEL"], ["main.go", "D2_GROUP_SOURCE"]])
-    await group.getByRole("button", { name: "移除附件 main.go" }).waitFor()
-    await group.getByRole("status").filter({ hasText: "payload.pdf — 仅文件信息" }).first().waitFor()
-  }
+  if (formats) await dropFormats(page, group, group, png, "main.go", "D2_GROUP_SOURCE")
   if (large) {
     await dispatchFiles(page, group, [["group.txt", { largeExcerpt: "D1_GROUP" }]])
     await group.getByRole("status").filter({ hasText: "group.txt — 发送文字和可读附件内容" }).first().waitFor()
@@ -650,7 +671,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await page.keyboard.insertText(" group trailing question")
   await group.getByRole("textbox").press("Enter")
   const visual = await waitForCall(requests, groupQuestion, "image-history")
-  assert.ok(Array.isArray(visual) && visual.filter(part => part.type === "image_url").length === 1)
+  assert.equal(visual.filter(part => part.type === "image_url").length, formats ? 3 : 1)
   assert.match(JSON.stringify(visual.filter(part => part.type === "text")), /Row 1/)
   const v = visual.findIndex(part => part.type === "image_url")
   assert.match(JSON.stringify(visual.slice(0, v)), /B mixed file job report/)
@@ -659,7 +680,10 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   const text = await waitForCall(requests, groupQuestion, "b-job-text")
   assert.match(JSON.stringify(text), /Row 1/)
   assert.doesNotMatch(JSON.stringify(text), /image_url|data:image/)
-  if (formats) for (const body of [visual, text]) checkFormats(body, "D2_GROUP_SOURCE")
+  if (formats) {
+    for (const body of [visual, text]) checkFormats(body, "D2_GROUP_SOURCE")
+    await checkPagedFigures(visual)
+  }
   if (large) {
     assert.ok(JSON.stringify(visual).includes("D1_LONG_BODY"))
     assert.ok(JSON.stringify(text).includes("D1_LONG_BODY"))

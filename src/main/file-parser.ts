@@ -4,12 +4,14 @@ import { inflateRawSync } from "node:zlib"
 import * as chardet from "jschardet"
 import * as iconv from "iconv-lite"
 import AdmZip from "adm-zip"
+import { PagedDocument, UnreadableDocument } from "./paged-document"
 import type { LegacyDocumentOptions } from "./file-attachment-parser/protocol"
 import { DocumentImages, spreadsheetImageLabels, type DocumentImage, type DocumentPreviewPage } from "./document-attachment-images"
 import {
   attachmentExtensions,
   attachmentFormatLabel,
   attachmentMimeTypes,
+  presentationMime,
   isSupportedAttachmentExtension,
   attachmentFileLimitError,
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
@@ -115,13 +117,15 @@ async function parseAttachmentBuffer(
     const { assertTextOrWorkbook } = await import("./chat-document")
     assertTextOrWorkbook(buffer, ext, checkCancelled)
   }
-  if (legacy?.chatFile && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
+  const paged = legacy?.chatFile && (ext === ".pdf" || ext === ".pptx")
+  const metadata = (): ParsedDocument => ({
+    filename, filePath: "", mimeType: "application/octet-stream", size: buffer.byteLength,
+    fileInfoOnly: true, textSource: { firstAuthorOffset: null }, content: "", truncated: false
+  })
+  if (legacy?.chatFile && !paged && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
     const { readChatDocument } = await import("./chat-document")
     const text = readChatDocument(buffer, ext, known, limit, checkCancelled)
-    if (text === null) return {
-      filename, filePath: "", mimeType: "application/octet-stream", size: buffer.byteLength,
-      fileInfoOnly: true, textSource: { firstAuthorOffset: null }, content: "", truncated: false
-    }
+    if (text === null) return metadata()
     if (text !== undefined) {
       const excerpt = truncateContent(text, [".csv", ".jsonl", ".log", ".tsv"].includes(ext), limit)
       const first = excerpt.content.search(/\S/u)
@@ -129,7 +133,7 @@ async function parseAttachmentBuffer(
         ...excerpt, textSource: { firstAuthorOffset: first < 0 ? null : first } }
     }
   }
-  if (!known) {
+  if (!known && !paged) {
     throw new Error(`不支持的文件类型: ${ext}，仅支持 ${attachmentFormatLabel}`)
   }
   const officeZip = ext === ".docx" || ext === ".xlsx" ||
@@ -149,9 +153,34 @@ async function parseAttachmentBuffer(
 
   let content: string
   const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
-  const mimeType = attachmentMimeTypes[ext]
+  const mimeType = ext === ".pdf" ? "application/pdf" : ext === ".pptx"
+    ? presentationMime
+    : attachmentMimeTypes[ext]
+  const pages = paged ? new PagedDocument(images, checkCancelled ?? (() => {}), !!page) : undefined
   const isLineBased = [".csv", ".xls", ".xlsx", ".jsonl", ".log", ".tsv"].includes(ext)
   switch (ext) {
+    case ".pdf":
+    case ".pptx": {
+      if (!pages) throw new Error("仅聊天附件可读取分页文档")
+      try {
+        if (ext === ".pdf") {
+          const { parsePdf } = await import("./pdf-attachment")
+          await parsePdf(buffer, pages)
+        } else {
+          const { parsePptx } = await import("./pptx-attachment")
+          if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50) throw new UnreadableDocument()
+          await parsePptx(assertBoundedOfficeArchive(buffer, true), pages)
+        }
+      } catch (error) {
+        checkCancelled?.()
+        if (page || !(error instanceof UnreadableDocument)) throw error
+        return metadata()
+      }
+      if (!page && !images.count && pages.firstAuthorOffset === null) return metadata()
+      content = pages.content
+      textSource.firstAuthorOffset = pages.firstAuthorOffset
+      break
+    }
     case ".html":
     case ".htm": {
       const { extractHtmlText, htmlEncodingDeclaration } = await import("./html-attachment")
@@ -192,6 +221,9 @@ async function parseAttachmentBuffer(
 
   checkCancelled?.()
   if (page) {
+    if (paged && (!sources || sources.length !== page.count || images.images.length !== page.indices.length ||
+        images.images.some(image => sources[image.index] !== image.sourceIndex)))
+      throw new Error("文档图片清单与原件不一致")
     // Older receipts record only the accepted count. If any candidates were omitted, recover
     // their exact source positions once. Never cache source bytes or carry grants across reads.
     if (!sources && legacyKey && images.candidates !== page.count) {
@@ -226,7 +258,7 @@ async function parseAttachmentBuffer(
   const hasUnmappedImages = truncated &&
     retainedAnchors.length < images.count
   const visualNotice = [
-    images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
+    ...(pages?.notices ?? []), images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
   ].filter(Boolean).join(" ")
 
   const retainedAuthor = textSource.firstAuthorOffset !== null && textSource.firstAuthorOffset >= 0 &&
@@ -241,7 +273,7 @@ async function parseAttachmentBuffer(
     textSource: { firstAuthorOffset: retainedAuthor },
     mimeType,
     size: buffer.byteLength,
-    truncated,
+    truncated: truncated || !!pages?.truncated,
     ...(images.count ? {
       embeddedImageCount: images.count,
       figureAnchors: retainedAnchors,
@@ -251,14 +283,17 @@ async function parseAttachmentBuffer(
   }
 }
 
-export function assertBoundedOfficeArchive(buffer: Buffer): AdmZip {
+export function assertBoundedOfficeArchive(buffer: Buffer, allowUnreadable = false): AdmZip {
   let archive: AdmZip
   let entries: ReturnType<AdmZip["getEntries"]>
   try {
     archive = new AdmZip(buffer)
     // Avoid allocating thousands of entry objects for oversized central directories.
-    entries = archive.getEntryCount() <= MAX_ATTACHMENT_ARCHIVE_ENTRIES ? archive.getEntries() : []
+    const count = archive.getEntryCount()
+    if (allowUnreadable && !count) throw new UnreadableDocument()
+    entries = count <= MAX_ATTACHMENT_ARCHIVE_ENTRIES ? archive.getEntries() : []
   } catch {
+    if (allowUnreadable) throw new UnreadableDocument()
     throw new Error("Office 附件不是有效的 ZIP 文档")
   }
   if (entries.length === 0 || entries.length > MAX_ATTACHMENT_ARCHIVE_ENTRIES) {

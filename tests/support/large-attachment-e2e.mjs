@@ -4,7 +4,8 @@ import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
-import { visualDocx } from "./document-attachment-fixtures.mjs"
+import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
+import { checkPagedFigures } from "./file-jobs-e2e.mjs"
 
 const mib = 1024 * 1024
 
@@ -49,19 +50,27 @@ export async function verifyChatFormats(context) {
   }
   await writeFile(join(workspacePath, "Dockerfile"), "FROM D2_BUILD_IMAGE")
   await writeFile(join(workspacePath, "demo.ts"), "let D2_SOURCE = true")
-  const inspection = await page.evaluate(async scope => {
+  await writeFile(join(workspacePath, "report.pdf"), visualPdf())
+  await writeFile(join(workspacePath, "slides.pptx"), visualPptx(context.png))
+  const inspect = filePath => page.evaluate(async ({ scope, filePath }) => {
     const api = window.api.file
-    const request = { threadId: scope.threadId, workspacePath: scope.workspacePath, filePath: "reader.pdf" }
+    const request = { threadId: scope.threadId, workspacePath: scope.workspacePath, filePath }
     const preview = await api.inspectMentionAttachment(request, "custom:image-history")
     const [ticket] = await api.reserveJobs(scope, [{ attachmentId: crypto.randomUUID(), attempt: 1,
       source: { kind: "workspace", filePath: request.filePath } }], { bytes: 0, count: 0, images: 0, chars: 0 })
     try {
       await api.activateJob(ticket)
       const saved = await api.runJob(ticket, undefined, 100)
-      return [preview.fileInfoOnly, preview.chars, saved.fileInfoOnly, saved.content, saved.filePath]
+      if (preview.fileInfoOnly) return [preview.chars, saved.fileInfoOnly, saved.content, saved.filePath, !!saved.sourceSeal]
+      return [preview.imageCount, preview.firstAuthorOffset, saved.embeddedImages?.length, saved.content]
     } finally { await api.cancelJob(ticket) }
-  }, scope)
-  assert.deepEqual(inspection, [true, 0, true, "", ""])
+  }, { scope, filePath })
+  assert.deepEqual(await inspect("reader.pdf"), [0, true, "", "", false])
+  for (const [file, term] of [["report.pdf", "D3_PAGE_1"], ["slides.pptx", "D3_SLIDE_1"]]) {
+    const [count, start, actual, content] = await inspect(file)
+    assert.deepEqual([count, actual], [1, 1])
+    assert.ok(start != null && content.startsWith(term, start))
+  }
   await add(["reader.pdf", "deck.pptx", "opaque.dat"])
   const warnings = chat.locator("[data-draft-attachment]").filter({ hasText: "仅文件信息" })
   await warnings.nth(2).waitFor()
@@ -72,10 +81,11 @@ export async function verifyChatFormats(context) {
   await chat.getByText(/附件仅含文件信息/).first().waitFor({ timeout: 5000 })
   assert.equal(await warnings.count(), 3)
   assert.equal(requests.length, 0)
-  await add(["Dockerfile", "demo.ts"])
+  await add(["Dockerfile", "demo.ts", "report.pdf", "slides.pptx"])
   const question = "D2_CHECK_FORMATS"
   await editor.fill(question)
   await chat.getByRole("status").filter({ hasText: "deck.pptx — 仅文件信息" }).first().waitFor()
+  await chat.getByRole("status").filter({ hasText: "slides.pptx — 发送文档内容和 1 张图" }).first().waitFor()
   await page.getByText(/附件仅含文件信息/).first().waitFor({ state: "hidden", timeout: 8000 })
   if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
     path: join(process.env.ATTACHMENT_SCREENSHOTS, "formats.png")
@@ -83,18 +93,21 @@ export async function verifyChatFormats(context) {
   await editor.press("Enter")
   await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor({ timeout: 15000 })
   const turns = requests.map(r => r.messages.filter(m => m.role === "user").at(-1)?.content)
-    .map(body => typeof body === "string" ? body : JSON.stringify(body)).filter(body => body?.includes(question))
+    .filter(body => JSON.stringify(body ?? "").includes(question))
   assert.equal(turns.length, 1)
-  for (const term of ["D2_BUILD_IMAGE", "D2_SOURCE", "deck.pptx", "reader.pdf", "opaque.dat", "18 字节"])
-    assert.ok(turns[0].includes(term), term)
-  assert.doesNotMatch(turns[0], /BINARY_SECRET|image_url|\.bot-deliveries/)
-  assert.ok(!turns[0].includes(workspacePath))
+  assert.equal(turns[0].filter(part => part.type === "image_url").length, 2)
+  await checkPagedFigures(turns[0])
+  const text = turns[0].filter(part => part.type === "text").map(part => part.text).join("")
+  for (const term of ["D2_BUILD_IMAGE", "D2_SOURCE", "deck.pptx", "reader.pdf", "opaque.dat", "18 字节", "D3_PAGE_1", "D3_SLIDE_1"])
+    assert.ok(text.includes(term), term)
+  assert.doesNotMatch(text, /BINARY_SECRET|D3_HIDDEN|\.bot-deliveries/)
+  assert.ok(!text.includes(workspacePath))
   const bubble = chat.locator('[data-message-bubble="user"]').filter({ hasText: question }).last()
-  await bubble.locator("[data-file-card]").nth(4).waitFor()
+  await bubble.locator("[data-file-card]").nth(6).waitFor()
   assert.equal(await bubble.locator("[data-file-card]").filter({ hasText: "仅文件信息" }).count(), 3)
-  assert.doesNotMatch(await bubble.innerText(), /D2_BUILD_IMAGE|BINARY_SECRET|D2_SOURCE/)
+  assert.doesNotMatch(await bubble.innerText(), /D2_BUILD_IMAGE|BINARY_SECRET|D2_SOURCE|D3_PAGE_1|D3_SLIDE_1/)
   await page.setViewportSize({ width: 1024, height: 600 })
-  console.log("D2 picker, empty question, mixed files and HTTP passed", turns[0].length)
+  console.log("D2 + D3 picker, workspace mentions, empty question, mixed files and HTTP passed", text.length)
 }
 
 export async function verifyLargeFileJobs(context) {

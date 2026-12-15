@@ -1,4 +1,4 @@
-import { legacyDocumentOptions } from "../file-attachment-parser/protocol"
+import { botFigureRead } from "../file-attachment-parser/protocol"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "../attachment-preview"
 import { AsyncSemaphore } from "../agent/async-lock"
@@ -127,7 +127,7 @@ export async function previewBotFigures(lookup: () => BotInputFile[], query: Pre
         const images = isBotImageInput(file) ? [{ index: 0, extension: extname(file.file.filename), bytes }]
           : (await (await import("../file-attachment-parser/client")).getFileAttachmentParserClient("preview")
             .parse({ kind: "bytes", fileName: file.file.filename, bytes,
-              ...legacyDocumentOptions(file.attachment) }, 1, "bot-preview:" + file.id,
+              ...botFigureRead(file.attachment, botInputImageCount(file)).options }, 1, "bot-preview:" + file.id,
               { indices: items.map(item => entries.get(item.id)!.index), count: botInputImageCount(file),
                 sources: file.attachment?.embeddedImageSources })).documentImages
         for (const item of items) {
@@ -221,11 +221,12 @@ export async function readBotAttachmentImages(
     const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
     budget.metadataOnly?.()
     const count = file.attachment!.embeddedImageCount!
+    const read = botFigureRead(file.attachment, count)
     const select = budget.metadataOnly && file.attachment?.embeddedImageSources
       ? { indices: Array.from({ length: count }, (_, i) => i), count, sources: file.attachment.embeddedImageSources } : true
     const client = getFileAttachmentParserClient(budget.metadataOnly ? budget.signal ? "upload" : "submission" : "preview")
     const parsed = await client.parse({ kind: "bytes", fileName: filename, bytes,
-      ...legacyDocumentOptions(file.attachment) }, 1, lane, select, budget.signal)
+      ...read.options }, 1, lane, read.page ?? select, budget.signal)
     if (parsed.documentImages?.length !== file.attachment?.embeddedImageCount)
       throw new Error("文档内嵌图片读取不完整")
     const group = filename + "（" + file.id + "）"

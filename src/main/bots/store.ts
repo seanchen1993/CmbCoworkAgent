@@ -2,6 +2,7 @@ import {
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_CHAT_IMAGE_REFERENCES,
+  isParsedPagedDocument,
   attachmentFallbackText,
   attachmentFileLimitError,
   attachmentSourceBudgetError
@@ -30,7 +31,8 @@ import {
   retainedInputFileIds,
   literalWorkAttachments,
   projectSkillWorkInput,
-  projectWorkInputAttachment
+  projectWorkInputAttachment,
+  restrictBotOriginal
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
 import { BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
@@ -4307,8 +4309,10 @@ export class BotStore {
       return origin.attachmentDelivery!.mode === "images" || !hasBotInputImages(file)
     }).map(file => file.id) : botV2InputIds(task, files, body ?? "", compiledBody) ?? retainedInputFileIds(files, body ?? "", task)
     // Submission identity survives for display and retry. It does not grant access to opaque bytes.
-    const infoIds = new Set(files.filter(file => file.attachment?.fileInfoOnly).map(file => file.id))
-    const allowedInputFileIds = admitted.filter(id => !infoIds.has(id))
+    // Images still need internal approval after hooks. Tools check restrictBotOriginal independently.
+    const excluded = new Set(files.filter(file => restrictBotOriginal(file) &&
+      (routing || !hasBotInputImages(file))).map(file => file.id))
+    const allowedInputFileIds = admitted.filter(id => !excluded.has(id))
     this.transaction(() => {
       this.db.run("UPDATE bot_tasks SET origin_json=?,work_review_prepared=? WHERE id=?",
         [JSON.stringify({ ...origin, allowedInputFileIds,
@@ -4450,7 +4454,10 @@ export class BotStore {
       source.origin.kind === "user" || source.origin.kind === "work" ? source.origin.allowedInputFileIds ?? [] : []))
     if (selected.some(id => !allowed.has(id)))
       throw new BotError("INVALID_INPUT", "附件未在当前请求中获准使用，请使用当前输入中的有效 input_id")
-    return this.inputFiles(task.botId, selected)
+    const inputs = this.inputFiles(task.botId, selected)
+    if (inputs.some(restrictBotOriginal))
+      throw new BotError("INVALID_INPUT", "此附件仅授权内容投递，不能转交原件")
+    return inputs
   }
 
   private inputSources(task: BotTask): BotTask[] {
@@ -4541,6 +4548,7 @@ export class BotStore {
     for (const source of sources) {
       if (source.mockSource || (source.origin.kind !== "user" && source.origin.kind !== "work")) continue
       for (const file of this.inputFiles(task.botId, source.origin.allowedInputFileIds ?? [])) {
+        if (restrictBotOriginal(file)) continue
         if (file.id === reference || file.file.filePath === reference) return file
         const path = file.attachment?.filePath
         if (!includeEditablePath || !path || (path !== reference &&
@@ -4594,6 +4602,7 @@ export class BotStore {
         LIMIT 1`, [task.workId, task.botId, task.threadId, task.createdAt, reference])[0]
     if (!match) return
     const [file] = this.inputFiles(task.botId, [String(match.id)])
+    if (restrictBotOriginal(file)) return
     if (file.workId && file.workId !== task.workId) return
     for (const source of sources) {
       const origin = source.origin
@@ -4624,13 +4633,17 @@ export class BotStore {
     const scope = router?.attachmentDelivery
     const originalFiles = scope ? this.inputFiles(parent.botId, router.inputFileIds ?? []) : files
     if (scope) {
-      const authorized = originalFiles.filter(file => !file.attachment?.fileInfoOnly && (scope.mode === "images" || !hasBotInputImages(file))).map(file => file.id)
+      const authorized = originalFiles.filter(file => !restrictBotOriginal(file) && (scope.mode === "images" || !hasBotInputImages(file))).map(file => file.id)
       if (!router.allowedInputFileIds || JSON.stringify(ids) !== JSON.stringify(authorized) ||
           JSON.stringify(router.allowedInputFileIds) !== JSON.stringify(authorized) || router.attachmentTargetTaskId)
         throw new BotError("CONFLICT", "技能分派的原附件范围已变化或已经转交")
     }
+    // A main-chat snapshot is private and outlives both tasks. A frozen visual handoff
+    // binds its admitted figures to the worker, never to the caller's tool-selected IDs.
     const transferred = new Map<string, FileAttachment>()
-    const attachments = files.map(file => {
+    const inputs = scope?.mode === "images" ? originalFiles.filter(file =>
+      ids.includes(file.id) || (isParsedPagedDocument(file.attachment) && hasBotInputImages(file))) : files
+    const attachments = inputs.map(file => {
       // A new target submission has its own canonical block. Its backing bytes
       // either already outlive the source thread or have been pinned before admission.
       const path = pinnedInputs?.get(file.id) ?? file.file.filePath

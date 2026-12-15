@@ -83,6 +83,8 @@ jobs:
           src/main/bots/image-import.test.ts
           src/main/bots/delivery-receipt-path.test.ts
           src/main/file-parser.test.ts
+          src/main/pdf-attachment.test.ts
+          src/main/pptx-attachment.test.ts
           src/main/file-job-manager.test.ts
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
@@ -122,6 +124,9 @@ jobs:
 
       - name: Exercise arbitrary chat file extensions against local HTTP
         run: node tests/chat-attachment-e2e.spec.mjs --formats
+
+      - name: Exercise bounded PDF and PPTX parsing in the built worker
+        run: node tests/paged-attachment-stress.spec.mjs
 
       - name: Exercise large attachments against local HTTP
         run: node tests/chat-attachment-e2e.spec.mjs --large-files

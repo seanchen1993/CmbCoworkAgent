@@ -34,7 +34,8 @@ export function AttachmentDeliveryNotice({ check, name, onPresented, models, sel
         const [summary, ...files] = describeRecipientDelivery(recipient, name ?? (() => model))
         const switched = !name && selectedModel && selectedModel !== recipient.scope.modelId
         const needsAttention = recipient.scope.omittedImages > 0 ||
-          recipient.fileSummaries?.some(file => file.excerptOnly || file.mode === "omitted")
+          recipient.fileSummaries?.some(file => file.excerptOnly || file.mode === "omitted" ||
+            (file.mode === "images" && /\.pptx$/i.test(file.filename)))
         if (needsAttention || !files.length)
           return <div key={recipient.botId} className="whitespace-pre-line">{[summary, ...files].join("\n")}</div>
         return <details key={recipient.botId} className="max-w-full text-xs">

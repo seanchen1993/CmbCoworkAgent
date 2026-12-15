@@ -18,6 +18,7 @@ import {
   MAX_ATTACHMENT_TOTAL_CHARS,
   attachmentSourceBudgetError,
   isSupportedAttachmentExtension,
+  isPagedChatDocument,
   isVisualDocumentPath,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
@@ -136,7 +137,8 @@ async function retainedAttachment(input: {
   signal?: AbortSignal
   lane?: string
 } & ({ readBytes: () => Promise<ArrayBuffer> } | { readText: (maxChars: number) => Promise<AttachmentText> })): Promise<FileAttachment> {
-  const reference = input.privateGroupInput ? "" : retainedAttachmentReference(input.target.id, input.managed)
+  const privateDocument = input.assertVisualInput && isPagedChatDocument(input.filename)
+  const reference = input.privateGroupInput || privateDocument ? "" : retainedAttachmentReference(input.target.id, input.managed)
   const prefix = reference ? reference + "\n\n" : ""
   const imageMime = botImageMime(input.filename, input.size)
   let attachment: FileAttachment = {
@@ -190,7 +192,7 @@ async function retainedAttachment(input: {
     attachment = {
       ...parsed,
       filename: input.filename,
-      filePath: input.target.id,
+      filePath: privateDocument ? "" : input.target.id,
       size: input.size,
       content: budget ? prefix + parsed.content : reference,
       ...(parsed.figureAnchors ? { figureAnchors: parsed.figureAnchors.filter(a => a.end <= budget)
@@ -246,7 +248,7 @@ async function stageSelectedAttachment(input: {
       assertVisualInput: input.assertVisualInput,
       readBytes: async () => {
         const raw = Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
-        if (!input.retain || isVisualDocumentPath(filename) || /\.xls$/i.test(filename)) return raw
+        if (!input.retain || (isVisualDocumentPath(filename) && !isPagedChatDocument(filename)) || /\.xls$/i.test(filename)) return raw
         privateBytes = raw
         return raw.slice(0)
       }
@@ -255,7 +257,7 @@ async function stageSelectedAttachment(input: {
     await opened.handle.close().catch(() => undefined)
   }
   input.assertCurrent()
-  if (attachment.fileInfoOnly) {
+  if (attachment.fileInfoOnly || (input.retain && isPagedChatDocument(filename))) {
     if (!privateBytes) throw new Error("无法核对文件信息，请重新选择")
     return { index: input.index, attachment, privateBytes }
   }
@@ -576,8 +578,9 @@ export function registerBotFileHandlers(
         const managed = usesManagedWorkAttachmentStorage(work)
         const path = work ? join(workAttachmentStorage(workspace, work, false) ?? workspace, ".bot-deliveries",
           "0".repeat(64), filename) : join(workspace, id)
-        const prefix = retainedAttachmentReference(path, managed)
-        const budget = Math.max(0, maxChars - prefix.length - 2)
+        const prefix = isPagedChatDocument(filename) ? "" : retainedAttachmentReference(path, managed)
+        const prefixLength = prefix ? prefix.length + 2 : 0
+        const budget = Math.max(0, maxChars - prefixLength)
         const parsed = await getFileAttachmentParserClient("preview").parse({
           kind: "bytes", fileName: filename, chatFile: true,
           bytes: Uint8Array.from(await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES)).buffer
@@ -588,8 +591,8 @@ export function registerBotFileHandlers(
           chars: 0, firstAuthorOffset: null, imageCount: 0, endpoint }
         const offset = parsed?.textSource?.firstAuthorOffset
         return { filename, mimeType: parsed?.mimeType ?? "application/octet-stream", size,
-          chars: Math.min(maxChars, budget ? prefix.length + 2 + (parsed?.content.length ?? 0) : prefix.length),
-          firstAuthorOffset: offset != null && offset < budget ? prefix.length + 2 + offset : null,
+          chars: Math.min(maxChars, budget ? prefixLength + parsed.content.length : prefix.length),
+          firstAuthorOffset: offset != null && offset < budget ? prefixLength + offset : null,
           imageCount: parsed?.embeddedImageCount ?? 0, endpoint }
       } finally { await opened.handle.close() }
     })
@@ -627,7 +630,7 @@ export function registerBotFileHandlers(
           assertVisualInput: () => imageWindow(event), visualOnly: maxChars === 0,
           readBytes: async () => Uint8Array.from(bytes).buffer
         })
-        if (attachment.fileInfoOnly) {
+        if (attachment.fileInfoOnly || isPagedChatDocument(attachment.filename)) {
           const images = new BotImageImportBatch()
           try {
             await images.addManaged(0, attachment, Uint8Array.from(bytes).buffer)
@@ -804,7 +807,7 @@ export function registerBotFileHandlers(
             }, maxLength, "bot-file-job:" + jobToken, false, signal)
           : undefined
         check()
-        const privateInput = directImage || !!group || !!document?.fileInfoOnly
+        const privateInput = directImage || !!group || isPagedChatDocument(filename) || !!document?.fileInfoOnly
         const locked = <T>(op: () => Promise<T>): Promise<T> => work
           ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
         const managed = usesManagedWorkAttachmentStorage(work)

@@ -1,5 +1,5 @@
 import { attachmentVisualCount, type AttachmentDeliveryScope, type AttachmentReceiptStatus } from "../../../shared/attachment-delivery"
-import type { FileAttachment } from "../../../shared/file-attachment"
+import { presentationImageNotice, type FileAttachment } from "../../../shared/file-attachment"
 import { withoutOriginalReference } from "../../../shared/attachment-message-parts"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 
@@ -51,6 +51,8 @@ export function attachmentModelName(ref: string, models?: readonly { id: string;
 
 export function describeRecipientDelivery(recipient: BotAttachmentRecipient, name?: (id: string) => string) {
   const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${describeDelivery(recipient.scope)}`]
+  if (recipient.fileSummaries?.some(file => file.mode === "images" && /\.pptx$/i.test(file.filename)))
+    lines[0] += " · " + presentationImageNotice
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${file.filename}`
     if (file.mode === "info") {

@@ -79,6 +79,10 @@ export async function stageOrdinaryDocument(
   signal?: AbortSignal, fileJobToken?: string
 ): Promise<FileAttachment> {
   const { documentImages, ...attachment } = parsed
+  if (attachment.fileInfoOnly) {
+    delete attachment.sourceSeal
+    return { ...attachment, filePath: "" }
+  }
   if (maxLength === 0 && attachment.content.length) {
     attachment.content = ""
     attachment.truncated = true

@@ -1,6 +1,6 @@
-import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { visualDocx, visualPdf, visualPptx } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { parseFileBytes } from "../file-parser"
-import { expect, it, vi } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { DatabaseSync } from "node:sqlite"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -11,9 +11,9 @@ import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
 import { MAX_CHAT_IMAGE_REFERENCES, attachmentFallbackText } from "../../shared/file-attachment"
-import { botBoundImageIds, isBotImageInput, prepareBotInputImages } from "./input-images"
+import { botBoundImageIds, botTaskParts, compileBotParts, isBotImageInput, prepareBotInputImages } from "./input-images"
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
-import { recoverBotTextSource } from "./attachment-delivery"
+import { botSkillAttachmentLabel, projectTextBotAttachments, recoverBotTextSource } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
 
@@ -360,5 +360,120 @@ it.each([3, 4])("binds only the %i figures admitted from the immutable Word vers
   } finally {
     db.close()
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each(["pdf", "pptx"])("keeps the selected figure ordinal when reopening a private %s", async ext => {
+  const data = ext === "pdf" ? visualPdf(2) : visualPptx(Buffer.from("89504e470d0a1a0a", "hex"), 2)
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const root = await mkdtemp(join(tmpdir(), "bot-paged-"))
+  try {
+    const store = new BotStore(db)
+    const bot = store.create({ name: "Review", instructions: "", color: "#112233", modelRef: null })
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const filename = "pages." + ext
+    const path = join(dir, filename)
+    await writeFile(path, data)
+    const { documentImages, ...parsed } = await parseFileBytes(filename, Uint8Array.from(data).buffer,
+      undefined, true, false, undefined, { chatFile: true })
+    expect(documentImages).toHaveLength(2)
+    const receipt = store.retainInputFile(bot.id, { ...parsed, filePath: "", embeddedImageCount: 1,
+      embeddedImageSources: [1], figureAnchors: [], previewImageBytes: [100] }, path)
+    const [file] = store.inputFiles(bot.id, [receipt.botInputId!])
+    const body = buildAttachmentMessageParts([receipt], true).attachmentModelBlocks
+    const task = store.enqueue({ botId: bot.id, requestId: "paged", message: body, inputFileIds: [file.id] })
+    const [id] = botBoundImageIds(task, [file])
+    const stage = vi.fn(async (_thread: string, name: string, bytes: ArrayBuffer) => {
+      expect(Buffer.from(bytes).equals(Buffer.from(documentImages![1].bytes))).toBe(true)
+      return { ...png, image: { id, filename: name, width: 1, height: 1 } }
+    })
+    const invoke = () => prepareBotInputImages(task, task.threadId, body, [file], new AbortController().signal, stage)
+    expect(await invoke()).toHaveLength(1)
+    for (const sources of [undefined, [2], [-1], [0, 0]]) {
+      file.attachment!.embeddedImageSources = sources
+      await expect(invoke()).rejects.toThrow(/清单/)
+    }
+    expect(stage).toHaveBeenCalledTimes(1)
+  } finally {
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+describe("frozen private skill figures", () => {
+  for (const ordered of [false, true]) {
+    for (const followUp of [false, true]) {
+      it.each([true, false])(`binds V${ordered ? 2 : 1} ${followUp ? "continued" : "new"} work (scan=%s)`, async scan => {
+        const root = await mkdtemp(join(tmpdir(), "bot-paged-skill-"))
+        const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+        try {
+          const store = new BotStore(db)
+          const bot = store.create({ name: "Reader", instructions: "", color: "#112233", modelRef: null })
+          store.attachmentEndpoint = () => ({ modelId: "vision", capability: "vision" })
+          const data = visualPdf(1, scan)
+          const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
+          await mkdir(dir, { recursive: true })
+          const path = join(dir, "source.pdf")
+          await writeFile(path, data)
+          const { documentImages, ...document } = await parseFileBytes("report.pdf", Uint8Array.from(data).buffer,
+            undefined, true, false, undefined, { chatFile: true })
+          expect(document.textSource?.firstAuthorOffset === null).toBe(scan)
+          const selected = store.retainInputFile(bot.id, { ...document, filePath: "", embeddedImageSources: [0],
+            previewImageBytes: [documentImages![0].bytes.byteLength] }, path)
+          const ids = [selected.botInputId!]
+          const userText = scan ? "" : "Review"
+          const recipients = store.preflightAttachments({ botId: bot.id, inputIds: ids, userText })
+          expect(recipients[0].scope.mode).toBe("images")
+          const parts = [{ type: "attachment" as const, attachmentId: ids[0] },
+            ...(userText ? [{ type: "text" as const, text: userText }] : [])]
+          const parent = store.enqueue({ botId: bot.id, requestId: "parent", inputFileIds: ids,
+            explicitSkill: { name: "review", path: "/skills/review" },
+            attachmentSubmission: { userText, recipients, ...(ordered ? { parts } : {}) },
+            message: ordered ? userText || "📎 附件" : (userText + buildAttachmentMessageParts([selected]).attachmentModelBlocks).trim() })
+          store.transition(parent.id, "running")
+          store.beginInputPreparation(parent.id)
+          const sourceFiles = store.inputFiles(bot.id, ids)
+          store.recordPreparedInput(parent.id, ordered ? botSkillAttachmentLabel(sourceFiles[0]) + userText :
+            projectTextBotAttachments(parent, sourceFiles, true))
+          expect(store.getTask(parent.id).origin).toMatchObject({ allowedInputFileIds: [] })
+          const command = { taskId: parent.id, callId: "dispatch", key: "skill:parent" }
+          const work = { botId: bot.id, operationId: "review", title: "Document", goal: "Review" }
+          const { task } = followUp
+            ? store.continueSkillWork(command, store.createWork(work).work.id, "Continue")
+            : store.createWork(work, command)
+          expect(task.origin).toMatchObject({ kind: "work", attachmentDelivery: recipients[0].scope })
+          if (task.origin.kind !== "work") throw new Error("missing work task")
+          const files = store.inputFiles(bot.id, task.origin.inputFileIds ?? [])
+          expect(files).toHaveLength(1)
+          expect(files[0].file.filePath).toBe(path)
+          expect(files[0].attachment?.filePath).toBe("")
+          const layout = botTaskParts(task)
+          const body = layout ? compileBotParts(task, layout, files).message : task.message
+          expect(body).not.toContain("图片未发送")
+          expect(body).not.toContain(root)
+          if (!scan) expect(body).toContain("D3_PAGE_1")
+          store.transition(task.id, "running")
+          store.recordPreparedInput(task.id, body)
+          expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [files[0].id] })
+          expect(store.acceptedDesktopInputFile(task.id, files[0].id)).toBeUndefined()
+          expect(store.acceptedDesktopInputFile(task.id, path)).toBeUndefined()
+          expect(() => store.workInputFiles(task.id, [files[0].id])).toThrow()
+          const [id] = botBoundImageIds(task, files)
+          const refs = await prepareBotInputImages(task, task.threadId, body, files, new AbortController().signal,
+            async (_, name, bytes) => {
+              expect(Buffer.from(bytes).equals(Buffer.from(documentImages![0].bytes))).toBe(true)
+              return { ...png, image: { id, filename: name, width: 1, height: 1 } }
+            })
+          expect(refs.map(ref => ref.id)).toEqual([id])
+          store.attachmentTransportEvent(task.id, "attempt")
+          store.attachmentTransportEvent(task.id, "confirmed")
+          expect(store.messageOrigins(bot.id, [parent.requestId])[0]?.attachmentDeliveryStatus).toBe("confirmed")
+        } finally {
+          db.close()
+          await rm(root, { recursive: true, force: true })
+        }
+      })
+    }
   }
 })

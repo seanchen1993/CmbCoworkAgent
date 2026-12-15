@@ -10,7 +10,7 @@ import { userAttachmentSpans } from "../../shared/user-attachment-display"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
-import { inputAttachmentHash, inputFileSnapshot, taskInputAttachment } from "./input-files"
+import { inputAttachmentHash, inputFileSnapshot, restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { createHash } from "node:crypto"
 import { fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, isVisualDocumentPath } from "../../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
@@ -128,7 +128,7 @@ export function botFrozenScope(task: Pick<BotTask, "origin">) {
 
 /** A text-only delivery cannot grant the embedded pixels through the document's original bytes. */
 export function canReadGroupOriginal(task: BotTask, file: BotInputFile) {
-  return task.origin.kind === "group" && !file.attachment?.fileInfoOnly && !isBotImageInput(file) &&
+  return task.origin.kind === "group" && !restrictBotOriginal(file) && !isBotImageInput(file) &&
     (!hasBotInputImages(file) || task.origin.attachmentDelivery?.mode === "images")
 }
 

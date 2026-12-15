@@ -30,8 +30,22 @@ export function isChatImagePath(filePath: string): boolean {
   return chatImageExtensions.includes(filename.slice(filename.lastIndexOf(".")).toLowerCase())
 }
 
+/** Chat-only readers. Never extend the generic file/preview allowlist with these. */
+export function isPagedChatDocument(filename: string): boolean {
+  return /\.(?:pdf|pptx)$/i.test(filename)
+}
+
+export const presentationImageNotice = "幻灯片使用嵌入原图，可能包含裁剪区域之外的内容。"
+export const presentationMime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+/** Legacy Bot receipts can have an opaque original of the same name. */
+export function isParsedPagedDocument(file?: FileAttachment) {
+  return !!file && isPagedChatDocument(file.filename) &&
+    (file.mimeType === "application/pdf" || file.mimeType === presentationMime)
+}
+
 export function isVisualDocumentPath(filename: string): boolean {
-  return /\.(?:docx|xlsx|html?)$/i.test(filename)
+  return /\.(?:docx|xlsx|html?)$/i.test(filename) || isPagedChatDocument(filename)
 }
 
 /** Display-only inspection of an authorized reference. No staged image IDs or file grants. */

@@ -1,8 +1,9 @@
+import { MAX_FIGURES } from "../paged-document"
 import type { ParsedDocument } from "../file-parser"
 import type { DocumentPreviewPage } from "../document-attachment-images"
 import {
   MAX_ATTACHMENT_EMBEDDED_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_CHARS,
-  MAX_CHAT_IMAGE_REFERENCES, type FileAttachment
+  MAX_CHAT_IMAGE_REFERENCES, isParsedPagedDocument, type FileAttachment
 } from "../../shared/file-attachment"
 
 export const FILE_ATTACHMENT_PARSE_CANCELLED = "FILE_ATTACHMENT_PARSE_CANCELLED"
@@ -40,6 +41,19 @@ export function legacyDocumentOptions(file?: FileAttachment): LegacyDocumentOpti
       file.visualNotice.includes("超过图片数量上限")) options.legacyImageLimit = 3
   if (!file.textSource && /\.xlsx$/i.test(file.filename)) options.legacySheetLayout = true
   return options
+}
+
+/** Called only after validating the stored Bot snapshot's digest. */
+export function botFigureRead(file: FileAttachment | undefined, count: number) {
+  if (!isParsedPagedDocument(file)) return { options: legacyDocumentOptions(file) }
+  const sources = file?.embeddedImageSources
+  if (!sources || sources.length !== count || sources.some((index, i) =>
+    !Number.isSafeInteger(index) || index < 0 || index >= MAX_FIGURES || (i > 0 && sources[i - 1] >= index)))
+    throw new Error("文档图片清单与原件不一致")
+  return {
+    options: { chatFile: true as const },
+    page: { indices: sources.map((_, i) => i), count, sources }
+  }
 }
 
 export type FileAttachmentParserSource = LegacyDocumentOptions & {

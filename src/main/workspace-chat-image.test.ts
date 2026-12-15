@@ -43,6 +43,17 @@ describe("ordinary workspace image attachment", () => {
       .resolves.toMatchObject({ imageCount: 1 })
   })
 
+  it.each(["archive.pdf", "slides.pptx"])("strips workspace paths and seals from opaque %s", async filename => {
+    const scope = captureOrdinaryImageDraft("thread", root, sender)
+    const card = await stageOrdinaryDocument("thread", {
+      filename, content: "", filePath: join(root, filename), mimeType: "application/octet-stream",
+      size: 3, truncated: false, fileInfoOnly: true, textSource: { firstAuthorOffset: null }
+    }, scope)
+    expect(card.filePath).toBe("")
+    expect(card.sourceSeal).toBeUndefined()
+    expect(stage).not.toHaveBeenCalled()
+  })
+
   const projectScopes = [
     { harnessProjectSession: { projectId: "project", kind: "chat" } },
     { harnessFeature: { projectId: "project", slug: "feature" } }

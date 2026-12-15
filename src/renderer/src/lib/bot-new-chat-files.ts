@@ -5,6 +5,7 @@ import { botDraftContentSchema } from "./bot-draft-storage"
 import { loadBotEditorLayout, restoreTransferredBotLayout, type BotEditorLayout } from "./bot-editor-layout"
 import { browserFileBudgetError, draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
+  presentationImageNotice,
   isChatImagePath,
   isVisualDocumentPath,
   attachmentFileLimitError,
@@ -208,7 +209,11 @@ export function isNewChatVisualFile(file: NewChatFile): boolean {
 /** Only the parsed receipt knows whether a new chat can send the content. */
 export function newChatInfoNotice(files: readonly FileAttachment[]) {
   const names = files.filter(file => file.fileInfoOnly).map(file => file.filename)
-  return names.length ? "以下文件仅发送文件名和大小，未提取正文。确认发送？\n" + names.join("\n") : undefined
+  const notices: string[] = []
+  if (files.some(file => /\.pptx$/i.test(file.filename) && file.embeddedImageCount))
+    notices.push(presentationImageNotice)
+  if (names.length) notices.push("以下文件仅发送文件名和大小，未提取正文。确认发送？\n" + names.join("\n"))
+  return notices.length ? notices.join("\n") : undefined
 }
 
 export function validateNewChatFiles(files: readonly NewChatFile[], existingCount = 0, existingBytes = 0): void {
