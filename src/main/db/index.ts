@@ -1,4 +1,5 @@
 import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
+import { readPathProvenance, type PathProvenance } from "../services/workspace-metadata"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
 import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
@@ -6135,6 +6136,31 @@ export interface PersistedThreadWorkspaceBinding {
   workspacePath: string
   isWorktree: boolean
   worktreeBranch: string | null
+}
+
+export function getRendererReadableThreadWorkspacePaths(): PathProvenance[] {
+  const stmt = getDb().prepare(
+    `SELECT DISTINCT
+       json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePath') AS workspace_path,
+       json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePathProvenance.path') AS bound_path,
+       json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePathProvenance.canonicalPath') AS canonical_path
+     FROM threads
+     WHERE json_type(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePathProvenance') = 'object'`
+  )
+  const roots: PathProvenance[] = []
+  try {
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      const provenance = readPathProvenance(row.workspace_path, {
+        path: row.bound_path,
+        canonicalPath: row.canonical_path
+      })
+      if (provenance) roots.push(provenance)
+    }
+  } finally {
+    stmt.free()
+  }
+  return roots
 }
 
 /**

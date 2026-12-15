@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -39,7 +39,7 @@ const mocks = vi.hoisted(() => {
   const showOpenDialog = vi.fn()
   const startWatching = vi.fn(async () => "started" as const)
   const isWorkspacePinnedForThread = vi.fn(async () => false)
-  const onDirectoryGrantCommitCheck = vi.fn()
+  const onDirectoryGrantPrepared = vi.fn()
   const defaultMutateLatestThreadMetadata = (
     id: string,
     fn: (current: Record<string, unknown>) => void
@@ -78,7 +78,7 @@ const mocks = vi.hoisted(() => {
     startWatching,
     isWorkspacePinnedForThread,
     designService: vi.fn<() => Pick<DesignCapabilityService, "workspaceTransition" | "commitWorkspaceTransition"> | undefined>(),
-    onDirectoryGrantCommitCheck,
+    onDirectoryGrantPrepared,
     mutateLatestThreadMetadata,
     defaultMutateLatestThreadMetadata,
     mainFrame,
@@ -107,6 +107,11 @@ vi.mock("electron", () => ({
 
 vi.mock("electron-store", () => ({
   default: class MockStore {
+    get store() { return Object.fromEntries(mocks.settingsMap) }
+    set store(settings: Record<string, unknown>) {
+      mocks.settingsMap.clear()
+      for (const [key, value] of Object.entries(settings)) mocks.settingsMap.set(key, value)
+    }
     get(key: string, fallback?: unknown) {
       return mocks.settingsMap.has(key) ? mocks.settingsMap.get(key) : fallback
     }
@@ -140,6 +145,11 @@ vi.mock("../db", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../db")>()),
   getDb: () => ({ exec: () => [] }),
   getPersistedThreadWorkspaceBindings: () => [],
+  getRendererReadableThreadWorkspacePaths: () => Array.from(mocks.threads.values(), (row) => {
+    const metadata = JSON.parse(row.metadata)
+    const proof = metadata.workspacePathProvenance
+    return proof?.path === metadata.workspacePath ? proof : undefined
+  }).filter(Boolean),
   getThreadCore: (id: string) => mocks.threads.get(id) ?? null
 }))
 
@@ -158,17 +168,11 @@ vi.mock("../services/renderer-file-read-auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/renderer-file-read-auth")>()
   return {
     ...actual,
-    recordDurableRendererApprovedDirectory: (
-      dirPath: string,
-      options?: { grantStorePath?: string; subpath?: string; assertBeforeCommit?: () => void }
-    ) =>
-      actual.recordDurableRendererApprovedDirectory(dirPath, {
-        ...options,
-        assertBeforeCommit: () => {
-          mocks.onDirectoryGrantCommitCheck()
-          options?.assertBeforeCommit?.()
-        }
-      })
+    preparePickedDirectoryGrant: async (...args: Parameters<typeof actual.preparePickedDirectoryGrant>) => {
+      const grant = await actual.preparePickedDirectoryGrant(...args)
+      mocks.onDirectoryGrantPrepared()
+      return grant
+    }
   }
 })
 
@@ -263,11 +267,13 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     mocks.startWatching.mockImplementation(async () => "started" as const)
     mocks.isWorkspacePinnedForThread.mockReset()
     mocks.isWorkspacePinnedForThread.mockImplementation(async () => false)
-    mocks.onDirectoryGrantCommitCheck.mockReset()
+    mocks.onDirectoryGrantPrepared.mockReset()
     mocks.mutateLatestThreadMetadata.mockReset()
     mocks.mutateLatestThreadMetadata.mockImplementation(mocks.defaultMutateLatestThreadMetadata)
     const grantsFile = join(tempHome, ".cmbcoworkagent", "renderer-file-grants.v2.json")
     if (existsSync(grantsFile)) rmSync(grantsFile, { force: true })
+    rmSync(join(tempHome, ".cmbcoworkagent", "renderer-file-grants.json"), { force: true })
+    for (const listener of mocks.senderListeners.get("did-navigate") ?? []) listener()
   })
 
   const makeValidEvent = () => ({ sender: mocks.sender, senderFrame: mocks.mainFrame })
@@ -304,7 +310,7 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     await expect(mocks.handlers.get("file:selectDirectory")!(makeValidEvent(), { title: "选择目标代码目录" }))
       .resolves.toEqual({ canceled: false, filePaths: [realpathSync(tempHome)] })
     expect(mocks.settingsMap.has("workspacePath")).toBe(false)
-    expect(mocks.onDirectoryGrantCommitCheck).not.toHaveBeenCalled()
+    expect(mocks.onDirectoryGrantPrepared).not.toHaveBeenCalled()
     expect(mocks.startWatching).not.toHaveBeenCalled()
   })
 
@@ -321,7 +327,7 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     })
     mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [target] })
     await expect(mocks.handlers.get("workspace:select")!(makeValidEvent(), threadId)).resolves.toBeNull()
-    expect(mocks.onDirectoryGrantCommitCheck).not.toHaveBeenCalled()
+    expect(mocks.onDirectoryGrantPrepared).not.toHaveBeenCalled()
     expect(mocks.startWatching).not.toHaveBeenCalled()
     await expect(mocks.handlers.get("workspace:set")!(makeValidEvent(), {
       threadId, path: target, designAttachmentPolicy: "revoke"
@@ -372,7 +378,10 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
       execFileSync("git", ["-C", gitRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
         "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "initial"])
       const threadId = `worktree-${decision}`
-      mocks.threads.set(threadId, { thread_id: threadId, created_at: 1, metadata: JSON.stringify({ workspacePath: gitRoot }) })
+      mocks.threads.set(threadId, { thread_id: threadId, created_at: 1, metadata: JSON.stringify({
+        workspacePath: gitRoot,
+        ...(decision === "none" ? { workspacePathProvenance: { path: gitRoot, canonicalPath: gitRoot } } : {})
+      }) })
       const commitWorkspaceTransition = vi.fn((_plan, _preserve, commit: () => void) => commit())
       mocks.designService.mockReturnValue({
         workspaceTransition: (caller, from, to) => ({
@@ -397,7 +406,11 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
         }
         expect(result).toMatchObject({ success: true, path: checkout, branch })
         expect(existsSync(join(checkout, ".git"))).toBe(true)
-        expect(JSON.parse(mocks.threads.get(threadId)!.metadata).workspacePath).toBe(checkout)
+        const bound = JSON.parse(mocks.threads.get(threadId)!.metadata)
+        expect(bound.workspacePath).toBe(checkout)
+        const proof = decision === "none" ? { path: checkout, canonicalPath: realpathSync(checkout) } : undefined
+        expect(bound.workspacePathProvenance).toEqual(proof)
+        expect(mocks.settingsMap.get("workspacePathProvenance")).toEqual(proof)
         expect(existsSync(occupiedPath)).toBe(true)
         if (decision === "none") {
           expect(showMessageBox).not.toHaveBeenCalled()
@@ -542,23 +555,74 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     expect(mocks.settingsMap.get("workspacePath")).toBe(dirA)
   })
 
-  it("rejects before thread mutation when durable grant persistence fails or main window navigates during switch checks", async () => {
-    const validDir = join(tempHome, "ws-blocked-store")
+  it("uses configured workspace roots and leaves obsolete stores untouched", async () => {
+    const validDir = join(tempHome, "ws-stale-store")
+    mkdirSync(validDir, { recursive: true })
+    const file = join(validDir, "preview.html")
+    writeFileSync(file, "<h1>Configured</h1>")
+    const dataRoot = join(tempHome, ".cmbcoworkagent")
+    mkdirSync(dataRoot, { recursive: true })
+    const staleFiles = ["renderer-file-grants.v2.json", "renderer-file-grants.json"]
+    const stale = '{"version":2,"directories":[{"device":"-123","inode":"8"}]}'
+    for (const file of staleFiles) writeFileSync(join(dataRoot, file), stale)
+    mocks.threads.set("thread-configured", { thread_id: "thread-configured", created_at: 1, metadata: "{}" })
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [validDir] })
+    const selectWorkspace = mocks.handlers.get("workspace:select")!
+    await expect(selectWorkspace(makeValidEvent(), "thread-configured")).resolves.toBe(validDir)
+    const proof = { path: validDir, canonicalPath: realpathSync(validDir) }
+    expect(JSON.parse(mocks.threads.get("thread-configured")!.metadata).workspacePathProvenance).toEqual(proof)
+    expect(mocks.settingsMap.get("workspacePathProvenance")).toEqual(proof)
+    const { revokeRendererPickerGrants } = await import("../services/renderer-file-read-auth")
+    revokeRendererPickerGrants(mocks.sender.id)
+    await expect(mocks.handlers.get("file:read-text")!(makeValidEvent(), file)).resolves.toMatchObject({
+      success: true, content: "<h1>Configured</h1>"
+    })
+    await expect(mocks.handlers.get("file:read-data-url")!(makeValidEvent(), file)).resolves.toMatchObject({
+      success: true, size: Buffer.byteLength("<h1>Configured</h1>")
+    })
+    for (const file of staleFiles) expect(readFileSync(join(dataRoot, file), "utf8")).toBe(stale)
+    expect(readdirSync(dataRoot).filter((name) => name.startsWith("renderer-file-grants")).sort()).toEqual(staleFiles.sort())
+  })
+
+  it("inherits proven workspace settings and clears provenance when a raw path replaces them", async () => {
+    const approvedPath = join(tempHome, "selected-dir")
+    const unapprovedPath = join(tempHome, "unselected-dir")
+    mkdirSync(approvedPath)
+    mkdirSync(unapprovedPath)
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [approvedPath] })
+    await mocks.handlers.get("workspace:select")!(makeValidEvent())
+    const proof = { path: approvedPath, canonicalPath: realpathSync(approvedPath) }
+    expect(mocks.settingsMap.get("workspacePathProvenance")).toEqual(proof)
+
+    const threadId = "thread-inherits"
+    mocks.threads.set(threadId, { thread_id: threadId, created_at: 1, metadata: "{}" })
+    const setWorkspace = mocks.handlers.get("workspace:set")!
+    await setWorkspace(makeValidEvent(), { threadId, path: approvedPath })
+    await mocks.handlers.get("workspace:saveWorktreeContext")!(makeValidEvent(), {
+      threadId, expectedWorkspacePath: approvedPath, gitRoot: approvedPath, branch: "first"
+    })
+    expect(JSON.parse(mocks.threads.get(threadId)!.metadata).workspacePathProvenance).toEqual(proof)
+    await mocks.handlers.get("workspace:clearWorktreeContext")!(makeValidEvent(), {
+      threadId, workspacePath: approvedPath, gitRoot: approvedPath, branch: "first"
+    })
+    expect(JSON.parse(mocks.threads.get(threadId)!.metadata).workspacePathProvenance).toEqual(proof)
+
+    await setWorkspace(makeValidEvent(), { threadId, path: unapprovedPath })
+    expect(mocks.settingsMap.get("workspacePath")).toBe(unapprovedPath)
+    expect(mocks.settingsMap.has("workspacePathProvenance")).toBe(false)
+    expect(JSON.parse(mocks.threads.get(threadId)!.metadata)).not.toHaveProperty("workspacePathProvenance")
+    await setWorkspace(makeValidEvent(), { path: null })
+    expect(mocks.settingsMap.has("workspacePath")).toBe(false)
+    expect(mocks.settingsMap.has("workspacePathProvenance")).toBe(false)
+    const dataRoot = join(tempHome, ".cmbcoworkagent")
+    expect(existsSync(dataRoot) ? readdirSync(dataRoot).filter((name) => name.startsWith("renderer-file-grants")) : []).toEqual([])
+  })
+
+  it("rejects before thread mutation if the window navigates during switch checks", async () => {
+    const validDir = join(tempHome, "ws-nav")
     mkdirSync(validDir, { recursive: true })
     mocks.threads.set("thread-err", { thread_id: "thread-err", created_at: 1, metadata: "{}" })
-
-    // Corrupt v2 store must refuse clobbering and fail before thread metadata changes.
-    mkdirSync(join(tempHome, ".cmbcoworkagent"), { recursive: true })
-    writeFileSync(join(tempHome, ".cmbcoworkagent", "renderer-file-grants.v2.json"), "{broken", "utf8")
-    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [validDir] })
-
     const selectWorkspace = mocks.handlers.get("workspace:select")!
-    await expect(selectWorkspace(makeValidEvent(), "thread-err")).rejects.toThrow(/损坏|拒绝/)
-    expect(JSON.parse(mocks.threads.get("thread-err")!.metadata)).toEqual({})
-    expect(mocks.startWatching).not.toHaveBeenCalled()
-
-    // Reset valid v2 store and simulate main-frame navigation while inside withThreadRunMutationLock check.
-    rmSync(join(tempHome, ".cmbcoworkagent", "renderer-file-grants.v2.json"), { force: true })
     mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [validDir] })
     mocks.isWorkspacePinnedForThread
       .mockImplementationOnce(async () => false)
@@ -637,8 +701,22 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     })
   })
 
-  it("aborts superseded thread and global selections before persisting durable grants", async () => {
-    const { getDurableRendererFileGrants } = await import("../services/renderer-file-read-auth")
+  it("allows only the file selected by the code picker until the document changes", async () => {
+    const selected = join(tempHome, "picker-code.txt")
+    const sibling = join(tempHome, "picker-code-sibling.txt")
+    writeFileSync(selected, "picked")
+    writeFileSync(sibling, "outside")
+    const select = mocks.handlers.get("file:select-code")!
+    const readDataUrl = mocks.handlers.get("file:read-data-url")!
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [selected] })
+    await expect(select(makeValidEvent())).resolves.toEqual({ canceled: false, filePaths: [selected] })
+    await expect(readDataUrl(makeValidEvent(), selected)).resolves.toMatchObject({ success: true, size: 6 })
+    await expect(readDataUrl(makeValidEvent(), sibling)).resolves.toMatchObject({ errorCode: "ACCESS_DENIED" })
+    for (const listener of mocks.senderListeners.get("did-navigate") ?? []) listener()
+    await expect(readDataUrl(makeValidEvent(), selected)).resolves.toMatchObject({ errorCode: "ACCESS_DENIED" })
+  })
+
+  it("aborts superseded thread and global selections before publishing picker authorization", async () => {
     const dirA = join(tempHome, "ws-sup-a")
     const dirB = join(tempHome, "ws-sup-b")
     const globalA = join(tempHome, "ws-sup-global-a")
@@ -654,39 +732,35 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
 
     // 1. Thread selection superseded right before durable grant publication.
     mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [dirA] })
-    let threadChecks = 0
     let pendingSetThread: Promise<unknown> | null = null
-    mocks.onDirectoryGrantCommitCheck.mockImplementation(() => {
-      threadChecks++
-      if (threadChecks === 2) {
-        pendingSetThread = setWorkspace(makeValidEvent(), { threadId: "thread-sup", path: dirB })
-      }
+    mocks.onDirectoryGrantPrepared.mockImplementationOnce(() => {
+      pendingSetThread = setWorkspace(makeValidEvent(), { threadId: "thread-sup", path: dirB })
     })
     const resA = await selectWorkspace(makeValidEvent(), "thread-sup")
     await expect(pendingSetThread).resolves.toBe(dirB)
     expect([null, dirB]).toContain(resA)
     expect(JSON.parse(mocks.threads.get("thread-sup")!.metadata).workspacePath).toBe(dirB)
-    const afterThreadGrants = await getDurableRendererFileGrants()
-    expect(afterThreadGrants.directories.some((d) => d.path === realpathSync(dirA))).toBe(false)
+    const readText = mocks.handlers.get("file:read-text")!
+    const staleThreadFile = join(dirA, "never-granted.txt")
+    writeFileSync(staleThreadFile, "outside")
+    expect(await readText(makeValidEvent(), staleThreadFile)).toMatchObject({ errorCode: "ACCESS_DENIED" })
 
     // 2. Global selection superseded right before durable grant publication.
-    mocks.onDirectoryGrantCommitCheck.mockReset()
+    mocks.onDirectoryGrantPrepared.mockReset()
     mocks.settingsMap.clear()
     mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [globalA] })
-    let globalChecks = 0
     let pendingSetGlobal: Promise<unknown> | null = null
-    mocks.onDirectoryGrantCommitCheck.mockImplementation(() => {
-      globalChecks++
-      if (globalChecks === 2) {
-        pendingSetGlobal = setWorkspace(makeValidEvent(), { path: globalB })
-      }
+    mocks.onDirectoryGrantPrepared.mockImplementationOnce(() => {
+      pendingSetGlobal = setWorkspace(makeValidEvent(), { path: globalB })
     })
     const resGlobalA = await selectWorkspace(makeValidEvent())
     await expect(pendingSetGlobal).resolves.toBe(globalB)
     expect([null, globalB]).toContain(resGlobalA)
     expect(mocks.settingsMap.get("workspacePath")).toBe(globalB)
-    const afterGlobalGrants = await getDurableRendererFileGrants()
-    expect(afterGlobalGrants.directories.some((d) => d.path === realpathSync(globalA))).toBe(false)
+    const staleGlobalFile = join(globalA, "never-granted.txt")
+    writeFileSync(staleGlobalFile, "outside")
+    expect(await readText(makeValidEvent(), staleGlobalFile)).toMatchObject({ errorCode: "ACCESS_DENIED" })
+    expect(mocks.settingsMap.has("workspacePathProvenance")).toBe(false)
   })
 
   it("does not advance recentWorkspaceSelectionEpoch if metadata mutation fails", async () => {

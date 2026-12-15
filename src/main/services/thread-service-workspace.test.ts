@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 const mocks = vi.hoisted(() => ({
   resolve: vi.fn(),
+  recentPath: process.platform === "win32" ? "C:\\recent" : "/recent",
+  approvedGlobal: vi.fn(),
+  approvedThreads: vi.fn(() => [] as Array<{ path: string; canonicalPath: string }>),
   validate: vi.fn(async (workspace: string) => workspace),
   stage: vi.fn(),
   context: vi.fn(),
@@ -20,10 +23,10 @@ vi.mock("electron-store", () => ({
   }
 }))
 vi.mock("./workspace-validation", () => ({ validateWorkspaceDirectory: mocks.validate }))
-vi.mock("../db", () => ({ createThread: mocks.create }))
-vi.mock("../storage", () => ({ getOpenworkDir: () => "/unused" }))
+vi.mock("../db", () => ({ createThread: mocks.create, getRendererReadableThreadWorkspacePaths: mocks.approvedThreads }))
+vi.mock("../storage", () => ({ getOpenworkDir: () => "/unused", readGlobalWorkspacePathProvenance: mocks.approvedGlobal }))
 vi.mock("../ipc/models", () => ({ getDefaultModel: () => null }))
-vi.mock("../ipc/recent-workspace", () => ({ resolveRecentWorkspacePath: async () => "/recent" }))
+vi.mock("../ipc/recent-workspace", () => ({ resolveRecentWorkspacePath: async () => mocks.recentPath }))
 vi.mock("../harness-board/service", () => ({
   requireHarnessFeatureWorkspace: mocks.resolve,
   resolveHarnessFeatureCurrentStage: mocks.stage,
@@ -34,6 +37,8 @@ import { createThreadService } from "./thread-service"
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.approvedGlobal.mockReset()
+  mocks.approvedThreads.mockReturnValue([])
   mocks.resolve.mockResolvedValue("/feature")
   mocks.stage.mockResolvedValue({ name: "Dev-代码实现", status: "进行中" })
   mocks.context.mockResolvedValue(null)
@@ -105,8 +110,30 @@ describe("new thread workspace policy", () => {
     expect(mocks.resolve).not.toHaveBeenCalled()
     expect(mocks.create).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ workspacePath: "/recent" }),
+      expect.objectContaining({ workspacePath: mocks.recentPath }),
       { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
+  it("copies approval to the new binding for either a default or an explicit workspace", async () => {
+    const recent = { path: mocks.recentPath, canonicalPath: mocks.recentPath }
+    mocks.approvedGlobal.mockReturnValue(recent)
+    await createThreadService()
+    expect(mocks.create.mock.lastCall?.[1].workspacePathProvenance).toEqual(recent)
+
+    const canonicalPath = process.platform === "win32" ? "C:\\verified" : "/verified"
+    const alias = process.platform === "win32" ? "C:\\alias" : "/alias"
+    mocks.approvedThreads.mockReturnValue([{ path: canonicalPath, canonicalPath }])
+    mocks.validate.mockResolvedValueOnce(canonicalPath)
+    await createThreadService({ workspacePath: alias })
+    expect(mocks.create.mock.lastCall?.[1].workspacePathProvenance).toEqual({ path: alias, canonicalPath })
+  })
+
+  it("strips user-supplied proof for a path without an approved binding", async () => {
+    await createThreadService({
+      workspacePath: "/unapproved",
+      workspacePathProvenance: { path: "/unapproved", canonicalPath: "/unapproved" }
+    })
+    expect(mocks.create.mock.lastCall?.[1]).not.toHaveProperty("workspacePathProvenance")
+  })
+
 })

@@ -1,6 +1,9 @@
 import { captureImageScopeCleanup } from "../chat-images"
 import { readChatProject, type ChatProjectChange, type ChatProject } from "../../shared/chat-project"
 import { saveWorkspaceProject } from "../db/chat-project"
+import { readThreadWorkspacePathProvenance, setThreadWorkspacePathProvenance } from "../services/workspace-metadata"
+import { findPersistedWorkspacePathProvenance } from "../services/workspace-path-provenance"
+import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { notifyChatProjectEdit } from "../services/chat-project-reporter"
 import { createBotThreadReplyResolver } from "../bots/thread-message-replies"
 import { copyForkInputProjections, readForkReplyOrigins } from "../bots/fork-input-projection"
@@ -1417,6 +1420,9 @@ function buildForkMetadata(input: {
     : sourceMetadata.workspacePath
   if (typeof workspacePath === "string" || workspacePath === null)
     next.workspacePath = workspacePath
+  if (!hasWorkspacePathOverride) {
+    setThreadWorkspacePathProvenance(next, readThreadWorkspacePathProvenance(sourceMetadata))
+  }
   copyForkGitMetadataIfWorkspaceMatches({
     sourceMetadata,
     targetMetadata: next,
@@ -1880,6 +1886,10 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
       delete filteredThreadValues[SUBAGENT_TRANSCRIPTS_THREAD_VALUE_KEY]
       const targetWorkspacePath =
         typeof targetMetadata.workspacePath === "string" ? targetMetadata.workspacePath : null
+      const hasWorkspaceOverride = params.overrides && hasOwnProperty(params.overrides, "workspacePath")
+      const canonicalOverride = hasWorkspaceOverride && targetWorkspacePath
+        ? await validateWorkspaceDirectory(targetWorkspacePath).catch(() => undefined)
+        : undefined
 
       const finishPublication = stageThreadPublication(targetThreadId)
       return withThreadRunMutationLock(targetThreadId, async () => {
@@ -1965,6 +1975,11 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
           await verifyForkCheckpointPersisted(targetThreadId, forkCheckpoint.id)
 
           const row = await withSubagentTranscriptContentMutationLock(async () => {
+            if (hasWorkspaceOverride && targetWorkspacePath) {
+              setThreadWorkspacePathProvenance(targetMetadata, findPersistedWorkspacePathProvenance(
+                targetWorkspacePath, canonicalOverride
+              ))
+            }
             dbCreateThread(targetThreadId, targetMetadata, { inheritWorkspaceProject: true })
             rowCreated = true
             const updated = dbUpdateThread(targetThreadId, {

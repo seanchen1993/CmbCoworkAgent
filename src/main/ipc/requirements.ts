@@ -9,9 +9,13 @@ import mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import {
-  recordDurableRendererApprovedDirectory,
-  recordDurableRendererApprovedFile
+  commitRendererPickerGrant,
+  findPickedRequirementDirectory,
+  preparePickedDirectoryGrant,
+  preparePickedFileGrant,
+  type ConfiguredRendererRoot
 } from "../services/renderer-file-read-auth"
+import { canonicalPathKey, readPathProvenance, type PathProvenance } from "../services/workspace-metadata"
 import {
   isSupportedRequirementBackgroundFileName,
   MAX_REQUIREMENT_BACKGROUND_FILE_BYTES,
@@ -94,6 +98,7 @@ export type RequirementIndexItem = {
   systemId: string
   title: string
   requirementPath?: string
+  requirementPathProvenance?: PathProvenance
   source: RequirementSource
   createdAt: string
   updatedAt: string
@@ -293,6 +298,7 @@ type RequirementsIndexFile = {
     }
   >
   lastWorkDir?: string
+  lastWorkDirProvenance?: PathProvenance
 }
 
 function getRequirementThreadIds(item: { threadIds?: unknown; threadId?: unknown }): string[] {
@@ -383,11 +389,16 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
   await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf-8")
 }
 
-async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+async function writeJsonAtomic(
+  filePath: string,
+  value: unknown,
+  assertBeforeCommit?: () => void
+): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true })
   const temporaryPath = `${filePath}.${randomUUID()}.tmp`
   try {
     await fs.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf-8")
+    assertBeforeCommit?.()
     await fs.rename(temporaryPath, filePath)
   } finally {
     await fs.rm(temporaryPath, { force: true }).catch(() => undefined)
@@ -415,7 +426,7 @@ async function migrateLegacyRequirementData(): Promise<void> {
 
   const indexPath = path.join(requirementsRoot, REQUIREMENTS_INDEX_FILENAME)
   const currentSettingsPath = path.join(requirementsRoot, REQUIREMENT_SETTINGS_FILENAME)
-  const existingIndex = await readJson<RequirementsIndexFile>(indexPath, {})
+  const existingIndex = await readRequirementIndexFile()
   const settingsPaths = [currentSettingsPath, legacySettingsPath]
 
   for (const settingsPath of settingsPaths) {
@@ -432,25 +443,50 @@ async function migrateLegacyRequirementData(): Promise<void> {
       continue
     }
 
-    await writeJson(indexPath, { ...existingIndex, lastWorkDir, list: existingIndex.list ?? [] })
+    delete existingIndex.lastWorkDirProvenance
+    await writeJsonAtomic(indexPath, { ...existingIndex, lastWorkDir, list: existingIndex.list ?? [] })
     existingIndex.lastWorkDir = lastWorkDir
     await fs.rm(settingsPath, { force: true })
   }
 }
 
-async function ensureRequirementDirs(): Promise<void> {
-  await migrateLegacyRequirementData()
-  await fs.mkdir(getRequirementsRoot(), { recursive: true })
+let requirementIndexWrites: Promise<void> = Promise.resolve()
+
+function withRequirementIndexWrite<T>(write: () => Promise<T>): Promise<T> {
+  const pending = requirementIndexWrites.then(write)
+  requirementIndexWrites = pending.then(() => undefined, () => undefined)
+  return pending
 }
 
-async function readRequirementIndex(): Promise<RequirementIndexItem[]> {
-  await ensureRequirementDirs()
+function ensureRequirementDirs(): Promise<void> {
+  return withRequirementIndexWrite(async () => {
+    await migrateLegacyRequirementData()
+    await fs.mkdir(getRequirementsRoot(), { recursive: true })
+  })
+}
+
+async function readRequirementIndexFile(): Promise<RequirementsIndexFile> {
   const data = await readJson<RequirementsIndexFile>(
-    path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME),
-    { list: [] }
+    path.join(getOpenworkDir({ ensureExists: false }), REQUIREMENTS_DIRNAME, REQUIREMENTS_INDEX_FILENAME),
+    {}
   )
-  const list = Array.isArray(data.list) ? data.list : []
-  const normalized = list.map((rawItem) => {
+  return isRecord(data) ? data : {}
+}
+
+export async function readRequirementRendererScopes(): Promise<ConfiguredRendererRoot[]> {
+  const index = await readRequirementIndexFile()
+  const workDir = readPathProvenance(index.lastWorkDir, index.lastWorkDirProvenance)
+  const roots: ConfiguredRendererRoot[] = workDir ? [{ ...workDir, subpath: REQUIREMENTS_DIRNAME }] : []
+  for (const item of Array.isArray(index.list) ? index.list : []) {
+    if (!isRecord(item)) continue
+    const root = readPathProvenance(item.requirementPath, item.requirementPathProvenance)
+    if (root) roots.push(root)
+  }
+  return roots
+}
+
+function normalizeRequirementIndexList(list: NonNullable<RequirementsIndexFile["list"]>): RequirementIndexItem[] {
+  return list.filter(isRecord).map((rawItem) => {
     const { threadId: _legacyThreadId, ...item } = rawItem as typeof rawItem & {
       threadId?: unknown
       status?: unknown
@@ -466,6 +502,9 @@ async function readRequirementIndex(): Promise<RequirementIndexItem[]> {
     delete item.prdManifestSynced
     delete item.status
     delete item.prdGenerated
+    const provenance = readPathProvenance(item.requirementPath, item.requirementPathProvenance)
+    if (provenance) item.requirementPathProvenance = provenance
+    else delete item.requirementPathProvenance
     const rawSourceType = (item.source as { type?: unknown } | undefined)?.type
     const sourceType: RequirementSourceType =
       rawSourceType === "file" || rawSourceType === "link" || rawSourceType === "text"
@@ -490,18 +529,46 @@ async function readRequirementIndex(): Promise<RequirementIndexItem[]> {
       prdManifest: normalizedManifest
     }
   })
-  if (normalized.some((item, index) => JSON.stringify(item) !== JSON.stringify(list[index]))) {
-    await writeRequirementIndex(normalized)
-  }
-  return normalized
 }
 
-async function writeRequirementIndex(list: RequirementIndexItem[]): Promise<void> {
-  const indexPath = path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME)
-  const existing = await readJson<RequirementsIndexFile>(indexPath, {})
-  await writeJson(indexPath, {
-    ...(existing.lastWorkDir ? { lastWorkDir: existing.lastWorkDir } : {}),
-    list
+async function readRequirementIndex(): Promise<RequirementIndexItem[]> {
+  await ensureRequirementDirs()
+  const data = await readRequirementIndexFile()
+  const list = Array.isArray(data.list) ? data.list : []
+  const normalized = normalizeRequirementIndexList(list)
+  if (JSON.stringify(list) === JSON.stringify(normalized)) return normalized
+  return mutateRequirementIndex((latest) => {
+    latest.list = normalizeRequirementIndexList(latest.list)
+    return latest.list
+  })
+}
+
+function mutateRequirementIndex<T>(
+  update: (index: RequirementsIndexFile & { list: RequirementIndexItem[] }) => T,
+  assertBeforeCommit?: () => void
+): Promise<T> {
+  return withRequirementIndexWrite(async () => {
+    const current = await readRequirementIndexFile()
+    const index = { ...current, list: Array.isArray(current.list) ? current.list : [] }
+    const value = update(index)
+    const workDir = readPathProvenance(index.lastWorkDir, index.lastWorkDirProvenance)
+    if (workDir) index.lastWorkDirProvenance = workDir
+    else delete index.lastWorkDirProvenance
+    await writeJsonAtomic(path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME), index, assertBeforeCommit)
+    return value
+  })
+}
+
+async function writeRequirementIndex(item: RequirementIndexItem): Promise<void> {
+  await mutateRequirementIndex((index) => {
+    index.list = index.list.map((current) => {
+      if (current.reqId !== item.reqId) return current
+      const updated = { ...item }
+      const proof = readPathProvenance(item.requirementPath, current.requirementPathProvenance)
+      if (proof) updated.requirementPathProvenance = proof
+      else delete updated.requirementPathProvenance
+      return updated
+    })
   })
 }
 
@@ -602,7 +669,7 @@ async function updateRequirementFunctionHtml(
         prdManifest: normalizePrdManifest(updatedRaw),
         updatedAt: new Date().toISOString()
       }
-      await writeRequirementIndex(list)
+      await writeRequirementIndex(list[index])
       reportRequirementManifestChanges(item, list[index])
     } catch (error) {
       const current = await readJson<unknown>(manifestPath, null)
@@ -673,7 +740,7 @@ async function getLastRequirementWorkDir(): Promise<string | null> {
     path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME),
     {}
   )
-  const workDir = index.lastWorkDir?.trim()
+  const workDir = typeof index.lastWorkDir === "string" ? index.lastWorkDir.trim() : ""
   if (!workDir) return null
   try {
     const resolvedPath = path.resolve(workDir)
@@ -682,17 +749,6 @@ async function getLastRequirementWorkDir(): Promise<string | null> {
   } catch {
     return null
   }
-}
-
-async function saveLastRequirementWorkDir(workDir: string): Promise<void> {
-  await ensureRequirementDirs()
-  const indexPath = path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME)
-  const existing = await readJson<RequirementsIndexFile>(indexPath, {})
-  await writeJson(indexPath, {
-    ...existing,
-    lastWorkDir: workDir,
-    list: existing.list ?? []
-  })
 }
 
 async function resolveRequirementWorkDir(workDir: unknown): Promise<string> {
@@ -748,17 +804,13 @@ async function selectRequirementWorkDir(
   if (result.canceled || result.filePaths.length === 0) return null
 
   const workDir = await resolveRequirementWorkDir(result.filePaths[0])
-  const grantResult = await recordDurableRendererApprovedDirectory(workDir, {
-    subpath: REQUIREMENTS_DIRNAME,
-    assertBeforeCommit: () => {
-      requireTrustedRequirementWindow(event, getMainWindow)
-    }
-  })
-  if (!grantResult.ok) {
-    throw new Error(grantResult.error)
-  }
+  const grant = await preparePickedDirectoryGrant(workDir, { subpath: REQUIREMENTS_DIRNAME })
+  await mutateRequirementIndex((index) => {
+    index.lastWorkDir = workDir
+    index.lastWorkDirProvenance = { path: workDir, canonicalPath: grant.directory.path }
+  }, () => requireTrustedRequirementWindow(event, getMainWindow))
   requireTrustedRequirementWindow(event, getMainWindow)
-  await saveLastRequirementWorkDir(workDir)
+  if (event?.sender) commitRendererPickerGrant(event.sender, grant)
   return workDir
 }
 
@@ -1043,7 +1095,9 @@ async function syncRequirementDomainIndex(
 }
 
 async function createRequirement(
-  payload: CreateRequirementPayload
+  payload: CreateRequirementPayload,
+  event?: Electron.IpcMainInvokeEvent,
+  getMainWindow?: () => BrowserWindow | null
 ): Promise<RequirementRuntimeItem> {
   const systemId = payload?.systemId?.trim()
   const title = payload?.title?.trim()
@@ -1058,6 +1112,7 @@ async function createRequirement(
     throw new Error("需求标题和需求来源不能为空")
   }
   const workDir = await resolveRequirementWorkDir(payload?.workDir)
+  const canonicalWorkDir = await fs.realpath(workDir).catch(() => undefined)
   const primarySourceFileName = source.type === "file" ? safeSegment(source.fileName, "source") : ""
   const usedSourceFileNames = new Set(primarySourceFileName ? [primarySourceFileName] : [])
   if ((source.attachments?.length ?? 0) > MAX_REQUIREMENT_BACKGROUND_FILES) {
@@ -1094,6 +1149,7 @@ async function createRequirement(
 
   const now = new Date().toISOString()
   const reqId = `req-${Date.now()}-${randomUUID().slice(0, 8)}`
+  const requirementPath = getRequirementWorkspacePath(workDir, reqId, title)
   const item: RequirementIndexItem = {
     reqId,
     allowedSkillNames: [
@@ -1107,7 +1163,7 @@ async function createRequirement(
     developmentThreadIds: [],
     systemId,
     title,
-    requirementPath: getRequirementWorkspacePath(workDir, reqId, title),
+    requirementPath,
     source: {
       type: source.type,
       fileName: primarySourceFileName,
@@ -1172,9 +1228,37 @@ async function createRequirement(
   }
   await fs.mkdir(getRequirementPrdDir(item), { recursive: true })
   if (payload.domainSelection) await syncRequirementDomainIndex(item, payload.domainSelection)
-  await saveLastRequirementWorkDir(workDir)
-  const list = await readRequirementIndex()
-  await writeRequirementIndex([item, ...list.filter((entry) => entry.reqId !== reqId)])
+  const canonicalRequirement = await fs.realpath(requirementPath).catch(() => undefined)
+  const pathInApprovedChild = canonicalWorkDir && canonicalRequirement &&
+    canonicalPathKey(canonicalRequirement) === canonicalPathKey(
+      path.join(canonicalWorkDir, REQUIREMENTS_DIRNAME, path.basename(requirementPath))
+    )
+  const hasLivePickerGrant = event?.sender && canonicalWorkDir && pathInApprovedChild
+    ? await findPickedRequirementDirectory(event.sender.id, canonicalWorkDir, REQUIREMENTS_DIRNAME)
+    : undefined
+  await ensureRequirementDirs()
+  let needsLiveGrant = false
+  await mutateRequirementIndex((index) => {
+    const currentProof = readPathProvenance(index.lastWorkDir, index.lastWorkDirProvenance)
+    const matchesApprovedWorkDir = currentProof && canonicalWorkDir &&
+      canonicalPathKey(currentProof.canonicalPath) === canonicalPathKey(canonicalWorkDir)
+    needsLiveGrant = !matchesApprovedWorkDir && hasLivePickerGrant?.() === true
+    index.lastWorkDir = workDir
+    if (canonicalWorkDir && (matchesApprovedWorkDir || needsLiveGrant)) {
+      index.lastWorkDirProvenance = { path: workDir, canonicalPath: canonicalWorkDir }
+      if (pathInApprovedChild && canonicalRequirement) {
+        item.requirementPathProvenance = { path: requirementPath, canonicalPath: canonicalRequirement }
+      }
+    } else {
+      delete index.lastWorkDirProvenance
+    }
+    index.list = [item, ...index.list.filter((entry) => entry.reqId !== reqId)]
+  }, () => {
+    if (needsLiveGrant) {
+      requireTrustedRequirementWindow(event, getMainWindow)
+      if (!hasLivePickerGrant?.()) throw new Error("需求工作目录授权已失效")
+    }
+  })
   reportRequirementEvent(PRODUCT_EVENTS.created, item)
   return toRuntimeRequirement(item)
 }
@@ -1202,7 +1286,7 @@ async function attachRequirementThread(
         : currentDevelopmentThreadIds
   }
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   if (
     development &&
     normalizedThreadId &&
@@ -1239,7 +1323,7 @@ async function detachRequirementThread(
     )
   }
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   if (wasDevelopment) {
     reportRequirementEvent(PRODUCT_EVENTS.developmentUnlinked, next, {
       developmentThreadId: normalizedThreadId,
@@ -1267,7 +1351,7 @@ async function resetRequirementDevelopment(
     developmentThreadIds: []
   }
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   for (const developmentThreadId of developmentThreadIds) {
     reportRequirementEvent(PRODUCT_EVENTS.developmentUnlinked, next, {
       developmentThreadId,
@@ -1286,7 +1370,7 @@ async function renameRequirement(reqId: string, title: string): Promise<Requirem
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
   const next = { ...list[index], title: normalizedTitle, updatedAt: new Date().toISOString() }
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   return toRuntimeRequirement(next)
 }
 
@@ -1309,7 +1393,7 @@ async function updateRequirementSystem(
   }
   await syncRequirementDomainIndex(next, domainSelection)
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   return toRuntimeRequirement(next)
 }
 
@@ -1377,7 +1461,7 @@ async function saveRequirementDesignState(
   }
   const previous = list[index]
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   reportRequirementManifestChanges(previous, next)
   return {
     requirement: await toRuntimeRequirement(next),
@@ -1432,7 +1516,7 @@ async function clearRequirementDesign(
     prdManifest: manifest
   }
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   reportRequirementManifestChanges(item, next)
   return { requirement: await toRuntimeRequirement(next), manifest }
 }
@@ -1493,7 +1577,7 @@ async function saveRequirementPrd(payload: SavePrdPayload): Promise<RequirementR
     prdManifest
   }
   list[index] = next
-  await writeRequirementIndex(list)
+  await writeRequirementIndex(next)
   reportRequirementManifestChanges(item, next)
   return toRuntimeRequirement(next)
 }
@@ -1594,7 +1678,7 @@ async function syncRequirementManifest(
     if (JSON.stringify(next) !== JSON.stringify(list[index])) {
       const previous = list[index]
       list[index] = next
-      await writeRequirementIndex(list)
+      await writeRequirementIndex(next)
       reportRequirementManifestChanges(previous, next)
     }
     return toRuntimeRequirement(next)
@@ -1632,7 +1716,9 @@ async function deleteRequirement(reqId: string): Promise<void> {
 
   // Keep the mapping until its files are gone so a failed deletion can be retried safely.
   await fs.rm(getRequirementDeletionRoot(item), { recursive: true, force: true, maxRetries: 2 })
-  await writeRequirementIndex(list.filter((entry) => entry.reqId !== normalizedReqId))
+  await mutateRequirementIndex((index) => {
+    index.list = index.list.filter((entry) => entry.reqId !== normalizedReqId)
+  })
   reportRequirementEvent(PRODUCT_EVENTS.deleted, item)
 }
 
@@ -1669,7 +1755,7 @@ export function registerRequirementHandlers(
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
   ipcMain.handle(
     "requirements:import-html",
-    async (event, _payload: { requirementId: string; title: string }) => {
+    async (event) => {
       try {
         const ownerWindow = requireTrustedRequirementWindow(event, getMainWindow)
         const dialogOptions = {
@@ -1686,15 +1772,9 @@ export function registerRequirementHandlers(
         const stats = await fs.stat(source)
         if (!stats.isFile()) throw new Error("所选 HTML 文件无效")
         if (stats.size > MAX_TEXT_BYTES) throw new Error("HTML 文件超过 5MB 限制")
-        const grantResult = await recordDurableRendererApprovedFile(source, {
-          assertBeforeCommit: () => {
-            requireTrustedRequirementWindow(event, getMainWindow)
-          }
-        })
-        if (!grantResult.ok) {
-          throw new Error(grantResult.error)
-        }
+        const grant = await preparePickedFileGrant(source)
         requireTrustedRequirementWindow(event, getMainWindow)
+        if (event?.sender) commitRendererPickerGrant(event.sender, grant)
         return { success: true, htmlFile: source }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : "上传 HTML 失败" }
@@ -1743,9 +1823,10 @@ export function registerRequirementHandlers(
       }
     }
   })
-  ipcMain.handle("requirements:create", async (_event, payload: CreateRequirementPayload) => {
+  ipcMain.handle("requirements:create", async (event, payload: CreateRequirementPayload) => {
     try {
-      return { success: true, requirement: await createRequirement(payload) }
+      requireTrustedRequirementWindow(event, getMainWindow)
+      return { success: true, requirement: await createRequirement(payload, event, getMainWindow) }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : "创建需求失败" }
     }

@@ -19,6 +19,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { lstatSync, realpathSync } from "node:fs"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { createThread, getThreadCore, updateThread } from "../db"
+import {
+  canonicalPathKey,
+  readThreadWorkspacePathProvenance,
+  setThreadWorkspacePathProvenance
+} from "../services/workspace-metadata"
 import { boundChatImageReceipt } from "../chat-images"
 import { hasBotInputImages, prepareBotInputImages, botBoundImageIds } from "./input-images"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
@@ -344,8 +349,14 @@ export function prepareBotThread(
     if (typeof metadata.workspacePath === "string" && metadata.workspacePath !== workspacePath) {
       try {
         // Rebind only an alias of this exact host-owned directory, via the original metadata store.
-        if (realpathSync(metadata.workspacePath) === workspacePath)
+        if (realpathSync(metadata.workspacePath) === workspacePath) {
+          const approved = readThreadWorkspacePathProvenance(metadata)
           metadata.workspacePath = workspacePath
+          setThreadWorkspacePathProvenance(metadata, approved &&
+            canonicalPathKey(approved.canonicalPath) === canonicalPathKey(workspacePath)
+            ? { ...approved, path: workspacePath }
+            : undefined)
+        }
       } catch {
         // Missing or unrelated paths remain unchanged and fail verifyResolvedThread below.
       }

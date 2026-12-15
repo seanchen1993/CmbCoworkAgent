@@ -9,11 +9,13 @@ import {
   resolveHarnessFeatureCurrentStage,
   DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG
 } from "../harness-board/service"
-import { getOpenworkDir } from "../storage"
+import { getOpenworkDir, readGlobalWorkspacePathProvenance } from "../storage"
 import type { Thread } from "../types"
 import { getDefaultModel } from "../ipc/models"
 import { resolveRecentWorkspacePath } from "../ipc/recent-workspace"
 import { validateWorkspaceDirectory } from "./workspace-validation"
+import { canonicalPathKey, setThreadWorkspacePathProvenance } from "./workspace-metadata"
+import { findPersistedWorkspacePathProvenance } from "./workspace-path-provenance"
 
 const settingsStore = new Store({
   name: "settings",
@@ -26,6 +28,7 @@ export async function createThreadService(
 ): Promise<Thread> {
   const threadId = uuid()
   const nextMetadata: Record<string, unknown> = { ...(metadata ?? {}) }
+  delete nextMetadata.workspacePathProvenance
   const harnessFeatureMetadata =
     nextMetadata.harnessFeature &&
     typeof nextMetadata.harnessFeature === "object" &&
@@ -68,9 +71,9 @@ export async function createThreadService(
 
   // An explicit path must not bypass validation or be persisted as a broken session.
   // null/undefined retain the existing workspace-less thread creation behavior.
-  if (nextMetadata.workspacePath !== null && nextMetadata.workspacePath !== undefined) {
-    await validateWorkspaceDirectory(nextMetadata.workspacePath)
-  }
+  const canonicalWorkspace = nextMetadata.workspacePath == null
+    ? undefined
+    : await validateWorkspaceDirectory(nextMetadata.workspacePath)
 
   let harnessContext: Awaited<ReturnType<typeof buildHarnessFeatureAgentContext>> = null
   try {
@@ -125,6 +128,20 @@ export async function createThreadService(
   const title = (nextMetadata.title as string) || `Thread ${new Date().toLocaleDateString()}`
   nextMetadata.title = title
 
+  if (typeof nextMetadata.workspacePath === "string" && canonicalWorkspace) {
+    const workspacePath = nextMetadata.workspacePath
+    if (hasWorkspacePath) {
+      setThreadWorkspacePathProvenance(nextMetadata, findPersistedWorkspacePathProvenance(
+        workspacePath, canonicalWorkspace, settingsStore
+      ))
+    } else {
+      const approved = readGlobalWorkspacePathProvenance(settingsStore)
+      if (approved?.path === workspacePath &&
+        canonicalPathKey(approved.canonicalPath) === canonicalPathKey(canonicalWorkspace)) {
+        setThreadWorkspacePathProvenance(nextMetadata, approved)
+      }
+    }
+  }
   const thread = dbCreateThread(threadId, nextMetadata, {
     newDurableTranscript: true,
     inheritWorkspaceProject: true,
