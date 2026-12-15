@@ -52,7 +52,8 @@ const localStatuses = [
 ] as const
 type LocalStatus = (typeof localStatuses)[number]["value"]
 const spaceStatuses = Object.entries(REQUIREMENT_SPACE_STATUS_LABELS)
-  .filter(([value]) => value !== "CHECKING_SUCCESS")
+  // DEVELOPING is display-only: the Space API does not accept it as a filter.
+  .filter(([value]) => value !== "CHECKING_SUCCESS" && value !== "DEVELOPING")
   .map(([value, label]) => ({ value, label }))
 
 function StatusFilterRow({
@@ -391,14 +392,25 @@ export function RequirementHistoryView({
                   </span>
                 )}
               </form>
-              {sourceFilter === "space" && !spaceOrgLocked && (
-                <RequirementSpaceTreeSelect
-                  namespaces={spaceNamespaces}
-                  organizationTree={spaceOrganizationTree}
-                  selectedOrgId={selectedSpaceOrgId}
-                  loading={requirementSpaceLoading}
-                  onSelect={onSelectSpaceOrgId}
-                />
+              {sourceFilter === "space" && (
+                <div className="flex min-w-0 max-w-full items-center gap-2">
+                  {!spaceOrgLocked && (
+                    <RequirementSpaceTreeSelect
+                      namespaces={spaceNamespaces}
+                      organizationTree={spaceOrganizationTree}
+                      selectedOrgId={selectedSpaceOrgId}
+                      loading={requirementSpaceLoading}
+                      onSelect={onSelectSpaceOrgId}
+                    />
+                  )}
+                  <div
+                    className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+                    role="note"
+                  >
+                    <Info className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span>此处数据与「精益之星 → 交付规划 → 需求池」一致。</span>
+                  </div>
+                </div>
               )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
@@ -422,15 +434,6 @@ export function RequirementHistoryView({
               )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {sourceFilter === "space" && (
-                <div
-                  className="mb-3 flex shrink-0 items-center gap-2 rounded-lg border border-primary/15 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
-                  role="note"
-                >
-                  <Info className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                  <span>此处数据与「精益之星 → 交付规划 → 需求池」一致。</span>
-                </div>
-              )}
               {sourceFilter === "space" ? (
                 <StatusFilterRow
                   key="space"
