@@ -213,6 +213,7 @@ import {
 import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
 import { captureReadingAnchor, trackChatWidthAnchor } from "./chat-scroll-width-anchor"
 import { WelcomeSkills } from "./WelcomeSkills"
+import { WelcomePage } from "./WelcomePage"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
 import { AgentGitCommitDialog, type AgentCommitOutcome } from "./AgentGitCommitDialog"
@@ -9976,6 +9977,17 @@ export function ChatContainer({
     [setShowCustomizeView]
   )
 
+  const handleViewMoreFeaturedSkills = useCallback((): void => {
+    useAppStore.setState({
+      marketInitialTab: "skill",
+      marketInitialSkillCategory: null,
+      marketInitialSkillFilters: ["featured"],
+      marketInitialSkillSearchQuery: null,
+      marketInitialSkillDetailName: null
+    })
+    setShowCustomizeView(true, "market")
+  }, [setShowCustomizeView])
+
   const handleOpenOrganizationSkillMarket = useCallback(
     (skillName?: string): void => {
       useAppStore.setState({
@@ -10475,7 +10487,7 @@ export function ChatContainer({
   const chatMessageListFooter = (
     <div
       data-chat-message-footer
-      className="space-y-4 pt-4 pb-4"
+      className="space-y-4 pt-4 pb-4 empty:hidden"
     >
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
       {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
@@ -10952,12 +10964,13 @@ export function ChatContainer({
               className={cn(
                 "flex-1 min-h-0",
                 surface === "bot" && "bot-chat-scroll",
+                surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && "[&_[data-radix-scroll-area-viewport]]:flex [&_[data-radix-scroll-area-viewport]]:flex-col [&_[data-radix-scroll-area-viewport]>div]:!flex [&_[data-radix-scroll-area-viewport]>div]:flex-1 [&_[data-radix-scroll-area-viewport]>div]:flex-col",
                 restoringChatSessionAnchor && "[&_:is([data-chat-message-row],[data-workflow-card-run-id])]:invisible"
               )}
               ref={scrollRef}
             >
-              <div data-chat-message-inset className={cn("px-4 pt-4", reserveLeftSpace && !sideComposer && "md:pl-[20px]")}>
-                <div className="max-w-3xl mx-auto space-y-4">
+              <div data-chat-message-inset data-welcome-home={surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly} className={cn("px-4 pt-4", surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && "flex flex-1 flex-col justify-center pb-4", reserveLeftSpace && !sideComposer && "md:pl-[20px]")}>
+                <div className={cn("max-w-3xl mx-auto w-full space-y-4", surface === "default" && displayMessages.length === 0 && !isLoading && !historyLoading && "space-y-0")}>
                   {historyLoading && displayMessages.length === 0 && (
                     <div
                       className="flex min-h-[42vh] items-center justify-center px-4"
@@ -10979,8 +10992,13 @@ export function ChatContainer({
                       </div>
                     </div>
                   )}
-                  {welcomePane}
-                  {!sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && (
+                  {surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly
+                    ? <WelcomePage skills={enabledSkillsForSlash} onViewMoreSkills={handleViewMoreFeaturedSkills} onUseSkill={(skill) => {
+                        applySkillSelection(skill)
+                        requestAnimationFrame(() => (botInputRef.current ?? inputRef.current)?.focus())
+                      }} />
+                    : welcomePane}
+                  {surface !== "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && (
                     <WelcomeSkills
                       skills={skills}
                       skillsLoading={skillsLoading}

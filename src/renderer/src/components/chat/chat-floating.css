@@ -23,6 +23,9 @@
 [data-floating-chat="true"] [data-chat-message-inset] {
   padding-top: calc(var(--chat-header-inset, 0px) + 16px);
 }
+[data-floating-chat="true"] [data-chat-message-inset][data-welcome-home="true"] {
+  padding-bottom: calc(var(--chat-composer-inset, 0px) + 16px);
+}
 [data-floating-chat="true"] [data-chat-scroll] > [data-radix-scroll-area-viewport] {
   scroll-padding-top: var(--chat-header-inset, 0px);
   scroll-padding-bottom: calc(var(--chat-composer-inset, 0px) + var(--chat-question-inset, 0px));
