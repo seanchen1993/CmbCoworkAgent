@@ -1,5 +1,10 @@
 import { fetchUserGenerationSplit } from "./user-generation-split"
-import { aggregateProductOperations, PRODUCT_EVENTS, type ProductEventFact } from "../../shared/product-mode-operations"
+import {
+  aggregateProductOperations,
+  fillProductRequirementCreations,
+  PRODUCT_EVENTS,
+  type ProductEventFact
+} from "../../shared/product-mode-operations"
 import { projectAgentProgress } from "./project-agent-progress"
 import { runProjectAnalysisAgent } from "../services/project-analysis-agent"
 import { registerProjectReportHandlers } from "./project-report"
@@ -16706,15 +16711,8 @@ async function inReportRoomScope<T>(
   })
 }
 
-async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
+async function fetchProductModeEvents(filter: Record<string, unknown>[]): Promise<ProductEventFact[]> {
   const pageSize = 2_000
-  const access = requireDashboardProjectModeAccess()
-  const orgFilter = buildProjectModeOrgFilter(opts, access)
-  const filter: Record<string, unknown>[] = [
-    { term: { eventCategory: "product" } },
-    { range: { eventTime: { gte: range.from, lte: range.to } } }
-  ]
-  if (orgFilter) filter.push(orgFilter)
   const events: ProductEventFact[] = []
   let after: unknown[] | undefined
   for (;;) {
@@ -16724,8 +16722,8 @@ async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOpti
       sort: [{ eventTime: "asc" }, { eventId: "asc" }],
       _source: [
         "eventName", "eventTime", "userName", "sapId", "orgName", "pathName", "upperOrgLv1", "upperOrgLv2",
-        "properties.requirementId", "properties.requirementName", "properties.prototypeId",
-        "properties.entrySurface", "properties.systemId"
+        "properties.requirementId", "properties.requirementName", "properties.requirementOrigin",
+        "properties.prototypeId", "properties.entrySurface", "properties.systemId"
       ],
       ...(after ? { search_after: after } : {})
     })) as {
@@ -16742,7 +16740,37 @@ async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOpti
       throw new Error("产品模式事件过多，无法完整统计当前范围")
     }
   }
-  return aggregateProductOperations(events, range)
+  return events
+}
+
+async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
+  const access = requireDashboardProjectModeAccess()
+  const orgFilter = buildProjectModeOrgFilter(opts, access)
+  const scope = [{ term: { eventCategory: "product" } }, ...(orgFilter ? [orgFilter] : [])]
+  const events = await fetchProductModeEvents([
+    ...scope,
+    { range: { eventTime: { gte: range.from, lte: range.to } } }
+  ])
+
+  const data = aggregateProductOperations(events, range)
+  // Look up only missing creation snapshots, using the original access and organization scope.
+  const missingIds = data.localRequirementDetails.filter((row) => row.time === null).map((row) => row.id)
+  const priorCreations: ProductEventFact[] = []
+  const historyBatchSize = 5_000
+  for (let offset = 0; offset < missingIds.length; offset += historyBatchSize) {
+    const batch = await fetchProductModeEvents([
+      ...scope,
+      { term: { eventName: PRODUCT_EVENTS.created } },
+      { terms: { "properties.requirementId": missingIds.slice(offset, offset + historyBatchSize) } },
+      { range: { eventTime: { lt: range.from } } }
+    ])
+    priorCreations.push(...batch)
+  }
+  data.localRequirementDetails = fillProductRequirementCreations(
+    data.localRequirementDetails,
+    priorCreations
+  )
+  return data
 }
 
 function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
@@ -16764,7 +16792,7 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
         properties: { requirementId, ...extra }
       })
     }
-    fact(PRODUCT_EVENTS.created)
+    fact(PRODUCT_EVENTS.created, { requirementName: "本地示例需求 " + (index + 1) })
     if (index % 5 !== 0) fact(PRODUCT_EVENTS.prd)
     if (index % 3 !== 0) fact(PRODUCT_EVENTS.published)
     if (index % 4 !== 0) {
@@ -16772,11 +16800,22 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
     }
     if (index % 2 === 0) fact(PRODUCT_EVENTS.designLinked, { entrySurface: "local_requirement" })
     if (index % 3 === 0) fact(PRODUCT_EVENTS.developmentLinked, { entrySurface: "local_requirement" })
-    if (index % 6 === 0) {
-      fact(PRODUCT_EVENTS.designLinked, { entrySurface: "requirement_space" })
-    }
-    if (index % 8 === 0) {
-      fact(PRODUCT_EVENTS.developmentLinked, { entrySurface: "requirement_space" })
+    if (index % 2 === 0) {
+      const spaceId = "space:mock-team:DEMO-" + (index + 1)
+      const spaceProperties = {
+        requirementId: spaceId,
+        requirementName: "空间示例需求 " + (index + 1),
+        requirementOrigin: "space",
+        entrySurface: "requirement_space"
+      }
+      if (index % 6 === 0) fact(PRODUCT_EVENTS.designLinked, spaceProperties)
+      if (index % 8 === 0) fact(PRODUCT_EVENTS.developmentLinked, spaceProperties)
+      if (index % 10 === 0) {
+        fact(PRODUCT_EVENTS.prototypeBound, {
+          ...spaceProperties,
+          prototypeId: spaceId + ":prototype"
+        })
+      }
     }
   }
   return aggregateProductOperations(events, range)

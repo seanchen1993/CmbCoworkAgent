@@ -88,6 +88,7 @@ export async function completeRequirementDevelopment(input: {
         properties: {
           schemaVersion: 1,
           requirementId: intent.requirementId,
+          requirementName: intent.requirementTitle,
           requirementOrigin: "space",
           entrySurface: "requirement_space",
           developmentThreadId: thread.thread_id

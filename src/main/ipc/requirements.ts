@@ -1175,7 +1175,7 @@ async function createRequirement(
   await saveLastRequirementWorkDir(workDir)
   const list = await readRequirementIndex()
   await writeRequirementIndex([item, ...list.filter((entry) => entry.reqId !== reqId)])
-  reportRequirementEvent(PRODUCT_EVENTS.created, item)
+  reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
   return toRuntimeRequirement(item)
 }
 
