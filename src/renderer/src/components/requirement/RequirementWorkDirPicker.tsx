@@ -36,7 +36,7 @@ export function RequirementWorkDirPicker({
   }
 
   return (
-    <div className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4 dark:bg-muted/20">
+    <div className="rounded-xl border-[1.5px] border-border bg-background-elevated p-4">
       <div className="mb-2 flex items-center gap-2">
         <FolderOpen className="size-4 text-primary" />
         <span className="text-sm font-semibold text-foreground">总需求工作目录</span>

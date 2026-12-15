@@ -10,6 +10,7 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 import { LocalBotHost, type BotRunPort } from "../bots/host"
 import { BotStore } from "../bots/store"
 
@@ -98,6 +99,7 @@ function createGate(
     console,
     exports: {},
     AsyncRWLock, AsyncSemaphore,
+    DESIGN_CAPABILITY_TOOL_NAMES,
     createMiddleware: (config: Middleware) => config,
     ToolMessage,
     workflowRunManager: {
@@ -114,7 +116,11 @@ function createGate(
       | ((
           id: string,
           shellMonitors?: WeakSet<object>,
-          options?: { userInputWithoutToolLock?: boolean; botBrowserToolsOwnFileLock?: boolean; workflowThreadId?: string }
+          options?: {
+            userInputWithoutToolLock?: boolean
+            botBrowserToolsOwnFileLock?: boolean
+            workflowThreadId?: string
+          }
         ) => Middleware),
     withFileLock: undefined as
       | undefined
@@ -122,7 +128,11 @@ function createGate(
   }
   runInNewContext(compiled, context)
   const forQueue = (id: string, workflowThreadId?: string): Middleware =>
-    context.createGate!(id, undefined, { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId })
+    context.createGate!(id, undefined, {
+      userInputWithoutToolLock,
+      botBrowserToolsOwnFileLock,
+      workflowThreadId
+    })
   return Object.assign(forQueue(queueId, options.workflowThreadId), {
     withFileLock: (operation: () => Promise<unknown>) => context.withFileLock!(queueId, operation),
     forQueue
@@ -427,7 +437,7 @@ describe("shared-workspace user input", () => {
     const runtime: BotRunPort = {
       onAvailable: () => () => {},
       acquire: (_bot, task) => ({
-        release() {},
+        release: () => undefined,
         execute: async (signal) => {
           started.push(task.id)
           await gate.wrapToolCall(request("code_exec", task.id), async () => {
@@ -486,7 +496,7 @@ describe("shared-workspace user input", () => {
     const runtime: BotRunPort = {
       onAvailable: () => () => {},
       acquire: (bot, task) => ({
-        release() {},
+        release: () => undefined,
         execute: async (signal) => {
           await gate.wrapToolCall(request("code_exec", task.id), async () => {
             if (bot.id === a.id) {

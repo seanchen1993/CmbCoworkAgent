@@ -31,6 +31,7 @@ export type ThreadStatus = "idle" | "busy" | "interrupted" | "error"
 
 // Agent IPC
 export interface AgentInvokeParams {
+  referencedDesignSnapshotIds?: string[]
   chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
   threadId: string
   streamRequestId?: string
@@ -100,6 +101,7 @@ export type ForkableCheckpoint = SharedForkableCheckpoint
 // Workspace IPC
 export interface WorkspaceSetParams {
   threadId?: string
+  designAttachmentPolicy?: "revoke"
   path: string | null
 }
 

@@ -2,6 +2,8 @@ import fs from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import zlib from "node:zlib"
+import { Writable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import iconv from "iconv-lite"
 import yauzl from "yauzl"
 
@@ -141,15 +143,44 @@ export interface StreamingZipEntryContext {
   relativePath: string
   isDirectory: boolean
   headerSize: number
+  crc32: number
   openStream: () => Promise<NodeJS.ReadableStream>
+}
+
+export async function readZipEntryBounded(
+  entry: StreamingZipEntryContext,
+  maxBytes: number,
+  signal: AbortSignal
+): Promise<Buffer> {
+  signal.throwIfAborted()
+  if (entry.headerSize > maxBytes) throw new Error("ZIP 条目超过大小限制")
+  const chunks: Buffer[] = []
+  let size = 0
+  let crc = 0
+  await pipeline(await entry.openStream(), new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      size += chunk.length
+      if (size > maxBytes || size > entry.headerSize) {
+        done(new Error("ZIP 条目实际展开体积超限"))
+        return
+      }
+      crc = computeCrc32(chunk, crc)
+      chunks.push(chunk)
+      done()
+    }
+  }), { signal })
+  if (size !== entry.headerSize || crc !== entry.crc32) throw new Error("ZIP 条目校验失败")
+  return Buffer.concat(chunks, size)
 }
 
 /** Stream ZIP entries via yauzl with strict path validation, GB18030 fallback, and symlink rejection. */
 export async function visitZipStreaming(
   zipPath: string,
   limits: PackageSizeLimits,
-  onEntry: (entry: StreamingZipEntryContext) => Promise<void>
+  onEntry: (entry: StreamingZipEntryContext) => Promise<void>,
+  options?: { strict?: boolean; signal?: AbortSignal }
 ): Promise<void> {
+  options?.signal?.throwIfAborted()
   const resolvedPath = path.resolve(zipPath)
   const stat = fs.lstatSync(resolvedPath)
   if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -165,6 +196,7 @@ export async function visitZipStreaming(
     const fail = (error: unknown) => {
       if (settled) return
       settled = true
+      options?.signal?.removeEventListener("abort", abort)
       try {
         activeZip?.close()
       } catch {
@@ -175,19 +207,26 @@ export async function visitZipStreaming(
     const finish = () => {
       if (settled) return
       settled = true
+      options?.signal?.removeEventListener("abort", abort)
       resolve()
     }
+    const abort = () => fail(options?.signal?.reason)
+    options?.signal?.addEventListener("abort", abort, { once: true })
 
     yauzl.open(
       resolvedPath,
       { decodeStrings: false, lazyEntries: true, autoClose: true, validateEntrySizes: false },
       (openErr, zipfile) => {
+        if (settled) {
+          zipfile?.close()
+          return
+        }
         if (openErr || !zipfile) {
           fail(openErr ?? new Error("无法打开 ZIP 压缩包"))
           return
         }
         activeZip = zipfile
-        if (zipfile.entryCount > (limits.maxEntries ?? limits.maxFiles * 2)) {
+        if (zipfile.entryCount > (limits.maxEntries ?? limits.maxFiles * (options?.strict ? 1 : 2))) {
           fail(new Error("压缩包文件数量过多"))
           return
         }
@@ -209,7 +248,7 @@ export async function visitZipStreaming(
             const normalizedSlash = rawName.replace(/\\/g, "/")
             const isDirectory = normalizedSlash.endsWith("/")
             limits.validatePath?.(isDirectory ? normalizedSlash.slice(0, -1) : normalizedSlash)
-            if (shouldSkipPackageRelativePath(normalizedSlash)) {
+            if (normalizedSlash === "./" || (!options?.strict && shouldSkipPackageRelativePath(normalizedSlash))) {
               if (!settled) zipfile.readEntry()
               return
             }
@@ -221,6 +260,7 @@ export async function visitZipStreaming(
               relativePath,
               isDirectory,
               headerSize: entry.uncompressedSize,
+              crc32: entry.crc32,
               openStream: () =>
                 new Promise<NodeJS.ReadableStream>((streamResolve, streamReject) => {
                   zipfile.openReadStream(entry, (streamErr, readStream) => {
@@ -246,7 +286,8 @@ export async function visitZipStreaming(
 export async function extractZipStreaming(
   zipPath: string,
   targetRootDir: string,
-  limits: PackageSizeLimits = DEFAULT_PACKAGE_SIZE_LIMITS
+  limits: PackageSizeLimits = DEFAULT_PACKAGE_SIZE_LIMITS,
+  signal?: AbortSignal
 ): Promise<{ files: string[]; totalBytes: number }> {
   fs.mkdirSync(targetRootDir, { recursive: true })
   const realRootDir = fs.realpathSync(targetRootDir)
@@ -254,7 +295,9 @@ export async function extractZipStreaming(
   const seenLower = new Set<string>()
   let totalBytes = 0
 
+  signal?.throwIfAborted()
   await visitZipStreaming(zipPath, limits, async (entry) => {
+    signal?.throwIfAborted()
     if (entry.isDirectory) return
     const key = entry.relativePath.toLowerCase()
     if (seenLower.has(key)) {
@@ -283,23 +326,28 @@ export async function extractZipStreaming(
 
     await new Promise<void>((resolve, reject) => {
       let done = false
+      const cancel = () => abort(signal?.reason)
       const abort = (err: unknown) => {
         if (done) return
         done = true
         const destroyable = readStream as NodeJS.ReadableStream & { destroy?: () => void }
+        signal?.removeEventListener("abort", cancel)
         destroyable.destroy?.()
+        writeStream.once("close", () => reject(err instanceof Error ? err : new Error(String(err))))
         writeStream.destroy()
-        reject(err instanceof Error ? err : new Error(String(err)))
       }
 
       readStream.on("error", abort)
       writeStream.on("error", abort)
-      writeStream.on("finish", () => {
+      writeStream.on("close", () => {
         if (!done) {
           done = true
+          signal?.removeEventListener("abort", cancel)
           resolve()
         }
       })
+      signal?.addEventListener("abort", cancel, { once: true })
+      if (signal?.aborted) cancel()
 
       readStream.on("data", (chunk: Buffer) => {
         entryBytes += chunk.length
@@ -333,6 +381,7 @@ export async function extractZipStreaming(
     files.push(entry.relativePath)
   })
 
+  signal?.throwIfAborted()
   files.sort()
   return { files, totalBytes }
 }

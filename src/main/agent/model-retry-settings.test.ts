@@ -24,6 +24,114 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe("managed session model retries", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 0,
+      statusOverrides: { 432: 0, 433: { timeoutMinutes: 1 }, 403: 5 },
+      unlimitedTimeoutMinutes: null
+    })
+  })
+
+  it.each(["api", "pro", "ultra"])("shares one hour across mixed errors on %s", async (model) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })
+    let attempts = 0
+    const send = vi.fn(async () => {
+      const status = [432, 433, 504, 0][attempts++ % 4]
+      if (!status) throw new TypeError("fetch failed")
+      return new Response(null, { status })
+    })
+    vi.stubGlobal("fetch", send)
+    const onRetry = vi.fn<(info: ModelRetryInfo) => void>()
+    const client = getModelInstance(
+      {
+        id: "test",
+        model,
+        apiKey: "synthetic",
+        baseUrl: endpoint,
+        ...(model === "api" ? {} : { transport: "idle-gateway", idleModelEnvironment: "uat" })
+      },
+      { isManagedSession: () => true, onRetry }
+    )
+    const startedAt = Date.now()
+    const result = client
+      .invoke("hello")
+      .catch((error) => ({ error, elapsed: Date.now() - startedAt }))
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(await result).toMatchObject({
+      elapsed: 60 * 60_000,
+      error: { message: expect.stringContaining("60 分钟") }
+    })
+    expect(attempts).toBeGreaterThan(10)
+    expect(onRetry).toHaveBeenCalled()
+    for (const [info] of onRetry.mock.calls) {
+      expect(info.deadlineAt).toBe(startedAt + 60 * 60_000)
+    }
+  })
+
+  it("starts a new time limit after every success across hours of managed work", async () => {
+    let recovery: number
+    const send = vi.fn(
+      async () => new Response(null, { status: Date.now() < recovery ? 433 : 200 })
+    )
+    vi.stubGlobal("fetch", send)
+    const clear = vi.fn()
+    const request = createRetryingFetch({ isManagedSession: () => true, onRetrySuccess: clear })
+    const start = Date.now()
+    for (let i = 0; i < 4; i++) {
+      recovery = Date.now() + 45 * 60_000
+      const result = request(endpoint)
+      await vi.runAllTimersAsync()
+      expect((await result).status).toBe(200)
+    }
+    expect(Date.now() - start).toBeGreaterThanOrEqual(3 * 60 * 60_000)
+    expect(clear).toHaveBeenCalledTimes(4)
+  })
+
+  it.each([403, 434, 435])("does not extend a terminal HTTP %i error", async (status) => {
+    const send = vi.fn(async () => new Response(null, { status }))
+    vi.stubGlobal("fetch", send)
+    const response = await createRetryingFetch({ isManagedSession: () => true })(endpoint)
+    expect(response.status).toBe(status)
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("cancels managed backoff immediately when the chat is stopped", async () => {
+    const controller = new AbortController()
+    const send = vi.fn(async () => new Response(null, { status: 504 }))
+    vi.stubGlobal("fetch", send)
+    const result = createRetryingFetch({
+      isManagedSession: () => true,
+      onRetry: () => setTimeout(() => controller.abort(), 100)
+    })(endpoint, { signal: controller.signal })
+    const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" })
+    await vi.advanceTimersByTimeAsync(100)
+    await rejected
+    expect(send).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("restores the chat rule before sending a pending retry when management stops", async () => {
+    let managed = true
+    const send = vi.fn(async () => new Response("limited", { status: 432 }))
+    vi.stubGlobal("fetch", send)
+    const clear = vi.fn()
+    const result = createRetryingFetch({
+      isManagedSession: () => managed,
+      onRetry: () => {
+        managed = false
+      },
+      onRetrySuccess: clear
+    })(endpoint)
+    await vi.runAllTimersAsync()
+    expect(await (await result).text()).toBe("limited")
+    expect(clear).toHaveBeenCalledOnce()
+    expect(send).toHaveBeenCalledOnce()
+  })
+})
+
 describe("model HTTP retry settings", () => {
   it.each(["socket", "dns", "timeout", "http"] as const)("hands an exhausted %s request to routing without a checkpoint replay", async (failure) => {
     vi.useRealTimers()

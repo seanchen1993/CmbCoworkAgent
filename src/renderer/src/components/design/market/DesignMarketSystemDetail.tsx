@@ -143,7 +143,7 @@ export function DesignMarketSystemDetail({
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-xl font-semibold text-foreground">{system.name}</h2>
                 {system.status !== "published" && (
-                  <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-800">
+                  <span className="rounded border border-status-warning/40 bg-background px-2 py-0.5 text-xs font-medium text-foreground">
                     {system.status === "admin_removed" ? "已被平台下架" : "已下架"}
                   </span>
                 )}
@@ -168,7 +168,7 @@ export function DesignMarketSystemDetail({
                 可更新至 {formatMarketVersion(system.latestVersion)}
               </span>
             ) : isInstalledAtOrAboveLatest && highestLocalSys ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-xs font-medium text-emerald-700">
+              <span className="inline-flex items-center gap-1 rounded-full border border-status-nominal/40 bg-background px-2.5 py-1 text-xs font-medium text-foreground">
                 <CheckCircle2 className="size-3.5" />
                 {hasLatestSys ? "已下载" : `已下载 ${formatMarketVersion(highestLocalSys.version)}`}
               </span>
@@ -410,7 +410,7 @@ export function DesignMarketSystemDetail({
           </div>
 
           {hideTarget && (
-            <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-4 space-y-2">
+            <div className="space-y-2 rounded-xl border border-status-warning/40 bg-background p-4">
               <p className="text-xs font-medium text-foreground">
                 隐藏模板「{hideTarget.name}」在市场中的展示（记录原因并通知作者 {hideTarget.ownerName}）
               </p>
@@ -507,7 +507,7 @@ export function DesignMarketSystemDetail({
                         </p>
                       )}
                       {tpl.effectiveStatus !== "published" && (
-                        <p className="mt-1 text-[11px] font-medium text-amber-700">
+                        <p className="mt-1 border-s-2 border-status-warning/40 bg-background ps-2 text-[11px] font-medium text-foreground">
                           {tpl.effectiveStatus === "hidden_by_system_owner"
                             ? `已由系统作者隐藏${tpl.visibilityReason ? `：${tpl.visibilityReason}` : ""}`
                             : tpl.effectiveStatus === "parent_unpublished"
@@ -671,7 +671,7 @@ export function DesignMarketSystemDetail({
                   </div>
                   {installed ? (
                     <div className="flex items-center gap-2">
-                      <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2.5 py-1 text-xs font-medium text-emerald-700">
+                      <span className="inline-flex items-center gap-1 rounded-md border border-status-nominal/40 bg-background px-2.5 py-1 text-xs font-medium text-foreground">
                         <CheckCircle2 className="size-3.5" />
                         已下载
                       </span>

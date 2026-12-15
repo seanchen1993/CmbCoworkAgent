@@ -1,4 +1,5 @@
 import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
+import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
 import type { PromptHistoryCursor } from "./prompt-history"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
@@ -799,6 +800,7 @@ export interface ThreadState {
   contextReminder: ContextReminderState
   harnessAgentmdLoadStatus: HarnessAgentmdLoadStatusState | null
   draftInput: string
+  pendingDesignHandoffs?: DesignComposerHandoffs
   draftPromptHistoryCursor?: PromptHistoryCursor
   draftBotWorkReference?: BotWorkReference | null
   draftBotReplyTo?: BotMessageReply | null
@@ -1063,6 +1065,7 @@ export interface ThreadActions {
   setContextReminder: (
     update: ContextReminderState | ((prev: ContextReminderState) => ContextReminderState)
   ) => void
+  setDesignHandoff: (snapshotId: string, handoff?: DesignComposerHandoff) => void
   setDraftInput: (input: string, cursor?: PromptHistoryCursor) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
   setDraftBotWorkReference: (reference: BotWorkReference | null, contents?: Pick<ThreadState,
@@ -6293,6 +6296,18 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 ? update(state.contextReminder ?? createDefaultContextReminderState())
                 : update
           }))
+        },
+        setDesignHandoff: (snapshotId, handoff) => {
+          updateThreadState(threadId, (state) => {
+            if (!handoff && !state.pendingDesignHandoffs?.[snapshotId]) return {}
+            const pendingDesignHandoffs = Object.fromEntries(
+              Object.entries(state.pendingDesignHandoffs ?? {}).filter(([id, pending]) =>
+                id !== snapshotId && Date.parse(pending.expiresAt) > Date.now()
+              )
+            )
+            if (handoff) pendingDesignHandoffs[snapshotId] = handoff
+            return { pendingDesignHandoffs }
+          })
         },
         setDraftInput: (input: string, cursor?: PromptHistoryCursor) => {
           updateThreadState(threadId, (state) => ({

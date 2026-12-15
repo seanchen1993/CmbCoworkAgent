@@ -3590,8 +3590,13 @@ describe("Bot Runtime integration", () => {
     "canonicalizes an existing owned workspace alias without changing thread identity (group=%s)",
     (groupId) => {
       const current = { ...metadata(groupId), workspacePath: "/old-profile/owned-workspace" }
-      fixture.thread.mockReturnValue({ metadata: JSON.stringify(current) })
       const expected = `/synthetic/workspaces/${groupId ? `group-${groupId}` : "a"}`
+      fixture.thread.mockReturnValue({ metadata: JSON.stringify({
+        ...current, workspacePathProvenance: {
+          path: current.workspacePath,
+          canonicalPath: groupId ? "/different/checkout" : expected
+        }
+      }) })
       fixture.realpath.mockReturnValue(expected)
       expect(
         prepareBotThread(
@@ -3603,6 +3608,8 @@ describe("Bot Runtime integration", () => {
       ).toBe(expected)
       const saved = JSON.parse(fixture.update.mock.calls.at(-1)![1].metadata)
       expect(saved).toMatchObject({ ...current, workspacePath: expected })
+      if (groupId || process.platform === "win32") expect(saved).not.toHaveProperty("workspacePathProvenance")
+      else expect(saved.workspacePathProvenance).toEqual({ path: expected, canonicalPath: expected })
       expect(fixture.create).not.toHaveBeenCalled()
     }
   )

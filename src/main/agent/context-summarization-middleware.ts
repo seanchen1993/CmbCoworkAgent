@@ -52,6 +52,8 @@ export interface TruncateArgsSettings {
 export interface CmbSummarizationMiddlewareOptions {
   selectHistory?: (messages: BaseMessage[]) => BaseMessage[]
   chatImageMessageScope?: import("./chat-image-middleware").ChatImageMessageScope
+  projectMessages?: (messages: BaseMessage[]) => BaseMessage[]
+  projectedImageTokens?: (messages: BaseMessage[]) => number
   model: string | BaseChatModel | BaseLanguageModel
   /**
    * Optional non-thinking model used only after a summary response contains no
@@ -1382,7 +1384,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         : null
     // Reserve context for normalized pixels before the final request materializes them.
     const imageTokens = messages.reduce((sum, message) => sum + outboundImageCount(message) * 4096, 0)
-    return countTokensApproximately(countedMessages, toolsArray) + imageTokens
+    return countTokensApproximately(countedMessages, toolsArray) + imageTokens +
+      (systemMessage ? options.projectedImageTokens?.(messages) ?? 0 : 0)
   }
 
   function reportedUsageTokens(message: AIMessage): { total: number; input: number | null } | null {
@@ -2540,9 +2543,10 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       const owner = getStateOwner(request)
       const event = getValidSummarizationEvent(request.state, owner)
       const messages = request.messages ?? []
-      const effectiveMessages = event
+      const rawEffectiveMessages = event
         ? [event.summaryMessage, ...messages.slice(event.cutoffIndex)]
         : messages
+      const effectiveMessages = options.projectMessages?.(rawEffectiveMessages) ?? rawEffectiveMessages
       if (effectiveMessages.length === 0) return handler(request)
 
       const resolvedModel = await getChatModel()
@@ -2619,6 +2623,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         systemAndToolsEstimatedTokens: countTotalTokens([], request.systemMessage, request.tools),
         estimatedTokensAfterArgumentTrimming: totalTokens,
         argumentTrimmingApplied: truncateModified,
+        proactiveProjectionApplied: effectiveMessages !== rawEffectiveMessages,
         ...triggerTokens,
         tokenEstimationMultiplier,
         adjustedTriggerTokens: Math.ceil(triggerTokens.tokens * tokenEstimationMultiplier),
@@ -2649,7 +2654,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           resolvedFallbackModel,
           maxInputTokens,
           owner,
-          effectiveMessages,
+          rawEffectiveMessages,
           diagnostics,
           rejectedRequest
         )

@@ -12,12 +12,12 @@ type RequirementManifestResult = RequirementResult & {
 
 export interface RequirementsApi {
   list: () => Promise<RequirementRuntimeItem[]>
-  getToken: () => Promise<{ success: boolean; token: string; error?: string }>
-  saveToken: (token: string) => Promise<{ success: boolean; error?: string }>
   create: (payload: {
     systemId: string
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
     title: string
     workDir: string
+    allowedSkillNames?: string[]
     source: {
       type: "file" | "text" | "link"
       fileName: string
@@ -26,6 +26,7 @@ export interface RequirementsApi {
       content?: string
       bytes?: ArrayBuffer
       initialDescription?: string
+      skillInstructions?: string
       attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
       backgroundUrls?: string[]
     }
@@ -67,7 +68,7 @@ export interface RequirementsApi {
     error?: string
   }>
   rename: (payload: { reqId: string; title: string }) => Promise<RequirementResult>
-  updateSystem: (payload: { reqId: string; systemId: string }) => Promise<RequirementResult>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string } }) => Promise<RequirementResult>
   saveDesignState: (payload: {
     reqId: string
     needDesign: "" | "0" | "1"

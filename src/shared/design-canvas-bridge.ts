@@ -11,6 +11,9 @@ import type {
   DrawStroke
 } from "../renderer/src/components/design/types"
 
+export const DESIGN_COMMENT_HOVER_STYLE =
+  ".__cm_h{outline:2px solid #111!important;outline-offset:1px!important;box-shadow:0 0 0 4px #fff!important;cursor:crosshair!important}"
+
 export interface DesignCanvasResolvedAnnotations {
   comments: Array<{ id: string; point: DrawPoint | null; orphaned: boolean }>
   draftComment: { point: DrawPoint | null; orphaned: boolean } | null

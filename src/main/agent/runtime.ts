@@ -7,6 +7,8 @@ import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
+import type { DesignHttpObservation } from "../services/design/context-meter"
+import { projectCanvasHistory } from "../services/design/canvas/history-projection"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
@@ -457,6 +459,9 @@ import {
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
 import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
+import { createDesignCapabilityTools, DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
+import type { DesignCapabilityCaller } from "../services/design/capabilities/grant-store"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import { detectJavaProject } from "../lsp"
 import {
   buildAgentsPromptLoadStatusItems,
@@ -732,6 +737,7 @@ const SHARED_TOOL_NAMES = new Set([
   "search_tool",
   "inspect_tool",
   "view_image",
+  ...DESIGN_CAPABILITY_TOOL_NAMES,
   // Different files can progress independently, including while awaiting approval.
   "write_file",
   "edit_file"
@@ -2548,6 +2554,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     summarizationMaxOutputTokens,
     summarizationOverflowMaxOutputTokens,
     onCompactionDiagnostic,
+    canvasContext,
     tools = [],
     systemPrompt,
     middleware: customMiddleware = [],
@@ -2761,6 +2768,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     chatImageMessageScope,
     selectHistory: projectGroupHistory,
     stateOwnerConfigKey: "bot_project_history_owner",
+    ...(canvasContext && { projectMessages: projectCanvasHistory, projectedImageTokens: canvasContext.imageTokens }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -4343,6 +4351,7 @@ export async function retireThreadCheckpointers(threadId: string): Promise<void>
 
 const DEFAULT_RETRY_MAX_ATTEMPTS = MODEL_RETRY_DEFAULT_COUNT + 1
 const RETRY_BASE_DELAY_MS = 1000
+const MANAGED_MODEL_RETRY_MINUTES = 60
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -4368,9 +4377,14 @@ function computeBackoffDelay(attempt: number): number {
 
 export type { FetchErrorInfo } from "../models/model-fetch-error"
 
-/** Hooks invoked by the retrying fetch wrapper so the UI can display/clear status. */
+/** Request retry context and progress callbacks shared by the turn's models. */
 export interface ModelRetryHooks {
+  /** A managed turn can outlive the run when the user stops automatic progression. */
+  isManagedSession?: () => boolean
   onRetry?: (info: ModelRetryInfo) => void
+  onHttpAttempt?: (observation: DesignHttpObservation) => void
+  /** Called when a retry attempt succeeds (fetch returns a non-retryable response).
+   *  The UI should clear the retry indicator immediately on this callback. */
   /** Called just before the retry request is sent. */
   onRetryStart?: (info: ModelRetryInfo) => void
   /** Called when the retry sequence ends. */
@@ -4481,12 +4495,20 @@ async function readModelErrorBody(response: Response): Promise<string | undefine
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
+  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void; purpose?: string },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
   return async (input, init) => {
+    const body = typeof init?.body === "string" ? init.body : undefined
+    const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
+      try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
+      catch { /* Diagnostic hooks must never interfere with the request. */ }
+    }
     const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
-    if (imageRequest?.rejection) return imageRequest.rejection
+    if (imageRequest?.rejection) {
+      observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
+      return imageRequest.rejection
+    }
     const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
     const parentSignal = init?.signal === undefined && input instanceof Request
       ? input.signal
@@ -4495,6 +4517,25 @@ export function createRetryingFetch(
     const retryCount = (count: number | null | undefined): number | undefined =>
       count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
+    const retryPolicy = (status?: number) => {
+      if (hooks?.isManagedSession?.()) {
+        return {
+          managed: true,
+          maxRetries: MODEL_RETRY_UNLIMITED,
+          timeoutMinutes: MANAGED_MODEL_RETRY_MINUTES,
+          override: false
+        }
+      }
+      const rule = status === undefined ? undefined : settings.statusOverrides[status]
+      const limit = typeof rule === "object" ? MODEL_RETRY_UNLIMITED : retryCount(rule)
+      return {
+        managed: false,
+        maxRetries: limit ?? defaultMaxRetries,
+        timeoutMinutes:
+          typeof rule === "object" ? rule.timeoutMinutes : settings.unlimitedTimeoutMinutes,
+        override: limit !== undefined
+      }
+    }
     let pendingRetry: ModelRetryInfo | undefined
     let firstRetryAt: number | undefined
     let deadlineAt: number | undefined
@@ -4547,29 +4588,44 @@ export function createRetryingFetch(
       }), { status, requestId, rawBody })
     }
 
-    const waitBeforeRetry = async (
-      attempt: number,
-      maxRetries: number,
-      reason: string,
-      timeoutMinutes: number | null,
-      httpFailure?: typeof lastHttpFailure
-    ): Promise<void> => {
-      const now = Date.now()
-      firstRetryAt ??= now
-      if (maxRetries === MODEL_RETRY_UNLIMITED && timeoutMinutes !== null) {
+    const setRetryDeadline = (policy: ReturnType<typeof retryPolicy>): void => {
+      const { maxRetries, timeoutMinutes } = policy
+      if (
+        firstRetryAt !== undefined &&
+        maxRetries === MODEL_RETRY_UNLIMITED &&
+        timeoutMinutes !== null
+      ) {
         activeTimeoutMinutes = timeoutMinutes
         deadlineAt = firstRetryAt + timeoutMinutes * 60_000
       } else {
         activeTimeoutMinutes = undefined
         deadlineAt = undefined
       }
+    }
+    const waitBeforeRetry = async (
+      attempt: number,
+      policy: ReturnType<typeof retryPolicy>,
+      reason: string,
+      httpFailure?: typeof lastHttpFailure
+    ): Promise<boolean> => {
+      const now = Date.now()
+      firstRetryAt ??= now
+      const { maxRetries } = policy
+      setRetryDeadline(policy)
       lastHttpFailure = httpFailure
       const retryAt = now + computeBackoffDelay(attempt)
       const delayMs = Math.max(0, Math.min(retryAt, deadlineAt ?? retryAt) - now)
       console.warn(`[Runtime] fetch ${reason}, retry ${attempt}/${maxRetries} after ${delayMs}ms`)
-      if (delayMs === 0) return
+      if (delayMs === 0) return true
       showRetry({ attempt, maxRetries, reason, delayMs, phase: "waiting", retryAt, deadlineAt })
       await sleep(delayMs, parentSignal)
+      // Stopping managed mode keeps the chat alive. Check its own limit before sending again.
+      if (!policy.managed) return true
+      const current = retryPolicy(httpFailure?.status)
+      if (current.managed) return true
+      setRetryDeadline(current)
+      if (pendingRetry) Object.assign(pendingRetry, { maxRetries: current.maxRetries, deadlineAt })
+      return current.maxRetries === MODEL_RETRY_UNLIMITED || attempt <= current.maxRetries
     }
 
     // Capture the raw error body before the SDK consumes it. The OpenAI SDK only
@@ -4672,10 +4728,11 @@ export function createRetryingFetch(
         parentSignal?.removeEventListener("abort", onParentAbort)
       }
 
+      const attemptStartedAt = Date.now()
+      let observed = false
       try {
         const requestedStream =
           typeof init?.body === "string" && init.body.includes('"stream":true')
-        const attemptStartedAt = Date.now()
         // Observe only attempts submitted to fetch, after cancellation checks.
         const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
         if (pendingRetry) {
@@ -4684,6 +4741,15 @@ export function createRetryingFetch(
         parentSignal?.throwIfAborted()
         if (retryTimeExpired()) return retryTimeoutResponse()
         const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
+        observed = true
+        observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
+
+        // Keep the timer active while a buffered success body is consumed.
+        // The SDK owns streaming successes after headers; a 485 remains
+        // abortable while its gateway error body is inspected.
+        const bufferedSuccess = deadlineAt !== undefined && res.status < 400 && Boolean(res.body) &&
+          !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")
+        if (res.status !== 485 && !bufferedSuccess) cleanup()
         if (retryTimeExpired()) {
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
@@ -4704,8 +4770,7 @@ export function createRetryingFetch(
           let response = res
           // Streaming successes go straight to the SDK. A buffered completion
           // only succeeds once all its bytes arrive within the retry budget.
-          if (deadlineAt !== undefined && res.body &&
-              !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")) {
+          if (bufferedSuccess && res.body) {
             const body = res.body.pipeThrough(new TransformStream(), { signal: attemptCtrl.signal })
             const bytes = await new Response(body).arrayBuffer()
             if (retryTimeExpired()) return retryTimeoutResponse()
@@ -4717,12 +4782,9 @@ export function createRetryingFetch(
           clearRetry()
           return response
         }
-        const rule = settings.statusOverrides[res.status]
-        const retryLimit = typeof rule === "object" ? MODEL_RETRY_UNLIMITED : retryCount(rule)
-        const timeoutMinutes = typeof rule === "object" ? rule.timeoutMinutes : settings.unlimitedTimeoutMinutes
-        const maxRetries = retryLimit ?? defaultMaxRetries
-        const retryableByDefault = isRetryableStatus(res.status)
-        let retryable = retryableByDefault || retryLimit !== undefined
+        const policy = retryPolicy(res.status)
+        const { maxRetries } = policy
+        let retryable = isRetryableStatus(res.status) || policy.override
         let capturedBody: Promise<string | undefined> | undefined
         if (retryable || res.status === 485) {
           // Leave context overflow and Maodou quota errors to their existing handlers.
@@ -4744,21 +4806,30 @@ export function createRetryingFetch(
           return response
         }
 
-        // Drain body to free the connection before retrying.
-        try {
-          await res.arrayBuffer()
-        } catch {
-          /* ignore */
+        // readModelErrorBody drained a clone. Keep the original available if managed mode stops.
+        if (!policy.managed) {
+          try {
+            await res.arrayBuffer()
+          } catch {
+            /* ignore */
+          }
         }
         cleanup()
         parentSignal?.throwIfAborted()
 
-        await waitBeforeRetry(attempt, maxRetries, `HTTP ${res.status}`, timeoutMinutes, {
+        const retry = await waitBeforeRetry(attempt, policy, `HTTP ${res.status}`, {
           status: res.status,
           requestId: res.headers.get("x-request-id") ?? undefined
         })
+        if (!retry) {
+          clearRetry()
+          return await prepareErrorResponse(res, capturedBody)
+        }
+        if (policy.managed) void res.body?.cancel().catch(() => {})
       } catch (err) {
         cleanup()
+        if (!observed) observe({ attempt, elapsedMs: Date.now() - attemptStartedAt,
+          code: err instanceof Error && err.name === "TimeoutError" ? "model_timeout" : undefined })
 
         // Parent signal aborted (user cancel) — propagate immediately, no retry.
         if (parentSignal?.aborted) {
@@ -4773,11 +4844,14 @@ export function createRetryingFetch(
         const rawMsg = err instanceof Error ? err.message : String(err)
         const reason = isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
 
-        if (defaultMaxRetries !== MODEL_RETRY_UNLIMITED && attempt > defaultMaxRetries) {
+        const policy = retryPolicy()
+        if (
+          (policy.maxRetries !== MODEL_RETRY_UNLIMITED && attempt > policy.maxRetries) ||
+          !(await waitBeforeRetry(attempt, policy, reason || "network error"))
+        ) {
           clearRetry()
           throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
         }
-        await waitBeforeRetry(attempt, defaultMaxRetries, reason || "network error", settings.unlimitedTimeoutMinutes)
       } finally {
         cleanup()
         if (parentSignal?.aborted) clearRetry()
@@ -5029,7 +5103,7 @@ export function getModelInstance(
   const modelFetch = createRetryingFetch(
     retryHooks,
     maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, allowImages: purpose === "agent" &&
+    { threadId: captureThreadId, validateImageAccess, purpose, allowImages: purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -5142,6 +5216,7 @@ function applyDeployUnitMappingsToAgentmdLoadStatus(
 
 export interface CreateAgentRuntimeOptions {
   validateChatDocument?: () => void
+  canvasContext?: { imageTokens?: (messages: BaseMessage[]) => number }
   /** Optional working-context budget; does not change the provider output limit. */
   contextBudgetTokens?: number
   /** Internal inheritance override; absent on top-level runs to capture the global setting. */
@@ -5244,6 +5319,10 @@ export interface CreateAgentRuntimeOptions {
   imDeliveryContext?: ScheduledTaskImDeliveryContext
   /** Skip the manage_skill tool (disable skill evolution for scheduled/heartbeat agents) */
   noSkillEvolutionTool?: boolean
+  /** Keep the built-in design capability tools out of isolated design runtimes. */
+  noDesignCapabilityTools?: boolean
+  /** Host-owned design access for the persisted conversation, including its leaf agents. */
+  designAccess?: { service: DesignCapabilityService; caller: DesignCapabilityCaller }
   /** Enable the interactive user-input tool. Only foreground, user-invoked runs should set this. */
   enableRequestUserInput?: boolean
   /** Trusted Bot presentation only; ordinary callers retain the original question schema. */
@@ -5372,6 +5451,7 @@ export interface CreateAgentRuntimeOptions {
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   /** Optional domain check on effective write_file/edit_file content before any write. */
+  validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Extra tools appended to the runtime tool list (e.g. a workflow subagent's structured_output). */
   additionalTools?: DynamicStructuredTool[]
@@ -5818,6 +5898,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    validateFileRead: options.validateFileRead,
     validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
     // it (same snapshot, readonly-sandbox downgrade and role limits); standard
@@ -6473,8 +6554,28 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
     )
   }
 
+  if (!options.noDesignCapabilityTools && options.designAccess) {
+    extraTools.push(...createDesignCapabilityTools({
+      ...options.designAccess,
+      abortSignal: sideConversationSignal ?? options.abortSignal
+    }))
+  }
+
   if (options.additionalTools?.length) {
     extraTools.push(...(options.additionalTools as unknown as RuntimeTool[]))
+  }
+
+  // Detached leaves have their own tool policy and abort signal. Their design
+  // access retains the persisted caller and the parent runtime's design-tool ceiling.
+  const filesystemToolDenials = options.filesystemAccess &&
+    blockedToolNamesForAccess(options.filesystemAccess)
+  const inheritedDesignOptions = options.designAccess && {
+    designAccess: options.designAccess,
+    noDesignCapabilityTools: options.noDesignCapabilityTools,
+    blockedToolNames: DESIGN_CAPABILITY_TOOL_NAMES.filter((name) =>
+      runtimeBlockedToolNames.has(name) || filesystemToolDenials?.has(name) ||
+      (options.allowedToolNames !== undefined && !options.allowedToolNames.includes(name))
+    )
   }
 
   if (hasWorkflowTool) {
@@ -6551,6 +6652,7 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
               memoryEnabled: memoryEnabledForThread,
               sharedTaskContext,
               capabilityService: options.capabilityService,
+              ...inheritedDesignOptions,
               agentMode: "normal",
               traceContext: subagentOptions.traceContext,
               disableSubagents: true,
@@ -7185,6 +7287,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7264,6 +7367,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7632,7 +7736,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     triggerTokens,
     keepTokens,
     inputBudgetTokens: mainModelInputBudget
-  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens, options.contextBudgetTokens)
+  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens,
+    options.contextBudgetTokens ?? (options.canvasContext ? 48_000 : undefined))
   const summaryMaxOutputTokens = Math.min(
     configuredMaxOutputTokens,
     CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS
@@ -7737,6 +7842,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       modelId: customConfig.id,
       model: customConfig.model
     }),
+    canvasContext: options.canvasContext,
     tools: mainTools,
     subagentDefaultTools: workerTools,
     subagents: coordinatorSubagents,

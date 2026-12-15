@@ -945,7 +945,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
       coordinatorInternalNotification,
       userMessageId,
       managedAutoSendRunId,
-      payload.config?.configurable?.chat_images as import("../../../shared/file-attachment").SubmittedChatImage[] | undefined
+      payload.config?.configurable?.chat_images as import("../../../shared/file-attachment").SubmittedChatImage[] | undefined,
+      payload.config?.configurable?.referenced_design_snapshot_ids as string[] | undefined
     )
   }
 
@@ -1514,7 +1515,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
     coordinatorInternalNotification = false,
     userMessageId?: string,
     managedAutoSendRunId?: string,
-    chatImages?: import("../../../shared/file-attachment").SubmittedChatImage[]
+    chatImages?: import("../../../shared/file-attachment").SubmittedChatImage[],
+    referencedDesignSnapshotIds?: string[]
   ): AsyncGenerator<StreamEvent> {
     // Create a queue to buffer events from IPC
     const eventQueue = new CursorQueue<QueuedStreamEvent>()
@@ -1593,6 +1595,12 @@ export class ElectronIPCTransport implements UseStreamTransport {
     }
     this.deferredStreamEventSink = enqueueStreamEvent
 
+    const attachments: [
+      chatImages?: import("../../../shared/file-attachment").SubmittedChatImage[],
+      referencedDesignSnapshotIds?: string[]
+    ] = referencedDesignSnapshotIds?.length
+      ? [chatImages?.length ? chatImages : undefined, referencedDesignSnapshotIds]
+      : chatImages?.length ? [chatImages] : []
     const subscribeToIPCEvents = (onEvent: (ipcEvent: AgentIPCEvent) => void): (() => void) =>
       managedAutoSendRunId
         ? window.api.agent.observeManagedAutoSendStream(managedAutoSendRunId, onEvent)
@@ -1605,7 +1613,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
             agentMode,
             coordinatorInternalNotification,
             userMessageId,
-            ...(chatImages?.length ? [chatImages] as const : [])
+            ...attachments
           )
     const cleanup = subscribeToIPCEvents((ipcEvent) => {
       if (terminalReceived) return

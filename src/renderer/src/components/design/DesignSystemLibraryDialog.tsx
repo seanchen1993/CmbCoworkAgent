@@ -174,11 +174,11 @@ export function DesignSystemLibraryDialog({
     if (requestId) void window.api.design.cancelSystemExtraction(requestId).catch(() => {})
     setWorking(false)
   }
-  const clearBrowser = () => {
+  const clearBrowser = (closeDrawer = true) => {
     if (confirmationId.current) {
       clearBrowserPageConfirmation(confirmationId.current)
       confirmationId.current = null
-      closeResourcePanelOverlay("browser")
+      if (closeDrawer) closeResourcePanelOverlay("browser")
     }
     if (mounted.current) setBrowserActive(false)
   }
@@ -368,9 +368,9 @@ export function DesignSystemLibraryDialog({
     const id = crypto.randomUUID()
     confirmationId.current = id
     setBrowserActive(true)
-    const cancel = () => {
+    const cancel = ({ closeDrawer = true }: { closeDrawer?: boolean } = {}) => {
       stopCapture()
-      clearBrowser()
+      clearBrowser(closeDrawer)
     }
     setBrowserPageConfirmation({
       id,
@@ -386,7 +386,6 @@ export function DesignSystemLibraryDialog({
       onConfirm: () => {
         void extract("current-browser")
       },
-      onConfirmRestricted: () => {},
       onCancel: cancel,
       onEditUrl: cancel
     })
@@ -675,7 +674,7 @@ export function DesignSystemLibraryDialog({
                               setSelectedId(event.target.value)
                               setError(null)
                             }}
-                            className="rounded border border-border bg-background px-2 py-1 text-xs"
+                            className="rounded border border-border bg-background px-2 py-1 text-xs text-foreground"
                           >
                             {currentMarketVersions.map((ver) => (
                               <option key={ver.id} value={ver.id}>
@@ -687,8 +686,8 @@ export function DesignSystemLibraryDialog({
                         )}
                       </div>
                       {confirmRemoveMarket && confirmRemoveMarket.id === currentSystem.id && (
-                        <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-2">
-                          <p className="font-medium text-amber-900">
+                        <div className="mt-3 space-y-2 rounded-lg border border-status-warning/40 bg-background p-3 text-xs">
+                          <p className="font-medium text-foreground">
                             移除「{confirmRemoveMarket.name}」后，将有 {confirmRemoveMarket.affectedCount} 个本地模板失去可用兼容版本并提示补齐（历史设计仍可读取）。
                           </p>
                           <div className="flex gap-2">

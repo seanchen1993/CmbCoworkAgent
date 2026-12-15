@@ -8,6 +8,7 @@ out
 *.log*
 *.tsbuildinfo
 package-lock.json
+!/apps/design-canvas/package-lock.json
 release
 resources/bin/win32/codex.exe
 .idea/

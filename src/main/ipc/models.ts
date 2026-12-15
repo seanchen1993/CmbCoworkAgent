@@ -19,12 +19,12 @@ import {
 import { isValidTaskCommitCard } from "../../shared/task-commit-binding"
 import { isBtwThreadId } from "../../shared/btw-chat"
 import { randomUUID } from "crypto"
-import { getDb, getPersistedThreadWorkspaceBindings, getThreadCore as getThreadCoreSync } from "../db"
+import { getDb, getPersistedThreadWorkspaceBindings, getRendererReadableThreadWorkspacePaths, getThreadCore as getThreadCoreSync } from "../db"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { execFile, spawn } from "child_process"
 import { promisify } from "util"
-import { getWindowsSandboxMode } from "../storage"
+import { getWindowsSandboxMode, readGlobalWorkspacePathProvenance, writeGlobalWorkspaceBinding } from "../storage"
 import { workflowRunManager } from "../agent/workflow/run-manager"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ModelConfig, Provider, WorkspaceSetParams, WorkspaceLoadParams } from "../types"
@@ -38,9 +38,8 @@ import {
   stopWatching
 } from "../services/workspace-watcher"
 import { trackEvent } from "../services/event-reporter"
-import { measureForCommit } from "../services/adoption-tracker"
 import { scheduleMarkCodeAdoptionCommitsPushed } from "../services/code-adoption-push-updater"
-import { CMBDEVCLAW_INTERNAL_GIT_ENV, markInAppCommitProcessed } from "../services/git-hook-service"
+import { CMBDEVCLAW_INTERNAL_GIT_ENV, recordInAppCommitForAdoption } from "../services/git-hook-service"
 import { getTracesDir, parseStoredTraceLine } from "../agent/trace/collector"
 import {
   coordinatorWorkerManager,
@@ -90,7 +89,10 @@ import { withoutGitRepositoryOverrides } from "../services/git-environment"
 import { prepareGitPanelWrite, type GitPanelWritePreparation } from "../services/git-worktree-write-gate"
 import { gitReadRequestCoordinator, type GitReadFamily } from "./git-read-request-coordinator"
 import {
+  attachmentExtensions,
+  attachmentFormatLabel,
   chatImageExtensions,
+  type SelectedDocumentGrantParseRequest,
   chatUploadExtensions,
   chatUploadLabel,
   MAX_ATTACHMENT_FILE_BYTES,
@@ -105,7 +107,10 @@ import {
 } from "../../shared/file-attachment"
 import type { ParsedAttachment } from "../file-parser"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
-import { assertChatAttachmentWindow } from "./chat-attachment-window"
+import { validateWorkspaceDirectory } from "../services/workspace-validation"
+import { assertChatAttachmentWindow, chatWindowForSender } from "./chat-attachment-window"
+import { canonicalDesignWorkspace } from "../services/design/capabilities/grant-store"
+import type { DesignWorkspaceTransition } from "../services/design/capabilities/service"
 import {
   issueExternalFileReadGrant,
   resolveExternalFileReadGrant,
@@ -127,16 +132,15 @@ import {
   StableBoundedReadError
 } from "../services/stable-file-handle"
 import {
-  authorizeRendererPickedFile,
+  commitRendererPickerGrant,
   doesPickedPathCoverTarget,
-  getDurableRendererFileGrants,
+  preparePickedDirectoryGrant,
+  preparePickedFileGrant,
   readAuthorizedRendererFile,
-  recordDurableRendererApprovedDirectory,
-  recordDurableRendererApprovedFile,
   RendererFileAccessDeniedError,
-  type DurableDirectoryGrant,
-  type DurableFileGrant
+  type ConfiguredRendererRoot
 } from "../services/renderer-file-read-auth"
+import { findPersistedWorkspacePathProvenance } from "../services/workspace-path-provenance"
 import { mutateLatestThreadMetadata, parseThreadMetadata } from "../services/thread-metadata"
 import { withThreadRunMutationLock } from "./thread-run-mutation-lock"
 import { LatestRequestGate } from "../services/latest-request-gate"
@@ -145,7 +149,9 @@ import { mergeRecordedLlmFileMetadata } from "../services/llm-file-metadata-merg
 import {
   bindThreadWorkspace,
   bindThreadWorktree,
+  canonicalPathKey,
   clearThreadWorktreeBinding,
+  readThreadWorkspacePathProvenance,
   findCanonicalPersistedWorkspaceBindingConflict,
   matchesExpectedWorktreeIdentity,
   persistedWorkspaceBindingSnapshotEquals,
@@ -228,6 +234,7 @@ let recentWorkspaceSelectionEpoch = 0
 
 interface ManualWorktreeCreateResult {
   success: boolean
+  canceled?: true
   path?: string
   branch?: string
   baseBranch?: string
@@ -3802,6 +3809,7 @@ async function getCommitStats(
 }
 
 interface PublishedTaskCommit {
+  gitRoot: string
   threadId: string
   workspacePath: string
   worktreePath: string
@@ -3829,6 +3837,7 @@ export async function recordPublishedTaskCommit(
   if (relative) notifyWorkspaceFilesChanged(threadId, workspacePath, "meta")
   const insideWorkspace =
     relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)
+  await recordInAppCommitForAdoption(publication.gitRoot, commitSha, commitTimeMs)
   if (origin !== "agent-dialog" || !insideWorkspace) {
     await recordGitCommitHistoryAsync({
       workspacePath: origin === "panel" && insideWorkspace ? workspacePath : worktreePath,
@@ -3837,10 +3846,6 @@ export async function recordPublishedTaskCommit(
       fullMessage: message
     })
   }
-  // Empty snapshots tell the adoption tracker to read the actual committed blobs
-  // from this SHA. The current index can contain unrelated work or a later commit.
-  await measureForCommit([], commitSha, commitTimeMs, worktreePath)
-  await markInAppCommitProcessed(worktreePath, commitSha)
   const stats = await getCommitStats(worktreePath, commitSha, { silent: true })
   trackGitEventWithSkills("git.commit.created", threadId, {
     repoPath: worktreePath,
@@ -4775,9 +4780,94 @@ function modelProvidersFromConfigs(configs: ReturnType<typeof getModelConfigs>):
 export function registerModelHandlers(
   ipcMain: IpcMain,
   getMainWindow: () => BrowserWindow | null = () => null,
-  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
+  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false,
+  designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
+    "workspaceTransition" | "commitWorkspaceTransition"> | undefined
 ): void {
   const workspaceScanCleanupOwners = new Set<number>()
+  type DesignWorkspaceDecision =
+    | { canceled: true }
+    | { canceled: false; plan?: DesignWorkspaceTransition; preserve: boolean; prompted?: boolean }
+
+  async function canonicalWorktreeDestination(destination: string): Promise<string | null> {
+    const existing = await canonicalDesignWorkspace(destination)
+    if (existing) return existing
+    const parent = await canonicalDesignWorkspace(path.dirname(destination))
+    return parent ? normalizeGitWorkspacePathKey(path.join(parent, path.basename(destination))) : null
+  }
+
+  async function askAboutDesignWorkspace(
+    event: IpcMainInvokeEvent,
+    threadId: string,
+    incarnation: ThreadIncarnation,
+    previous: unknown,
+    destination: string | null,
+    options: { plannedWorktree?: boolean; revokeOnly?: boolean; isCurrent?: () => boolean } = {}
+  ): Promise<DesignWorkspaceDecision> {
+    const service = designCapabilities?.()
+    if (!service) return { canceled: false, preserve: false }
+    const from = await canonicalDesignWorkspace(previous)
+    const to = destination && options.plannedWorktree
+      ? await canonicalWorktreeDestination(destination)
+      : await canonicalDesignWorkspace(destination)
+    if (options.isCurrent && !options.isCurrent()) return { canceled: true }
+    const plan = service.workspaceTransition({ threadId, incarnation }, from, to)
+    if (!plan.grants.length || options.revokeOnly) return { canceled: false, plan, preserve: false }
+    const window = chatWindowForSender(event, getMainWindow)
+    if (!window || typeof dialog.showMessageBox !== "function") return { canceled: true }
+    const canPreserve = !!to && plan.grants.some(grant => grant.mode === "push")
+    const buttons = canPreserve ? ["保留设计快照", "撤销设计快照", "取消"] : ["撤销设计快照", "取消"]
+    const cancelId = buttons.length - 1
+    const { response } = await dialog.showMessageBox(window, {
+      type: "question", title: "切换工作区", message: "此会话有设计快照",
+      detail: canPreserve
+        ? `${destination}
+可将从画布附加的快照保留到新工作区。会话从工作区发现的快照会被撤销。`
+        : "切换工作区会撤销现有设计快照。",
+      buttons, defaultId: cancelId, cancelId, noLink: true
+    })
+    if (!chatWindowForSender(event, getMainWindow) || response < 0 || response >= cancelId) {
+      return { canceled: true }
+    }
+    return { canceled: false, plan, preserve: canPreserve && response === 0, prompted: true }
+  }
+
+  async function prepareDesignWorkspaceCommit(
+    event: IpcMainInvokeEvent,
+    decision: Extract<DesignWorkspaceDecision, { canceled: false }>,
+    previous: unknown,
+    destination: string | null
+  ): Promise<(commit: () => void) => void> {
+    const { plan } = decision
+    const service = designCapabilities?.()
+    if (!plan || !service) return commit => commit()
+    if (decision.prompted) assertChatAttachmentWindow(event, getMainWindow)
+    const [from, to] = await Promise.all([
+      canonicalDesignWorkspace(previous), canonicalDesignWorkspace(destination)
+    ])
+    if (!plan.grants.length) {
+      return commit => {
+        // An attachment can arrive after preflight. A real workspace change then needs a new decision.
+        if (service.workspaceTransition(plan, from, to).grants.length) {
+          throw new Error("设计附件已变更，请重新选择工作区")
+        }
+        commit()
+      }
+    }
+    if (from !== plan.from || (decision.preserve && to !== plan.to)) {
+      throw new Error("工作区已变更，请重新选择")
+    }
+    return commit => {
+      if (decision.prompted) assertChatAttachmentWindow(event, getMainWindow)
+      const latest = getThreadCoreSync(plan.threadId)
+      assertThreadIncarnationCurrent(latest, plan.incarnation)
+      if (parseThreadMetadata(latest?.metadata).workspacePath !== previous) {
+        throw new Error("工作区已变更，请重新选择")
+      }
+      service.commitWorkspaceTransition({ ...plan, to }, decision.preserve, commit)
+    }
+  }
+
   // A panel enumerates its task's repositories once, then reads each checkout in
   // parallel. Keep that membership per renderer and task; revalidate the live
   // workspace, real checkout and branch on every manual write.
@@ -4793,6 +4883,7 @@ export function registerModelHandlers(
     }
     return manualWorkspaceTarget(workspacePath, requested)
   }
+
   // List all effective models.
   ipcMain.handle("models:list", () => {
     return getModelConfigs().map(toRendererModelConfig)
@@ -5096,7 +5187,7 @@ export function registerModelHandlers(
   // Set workspace path for a thread (stores in thread metadata)
   ipcMain.handle(
     "workspace:set",
-    async (event, { threadId, path: newPath }: WorkspaceSetParams) => {
+    async (event, { threadId, path: newPath, designAttachmentPolicy }: WorkspaceSetParams) => {
       const mutationKey = threadId ?? GLOBAL_WORKSPACE_MUTATION_KEY
       const mutationGeneration = workspaceMutationGate.begin(mutationKey)
       let expectedThreadIncarnation: ThreadIncarnation | null = null
@@ -5110,13 +5201,19 @@ export function registerModelHandlers(
           if (newPath) {
             const ready = await prepareWorkspaceSelectionSandbox(newPath, parentWindow)
             if (!ready) return null
+            const canonical = await validateWorkspaceDirectory(newPath).catch(() => undefined)
             if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
               return store.get("workspacePath", null) as string | null
             }
-            store.set("workspacePath", newPath)
+            const existing = readGlobalWorkspacePathProvenance(store)
+            const provenance = existing?.path === newPath &&
+              (!canonical || canonicalPathKey(existing.canonicalPath) === canonicalPathKey(canonical))
+              ? existing
+              : findPersistedWorkspacePathProvenance(newPath, canonical, store)
+            writeGlobalWorkspaceBinding(newPath, provenance, store)
             recentWorkspaceSelectionEpoch++
           } else {
-            store.delete("workspacePath")
+            writeGlobalWorkspaceBinding(null, undefined, store)
             recentWorkspaceSelectionEpoch++
           }
           return newPath
@@ -5142,7 +5239,14 @@ export function registerModelHandlers(
         if (newPath) {
           const ready = await prepareWorkspaceSelectionSandbox(newPath, parentWindow)
           if (!ready) return null
+          const canonical = await validateWorkspaceDirectory(newPath).catch(() => undefined)
           if (!isCurrentMutation()) return readCurrentPath()
+          const designDecision = await askAboutDesignWorkspace(
+            event, threadId, workspaceSetIncarnation, metadata.workspacePath, newPath,
+            { revokeOnly: designAttachmentPolicy === "revoke", isCurrent: isCurrentMutation }
+          )
+          if (!isCurrentMutation()) return readCurrentPath()
+          if (designDecision.canceled) return null
           let watcherStart: Promise<"existing" | "started" | "failed" | "superseded"> | undefined
           let committed = false
           await workflowRunManager.withThreadTransitionLease(threadId, () =>
@@ -5164,9 +5268,16 @@ export function registerModelHandlers(
               }
               await assertWorkspaceSwitchAllowed(threadId, latestMetadata.workspacePath, newPath)
               if (!isCurrentMutation()) return
-              mutateLatestThreadMetadata(threadId, (current) => {
-                bindThreadWorkspace(current, newPath)
-              })
+              const commit = await prepareDesignWorkspaceCommit(event, designDecision, latestMetadata.workspacePath, newPath)
+              if (!isCurrentMutation()) return
+              commit(() => mutateLatestThreadMetadata(threadId, current => {
+                const existing = readThreadWorkspacePathProvenance(current)
+                const provenance = existing?.path === newPath &&
+                  (!canonical || canonicalPathKey(existing.canonicalPath) === canonicalPathKey(canonical))
+                  ? existing
+                  : findPersistedWorkspacePathProvenance(newPath, canonical, store)
+                bindThreadWorkspace(current, newPath, provenance ?? null)
+              }))
               recentEpoch = ++recentWorkspaceSelectionEpoch
               // Calling startWatching here advances its generation before releasing the lease. The
               // potentially slow worker startup is awaited outside so workspace B can supersede A.
@@ -5188,9 +5299,15 @@ export function registerModelHandlers(
           if (!publication.committed) return publication.currentWorkspacePath
           // Only the still-current selection may become the default for a newly created thread.
           if (recentEpoch > 0 && recentWorkspaceSelectionEpoch === recentEpoch) {
-            store.set("workspacePath", newPath)
+            writeGlobalWorkspaceBinding(publication.currentWorkspacePath, readThreadWorkspacePathProvenance(currentMetadata), store)
           }
         } else {
+          const designDecision = await askAboutDesignWorkspace(
+            event, threadId, workspaceSetIncarnation, metadata.workspacePath, newPath,
+            { revokeOnly: designAttachmentPolicy === "revoke", isCurrent: isCurrentMutation }
+          )
+          if (!isCurrentMutation()) return readCurrentPath()
+          if (designDecision.canceled) return null
           let committed = false
           await workflowRunManager.withThreadTransitionLease(threadId, () =>
             withThreadRunMutationLock(threadId, async () => {
@@ -5211,9 +5328,9 @@ export function registerModelHandlers(
               }
               await assertWorkspaceSwitchAllowed(threadId, latestMetadata.workspacePath, newPath)
               if (!isCurrentMutation()) return
-              mutateLatestThreadMetadata(threadId, (current) => {
-                bindThreadWorkspace(current, newPath)
-              })
+              const commit = await prepareDesignWorkspaceCommit(event, designDecision, latestMetadata.workspacePath, newPath)
+              if (!isCurrentMutation()) return
+              commit(() => mutateLatestThreadMetadata(threadId, current => bindThreadWorkspace(current, newPath)))
               stopWatching(threadId)
               committed = true
             })
@@ -5321,20 +5438,14 @@ export function registerModelHandlers(
           assertChatAttachmentWindow(event, getMainWindow)
           if (!isCurrentMutation()) return readCurrentPath()
 
-          let grantSuperseded = false
-          const grantResult = await recordDurableRendererApprovedDirectory(selectedPath, {
-            assertBeforeCommit: () => {
-              assertChatAttachmentWindow(event, getMainWindow)
-              if (!isCurrentMutation()) {
-                grantSuperseded = true
-                throw new Error("工作区选择已被新操作替代")
-              }
-            }
-          })
-          if (!grantResult.ok) {
-            if (grantSuperseded) return readCurrentPath()
-            throw new Error(grantResult.error)
-          }
+          const designDecision = await askAboutDesignWorkspace(
+            event, threadId, workspaceSelectIncarnation, metadata.workspacePath, selectedPath,
+            { isCurrent: isCurrentMutation }
+          )
+          if (!isCurrentMutation()) return readCurrentPath()
+          if (designDecision.canceled) return null
+          const pickerGrant = await preparePickedDirectoryGrant(selectedPath)
+          const provenance = { path: selectedPath, canonicalPath: pickerGrant.directory.path }
           assertChatAttachmentWindow(event, getMainWindow)
           if (!isCurrentMutation()) return readCurrentPath()
 
@@ -5363,10 +5474,10 @@ export function registerModelHandlers(
                 selectedPath
               )
               if (!isCurrentMutation()) return
+              const commit = await prepareDesignWorkspaceCommit(event, designDecision, latestMetadata.workspacePath, selectedPath)
+              if (!isCurrentMutation()) return
               assertChatAttachmentWindow(event, getMainWindow)
-              mutateLatestThreadMetadata(threadId, (current) => {
-                bindThreadWorkspace(current, selectedPath)
-              })
+              commit(() => mutateLatestThreadMetadata(threadId, current => bindThreadWorkspace(current, selectedPath, provenance)))
               recentEpoch = ++recentWorkspaceSelectionEpoch
               watcherStart = startWatching(threadId, selectedPath)
               committed = true
@@ -5386,8 +5497,9 @@ export function registerModelHandlers(
           )
           if (!publication.committed) return publication.currentWorkspacePath
           if (recentEpoch > 0 && recentWorkspaceSelectionEpoch === recentEpoch) {
-            store.set("workspacePath", selectedPath)
+            writeGlobalWorkspaceBinding(selectedPath, provenance, store)
           }
+          commitRendererPickerGrant(event.sender, pickerGrant)
           return selectedPath
         }
       } else {
@@ -5397,28 +5509,16 @@ export function registerModelHandlers(
         if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
           return store.get("workspacePath", null) as string | null
         }
-        let grantSuperseded = false
-        const grantResult = await recordDurableRendererApprovedDirectory(selectedPath, {
-          assertBeforeCommit: () => {
-            assertChatAttachmentWindow(event, getMainWindow)
-            if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
-              grantSuperseded = true
-              throw new Error("工作区选择已被新操作替代")
-            }
-          }
-        })
-        if (!grantResult.ok) {
-          if (grantSuperseded) {
-            return store.get("workspacePath", null) as string | null
-          }
-          throw new Error(grantResult.error)
-        }
+        const pickerGrant = await preparePickedDirectoryGrant(selectedPath)
         assertChatAttachmentWindow(event, getMainWindow)
         if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
           return store.get("workspacePath", null) as string | null
         }
-        store.set("workspacePath", selectedPath)
+        writeGlobalWorkspaceBinding(selectedPath, {
+          path: selectedPath, canonicalPath: pickerGrant.directory.path
+        }, store)
         recentWorkspaceSelectionEpoch++
+        commitRendererPickerGrant(event.sender, pickerGrant)
       }
 
       return selectedPath
@@ -5853,6 +5953,7 @@ export function registerModelHandlers(
                 : null
             if (!initialWorkspacePath) return { success: false, error: "当前线程尚未绑定工作区" }
 
+            const initialCanonical = await validateWorkspaceDirectory(initialWorkspacePath).catch(() => undefined)
             const actualGitRoot = await getGitRoot(initialWorkspacePath)
             if (!actualGitRoot || !workspaceIdentityEquals(actualGitRoot, gitRoot)) {
               return { success: false, error: "请求的 Git 仓库与当前线程工作区不匹配" }
@@ -5904,6 +6005,12 @@ export function registerModelHandlers(
               return { success: false, error: "工作区请求已被更新的操作取代" }
             }
 
+            const designDecision = await askAboutDesignWorkspace(
+              event, threadId, expectedThreadIncarnation, initialWorkspacePath, worktreePath,
+              { plannedWorktree: true, isCurrent: isCurrentMutation }
+            )
+            if (!isCurrentMutation()) return { success: false, error: "工作区请求已被更新的操作取代" }
+            if (designDecision.canceled) return { success: false, canceled: true }
             await withGitWorktreeRepositoryLock(gitRoot, async () => {
               if (!isCurrentMutation()) throw new Error("工作区请求已被更新的操作取代")
 
@@ -5934,6 +6041,11 @@ export function registerModelHandlers(
                 }
               }
 
+              if (designDecision.plan?.grants.length && designDecision.preserve &&
+                await canonicalWorktreeDestination(worktreePath) !== designDecision.plan.to) {
+                throw new Error("工作区已变更，请重新选择")
+              }
+
               // Reuse workflow provisioning's double snapshot while holding the
               // shared repository lock, then pass that exact commit to Git. This
               // keeps the persisted base aligned with the checkout even if HEAD is
@@ -5952,6 +6064,9 @@ export function registerModelHandlers(
             })
             const sandboxReady = await prepareWorkspaceSelectionSandbox(worktreePath, parentWindow)
             if (!sandboxReady) throw new Error("Worktree 已创建，但沙箱准备失败")
+
+            const sourceCanonical = await validateWorkspaceDirectory(initialWorkspacePath).catch(() => undefined)
+            const checkout = await preparePickedDirectoryGrant(worktreePath).catch(() => undefined)
 
             await workflowRunManager.withThreadTransitionLease(threadId, () =>
               withThreadRunMutationLock(threadId, async () => {
@@ -5978,15 +6093,25 @@ export function registerModelHandlers(
                   worktreePath
                 )
                 if (!isCurrentMutation()) return
-                mutateLatestThreadMetadata(threadId, (metadata) => {
+                const commit = await prepareDesignWorkspaceCommit(
+                  event, designDecision, latestMetadata.workspacePath, worktreePath
+                )
+                if (!isCurrentMutation()) return
+                commit(() => mutateLatestThreadMetadata(threadId, metadata => {
+                  const approvedSource = metadata.workspacePath === initialWorkspacePath
+                    && initialCanonical && sourceCanonical
+                    && canonicalPathKey(initialCanonical) === canonicalPathKey(sourceCanonical)
+                    && findPersistedWorkspacePathProvenance(initialWorkspacePath, sourceCanonical, store)
                   bindThreadWorktree(metadata, {
                     workspacePath: worktreePath,
                     gitRoot,
                     branch: safeBranch,
                     baseBranch,
                     baseCommit
-                  })
-                })
+                  }, approvedSource && checkout
+                    ? { path: worktreePath, canonicalPath: checkout.directory.path }
+                    : null)
+                }))
                 watcherStart = startWatching(threadId, worktreePath)
                 bound = true
               })
@@ -6014,7 +6139,7 @@ export function registerModelHandlers(
               bound = false
               throw new Error("工作区请求已被更新的操作取代")
             }
-            store.set("workspacePath", publication.path)
+            writeGlobalWorkspaceBinding(publication.path, readThreadWorkspacePathProvenance(currentMetadata), store)
             return {
               success: true,
               path: publication.path,
@@ -6072,8 +6197,12 @@ export function registerModelHandlers(
             throw new Error("工作区已变化，忽略过期的 Worktree context")
           }
           mutateLatestThreadMetadata(threadId, (current) => {
+            if (typeof current.workspacePath !== "string" ||
+              !workspaceIdentityEquals(current.workspacePath, expectedWorkspacePath)) {
+              throw new Error("工作区已变化，忽略过期的 Worktree context")
+            }
             bindThreadWorktree(current, {
-              workspacePath: expectedWorkspacePath,
+              workspacePath: current.workspacePath,
               gitRoot,
               branch,
               baseBranch,
@@ -6887,6 +7016,7 @@ export function registerModelHandlers(
         try {
           await recordPublishedTaskCommit(
             {
+              gitRoot: target.gitRoot,
               threadId,
               workspacePath,
               worktreePath,
@@ -7465,6 +7595,50 @@ export function registerModelHandlers(
     }
   )
 
+  ipcMain.handle("file:parseSelectedDocument", async (
+    event, request: SelectedDocumentGrantParseRequest
+  ): Promise<{ success: boolean; attachment?: ParsedAttachment; error?: string }> => {
+    try {
+      assertChatAttachmentWindow(event, getMainWindow)
+      if (!request || typeof request.grant !== "string" || !request.grant ||
+        request.grant.length > 256 || typeof request.filePath !== "string" ||
+        !request.filePath || request.filePath.length > 32_768 ||
+        !validAttachmentMaxLength(request.maxLength)) {
+        return { success: false, error: "无效的文档解析请求" }
+      }
+      const documentError = (filePath: string): string | undefined => {
+        const extension = path.extname(filePath).toLowerCase()
+        if (chatImageExtensions.includes(extension)) return "请选择文档。上传图片请使用参考截图入口。"
+        if (!attachmentExtensions.includes(extension)) return "不支持的文件类型，仅支持 " + attachmentFormatLabel
+        return undefined
+      }
+      const resolved = await resolveExternalFileReadGrant(
+        request.grant, event.sender.id, request.filePath, { requiredScopePrefix: "attachment-picker:" }
+      )
+      if ("error" in resolved) return { success: false, error: resolved.error }
+      const resolvedError = documentError(resolved.filePath)
+      if (resolvedError) return { success: false, error: resolvedError }
+      const opened = await openStableFileHandle(resolved.rootPath, resolved.filePath)
+      try {
+        const openedError = documentError(opened.filePath)
+        if (openedError) return { success: false, error: openedError }
+        const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+        assertChatAttachmentWindow(event, getMainWindow)
+        attachAttachmentParserCleanup(event)
+        const parsed = await getFileAttachmentParserClient().parse({
+          kind: "bytes", fileName: path.basename(opened.filePath), bytes: Uint8Array.from(bytes).buffer
+        }, request.maxLength, attachmentParseLatestKey(event.sender.id), false)
+        assertChatAttachmentWindow(event, getMainWindow)
+        delete parsed.documentImages
+        return { success: true, attachment: { ...parsed, filePath: opened.filePath } }
+      } finally {
+        await opened.handle.close().catch(() => undefined)
+      }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : "文档解析失败" }
+    }
+  })
+
   // Decode and normalize a picker-selected image for non-chat flows (e.g. Design mode)
   // without requiring an ordinary SQLite chat threadId.
   ipcMain.handle(
@@ -7602,12 +7776,16 @@ export function registerModelHandlers(
   )
 
   // Open native file picker for chat attachments
-  ipcMain.handle("file:select", async (event): Promise<AttachmentFileSelectionResult> => {
+  ipcMain.handle("file:select", async (event, kind: unknown = "all"): Promise<AttachmentFileSelectionResult> => {
     const win = assertChatAttachmentWindow(event, getMainWindow)
+    if (kind !== "all" && kind !== "document" && kind !== "image") {
+      return { canceled: false, files: [], error: "无效的附件筛选类型" }
+    }
+    const extensions = { all: chatUploadExtensions, document: attachmentExtensions, image: chatImageExtensions }[kind]
     const result = await dialog.showOpenDialog(win, {
       properties: ["openFile", "multiSelections"],
       title: "选择附件",
-      filters: [{ name: "支持的文件", extensions: chatUploadExtensions.map(ext => ext.slice(1)) }]
+      filters: [{ name: "支持的文件", extensions: extensions.map(ext => ext.slice(1)) }]
     })
     assertChatAttachmentWindow(event, getMainWindow)
     if (result.canceled || result.filePaths.length === 0) {
@@ -7634,6 +7812,24 @@ export function registerModelHandlers(
     }
   })
 
+  ipcMain.handle("file:selectDirectory", async (event, options?: { title?: string }) => {
+    const win = assertChatAttachmentWindow(event, getMainWindow)
+    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options) ||
+      Object.keys(options).some(key => key !== "title") ||
+      (options.title !== undefined && (typeof options.title !== "string" || options.title.length > 160)))) {
+      throw new Error("无效的目录选择请求")
+    }
+    const picked = await dialog.showOpenDialog(win, {
+      properties: ["openDirectory"],
+      title: options?.title || "选择目录"
+    })
+    assertChatAttachmentWindow(event, getMainWindow)
+    if (picked.canceled || !picked.filePaths[0]) return { canceled: true, filePaths: [] }
+    const directory = await validateWorkspaceDirectory(picked.filePaths[0])
+    assertChatAttachmentWindow(event, getMainWindow)
+    return { canceled: false, filePaths: [directory] }
+  })
+
   // Open native file picker for code files (关联代码 modal)
   ipcMain.handle("file:select-code", async (event) => {
     const win = assertChatAttachmentWindow(event, getMainWindow)
@@ -7649,30 +7845,18 @@ export function registerModelHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, filePaths: [] }
     }
-    const approvedPaths = result.filePaths.filter((filePath) =>
-      authorizeRendererPickedFile(event.sender, filePath)
-    )
+    const prepared: Array<{ filePath: string; grant: Awaited<ReturnType<typeof preparePickedFileGrant>> }> = []
+    for (const filePath of result.filePaths) {
+      const grant = await preparePickedFileGrant(filePath).catch(() => undefined)
+      if (grant) prepared.push({ filePath, grant })
+    }
+    assertChatAttachmentWindow(event, getMainWindow)
+    for (const { grant } of prepared) commitRendererPickerGrant(event.sender, grant)
+    const approvedPaths = prepared.map(({ filePath }) => filePath)
     if (approvedPaths.length === 0) {
       return { canceled: true, filePaths: [] }
     }
     return { canceled: false, filePaths: approvedPaths }
-  })
-
-  ipcMain.handle("file:select-prototype-zip", async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender)
-    if (!win) return { canceled: true, filePaths: [] }
-    const result = await dialog.showOpenDialog(win, {
-      properties: ["openFile"],
-      title: "选择 Pixso 原型图压缩包",
-      filters: [
-        { name: "ZIP 压缩包", extensions: ["zip"] },
-        { name: "所有文件", extensions: ["*"] },
-      ]
-    })
-    if (result.canceled || result.filePaths.length === 0) {
-      return { canceled: true, filePaths: [] }
-    }
-    return { canceled: false, filePaths: result.filePaths }
   })
 
   ipcMain.handle(
@@ -7725,7 +7909,10 @@ export function registerModelHandlers(
           return { success: true, canceled: true }
         }
         const pickedPath = result.filePaths[0]
-        if (!(await doesPickedPathCoverTarget(pickedPath, targetPath, payload.kind))) {
+        const grant = payload.kind === "file"
+          ? await preparePickedFileGrant(pickedPath)
+          : await preparePickedDirectoryGrant(pickedPath)
+        if (!(await doesPickedPathCoverTarget(grant, targetPath))) {
           return {
             success: false,
             error:
@@ -7734,23 +7921,9 @@ export function registerModelHandlers(
                 : "所选文件夹未包含目标文件，请重新选择对应工作区文件夹"
           }
         }
-        const grantResult =
-          payload.kind === "file"
-            ? await recordDurableRendererApprovedFile(pickedPath, {
-                assertBeforeCommit: () => {
-                  assertChatAttachmentWindow(event, getMainWindow)
-                }
-              })
-            : await recordDurableRendererApprovedDirectory(pickedPath, {
-                assertBeforeCommit: () => {
-                  assertChatAttachmentWindow(event, getMainWindow)
-                }
-              })
-        if (!grantResult.ok) {
-          return { success: false, error: grantResult.error }
-        }
         assertChatAttachmentWindow(event, getMainWindow)
-        return { success: true, grantedPath: grantResult.path }
+        commitRendererPickerGrant(event.sender, grant)
+        return { success: true, grantedPath: grant.path }
       } catch (e) {
         return { success: false, error: e instanceof Error ? e.message : "重新授权失败" }
       }
@@ -7759,8 +7932,7 @@ export function registerModelHandlers(
 
   async function collectAuthorizedRendererFileScopes(): Promise<{
     fixedRoots: string[]
-    durableDirectories: DurableDirectoryGrant[]
-    durableFiles: DurableFileGrant[]
+    configuredRoots: ConfiguredRendererRoot[]
   }> {
     const openworkDir = getOpenworkDir()
     const fixedRoots = [
@@ -7771,16 +7943,25 @@ export function registerModelHandlers(
       path.join(openworkDir, "requirements"),
       path.join(openworkDir, "designworkbench", "requirements")
     ]
-    let durableDirectories: DurableDirectoryGrant[] = []
-    let durableFiles: DurableFileGrant[] = []
+    const configuredRoots: ConfiguredRendererRoot[] = []
     try {
-      const durableGrants = await getDurableRendererFileGrants()
-      durableDirectories = durableGrants.directories
-      durableFiles = durableGrants.files
+      const globalWorkspace = readGlobalWorkspacePathProvenance(store)
+      if (globalWorkspace) configuredRoots.push(globalWorkspace)
     } catch {
-      // Keep fixed app-managed roots when durable picker grants cannot be read.
+      // Settings may be unavailable while other configured scopes are usable.
     }
-    return { fixedRoots, durableDirectories, durableFiles }
+    try {
+      for (const root of getRendererReadableThreadWorkspacePaths()) configuredRoots.push(root)
+    } catch {
+      // The database can be unavailable during startup.
+    }
+    try {
+      const { readRequirementRendererScopes } = await import("./requirements")
+      for (const root of await readRequirementRendererScopes()) configuredRoots.push(root)
+    } catch {
+      // A requirement index failure does not affect workspace or picker access.
+    }
+    return { fixedRoots, configuredRoots }
   }
 
   // Read any file as plain UTF-8 text (for code context)
@@ -7804,8 +7985,7 @@ export function registerModelHandlers(
           filePath,
           maxBytes: 5 * 1024 * 1024,
           authorizedRoots: scopes.fixedRoots,
-          durableDirectoryGrants: scopes.durableDirectories,
-          durableFileGrants: scopes.durableFiles
+          configuredRoots: scopes.configuredRoots
         })
         assertChatAttachmentWindow(event, getMainWindow)
         return {
@@ -7853,8 +8033,7 @@ export function registerModelHandlers(
           filePath,
           maxBytes: MAX_INLINE_DATA_URL_FILE_SIZE,
           authorizedRoots: scopes.fixedRoots,
-          durableDirectoryGrants: scopes.durableDirectories,
-          durableFileGrants: scopes.durableFiles
+          configuredRoots: scopes.configuredRoots
         })
         assertChatAttachmentWindow(event, getMainWindow)
         const mimeType = getDataUrlMimeType(resolvedPath)

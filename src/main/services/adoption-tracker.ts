@@ -29,7 +29,7 @@
  *   Retention: 14 days / 100 MB hard cap.
  */
 
-import { backgroundGitExecutable } from "./background-git"
+import { ADOPTION_GIT_TIMEOUT_MS, backgroundGitExecutable } from "./background-git"
 import { appendFile, readdir, readFile, stat, unlink, rename } from "fs/promises"
 import { existsSync, mkdirSync, statSync } from "fs"
 import {
@@ -132,6 +132,7 @@ import {
   enqueueEventOutbox,
   enqueueEventOutboxBatch,
   findPendingGensForFile,
+  hasPendingGenForFile,
   getAdoptLineDetails,
   flushAdoptionIndex,
   getCommitJob,
@@ -2072,7 +2073,11 @@ async function buildMeasurementsForFile(
     let committedLines: CommittedLineIndex | null = null
     let missingCurrentContent = false
     const supersededHashCounts = new Map<number, number>()
-    const localTraceRelPath = opts?.commitSha ? await resolveLocalTraceRelPath(absPath) : null
+    const localTraceRelPath = opts?.repoRoot
+      ? toRepoRelativePath(opts.repoRoot, absPath)
+      : opts?.commitSha
+        ? await resolveLocalTraceRelPath(absPath)
+        : null
     const writes: AdoptionMeasurementWrite[] = []
     const rollup: CommitFileRollup = {
       generatedLineCount: 0,
@@ -2463,15 +2468,24 @@ async function mapWithConcurrency<T>(
   fn: (item: T, index: number) => Promise<void>
 ): Promise<void> {
   let next = 0
+  let failed = false
   const workerCount = Math.min(Math.max(1, limit), items.length)
   const workers = Array.from({ length: workerCount }, async () => {
-    for (;;) {
+    while (!failed) {
       const idx = next++
       if (idx >= items.length) return
-      await fn(items[idx], idx)
+      try {
+        await fn(items[idx], idx)
+      } catch (error) {
+        failed = true
+        throw error
+      }
     }
   })
-  await Promise.all(workers)
+  const results = await Promise.allSettled(workers)
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason
+  }
 }
 
 /**
@@ -2635,15 +2649,41 @@ interface ResolvedCommitIdentity {
   jobId: string
 }
 
-async function gitIdentityOutput(cwd: string, args: string[], timeout = 5000): Promise<string> {
-  const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
-    cwd,
-    encoding: "utf-8",
-    timeout,
-    maxBuffer: 1024 * 1024,
-    windowsHide: true
-  })
-  return stdout.trim()
+async function gitIdentityOutput(
+  cwd: string,
+  args: string[],
+  timeout = ADOPTION_GIT_TIMEOUT_MS
+): Promise<string> {
+  const startedAt = Date.now()
+  try {
+    const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
+      cwd,
+      encoding: "utf-8",
+      timeout,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true
+    })
+    return stdout.trim()
+  } catch (error) {
+    if (timeout === ADOPTION_GIT_TIMEOUT_MS) {
+      const e = error as NodeJS.ErrnoException & {
+        killed?: boolean
+        signal?: string
+        stderr?: string
+      }
+      console.warn("[AdoptionTracker] commit Git check failed", {
+        cwd,
+        command: args.join(" "),
+        elapsedMs: Date.now() - startedAt,
+        timeoutMs: timeout,
+        code: e.code,
+        signal: e.signal,
+        killed: e.killed,
+        detail: e.stderr?.trim().slice(0, 256)
+      })
+    }
+    throw error
+  }
 }
 
 /**
@@ -2726,12 +2766,39 @@ export async function getCommitMeasurementStatus(
   gitCwd?: string
 ): Promise<CommitJobStatus | null> {
   if (!initialized) return null
+  // Hook metadata and rev-list already supply the canonical root and full SHA.
+  // Only the layout is needed here, for the cross-worktree eligibility check.
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commitSha)) {
+    const job = getCommitJob(commitJobKey(repoPath, commitSha))
+    if (job) return job.status
+    if (!layouts.has(rootKey(repoPath))) {
+      const fallback = gitCwd && !existsSync(repoPath) ? gitCwd : undefined
+      await readLayout(fallback ?? repoPath, fallback ? repoPath : undefined)
+    }
+    return null
+  }
   const identity = await resolveCommitIdentity([], commitSha, undefined, repoPath, gitCwd)
-  if (!identity) return null
-  return getCommitJob(identity.jobId)?.status ?? null
+  return identity ? (getCommitJob(identity.jobId)?.status ?? null) : null
 }
 
-async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnapshot[]> {
+/** A successful in-app publication already has a verified checkout root and object ID.
+ * Persist before any further Git I/O. The normal worker reads the immutable commit,
+ * including when pre-commit capture was slow, partial, or unavailable. */
+export function queuePublishedCommit(gitRoot: string, sha: string, commitTimeMs: number): boolean {
+  if (!initialized || !gitRoot || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)) return false
+  const job = enqueueCommitJob({
+    jobId: commitJobKey(gitRoot, sha),
+    repoPath: resolvePath(gitRoot),
+    commitSha: sha,
+    commitTimeMs,
+    createdAt: Date.now()
+  })
+  if (!job) return false
+  if (job.status === "pending") void flushAdoptionCommitJobs()
+  return true
+}
+
+async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<CommitMeasurementSnapshot[]> {
   const raw = (
     await execFileAsync(
       await backgroundGitExecutable(),
@@ -2739,15 +2806,14 @@ async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnap
       {
         cwd: job.repo_path,
         encoding: "utf-8",
-        timeout: 10_000,
+        timeout: ADOPTION_GIT_TIMEOUT_MS,
         maxBuffer: 8 * 1024 * 1024,
         windowsHide: true
       }
     )
   ).stdout
 
-  type CommitEntry = { absPath: string; relPath: string; deleted: boolean }
-  const entries: CommitEntry[] = []
+  const entries: CommitMeasurementSnapshot[] = []
   const seen = new Set<string>()
   const tokens = raw.split("\0").filter(Boolean)
   for (let i = 0; i < tokens.length; ) {
@@ -2765,27 +2831,10 @@ async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnap
     const absPath = resolvePath(job.repo_path, relPath)
     if (!isCodeFile(absPath) || seen.has(absPath)) continue
     seen.add(absPath)
-    entries.push({ absPath, relPath, deleted: status === "D" })
+    // Delay blob reads until we know this path has eligible generations.
+    entries.push({ absPath, stagedContent: status === "D" ? null : undefined })
   }
-
-  const snapshots: (StagedSnapshot | undefined)[] = new Array(entries.length)
-  await mapWithConcurrency(entries, GIT_SHOW_CONCURRENCY, async (entry, index) => {
-    if (entry.deleted) {
-      snapshots[index] = { absPath: entry.absPath, stagedContent: null }
-      return
-    }
-    const content = (
-      await execFileAsync(await backgroundGitExecutable(), ["show", `${job.commit_sha}:${entry.relPath}`], {
-        cwd: job.repo_path,
-        encoding: "buffer",
-        timeout: 10_000,
-        maxBuffer: STAGED_BLOB_MAX_BYTES,
-        windowsHide: true
-      })
-    ).stdout
-    snapshots[index] = { absPath: entry.absPath, stagedContent: content }
-  })
-  return snapshots.filter((snapshot): snapshot is StagedSnapshot => snapshot !== undefined)
+  return entries
 }
 
 /**
@@ -3176,10 +3225,9 @@ async function runCommitJob(
     }
     const cwd = gitCwd && !existsSync(job.repo_path) ? gitCwd : job.repo_path
     const root = rootKey(job.repo_path)
-    if (!layouts.has(root))
-      await readLayout(cwd, cwd !== job.repo_path ? job.repo_path : undefined).catch(
-        () => undefined
-      )
+    if (!layouts.has(root)) {
+      await readLayout(cwd, cwd !== job.repo_path ? job.repo_path : undefined)
+    }
     const layout = layouts.get(root)
     const transferPaths = findTransferPaths(
       layout,
@@ -3207,27 +3255,37 @@ async function runCommitJob(
       details: []
     }
     const budget: TransferBudget = { bytes: 8 * 1024 * 1024, gitMs: 2000 }
-    let matchedFiles = 0
-    const ancestry = new Map<string, boolean | null>()
-    for (const snapshot of measurable) {
+    // Resolve missing blobs before writing any measurements. A partial read must
+    // not consume generations or duplicate JSONL entries on the next attempt.
+    const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
+    await mapWithConcurrency(measurable, GIT_SHOW_CONCURRENCY, async (snapshot, index) => {
+      if (snapshot.stagedContent !== undefined) return
       const relPath = toRepoRelativePath(job.repo_path, snapshot.absPath)
-      let content = snapshot.stagedContent
-      if (
-        content === undefined &&
-        relPath &&
-        findPendingGensForFile(snapshot.absPath, Date.now() - GEN_ATTRIBUTION_WINDOW_MS, maxCreated)
-          .length
-      ) {
-        content = (
-          await execFileAsync(await backgroundGitExecutable(), ["show", `${job.commit_sha}:${relPath}`], {
+      if (!relPath || !hasPendingGenForFile(snapshot.absPath, minCreated, through)) return
+      try {
+        const { stdout } = await execFileAsync(
+          await backgroundGitExecutable(),
+          ["show", `${job.commit_sha}:${relPath}`],
+          {
             cwd,
             encoding: "buffer",
-            timeout: 10000,
+            timeout: ADOPTION_GIT_TIMEOUT_MS,
             maxBuffer: STAGED_BLOB_MAX_BYTES,
             windowsHide: true
-          })
-        ).stdout
+          }
+        )
+        measurable[index] = { absPath: snapshot.absPath, stagedContent: stdout }
+      } catch (error) {
+        // A blob above the existing size cap cannot benefit from retries.
+        if ((error as NodeJS.ErrnoException).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+          throw error
       }
+    })
+    const ancestry = new Map<string, boolean | null>()
+    let matchedFiles = 0
+    for (const snapshot of measurable) {
+      const relPath = toRepoRelativePath(job.repo_path, snapshot.absPath)
+      const content = snapshot.stagedContent
       const measurement: FileMeasurement =
         content === undefined
           ? { writes: [] }
@@ -3345,6 +3403,15 @@ export async function measureForCommit(
     console.warn("[AdoptionTracker] measureForCommit skipped — tracker not initialized")
     return false
   }
+  // A background retry may already have completed this measurement. The hook
+  // or scanner still needs to emit its commit event, even if Git is slow again.
+  if (
+    repoPath &&
+    commitSha &&
+    getCommitJob(commitJobKey(repoPath, commitSha))?.status === "completed"
+  ) {
+    return true
+  }
   const identity = await resolveCommitIdentity(snapshots, commitSha, commitTimeMs, repoPath, gitCwd)
   if (!identity) {
     console.warn("[AdoptionTracker] measureForCommit skipped — commit identity unavailable")
@@ -3402,7 +3469,7 @@ export function hasPendingGenerationsForCommit(
       )
     )
       return true
-    if (findPendingGensForFile(snap.absPath, minCreated, maxCreated).length > 0) return true
+    if (hasPendingGenForFile(snap.absPath, minCreated, maxCreated)) return true
   }
   if (repoPath && getWorktreeTransferPathsForCommit(snapshots, repoPath, commitTimeMs).size)
     return true
@@ -3931,13 +3998,12 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
         throw new Error("outbox payload identity does not match its immutable key")
       }
       const props = event.properties
-      const revisedSha =
-        props?.ownershipRevision &&
-        event.eventName === "code_adopt" &&
-        typeof props.commitSha === "string"
+      // A slow initial measurement can finish after all push marking attempts.
+      const adoptionSha =
+        event.eventName === "code_adopt" && typeof props?.commitSha === "string"
           ? props.commitSha
           : undefined
-      if (revisedSha) Object.assign(props!, getAdoptionPush(revisedSha))
+      if (props && adoptionSha) Object.assign(props, getAdoptionPush(adoptionSha))
       const reporter = getEventReporter()
       const result = await reportOutboxEventWithDeadline(reporter, event, signal, () => {
         reporterInvoked = true
@@ -3954,7 +4020,7 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
           }
         : result
       if (reportResult.ok) {
-        if (revisedSha && getAdoptionPush(revisedSha)?.pushOperationId !== props?.pushOperationId)
+        if (adoptionSha && getAdoptionPush(adoptionSha)?.pushOperationId !== props?.pushOperationId)
           markOutboxDeferred(row.event_id, "push confirmed during adoption upload", Date.now())
         else markOutboxDelivered(row.event_id)
       } else {

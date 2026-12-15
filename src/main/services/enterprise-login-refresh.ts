@@ -8,7 +8,12 @@ const ENTERPRISE_LOGIN_REFRESH_TIMEOUT_MS = 15_000
 // A desktop process has a single signed-in enterprise user. Share one refresh
 // across every main-process consumer so simultaneous 401s cannot stampede the
 // login-info endpoint or race while rotating the refresh token.
-let enterpriseLoginRefreshPromise: Promise<UserInfoConfig | null> | null = null
+interface EnterpriseRefresh {
+  user: UserInfoConfig
+  // Only an identity actually returned by login-info can authorize an admin action.
+  verifiedYstId?: string
+}
+let enterpriseLoginRefreshPromise: Promise<EnterpriseRefresh | null> | null = null
 
 function loginInfoEndpoint(): string {
   const viteEnv = (import.meta.env ?? {}) as Record<string, string | undefined>
@@ -65,7 +70,8 @@ function mergeUserInfo(current: UserInfoConfig, body: Record<string, unknown>): 
 
 async function requestEnterpriseLoginRefresh(
   userInfo: UserInfoConfig
-): Promise<UserInfoConfig | null> {
+): Promise<EnterpriseRefresh | null> {
+  const requestingIdentity = userIdentityKey(userInfo)
   const refreshToken = userInfo.ystRefreshToken?.trim()
   const ystCode = userInfo.ystCode?.trim()
   if (!refreshToken && !ystCode) {
@@ -109,6 +115,7 @@ async function requestEnterpriseLoginRefresh(
     if (!body) throw new Error("登录凭据刷新响应缺少 body")
     const nextUserInfo = mergeUserInfo(userInfo, body)
     const previousIdentity = userIdentityKey(getUserInfo())
+    if (previousIdentity !== requestingIdentity) return null
     upsertUserInfoConfig(nextUserInfo)
     if (previousIdentity !== userIdentityKey(nextUserInfo)) {
       for (const win of BrowserWindow.getAllWindows()) {
@@ -116,7 +123,7 @@ async function requestEnterpriseLoginRefresh(
       }
     }
     refreshKnowledgeBasesInBackground()
-    return nextUserInfo
+    return { user: nextUserInfo, verifiedYstId: readString(body, "ystId") }
   } catch (error) {
     console.warn("[EnterpriseLogin] token-refresh:error", {
       aborted: error instanceof Error && error.name === "AbortError",
@@ -128,9 +135,9 @@ async function requestEnterpriseLoginRefresh(
   }
 }
 
-export async function refreshEnterpriseLogin(
+async function sharedEnterpriseRefresh(
   userInfo: UserInfoConfig | null = getUserInfo()
-): Promise<UserInfoConfig | null> {
+): Promise<EnterpriseRefresh | null> {
   if (!userInfo) return null
   if (!enterpriseLoginRefreshPromise) {
     enterpriseLoginRefreshPromise = requestEnterpriseLoginRefresh(userInfo).finally(() => {
@@ -138,4 +145,14 @@ export async function refreshEnterpriseLogin(
     })
   }
   return enterpriseLoginRefreshPromise
+}
+
+export async function refreshEnterpriseLogin(
+  userInfo: UserInfoConfig | null = getUserInfo()
+): Promise<UserInfoConfig | null> {
+  return (await sharedEnterpriseRefresh(userInfo))?.user ?? null
+}
+
+export async function verifyEnterpriseYstId(): Promise<string | undefined> {
+  return (await sharedEnterpriseRefresh())?.verifiedYstId
 }

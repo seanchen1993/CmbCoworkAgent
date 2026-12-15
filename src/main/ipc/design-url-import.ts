@@ -1,14 +1,21 @@
-import { ipcMain, type WebContents } from "electron"
+import { BrowserWindow, ipcMain, type WebContents } from "electron"
 import { randomUUID } from "node:crypto"
 import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { DesignUrlImportService } from "../services/design/url-import-service"
 import { controlDesignFrameInteractionRecording } from "../services/design/interaction-recording"
 import {
   DESIGN_IMPORT_PROGRESS_CHANNEL,
-  type DesignImportRequest
+  type DesignImportRequest,
+  type DesignUrlImportCommit,
 } from "../../shared/design-url-import"
+import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 
-export function registerDesignUrlImportHandlers(getWorkspace: () => string): void {
+export function registerDesignUrlImportHandlers(
+  getWorkspace: () => string,
+  adopt?: (ownerId: number, input: DesignUrlImportCommit,
+    paths: { artifactPath: string; editingPath?: string }) => DesignSessionSnapshot,
+  isOwner?: (window: BrowserWindow) => boolean
+): void {
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
   let recordingOwner: number | undefined
@@ -101,11 +108,19 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
   ipcMain.handle("design:finish-url-import", (event, requestId: string, keep: boolean) =>
     service.finish(event.sender.id, requestId, keep === true)
   )
+  ipcMain.handle("design:commit-url-import", (event, requestId: string, commit: DesignUrlImportCommit) => {
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!adopt || !owner || owner.isDestroyed() || owner.webContents !== event.sender ||
+      event.senderFrame !== event.sender.mainFrame || (isOwner && !isOwner(owner)))
+      throw new Error("导入请求来自无效窗口")
+    return service.adopt(event.sender.id, requestId, (paths) => adopt(event.sender.id, commit, paths))
+  })
   ipcMain.handle(
     "design:prepare-url-import-for-editing",
     (event, requestId: string, sessionId: string) =>
       service.prepareForEditing(event.sender.id, requestId, sessionId)
   )
+  let browserOpenRequest = 0
   ipcMain.handle("design:open-import-browser", async (_event, url: string) => {
     try {
       const parsed = new URL(url)
@@ -115,7 +130,12 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
       if (!browser) throw new Error("内置浏览器尚未初始化")
       // The renderer opens the panel and owns visibility through its bounds.
       // Preparing a target may finish after the user has already closed it.
-      await browser.prepareTarget({ visible: false })
+      const request = ++browserOpenRequest
+      const preparation = browser.prepareTarget({ visible: false })
+      const contents = browser.getWebContents()
+      await preparation
+      if (request !== browserOpenRequest || browser.getWebContents() !== contents)
+        throw new Error("打开网页的请求已结束")
       const state = await browser.navigate(parsed.href)
       if (state.error) throw new Error(state.error)
       return { success: true }

@@ -50,7 +50,7 @@ export function captureWebPage(contents: WebContents): Promise<Electron.NativeIm
 }
 
 /** Capture the document at its layout resolution without resizing or scrolling the view. */
-export function captureFullPagePng(contents: WebContents): Promise<Buffer> {
+export function captureFullPagePng(contents: WebContents, maxPixels = 64 * 1024 * 1024): Promise<Buffer> {
   return withPageDebugger(contents, async (debug) => {
     let metrics = await debug.sendCommand("Page.getLayoutMetrics")
     // Electron applies a zoom change in the renderer asynchronously. A capture initiated
@@ -61,7 +61,7 @@ export function captureFullPagePng(contents: WebContents): Promise<Buffer> {
     }
     const { cssContentSize, contentSize, cssVisualViewport, cssLayoutViewport } = metrics
     const { x, y, width, height } = cssContentSize
-    if (!(width > 0 && height > 0 && width * height <= 64 * 1024 * 1024))
+    if (!(width > 0 && height > 0 && width * height <= maxPixels))
       throw new Error("页面尺寸超出整页截图范围，请截取当前视口")
     // CDP clips in device-independent pixels. Undo both preview zoom and display density
     // when rasterizing, so even a scaled desktop preview exports one pixel per CSS pixel.

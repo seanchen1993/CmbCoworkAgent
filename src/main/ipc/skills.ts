@@ -29,7 +29,7 @@ import {
   MARKET_CONTENT_MARKER
 } from "../services/market-content"
 import AdmZip from "adm-zip"
-import { BrowserWindow, IpcMain, shell } from "electron"
+import { BrowserWindow, IpcMain } from "electron"
 import { createHash, randomUUID } from "node:crypto"
 import * as fs from "fs/promises"
 import * as path from "path"
@@ -1124,7 +1124,7 @@ export function registerSkillsHandlers(ipcMain: IpcMain): void {
       const skillDir = path.dirname(resolved)
       const customResolved = path.resolve(getCustomSkillsDir())
       const rel = path.relative(customResolved, skillDir)
-      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
         return { success: false, error: "只能删除自定义技能" }
       }
       if (!existsSync(skillDir)) {
@@ -1134,7 +1134,8 @@ export function registerSkillsHandlers(ipcMain: IpcMain): void {
         const cleanupDisabledSkills = prepareDisabledSkillsCleanupForSkillDir(skillDir)
         const endTopologyMutation = beginSkillCatalogTopologyMutation()
         try {
-          await shell.trashItem(skillDir)
+          // 参考 deepseek-harness 的 skill-filesystem 实现方式：skill 是文件系统目录，
+          await fs.rm(skillDir, { recursive: true })
           cleanupDisabledSkills()
           invalidateEnabledSkillsCache()
           notifyHooksChanged("skill-deleted")

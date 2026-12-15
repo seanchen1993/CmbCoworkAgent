@@ -1,3 +1,5 @@
+import { validateDesignPageAssetReferences } from "./page-asset-references"
+import type { DesignImageCheck } from "./artifact-validator"
 import { parse, parseFragment, serializeOuter, type DefaultTreeAdapterTypes as Tree } from "parse5"
 import * as css from "css-tree"
 import { randomUUID } from "node:crypto"
@@ -21,6 +23,7 @@ import type { PreparedPatchContext } from "./patch-context"
 import type { DesignStyleCheck } from "./artifact-validator"
 
 export interface AppliedDesignCandidate {
+  pageImages?: DesignImageCheck[]
   validationLevel: "source" | "layout" | "interaction"
   allowedIds: string[]
   externalFiles: Record<string, string>
@@ -317,13 +320,15 @@ export function applyDesignPatch(
   for (const edit of edits.sort((a, b) => b.start - a.start))
     output = output.slice(0, edit.start) + edit.text + output.slice(edit.end)
   validatePatchDocument(html, output)
+  const pageImages = validateDesignPageAssetReferences(html, output, prepared.authorizedPageAssets)
   return {
     html: output,
+    ...(pageImages.length ? { pageImages } : {}),
     tweaks,
     patch: {
       id: randomUUID(),
       revision: proposal.baseArtifactRevision + 1,
-      mode: structural ? "reload" : "live",
+      mode: structural || pageImages.length ? "reload" : "live",
       targetIds: [...changed],
       summary: proposal.summary
     },

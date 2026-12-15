@@ -21,6 +21,8 @@ import {
  * Operations overview and skill evaluation dashboard.
  */
 import { KnowledgeOverviewPanel } from "./panels/KnowledgeOverviewPanel"
+import { ProductModeOperationsPanel } from "./panels/ProductModeOperationsPanel"
+import type { ProductOperationsData } from "../../../../shared/product-mode-operations"
 import { useKnowledgeOverview } from "./use-knowledge-overview"
 import { DashboardOrgScope } from "./DashboardOrgScope"
 import { memo, useState, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
@@ -532,6 +534,7 @@ type DashboardMainTab =
   | "skill-eval"
   | "project-mode"
   | "knowledge"
+  | "product-mode"
   | "efficiency"
   | "awards"
 
@@ -1427,6 +1430,7 @@ function DashboardTabBar({
     { id: "overview", label: "平台运营概览" },
     ...(projectModeAllowed ? ([{ id: "project-mode", label: "项目运营概览" }] as const) : []),
     ...(projectModeAllowed ? ([{ id: "knowledge", label: "知识沉淀运营概览" }] as const) : []),
+    ...(projectModeAllowed ? ([{ id: "product-mode", label: "产品模式运营概览" }] as const) : []),
     // 研发效能沿用项目模式的可见性：两者统计范围同源（项目模式 + 精益项目）。
     ...(projectModeAllowed ? ([{ id: "efficiency", label: "研发效能" }] as const) : []),
     // 评奖辅助看板仅对管理员名单可见。
@@ -2271,6 +2275,10 @@ function DashboardContent({
   const [activeMainTab, setActiveMainTab] = useState<DashboardMainTab>("overview")
   const [projectModeAllowed, setProjectModeAllowed] = useState(false)
   const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0)
+  const [productModeRefreshKey, setProductModeRefreshKey] = useState(0)
+  const [productModeData, setProductModeData] = useState<ProductOperationsData | null>(null)
+  const [productModeLoading, setProductModeLoading] = useState(false)
+  const [productModeError, setProductModeError] = useState<string | null>(null)
   const [knowledgeCreatedInRangeOnly, setKnowledgeCreatedInRangeOnly] = useState(false)
   const knowledgeOverview = useKnowledgeOverview(
     activeMainTab === "knowledge" && projectModeAllowed,
@@ -2280,6 +2288,23 @@ function DashboardContent({
     knowledgeCreatedInRangeOnly,
     selectedGroups
   )
+  useEffect(() => {
+    if (activeMainTab !== "product-mode" || !projectModeAllowed) return
+    let cancelled = false
+    setProductModeLoading(true)
+    setProductModeError(null)
+    void window.api.dashboard.productModeOperations(range, { upperOrgLv1: selectedOrgLv1List })
+      .then((result) => {
+        if (cancelled) return
+        if (!result.success || !result.data) throw new Error(result.error || "加载产品模式数据失败")
+        setProductModeData(result.data)
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setProductModeError(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => { if (!cancelled) setProductModeLoading(false) })
+    return () => { cancelled = true }
+  }, [activeMainTab, projectModeAllowed, range.from, range.to, selectedOrgLv1List, productModeRefreshKey])
   const [traceEvolverReviewAdmin, setTraceEvolverReviewAdmin] = useState(false)
   // 「生成但未提交分析」下钻权限：已登录可见；主进程按身份限制为全量 / 本室 / 本人数据。
   const [uncommittedAnalysisAllowed, setUncommittedAnalysisAllowed] = useState(false)
@@ -2352,7 +2377,7 @@ function DashboardContent({
     // 否则停在已经不再渲染的 tab 上会看到一片空白。
     const leaveProjectModeGatedTabs = (): void => {
       setActiveMainTab((current) =>
-        current === "project-mode" || current === "knowledge" || current === "efficiency"
+        current === "project-mode" || current === "knowledge" || current === "product-mode" || current === "efficiency"
           ? "overview"
           : current
       )
@@ -3281,6 +3306,7 @@ function DashboardContent({
         void fetchKnowledgeCommitRate(range, selectedOrgLv1List)
       }
     }
+    if (activeMainTab === "product-mode") setProductModeRefreshKey((current) => current + 1)
     if (activeMainTab === "efficiency") {
       const refreshTime = Date.now()
       setProjectMetricRefreshKey((current) => Math.max(current + 1, refreshTime))
@@ -4870,6 +4896,8 @@ function DashboardContent({
                 onSelectedSkillKeyChange={setSkillEvalSelectedSkillKey}
               />
             </div>
+          ) : activeMainTab === "product-mode" && projectModeAllowed ? (
+            <div className="p-6"><ProductModeOperationsPanel data={productModeData} loading={productModeLoading} error={productModeError} onUserClick={(sapId) => openUserDetail(sapId, "main")} /></div>
           ) : activeMainTab === "knowledge" && projectModeAllowed ? (
             <div className="p-6">
               <KnowledgeOverviewPanel

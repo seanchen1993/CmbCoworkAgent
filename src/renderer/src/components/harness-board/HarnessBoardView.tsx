@@ -59,6 +59,7 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  GripVertical,
   Hammer,
   Info,
   Loader2,
@@ -80,6 +81,7 @@ import {
   SkipForward,
   Trash2,
   Workflow,
+  X,
   Zap,
   CircleCheckBig,
   TriangleAlert,
@@ -159,7 +161,8 @@ import {
 } from "@/lib/harness-sidebar-project-lookup"
 import { canCurrentUserViewMarketItem, getMarketViewerIdCandidates } from "@/lib/market-visibility"
 import { buildUploaderIdCandidates } from "@/lib/skill-data-service"
-import { readStoredStringSet, sortPinnedFirst, toggleStoredStringSet } from "@/lib/sidebar-pinning"
+import { sidebarFeatureTime, sortSidebarGroups } from "@/lib/harness-sidebar-order"
+import { readStoredStringSet, toggleStoredStringSet } from "@/lib/sidebar-pinning"
 import { cn } from "@/lib/utils"
 import { useAppStore } from "@/lib/store"
 import {
@@ -221,7 +224,9 @@ import type {
 import {
   HARNESS_SOURCE,
   MANAGED_RUN_STATUS_LABELS,
+  sidebarFeatureKey,
   type HarnessDeployUnitConfig,
+  type HarnessProjectOrder,
   type HarnessSessionWorkspace,
   type ManagedRunViewStatus
 } from "../../../../shared/harness-board-types"
@@ -233,11 +238,9 @@ import {
   findMarketPluginForAdapter,
   findSelectedAdapter
 } from "./project-dialog-plugin-visibility"
-import {
-  isImeComposing,
-  resolveNormalizedInputValue,
-  sanitizeHarnessNameInput
-} from "./harness-ime-input"
+import { sanitizeHarnessNameInput } from "./harness-ime-input"
+import { FeatureNameCandidateInput } from "./FeatureNameCandidateInput"
+import { filterDeployUnitMappings } from "./feature-create-utils"
 import {
   HARNESS_PROJECT_DETAIL_BATCH_SIZE,
   MAX_HARNESS_PROJECT_DETAIL_CACHE_ENTRIES,
@@ -250,7 +253,15 @@ import {
   readHarnessProjectDetailCache,
   takeHarnessProjectDetailBatch
 } from "./harness-board-cache"
-import { getHarnessViewportWindow, windowHarnessProjectGroups } from "./harness-board-render-window"
+import { ProjectItems, ProjectViewControls } from "./ProjectViewControls"
+import {
+  applyProjectOrder,
+  projectActivity,
+  projectOrderKey,
+  useProjectPreferences
+} from "./project-arrangement"
+import { windowHarnessProjectGroups } from "./harness-board-render-window"
+import { parseHookTimestamp } from "../../../../shared/hook-time"
 
 const harnessActionButtonClassName =
   "cursor-pointer group relative overflow-hidden rounded-md shadow-sm transition-all duration-200 hover:-translate-y-px hover:shadow-md"
@@ -419,7 +430,6 @@ function buildDeployUnitMappingSavePayload(mappings: HarnessDeployUnitConfig[]):
 
 interface SystemGroup {
   systemCode: string
-  systemName: string
   projects: HarnessProjectListItem[]
 }
 
@@ -507,6 +517,7 @@ type ProjectFeatureSessionGroupSection = "current" | "project" | "other"
 type ProjectFeatureSidebarProject = Omit<HarnessProjectListItem, "lifecycle"> & {
   lifecycle: {
     status: HarnessProjectListItem["lifecycle"]["status"] | "deleted"
+    createAt?: string
   }
 }
 
@@ -845,13 +856,6 @@ function buildHarnessSessionIndex(threads: Thread[]): HarnessSessionIndex {
   }
 
   return { byProject, byProjectSlug, projectSessionsByProject }
-}
-
-function getProjectSessions(
-  index: HarnessSessionIndex,
-  projectId: string
-): HarnessSessionBinding[] {
-  return index.byProject.get(projectId) ?? []
 }
 
 function getFeatureSessions(
@@ -3376,6 +3380,8 @@ function FeatureCreateDialog({
   localAgentmdDeployUnitMappings,
   rows,
   deployUnitMappingsLoading,
+  leanToken,
+  leanTokenLoading,
   selectedDeployUnitIds,
   creating,
   error,
@@ -3402,6 +3408,8 @@ function FeatureCreateDialog({
   localAgentmdDeployUnitMappings: string[]
   rows: HarnessDeployUnitMapping[]
   deployUnitMappingsLoading: boolean
+  leanToken: string
+  leanTokenLoading: boolean
   selectedDeployUnitIds: Set<string>
   creating: boolean
   error: string | null
@@ -3414,16 +3422,13 @@ function FeatureCreateDialog({
   onSubmit: () => void
 }): React.JSX.Element {
   const [pathPickerId, setPathPickerId] = useState<string | null>(null)
+  const [deployUnitSearch, setDeployUnitSearch] = useState("")
   const [dialogContentElement, setDialogContentElement] = useState<HTMLDivElement | null>(null)
   const workspaceInputRef = useRef<HTMLInputElement>(null)
   const dialogTitleRef = useRef<HTMLHeadingElement>(null)
-  const isFeatureNameComposingRef = useRef(false)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
-  useEffect(() => {
-    isFeatureNameComposingRef.current = false
-    setIsFeatureNameComposing(false)
-  }, [project?.projectId, mode])
   const editing = mode === "edit"
+  const showLeanTokenHint = !editing && !leanTokenLoading && !leanToken.trim()
   const featureNameError =
     isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
   const selectedTemplate = selectedWorkflowTemplate(workflowConfig, workflowTemplate)
@@ -3434,6 +3439,10 @@ function FeatureCreateDialog({
   const localAgentmdDeployUnitMappingIds = new Set(localAgentmdDeployUnitMappings)
   const supportsSessionContextInjection = project?.supportsSessionContextInjection === true
   const selectableDeployUnitMappings = rows.filter((mapping) => mapping.deployUnitIdMapping.trim())
+  const filteredDeployUnitMappings = useMemo(
+    () => filterDeployUnitMappings(selectableDeployUnitMappings, deployUnitSearch),
+    [deployUnitSearch, selectableDeployUnitMappings]
+  )
   const needsWideDialog = selectableDeployUnitMappings.some(
     (mapping) =>
       selectedDeployUnitIds.has(mapping.deployUnitIdMapping) &&
@@ -3446,9 +3455,6 @@ function FeatureCreateDialog({
     "--feature-actions-width": needsWideDialog ? "14.5rem" : "7rem",
     "--feature-extra-width": needsWideDialog ? "7.5rem" : "0rem"
   } as React.CSSProperties
-  const selectedDeployUnitCount = selectableDeployUnitMappings.filter((mapping) =>
-    selectedDeployUnitIds.has(mapping.deployUnitIdMapping)
-  ).length
   const sessionContextProviderName =
     project?.harnessAdapter.name.trim() || project?.harnessAdapter.id.trim() || "插件"
   const sessionContextStatusText = supportsSessionContextInjection
@@ -3469,7 +3475,7 @@ function FeatureCreateDialog({
       .catch((error) => toast.error(cleanIpcError(error)))
   }
   const rowClassName =
-    "grid min-w-[calc(41.5rem+var(--feature-extra-width))] grid-cols-[1rem_minmax(0,1fr)_19rem_var(--feature-actions-width)] items-center gap-2 rounded-sm border border-transparent px-2 py-2 text-sm transition-colors hover:bg-muted/60"
+    "grid min-w-[calc(41.5rem+var(--feature-extra-width))] grid-cols-[1rem_minmax(0,1fr)_19rem_var(--feature-actions-width)] items-center gap-2.5 border-l-2 px-3 py-2.5 text-sm transition-colors"
   const defaultTab = "deploy-units"
   const workflowPanel = workflowLoading ? (
     <div className="flex min-h-32 items-center justify-center rounded-md border border-border bg-background text-sm text-muted-foreground">
@@ -3512,35 +3518,63 @@ function FeatureCreateDialog({
     </div>
   )
   const deployUnitPanel = (
-    <section className="grid min-w-0 gap-3 rounded-md border border-border bg-muted/30 p-3">
-      <div className="flex min-w-0 items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="h-auto min-w-0 px-0 py-0 text-xs"
-            disabled={creating}
-            onClick={onOpenDeployUnitSettings}
-          >
-            管理发布单元
-          </Button>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <div className="text-xs text-muted-foreground">已选择 {selectedDeployUnitCount} 个发布单元</div>
-        </div>
+    <section className="grid min-w-0 gap-2.5 rounded-md border border-border bg-muted/30 p-3">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        {!deployUnitMappingsLoading && selectableDeployUnitMappings.length > 0 ? (
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={deployUnitSearch}
+              onChange={(event) => setDeployUnitSearch(event.target.value)}
+              placeholder="搜索发布单元"
+              aria-label="搜索发布单元"
+              disabled={creating}
+              className="h-8 bg-background pl-8 pr-8 text-xs shadow-none transition-colors hover:border-primary/40 focus-visible:border-ring focus-visible:ring-0"
+            />
+            {deployUnitSearch && (
+              <button
+                type="button"
+                aria-label="清空发布单元搜索"
+                disabled={creating}
+                onClick={() => setDeployUnitSearch("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="min-w-0 flex-1" />
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-8 shrink-0 cursor-pointer gap-1.5 bg-background px-2.5 text-xs font-normal shadow-none hover:border-primary/40"
+          disabled={creating}
+          onClick={onOpenDeployUnitSettings}
+        >
+          <Settings className="size-3.5 text-muted-foreground" />
+          管理发布单元
+        </Button>
       </div>
-      <div className="max-h-72 overflow-auto rounded-md border border-border bg-background px-3 py-2">
+      <div className="h-64 overflow-auto rounded-md border border-border bg-background">
         {deployUnitMappingsLoading ? (
-          <div className="flex min-h-20 items-center justify-center text-sm text-muted-foreground">
+          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
             <Loader2 className="mr-2 size-4 animate-spin" />
             加载发布单元
           </div>
         ) : selectableDeployUnitMappings.length === 0 ? (
-          <div className="px-2 py-4 text-sm text-muted-foreground">没有已配置的发布单元</div>
+          <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">
+            没有已配置的发布单元
+          </div>
+        ) : filteredDeployUnitMappings.length === 0 ? (
+          <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">
+            未找到匹配的发布单元
+          </div>
         ) : (
-          <>
-            {selectableDeployUnitMappings.map((mapping) => {
+          <div className="divide-y divide-border/70 border-b border-border/70">
+            {filteredDeployUnitMappings.map((mapping) => {
               const checked = selectedDeployUnitIds.has(mapping.deployUnitIdMapping)
               const candidate = catalogUnits.find(
                 (item) => item.deployUnitId.trim() === mapping.deployUnitId.trim()
@@ -3565,7 +3599,13 @@ function FeatureCreateDialog({
               return (
                 <div
                   key={mapping.deployUnitIdMapping}
-                  className={rowClassName}
+                  className={cn(
+                    rowClassName,
+                    !creating && "cursor-pointer",
+                    checked
+                      ? "border-l-primary bg-primary/[0.06] hover:bg-primary/[0.09]"
+                      : "border-l-transparent hover:bg-muted/60"
+                  )}
                   onClick={(event) => {
                     if (
                       creating ||
@@ -3583,16 +3623,28 @@ function FeatureCreateDialog({
                     checked={checked}
                     disabled={creating}
                     aria-label={`选择发布单元 ${mapping.deployUnitId}`}
-                    className="size-4 shrink-0 accent-primary"
+                    className="size-4 shrink-0 cursor-pointer accent-primary"
                     onChange={(event) =>
                       onDeployUnitToggle(mapping.deployUnitIdMapping, event.target.checked)
                     }
                   />
                   <span
-                    className="flex min-w-0 items-center gap-2"
+                    className="flex min-w-0 flex-col gap-0.5"
                     title={[mapping.deployUnitId, mapping.description].filter(Boolean).join(" · ")}
                   >
-                    <span className="min-w-0 flex-1 truncate">{mapping.deployUnitId}</span>
+                    <span
+                      className={cn(
+                        "min-w-0 truncate text-foreground",
+                        checked && "font-medium"
+                      )}
+                    >
+                      {mapping.deployUnitId}
+                    </span>
+                    {mapping.description?.trim() && (
+                      <span className="min-w-0 truncate text-xs text-muted-foreground">
+                        {mapping.description.trim()}
+                      </span>
+                    )}
                   </span>
                   <Popover
                     open={pathPickerId === mapping.deployUnitIdMapping}
@@ -3606,9 +3658,10 @@ function FeatureCreateDialog({
                         variant="outline"
                         disabled={creating || paths.length === 0}
                         aria-label={`${mapping.deployUnitId}代码库路径`}
-                        className="h-9 min-w-0 flex-1 justify-start gap-2 px-2 font-normal"
+                        className="h-9 min-w-0 flex-1 cursor-pointer justify-start gap-2 bg-background px-2.5 font-normal shadow-none hover:border-primary/40 hover:bg-muted/40"
                         title={mapping.localRepoPath}
                       >
+                        <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
                         <span
                           className={cn(
                             "min-w-0 flex-1 truncate text-left text-sm",
@@ -3703,15 +3756,24 @@ function FeatureCreateDialog({
                 </div>
               )
             })}
-          </>
+          </div>
         )}
       </div>
-      <div className="text-xs text-muted-foreground">{sessionContextStatusText}</div>
+      <div className="flex items-center gap-1.5 text-xs text-muted-foreground/85">
+        <Info className="size-3.5 shrink-0" />
+        <span>{sessionContextStatusText}</span>
+      </div>
     </section>
   )
 
   return (
-    <Dialog open={project !== null} onOpenChange={onOpenChange}>
+    <Dialog
+      open={project !== null}
+      onOpenChange={(open) => {
+        if (!open) setDeployUnitSearch("")
+        onOpenChange(open)
+      }}
+    >
       <DialogContent
         ref={setDialogContentElement}
         style={layoutStyle}
@@ -3741,69 +3803,79 @@ function FeatureCreateDialog({
             onSubmit()
           }}
         >
-          <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
-            特性名称 *
-            <Input
+          <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <span>特性名称 *</span>
+              {showLeanTokenHint && (
+                <TooltipProvider delayDuration={150}>
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      disabled={creating}
+                      className="h-auto shrink-0 px-0 py-0 text-xs"
+                      onClick={onOpenDeployUnitSettings}
+                    >
+                      配置精益 token 即可关联特性
+                    </Button>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span
+                          tabIndex={0}
+                          aria-label="精益特性关联说明"
+                          className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground"
+                        >
+                          <Info className="size-3.5" />
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="z-[70]">
+                        目前支持需求 3.0 特性
+                      </TooltipContent>
+                    </Tooltip>
+                  </span>
+                </TooltipProvider>
+              )}
+            </div>
+            <FeatureNameCandidateInput
               value={featureName}
-              onCompositionStart={() => {
-                isFeatureNameComposingRef.current = true
-                setIsFeatureNameComposing(true)
-              }}
-              onCompositionEnd={(event) => {
-                isFeatureNameComposingRef.current = false
-                setIsFeatureNameComposing(false)
-                onChange(sanitizeHarnessNameInput(event.currentTarget.value))
-              }}
-              onBlur={(event) => {
-                if (!isFeatureNameComposingRef.current) return
-                isFeatureNameComposingRef.current = false
-                setIsFeatureNameComposing(false)
-                onChange(sanitizeHarnessNameInput(event.currentTarget.value))
-              }}
-              onChange={(event) => {
-                const composing = isImeComposing(
-                  isFeatureNameComposingRef.current,
-                  event.nativeEvent as InputEvent
-                )
-                onChange(
-                  resolveNormalizedInputValue(
-                    event.target.value,
-                    composing,
-                    sanitizeHarnessNameInput
-                  )
-                )
-              }}
-              placeholder="请输入特性名称"
-              className="bg-background shadow-none focus-visible:border-ring focus-visible:ring-0"
-              autoFocus={!editing}
+              projectCode={project?.projectCode ?? ""}
+              enabled={project !== null && !editing}
               disabled={creating || editing}
-              aria-invalid={featureNameError ? true : undefined}
+              autoFocus={!editing}
+              ariaInvalid={featureNameError ? true : undefined}
+              portalContainer={dialogContentElement}
+              onChange={onChange}
+              onComposingChange={setIsFeatureNameComposing}
             />
             {featureNameError && <span className="text-status-critical">{featureNameError}</span>}
-          </label>
+          </div>
           <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
             会话工作区 *
-            <Input
-              ref={workspaceInputRef}
-              readOnly
-              value={workspacePath}
-              title={workspacePath}
-              placeholder="请选择会话工作区路径"
-              aria-label="会话工作区"
-              aria-required="true"
-              disabled={creating}
-              className={cn(
-                "min-w-0 cursor-pointer bg-background text-foreground shadow-none focus-visible:border-ring focus-visible:ring-0",
-                workspacePath && "truncate text-left [direction:rtl]"
-              )}
-              onClick={pickWorkspace}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault()
-                  pickWorkspace()
-                }
-              }}
-            />
+            <div className="relative">
+              <FolderOpen className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={workspaceInputRef}
+                readOnly
+                value={workspacePath}
+                title={workspacePath}
+                placeholder="请选择会话工作区路径"
+                aria-label="会话工作区"
+                aria-required="true"
+                disabled={creating}
+                className={cn(
+                  "min-w-0 cursor-pointer bg-background pl-9 text-foreground shadow-none transition-colors hover:border-primary/40 focus-visible:border-ring focus-visible:ring-0",
+                  workspacePath && "truncate text-left [direction:rtl]"
+                )}
+                onClick={pickWorkspace}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault()
+                    pickWorkspace()
+                  }
+                }}
+              />
+            </div>
           </label>
           <TooltipProvider delayDuration={150}>
             <Tabs
@@ -4444,15 +4516,22 @@ function FeatureCard({
 
 function ProjectBadgeRow({
   project,
+  list,
   children
 }: {
   project: HarnessProjectListItem
+  list: boolean
   children?: ReactNode
 }): React.JSX.Element {
   return (
     <div className="flex min-w-0 items-center">
       {children}
-      <span className="mx-1 max-w-[100px] truncate text-xs text-muted-foreground">
+      <span
+        className={cn(
+          "mx-1 min-w-0 truncate text-xs text-muted-foreground",
+          list ? "max-w-[45%]" : "max-w-[100px]"
+        )}
+      >
         / {project.projectCode}
       </span>
       {project.projectFromLean && (
@@ -4465,6 +4544,9 @@ function ProjectBadgeRow({
 }
 
 function ProjectCard({
+  list,
+  draggable,
+  preview,
   project,
   detail,
   loading,
@@ -4479,6 +4561,9 @@ function ProjectCard({
   onProjectVisible,
   onOpenProject
 }: {
+  list: boolean
+  draggable: boolean
+  preview: boolean
   project: HarnessProjectListItem
   detail?: HarnessProjectDetailViewModel
   loading: boolean
@@ -4505,7 +4590,7 @@ function ProjectCard({
   const archivedStatus: HarnessStatus = { label: "已归档", uiKind: "archived" }
 
   useEffect(() => {
-    if (archived || !projectCode) return
+    if (preview || archived || !projectCode) return
     const element = cardRef.current
     if (!element) return
 
@@ -4527,7 +4612,7 @@ function ProjectCard({
     observer.observe(element)
 
     return () => observer.disconnect()
-  }, [archived, onProjectVisible, project, projectCode])
+  }, [archived, onProjectVisible, preview, project, projectCode])
 
   const doneCount = runs.filter(
     (run) => run.overallStatus.uiKind === "done" || run.overallStatus.uiKind === "ok"
@@ -4555,10 +4640,11 @@ function ProjectCard({
   return (
     <article
       ref={cardRef}
+      data-project-card=""
       role="button"
       tabIndex={0}
       className={cn(
-        "mt-2 group relative w-[360px] flex-none cursor-pointer overflow-hidden rounded-xl border border-border/80 bg-background-elevated/90 shadow-sm transition-all duration-200 hover:-translate-y-1 hover:border-primary/40 hover:shadow-[0_18px_45px_rgb(41_37_36/0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group relative block h-full min-w-0 @container cursor-pointer overflow-hidden rounded-xl border border-border/80 bg-background-elevated/90 shadow-sm transition-all duration-200 hover:border-primary/40 hover:shadow-[0_18px_45px_rgb(41_37_36/0.12)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         archived && "bg-muted/45 opacity-85"
       )}
       onClick={() => onOpenProject(project.projectId)}
@@ -4572,7 +4658,7 @@ function ProjectCard({
       <div
         aria-hidden="true"
         className={cn(
-          "absolute inset-x-0 top-0 h-1",
+          list ? "absolute inset-y-0 left-0 w-1" : "absolute inset-x-0 top-0 h-1",
           archived
             ? "bg-muted-foreground/45"
             : riskCount > 0 || pluginCompatibilityMessage
@@ -4586,31 +4672,48 @@ function ProjectCard({
         aria-hidden="true"
         className="pointer-events-none absolute -right-14 -top-16 size-36 rounded-full bg-primary/10 opacity-0 blur-3xl transition-opacity duration-300 group-hover:opacity-100"
       />
-      <div className="relative p-3">
-        <div className="flex min-w-0 items-start justify-between gap-2">
-          <div className="flex">
-            <div className="min-w-0">
-              <ProjectBadgeRow project={project}>
-                <h2 className="truncate text-[15px] font-semibold max-w-[150px]">{project.name}</h2>
-              </ProjectBadgeRow>
-              <div className="mt-1.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
-                {project.description}
-              </div>
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <ProjectActionMenu
-              project={project}
-              archiving={archiving}
-              deleting={deleting}
-              onEdit={() => onEditProject(project)}
-              onArchive={() => onArchiveProject(project)}
-              onDelete={() => onDeleteProject(project)}
+      <div
+        className={cn(
+          "relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 p-3",
+          list &&
+            "@2xl:grid-cols-[minmax(0,1fr)_minmax(240px,35%)_120px_auto] @2xl:items-center @2xl:gap-x-3"
+        )}
+      >
+        <div className="flex min-w-0 items-start gap-1.5">
+          {draggable && (
+            <GripVertical
+              aria-hidden="true"
+              className={cn(
+                "mt-1 size-4 shrink-0 cursor-grab touch-none text-muted-foreground",
+                !list &&
+                  "opacity-35 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+              )}
             />
+          )}
+          <div className="min-w-0 flex-1">
+            <ProjectBadgeRow project={project} list={list}>
+              <h2
+                className={cn(
+                  "min-w-0 truncate text-[15px] font-semibold",
+                  !list && "max-w-[150px]"
+                )}
+                title={project.name}
+              >
+                {project.name}
+              </h2>
+            </ProjectBadgeRow>
+            <div className="mt-1.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
+              {project.description}
+            </div>
           </div>
         </div>
 
-        <div className="mt-3 rounded-lg border border-border/70 bg-muted/25 p-2.5">
+        <div
+          className={cn(
+            "col-span-full mt-3 rounded-lg border border-border/70 bg-muted/25 p-2.5",
+            list && "@2xl:col-auto @2xl:mt-0 @2xl:border-0 @2xl:bg-transparent @2xl:p-0"
+          )}
+        >
           {archived ? (
             <div className="flex min-h-[48px] flex-wrap items-center gap-1.5">
               {pluginCompatibilityMessage && (
@@ -4665,7 +4768,12 @@ function ProjectCard({
           )}
         </div>
 
-        <div className="mt-2.5 flex min-w-0 items-center justify-end border-t border-border/70 pt-2.5 text-[11px] text-muted-foreground empty:hidden">
+        <div
+          className={cn(
+            "col-span-full mt-2.5 flex min-w-0 items-center justify-end border-t border-border/70 pt-2.5 text-[11px] text-muted-foreground empty:hidden",
+            list && "@2xl:col-auto @2xl:mt-0 @2xl:border-0 @2xl:pt-0"
+          )}
+        >
           {pluginUpdateInfo ? (
             <ProjectPluginUpdateButton
               pluginUpdateInfo={pluginUpdateInfo}
@@ -4683,6 +4791,16 @@ function ProjectCard({
             )
           ) : null}
         </div>
+        <div className={cn("col-start-2 row-start-1", list && "@2xl:col-start-4")}>
+          <ProjectActionMenu
+            project={project}
+            archiving={archiving}
+            deleting={deleting}
+            onEdit={() => onEditProject(project)}
+            onArchive={() => onArchiveProject(project)}
+            onDelete={() => onDeleteProject(project)}
+          />
+        </div>
       </div>
     </article>
   )
@@ -4690,6 +4808,10 @@ function ProjectCard({
 
 function SystemSection({
   group,
+  list,
+  order,
+  onMove,
+  onDraggingChange,
   visibleProjects,
   detailsByProjectId,
   loadingDetailIds,
@@ -4705,6 +4827,10 @@ function SystemSection({
   onOpenProject
 }: {
   group: SystemGroup
+  list: boolean
+  order: string[]
+  onMove: (ids: string[]) => void
+  onDraggingChange: (active: boolean) => void
   visibleProjects: readonly HarnessProjectListItem[]
   detailsByProjectId: Record<string, HarnessProjectDetailViewModel>
   loadingDetailIds: Set<string>
@@ -4722,9 +4848,7 @@ function SystemSection({
   onProjectVisible: (project: HarnessProjectListItem) => void
   onOpenProject: (projectId: string) => void
 }): React.JSX.Element {
-  const [expanded, setExpanded] = useState(false)
-  const stripRef = useRef<HTMLDivElement | null>(null)
-  const [stripViewport, setStripViewport] = useState({ scrollLeft: 0, width: 1_200 })
+  const [expanded, setExpanded] = useState(true)
   const featureCount = group.projects.reduce(
     (count, project) => count + (detailsByProjectId[project.projectId]?.runs.length ?? 0),
     0
@@ -4748,40 +4872,12 @@ function SystemSection({
       ).length ?? 0),
     0
   )
-  const projectWindow = expanded
-    ? { start: 0, end: visibleProjects.length, beforePx: 0, afterPx: 0 }
-    : getHarnessViewportWindow(
-        visibleProjects.length,
-        stripViewport.scrollLeft,
-        stripViewport.width,
-        376,
-        2
-      )
-  const mountedProjects = visibleProjects.slice(projectWindow.start, projectWindow.end)
-
-  useLayoutEffect(() => {
-    const element = stripRef.current
-    if (!element || typeof ResizeObserver === "undefined") return
-    const update = (): void => {
-      setStripViewport({ scrollLeft: element.scrollLeft, width: element.clientWidth })
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-
   return (
     <section className={cn(harnessSurfaceClassName, "space-y-4 overflow-hidden p-4")}>
       <div className="flex min-w-0 flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0">
-          <div className={"flex space-x-2 items-center"}>
-            <h2 className="mt-1 truncate text-xl font-semibold tracking-tight">
-              {group.systemCode}
-            </h2>
-            <div className="mt-1 truncate text-sm text-muted-foreground">{group.systemName}</div>
-          </div>
-        </div>
+        <h2 className="min-w-0 truncate text-xl font-semibold tracking-tight">
+          {group.systemCode}
+        </h2>
         <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span className="rounded-full border border-border/80 bg-background/70 px-3 py-1">
             {group.projects.length} 个项目
@@ -4814,28 +4910,19 @@ function SystemSection({
           </Button>
         </div>
       </div>
-      <div
-        ref={stripRef}
-        className={cn("-mx-2 pb-1", expanded ? "overflow-visible" : "overflow-x-auto")}
-        onScroll={(event) => {
-          if (expanded) return
-          setStripViewport({
-            scrollLeft: event.currentTarget.scrollLeft,
-            width: event.currentTarget.clientWidth
-          })
-        }}
-      >
-        <div className={cn("flex gap-4 px-2 pb-1", expanded ? "w-full flex-wrap" : "w-max")}>
-          {!expanded && projectWindow.beforePx > 0 && (
-            <div
-              aria-hidden="true"
-              style={{ width: projectWindow.beforePx }}
-              className="shrink-0"
-            />
-          )}
-          {mountedProjects.map((project) => (
+      {expanded && (
+        <ProjectItems
+          list={list}
+          projects={visibleProjects}
+          order={order}
+          onMove={onMove}
+          onDraggingChange={onDraggingChange}
+        >
+          {(project, draggable, preview) => (
             <ProjectCard
-              key={project.projectId}
+              list={list}
+              draggable={draggable}
+              preview={preview}
               project={project}
               detail={detailsByProjectId[project.projectId]}
               loading={loadingDetailIds.has(project.projectId)}
@@ -4850,12 +4937,9 @@ function SystemSection({
               onProjectVisible={onProjectVisible}
               onOpenProject={onOpenProject}
             />
-          ))}
-          {!expanded && projectWindow.afterPx > 0 && (
-            <div aria-hidden="true" style={{ width: projectWindow.afterPx }} className="shrink-0" />
           )}
-        </div>
-      </div>
+        </ProjectItems>
+      )}
     </section>
   )
 }
@@ -8254,6 +8338,9 @@ export function HarnessBoardView({
   const [catalogSummary, setCatalogSummary] = useState<HarnessBoardCatalogPageResult["summary"]>({
     totalProjects: initialCatalogSnapshot?.projects.length ?? 0,
     matchedProjects: initialCatalogSnapshot?.projects.length ?? 0,
+    matchedArchivedProjects:
+      initialCatalogSnapshot?.projects.filter((item) => item.lifecycle.status === "archived")
+        .length ?? 0,
     activeProjects:
       initialCatalogSnapshot?.projects.filter((item) => item.lifecycle.status !== "archived")
         .length ?? 0,
@@ -8758,10 +8845,19 @@ export function HarnessBoardView({
   }, [])
 
   useEffect(() => {
-    if (projectModeTab === "settings" || selectedProjectId !== null || knowledgeDialogOpen) {
+    if (
+      projectModeTab === "settings" || selectedProjectId !== null || knowledgeDialogOpen ||
+      featureDialogProject !== null
+    ) {
       void loadLeanTokenConfig()
     }
-  }, [knowledgeDialogOpen, loadLeanTokenConfig, projectModeTab, selectedProjectId])
+  }, [
+    featureDialogProject,
+    knowledgeDialogOpen,
+    loadLeanTokenConfig,
+    projectModeTab,
+    selectedProjectId
+  ])
 
   const handleAddDeployUnitMapping = useCallback((): string => {
     const mapping = createEmptyDeployUnitMapping()
@@ -9126,10 +9222,51 @@ export function HarnessBoardView({
     [queueProjectDetails, scheduleEnterpriseProjectDetailQuery]
   )
 
+  const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
+  const [featureTimes, setFeatureTimes] = useState<Record<string, number>>({})
+  const refreshFeatureTimes = useCallback(() => {
+    void window.api.harnessBoard
+      .sidebarFeatureTimes()
+      .then(setFeatureTimes)
+      .catch(() => {
+        // Keep known times and use the earliest session for missing bindings.
+      })
+  }, [])
+  useEffect(refreshFeatureTimes, [refreshFeatureTimes])
+  const { prefs, save: savePreferences, ready: preferencesReady } = useProjectPreferences()
+  const [orderedIds, setOrderedIds] = useState<string[]>([])
+  const projectOrder = useMemo<HarnessProjectOrder>(() => {
+    if (prefs.mode === "created") return { mode: "created" }
+    const activity = projectActivity(
+      harnessSessionIndex.byProject,
+      harnessSessionIndex.projectSessionsByProject
+    )
+    return prefs.mode === "manual"
+      ? { mode: "manual", ids: prefs.ids, activity }
+      : { mode: "active", activity }
+  }, [harnessSessionIndex, prefs.ids, prefs.mode])
+  const orderKey = useMemo(() => projectOrderKey(projectOrder, projects), [projectOrder, projects])
+  const draggingRef = useRef(false)
+  const [dragging, setDragging] = useState(false)
+  const handleDraggingChange = useCallback((active: boolean) => {
+    draggingRef.current = active
+    setDragging(active)
+  }, [])
+  const orderRef = useRef(projectOrder)
+  orderRef.current = projectOrder
+  const requestedOrder = useRef("")
+  const projectListSelected =
+    selectedProjectId === null && selectedFeature === null && selectedProjectSession === null
+
   const loadProjects = useCallback(
     async (options: { force?: boolean } = {}) => {
+      if (draggingRef.current) {
+        requestedOrder.current = ""
+        return
+      }
       const requestId = ++loadProjectsRequestIdRef.current
       if (options.force) {
+        refreshFeatureTimes()
         sidebarProjectLookupGenerationRef.current += 1
         sidebarProjectLookupQueueRef.current.clear()
         sidebarProjectLookupPendingIdsRef.current.clear()
@@ -9144,17 +9281,26 @@ export function HarnessBoardView({
       setLoadingProjects(projectsRef.current.length === 0)
       setLoadError(null)
       try {
+        const requested = orderRef.current
+        requestedOrder.current = projectOrderKey(requested, projectsRef.current)
         const page = await window.api.harnessBoard.catalogPage({
           requestScope: "board",
+          projectOrder: requested,
           projectCursor: projectPageCursor,
           projectLimit: PROJECT_CATALOG_PAGE_SIZE,
           registryLimit: 64,
           query: catalogQuery
         })
         if (requestId !== loadProjectsRequestIdRef.current) return
+        if (draggingRef.current) {
+          requestedOrder.current = ""
+          return
+        }
         const items = page.projects
+        requestedOrder.current = projectOrderKey(requested, items)
         const registry = page.registry
         setProjects(items)
+        setOrderedIds(page.orderedActiveIds ?? [])
         setProjectNextCursor(page.projectNextCursor)
         setRegistryNextCursor(page.registryNextCursor)
         setCatalogSummary(page.summary)
@@ -9196,7 +9342,7 @@ export function HarnessBoardView({
         }
       }
     },
-    [catalogQuery, initialBoard?.projectId, pluginVersion, projectPageCursor, reportLoadError]
+    [catalogQuery, initialBoard?.projectId, pluginVersion, projectPageCursor, refreshFeatureTimes, reportLoadError]
   )
 
   useEffect(() => {
@@ -9209,8 +9355,19 @@ export function HarnessBoardView({
   }, [query])
 
   useEffect(() => {
-    void loadProjects()
-  }, [loadProjects])
+    if (preferencesReady) void loadProjects()
+  }, [loadProjects, preferencesReady])
+
+  useEffect(() => {
+    if (
+      preferencesReady &&
+      !dragging &&
+      projectListSelected &&
+      requestedOrder.current !== orderKey
+    ) {
+      void loadProjects()
+    }
+  }, [dragging, loadProjects, orderKey, preferencesReady, projectListSelected])
 
   useEffect(() => {
     let active = true
@@ -9237,6 +9394,9 @@ export function HarnessBoardView({
       void window.api.harnessBoard.cancelCatalogRequests("board").catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-registry").catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-sidebar").catch(() => undefined)
+      void window.api.harnessBoard
+        .cancelCatalogRequests("board-feature-times")
+        .catch(() => undefined)
       void window.api.harnessBoard.cancelCatalogRequests("board-settings").catch(() => undefined)
       void window.api.harnessBoard.cancelKnowledgePreviewRequests().catch(() => undefined)
       detailLoadGenerationRef.current += 1
@@ -9644,7 +9804,6 @@ export function HarnessBoardView({
       } else {
         targetMap.set(project.systemId, {
           systemCode: project.systemId,
-          systemName: project.systemName,
           projects: [project]
         })
       }
@@ -9675,13 +9834,14 @@ export function HarnessBoardView({
         ),
     [archivedSystemGroups]
   )
-  const archivedProjectCount = useMemo(() => archivedProjects.length, [archivedProjects])
+  const archivedProjectCount = catalogSummary.matchedArchivedProjects
   const activeProjectWindows = useMemo(
     () => windowHarnessProjectGroups(activeSystemGroups, PROJECT_CATALOG_PAGE_SIZE),
     [activeSystemGroups]
   )
   const renderedArchivedProjects = useMemo(() => archivedProjects, [archivedProjects])
   const visibleProjectCount = catalogSummary.matchedProjects
+  const draggableOrder = query.trim() || catalogQuery ? [] : orderedIds
 
   const resetCreateForm = useCallback(() => {
     setCreateProjectBotId("")
@@ -10269,6 +10429,7 @@ export function HarnessBoardView({
         ...(hasSelectedDeployUnits ? { selectedDeployUnits } : {}),
         ...workflowInput
       })
+      refreshFeatureTimes()
 
       let requirementThreadId: string | null = null
       if (requirementProjectChoice) {
@@ -10313,6 +10474,7 @@ export function HarnessBoardView({
     featureWorkspace,
     deployUnitMappingsDirty,
     loadProjectDetail,
+    refreshFeatureTimes,
     createThread,
     requirementProjectChoice,
     selectThread
@@ -10322,7 +10484,6 @@ export function HarnessBoardView({
     () => new Map(threads.map((thread) => [thread.thread_id, thread])),
     [threads]
   )
-  const harnessSessionIndex = useMemo(() => buildHarnessSessionIndex(threads), [threads])
   const sidebarProjects = useMemo(() => {
     const byId = new Map(projects.map((project) => [project.projectId, project]))
     for (const project of Object.values(sidebarProjectsById)) byId.set(project.projectId, project)
@@ -10979,7 +11140,7 @@ export function HarnessBoardView({
           const next = new Set(current)
           const projectExpanded = next.delete(`project:${route.projectId}`)
           const featureExpanded = route.kind === "featureSession" &&
-            next.delete(`feature:${route.projectId}:${route.slug}`)
+            next.delete(sidebarFeatureKey(route.projectId, route.slug))
           return projectExpanded || featureExpanded ? next : current
         })
         if (project.lifecycle.status === "archived") setSearchArchivedProjectId(project.projectId)
@@ -11137,15 +11298,7 @@ export function HarnessBoardView({
 
   const projectSidebarGroups = useMemo<ProjectSessionProjectGroup[]>(() => {
     const groups: ProjectSessionProjectGroup[] = []
-    // Detail and session selection must not change the sidebar group order.
     const knownProjectIds = new Set(sidebarProjects.map((project) => project.projectId))
-    const featureOrderByProject = new Map<string, Map<string, number>>()
-    for (const [projectId, detail] of Object.entries(detailsByProjectId)) {
-      featureOrderByProject.set(
-        projectId,
-        new Map(detail.runs.map((run, index) => [run.slug, index]))
-      )
-    }
 
     const makeFeatureGroups = (
       project: ProjectFeatureSidebarProject,
@@ -11153,43 +11306,28 @@ export function HarnessBoardView({
       section: ProjectFeatureSessionGroupSection,
       deleted = false
     ): ProjectFeatureSessionGroup[] => {
-      const featureGroups = Array.from(sessionsBySlug.entries())
-        .map(([slug, sessions]) => ({
-          key: `feature:${project.projectId}:${slug}`,
-          project,
-          slug,
-          title: slug,
-          sessions,
-          managedRunThreadId: deleted
-            ? undefined
-            : detailsByProjectId[project.projectId]?.runs.find((run) => run.slug === slug)
-                ?.managedRunThreadId,
-          section,
-          ...(deleted ? { deleted: true } : {})
-        }))
-        .sort((a, b) => {
-          // Keep feature group order independent from session updated_at. Message sends
-          // should move the active session inside its group, not promote the whole feature.
-          const order = featureOrderByProject.get(project.projectId)
-          const aOrder = order?.get(a.slug) ?? Number.MAX_SAFE_INTEGER
-          const bOrder = order?.get(b.slug) ?? Number.MAX_SAFE_INTEGER
-          if (aOrder !== bOrder) return aOrder - bOrder
-          return a.slug.localeCompare(b.slug, "zh-CN")
-        })
-      return sortPinnedFirst(
+      const featureGroups = Array.from(sessionsBySlug, ([slug, sessions]) => ({
+        key: sidebarFeatureKey(project.projectId, slug),
+        project,
+        slug,
+        title: slug,
+        sessions,
+        managedRunThreadId: deleted
+          ? undefined
+          : detailsByProjectId[project.projectId]?.runs.find((run) => run.slug === slug)
+              ?.managedRunThreadId,
+        section,
+        ...(deleted ? { deleted: true } : {})
+      }))
+      return sortSidebarGroups(
         featureGroups,
+        (group) => sidebarFeatureTime(featureTimes[group.key], group.sessions),
         (featureGroup) => !featureGroup.deleted && pinnedFeatureKeys.has(featureGroup.key)
       )
     }
 
     for (const project of sidebarProjects) {
-      const sessionsBySlug = new Map<string, HarnessSessionBinding[]>()
-      for (const session of getProjectSessions(harnessSessionIndex, project.projectId)) {
-        const sessions = sessionsBySlug.get(session.slug) ?? []
-        sessions.push(session)
-        sessionsBySlug.set(session.slug, sessions)
-      }
-
+      const sessionsBySlug = harnessSessionIndex.byProjectSlug.get(project.projectId) ?? new Map()
       const projectSessions = getProjectLevelSessions(harnessSessionIndex, project.projectId)
       if (sessionsBySlug.size === 0 && projectSessions.length === 0) continue
 
@@ -11239,12 +11377,14 @@ export function HarnessBoardView({
       })
     }
 
-    return sortPinnedFirst(
+    return sortSidebarGroups(
       groups,
+      (group) => parseHookTimestamp(group.project.lifecycle.createAt ?? "")?.getTime() ?? 0,
       (group) => !group.deleted && pinnedProjectIds.has(group.project.projectId)
     )
   }, [
     detailsByProjectId,
+    featureTimes,
     harnessSessionIndex,
     pinnedFeatureKeys,
     pinnedProjectIds,
@@ -11528,7 +11668,7 @@ export function HarnessBoardView({
   const handleCreateSidebarSession = useCallback(
     async (project: ProjectFeatureSidebarProject, slug: string): Promise<void> => {
       if (project.lifecycle.status === "deleted") return
-      const key = `feature:${project.projectId}:${slug}`
+      const key = sidebarFeatureKey(project.projectId, slug)
       if (creatingSidebarSessionKey) return
       setCreatingSidebarSessionKey(key)
       try {
@@ -11641,8 +11781,6 @@ export function HarnessBoardView({
   }, [])
 
   const sidebarPortalNode = useHarnessSidebarPortalNode()
-  const projectListSelected =
-    selectedProjectId === null && selectedFeature === null && selectedProjectSession === null
   const sidebarPortal = sidebarPortalNode
     ? createPortal(
         <div className="flex min-h-0 flex-1 flex-col">
@@ -11852,6 +11990,7 @@ export function HarnessBoardView({
           onActiveSessionThreadChange={searchAccessPending ? undefined : onActiveSessionThreadChange}
         />
         <FeatureCreateDialog
+          key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
           mode={featureDialogMode}
           project={featureDialogProject}
           featureName={featureName}
@@ -11867,6 +12006,8 @@ export function HarnessBoardView({
           onWorkspaceChange={setFeatureWorkspace}
           onSelectPath={handleSelectFeaturePath}
           deployUnitMappingsLoading={deployUnitMappingsLoading}
+          leanToken={leanTokenConfig.leanToken}
+          leanTokenLoading={leanTokenLoading}
           selectedDeployUnitIds={selectedDeployUnitIds}
           creating={featureDialogSubmitting}
           error={featureError}
@@ -11962,6 +12103,7 @@ export function HarnessBoardView({
           onOpenBoardWork={onOpenBoardWork}
         />
         <FeatureCreateDialog
+          key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
           mode={featureDialogMode}
           project={featureDialogProject}
           featureName={featureName}
@@ -11977,6 +12119,8 @@ export function HarnessBoardView({
           onWorkspaceChange={setFeatureWorkspace}
           onSelectPath={handleSelectFeaturePath}
           deployUnitMappingsLoading={deployUnitMappingsLoading}
+          leanToken={leanTokenConfig.leanToken}
+          leanTokenLoading={leanTokenLoading}
           selectedDeployUnitIds={selectedDeployUnitIds}
           creating={featureDialogSubmitting}
           error={featureError}
@@ -12148,7 +12292,26 @@ export function HarnessBoardView({
                         "border-dashed px-4 py-12 text-center text-sm text-muted-foreground"
                       )}
                     >
-                      {query.trim() ? "没有匹配的活跃项目或 feature。" : "暂无活跃项目。"}
+                      {query.trim() ? (
+                        "没有匹配的活跃项目或 feature。"
+                      ) : catalogSummary.activeProjects > 0 && projectPageCursor > 0 ? (
+                        <div className="flex flex-col items-center gap-3">
+                          <span>当前页仅包含归档项目。</span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setProjectPageCursor(0)
+                              setProjectPageHistory([0])
+                            }}
+                          >
+                            返回活跃项目
+                          </Button>
+                        </div>
+                      ) : (
+                        "暂无活跃项目。"
+                      )}
                     </div>
                   ) : (
                     <div>
@@ -12159,11 +12322,38 @@ export function HarnessBoardView({
                           visibleProjectCount={visibleProjectCount}
                         />
                       )}
+                      {preferencesReady && (
+                        <ProjectViewControls
+                          prefs={prefs}
+                          allowManual={prefs.ids.length > 0 || draggableOrder.length > 0}
+                          onChange={(next) => {
+                            if (next.mode !== prefs.mode) {
+                              setProjectPageCursor(0)
+                              setProjectPageHistory([0])
+                            }
+                            savePreferences(
+                              next.mode === "manual" && !next.ids.length
+                                ? { ...next, ids: draggableOrder }
+                                : next
+                            )
+                          }}
+                        />
+                      )}
                       <div className="mt-2 space-y-2">
                         {activeProjectWindows.map(({ group, projects: visibleProjects }) => (
                           <SystemSection
                             key={group.systemCode}
                             group={group}
+                            list={prefs.view === "list"}
+                            order={draggableOrder}
+                            onDraggingChange={handleDraggingChange}
+                            onMove={(ids) => {
+                              loadProjectsRequestIdRef.current++
+                              setProjects((current) => applyProjectOrder(current, ids))
+                              setOrderedIds(ids)
+                              savePreferences({ ...prefs, mode: "manual", ids })
+                              if (prefs.mode !== "manual") toast.success("已切换为手动排序")
+                            }}
                             visibleProjects={visibleProjects}
                             detailsByProjectId={detailsByProjectId}
                             loadingDetailIds={loadingDetailIds}
@@ -12197,7 +12387,23 @@ export function HarnessBoardView({
                     <div className="mt-3">
                       {archivedProjects.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-border/70 bg-background/70 px-4 py-8 text-center text-sm text-muted-foreground">
-                          {query.trim() ? "没有匹配的归档项目或 feature。" : "暂无归档项目。"}
+                          {archivedProjectCount > 0 ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                const cursor = catalogSummary.matchedProjects - archivedProjectCount
+                                setProjectPageCursor(cursor)
+                                setProjectPageHistory((history) => [...history, cursor])
+                              }}
+                            >
+                              查看归档项目
+                            </Button>
+                          ) : query.trim() ? (
+                            "没有匹配的归档项目。"
+                          ) : (
+                            "暂无归档项目。"
+                          )}
                         </div>
                       ) : (
                         <ArchivedProjectsTable
@@ -12300,6 +12506,7 @@ export function HarnessBoardView({
       </ScrollArea>
 
       <FeatureCreateDialog
+        key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
         mode={featureDialogMode}
         project={featureDialogProject}
         featureName={featureName}
@@ -12315,6 +12522,8 @@ export function HarnessBoardView({
         onWorkspaceChange={setFeatureWorkspace}
         onSelectPath={handleSelectFeaturePath}
         deployUnitMappingsLoading={deployUnitMappingsLoading}
+        leanToken={leanTokenConfig.leanToken}
+        leanTokenLoading={leanTokenLoading}
         selectedDeployUnitIds={selectedDeployUnitIds}
         creating={featureDialogSubmitting}
         error={featureError}

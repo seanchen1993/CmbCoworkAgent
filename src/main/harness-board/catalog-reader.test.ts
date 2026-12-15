@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
+import { once } from "node:events"
 import { mkdtemp, rm } from "node:fs/promises"
 import { build } from "esbuild"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
@@ -154,6 +155,41 @@ describe("Harness catalog reader", () => {
     await expect(find(root)).rejects.toThrow("包含项目")
   })
 
+  it("returns only stored feature creation times keyed by project and slug", async () => {
+    const root = await mkdtemp(join(tmpdir(), "sidebar-times-"))
+    tempDirs.push(root)
+    const featureBindingStorePath = join(root, "harness-board-features.v2.json")
+    const bindings = [
+      { projectId: "a", featureId: "same", createdAt: "2026-12-12 08:00:00" },
+      { projectId: "b", featureId: "same", createdAt: "2026-12-11 09:00:00" },
+      { projectId: "a", featureId: "missing", updatedAt: "2026-12-12 10:00:00" },
+      { projectId: "a", featureId: "invalid", createdAt: "invalid" }
+    ]
+    writeFileSync(featureBindingStorePath, JSON.stringify({ version: 2, bindings }))
+    const worker = new Worker(workerBundlePath)
+    try {
+      const response = once(worker, "message")
+      worker.postMessage({
+        type: "read-sidebar-feature-times",
+        requestId: 1,
+        featureBindingStorePath,
+        cancelBuffer: new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+      })
+      const [message] = await response
+      expect(message).toEqual({
+        type: "read-sidebar-feature-times-result",
+        requestId: 1,
+        ok: true,
+        result: {
+          "feature:a:same": Date.UTC(2026, 11, 12),
+          "feature:b:same": Date.UTC(2026, 11, 11, 1)
+        }
+      })
+    } finally {
+      await worker.terminate()
+    }
+  })
+
   it.each(["owner", "whitelist"] as const)("preserves %s source access in project contexts", async (access) => {
     const paths = await makeCatalog(1)
     const plugins = JSON.parse(readFileSync(paths.plugins, "utf8"))
@@ -237,6 +273,72 @@ describe("Harness catalog reader", () => {
     expect(page.projects[0].knowledgeBaseIds).toEqual(["second", "first"])
     const context = readHarnessProjectContexts(paths.projects, paths.plugins, ["project-0"])
     expect(context.projects["project-0"]?.project.knowledgeBaseIds).toEqual(["second", "first"])
+  })
+
+  it("orders systems before paging and applies manual positions only inside each system", async () => {
+    const paths = await makeCatalog(5)
+    const store = JSON.parse(readFileSync(paths.projects, "utf8"))
+    for (const [i, row] of store.projects.entries()) {
+      row.systemId = i <= 2 ? "A" : "B"
+      row.lifecycle.createAt = `2026-01-0${i + 1} 09:00:00`
+    }
+    writeFileSync(paths.projects, JSON.stringify(store))
+    const original = readFileSync(paths.projects, "utf8")
+    const activity: [string, number][] = [["project-1", Date.parse("2026-02-01")]]
+    const created = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      projectOrder: { mode: "created" }
+    })
+    expect(created.orderedActiveIds).toEqual(["project-4", "project-3", "project-2", "project-1"])
+    const active = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      projectOrder: { mode: "active", activity },
+      projectLimit: 1
+    })
+    expect(active.projects.map((item) => item.projectId)).toEqual(["project-1"])
+    expect(active.orderedActiveIds).toEqual(["project-1", "project-2", "project-4", "project-3"])
+    const manual = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      projectOrder: { mode: "manual", activity, ids: ["project-3", "project-2", "project-1"] },
+      projectCursor: 1,
+      projectLimit: 2
+    })
+    expect(manual.orderedActiveIds).toEqual(["project-2", "project-1", "project-4", "project-3"])
+    expect(manual.projects.map((item) => item.projectId)).toEqual(["project-1", "project-4"])
+    expect(readFileSync(paths.projects, "utf8")).toBe(original)
+  })
+
+  it("omits the full ordering for search and targeted reads", async () => {
+    const paths = await makeCatalog(4)
+    for (const filter of [
+      { query: "Project" },
+      { projectId: "project-1" },
+      { projectIds: ["project-2"] }
+    ]) {
+      const result = readHarnessCatalogPage(paths.projects, paths.plugins, {
+        ...filter,
+        projectOrder: { mode: "created" }
+      })
+      expect(result.projects.length).toBeGreaterThan(0)
+      expect(result.orderedActiveIds).toBeUndefined()
+    }
+  })
+
+  it("keeps the count and first archive offset available beyond a full active page", async () => {
+    const paths = await makeCatalog(35)
+    const input = { projectLimit: 24, projectOrder: { mode: "created" } } as const
+    const first = readHarnessCatalogPage(paths.projects, paths.plugins, input)
+    expect(first.projects).toHaveLength(24)
+    expect(first.projects.every((item) => item.lifecycle.status === "active")).toBe(true)
+    expect(first.summary.matchedArchivedProjects).toBe(7)
+    const archives = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      ...input,
+      projectCursor: first.summary.matchedProjects - first.summary.matchedArchivedProjects
+    })
+    expect(archives.projects).toHaveLength(7)
+    expect(archives.projects.every((item) => item.lifecycle.status === "archived")).toBe(true)
+    const search = readHarnessCatalogPage(paths.projects, paths.plugins, {
+      ...input,
+      query: "Project 1"
+    })
+    expect(search.summary.matchedArchivedProjects).toBe(2)
   })
 
   it("keeps a near-limit project/plugin response paged and below the IPC byte cap", async () => {

@@ -4,7 +4,8 @@ import {
   readHarnessCatalogPage,
   readHarnessDialogTips,
   readHarnessLeanToken,
-  readHarnessProjectContexts
+  readHarnessProjectContexts,
+  readSidebarFeatureCreationTimes
 } from "./catalog-reader"
 import type { HarnessCatalogWorkerRequest, HarnessCatalogWorkerResponse } from "./catalog-protocol"
 
@@ -27,6 +28,16 @@ workerPort.on("message", async (request: HarnessCatalogWorkerRequest) => {
         ? readBotProjectPage(request.projectStorePath, request.pluginStorePath, request.input)
         : await findBotProjectDirectory(request.projectStorePath, request.path)
       workerPort.postMessage({ type: "bot-catalog-result", requestId: request.requestId, ok: true, result } satisfies HarnessCatalogWorkerResponse)
+      return
+    }
+    if (request.type === "read-sidebar-feature-times") {
+      if (Atomics.load(new Int32Array(request.cancelBuffer), 0)) return
+      workerPort.postMessage({
+        type: "read-sidebar-feature-times-result",
+        requestId: request.requestId,
+        ok: true,
+        result: readSidebarFeatureCreationTimes(request.featureBindingStorePath)
+      } satisfies HarnessCatalogWorkerResponse)
       return
     }
     if (request.type === "read-dialog-tips") {
@@ -101,15 +112,7 @@ workerPort.on("message", async (request: HarnessCatalogWorkerRequest) => {
     const normalized = error instanceof Error ? error : new Error(String(error))
     const code = (normalized as Error & { code?: unknown }).code
     workerPort.postMessage({
-      type:
-        request.type === "bot-project-page" || request.type === "bot-project-directory" || request.type === "bot-board-projects" ? "bot-catalog-result" :
-        request.type === "read-dialog-tips"
-          ? "read-dialog-tips-result"
-          : request.type === "read-lean-token"
-          ? "read-lean-token-result"
-          : request.type === "read-project-contexts"
-          ? "read-project-contexts-result"
-          : "read-page-result",
+      type: request.type === "bot-project-page" || request.type === "bot-project-directory" || request.type === "bot-board-projects" ? "bot-catalog-result" : `${request.type}-result`,
       requestId: request.requestId,
       ok: false,
       error: {

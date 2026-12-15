@@ -372,6 +372,25 @@ export interface HarnessProjectReviewResult {
   reviews: HarnessProjectReviewItem[]
 }
 
+export type HarnessProjectRequirementCandidateType = "fr" | "pr"
+
+export interface HarnessProjectRequirementCandidateItem {
+  type: HarnessProjectRequirementCandidateType
+  code: string
+  title: string
+  creatorSapId: string
+  creatorName: string
+}
+
+export interface HarnessProjectRequirementCandidatesInput {
+  projectCode: string
+}
+
+export interface HarnessProjectRequirementCandidatesResult {
+  tokenConfigured: boolean
+  items: HarnessProjectRequirementCandidateItem[]
+}
+
 export interface HarnessFeatureCreateInput {
   sessionWorkspace: HarnessSessionWorkspace
   projectId: string
@@ -511,7 +530,13 @@ export interface HarnessProjectListItem {
   }
 }
 
+export type HarnessProjectOrder =
+  | { mode: "active"; activity: [string, number][] }
+  | { mode: "created" }
+  | { mode: "manual"; ids: string[]; activity: [string, number][] }
+
 export interface HarnessBoardCatalogPageInput {
+  projectOrder?: HarnessProjectOrder
   requestScope?: "board" | "board-registry" | "board-sidebar" | "chat-binding"
   projectCursor?: number
   registryCursor?: number
@@ -524,15 +549,26 @@ export interface HarnessBoardCatalogPageInput {
   includeRegistry?: boolean
 }
 
+export type HarnessCatalogRequestScope =
+  | NonNullable<HarnessBoardCatalogPageInput["requestScope"]>
+  | "board-feature-times"
+  | "board-settings"
+
+export function sidebarFeatureKey(projectId: string, slug: string): string {
+  return `feature:${projectId}:${slug}`
+}
+
 export interface HarnessBoardCatalogSummary {
   totalProjects: number
   matchedProjects: number
+  matchedArchivedProjects: number
   activeProjects: number
   archivedProjects: number
   totalRegistry: number
 }
 
 export interface HarnessBoardCatalogPageResult {
+  orderedActiveIds?: string[]
   projects: HarnessProjectListItem[]
   registry: HarnessAdapterRegistryItem[]
   projectNextCursor: number | null

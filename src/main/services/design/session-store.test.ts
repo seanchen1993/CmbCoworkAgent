@@ -35,6 +35,32 @@ function seed(): DesignSessionSnapshot {
 }
 
 describe("durable design storage", () => {
+  it("reopens a historical prototype_zip session as its saved HTML package", () => {
+    const dir = mkdtempSync(join(tmpdir(), "design-pixso-history-"))
+    const path = join(dir, "design.sqlite")
+    try {
+      const db = new NativeSqliteAdapter(new DatabaseSync(path))
+      const snapshot = seed()
+      snapshot.meta.kind = "prototype_zip"
+      snapshot.state.sourceInfo = { kind: "prototype_zip", label: "旧原型" }
+      snapshot.state.html = '<img src="./screens/screen-001.png">'
+      snapshot.state.artifactPackage = { version: "pkg_pixso", entryPath: "index.html",
+        assetCount: 1, sourceKind: "prototype_zip" }
+      new DesignSessionStore(db).save(snapshot, [])
+      db.close()
+      const reopenedDb = new NativeSqliteAdapter(new DatabaseSync(path))
+      try {
+        const reopened = new DesignSessionStore(reopenedDb)
+        expect(reopened.get(snapshot.id)).toMatchObject({
+          meta: { kind: "prototype_zip" },
+          state: { html: snapshot.state.html, sourceInfo: snapshot.state.sourceInfo, artifactPackage: snapshot.state.artifactPackage }
+        })
+        expect(reopened.get(snapshot.id)?.state.canvas).toBeFalsy()
+        expect(reopened.canvasHead(snapshot.id)).toBeNull()
+      } finally { reopenedDb.close() }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
   it("backfills legacy order once on disk and preserves it through updates and repeated reopen", () => {
     const dir = mkdtempSync(join(tmpdir(), "design-order-durable-"))
     const path = join(dir, "design.sqlite")

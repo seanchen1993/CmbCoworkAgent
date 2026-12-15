@@ -101,6 +101,17 @@ describe("requirement development associations", () => {
     )
   })
 
+  it("resets a remote development association without removing local requirement development", () => {
+    const storage = createStorage()
+    storeRequirementDevelopmentAssociation("remote-thread", metadata("remote:feature-1"), storage)
+    storeRequirementDevelopmentAssociation("local-thread", metadata("req-1"), storage)
+
+    removeRequirementDevelopmentAssociation("remote:feature-1", storage)
+
+    expect(findRequirementDevelopmentAssociation("remote:feature-1", storage)).toBeNull()
+    expect(findRequirementDevelopmentAssociation("req-1", storage)?.threadId).toBe("local-thread")
+  })
+
   it("keeps the session and context available after an app reload", () => {
     const storage = createStorage()
     storeRequirementDevelopmentAssociation("thread-1", metadata("space:org:REQ-1"), storage)

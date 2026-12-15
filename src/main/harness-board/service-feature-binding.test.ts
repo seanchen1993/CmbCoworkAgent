@@ -237,6 +237,7 @@ describe("public system constraint indicators", () => {
       read?: string
       write?: string
       available?: boolean
+      readStatus?: "not_downloaded" | "success" | "failed" | "blocked"
       knowledgeType?: KnowledgeBaseType
     }>
   ): Promise<void> => {
@@ -256,8 +257,10 @@ describe("public system constraint indicators", () => {
     )
     for (const [index, item] of saved.knowledgeBases.entries()) {
       const library = libraries[index]
-      item.workspaces[0].status = library.available === false ? "failed" : "success"
+      item.workspaces[0].status =
+        library.readStatus ?? (library.available === false ? "failed" : "success")
       for (const role of ["read", "write"] as const) {
+        if (role === "read" && library.available === false) continue
         const path = knowledgeDirectory(item.idKey, role)
         await mkdir(join(path, ".git"), { recursive: true })
         if (library[role] !== undefined) {
@@ -501,17 +504,19 @@ describe("public system constraint indicators", () => {
   })
 
   it("merges only bound, available read manifests and ignores legacy and write content", async () => {
-    state.knowledgeBaseIds = ["first", "second", "unavailable"]
+    state.knowledgeBaseIds = ["first", "second", "stale-failed", "unavailable"]
     await saveLibraries([
       { id: "first", read: manifest(" unit-a ", "shared"), write: manifest("write-only") },
       { id: "second", read: manifest("shared", "unit-b") },
+      { id: "stale-failed", read: manifest("stale-unit"), readStatus: "failed" },
       { id: "unbound", read: manifest("unbound-unit") },
       { id: "unavailable", read: manifest("unavailable-unit"), available: false }
     ])
     expect(await getHarnessProjectPublicAgentmdDeployUnits("p")).toEqual([
       "unit-a",
       "shared",
-      "unit-b"
+      "unit-b",
+      "stale-unit"
     ])
   })
 
@@ -743,7 +748,7 @@ describe("plugin workspace placeholder", () => {
     }))
     const saved = mergeCloudKnowledgeState(null, libraries)
     for (const item of saved.knowledgeBases) {
-      item.workspaces[0].status = "success"
+      item.workspaces[0].status = item.idKey === "first" ? "failed" : "success"
       await mkdir(join(knowledgeDirectory(item.idKey, "read"), ".git"), { recursive: true })
       execFileSync("git", ["init", "--quiet", knowledgeDirectory(item.idKey, "write")])
     }

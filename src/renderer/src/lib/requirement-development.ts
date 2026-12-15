@@ -1,4 +1,5 @@
 import type { Thread } from "@/types"
+import { PRODUCT_EVENTS } from "../../../shared/product-mode-operations"
 import type {
   RequirementPrdManifest,
   RequirementRecord
@@ -130,15 +131,33 @@ export function removeRequirementDevelopmentAssociation(
   requirementId: string,
   storage?: RequirementDevelopmentThreadStorage
 ): void {
+  const removed = Object.values(
+    getRequirementRelations(storage).requirements[requirementId]?.developmentThreads ?? {}
+  )
   commitRequirementRelations((current) => {
     const existing = current.requirements[requirementId]
     if (!existing || Object.keys(existing.developmentThreads).length === 0) return current
     const requirements = { ...current.requirements }
-    if (Object.keys(existing.designSessions).length) {
+    if (Object.keys(existing.designSessions).length || existing.remoteFeatureId) {
       requirements[requirementId] = { ...existing, developmentThreads: {} }
     } else delete requirements[requirementId]
     return { ...current, requirements }
   }, storage)
+  if (requirementId.startsWith("space:") && typeof window !== "undefined" && window.electron?.ipcRenderer) {
+    for (const association of removed) {
+      void window.electron.ipcRenderer.invoke("track-event", {
+        eventName: PRODUCT_EVENTS.developmentUnlinked,
+        eventCategory: "product",
+        properties: {
+          schemaVersion: 1,
+          requirementId,
+          requirementOrigin: "space",
+          entrySurface: "requirement_space",
+          developmentThreadId: association.threadId
+        }
+      })
+    }
+  }
 }
 
 export function findRequirementDevelopmentAssociation(

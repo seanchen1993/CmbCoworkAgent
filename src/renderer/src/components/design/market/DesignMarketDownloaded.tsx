@@ -161,7 +161,7 @@ export function DesignMarketDownloaded({
                         {formatMarketVersion(tpl.version)}
                       </span>
                       {tpl.missingCompatibleSystem && (
-                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                        <span className="inline-flex items-center gap-1 rounded border border-status-warning/40 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground">
                           <AlertTriangle className="size-3" />
                           需补齐设计系统（{formatMarketVersion(tpl.minSystemVersion)}+）
                         </span>

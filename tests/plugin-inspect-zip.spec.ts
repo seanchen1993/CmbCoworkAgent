@@ -106,6 +106,29 @@ async function testInvalidManifestAndMissingSkills(): Promise<void> {
   assert(missingDetail.inspectionWarnings?.some((warning) => warning.includes("missing/skill")), "missing skills: path not identified")
 }
 
+async function testOrdinaryDesignSkillZip(): Promise<void> {
+  const zip = new AdmZip()
+  const name = "prd-design-to-frontend"
+  zip.addFile("plugin.json", Buffer.from(JSON.stringify({ name, version: "2.0.0", skills: "skills" })))
+  zip.addFile(`skills/${name}/SKILL.md`, Buffer.from(`---
+name: ${name}
+description: Build from a design snapshot.
+---
+`))
+  zip.addFile(`skills/${name}/references/design-tools.md`, Buffer.from("Use design_list_snapshots."))
+  const detail = await inspectPluginZip(toArrayBuffer(zip.toBuffer()))
+  assert(detail.skills.join() === name, "only the ordinary Skill is discovered")
+  assert(detail.manifest?.version === "2.0.0", "the package has the expected version")
+  assert(!detail.inspectionError && !detail.inspectionWarnings?.length, "the ordinary package is valid")
+
+  zip.updateFile("plugin.json", Buffer.from(JSON.stringify({
+    name, version: "1.0.0", skills: "skills", designCodegen: { apiVersion: 1, config: "removed.json" }
+  })))
+  const legacy = await inspectPluginZip(toArrayBuffer(zip.toBuffer()))
+  assert(legacy.skills.join() === name && !legacy.inspectionError, "legacy metadata is inert")
+  assert(!Object.hasOwn(legacy.manifest ?? {}, "designCodegen"), "unsupported manifest fields are omitted")
+}
+
 async function testPathTraversalRejected(): Promise<void> {
   const escapeName = `evil-inspect-${Date.now()}.txt`
   const escapeTarget = join(tmpdir(), escapeName)
@@ -140,6 +163,7 @@ async function main(): Promise<void> {
   await testSingleRootDirPrefixStripping()
   await testEmptyGarbageZip()
   await testInvalidManifestAndMissingSkills()
+  await testOrdinaryDesignSkillZip()
   await testPathTraversalRejected()
   await testNullBuffer()
 

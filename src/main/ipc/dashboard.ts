@@ -1,4 +1,11 @@
+import { registerCommitPushAdmin } from "./dashboard-commit-push"
 import { fetchUserGenerationSplit } from "./user-generation-split"
+import {
+  aggregateProductOperations,
+  fillProductRequirementCreations,
+  PRODUCT_EVENTS,
+  type ProductEventFact
+} from "../../shared/product-mode-operations"
 import { projectAgentProgress } from "./project-agent-progress"
 import { runProjectAnalysisAgent } from "../services/project-analysis-agent"
 import { registerProjectReportHandlers } from "./project-report"
@@ -16913,7 +16920,165 @@ async function inReportRoomScope<T>(
   })
 }
 
-export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
+async function fetchProductModeEvents(filter: Record<string, unknown>[]): Promise<ProductEventFact[]> {
+  const pageSize = 2_000
+  const events: ProductEventFact[] = []
+  let after: unknown[] | undefined
+  for (;;) {
+    const raw = (await esQuery(getEsIndex("event"), {
+      size: pageSize,
+      query: { bool: { filter } },
+      sort: [{ eventTime: "asc" }, { eventId: "asc" }],
+      _source: [
+        "eventName", "eventTime", "userName", "sapId", "orgName", "pathName", "upperOrgLv1", "upperOrgLv2",
+        "properties.requirementId", "properties.requirementName", "properties.requirementOrigin",
+        "properties.prototypeId", "properties.entrySurface", "properties.systemId"
+      ],
+      ...(after ? { search_after: after } : {})
+    })) as {
+      timed_out?: boolean
+      _shards?: { failed?: number }
+      hits?: { hits?: Array<{ _source?: ProductEventFact; sort?: unknown[] }> }
+    }
+    assertProjectModeResultComplete(raw)
+    const hits = raw.hits?.hits ?? []
+    for (const hit of hits) if (hit._source) events.push(hit._source)
+    if (hits.length < pageSize) break
+    after = hits[hits.length - 1].sort
+    if (!after || events.length >= 100_000) {
+      throw new Error("产品模式事件过多，无法完整统计当前范围")
+    }
+  }
+  return events
+}
+
+async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
+  const access = requireDashboardProjectModeAccess()
+  const orgFilter = buildProjectModeOrgFilter(opts, access)
+  const scope = [{ term: { eventCategory: "product" } }, ...(orgFilter ? [orgFilter] : [])]
+  const events = await fetchProductModeEvents([
+    ...scope,
+    { range: { eventTime: { gte: range.from, lte: range.to } } }
+  ])
+
+  const data = aggregateProductOperations(events, range)
+  // Look up only missing creation snapshots, using the original access and organization scope.
+  const missingIds = data.localRequirementDetails.filter((row) => row.time === null).map((row) => row.id)
+  const priorCreations: ProductEventFact[] = []
+  const historyBatchSize = 5_000
+  for (let offset = 0; offset < missingIds.length; offset += historyBatchSize) {
+    const batch = await fetchProductModeEvents([
+      ...scope,
+      { term: { eventName: PRODUCT_EVENTS.created } },
+      { terms: { "properties.requirementId": missingIds.slice(offset, offset + historyBatchSize) } },
+      { range: { eventTime: { lt: range.from } } }
+    ])
+    priorCreations.push(...batch)
+  }
+  data.localRequirementDetails = fillProductRequirementCreations(
+    data.localRequirementDetails,
+    priorCreations
+  )
+  return data
+}
+
+function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
+  const selectedOrgs = normalizeUpperOrgLv1List(opts?.upperOrgLv1)
+  const orgs = makeMockOrgOptions()
+  const events: ProductEventFact[] = []
+  for (let index = 0; index < 96; index++) {
+    const org = orgs[index % orgs.length]
+    if (selectedOrgs.length && !selectedOrgs.includes(org)) continue
+    const requirementId = `mock-product-${index + 1}`
+    const eventTime = mockProjectCreatedAt(range, (index + 1) / 98)
+    const fact = (eventName: string, extra: Record<string, string> = {}): void => {
+      events.push({
+        eventName,
+        eventTime,
+        userName: `用户${(index % 12) + 1}`,
+        sapId: `mock-user-${(index % 12) + 1}`,
+        upperOrgLv1: org === DASHBOARD_UNCLASSIFIED_ORG ? "" : org,
+        properties: { requirementId, ...extra }
+      })
+    }
+    fact(PRODUCT_EVENTS.created, { requirementName: "本地示例需求 " + (index + 1) })
+    if (index % 5 !== 0) fact(PRODUCT_EVENTS.prd)
+    if (index % 3 !== 0) fact(PRODUCT_EVENTS.published)
+    if (index % 4 !== 0) {
+      fact(PRODUCT_EVENTS.prototypeBound, { prototypeId: `${requirementId}:prototype` })
+    }
+    if (index % 2 === 0) fact(PRODUCT_EVENTS.designLinked, { entrySurface: "local_requirement" })
+    if (index % 3 === 0) fact(PRODUCT_EVENTS.developmentLinked, { entrySurface: "local_requirement" })
+    if (index % 2 === 0) {
+      const spaceId = "space:mock-team:DEMO-" + (index + 1)
+      const spaceProperties = {
+        requirementId: spaceId,
+        requirementName: "空间示例需求 " + (index + 1),
+        requirementOrigin: "space",
+        entrySurface: "requirement_space"
+      }
+      if (index % 6 === 0) fact(PRODUCT_EVENTS.designLinked, spaceProperties)
+      if (index % 8 === 0) fact(PRODUCT_EVENTS.developmentLinked, spaceProperties)
+      if (index % 10 === 0) {
+        fact(PRODUCT_EVENTS.prototypeBound, {
+          ...spaceProperties,
+          prototypeId: spaceId + ":prototype"
+        })
+      }
+    }
+  }
+  return aggregateProductOperations(events, range)
+}
+
+// The automatic Push relay matches SHA alone. Manual corrections must also
+// pin the owner, event IDs and versions seen by the operator.
+async function writeCommitPushMark(body: Record<string, unknown>): Promise<unknown> {
+  const index = getEsIndex("event")
+  const node = getEsNodes()[0]?.replace(/\/+$/, "")
+  if (!node || !/^[a-z0-9][a-z0-9._-]*$/.test(index)) throw new Error("请检查事件索引配置")
+  const headers: Record<string, string> = { "Content-Type": "application/json" }
+  const auth = getEsAuth()
+  if (auth)
+    headers.Authorization =
+      "Basic " + Buffer.from(auth.username + ":" + auth.password).toString("base64")
+  const params =
+    "conflicts=proceed&refresh=true&filter_path=updated,version_conflicts,timed_out,failures.status"
+  // Do not replay a write on another node after an ambiguous timeout.
+  try {
+    const response = await fetch(`${node}/${index}/_update_by_query?${params}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000)
+    })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error(`ES HTTP ${response.status}`)
+    }
+    return JSON.parse(
+      new TextDecoder().decode(await readBoundedFallbackBytes(response, 128 * 1024))
+    )
+  } catch (error) {
+    console.warn(
+      "[Dashboard] Push mark write failed",
+      error instanceof Error ? error.message : "unknown"
+    )
+    throw new Error("未能确认补标结果，请刷新明细核对后再试")
+  }
+}
+
+export function registerDashboardHandlers(
+  _ipcMain: typeof ipcMain,
+  getMainWindow: () => BrowserWindow | null = () => null
+): void {
+  registerCommitPushAdmin(
+    _ipcMain,
+    import.meta.env.DEV ? () => null : getMainWindow,
+    (body) => esQuery(getEsIndex("event"), body, { outputByteLimit: 4 * 1024 * 1024 }),
+    writeCommitPushMark
+  )
+
   registerProjectReportHandlers({
     register: (channel, handler, latest) => {
       if (latest) registerLatestDashboardHandler(_ipcMain, channel, handler)
@@ -17063,6 +17228,21 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
       } catch (e) {
         logDashboardRequestError("projectMode", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:productModeOperations",
+    async (_, range: TimeRange, opts?: OrgFilterOptions) => {
+      if (import.meta.env.DEV) {
+        return { success: true, data: makeMockProductModeOperations(range, opts) }
+      }
+      try {
+        return { success: true, data: await fetchProductModeOperations(range, opts) }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
       }
     }
   )

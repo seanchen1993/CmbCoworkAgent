@@ -5,6 +5,7 @@
 @import "@fontsource/inter/700.css";
 @import "./components/chat/git-branch-menu.css";
 @import "./components/bots/bot-market.css";
+@import "./components/design/design-chrome.css";
 
 /* A file opened beside a chat shares the space to the right of the task sidebar. */
 :is(.thread-preview-width, [data-thread-preview-width]) {

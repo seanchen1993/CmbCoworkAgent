@@ -49,6 +49,39 @@ describe("active requirement design entry", () => {
     expect(loadActiveRequirementDesignEntry("design-session-1", storage)).toEqual(entry)
   })
 
+  it("restores a remote feature design session without a local workspace", () => {
+    const remoteEntry: RequirementDesignEntry = {
+      source: "remote",
+      requirementId: "remote:feature-1",
+      requirementName: "远端特性",
+      requirementFilePath: "https://doc.example.com/feature-1",
+      prompt: "设计原型",
+      htmlId: "remote-design-1"
+    }
+    storeActiveRequirementDesignEntry(remoteEntry, remoteEntry.htmlId, storage)
+
+    expect(findRequirementDesignEntry(remoteEntry.requirementId, storage)).toEqual(remoteEntry)
+    expect(loadActiveRequirementDesignEntry(remoteEntry.htmlId, storage)).toEqual(remoteEntry)
+  })
+
+  it("resets a remote design without removing design created from the local requirement", () => {
+    const remoteEntry: RequirementDesignEntry = {
+      ...entry,
+      source: "remote",
+      requirementId: "remote:feature-1",
+      requirementFilePath: "https://doc.example.com/feature-1",
+      htmlId: "remote-design-1",
+      workspacePath: undefined
+    }
+    storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
+    storeActiveRequirementDesignEntry(remoteEntry, remoteEntry.htmlId, storage)
+
+    removeRequirementDesignAssociations([remoteEntry.htmlId], storage)
+
+    expect(findRequirementDesignEntry(remoteEntry.requirementId, storage)).toBeNull()
+    expect(loadActiveRequirementDesignEntry(entry.htmlId, storage)).toEqual(entry)
+  })
+
   it("does not attach a stale requirement context to another design session", () => {
     storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
 

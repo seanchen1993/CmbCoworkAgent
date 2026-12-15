@@ -155,7 +155,10 @@ npm run dev
 
 ### 打包构建
 
+构建前需要安装 `apps/design-canvas` 的依赖。
+
 ```bash
+npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
 npm run build
 npm run dist
 ```
