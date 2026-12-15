@@ -14,7 +14,7 @@ import {
   readCommittedCoordinatorNotifications
 } from "../agent/coordinator-notification-delivery"
 import { assertWorkConversationEntry } from "../bots/conversation-link-authority"
-import { appendBotTurnContext } from "../agent/bot-turn-context"
+import { prepareBotTurnInput } from "../agent/bot-turn-context"
 import { botHistoryInputProjection } from "../bots/history-input-projection"
 import { isPersonalMemoryEnabled } from "../agent/personal-context"
 import { foregroundToolPolicy } from "../agent/foreground-tool-policy"
@@ -9284,12 +9284,17 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 )
               : new HumanMessage(coordinatorNotificationFields)
             : undefined
+          const botInput = prepareBotTurnInput(
+            userHumanMessage,
+            botTurnContext && botPreparedSystemPrompt
+              ? { ...botTurnContext, text: `${botTurnContext.text}\n\n${botPreparedSystemPrompt}` }
+              : botTurnContext,
+            durableRuntimeTail.checkpointTuple?.checkpoint.channel_values
+          )
           const humanMessages: BaseMessage[] = [
             ...durableRuntimeTail.messages,
             coordinatorNotificationInput,
-            appendBotTurnContext(userHumanMessage, botTurnContext && botPreparedSystemPrompt
-              ? { ...botTurnContext, text: `${botTurnContext.text}\n\n${botPreparedSystemPrompt}` }
-              : botTurnContext)
+            botInput.message
           ].filter((message): message is BaseMessage => message !== undefined)
           let currentTurnUserMessageForEvidence =
             coordinatorNotificationHumanMessage ?? effectiveMessage
@@ -9346,6 +9351,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
+              ...(botInput.middleware ? { mainMiddleware: [botInput.middleware] } : {}),
               projectGroupHistory: runExecutionContext.projectGroupHistory,
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: approvedImages.length ? userMessageId : undefined
