@@ -3357,6 +3357,8 @@ function FeatureCreateDialog({
   localAgentmdDeployUnitMappings,
   rows,
   deployUnitMappingsLoading,
+  leanToken,
+  leanTokenLoading,
   selectedDeployUnitIds,
   creating,
   error,
@@ -3383,6 +3385,8 @@ function FeatureCreateDialog({
   localAgentmdDeployUnitMappings: string[]
   rows: HarnessDeployUnitMapping[]
   deployUnitMappingsLoading: boolean
+  leanToken: string
+  leanTokenLoading: boolean
   selectedDeployUnitIds: Set<string>
   creating: boolean
   error: string | null
@@ -3402,6 +3406,7 @@ function FeatureCreateDialog({
   const [botTarget, setBotTarget] = useState<BotFeatureTarget | null>(null)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
   const editing = mode === "edit"
+  const showLeanTokenHint = !editing && !leanTokenLoading && !leanToken.trim()
   const featureNameError =
     isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
   const selectedTemplate = selectedWorkflowTemplate(workflowConfig, workflowTemplate)
@@ -3776,8 +3781,40 @@ function FeatureCreateDialog({
             onSubmit(editing ? null : botTarget)
           }}
         >
-          <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
-            特性名称 *
+          <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <span>特性名称 *</span>
+              {showLeanTokenHint && (
+                <TooltipProvider delayDuration={150}>
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      disabled={creating}
+                      className="h-auto shrink-0 px-0 py-0 text-xs"
+                      onClick={onOpenDeployUnitSettings}
+                    >
+                      配置精益 token 即可关联特性
+                    </Button>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span
+                          tabIndex={0}
+                          aria-label="精益特性关联说明"
+                          className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground"
+                        >
+                          <Info className="size-3.5" />
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="z-[70]">
+                        目前支持需求 3.0 特性
+                      </TooltipContent>
+                    </Tooltip>
+                  </span>
+                </TooltipProvider>
+              )}
+            </div>
             <FeatureNameCandidateInput
               value={featureName}
               projectCode={project?.projectCode ?? ""}
@@ -3790,7 +3827,7 @@ function FeatureCreateDialog({
               onComposingChange={setIsFeatureNameComposing}
             />
             {featureNameError && <span className="text-status-critical">{featureNameError}</span>}
-          </label>
+          </div>
           <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
             会话工作区 *
             <div className="relative">
@@ -8786,10 +8823,19 @@ export function HarnessBoardView({
   }, [])
 
   useEffect(() => {
-    if (projectModeTab === "settings" || selectedProjectId !== null || knowledgeDialogOpen) {
+    if (
+      projectModeTab === "settings" || selectedProjectId !== null || knowledgeDialogOpen ||
+      featureDialogProject !== null
+    ) {
       void loadLeanTokenConfig()
     }
-  }, [knowledgeDialogOpen, loadLeanTokenConfig, projectModeTab, selectedProjectId])
+  }, [
+    featureDialogProject,
+    knowledgeDialogOpen,
+    loadLeanTokenConfig,
+    projectModeTab,
+    selectedProjectId
+  ])
 
   const handleAddDeployUnitMapping = useCallback((): string => {
     const mapping = createEmptyDeployUnitMapping()
@@ -11905,6 +11951,8 @@ export function HarnessBoardView({
           onWorkspaceChange={setFeatureWorkspace}
           onSelectPath={handleSelectFeaturePath}
           deployUnitMappingsLoading={deployUnitMappingsLoading}
+          leanToken={leanTokenConfig.leanToken}
+          leanTokenLoading={leanTokenLoading}
           selectedDeployUnitIds={selectedDeployUnitIds}
           creating={featureDialogSubmitting}
           error={featureError}
@@ -12014,6 +12062,8 @@ export function HarnessBoardView({
           onWorkspaceChange={setFeatureWorkspace}
           onSelectPath={handleSelectFeaturePath}
           deployUnitMappingsLoading={deployUnitMappingsLoading}
+          leanToken={leanTokenConfig.leanToken}
+          leanTokenLoading={leanTokenLoading}
           selectedDeployUnitIds={selectedDeployUnitIds}
           creating={featureDialogSubmitting}
           error={featureError}
@@ -12415,6 +12465,8 @@ export function HarnessBoardView({
         onWorkspaceChange={setFeatureWorkspace}
         onSelectPath={handleSelectFeaturePath}
         deployUnitMappingsLoading={deployUnitMappingsLoading}
+        leanToken={leanTokenConfig.leanToken}
+        leanTokenLoading={leanTokenLoading}
         selectedDeployUnitIds={selectedDeployUnitIds}
         creating={featureDialogSubmitting}
         error={featureError}
