@@ -2,7 +2,7 @@ import "@open-pencil/core/runtime-assets/install"
 import { resolveEditorProfile } from "@open-pencil/core"
 import { provideEditor } from "@open-pencil/vue"
 import { CanvasRoot, CanvasSurface } from "@open-pencil/vue/canvas"
-import { createApp, defineComponent, h } from "vue"
+import { createApp, defineComponent, h, reactive } from "vue"
 import type {
   CanvasCommandResponse,
   DesignCanvasBridge
@@ -16,6 +16,7 @@ import { PropertiesPanel } from "./components/PropertiesPanel"
 import { ThemedCanvasSurface } from "./components/ThemedCanvasSurface"
 import { subscribeCanvasTheme, type CanvasPresentationTheme } from "./theme"
 import { installHostFonts } from "./offline-fonts"
+import { loadSidebarState, saveSidebarState, type Sidebar } from "./sidebar-preferences"
 import "./styles.css"
 
 declare global {
@@ -105,6 +106,16 @@ async function mount() {
       defineComponent({
         setup() {
           provideEditor(adapter.editor)
+          const sidebars = reactive(managed ? loadSidebarState() : { layers: false, properties: false })
+          function toggleSidebar(side: Sidebar, button: HTMLButtonElement) {
+            if (!sidebars[side]) {
+              const panelId = button.getAttribute("aria-controls")
+              if (panelId && document.getElementById(panelId)?.contains(document.activeElement))
+                button.focus({ preventScroll: true })
+            }
+            sidebars[side] = !sidebars[side]
+            saveSidebarState(sidebars)
+          }
           const onReady = () => bridge?.ready({
             editorEpoch, engineVersion: enginePackage.version, canvasKitLoaded: true, loadedFonts
           })
@@ -121,14 +132,18 @@ async function mount() {
               })
           return () =>
             managed
-              ? h("div", { class: "editor-shell" }, [
-                  h(CanvasToolbar, { adapter, chooseTool: tools.chooseTool }),
-                  h(LayersPanel, { adapter }),
+              ? h("div", {
+                  class: "editor-shell",
+                  "data-layers-collapsed": String(sidebars.layers),
+                  "data-properties-collapsed": String(sidebars.properties)
+                }, [
+                  h(CanvasToolbar, { adapter, chooseTool: tools.chooseTool, sidebars, toggleSidebar }),
+                  h(LayersPanel, { adapter, collapsed: sidebars.layers }),
                   h("div", { class: "editor-stage" }, [
                     surface(),
                     h(CanvasToolDock, { adapter, chooseTool: tools.chooseTool })
                   ]),
-                  h(PropertiesPanel, { adapter })
+                  h(PropertiesPanel, { adapter, collapsed: sidebars.properties })
                 ])
               : surface()
         }

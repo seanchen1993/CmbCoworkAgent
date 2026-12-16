@@ -1,6 +1,7 @@
 import { defineComponent, h, onMounted, onScopeDispose, ref, type PropType } from "vue"
 import type { Tool } from "@open-pencil/core"
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
+import type { Sidebar, SidebarState } from "../sidebar-preferences"
 
 const tools: Array<{ id: Tool; label: string }> = [
   { id: "FRAME", label: "画板" },
@@ -19,92 +20,124 @@ const toolProps = {
 } as const
 
 export const CanvasToolbar = defineComponent({
-  props: toolProps,
-  setup({ adapter, chooseTool }) {
+  props: {
+    ...toolProps,
+    sidebars: { type: Object as PropType<SidebarState>, required: true },
+    toggleSidebar: { type: Function as PropType<(side: Sidebar, button: HTMLButtonElement) => void>, required: true }
+  },
+  setup(props) {
+    const { adapter, chooseTool } = props
     const { editor, ui } = adapter
+    function sidebarToggle(side: Sidebar, name: string) {
+      const collapsed = props.sidebars[side]
+      const label = (collapsed ? "展开" : "折叠") + name
+      return h("button", {
+        class: "editor-sidebar-toggle",
+        type: "button",
+        title: label,
+        "aria-label": label,
+        "aria-controls": `canvas-${side}-panel`,
+        "aria-expanded": !collapsed,
+        onClick: (event: MouseEvent) => props.toggleSidebar(side, event.currentTarget as HTMLButtonElement)
+      }, [
+        h("svg", {
+          "aria-hidden": "true", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+          "stroke-width": "1.65", "stroke-linecap": "round", "stroke-linejoin": "round"
+        }, [
+          h("g", { transform: side === "properties" ? "translate(24 0) scale(-1 1)" : undefined }, [
+            h("rect", { x: 3, y: 5, width: 18, height: 14, rx: 2 }),
+            h("path", { d: collapsed ? "M9 5v14m4-10 3 3-3 3" : "M9 5v14m7-10-3 3 3 3" })
+          ])
+        ])
+      ])
+    }
     return () =>
       h("div", { class: "editor-toolbar", role: "toolbar", "aria-label": "画布工具" }, [
-        h(
-          "div",
-          { class: "toolbar-group", role: "group", "aria-label": "绘制工具" },
-          tools.map(({ id, label }) =>
+        sidebarToggle("layers", "页面和图层"),
+        h("div", { class: "editor-toolbar-tools" }, [
+          h(
+            "div",
+            { class: "toolbar-group", role: "group", "aria-label": "绘制工具" },
+            tools.map(({ id, label }) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  "data-tool": id,
+                  "aria-pressed": editor.state.activeTool === id,
+                  disabled: ui.saving || ui.readOnly,
+                  onClick: () => chooseTool(id)
+                },
+                label
+              )
+            )
+          ),
+          h("span", { class: "toolbar-divider", "aria-hidden": "true" }),
+          h("div", { class: "toolbar-group", role: "group", "aria-label": "缩放" }, [
             h(
               "button",
               {
                 type: "button",
-                "data-tool": id,
-                "aria-pressed": editor.state.activeTool === id,
-                disabled: ui.saving || ui.readOnly,
-                onClick: () => chooseTool(id)
+                onClick: () => editor.zoomToLevel(editor.state.zoom / 1.25),
+                "aria-label": "缩小"
               },
-              label
-            )
-          )
-        ),
-        h("span", { class: "toolbar-divider", "aria-hidden": "true" }),
-        h("div", { class: "toolbar-group", role: "group", "aria-label": "缩放" }, [
-          h(
-            "button",
-            {
-              type: "button",
-              onClick: () => editor.zoomToLevel(editor.state.zoom / 1.25),
-              "aria-label": "缩小"
-            },
-            "−"
-          ),
-          h(
-            "button",
-            { type: "button", onClick: () => editor.zoomToFit(), title: "适应画布" },
-            Math.round(editor.state.zoom * 100) + "%"
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              onClick: () => editor.zoomToLevel(editor.state.zoom * 1.25),
-              "aria-label": "放大"
-            },
-            "+"
-          )
-        ]),
-        h("span", { class: "toolbar-divider", "aria-hidden": "true" }),
-        h("div", { class: "toolbar-group", role: "group", "aria-label": "编辑历史" }, [
-          h(
-            "button",
-            {
-              type: "button",
-              disabled: ui.saving || ui.readOnly || !ui.canUndo,
-              onClick: () => adapter.history("undo")
-            },
-            "撤销"
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              disabled: ui.saving || ui.readOnly || !ui.canRedo,
-              onClick: () => adapter.history("redo")
-            },
-            "重做"
-          )
-        ]),
-        ui.saving ? h("span", { role: "status" }, "保存中…") : null,
-        ui.message
-          ? h("span", { class: "editor-message", role: "status", title: ui.message }, ui.message)
-          : null,
-        ui.fontNotice.length
-          ? h("div", { class: "editor-font-notice" }, [
-              h("span", {
-                role: "status",
-                title: ui.fontNotice.join("、")
-              }, "缺少字体，已使用替代字体：" + ui.fontNotice.join("、")),
-              h("button", {
+              "−"
+            ),
+            h(
+              "button",
+              { type: "button", onClick: () => editor.zoomToFit(), title: "适应画布" },
+              Math.round(editor.state.zoom * 100) + "%"
+            ),
+            h(
+              "button",
+              {
                 type: "button",
-                "aria-label": "关闭字体提示",
-                onClick: () => adapter.dismissFontNotice()
-              }, "×")
-            ])
-          : null
+                onClick: () => editor.zoomToLevel(editor.state.zoom * 1.25),
+                "aria-label": "放大"
+              },
+              "+"
+            )
+          ]),
+          h("span", { class: "toolbar-divider", "aria-hidden": "true" }),
+          h("div", { class: "toolbar-group", role: "group", "aria-label": "编辑历史" }, [
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: ui.saving || ui.readOnly || !ui.canUndo,
+                onClick: () => adapter.history("undo")
+              },
+              "撤销"
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: ui.saving || ui.readOnly || !ui.canRedo,
+                onClick: () => adapter.history("redo")
+              },
+              "重做"
+            )
+          ]),
+          ui.saving ? h("span", { role: "status" }, "保存中…") : null,
+          ui.message
+            ? h("span", { class: "editor-message", role: "status", title: ui.message }, ui.message)
+            : null,
+          ui.fontNotice.length
+            ? h("div", { class: "editor-font-notice" }, [
+                h("span", {
+                  role: "status",
+                  title: ui.fontNotice.join("、")
+                }, "缺少字体，已使用替代字体：" + ui.fontNotice.join("、")),
+                h("button", {
+                  type: "button",
+                  "aria-label": "关闭字体提示",
+                  onClick: () => adapter.dismissFontNotice()
+                }, "×")
+              ])
+            : null
+        ]),
+        sidebarToggle("properties", "属性")
       ])
   }
 })
