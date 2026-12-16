@@ -2440,6 +2440,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   type="button"
                   className="flex w-full items-center justify-center gap-1.5 rounded-sm px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-sidebar-accent/40 hover:text-foreground disabled:cursor-wait disabled:opacity-60"
                   disabled={threadDirectoryLoadingMore}
+                  title={prefs ? view.loadMoreError : undefined}
                   onClick={() => void loadMoreThreads()}
                 >
                   {threadDirectoryLoadingMore ? (
@@ -2447,7 +2448,13 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   ) : (
                     <ChevronDown className="size-3" />
                   )}
-                  {threadDirectoryLoadingMore ? "正在加载更早任务" : prefs && !threadProjects.length ? "本页无普通会话，继续查找" : "加载更早任务"}
+                  {threadDirectoryLoadingMore
+                    ? "正在加载更早任务"
+                    : prefs && view.loadMoreError
+                      ? "加载更早任务失败，点击重试"
+                      : prefs && !threadProjects.length
+                        ? "本页无普通会话，继续查找"
+                        : "加载更早任务"}
                 </button>
               )}
 

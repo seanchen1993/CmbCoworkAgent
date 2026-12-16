@@ -63,6 +63,7 @@ interface View {
   rows: Thread[]
   preferences?: SidebarPreferences
   error?: string
+  loadMoreError?: string
   preferenceError: boolean
   warning: boolean
   ready: boolean
@@ -280,11 +281,14 @@ export class SidebarDirectory {
           (this.view.preferences?.revision ?? -1) < prefs.revision
         )
           this.publish({ preferences: prefs })
-        this.publish({
-          error: prefs.unavailable ? "无法读取置顶列表" : undefined,
-          preferenceError: Boolean(prefs.unavailable),
-          warning: false
-        })
+        const error = prefs.unavailable ? "无法读取置顶列表" : undefined
+        const preferenceError = Boolean(prefs.unavailable)
+        if (
+          this.view.error !== error ||
+          this.view.preferenceError !== preferenceError ||
+          this.view.warning
+        )
+          this.publish({ error, preferenceError, warning: false })
       }
       // This batch may include invalidations received during the preferences IPC.
       const version = ++this.version
@@ -367,7 +371,7 @@ export class SidebarDirectory {
         if (!this.view.ready || !this.tail || !page.hasMore) {
           this.tail = page.hasMore && last ? last : undefined
           if (!this.view.ready || page.hasMore !== this.view.hasMore)
-            this.publish({ ready: true, hasMore: page.hasMore })
+            this.publish({ ready: true, hasMore: page.hasMore, loadMoreError: undefined })
         }
         if (page.sidebar?.skipped) this.publish({ warning: true })
         let cursor = last
@@ -416,21 +420,20 @@ export class SidebarDirectory {
   loadMore = async () => {
     const prefs = this.view.preferences
     if (!prefs || !this.tail || this.view.loading || !this.view.hasMore || this.view.saving) return
+    const tail = this.tail
     this.publish({ loading: true })
     const generation = this.generation
     const version = ++this.version
     try {
-      const page = await this.api.sidebarPage(
-        { sort: prefs.sort, before: this.tail },
-        prefs.session
-      )
-      if (generation !== this.generation) return
+      const page = await this.api.sidebarPage({ sort: prefs.sort, before: tail }, prefs.session)
+      if (generation !== this.generation || tail !== this.tail) return
       this.commit(page.threads, [], version, prefs.sort)
       this.tail = page.sidebar?.cursor ?? this.tail
-      this.publish({ hasMore: page.hasMore })
+      this.publish({ hasMore: page.hasMore, loadMoreError: undefined })
       if (page.sidebar?.skipped) this.publish({ warning: true })
     } catch (error) {
-      if (generation === this.generation) this.publish({ error: String(error) })
+      if (generation === this.generation && tail === this.tail)
+        this.publish({ loadMoreError: String(error) })
     } finally {
       if (generation === this.generation) this.publish({ loading: false })
     }

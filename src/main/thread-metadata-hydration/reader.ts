@@ -526,6 +526,12 @@ export function readThreadGitMetadataProjection(
   }
 }
 
+// Keep date validation out of index selection. Otherwise SQLite can scan from
+// the date bound on each page instead of seeking to (time, thread_id).
+function validDirectoryTime(column: "created_at" | "updated_at") {
+  return `typeof(${column})='integer' AND +${column} BETWEEN -8640000000000000 AND 8640000000000000`
+}
+
 /** A physical cursor advances even through a page containing only non-chat rows. */
 function readSidebarPage(
   database: DatabaseSync,
@@ -539,14 +545,14 @@ function readSidebarPage(
     : query.before ? ` AND (${key}, thread_id) < (?, ?)` : ""
   // node:sqlite rejects out-of-safe-range integers before JS can validate the row.
   const stamp = (column: "created_at" | "updated_at") =>
-    `CASE WHEN typeof(${column})='integer' AND ${column} BETWEEN -8640000000000000 AND 8640000000000000 THEN ${column} END AS ${column}`
+    `CASE WHEN ${validDirectoryTime(column)} THEN ${column} END AS ${column}`
   const statement = database.prepare(`SELECT thread_id, ${stamp("created_at")}, ${stamp("updated_at")}, title, status,
       CASE WHEN metadata IS NULL THEN '{}' WHEN json_valid(metadata) THEN
         ${THREAD_SUMMARY_METADATA_SQL} ELSE NULL END AS metadata
     FROM threads WHERE ${THREAD_DIRECTORY_VISIBLE_SQL}
       AND typeof(thread_id)='text' AND length(thread_id) BETWEEN 1 AND 4096
       AND instr(thread_id, char(0))=0
-      ${query.ids ? '' : `AND typeof(${key})='integer' AND ${key} BETWEEN -8640000000000000 AND 8640000000000000`}
+      ${query.ids ? '' : `AND ${validDirectoryTime(key)}`}
       ${predicate}
     ORDER BY threads.${key} DESC, thread_id DESC LIMIT ${THREAD_LIST_PAGE_MAX_ROWS + 1}`)
   const args = query.ids ?? (query.before ? [query.before.time, query.before.id] : [])
@@ -637,8 +643,7 @@ export function readThreadSummaryPage(
     throw new Error("Invalid thread summary cursor time")
   }
   const visible = `${THREAD_DIRECTORY_VISIBLE_SQL}
-    AND typeof(updated_at)='integer' AND updated_at BETWEEN -8640000000000000 AND 8640000000000000
-    AND typeof(created_at)='integer' AND created_at BETWEEN -8640000000000000 AND 8640000000000000`
+    AND ${validDirectoryTime("updated_at")} AND ${validDirectoryTime("created_at")}`
   const hasUpdatedCursor = Number.isFinite(request.beforeUpdatedAt)
   const hasIdCursor =
     typeof request.beforeThreadId === "string" && request.beforeThreadId.length > 0
@@ -650,7 +655,7 @@ export function readThreadSummaryPage(
       ? `SELECT thread_id, created_at, updated_at, ${THREAD_SUMMARY_METADATA_SQL} AS metadata,
                 status, title
          FROM threads
-         WHERE ${visible} AND (updated_at < ? OR (updated_at = ? AND thread_id < ?))
+         WHERE ${visible} AND (updated_at, thread_id) < (?, ?)
          ORDER BY updated_at DESC, thread_id DESC
          LIMIT ?`
       : `SELECT thread_id, created_at, updated_at, ${THREAD_SUMMARY_METADATA_SQL} AS metadata,
@@ -663,7 +668,6 @@ export function readThreadSummaryPage(
   const rows = (
     hasUpdatedCursor
       ? statement.all(
-          request.beforeUpdatedAt as number,
           request.beforeUpdatedAt as number,
           request.beforeThreadId as string,
           limit + 1

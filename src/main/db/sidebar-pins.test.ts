@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "./native-sqlite-adapter"
 import { initializeSidebar, forgetThreadPins, readPins, savePinChange } from "./sidebar-pins"
 import { readThreadSummaryPage } from "../thread-metadata-hydration/reader"
@@ -42,6 +42,38 @@ function target(id: string) {
 const allow = () => {}
 
 describe("chat sidebar directory", () => {
+  it.each(["created", "updated", "public"] as const)(
+    "seeks by the complete %s cursor inside a timestamp tie",
+    (sort) => {
+      native.exec("CREATE INDEX idx_threads_updated_at ON threads(updated_at)")
+      for (let i = 0; i < 512; i++) insert(String(i).padStart(3, "0"), 1, 1)
+      const spy = vi.spyOn(native, "prepare")
+      const result =
+        sort === "public"
+          ? readThreadSummaryPage(native, {
+              type: "read-list-page",
+              requestId: 1,
+              databasePath: ":memory:",
+              cancellationBuffer: new SharedArrayBuffer(4),
+              limit: 128,
+              byteBudget: 512 * 1024,
+              beforeUpdatedAt: 1,
+              beforeThreadId: "130"
+            })
+          : page({ sort, before: { time: 1, id: "130" } })
+      const sql = spy.mock.calls[0][0]
+      spy.mockRestore()
+      expect(result.threads.map((t) => t.thread_id)).toEqual(
+        Array.from({ length: 128 }, (_, i) => String(129 - i).padStart(3, "0"))
+      )
+      const plan = native
+        .prepare("EXPLAIN QUERY PLAN " + sql)
+        .all(1, "130", ...(sort === "public" ? [129] : []))
+      const column = sort === "created" ? "created_at" : "updated_at"
+      expect(plan.map((row) => row.detail).join(" ")).toContain("(" + column + ",thread_id)<(?,?)")
+    }
+  )
+
   it("pages by creation before projecting, and can look up older pins directly", () => {
     for (let i = 0; i < 257; i++) insert("old" + i, 1, 3)
     insert("new", 2, 2)

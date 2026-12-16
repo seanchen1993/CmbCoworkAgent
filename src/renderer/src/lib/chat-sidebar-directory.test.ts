@@ -49,6 +49,73 @@ function fixture() {
 }
 
 describe("sidebar loading", () => {
+  it("does not republish a stable snapshot on repeated head reads", async () => {
+    const { dir, api } = fixture()
+    await dir.refresh()
+    const previous = dir.snapshot()
+    const changed = vi.fn()
+    const off = dir.subscribe(changed)
+    try {
+      for (let i = 0; i < 10; i++) await dir.refresh()
+      expect(dir.snapshot()).toBe(previous)
+      expect(changed).not.toHaveBeenCalled()
+      expect(api.sidebarPreferences).toHaveBeenCalledTimes(11)
+    } finally {
+      off()
+      dir.reset()
+    }
+  })
+
+  it("retains the failed tail through a head refresh and retries only that cursor", async () => {
+    const { dir, api } = fixture()
+    await dir.refresh()
+    await dir.loadMore()
+    const initial = dir.snapshot().rows
+    api.sidebarPage.mockRejectedValueOnce(new Error("tail unavailable"))
+    await dir.loadMore()
+    const failedQuery = api.sidebarPage.mock.calls.at(-1)![0]
+    expect(failedQuery.before).toBeDefined()
+    expect(dir.snapshot().loadMoreError).toContain("tail unavailable")
+    expect(dir.snapshot().error).toBeUndefined()
+    await dir.refresh()
+    expect(dir.snapshot().loadMoreError).toContain("tail unavailable")
+    expect(dir.snapshot().rows).toBe(initial)
+    api.sidebarPage.mockClear()
+    await dir.loadMore()
+    expect(api.sidebarPage).toHaveBeenCalledTimes(1)
+    expect(api.sidebarPage.mock.calls[0][0]).toEqual(failedQuery)
+    expect(dir.snapshot().loadMoreError).toBeUndefined()
+    expect(dir.snapshot().rows.length).toBe(initial.length + 128)
+    dir.reset()
+  })
+
+  it.each(["success", "failure"])(
+    "ignores late tail %s after the list shrinks to one page",
+    async (outcome) => {
+      const { dir, api, rows } = fixture()
+      await dir.refresh()
+      const oldPage = await api.sidebarPage({ sort: "created", before: { time: 1873, id: "1873" } })
+      let finish!: () => void
+      api.sidebarPage.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finish = () =>
+              outcome === "success" ? resolve(oldPage) : reject(new Error("stale tail"))
+          })
+      )
+      const pending = dir.loadMore()
+      rows.splice(10)
+      await dir.refresh()
+      finish()
+      await pending
+      expect(dir.snapshot().rows).toEqual(rows)
+      expect(dir.snapshot().hasMore).toBe(false)
+      expect(dir.snapshot().loading).toBe(false)
+      expect(dir.snapshot().loadMoreError).toBeUndefined()
+      dir.reset()
+    }
+  )
+
   it("keeps the deep cursor while filling a multi-page gap and retaining a cold pin", async () => {
     const { dir, rows } = fixture()
     await dir.refresh()
