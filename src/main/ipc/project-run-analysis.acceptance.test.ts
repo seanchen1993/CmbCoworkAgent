@@ -1,9 +1,6 @@
-import { emptyStageTurnCounts } from "../../shared/project-run-analysis"
 import { describe, expect, it } from "vitest"
 import {
   fetchRunAnalysis,
-  fetchRunAnalysisPluginStages,
-  groupRunAnalysisExportTargets,
   RUN_ANALYSIS_BATCH_SIZE,
   runAnalysisSessionMetricFilters,
   type RunAnalysisScope
@@ -155,77 +152,122 @@ describe("运行分析独立场景验收", () => {
       ],
       true
     )
-    const { rows, workflowStageNamesByProject } = await fetchRunAnalysis(scope(), h.query)
-    expect(workflowStageNamesByProject?.p).toEqual(["design", "test", "deploy"])
-    const targets = rows.filter((row) => row.featureSlug !== "excluded")
-    const groups = groupRunAnalysisExportTargets(rows, targets)
-    expect([...groups.keys()].sort()).toEqual([null, "插件"].sort())
-    const group = groups.get("插件")!
-    const stages = await fetchRunAnalysisPluginStages(
-      h.query,
-      "trace",
-      scope().traceFilters,
-      group,
-      range.to
+    const list = await fetchRunAnalysis(scope(), h.query)
+    const { rows, workflowStageNamesByProject } = await fetchRunAnalysis(
+      { ...scope(), includeStages: true },
+      h.query
     )
-    const zero = emptyStageTurnCounts()
-    expect(stages).toHaveLength(4)
+    expect(workflowStageNamesByProject?.p).toEqual(["design", "test", "deploy"])
+    for (const { stageTurns, ...row } of rows) {
+      expect(row).toEqual(
+        list.rows.find((r) => r.projectId === row.projectId && r.featureSlug === row.featureSlug)
+      )
+      expect(stageTurns?.reduce((sum, stage) => sum + stage.conversationCount, 0)).toBe(
+        row.conversationCount
+      )
+    }
+    const stages = rows.find(
+      (row) => row.projectId === "p" && row.featureSlug === "same"
+    )!.stageTurns
+    expect(stages).toHaveLength(3)
     expect(stages).toEqual(
       expect.arrayContaining([
         {
-          projectId: "p",
-          featureSlug: "same",
           nodeName: "design",
           conversationCount: 1,
-          nodeStatusReported: 1,
-          completedNode: 1,
-          skillAttributionReported: 1,
-          unattributedSkill: 1
+          completedNodeConversationCount: 1,
+          unattributedSkillConversationCount: 1
         },
         {
-          ...zero,
-          projectId: "q",
-          featureSlug: "same",
-          nodeName: "design",
-          conversationCount: 1,
-          nodeStatusReported: 1,
-          skillAttributionReported: 1
+          nodeName: "test",
+          conversationCount: 0,
+          completedNodeConversationCount: 0,
+          unattributedSkillConversationCount: 0
         },
-        { ...zero, projectId: "p", featureSlug: "same", nodeName: "test" },
-        { ...zero, projectId: "p", featureSlug: null, nodeName: null, conversationCount: 1 }
+        {
+          nodeName: "deploy",
+          conversationCount: 1,
+          completedNodeConversationCount: null,
+          unattributedSkillConversationCount: null
+        }
       ])
     )
-    expect(() =>
-      groupRunAnalysisExportTargets(rows, [
-        { projectId: "forbidden", featureSlug: "same", adapterName: "插件" }
-      ])
-    ).toThrow("名单")
-    expect(() => groupRunAnalysisExportTargets(rows, [group[0], group[0]])).toThrow("名单")
+    expect(rows.find((row) => row.featureSlug === null)?.stageTurns).toMatchObject([
+      { nodeName: null, conversationCount: 1 }
+    ])
+    expect(rows.find((row) => row.projectId === "q")?.stageTurns).toMatchObject([
+      {
+        nodeName: "design",
+        conversationCount: 1,
+        completedNodeConversationCount: 0,
+        unattributedSkillConversationCount: 0
+      }
+    ])
   })
-  it("同名阶段跨多个批次仍归入各自的特性", async () => {
-    const targets = Array.from({ length: RUN_ANALYSIS_BATCH_SIZE + 1 }, (_, i) => ({
-      projectId: "p",
-      featureSlug: String(i)
-    }))
+  it("逐页读取所有阶段和项目，保留未上报阶段并按同一批记录计算特性汇总", async () => {
+    const projects = Array.from({ length: RUN_ANALYSIS_BATCH_SIZE + 1 }, (_, i) =>
+      snapshot("p" + i, ["same"])
+    )
     const h = harness(
-      [],
+      projects,
       [
-        trace("first", { harnessFeatureSlug: "0", harnessNodeName: "dev" }),
-        trace("last", {
-          harnessFeatureSlug: String(RUN_ANALYSIS_BATCH_SIZE),
-          harnessNodeName: "dev"
-        })
-      ]
+        ...Array.from({ length: 501 }, (_, i) =>
+          trace("t" + i, { harnessProjectId: "p0", harnessNodeName: "阶段" + i })
+        ),
+        trace("legacy", {
+          harnessProjectId: "p0",
+          harnessNodeStatus: "已完成",
+          hasCodeAttributedSkill: false
+        }),
+        trace("last", { harnessProjectId: "p" + RUN_ANALYSIS_BATCH_SIZE, harnessNodeName: "阶段0" })
+      ],
+      true
     )
-    expect(await fetchRunAnalysisPluginStages(h.query, "trace", [], targets, range.to)).toEqual(
-      ["0", String(RUN_ANALYSIS_BATCH_SIZE)].map((featureSlug) => ({
-        ...emptyStageTurnCounts(),
-        projectId: "p",
-        featureSlug,
-        nodeName: "dev",
-        conversationCount: 1
-      }))
-    )
+    const data = await fetchRunAnalysis({ ...scope("executed"), includeStages: true }, h.query)
+    expect(data.rows).toHaveLength(2)
+    const first = data.rows.find((r) => r.projectId === "p0")!
+    expect(first.stageTurns).toHaveLength(502)
+    expect(first).toMatchObject({
+      conversationCount: 502,
+      completedNodeConversationCount: 1,
+      unattributedSkillConversationCount: 1,
+      totalDurationMs: 502 * 60000,
+      toolCalls: 1004,
+      modelCalls: 502
+    })
+    expect(data.rows.find((r) => r.projectId !== "p0")?.stageTurns).toMatchObject([
+      { nodeName: "阶段0", conversationCount: 1 }
+    ])
+    expect(h.peak()).toBeLessThanOrEqual(2)
+  })
+  it("导出按最新权限和全量执行名单重新计算，排除测试项目并保留范围内特性的累计数据", async () => {
+    const events = [
+      snapshot("p", ["same"], { adapterName: "新插件" }),
+      snapshot("other", ["same"], { isTestProject: true })
+    ]
+    const h = harness(events, [
+      trace("a", {
+        harnessNodeName: "开发",
+        harnessNodeStatus: "已完成",
+        hasCodeAttributedSkill: true
+      }),
+      trace("b", {
+        startedAt: "2026-08-01T00:00:00Z",
+        harnessNodeName: "设计",
+        hasCodeAttributedSkill: false
+      }),
+      trace("c", { room: "other", harnessNodeName: "其他室" }),
+      trace("d", { harnessProjectId: "other", harnessNodeName: "测试项目" })
+    ])
+    const result = await fetchRunAnalysis({ ...scope("executed"), includeStages: true }, h.query)
+    expect(result.rows).toHaveLength(1)
+    expect(result.rows[0]).toMatchObject({
+      adapterName: "新插件",
+      conversationCount: 2,
+      completedNodeConversationCount: 1,
+      unattributedSkillConversationCount: 1
+    })
+    expect(result.rows[0].stageTurns?.map((t) => t.nodeName).sort()).toEqual(["开发", "设计"])
   })
   it("读取项目编号与精益关联标记，历史缺失保留为空，未归因特性也继承项目属性", async () => {
     const h = harness(

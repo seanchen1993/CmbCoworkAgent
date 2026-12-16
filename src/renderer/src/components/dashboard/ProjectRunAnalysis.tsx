@@ -186,6 +186,7 @@ export function ProjectRunAnalysis({
   const exportRequest = useRef<symbol | null>(null)
   const [exporting, setExporting] = useState(false)
   const [notice, setNotice] = useState("")
+  const [exportError, setExportError] = useState("")
   const [diagnose, setDiagnose] = useState<RunAnalysisFeature | null>(null)
   const [sessions, setSessions] = useState<RunAnalysisSessionRequest | null>(null)
   const completed = useRef<{
@@ -198,11 +199,13 @@ export function ProjectRunAnalysis({
   const data = result?.key === key ? result.data : null
   useEffect(() => {
     setExporting(false)
+    setNotice("")
+    setExportError("")
     return () => {
       if (!exportRequest.current) return
       exportRequest.current = null
       void window.api.dashboard
-        .cancelRequests?.(["dashboard:projectModeRunAnalysisExportStages"])
+        .cancelRequests?.(["dashboard:projectModeRunAnalysisExport"])
         .catch(() => undefined)
     }
   }, [key, active])
@@ -319,6 +322,7 @@ export function ProjectRunAnalysis({
     })
   const copy = async () => {
     if (!data) return
+    setExportError("")
     try {
       await navigator.clipboard.writeText(runAnalysisSummary(data, matches))
       setNotice("已复制当前筛选汇总")
@@ -332,38 +336,24 @@ export function ProjectRunAnalysis({
     exportRequest.current = requestId
     setExporting(true)
     setNotice("")
+    setExportError("")
     try {
-      const [response, { downloadRunAnalysisWorkbook }] = await Promise.all([
-        window.api.dashboard.projectModeRunAnalysisExportStages(
-          data.range,
-          { ...options, membership: data.membership },
-          {
-            asOf: data.dataAsOf,
-            targets: matches.map(({ row: { projectId, featureSlug, adapterName } }) => ({
-              projectId,
-              featureSlug,
-              adapterName
-            }))
-          }
-        ),
-        import("./project-run-analysis-workbook")
-      ])
+      const response = await window.api.dashboard.projectModeRunAnalysisExport(
+        data.range,
+        { ...options, membership: data.membership },
+        { filters, sort, desc, mode }
+      )
       if (exportRequest.current !== requestId) return
-      if (!response.success || !response.data)
-        throw new Error(response.error ?? "获取插件阶段统计失败")
-      downloadRunAnalysisWorkbook({
-        data,
-        matches,
-        groups: mode === "project" ? groups : undefined,
-        filters,
-        sort,
-        desc,
-        plugins: response.data
-      })
-      setNotice(`已导出全部${matches.length}条匹配记录，按${response.data.length}个插件分表`)
+      if (response.canceled || response.cancelled) {
+        setNotice("已取消导出")
+        return
+      }
+      if (!response.success) throw new Error(response.error ?? "未能保存 Excel 文件")
+      setNotice(`已导出 ${response.matchedCount} 条匹配记录，按 ${response.pluginCount} 个插件分表`)
     } catch (e) {
-      if (exportRequest.current === requestId)
-        setNotice(`导出失败：${e instanceof Error ? e.message : String(e)}`)
+      if (exportRequest.current !== requestId) return
+      console.error("[Dashboard] projectModeRunAnalysisExport failed", e)
+      setExportError(`导出失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
       if (exportRequest.current === requestId) {
         exportRequest.current = null
@@ -653,11 +643,26 @@ export function ProjectRunAnalysis({
             disabled={!data || !matches.length || exporting}
             onClick={() => void exportExcel()}
           >
-            <Download className="mr-1 size-3" />
+            {exporting ? (
+              <Loader2 className="mr-1 size-3 animate-spin" />
+            ) : (
+              <Download className="mr-1 size-3" />
+            )}
             {exporting ? "导出中…" : "导出Excel"}
           </Button>
         </div>
       </div>
+      {exportError ? (
+        <p role="alert" className="break-words text-right text-xs text-destructive">
+          {exportError}
+        </p>
+      ) : (
+        (exporting || notice) && (
+          <p role="status" className="text-right text-xs text-muted-foreground">
+            {exporting ? "正在查询全部匹配记录并生成 Excel…" : notice}
+          </p>
+        )
+      )}
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <ProjectAnalysisMembership value={membership} onChange={setMembership} />
         {membershipUsesDate && (
@@ -1001,11 +1006,6 @@ export function ProjectRunAnalysis({
             </div>
           </div>
         </>
-      )}
-      {notice && (
-        <p role="status" className="text-xs text-muted-foreground">
-          {notice}
-        </p>
       )}
       {data && diagnose && (
         <RunAnalysisDiagnosis
