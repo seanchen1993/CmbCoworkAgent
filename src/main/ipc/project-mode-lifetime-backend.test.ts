@@ -24,7 +24,7 @@ import type {
   RunAnalysisOptions,
   RunAnalysisSessionRequest
 } from "../../shared/project-run-analysis"
-import type { RunAnalysisScope } from "./project-run-analysis"
+import { runAnalysisAttributionFilters, type RunAnalysisScope } from "./project-run-analysis"
 import { matches } from "./es-aggregation-test-fixture"
 
 vi.mock("../services/event-reporter", () => ({ trackEvent: () => undefined }))
@@ -65,6 +65,7 @@ const names = [
   "fetchProjectModeMetricSortedPage",
   "fetchProjectModeProjectPage",
   "runAnalysisSnapshotFilters",
+  "runAnalysisProjectFilters",
   "runAnalysisDetailFilters",
   "fetchProjectRunAnalysis"
 ]
@@ -185,6 +186,7 @@ function fixture(featureCount = 1) {
       new Map(ids.map((projectId) => [projectId, { projectId, name: projectId }]))
   )
   const context: Record<string, unknown> = {
+    runAnalysisAttributionFilters,
     projectModeTestScopeCacheKey,
     ...code,
     ...stages,
@@ -235,7 +237,8 @@ function fixture(featureCount = 1) {
       ) => Promise<Record<string, unknown>[]>
       fetchProjectRunAnalysis: (
         selectedRange: typeof range,
-        options: RunAnalysisOptions
+        options: RunAnalysisOptions,
+        includeStages?: boolean
       ) => Promise<RunAnalysisData>
       fetchProjectModeProjectPage: (...args: unknown[]) => Promise<{
         projects: Array<{
@@ -296,6 +299,31 @@ describe("project list lifetime IPC flow", () => {
       )
     }
   )
+  it("queries every export afresh without replacing the list cache", async () => {
+    const { api, context } = fixture()
+    const fetchAnalysis = vi.fn(async (scope: RunAnalysisScope) => ({
+      rows: [],
+      membership: scope.membership
+    }))
+    Object.assign(context, {
+      structuredClone,
+      runAnalysisCache: new ProjectModePageCache(),
+      fetchRunAnalysis: fetchAnalysis
+    })
+    const options: RunAnalysisOptions = {
+      membership: "executed",
+      upperOrgLv1: "本室",
+      fromLeanOnly: true
+    }
+    await api.fetchProjectRunAnalysis(range, options)
+    await api.fetchProjectRunAnalysis(range, options, true)
+    await api.fetchProjectRunAnalysis(range, options, true)
+    await api.fetchProjectRunAnalysis(range, options)
+    expect(fetchAnalysis).toHaveBeenCalledTimes(3)
+    for (const [scope] of fetchAnalysis.mock.calls.slice(1)) {
+      expect(scope).toEqual({ ...fetchAnalysis.mock.calls[0][0], includeStages: true })
+    }
+  })
   it("all analysis includes archived and dormant projects while retaining organization and Lean filters", async () => {
     const { api, context } = fixture()
     const fetchAnalysis = vi.fn(async (queryScope: RunAnalysisScope) => ({
