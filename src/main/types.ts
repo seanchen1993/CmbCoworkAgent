@@ -73,6 +73,7 @@ export interface AgentCancelParams {
 
 // Thread IPC
 export interface ThreadUpdateParams {
+  sidebarGuard?: import("../shared/chat-sidebar").SidebarGuard
   threadId: string
   updates: Partial<Thread>
 }
@@ -337,6 +338,7 @@ export interface ThreadSummaryPageOptions {
 }
 
 export interface ThreadSummaryPage {
+  sidebar?: { cursor: import("../shared/chat-sidebar").SidebarCursor | null; skipped: number }
   threads: Thread[]
   beforeUpdatedAt: number | null
   beforeThreadId: string | null
@@ -369,6 +371,8 @@ export interface ThreadGroupDeleteGuard {
 }
 
 export interface ThreadDeleteOptions {
+  sidebarSession?: string
+  sidebarGuard?: import("../shared/chat-sidebar").SidebarGuard
   requireIdle?: boolean
   /**
    * Bind a bulk-delete request to the exact row and group membership the user

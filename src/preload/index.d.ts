@@ -1,3 +1,4 @@
+import type { SidebarGuard, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
@@ -1281,8 +1282,8 @@ interface CustomAPI {
   threads: import("../shared/design-capability").DesignAttachmentThreadApi & {
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void) => () => void
     workspaceProjects: () => Promise<Record<string, ChatProject>>
-    setWorkspaceProject: (path: string, project: ChatProject | null) => Promise<void>
-    setChatProject: (id: string, project: ChatProject | null) => Promise<void>
+    setWorkspaceProject: (path: string, project: ChatProject | null, guard?: SidebarGuard) => Promise<void>
+    setChatProject: (id: string, project: ChatProject | null, guard?: SidebarGuard) => Promise<void>
     searchEnabled: boolean
     searchStart: (request: ThreadSearchStartRequest) => Promise<ThreadSearchPage>
     searchContinue: (cursor: string) => Promise<ThreadSearchPage>
@@ -1293,19 +1294,24 @@ interface CustomAPI {
     onSearchProjectCatalogChanged: (callback: (sessionId: string) => void) => () => void
     searchTargetWindow: (request: ThreadSearchOpenRequest) => Promise<ThreadSearchWindow>
     list: () => Promise<Thread[]>
+    onSidebarInvalidated: (callback: () => void) => () => void
+    sidebarPreferences: () => Promise<SidebarPreferences>
+    sidebarChange: (request: SidebarWrite) => Promise<SidebarPreferences>
+    sidebarPage: (request: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
+    sidebarEnabled: boolean
     listPage: (options?: ThreadSummaryPageOptions) => Promise<ThreadSummaryPage>
     listGroupIds: (options: ThreadGroupIdsOptions) => Promise<ThreadGroupIdsResult>
     get: (
       threadId: string,
       options?: { requestScope?: "foreground-hydration" }
     ) => Promise<Thread | null>
-    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject) => Promise<Thread>
+    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject, guard?: SidebarGuard) => Promise<Thread>
     fork: (params: ThreadForkParams) => Promise<ThreadForkResponse>
-    listForkableCheckpoints: (threadId: string) => Promise<ForkableCheckpoint[]>
+    listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
     resolveForkCheckpointForMessage: (
       params: ThreadForkCheckpointForMessageParams
     ) => Promise<ForkableCheckpoint | null>
-    update: (threadId: string, updates: Partial<Thread>) => Promise<Thread>
+    update: (threadId: string, updates: Partial<Thread>, guard?: SidebarGuard) => Promise<Thread>
     patchMetadata: (threadId: string, patch: ThreadMetadataPatch) => Promise<Thread>
     mergeThreadValues: (threadId: string, patch: Record<string, unknown>) => Promise<Thread>
     getSubagentTranscripts: (
@@ -1350,7 +1356,7 @@ interface CustomAPI {
       target: SubagentExportTarget
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     exportSession: (
-      threadId: string
+      threadId: string, guard?: SidebarGuard
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     getHistory: (threadId: string) => Promise<unknown[]>
     getLatestCheckpoint: (threadId: string) => Promise<unknown | null>

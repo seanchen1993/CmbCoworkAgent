@@ -237,7 +237,7 @@ function AnimatedThreadSidebar({
       style={{ width: hidden ? 0 : width + LEFT_RESIZE_HANDLE_WIDTH }}
     >
       <div style={{ width }} className="shrink-0">
-        <ThreadSidebar activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} />
+        <ThreadSidebar hidden={hidden} activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} />
       </div>
       <ResizeHandle onDrag={onResize} />
     </div>

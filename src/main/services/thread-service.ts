@@ -26,7 +26,7 @@ const settingsStore = new Store({
 
 export async function createThreadService(
   metadata?: Record<string, unknown>,
-  options: { managedWorkspace?: boolean; newWorkspaceProject?: ChatProject; preferMaodou?: boolean } = {}
+  options: { managedWorkspace?: boolean; newWorkspaceProject?: ChatProject; preferMaodou?: boolean; beforeCreate?: () => void } = {}
 ): Promise<Thread> {
   const threadId = uuid()
   const nextMetadata: Record<string, unknown> = { ...(metadata ?? {}) }
@@ -149,6 +149,7 @@ export async function createThreadService(
       }
     }
   }
+  options.beforeCreate?.()
   const thread = dbCreateThread(threadId, nextMetadata, {
     newDurableTranscript: true,
     inheritWorkspaceProject: true,

@@ -339,6 +339,20 @@ describe("Bot work rename through native metadata service", () => {
     expect(native.rows.get(row.thread_id)?.title).toBe("季度核查")
   })
 
+  it("rejects a stale desktop account after entering the rename lease", async () => {
+    const f = await fixture()
+    const row = f.mount()
+    const target = f.host.getWork(f.bot.id, f.work.id)
+    const lease = requireThreadMutationLease(row.thread_id)
+    await expect(f.host.renameWorkFromDesktop(target, "changed", lease, () => {
+      throw new Error("expired session")
+    })).rejects.toThrow("expired session")
+    expect(f.host.getWork(f.bot.id, f.work.id)).toMatchObject({
+      title: target.title, version: target.version, threadId: target.threadId
+    })
+    expect(native.update).not.toHaveBeenCalled()
+  })
+
   it("repairs a partial desktop rename on retry without advancing the work version twice", async () => {
     const f = await fixture()
     const row = f.bind()

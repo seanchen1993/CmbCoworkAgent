@@ -1,3 +1,4 @@
+import { invalidateSidebarSession } from "../services/sidebar-session"
 import {
   IpcMain,
   dialog,
@@ -4949,6 +4950,7 @@ export function registerModelHandlers(
       }
       const id = upsertUserInfoConfig(config)
       if (previousIdentity !== userIdentityKey(config)) {
+        invalidateSidebarSession()
         for (const win of BrowserWindow.getAllWindows()) {
           if (!win.isDestroyed()) {
             win.webContents.send("models:userInfoChanged")
