@@ -56,10 +56,12 @@ import type {
   ProjectAnalysisAgentResponse
 } from "../shared/project-analysis-agent"
 import type {
+  RunAnalysisExportRequest,
+  RunAnalysisExportResult
+} from "../shared/project-run-analysis-metrics"
+import type {
   RunAnalysisData,
   RunAnalysisOptions,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   RunAnalysisRange,
   RunAnalysisSessionRequest,
   RunAnalysisStages,
@@ -4304,12 +4306,12 @@ const api = {
       options?: RunAnalysisOptions
     ): Promise<{ success: boolean; data?: RunAnalysisData; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeRunAnalysis", range, options),
-    projectModeRunAnalysisExportStages: (
+    projectModeRunAnalysisExport: (
       range: RunAnalysisRange,
       options: RunAnalysisOptions,
-      request: RunAnalysisStageExportRequest
-    ): Promise<{ success: boolean; data?: RunAnalysisPluginStages[]; error?: string }> =>
-      ipcRenderer.invoke("dashboard:projectModeRunAnalysisExportStages", range, options, request),
+      request: RunAnalysisExportRequest
+    ): Promise<RunAnalysisExportResult> =>
+      ipcRenderer.invoke("dashboard:projectModeRunAnalysisExport", range, options, request),
     projectModeRunAnalysisStages: (
       request: RunAnalysisSessionRequest
     ): Promise<{ success: boolean; data?: RunAnalysisStages; error?: string }> =>

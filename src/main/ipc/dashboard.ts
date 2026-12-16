@@ -25,19 +25,16 @@ import {
   partitionRunAnalysisStageAggs,
   type StagePartition
 } from "./project-run-analysis-stages"
+import type { RunAnalysisExportRequest } from "../../shared/project-run-analysis-metrics"
 import type {
   RunAnalysisData,
   RunAnalysisOptions,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   RunAnalysisRange,
   RunAnalysisSessionRequest
 } from "../../shared/project-run-analysis"
 import {
   fetchRunAnalysis,
   fetchRunAnalysisStages,
-  fetchRunAnalysisPluginStages,
-  groupRunAnalysisExportTargets,
   fetchRunAnalysisSessions,
   emptyRunAnalysisMetrics,
   fetchRunAnalysisThread,
@@ -46,7 +43,6 @@ import {
 import {
   makeMockRunAnalysis,
   makeMockRunAnalysisStages,
-  makeMockRunAnalysisPluginStages,
   mockRunAnalysisSessionIndexes,
   mockStageNames
 } from "./project-run-analysis-mock"
@@ -2012,7 +2008,13 @@ async function saveDashboardWorkbook(
   sheets: DashboardExcelSheet[],
   options?: { fileName?: string; includeExportDate?: boolean }
 ): Promise<{ success: boolean; canceled?: boolean; filePath?: string }> {
-  const buffer = await buildDashboardExcelBuffer(sheets)
+  return saveDashboardExcelBuffer(await buildDashboardExcelBuffer(sheets), options)
+}
+
+async function saveDashboardExcelBuffer(
+  buffer: Buffer,
+  options?: { fileName?: string; includeExportDate?: boolean }
+): Promise<{ success: boolean; canceled?: boolean; filePath?: string }> {
   if (getDashboardRequestSignal()?.aborted) throw new DashboardRequestCancelledError()
   const win = BrowserWindow.getFocusedWindow()
   const exportName = safeExportFileName(options?.fileName || "运营面板数据")
@@ -14605,7 +14607,8 @@ function runAnalysisSnapshotFilters(
 
 async function fetchProjectRunAnalysis(
   range: RunAnalysisRange,
-  options: RunAnalysisOptions = {}
+  options: RunAnalysisOptions = {},
+  includeStages = false
 ): Promise<RunAnalysisData> {
   const access = requireDashboardProjectModeAccess()
   if (
@@ -14646,6 +14649,8 @@ async function fetchProjectRunAnalysis(
     range,
     membership
   }
+  // Full exports use a fresh stage breakdown and never read or replace a list cache entry.
+  if (includeStages) return fetchRunAnalysis({ ...scope, includeStages }, esQuery)
   const key = JSON.stringify([scope, projectModeTestScopeCacheKey()])
   const cached = runAnalysisCache.get(key)
   if (cached && !options.refresh) return cached
@@ -17592,35 +17597,49 @@ export function registerDashboardHandlers(
   )
   registerLatestDashboardHandler(
     _ipcMain,
-    "dashboard:projectModeRunAnalysisExportStages",
+    "dashboard:projectModeRunAnalysisExport",
     async (
       _,
       range: RunAnalysisRange,
       options: RunAnalysisOptions,
-      request: RunAnalysisStageExportRequest
+      request: RunAnalysisExportRequest
     ) => {
+      const started = Date.now()
+      const label = "projectModeRunAnalysisExport"
       try {
-        const inventory = import.meta.env.DEV
-          ? makeMockRunAnalysis(range, options)
-          : await fetchProjectRunAnalysis(range, { ...options, refresh: false })
-        const groups = groupRunAnalysisExportTargets(inventory.rows, request.targets)
-        const plugins: RunAnalysisPluginStages[] = []
-        const filters = import.meta.env.DEV
-          ? []
-          : projectModeTraceFilters(
-              null,
-              buildProjectModeOrgFilter(options, requireDashboardProjectModeAccess())
-            )
-        for (const [adapterName, features] of groups) {
-          const stages = import.meta.env.DEV
-            ? makeMockRunAnalysisPluginStages(features)
-            : await fetchRunAnalysisPluginStages(esQuery, getEsIndex("trace"), filters, features, request.asOf)
-          plugins.push({ adapterName, stages })
-        }
-        return { success: true, data: plugins }
+        console.info(`[Dashboard] ${label} started`, {
+          membership: options.membership,
+          mode: request.mode
+        })
+        const data = import.meta.env.DEV
+          ? makeMockRunAnalysis(range, options, true)
+          : await fetchProjectRunAnalysis(range, options, true)
+        if (getDashboardRequestSignal()?.aborted) throw new DashboardRequestCancelledError()
+        const { buildRunAnalysisWorkbook } = await import("./project-run-analysis-workbook")
+        const { buffer, fileName, matchedCount, pluginCount } = buildRunAnalysisWorkbook(
+          data,
+          request
+        )
+        console.info(`[Dashboard] ${label} workbook ready`, {
+          matchedCount,
+          pluginCount,
+          durationMs: Date.now() - started
+        })
+        const result = await saveDashboardExcelBuffer(buffer, { fileName, includeExportDate: false })
+        console.info(`[Dashboard] ${label} ${result.canceled ? "canceled" : "saved"}`, {
+          durationMs: Date.now() - started
+        })
+        return { ...result, matchedCount, pluginCount }
       } catch (e) {
-        logDashboardRequestError("projectModeRunAnalysisExportStages", e)
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
+        if (isDashboardRequestCancelled(e) || isDashboardEsRequestCancelled(e)) throw e
+        logDashboardRequestError(label, e)
+        const error =
+          (e as NodeJS.ErrnoException)?.code === "EBUSY"
+            ? "文件被占用，请关闭已打开的 Excel 文件或另存为其他文件名"
+            : e instanceof Error
+              ? e.message
+              : String(e)
+        return { success: false, error }
       }
     }
   )

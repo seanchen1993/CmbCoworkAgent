@@ -44,10 +44,12 @@ import type {
   ProjectAnalysisAgentResponse
 } from "../shared/project-analysis-agent"
 import type {
+  RunAnalysisExportRequest,
+  RunAnalysisExportResult
+} from "../shared/project-run-analysis-metrics"
+import type {
   RunAnalysisData,
   RunAnalysisOptions,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   RunAnalysisRange,
   RunAnalysisSessionRequest,
   RunAnalysisStages,
@@ -3138,11 +3140,11 @@ interface CustomAPI {
       range: RunAnalysisRange,
       options?: RunAnalysisOptions
     ) => Promise<{ success: boolean; data?: RunAnalysisData; error?: string }>
-    projectModeRunAnalysisExportStages: (
+    projectModeRunAnalysisExport: (
       range: RunAnalysisRange,
       options: RunAnalysisOptions,
-      request: RunAnalysisStageExportRequest
-    ) => Promise<{ success: boolean; data?: RunAnalysisPluginStages[]; error?: string }>
+      request: RunAnalysisExportRequest
+    ) => Promise<RunAnalysisExportResult>
     projectModeRunAnalysisStages: (
       request: RunAnalysisSessionRequest
     ) => Promise<{ success: boolean; data?: RunAnalysisStages; error?: string }>

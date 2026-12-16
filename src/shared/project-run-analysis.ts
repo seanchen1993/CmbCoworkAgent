@@ -74,6 +74,14 @@ export interface RunAnalysisFeature extends RunAnalysisMetrics {
   projectSubagentCount: number
   snapshotFeatureCount: number
   featureSlug: string | null
+  /** Populated only by the full export query, grouped by the stage at turn start. */
+  stageTurns?: Pick<
+    RunAnalysisStage,
+    | "nodeName"
+    | "conversationCount"
+    | "completedNodeConversationCount"
+    | "unattributedSkillConversationCount"
+  >[]
   featureTitle: string
   currentStage: string | null
   currentStatus: string | null
@@ -104,34 +112,12 @@ export interface RunAnalysisStage extends RunAnalysisMetrics {
 export const runAnalysisKey = (project: string, feature: string | null): string =>
   JSON.stringify([project, feature])
 export type RunAnalysisFeatureTarget = Pick<RunAnalysisFeature, "projectId" | "featureSlug">
-export interface RunAnalysisStageExportRequest {
-  asOf: string
-  targets: Pick<RunAnalysisFeature, "projectId" | "featureSlug" | "adapterName">[]
-}
 export interface StageTurnCounts {
   conversationCount: number
   completedNode: number
   unattributedSkill: number
   nodeStatusReported: number
   skillAttributionReported: number
-}
-export const emptyStageTurnCounts = (): StageTurnCounts => ({
-  conversationCount: 0,
-  completedNode: 0,
-  unattributedSkill: 0,
-  nodeStatusReported: 0,
-  skillAttributionReported: 0
-})
-export function addStageTurnCounts(total: StageTurnCounts, row: StageTurnCounts): void {
-  total.conversationCount += row.conversationCount
-  total.completedNode += row.completedNode
-  total.unattributedSkill += row.unattributedSkill
-  total.nodeStatusReported += row.nodeStatusReported
-  total.skillAttributionReported += row.skillAttributionReported
-}
-export interface RunAnalysisPluginStages {
-  adapterName: string | null
-  stages: (RunAnalysisFeatureTarget & StageTurnCounts & { nodeName: string | null })[]
 }
 export interface RunAnalysisStages {
   rows: RunAnalysisStage[]
