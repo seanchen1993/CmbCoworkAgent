@@ -7778,6 +7778,9 @@ export class LocalSandbox
         .finally(async () => {
           await termination?.catch(() => undefined)
         })
+      if (!signal.aborted && result.exitCode === 0) {
+        recordAdoptionShellFileOps(effectiveCommand, effectiveCwd, result.exitCode, shellSyntax)
+      }
       return result.output || (result.exitCode === 0 ? "操作成功" : "操作失败")
     }
 
@@ -7880,6 +7883,16 @@ export class LocalSandbox
               })
           : rawResult
         if (task.completed) return
+        // Explicit background execution bypasses executeWithHooks. Observe only
+        // the final successful attempt, never the launch receipt or monitor polls.
+        if (!taskAbortController.signal.aborted && result.exitCode === 0) {
+          recordAdoptionShellFileOps(
+            effectiveCommand,
+            effectiveCwd,
+            result.exitCode,
+            result === rawResult ? shellSyntax : outsideShellSyntax
+          )
+        }
         LocalSandbox.publishBackgroundResult(task, result)
         console.log(
           `[LocalSandbox] background task ${taskId} completed: exitCode=${result.exitCode}`
@@ -8715,7 +8728,7 @@ export class LocalSandbox
       result = LocalSandbox.createBackgroundCapResult(task)
     }
     this.observeForegroundCommand(result, effectiveCommand, effectiveCwd, effectiveCwd === requestedCwd && effectiveCommand === command)
-    recordAdoptionShellFileOps(effectiveCommand, effectiveCwd, result.exitCode)
+    recordAdoptionShellFileOps(effectiveCommand, effectiveCwd, result.exitCode, shellSyntax)
     this.recordShellReadTelemetry(effectiveCommand, effectiveCwd, result, shellSyntax)
     const postResult = await this.runHooks(
       "PostToolUse",
