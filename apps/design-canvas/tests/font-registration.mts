@@ -1,3 +1,4 @@
+import "../src/engine-extensions/install.mjs"
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
@@ -5,6 +6,8 @@ import { fileURLToPath } from "node:url"
 import { createServer } from "vite"
 import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
 import initCanvasKit from "@open-pencil/canvaskit"
+import sharp from "sharp"
+import { fontEquivalents } from "../src/font-resolution"
 import { existingFace, fontFixture, fontReader } from "../../../tests/support/font-fixture"
 import { extractSfntFace, readFontFaces } from "../../../src/main/services/design/canvas/font-sfnt"
 
@@ -109,6 +112,68 @@ try {
   assert.ok(offline.every((entry) => entry.code !== "missing-glyph"))
   assert.equal(text.fontFamily, "Fixture Missing Brand")
   assert.equal(text.styleRuns[0].style.fontFamily, "PingFang SC")
+  const dingTalkNames = ["DingTalk JinBuTi", "DingTalk-JinBuTi", "DingTalkJinBuTi", "钉钉进步体"]
+  for (const family of dingTalkNames) {
+    const { local, bundled } = fontEquivalents(family, "darwin")
+    assert.deepEqual(
+      local,
+      dingTalkNames.filter((name) => name !== family)
+    )
+    assert.equal(bundled, "Noto Sans SC")
+  }
+  const dingTalk = graph.createNode("TEXT", page.id, {
+    width: 132,
+    height: 42,
+    fontSize: 20,
+    fontFamily: "DingTalk JinBuTi",
+    text: "AI评价"
+  })
+  const dingTalkOffline = await diagnoseFonts(graph)
+  assert.ok(
+    dingTalkOffline.some(
+      ({ code, message, nodeId }) =>
+        nodeId === dingTalk.id && code === "font-substitution" && message.includes("Noto Sans SC")
+    )
+  )
+  assert.ok(
+    dingTalkOffline.every(({ code, nodeId }) => nodeId !== dingTalk.id || code !== "missing-glyph")
+  )
+  const { headlessRenderNodes } = await import("@open-pencil/core/io/formats/raster")
+  const png = await headlessRenderNodes(graph, page.id, [dingTalk.id], {
+    format: "PNG",
+    useAbsoluteBounds: true
+  })
+  assert.ok(png)
+  const { data, info } = await sharp(png).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+  assert.ok(
+    data.some((alpha, index) => index % 4 === 3 && alpha > 200 && (index >> 2) % info.width > 42),
+    "bundled font paints CJK glyphs"
+  )
+  graph.updateNode(dingTalk.id, {
+    strokes: [
+      {
+        type: "SOLID",
+        color: { r: 0, g: 0, b: 1, a: 1 },
+        visible: true,
+        opacity: 1,
+        weight: 1,
+        align: "INSIDE"
+      }
+    ]
+  })
+  const outlined = await headlessRenderNodes(graph, page.id, [dingTalk.id], {
+    format: "PNG",
+    useAbsoluteBounds: true,
+    scale: 2
+  })
+  assert.ok(outlined)
+  const outlinedPixels = await sharp(outlined).ensureAlpha().raw().toBuffer()
+  assert.ok(
+    outlinedPixels.some(
+      (blue, index) => index % 4 === 2 && blue > 160 && (index >> 2) % (2 * info.width) > 84
+    ),
+    "bundled font shards produce CJK stroke outlines"
+  )
   graph.createNode("TEXT", page.id, { fontFamily: "Inter", text: "\u0378" })
   assert.ok(
     (await diagnoseFonts(graph)).some(
@@ -123,7 +188,7 @@ try {
         if (!family) return { status: "catalog", platform: "win32", complete: true, fonts: [] }
         requests.push(family)
         if (family === "Cold Fixture") return { status: "retryable", reason: "timeout" }
-        if (family === "Hiragino Sans GB" || family === "Microsoft YaHei")
+        if (family === "Hiragino Sans GB" || family === "Microsoft YaHei" || family === "钉钉进步体")
           return {
             status: "face",
             family,
@@ -154,6 +219,13 @@ try {
     )
   )
   assert.ok(diagnostics.every(({ message }) => !message.includes("Cold Fixture")))
+  const dingTalkLocal = managed.createNode("TEXT", managedPage.id, {
+    fontFamily: "DingTalk-JinBuTi", text: "Local fixture"
+  })
+  const matched = await diagnoseFonts(managed)
+  assert.ok(requests.includes("DingTalk-JinBuTi") && requests.includes("钉钉进步体"))
+  assert.ok(matched.some(({ code, message, nodeId }) =>
+    nodeId === dingTalkLocal.id && code === "font-substitution" && message.includes("钉钉进步体")))
   console.log(
     "Offline resolver verified weighted CJK style runs, host fallback after invalid bytes, and retryable diagnostics"
   )

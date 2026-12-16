@@ -7,16 +7,20 @@ import {
   type SceneNode,
   type Stroke
 } from "@open-pencil/scene-graph"
-import { getNodeLocalMatrix, localTransformFromWorld } from "@open-pencil/scene-graph/coordinate"
+import { getNodeLocalMatrix, getNodeWorldBounds, localTransformFromWorld } from "@open-pencil/scene-graph/coordinate"
+import { copyFill, copyFills } from "@open-pencil/scene-graph/copy"
+import { strokeWeightOf } from "@open-pencil/scene-graph/geometry"
 import Matrix, { type Mat3 } from "@open-pencil/scene-graph/matrix"
-import { parsePluginVectorPath } from "@open-pencil/scene-graph/parse-path"
+import { clipsChildren, defaultStrokeAlign } from "@open-pencil/scene-graph/node-defaults"
+import { parseSVGPathData } from "@open-pencil/scene-graph/parse-path"
 import { internalCanvas, sharedStylePatch, sharedStyleRefKey, sharedStyleTypeForKind } from "@open-pencil/scene-graph/shared-styles"
-import { mergeVectorNetworks, validateVectorNetwork } from "@open-pencil/scene-graph/vector-network"
+import { mergeVectorNetworks, transformVectorNetwork, validateVectorNetwork } from "@open-pencil/scene-graph/vector-network"
 import { CANVAS_MAX_GRADIENT_STOPS, isCanvasGradientType, isCanvasGradientTransform } from "../../../src/shared/design-canvas-paint"
 import { CANVAS_MAX_GRID_TRACKS, isCanvasGridTrack, type CanvasDiagnostic } from "../../../src/shared/design-canvas"
 import { checkCanvasImagePixels } from "../../../src/shared/design-canvas-image"
 import { normalizePixsoImageHash, pixsoFallbackData, PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
 import { restorePixsoInstances, type PixsoLayer } from "./pixso-instance"
+import { pixsoTableEdgeKey, pixsoTableEdgeTolerance, tableCellPaint } from "./engine-extensions/pixso-rendering.mjs"
 
 type JsonRecord = Record<string, unknown>
 type Report = (code: string, message: string) => void
@@ -78,6 +82,7 @@ const joins = ["MITER", "BEVEL", "ROUND"] as const
 const textCases = ["ORIGINAL", "UPPER", "LOWER", "TITLE"] as const
 const textDecorations = ["NONE", "UNDERLINE", "STRIKETHROUGH"] as const
 const windingRules = ["NONZERO", "EVENODD"] as const
+const booleanOperations = ["UNION", "SUBTRACT", "INTERSECT", "EXCLUDE"] as const
 const mirroringModes = ["NONE", "ANGLE", "ANGLE_AND_LENGTH"] as const
 
 function record(value: unknown): JsonRecord {
@@ -145,12 +150,13 @@ const imageFilterKeys = [
   "temperature",
   "tint",
   "highlights",
-  "shadows"
+  "shadows",
+  "hue"
 ] as const
 
 function imageFilters(value: unknown): Fill["filters"] {
   const source = record(value)
-  const output: NonNullable<Fill["filters"]> = {}
+  const output: NonNullable<Fill["filters"]> & { hue?: number } = {}
   let hasNonZero = false
   for (const key of imageFilterKeys) {
     const entry = source[key]
@@ -238,24 +244,29 @@ function paints(value: unknown, report: Report, resolveImage?: ResolveImage): Fi
 
 function strokes(
   source: JsonRecord,
+  type: SceneNode["type"],
   report: Report,
   resolveImage?: ResolveImage
 ): Partial<SceneNode> {
   const strokeWeight = positive(source.strokeWeight, 1)
   const strokeAlign =
     choice(source.strokeAlign, ["INSIDE", "CENTER", "OUTSIDE"]) ??
-    (source.type === "TEXT" ? "OUTSIDE" : "INSIDE")
+    defaultStrokeAlign(type)
   const strokeCap = choice(source.strokeCap, caps) ?? "NONE"
   const strokeJoin = choice(source.strokeJoin, joins) ?? "MITER"
   const dashPattern = list(source.dashPattern ?? source.dashPatterns)
     .filter(finite)
     .map((value) => Math.max(0, value))
-  const [top, right, bottom, left] = ["Top", "Right", "Bottom", "Left"].map(
-    (side) => source["stroke" + side + "Weight"]
-  )
-  const independentStrokeWeights = [top, right, bottom, left].some(
-    (value) => finite(value) && value > 0
-  )
+  const individual = record(source.individualStrokeWeights)
+  const [top, right, bottom, left] = ["Top", "Right", "Bottom", "Left"].map((side) => {
+    const flat = source["stroke" + side + "Weight"]
+    const nested = individual[side.toLowerCase()]
+    if (finite(flat) && flat >= 0) return flat
+    return finite(nested) && nested >= 0 ? nested : undefined
+  })
+  const independentStrokeWeights =
+    source.independentStrokeWeights === true || [top, right, bottom, left].some((value) => value !== undefined)
+  const defaultSideWeight = independentStrokeWeights ? 0 : strokeWeight
   const output: Stroke[] = list(source.strokes).flatMap((raw) => {
     const stroke = record(raw)
     return paints([stroke], report, resolveImage).map((paint) => ({
@@ -276,10 +287,10 @@ function strokes(
     dashPattern,
     strokeMiterLimit: positive(source.strokeMiterLimit, 4),
     independentStrokeWeights,
-    borderTopWeight: positive(top, strokeWeight),
-    borderRightWeight: positive(right, strokeWeight),
-    borderBottomWeight: positive(bottom, strokeWeight),
-    borderLeftWeight: positive(left, strokeWeight)
+    borderTopWeight: top ?? defaultSideWeight,
+    borderRightWeight: right ?? defaultSideWeight,
+    borderBottomWeight: bottom ?? defaultSideWeight,
+    borderLeftWeight: left ?? defaultSideWeight
   }
 }
 
@@ -456,6 +467,7 @@ function textLength(value: unknown): SceneNode["lineHeight"] {
 function textProperties(source: JsonRecord, report: Report): Partial<SceneNode> {
   const text = typeof source.characters === "string" ? source.characters : ""
   const styleRuns: SceneNode["styleRuns"] = []
+  const maxLines = Number.isSafeInteger(source.maxLines) ? positive(source.maxLines) || null : null
   let previousEnd = 0
   const splitsSurrogate = (index: number) =>
     index > 0 &&
@@ -490,6 +502,10 @@ function textProperties(source: JsonRecord, report: Report): Partial<SceneNode> 
         letterSpacing: textLength(segment.letterSpacing) ?? undefined,
         textCase: choice(segment.textCase, textCases),
         textDecoration: choice(segment.textDecoration, textDecorations),
+        fillStyleId:
+          typeof segment.fillStyleId === "string" && segment.fillStyleId
+            ? segment.fillStyleId
+            : undefined,
         fills: Array.isArray(segment.fills) ? paints(segment.fills, report) : undefined
       }
     })
@@ -504,13 +520,11 @@ function textProperties(source: JsonRecord, report: Report): Partial<SceneNode> 
     textAlignVertical: choice(source.textAlignVertical, ["TOP", "CENTER", "BOTTOM"]) ?? "TOP",
     textAutoResize: choice(source.textAutoResize, ["NONE", "HEIGHT", "WIDTH_AND_HEIGHT"]) ?? "NONE",
     textTruncation:
-      source.textTruncation === "ENDING" || source.textAutoResize === "TRUNCATE"
+      source.textTruncation === "ENDING" || source.textAutoResize === "TRUNCATE" ||
+      (source.textTruncation === undefined && maxLines !== null)
         ? "ENDING"
         : "DISABLED",
-    maxLines:
-      Number.isSafeInteger(source.maxLines) && positive(source.maxLines) > 0
-        ? positive(source.maxLines)
-        : null,
+    maxLines,
     textCase: choice(source.textCase, textCases) ?? "ORIGINAL",
     textDecoration: choice(source.textDecoration, textDecorations) ?? "NONE",
     lineHeight: textLength(source.lineHeight),
@@ -520,11 +534,162 @@ function textProperties(source: JsonRecord, report: Report): Partial<SceneNode> 
   }
 }
 
+type Network = NonNullable<SceneNode["vectorNetwork"]>
+type Size = Pick<SceneNode, "width" | "height">
+
+// Include the extrema of curves whose tangents extend past their vertices.
+function curveExtrema(p0: number, p1: number, p2: number, p3: number): number[] {
+  const a = -p0 + 3 * p1 - 3 * p2 + p3
+  const b = 2 * (p0 - 2 * p1 + p2)
+  const c = p1 - p0
+  const discriminant = b * b - 4 * a * c
+  const roots =
+    Math.abs(a) < 1e-10
+      ? b === 0
+        ? []
+        : [-c / b]
+      : discriminant < 0
+        ? []
+        : [(-b - Math.sqrt(discriminant)) / (2 * a), (-b + Math.sqrt(discriminant)) / (2 * a)]
+  return roots
+    .filter((t) => t > 0 && t < 1)
+    .map((t) => {
+      const u = 1 - t
+      return u ** 3 * p0 + 3 * u ** 2 * t * p1 + 3 * u * t ** 2 * p2 + t ** 3 * p3
+    })
+}
+
+function vectorBounds(network: Network) {
+  function axisBounds(axis: "x" | "y") {
+    let low = Infinity
+    let high = -Infinity
+    for (const vertex of network.vertices) {
+      low = Math.min(low, vertex[axis])
+      high = Math.max(high, vertex[axis])
+    }
+    for (const { start, end, tangentStart, tangentEnd } of network.segments) {
+      if (tangentStart[axis] === 0 && tangentEnd[axis] === 0) continue
+      const from = network.vertices[start][axis]
+      const to = network.vertices[end][axis]
+      for (const point of curveExtrema(
+        from,
+        from + tangentStart[axis],
+        to + tangentEnd[axis],
+        to
+      )) {
+        low = Math.min(low, point)
+        high = Math.max(high, point)
+      }
+    }
+    return [low, high - low] as const
+  }
+  const [x, width] = axisBounds("x")
+  const [y, height] = axisBounds("y")
+  return { x, y, width, height }
+}
+
+function axisOrder(transform: Mat3): "straight" | "swapped" | undefined {
+  const [a, b, , c, d] = transform.map(Math.abs)
+  const unit = (value: number) => Math.abs(value - 1) < 0.0001
+  if (unit(a) && unit(d) && b < 0.0001 && c < 0.0001) return "straight"
+  if (unit(b) && unit(c) && a < 0.0001 && d < 0.0001) return "swapped"
+}
+
+function pixsoSize(source: JsonRecord, world: Mat3): Size {
+  const width = positive(source.width)
+  const height = positive(source.height)
+  if (axisOrder(world) !== "straight") return { width, height }
+  const box = record(source.absoluteBoundingBox)
+  const precise = (size: number, mapped: unknown) =>
+    finite(mapped) && mapped > 0 && size > 0 && Math.abs(size - mapped) <= 0.00501 ? mapped : size
+  return { width: precise(width, box.width), height: precise(height, box.height) }
+}
+
+function instanceVectorGeometry(
+  network: Network,
+  path: Network,
+  size: Size,
+  local: Mat3,
+  world: Mat3,
+  source: JsonRecord
+): { network: Network; size: Size } {
+  const target = vectorBounds(path)
+  const near = (a: number, b: number) => Math.abs(a - b) <= 0.02
+  const matches = (width: number, height: number) =>
+    near(width, target.width) && near(height, target.height)
+  if (!(target.width > 0) || !(target.height > 0) || !axisOrder(local)) return { network, size }
+  if (!matches(size.width, size.height)) {
+    const box = record(source.absoluteBoundingBox)
+    const swapped =
+      (axisOrder(local) === "swapped" && matches(size.height, size.width)) ||
+      (axisOrder(world) === "swapped" &&
+        finite(box.width) &&
+        finite(box.height) &&
+        matches(box.height, box.width))
+    if (!swapped || !near(target.x, 0) || !near(target.y, 0)) return { network, size }
+    size = { width: target.width, height: target.height }
+  }
+  const raw = vectorBounds(network)
+  const sx = target.width / raw.width
+  const sy = target.height / raw.height
+  const dx = target.x - raw.x * sx
+  const dy = target.y - raw.y * sy
+  // A true instance scale affects both axes. Keep intentional insets and mismatched silhouettes.
+  if (
+    sx < 0.01 ||
+    sx > 100 ||
+    sy < 0.01 ||
+    sy > 100 ||
+    Math.abs(sx - sy) > 0.025 * Math.min(sx, sy) ||
+    Math.min(Math.abs(sx - 1), Math.abs(sy - 1)) < 0.05 ||
+    Math.abs(dx) > Math.max(0.03, target.width * 0.02) ||
+    Math.abs(dy) > Math.max(0.03, target.height * 0.02)
+  )
+    return { network, size }
+  const scaled = transformVectorNetwork([sx, 0, dx, 0, sy, dy, 0, 0, 1], network)
+  for (const vertex of scaled.vertices) {
+    if (vertex.cornerRadius !== undefined) vertex.cornerRadius *= Math.min(sx, sy)
+  }
+  return validateVectorNetwork(scaled).length ? { network, size } : { network: scaled, size }
+}
+
+function vectorPaths(source: JsonRecord, report: Report, requireAll: boolean): Network | null {
+  const raw = record(source.vectorNetwork)
+  const openNetwork = Array.isArray(raw.regions) && raw.regions.length === 0
+  const filled = list(source.fills).some((paint) => record(paint).visible !== false)
+  const entries = list(source.vectorPaths)
+  const paths = entries.flatMap((value) => {
+    const path = record(value)
+    if (typeof path.data !== "string") return []
+    const strokeOnly = openNetwork || path.windingRule === "NONE"
+    const parsed = parseSVGPathData(
+      path.data,
+      choice(path.windingRule, windingRules) ?? "NONZERO",
+      {
+        includeOpenRegions: filled && !strokeOnly
+      }
+    )
+    if (parsed.ok && parsed.network.segments.length) {
+      if (strokeOnly) parsed.network.regions = []
+      if (
+        parsed.network.vertices.every((vertex) => finite(vertex.x) && finite(vertex.y)) &&
+        validateVectorNetwork(parsed.network).length === 0
+      )
+        return [parsed.network]
+    }
+    report("pixso-vector-path", "已跳过无效的矢量路径")
+    return []
+  })
+  return paths.length && (!requireAll || paths.length === entries.length)
+    ? mergeVectorNetworks(paths)
+    : null
+}
+
 function vectorNetwork(
   source: JsonRecord,
   report: Report,
   resolveImage?: ResolveImage
-): SceneNode["vectorNetwork"] {
+): Network | null {
   const raw = record(source.vectorNetwork)
   if (Array.isArray(raw.vertices) && Array.isArray(raw.segments) && raw.segments.length) {
     const vertices = raw.vertices.map((value) => {
@@ -559,7 +724,7 @@ function vectorNetwork(
       vertices.every((vertex) => finite(vertex.x) && finite(vertex.y)) &&
       validateVectorNetwork(network).length === 0
     ) {
-      const validated = network as NonNullable<SceneNode["vectorNetwork"]>
+      const validated = network as Network
       for (const [index, region] of validated.regions.entries()) {
         const fills = regionSources[index].fills
         if (Array.isArray(fills)) region.fills = paints(fills, report, resolveImage)
@@ -568,22 +733,231 @@ function vectorNetwork(
     }
     report("pixso-vector-network", "矢量网络无效，已尝试使用矢量路径")
   }
-  const paths = list(source.vectorPaths).flatMap((value) => {
-    const path = record(value)
-    if (typeof path.data !== "string") return []
-    const parsed = parsePluginVectorPath(
-      path.data,
-      choice(path.windingRule, ["NONZERO", "EVENODD", "NONE"]) ?? "NONZERO"
+  return null
+}
+
+function isContainedBoolean(children: SceneNode[]): boolean {
+  const operands = children.filter((child) => child.visible)
+  const shapes = [
+    "VECTOR",
+    "RECTANGLE",
+    "ROUNDED_RECTANGLE",
+    "ELLIPSE",
+    "POLYGON",
+    "STAR",
+    "BOOLEAN_OPERATION"
+  ]
+  if (
+    operands.length < 2 ||
+    operands.some(
+      (child) =>
+        !shapes.includes(child.type) ||
+        child.isMask ||
+        child.width <= 0 ||
+        child.height <= 0 ||
+        (child.type === "VECTOR" && !child.vectorNetwork?.regions.length)
     )
-    if (
-      parsed.ok &&
-      parsed.network.vertices.every((vertex) => finite(vertex.x) && finite(vertex.y))
-    )
-      return [parsed.network]
-    report("pixso-vector-path", "已跳过无效的矢量路径")
-    return []
+  )
+    return false
+  const [outer, ...inner] = operands.map(getNodeWorldBounds)
+  const margin = 0.001
+  return inner.every(
+    (box) =>
+      box.x > outer.x + margin &&
+      box.y > outer.y + margin &&
+      box.x + box.width < outer.x + outer.width - margin &&
+      box.y + box.height < outer.y + outer.height - margin
+  )
+}
+
+function textRunPaint(fill: Fill): boolean {
+  return fill.type === "SOLID" || isCanvasGradientType(fill.type)
+}
+
+function resolveTextPaints(
+  graph: SceneGraph,
+  node: SceneNode,
+  source: JsonRecord,
+  imported: ReadonlyMap<string, PixsoLayer>,
+  report: Report
+) {
+  if (!node.styleRuns.length) return
+  const styleRuns = node.styleRuns.map((run) => {
+    const id = run.style.fillStyleId
+    if (!id) return run
+    const style = imported.get(id)?.node
+    if (style?.sharedStyleType !== "FILL") {
+      report("pixso-style-dependency", "找不到引用的共享样式，已保留图层现有绘制属性")
+      const inline = { ...run.style }
+      delete inline.fillStyleId
+      return { ...run, style: inline }
+    }
+    return {
+      ...run,
+      style: { ...run.style, fills: run.style.fills ?? copyFills(style.fills.filter(textRunPaint)) }
+    }
   })
-  return paths.length ? mergeVectorNetworks(paths) : null
+  const base =
+    Array.isArray(source.fills) || node.fillStyleId
+      ? undefined
+      : styleRuns
+          .map((run) =>
+            run.style.fills?.find((fill) => fill.visible && fill.opacity > 0 && textRunPaint(fill))
+          )
+          .find((fill) => fill !== undefined)
+  graph.updateNode(node.id, { styleRuns, ...(base ? { fills: [copyFill(base)] } : {}) })
+}
+
+interface TableCell {
+  node: SceneNode
+  color: string
+  x: number
+  y: number
+  right: number
+  bottom: number
+}
+
+function markPixsoTableEdges(graph: SceneGraph) {
+  const tolerance = pixsoTableEdgeTolerance
+  const close = (a: number, b: number) => Math.abs(a - b) <= tolerance
+  const bucket = (value: number) => Math.floor(value / tolerance)
+  const rowKey = (color: string, top: number, bottom: number) => `${color}:${top}:${bottom}`
+  const pairs: Array<{ left: TableCell; right: TableCell }> = []
+  const sides = new Map<SceneNode, { left?: number; right?: number }>()
+
+  function matchRows(leftCells: TableCell[], rightCells: TableCell[]) {
+    const rows = new Map<string, TableCell[]>()
+    for (const cell of rightCells) {
+      const key = rowKey(cell.color, bucket(cell.y), bucket(cell.bottom))
+      const row = rows.get(key)
+      if (row) row.push(cell)
+      else rows.set(key, [cell])
+    }
+    for (const row of rows.values()) row.sort((a, b) => a.x - b.x)
+    for (const left of leftCells) {
+      const matches: TableCell[] = []
+      for (let y = bucket(left.y) - 1; y <= bucket(left.y) + 1; y++) {
+        for (let bottom = bucket(left.bottom) - 1; bottom <= bucket(left.bottom) + 1; bottom++) {
+          const row = rows.get(rowKey(left.color, y, bottom))
+          if (!row) continue
+          let start = 0
+          let end = row.length
+          while (start < end) {
+            const middle = (start + end) >>> 1
+            if (row[middle].x < left.right - tolerance) start = middle + 1
+            else end = middle
+          }
+          for (let index = start; index < row.length && matches.length < 2; index++) {
+            const right = row[index]
+            if (right.x > left.right + tolerance) break
+            if (close(right.y, left.y) && close(right.bottom, left.bottom)) matches.push(right)
+          }
+        }
+      }
+      if (matches.length === 1) pairs.push({ left, right: matches[0] })
+    }
+  }
+
+  function cellAt(node: SceneNode, x: number, y: number): TableCell[] {
+    const color = tableCellPaint(node)
+    if (!color) return []
+    return [{ node, color, x, y, right: x + node.width, bottom: y + node.height }]
+  }
+
+  const upright = (node: SceneNode) =>
+    node.visible &&
+    !node.internalOnly &&
+    !node.isMask &&
+    node.rotation === 0 &&
+    !node.flipX &&
+    !node.flipY
+  const transparentContainer = (node: SceneNode) =>
+    upright(node) &&
+    ["FRAME", "COMPONENT", "INSTANCE", "GROUP"].includes(node.type) &&
+    node.opacity === 1 &&
+    (node.blendMode === "NORMAL" || node.blendMode === "PASS_THROUGH") &&
+    !node.fills.some((fill) => fill.visible) &&
+    !node.effects.some((effect) => effect.visible) &&
+    !node.strokes.some(
+      (stroke) => stroke.visible && stroke.opacity > 0 && strokeWeightOf(node, stroke) > 0
+    )
+  const hasMask = (nodes: SceneNode[]) => nodes.some((node) => node.visible && node.isMask)
+
+  function columnCells(node: SceneNode, x: number, y: number): TableCell[] {
+    const children = graph.getChildren(node.id)
+    if (hasMask(children)) return []
+    const cells = children.flatMap((child) => {
+      if (!upright(child)) return []
+      const left = x + child.x
+      const top = y + child.y
+      const cell = cellAt(child, left, top)
+      return cell.length || !transparentContainer(child) ? cell : columnCells(child, left, top)
+    })
+    // An extra column clip must leave room for the antialiasing transition at the cell's seams.
+    return clipsChildren(node)
+      ? cells.filter(
+          (cell) =>
+            cell.x > x + tolerance &&
+            cell.right < x + node.width - tolerance &&
+            cell.y >= y &&
+            cell.bottom <= y + node.height
+        )
+      : cells
+  }
+
+  function visit(parent: SceneNode, x: number, y: number) {
+    if (!upright(parent) || parent.type === "BOOLEAN_OPERATION") return
+    const children = graph.getChildren(parent.id)
+    if (!hasMask(children)) {
+      const cells = children.flatMap((child) => cellAt(child, x + child.x, y + child.y))
+      matchRows(cells, cells)
+      const columns = children
+        .filter(
+          (child) =>
+            transparentContainer(child) &&
+            child.layoutMode === "VERTICAL" &&
+            child.childIds.length > 0
+        )
+        .sort((a, b) => a.x - b.x)
+      let previousCells: TableCell[] = []
+      for (const [index, column] of columns.entries()) {
+        const nextCells = columnCells(column, x + column.x, y + column.y)
+        const previous = columns[index - 1]
+        if (previous && close(previous.x + previous.width, column.x))
+          matchRows(previousCells, nextCells)
+        previousCells = nextCells
+      }
+    }
+    for (const child of children) visit(child, x + child.x, y + child.y)
+  }
+
+  for (const page of graph.getPages()) visit(page, page.x, page.y)
+  const incoming = new Map<SceneNode, number>()
+  for (const { right } of pairs) incoming.set(right.node, (incoming.get(right.node) ?? 0) + 1)
+  for (const { left, right } of pairs) {
+    if (incoming.get(right.node) !== 1) continue
+    const boundary = (left.right + right.x) / 2
+    sides.set(left.node, { ...sides.get(left.node), right: boundary - left.right })
+    sides.set(right.node, { ...sides.get(right.node), left: boundary - right.x })
+  }
+  for (const [node, edges] of sides) {
+    const { width, height } = node
+    const value = JSON.stringify({
+      version: 1,
+      width,
+      height,
+      color: tableCellPaint(node),
+      ...edges
+    })
+    graph.updateNode(node.id, {
+      pluginData: [
+        ...node.pluginData.filter(
+          (entry) => entry.pluginId !== "cmb-design-canvas" || entry.key !== pixsoTableEdgeKey
+        ),
+        { pluginId: "cmb-design-canvas", key: pixsoTableEdgeKey, value }
+      ]
+    })
+  }
 }
 
 export function restorePixsoScene(
@@ -649,6 +1023,7 @@ export function restorePixsoScene(
     parentWorld: Mat3,
     containerWorld: Mat3,
     depth: number,
+    inInstance = false,
     removed = false
   ) {
     if (++visited > PIXSO_LIMITS.nodes || depth > PIXSO_LIMITS.depth)
@@ -665,7 +1040,7 @@ export function restorePixsoScene(
     seen.add(source.id)
     const children = list(source.children)
     if (removed || source.removed === true) {
-      for (const child of children) add(child, parent, parentWorld, containerWorld, depth + 1, true)
+      for (const child of children) add(child, parent, parentWorld, containerWorld, depth + 1, inInstance, true)
       return
     }
     const supported = Object.hasOwn(pixsoNodeTypes, source.type)
@@ -705,53 +1080,6 @@ export function restorePixsoScene(
     imported.set(source.id, { node, source, report })
     if (!supported && !styleType) report("pixso-node-type", "已使用画框保留此图层及其子图层")
 
-    const cornerRadius = positive(source.cornerRadius)
-    const topLeftRadius = positive(source.topLeftRadius, cornerRadius)
-    const topRightRadius = positive(source.topRightRadius, cornerRadius)
-    const bottomLeftRadius = positive(source.bottomLeftRadius, cornerRadius)
-    const bottomRightRadius = positive(source.bottomRightRadius, cornerRadius)
-    const individualRadii = [topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius]
-    const equalCorners = individualRadii.every((radius) => radius === topLeftRadius)
-    graph.updateNode(node.id, {
-      source: { ...node.source, id: source.id },
-      ...layout(source, parent, report),
-      ...(!supported ? { pluginData: pixsoFallbackData(source.type, "unsupported-type") } : {}),
-      ...((type === "COMPONENT" || type === "COMPONENT_SET") && source.variantProperties
-        ? { componentPropertyValues: Object.fromEntries(Object.entries(record(source.variantProperties))
-          .slice(0, 64).flatMap(([key, value]) =>
-            typeof value === "string" && key.length <= 128 ? [[key, value.slice(0, 512)]] : []
-          )) } : {}),
-      ...(type === "BOOLEAN_OPERATION" ? {
-        booleanOperation: choice(source.booleanOperation, ["UNION", "SUBTRACT", "INTERSECT", "EXCLUDE"]) ?? "UNION"
-      } : {}),
-      ...(type === "STAR" || type === "POLYGON" ? {
-        pointCount: Math.min(256, Math.max(3, Math.floor(positive(source.pointCount, 5)))),
-        ...(type === "STAR" ? { starInnerRadius: fraction(source.innerRadius ?? source.starInnerRadius, 0.5) } : {})
-      } : {}),
-      cornerRadius: equalCorners ? topLeftRadius : cornerRadius,
-      topLeftRadius,
-      topRightRadius,
-      bottomLeftRadius,
-      bottomRightRadius,
-      independentCorners: !equalCorners,
-      cornerSmoothing: fraction(source.cornerSmoothing, 0),
-      fills: Array.isArray(source.fills) ? paints(source.fills, report, resolveImage) : node.fills,
-      ...strokes(source, report, resolveImage),
-      effects: effects(source.effects, report),
-      ...(type === "TEXT" ? textProperties(source, report) : {}),
-      ...(type === "VECTOR" || type === "BOOLEAN_OPERATION"
-        ? { vectorNetwork: vectorNetwork(source, report, resolveImage) } : {}),
-      ...(type === "ELLIPSE" && source.arcData
-        ? {
-            arcData: {
-              startingAngle: number(record(source.arcData).startingAngle),
-              endingAngle: number(record(source.arcData).endingAngle, 2 * Math.PI),
-              innerRadius: fraction(record(source.arcData).innerRadius, 0)
-            }
-          }
-        : {})
-    })
-
     const relative = matrix(source.relativeTransform)
     // Pixso can report the matrix in the enclosing frame's space while x/y
     // are relative to the group. A matching origin identifies a local matrix.
@@ -772,6 +1100,70 @@ export function restorePixsoScene(
       (relative
         ? Matrix.multiply(relativeParent, relative)
         : Matrix.multiply(parentWorld, fallback))
+    const insideInstance = inInstance || /^I[^;]+;/.test(source.id)
+    let size = pixsoSize(source, world)
+    let network: Network | null = null
+    if (type === "VECTOR" || type === "BOOLEAN_OPERATION") {
+      network = vectorNetwork(source, report, resolveImage)
+      const instanceVector = type === "VECTOR" && insideInstance
+      const path = !network || instanceVector ? vectorPaths(source, report, network !== null) : null
+      network ??= path
+      const inverse = instanceVector && path && Matrix.invert(parentWorld)
+      if (network && path && inverse) {
+        const geometry = instanceVectorGeometry(network, path, size, Matrix.multiply(inverse, world), world, source)
+        network = geometry.network
+        size = geometry.size
+      }
+    }
+
+    const cornerRadius = positive(source.cornerRadius)
+    const topLeftRadius = positive(source.topLeftRadius, cornerRadius)
+    const topRightRadius = positive(source.topRightRadius, cornerRadius)
+    const bottomLeftRadius = positive(source.bottomLeftRadius, cornerRadius)
+    const bottomRightRadius = positive(source.bottomRightRadius, cornerRadius)
+    const individualRadii = [topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius]
+    const equalCorners = individualRadii.every((radius) => radius === topLeftRadius)
+    graph.updateNode(node.id, {
+      source: { ...node.source, id: source.id },
+      ...size,
+      ...layout(source, parent, report),
+      ...(!supported ? { pluginData: pixsoFallbackData(source.type, "unsupported-type") } : {}),
+      ...((type === "COMPONENT" || type === "COMPONENT_SET") && source.variantProperties
+        ? { componentPropertyValues: Object.fromEntries(Object.entries(record(source.variantProperties))
+          .slice(0, 64).flatMap(([key, value]) =>
+            typeof value === "string" && key.length <= 128 ? [[key, value.slice(0, 512)]] : []
+          )) } : {}),
+      ...(type === "BOOLEAN_OPERATION" ? {
+        booleanOperation: choice(source.booleanOperation, booleanOperations) ?? "UNION"
+      } : {}),
+      ...(type === "STAR" || type === "POLYGON" ? {
+        pointCount: Math.min(256, Math.max(3, Math.floor(positive(source.pointCount, 5)))),
+        ...(type === "STAR" ? { starInnerRadius: fraction(source.innerRadius ?? source.starInnerRadius, 0.5) } : {})
+      } : {}),
+      cornerRadius: equalCorners ? topLeftRadius : cornerRadius,
+      topLeftRadius,
+      topRightRadius,
+      bottomLeftRadius,
+      bottomRightRadius,
+      independentCorners: !equalCorners,
+      cornerSmoothing: fraction(source.cornerSmoothing, 0),
+      fills: Array.isArray(source.fills) ? paints(source.fills, report, resolveImage) : node.fills,
+      ...strokes(source, type, report, resolveImage),
+      effects: effects(source.effects, report),
+      ...(type === "TEXT" ? textProperties(source, report) : {}),
+      ...(type === "VECTOR" || type === "BOOLEAN_OPERATION"
+        ? { vectorNetwork: network } : {}),
+      ...(type === "ELLIPSE" && source.arcData
+        ? {
+            arcData: {
+              startingAngle: number(record(source.arcData).startingAngle),
+              endingAngle: number(record(source.arcData).endingAngle, 2 * Math.PI),
+              innerRadius: fraction(record(source.arcData).innerRadius, 0)
+            }
+          }
+        : {})
+    })
+
     const placement = localTransformFromWorld(node, world, parentWorld)
     if (placement) {
       graph.updateNode(node.id, placement)
@@ -788,7 +1180,12 @@ export function restorePixsoScene(
     }
     const nodeWorld = Matrix.multiply(parentWorld, getNodeLocalMatrix(node))
     const childContainer = type === "GROUP" ? containerWorld : nodeWorld
-    for (const child of children) add(child, node, nodeWorld, childContainer, depth + 1)
+    for (const child of children)
+      add(child, node, nodeWorld, childContainer, depth + 1, insideInstance || type === "INSTANCE")
+    if (type === "BOOLEAN_OPERATION" && source.booleanOperation === undefined &&
+        isContainedBoolean(graph.getChildren(node.id))) {
+      graph.updateNode(node.id, { booleanOperation: "SUBTRACT" })
+    }
   }
 
   const identity = Matrix.identity()
@@ -825,11 +1222,16 @@ export function restorePixsoScene(
         continue
       }
       const values = { fill: "fills", stroke: "strokes", text: "fontName", effect: "effects", grid: "layoutGrids" }
-      const changes = Object.hasOwn(source, values[kind]) ? { [key]: id } : sharedStylePatch(kind, node, id, style)
+      const hasOwnValue = kind === "fill" && node.type === "TEXT"
+        ? Array.isArray(source.fills)
+        : Object.hasOwn(source, values[kind])
+      const changes = hasOwnValue ? { [key]: id } : sharedStylePatch(kind, node, id, style)
       graph.updateNode(node.id, changes)
     }
+    if (node.type === "TEXT") resolveTextPaints(graph, node, source, imported, report)
   }
   restorePixsoInstances(graph, imported)
+  markPixsoTableEdges(graph)
   if (Array.isArray(parsed) && !page.childIds.length) throw new Error("Pixso JSON 没有可导入的图层")
   return { graph, page, diagnostics }
 }

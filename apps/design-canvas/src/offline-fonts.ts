@@ -3,6 +3,7 @@ import {
   collectNodeFontFaceRefs,
   fontManager,
   prepareTextFonts,
+  sfntFont,
   textFontFace
 } from "@open-pencil/core/text"
 import type { SceneGraph, SceneNode } from "@open-pencil/scene-graph"
@@ -69,7 +70,8 @@ function readFont(url: string) {
     pending = fetch(url)
       .then((response) => {
         if (!response.ok) throw new Error("无法读取打包的字体")
-        return response.arrayBuffer()
+        // CanvasKit accepts WOFF2, but the glyph outline reader needs the sfnt tables.
+        return response.arrayBuffer().then(sfntFont)
       })
       .catch((error) => {
         bundledFiles.delete(url)
