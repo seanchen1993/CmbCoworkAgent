@@ -17,7 +17,7 @@ const CompactWorkedHeader = lazy(() =>
 )
 
 export function useAgentStreamPresentation({
-  compact, messages, scope, threadId, workspacePath, isRunning, isTailWindow,
+  compact, messages, scope, threadId, workspacePath, isRunning, isCompleted, isTailWindow,
   durationMs, useRecordedDuration, nextMessageRole, toolResultMessages, transcriptFilePreview, openAgentFile, hasExtraRow
 }: {
   compact: boolean
@@ -26,6 +26,7 @@ export function useAgentStreamPresentation({
   threadId: string
   workspacePath?: string | null
   isRunning: boolean
+  isCompleted: boolean
   isTailWindow: boolean
   durationMs?: number
   useRecordedDuration?: boolean
@@ -70,8 +71,9 @@ export function useAgentStreamPresentation({
     }
     return states
   }, [compact, isRunning, isTailWindow, layoutMessages, toolResults, visibleMessageLayout.lastVisibleMessageIndex])
-  const [closedHistory, setClosedHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
-  const closedHistoryKeys = closedHistory?.scope === scope ? closedHistory.keys : undefined
+  const [openHistory, setOpenHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
+  const openHistoryKeys = openHistory?.scope === scope ? openHistory.keys : undefined
+  const keepLastTurnOpen = isTailWindow ? !isCompleted : nextMessageRole !== "user"
   const projectTools = useMemo(
     () => compact ? createCompactToolProjector() : undefined,
     [compact, scope]
@@ -85,15 +87,16 @@ export function useAgentStreamPresentation({
     workspacePath,
     structureVersion: 0,
     isLoading: isRunning && isTailWindow,
-    agentStream: { closedHistoryKeys }
-  }), [closedHistoryKeys, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
+    openHistoryKeys,
+    keepLastTurnOpen
+  }), [openHistoryKeys, keepLastTurnOpen, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
   const compactBubbles = useMemo(() => {
     if (!compactProjection) return undefined
     const toggleHistory = (key: string): void => {
-      const keys = new Set(closedHistoryKeys)
+      const keys = new Set(openHistoryKeys)
       if (keys.has(key)) keys.delete(key)
       else keys.add(key)
-      setClosedHistory({ scope, keys })
+      setOpenHistory({ scope, keys })
     }
     const renderGroup = (group: CompactGroup) => (
       <Suspense key={JSON.stringify([scope, group.key])} fallback={null}>
@@ -159,7 +162,7 @@ export function useAgentStreamPresentation({
       })
     }
     return bubbles
-  }, [closedHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults])
+  }, [openHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults])
 
   return { compactProjection, compactBubbles, toolResults, visibleMessageLayout, visibleIndexes }
 }

@@ -577,28 +577,31 @@ describe("compact tool display", () => {
       .toEqual([])
   })
 
-  it("compacts work in a workflow agent stream without assigning its edits to the parent turn", () => {
+  it("folds agent work when the final reply is confirmed and allows reopening the steps", () => {
     const work = assistant("agent-work", [call("read_file", "one.txt"), call("edit_file", "two.txt")])
     const fixture = input([user("u"), work, assistant("answer", [], "完成")])
     const project = createCompactToolProjector()
-    const agent = project({ ...fixture, agentStream: {} })!
-    const row = agent.rows.get(1)!
-    expect(row.history?.open).toBe(true)
-    expect(allGroups(agent).flatMap(group => group.items.map(item => item.category))).toEqual(["explore", "change"])
-    expect(row.afterBody.every(item => item.kind === "group")).toBe(true)
-    expect(project({ ...fixture, agentStream: { closedHistoryKeys: new Set([row.history!.key]) } })!
-      .rows.get(1)?.history?.open).toBe(false)
-    const main = project({ ...fixture, openHistoryKeys: new Set([row.history!.key]) })!
-    expect(allGroups(main).flatMap((group) => group.items.map((item) => item.category)))
+    const pending = project({ ...fixture, keepLastTurnOpen: true })!
+    expect(pending.rows.get(1)?.history).toMatchObject({ open: true, collapsible: false })
+    const closed = project(fixture)!
+    const history = closed.rows.get(1)!.history!
+    expect(history).toMatchObject({ open: false, collapsible: true })
+    expect(allGroups(closed)).toEqual([])
+    expect(closed.rows.get(2)).toMatchObject({ showBody: true, finalBody: true })
+    const opened = project({ ...fixture, openHistoryKeys: new Set([history.key]) })!
+    expect(allGroups(opened).flatMap((group) => group.items.map((item) => item.category)))
       .toEqual(["explore", "change"])
+    expect(project(fixture)!.rows.get(1)?.history?.open).toBe(false)
+  })
 
+  it("keeps live tool groups visible up to an independent call", () => {
     const batch = assistant("live-batch", [call("execute"), call("write_file", "two.txt")])
-    const live = createCompactToolProjector()(input([user("u"), batch], { isLoading: true, agentStream: {} }))!
+    const live = createCompactToolProjector()(input([user("u"), batch], { isLoading: true }))!
     expect(allGroups(live).flatMap(group => group.items.map(item => item.category))).toEqual(["run", "change"])
     expect(live.rows.get(1)?.afterBody.every(item => item.kind === "group")).toBe(true)
 
     const withBoundary = assistant("live-batch", [...batch.tool_calls!, call("structured_output")])
-    const after = createCompactToolProjector()(input([user("u"), withBoundary], { isLoading: true, agentStream: {} }))!
+    const after = createCompactToolProjector()(input([user("u"), withBoundary], { isLoading: true }))!
     expect(after.rows.get(1)?.afterBody).toMatchObject([
       { kind: "group", running: false }, { kind: "original", slot: 2 }
     ])

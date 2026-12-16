@@ -772,6 +772,7 @@ function WorkflowAgentToolStreamPanel({
   }, [compact, status, agentDurationMs, messageWindow.start, isTailWindow, fullMessages])
   const { compactBubbles, compactProjection, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
     compact, messages, scope: messageWindowFocusKey, threadId: focusThreadId ?? "", workspacePath,
+    isCompleted: status === "completed" || isCached, nextMessageRole: fullMessages[messageWindow.end]?.role,
     isRunning, isTailWindow, durationMs: compactDurationMs, openAgentFile, toolResultMessages
   })
 

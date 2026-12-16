@@ -115,8 +115,8 @@ export interface CompactProjectionInput {
   failed?: boolean
   turnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   openHistoryKeys?: ReadonlySet<string>
-  /** Workflow agent streams show work by default and retain their own close choices. */
-  agentStream?: { closedHistoryKeys?: ReadonlySet<string> }
+  /** The last visible reply in a partial or unsuccessful agent turn may only be progress. */
+  keepLastTurnOpen?: boolean
   /** Identities for groups and history headers the reader interacted with in an earlier window. */
   reading?: CompactToolReadingStore
   revealMessageId?: string | null
@@ -352,7 +352,8 @@ function project(
   const windowsPaths = compactFilePlatform(input.workspacePath) === "win32"
   const tailStart = input.gapIndex ?? 0
   const abnormalTurn = !input.isLoading && Boolean(input.interrupted || input.failed)
-  const lastUserIndex = abnormalTurn ? messages.findLastIndex((message) => message.role === "user") : -1
+  const lastUserIndex = abnormalTurn || input.keepLastTurnOpen
+    ? messages.findLastIndex((message) => message.role === "user") : -1
   const lastAssistantIndex = abnormalTurn && input.interrupted
     ? input.visibleMessageIndexes.findLast((index) => messages[index].role === "assistant")
     : undefined
@@ -532,13 +533,12 @@ function project(
     const finalTextIndex = !live && tailIsReply ? lastContentIndex : undefined
     const hasPrior =
       finalTextIndex !== undefined && (finalTextIndex !== head || shapes.get(head)!.reasoning)
-    const collapsible = hasWork && !live && hasPrior && !abnormal
+    const collapsible = hasWork && !live && hasPrior && !abnormal &&
+      !(input.keepLastTurnOpen && head > lastUserIndex)
     const revealed =
       input.revealMessageId && indices.some((i) =>
         messages[i].id === input.revealMessageId && (i !== finalTextIndex || !!input.revealToolCallKey))
-    const open = !collapsible || !!revealed || (input.agentStream
-      ? !input.agentStream.closedHistoryKeys?.has(historyKey)
-      : !!input.openHistoryKeys?.has(historyKey))
+    const open = !collapsible || !!revealed || !!input.openHistoryKeys?.has(historyKey)
     for (const i of indices) result.rows.set(i, newLayout())
     if (!live && hasWork) {
       usedHistoryKeys.add(historyKey)
@@ -743,7 +743,6 @@ export function createCompactToolProjector(now = () => performance.now()) {
     const resetShapes =
       reset ||
       previous?.workspacePath !== input.workspacePath ||
-      Boolean(previous?.agentStream) !== Boolean(input.agentStream) ||
       previous?.assistantReplayContent !== input.assistantReplayContent
     let rebuild =
       resetShapes ||
@@ -808,7 +807,7 @@ export function createCompactToolProjector(now = () => performance.now()) {
       !sameKeys(previous!.activeWorkUserMessageIds, input.activeWorkUserMessageIds) ||
       previous!.gapIndex !== input.gapIndex ||
       previous!.openHistoryKeys !== input.openHistoryKeys ||
-      previous!.agentStream?.closedHistoryKeys !== input.agentStream?.closedHistoryKeys ||
+      previous!.keepLastTurnOpen !== input.keepLastTurnOpen ||
       previous!.reading !== input.reading ||
       previous!.revealMessageId !== input.revealMessageId ||
       previous!.fileAnchors !== input.fileAnchors ||
