@@ -57,6 +57,7 @@ function getForkUnstableReasonLabel(reason?: ForkableCheckpoint["unstableReason"
 }
 
 export function ThreadForkCheckpointDialog({
+  sidebarGuard,
   thread,
   displayTitle,
   preserveView = false,
@@ -64,6 +65,7 @@ export function ThreadForkCheckpointDialog({
   onForked,
   onForkingChange
 }: {
+  sidebarGuard?: import("../../../../shared/chat-sidebar").SidebarGuard
   thread: Thread
   displayTitle: string
   preserveView?: boolean
@@ -86,7 +88,7 @@ export function ThreadForkCheckpointDialog({
     requestIdRef.current = requestId
     let canceled = false
 
-    void listForkableCheckpoints(thread.thread_id)
+    void listForkableCheckpoints(thread.thread_id, sidebarGuard)
       .then((items) => {
         if (canceled || requestIdRef.current !== requestId) return
         setCheckpoints(items)
@@ -107,7 +109,7 @@ export function ThreadForkCheckpointDialog({
       canceled = true
       requestIdRef.current += 1
     }
-  }, [listForkableCheckpoints, thread.thread_id])
+  }, [listForkableCheckpoints, thread.thread_id, sidebarGuard])
 
   const handleSelectWorkspace = useCallback(async (): Promise<string | null> => {
     if (selectingWorkspace) return workspacePath
@@ -146,6 +148,7 @@ export function ThreadForkCheckpointDialog({
     try {
       const forkedThread = await forkThread(
         {
+          sidebarGuard,
           sourceThreadId: thread.thread_id,
           checkpointId: selectedCheckpoint.checkpointId,
           overrides
@@ -170,6 +173,7 @@ export function ThreadForkCheckpointDialog({
     onForked,
     onForkingChange,
     preserveView,
+    sidebarGuard,
     selectedCheckpoint,
     thread,
     workspacePath
