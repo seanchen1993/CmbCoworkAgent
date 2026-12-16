@@ -8,7 +8,6 @@ import { execFile } from "node:child_process"
 import type { BigIntStats } from "node:fs"
 import path from "node:path"
 import { lstat, realpath } from "node:fs/promises"
-import { createHash } from "node:crypto"
 import { promisify } from "node:util"
 import { AsyncSemaphore } from "../agent/async-lock"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
@@ -33,8 +32,7 @@ import {
   parseFileGuard,
   safeRelativePath,
   threadIncarnationSql,
-  type FileGuard,
-  type FileIdentity
+  type FileGuard
 } from "./turn-file-schema"
 
 const MAX_TURN_BYTES = 4 * 1024 * 1024
@@ -44,17 +42,12 @@ const MIXED_SHELL_NOTE = "混有 Shell 和文件工具的修改"
 const EMPTY_SQLITE_BLOB = new Uint8Array(1).subarray(0, 0)
 
 /** Node 22 can bind a zero-length view with no backing storage as SQL NULL. */
-export function bindFileSnapshot(bytes: Uint8Array | null): Uint8Array | null {
+function bindFileSnapshot(bytes: Uint8Array | null): Uint8Array | null {
   return bytes?.byteLength === 0 ? EMPTY_SQLITE_BLOB : bytes
 }
 
-export interface CaptureRepository {
-  root: string
-  marker: string
-}
-
 const captureFailureNotes = {
-  identity: "无法验证实际写入的文件身份",
+  location: "无法确认写入文件所在的工作区或目录",
   protected: "文件受市场资源保护",
   unverified: "无法验证文件的市场资源保护状态"
 }
@@ -69,18 +62,8 @@ export interface FileObservation {
   after?: Uint8Array | null
   event: string
   target: FileGuard | null
-  baseline?: FileGuard | null
-  identity?: FileIdentity
-  verifyDelayedIdentity?: boolean
-  /** Verified Windows timestamps after close. Checkout still uses the write handle's earlier evidence. */
-  closedIdentity?: FileIdentity
-  beforeIdentity?: FileIdentity
   encoding?: string
   edit?: { call: string; capturedAt: number }
-  absentGitParent?: string
-  checkoutAt?: { gitRoot: CaptureRepository | null; startedAt: number }
-  windowsEditStartedAt?: number
-  checkoutVerified?: boolean
   captureFailure?: keyof typeof captureFailureNotes
 }
 
@@ -96,7 +79,7 @@ export async function filePathGuard(
   root: string,
   relative: string,
   allowMissing = false,
-  options?: { allowLinked?: boolean; deferMarketCheck?: boolean; verification?: TurnFileVerification }
+  options?: { allowLinked?: boolean; verification?: TurnFileVerification }
 ): Promise<FileGuard> {
   if (!safeRelativePath(relative)) throw new Error("路径不在工作区")
   const verification = options?.verification
@@ -114,73 +97,43 @@ export async function filePathGuard(
   }
   if (
     isPrivateTurnFile(physicalFile, privateRoot) ||
-    (!options?.deferMarketCheck && await checkProtection(() =>
-      findProtectedMarketRootAsync(file, physicalFile, verification?.signal)
-    ))
+    await checkProtection(() => findProtectedMarketRootAsync(file, physicalFile, verification?.signal))
   ) {
     throw new Error("应用管理的文件")
   }
-  const rootIdentity = readPath(() => lstat(physical, { bigint: true }))
-  const [rootStat, parentStat, stat] = await Promise.all([
-    rootIdentity,
-    canonicalParent === physical ? rootIdentity : readPath(() => lstat(canonicalParent, { bigint: true })),
+  const [location, stat] = await Promise.all([
+    directoryGuard(physical, canonicalParent, verification),
     readPath(() => lstat(file, { bigint: true }).catch((error: unknown) => {
       if (allowMissing && absent(error)) return null
       throw error
     }))
   ])
-  if (
-    !rootStat.isDirectory() ||
-    !parentStat.isDirectory() ||
-    (stat && (!stat.isFile() || (!options?.allowLinked && stat.nlink !== 1n)))
-  ) {
+  if (stat && (!stat.isFile() || (!options?.allowLinked && stat.nlink !== 1n))) {
     throw new Error("文件不是独立的普通文件")
   }
-  return {
-    identity: [
-      physical,
-      String(rootStat.dev),
-      String(rootStat.ino),
-      stat ? Number(stat.mode) : null
-    ],
-    parent: [String(parentStat.dev), String(parentStat.ino)],
-    file: stat && evidenceIdentity(stat),
-    ...(stat && stat.birthtimeNs > 0n && { fileBirthNs: String(stat.birthtimeNs) })
+  if (stat) {
+    location.identity[3] = Number(stat.mode)
+    location.file = evidenceIdentity(stat)
+    if (stat.birthtimeNs > 0n) location.fileBirthNs = String(stat.birthtimeNs)
   }
+  return location
 }
 
-export async function matchesWindowsWrittenFile(
-  root: string,
-  relative: string,
-  guard: FileGuard,
-  written: FileIdentity,
-  expected: Uint8Array,
-  verification: TurnFileVerification
-): Promise<boolean> {
-  if (!guard.file) return false
-  const [device, inode, changedNs, modifiedNs] = guard.file
-  if (device !== written[0] || inode !== written[1] || inode === "0") return false
-  return verification.read(async () => {
-    const file = await openStableFileHandle(root, path.join(root, relative), { serialPathResolution: true })
-    try {
-      const { identity } = file
-      return file.filePath === path.join(guard.identity[0], relative) &&
-        String(identity.device) === device && String(identity.inode) === inode &&
-        String(identity.changedNs) === changedNs && String(identity.modifiedNs) === modifiedNs &&
-        (await readStableFileHandleBounded(file, MAX_IMAGE_BYTES)).equals(expected)
-    } finally {
-      await file.handle.close()
-    }
-  })
-}
-
-export async function verifyDelayedWindowsWriteIdentity(
-  { root, path, identity, after }: FileObservation,
-  verification: TurnFileVerification
-) {
-  if (!identity || !after) return null
-  const target = await filePathGuard(root, path, false, { deferMarketCheck: true, verification })
-  return (await matchesWindowsWrittenFile(root, path, target, identity, after, verification)) ? target : null
+/** Directory identities authorize a future rewind. The diff only needs the tool's own bytes. */
+export async function directoryGuard(
+  physical: string, parent: string, verification?: TurnFileVerification
+): Promise<FileGuard> {
+  const inspect = (dir: string) => verification
+    ? verification.read(() => lstat(dir, { bigint: true }))
+    : lstat(dir, { bigint: true })
+  const root = inspect(physical)
+  const [rootStat, parentStat] = await Promise.all([root, parent === physical ? root : inspect(parent)])
+  if (!rootStat.isDirectory() || !parentStat.isDirectory()) throw new Error("工作区或文件所在目录已变化")
+  return {
+    identity: [physical, String(rootStat.dev), String(rootStat.ino), null],
+    parent: [String(parentStat.dev), String(parentStat.ino)],
+    file: null
+  }
 }
 
 type CheckoutGuard = Pick<Required<FileGuard>, "gitDir" | "head">
@@ -196,12 +149,15 @@ const runGit = promisify(execFile)
 const checkoutGitReads = new AsyncSemaphore(2)
 const checkoutGitQueries = new Map<string, Promise<string>>()
 const evidenceDisk = new AsyncSemaphore(isMainThread ? 2 : 1)
-// A slow .git entry must leave a slot for the actual file's snapshot.
-const gitDiscoveryDisk = new AsyncSemaphore(1)
+const recoveryDisk = new AsyncSemaphore(1)
+// Reserve capacity for the file itself even if multiple directory probes hang.
+// Keep at most three capture reads in flight across all workspaces.
+const directoryDisk = new AsyncSemaphore(2)
+const captureDisk = new AsyncSemaphore(3)
 const captureWorkspaces = new Map<string, {
   reads: AsyncSemaphore; users: number; stalled: AbortController
 }>()
-export const HISTORY_DISK_TIMEOUT_MS = 2000
+const HISTORY_DISK_TIMEOUT_MS = 2000
 const CAPTURE_METADATA_TIMEOUT_MS = 150
 const CAPTURE_QUEUE_LIMIT_MS = 1500
 const PROTECTION_RECHECK_TIMEOUT_MS = 500
@@ -217,9 +173,9 @@ export class TurnFileVerificationTimeoutError extends Error {
   }
 }
 
-function withHistoryDeadline<T>(
+export function withHistoryDeadline<T>(
   run: (signal: AbortSignal) => Promise<T>,
-  timeoutMs: number,
+  timeoutMs = HISTORY_DISK_TIMEOUT_MS,
   signal?: AbortSignal
 ) {
   // A native read already in progress retains its permit until it returns.
@@ -244,6 +200,8 @@ export function withHistoryEvidenceDisk<T>(read: () => Promise<T>, signal?: Abor
 
 /** A background directory scan owns one slot until its last native read and close finish. */
 export function runTurnFileRecoveryScan(scan: () => Promise<void>): Promise<void> {
+  // Startup recovery and marker cleanup must leave one slot for the Windows writer.
+  if (process.platform === "win32") return recoveryDisk.run(() => evidenceDisk.run(scan))
   return evidenceDisk.run(scan)
 }
 
@@ -258,7 +216,7 @@ export function verifyTurnFileReads<T>(verify: (verification: TurnFileVerificati
       signal.throwIfAborted()
       return result
     }, signal), signal)
-  }), HISTORY_DISK_TIMEOUT_MS)
+  }))
 }
 
 /** Start the short evidence timeout when this verification enters its physical I/O slot. */
@@ -266,17 +224,19 @@ export function verifyTurnFileCapture<T>(
   root: string,
   verify: (verification: TurnFileVerification) => Promise<T>,
   signal?: AbortSignal,
-  timeoutMs = CAPTURE_METADATA_TIMEOUT_MS
+  phase: "capture" | "protection" | "directory" = "capture"
 ): Promise<T> {
-  const protectionRecheck = timeoutMs === PROTECTION_RECHECK_TIMEOUT_MS
-  const workspace = captureWorkspaces.get(root) ??
+  const protectionRecheck = phase === "protection"
+  const timeoutMs = protectionRecheck ? PROTECTION_RECHECK_TIMEOUT_MS : CAPTURE_METADATA_TIMEOUT_MS
+  // Directory timeouts must never cancel the file snapshot.
+  const key = phase === "directory" ? `directory:${root}` : root
+  const disk = phase === "directory" ? directoryDisk : evidenceDisk
+  const workspace = captureWorkspaces.get(key) ??
     { reads: new AsyncSemaphore(1), users: 0, stalled: new AbortController() }
-  // Background policy checks can wait for a transient native read to drain.
-  // Foreground evidence still gives up promptly so the tool can continue.
   if (!protectionRecheck && workspace.stalled.signal.aborted) {
     return Promise.reject(workspace.stalled.signal.reason)
   }
-  captureWorkspaces.set(root, workspace)
+  captureWorkspaces.set(key, workspace)
   workspace.users++
   const queued = AbortSignal.any([
     AbortSignal.timeout(CAPTURE_QUEUE_LIMIT_MS),
@@ -285,7 +245,7 @@ export function verifyTurnFileCapture<T>(
   ])
   const result = Promise.withResolvers<T>()
 
-  const io = workspace.reads.run(() => evidenceDisk.run(async () => {
+  const run = async () => {
     const active = new AbortController()
     const deadline = signal ? AbortSignal.any([signal, active.signal]) : active.signal
     const reads = new AsyncSemaphore(1)
@@ -341,17 +301,28 @@ export function verifyTurnFileCapture<T>(
       await pending?.catch(() => undefined)
       if (workspace.stalled.signal.aborted) workspace.stalled = new AbortController()
     }
-  }, AbortSignal.any([queued, AbortSignal.timeout(timeoutMs)])), queued)
+  }
+  const io = workspace.reads.run(() => {
+    const admission = AbortSignal.any([queued, AbortSignal.timeout(timeoutMs)])
+    return disk.run(() => captureDisk.run(run, admission), admission)
+  }, queued)
   void io.catch(result.reject).finally(() => {
-    if (--workspace.users === 0) captureWorkspaces.delete(root)
+    if (--workspace.users === 0) captureWorkspaces.delete(key)
   })
   return result.promise
 }
 
 /** Recheck the lexical and physical path after the write, before saving any bytes. */
-export function canKeepTurnFileSnapshot(root: string, relative: string, target: FileGuard) {
-  const ancestors = marketContentAncestors([path.resolve(root, relative), path.join(target.identity[0], relative)])
+export function snapshotCaptureFailure(
+  root: string, relative: string, physicalRoot: string
+): Promise<FileObservation["captureFailure"]> {
+  const file = path.resolve(root, relative)
+  const physical = path.join(physicalRoot, relative)
+  const ancestors = marketContentAncestors([file, physical])
   return withHistoryDeadline(async (signal) => {
+    const parent = await verifyTurnFileCapture(root, ({ read }) =>
+      read(() => realpath(path.dirname(file))), signal, "protection")
+    if (parent !== path.dirname(physical)) return "location"
     for (;;) {
       const allowed = await verifyTurnFileCapture(root, async ({ read }) => {
         // Fast lookups share one disk turn. Leave room for one more native
@@ -363,21 +334,10 @@ export function canKeepTurnFileSnapshot(root: string, relative: string, target: 
           if (await read(() => hasMarketContentMarker(next.value))) return false
         } while (performance.now() < yieldAt)
         return undefined
-      }, signal, PROTECTION_RECHECK_TIMEOUT_MS)
-      if (allowed !== undefined) return allowed
+      }, signal, "protection")
+      if (allowed !== undefined) return allowed ? undefined : "protected"
     }
-  }, HISTORY_DISK_TIMEOUT_MS)
-}
-
-export async function checkTurnFileSnapshotProtection(
-  root: string,
-  relative: string,
-  target: FileGuard,
-  { read, signal }: TurnFileVerification
-) {
-  const lexical = path.join(root, relative)
-  const physical = path.join(target.identity[0], relative)
-  return (await findProtectedMarketRootAsync(lexical, physical, signal, read)) === null
+  })
 }
 
 export async function fileGuard(
@@ -391,29 +351,10 @@ export async function fileGuard(
   const checks = options?.checkoutChecks
   let observed = checks?.get(parent)
   if (!observed) {
-    observed = await readCheckout(parent, undefined, verification)
+    observed = await readCheckout(parent, verification)
     checks?.set(parent, observed)
   }
   return { ...target, ...observed.checkout }
-}
-
-export async function captureForWrite(
-  context: FileGuard,
-  relative: string,
-  startedAt: number,
-  originalGitRoot?: CaptureRepository | null
-): Promise<{ context: FileGuard; verified: boolean }> {
-  try {
-    const parent = path.dirname(path.join(context.identity[0], relative))
-    const { checkout } = await readCheckout(parent, {
-      // Date.now() is millisecond precision. Changes in that millisecond are ambiguous.
-      startedNs: BigInt(startedAt) * 1_000_000n,
-      repository: originalGitRoot
-    })
-    return { context: { ...context, ...checkout }, verified: true }
-  } catch {
-    return { context, verified: false }
-  }
 }
 
 function checkoutUnverified(): never {
@@ -446,79 +387,11 @@ async function findGitDirectory(
   }
 }
 
-const discoveringRoots = new Map<string, Promise<string>>()
-const discoveringMarkers = new Map<string, Promise<BigIntStats | null>>()
-
-function sharePendingRead<T>(
-  pending: Map<string, Promise<T>>,
-  key: string,
-  read: () => Promise<T>
-): Promise<T> {
-  const existing = pending.get(key)
-  if (existing) return existing
-  const result = read().finally(() => pending.delete(key))
-  pending.set(key, result)
-  return result
-}
-
-export async function findFileGitRoot(
-  root: string,
-  relative: string,
-  onMissing?: (directory: string) => void
-): Promise<CaptureRepository | undefined> {
-  const discover = <T>(read: () => Promise<T>) => withHistoryDeadline(
-    signal => gitDiscoveryDisk.run(() => evidenceDisk.run(read, signal), signal),
-    CAPTURE_METADATA_TIMEOUT_MS
-  )
-  const physicalRoot = await sharePendingRead(discoveringRoots, root, () => discover(() => realpath(root)))
-  const parent = path.dirname(path.join(physicalRoot, relative))
-  const git = await findGitDirectory(parent, async (file) => {
-    const stat = await sharePendingRead(discoveringMarkers, file, () => discover(() => gitStat(file)))
-    if (!stat) onMissing?.(path.dirname(file))
-    return stat
-  })
-  return git && { root: git.dir, marker: checkoutStamp(git.stat, false) }
-}
-
 function checkoutStamp(stat: BigIntStats | null, contents: boolean): string {
   if (!stat) return ""
   const identity = [stat.dev, stat.ino, stat.birthtimeNs, stat.mode]
   if (contents) identity.push(stat.size, stat.ctimeNs, stat.mtimeNs, stat.blocks)
   return identity.join(":")
-}
-
-/** An unchanged ancestor chain proves that no Git marker was removed after the write. */
-export async function wasOutsideGitAtWrite(
-  parent: string,
-  modifiedNs: string,
-  signal: AbortSignal,
-  absentGitParent?: string,
-  emptyCreationChangedNs?: string
-): Promise<boolean> {
-  const stoppedAt = BigInt(modifiedNs)
-  // On filesystems that stamp an exclusive create in separate steps, the
-  // parent may be updated after the empty file's mtime and before its ctime.
-  const directParentDeadline = BigInt(emptyCreationChangedNs ?? modifiedNs)
-  const visited = new Map<string, string>()
-  let current = parent
-  for (;;) {
-    const directory = await checkoutStat(current, signal)
-    const dirDeadline = current === parent ? directParentDeadline : stoppedAt
-    if (
-      !directory?.isDirectory() || !directory.ino ||
-      directory.birthtimeNs >= stoppedAt ||
-      (current !== absentGitParent && (directory.ctimeNs >= dirDeadline || directory.mtimeNs >= dirDeadline)) ||
-      await checkoutStat(path.join(current, ".git"), signal)
-    ) return false
-    visited.set(current, checkoutStamp(directory, true))
-    const next = path.dirname(current)
-    if (next === current) break
-    current = next
-  }
-  for (const [directory, recorded] of visited) {
-    if (checkoutStamp(await checkoutStat(directory, signal), true) !== recorded) return false
-  }
-  return true
 }
 
 function branchRef(ref: string): boolean {
@@ -535,10 +408,11 @@ function localGitFile(stat: BigIntStats): boolean {
   return stat.isFile() && !(REPORTS_FILE_BLOCKS && stat.size > 0n && stat.blocks === 0n)
 }
 
-function readCheckoutGit(args: string[], key: string, check: CheckoutCheck): Promise<string> {
+function readCheckoutGit(args: string[], key: string, check: CheckoutCheck, deadline?: AbortSignal): Promise<string> {
   const cached = checkoutGitQueries.get(key)
   if (cached) return cached
-  const signal = AbortSignal.timeout(450)
+  // On Windows, cold Git startup shares the caller's bounded verification time.
+  const signal = deadline ?? AbortSignal.timeout(450)
   const result = checkoutGitReads.run(async () => {
     try {
       const { stdout } = await runGit("git", args, {
@@ -576,10 +450,9 @@ function readCheckoutGit(args: string[], key: string, check: CheckoutCheck): Pro
 /** Read the files backend for ordinary Git repositories, submodules and linked worktrees. */
 async function readCheckout(
   parent: string,
-  capture?: { startedNs: bigint; repository?: CaptureRepository | null },
   verification?: TurnFileVerification
 ): Promise<CheckoutObservation> {
-  const startedNs = capture?.startedNs
+  const gitDeadline = process.platform === "win32" ? verification?.signal : undefined
   const evidence = verification?.read ?? withHistoryEvidenceDisk
   const statFile = verification ? (file: string) => evidence(() => gitStat(file)) : checkoutStat
   const stamps = new Map<string, { stamp: string; contents: boolean }>()
@@ -588,13 +461,7 @@ async function readCheckout(
     const stamp = checkoutStamp(stat, contents)
     const previous = stamps.get(file)
     if (previous && previous.stamp !== checkoutStamp(stat, previous.contents)) checkoutUnverified()
-    if (
-      stat &&
-      (!stat.ino ||
-        (startedNs !== undefined &&
-          (stat.birthtimeNs >= startedNs ||
-            (contents && (stat.ctimeNs >= startedNs || stat.mtimeNs >= startedNs)))))
-    ) checkoutUnverified()
+    if (stat && !stat.ino) checkoutUnverified()
     stamps.set(file, { stamp, contents })
     return stat
   }
@@ -636,18 +503,7 @@ async function readCheckout(
     })
   }
 
-  const repo = await findGitDirectory(parent, async (marker) => {
-    // An in-place write leaves directory entries unchanged. When discovery
-    // missed the write boundary, also rule out a marker being moved into
-    // place or a nearer repository disappearing.
-    if (capture && capture.repository === undefined &&
-        !(await observe(path.dirname(marker), true))?.isDirectory()) checkoutUnverified()
-    return observe(marker)
-  })
-  if (capture?.repository !== undefined && (
-    repo?.dir !== capture.repository?.root ||
-    (repo && checkoutStamp(repo.stat, false) !== capture.repository?.marker)
-  )) checkoutUnverified()
+  const repo = await findGitDirectory(parent, marker => observe(marker))
   if (!repo) {
     await check()
     return { check }
@@ -657,9 +513,6 @@ async function readCheckout(
   let gitDir = marker
   let common = marker
   if (markerStat.isFile()) {
-    // A later lookup cannot show that the pointer's external target was in
-    // place when the edit happened. Keep the diff without a checkout guard.
-    if (capture && capture.repository === undefined) checkoutUnverified()
     const pointer = /^gitdir: ([^\r\n]+)$/.exec(await read(dir, ".git") ?? "")?.[1]
     if (!pointer) checkoutUnverified()
     const indicatedGitDir = normalizeGitDirPath(pointer, dir)
@@ -699,7 +552,8 @@ async function readCheckout(
     JSON.stringify([configPath, configStamp]),
     async () => {
       if (checkoutStamp(await statFile(configPath), true) !== configStamp) checkoutUnverified()
-    }
+    },
+    gitDeadline
   )
   if (refStorage && refStorage.replace(/\0$/, "").split("\0").some((storage) =>
     storage.toLowerCase() !== "files"
@@ -707,6 +561,7 @@ async function readCheckout(
 
   let branch = ""
   let commit = head
+  let checkedBeforePublish = false
   if (head.startsWith("ref: ")) {
     branch = head.slice(5)
     if (!branchRef(branch)) checkoutUnverified()
@@ -735,7 +590,11 @@ async function readCheckout(
         commit = (await readCheckoutGit(
           ["--git-dir", gitDir, "rev-parse", "--verify", "--quiet", "HEAD"],
           key,
-          check
+          async () => {
+            await check()
+            checkedBeforePublish = true
+          },
+          gitDeadline
         )).trim()
       }
     } else {
@@ -744,7 +603,9 @@ async function readCheckout(
     }
   }
   if ((commit || !branch) && !objectId.test(commit)) checkoutUnverified()
-  await check()
+  // A cold packed-ref lookup has just validated this observation. Cache
+  // hits (including other callers sharing the query) still need their own check.
+  if (!checkedBeforePublish) await check()
   return { checkout: { gitDir, head: [branch, commit.toLowerCase()] }, check }
 }
 
@@ -1115,68 +976,11 @@ export async function savedPatch(
   return formatPatch(patch)
 }
 
-function sameLocation(a: FileGuard, b: FileGuard): boolean {
+export function sameParent(a: FileGuard, b: FileGuard): boolean {
   return (
     a.identity.slice(0, 3).every((value, index) => value === b.identity[index]) &&
     a.parent.every((value, index) => value === b.parent[index])
   )
-}
-
-function sameIdentity(a: FileIdentity | undefined, b: FileIdentity | null): boolean {
-  return !!a && !!b && a.every((value, index) => value === b[index])
-}
-
-/** Used only with a matching preimage or a subsequent exact byte check. */
-export function matchesRecordedFile(recorded: FileGuard, current: FileGuard, allowResave: boolean): boolean {
-  const previous = recorded.file
-  const live = current.file
-  if (!previous || previous.length !== 4 || !live || !recorded.identity || !recorded.parent ||
-      !sameLocation(current, recorded) || current.identity[3] !== recorded.identity[3] ||
-      current.gitDir !== recorded.gitDir || JSON.stringify(current.head) !== JSON.stringify(recorded.head) ||
-      (recorded.fileBirthNs !== undefined && recorded.fileBirthNs !== current.fileBirthNs)) return false
-  if (sameIdentity(previous, live)) return true
-  // An editor can resave the same inode. Birth time distinguishes a recycled inode,
-  // including for older cards that only recorded the previous change time.
-  return allowResave && live[1] !== "0" && live[0] === previous[0] && live[1] === previous[1] &&
-    current.fileBirthNs !== undefined && BigInt(current.fileBirthNs) <= BigInt(previous[2])
-}
-
-export function fingerprintFileGuard(guard: string): string {
-  return createHash("sha256").update(guard).digest("hex")
-}
-
-export const activePredecessorGuardSql = `SELECT guard FROM turn_file_changes
-  WHERE id=? AND thread=? AND root=? AND path=? AND state='active' AND note='' AND result=?`
-
-export function matchesPredecessorGuard(
-  serialized: string,
-  fingerprint: string,
-  result: FileGuard
-): boolean {
-  if (fingerprintFileGuard(serialized) !== fingerprint) return false
-  const prior = parseFileGuard(serialized)
-  return (
-    sameLocation(prior, result) &&
-    prior.identity[3] === result.identity[3] &&
-    prior.gitDir === result.gitDir &&
-    JSON.stringify(prior.head) === JSON.stringify(result.head)
-  )
-}
-
-function findPredecessor(db: DatabaseSync, input: FileObservation): string | null {
-  if (!input.baseline?.file || !input.before) return null
-  // A verified net-zero write has already advanced the underlying predecessor.
-  const prior = db.prepare(
-    `SELECT id,guard,wasExisting FROM (
-       SELECT id,guard,result,original IS NOT NULL AS wasExisting FROM turn_file_changes
-       WHERE thread=? AND root=? AND path=? AND state='active'
-         AND NOT (note='' AND guard IS NOT NULL AND original IS NOT NULL AND original IS result)
-       ORDER BY id DESC LIMIT 1
-     ) WHERE guard IS NOT NULL AND result=?`
-  ).get(input.thread, input.root, input.path, bindFileSnapshot(input.before))
-  if (typeof prior?.guard !== "string" ||
-      !matchesRecordedFile(parseFileGuard(prior.guard), input.baseline, prior.wasExisting === 1)) return null
-  return JSON.stringify([prior.id, fingerprintFileGuard(prior.guard)])
 }
 
 export async function storeObservation(
@@ -1196,7 +1000,7 @@ export async function storeObservation(
   const { target } = input
   if (!current()) return false
   const previous = db
-    .prepare(`SELECT id,state,root,original,result,guard,note,shell,bytes,predecessor,text_encodings
+    .prepare(`SELECT id,state,root,original,result,guard,note,shell,bytes,text_encodings
               FROM turn_file_changes WHERE thread=? AND turn=? AND path=?`)
     .get(thread, turn, relative)
   const usage = db
@@ -1238,31 +1042,12 @@ export async function storeObservation(
     note = "两次写入之间文件发生变化"
   }
   if (!note) {
-    const base = input.baseline === undefined ? priorGuard : input.baseline
-    if (
-      !target ||
-      !base ||
-      !sameLocation(base, target) ||
-      !sameIdentity(input.closedIdentity ?? input.identity, target.file)
-    ) {
-      note = captureFailureNotes.identity
-    } else if (
-      (priorGuard && !sameIdentity(input.beforeIdentity, priorGuard.file) &&
-        !(original !== null && sameIdentity(input.beforeIdentity, base.file) &&
-          matchesRecordedFile(priorGuard, base, true))) ||
-      (!previous &&
-        (base.file ? !sameIdentity(input.beforeIdentity, base.file) : input.before !== null))
-    ) {
-      note = "两次写入之间文件发生变化"
-    } else if (
-      (input.checkoutVerified && priorGuard &&
-        (priorGuard.gitDir !== base.gitDir ||
-          JSON.stringify(priorGuard.head) !== JSON.stringify(base.head) ||
-          priorGuard.identity[3] !== target.identity[3]))
-    ) {
-      note = "两次写入之间工作区或检出发生变化"
-    } else if (input.checkoutVerified && (!previous || priorGuard)) {
-      guard = { ...(priorGuard ?? base), ...target }
+    // Keep only the workspace and parent. The current bytes are checked at
+    // rewind time, even if the editor saved through an atomic replacement.
+    if (target && priorGuard && !sameParent(target, priorGuard)) {
+      note = captureFailureNotes.location
+    } else if (!previous || priorGuard) {
+      guard = target
     }
   }
   // Historical Shell rows do not establish a preimage for a file-tool write.
@@ -1281,31 +1066,32 @@ export async function storeObservation(
   const added = totals?.added ?? null
   const removed = totals?.removed ?? null
   const edit = !note && input.edit
-  const firstEditCounts = edit && !previous && totals
-    ? JSON.stringify({ ...edit, path: relative, ...totals })
-    : null
-  const firstEditPatch = firstEditCounts && patch
-    ? serializeEditPatch(input.before === null ? CREATION_TOOL_PATCH_KEY : event, patch) : null
+  // A later call starts from its own preimage. Compute its preview before
+  // taking the lock and record it with the turn, without a second writer race.
+  let callPatch = previous ? undefined : patch
+  if (previous && edit && current() && input.before !== undefined && input.after !== undefined) {
+    const encoding = input.encoding ?? null
+    callPatch = await textPatch(relative, input.before, input.after, [encoding, encoding], false,
+      REPEATED_EDIT_COUNT_TIMEOUT_MS).catch(() => undefined)
+  }
+  const counts = previous ? callPatch && patchLineCounts(callPatch) : totals
+  const editCounts = edit && counts ? JSON.stringify({ ...edit, path: relative, ...counts }) : null
+  const preview = edit && callPatch
+    ? serializeEditPatch(input.before === null ? CREATION_TOOL_PATCH_KEY : event, callPatch) : null
   if (!current()) return false
-  let didStore: boolean
   db.exec("BEGIN IMMEDIATE")
   try {
     if (!current()) {
       db.exec("ROLLBACK")
       return false
     }
-    // Only the first successful write can prove continuity with an earlier turn.
-    let predecessor: string | null = null
-    if (guard) {
-      predecessor = previous ? (previous.predecessor as string | null) : findPredecessor(db, input)
-    }
     const stored = db.prepare(
-      `INSERT INTO turn_file_changes(thread,turn,root,path,original,result,guard,note,shell,added,removed,bytes,predecessor,text_encodings,edit_patches)
-      SELECT ?,?,?,?,?,?,?,?,0,?,?,?,?,?,? WHERE EXISTS (
+      `INSERT INTO turn_file_changes(thread,turn,root,path,original,result,guard,note,shell,added,removed,bytes,text_encodings,edit_patches)
+      SELECT ?,?,?,?,?,?,?,?,0,?,?,?,?,? WHERE EXISTS (
         SELECT 1 FROM threads WHERE thread_id=? AND ${threadIncarnationSql}=?
       ) ON CONFLICT(thread,turn,path) DO UPDATE SET original=excluded.original,result=excluded.result,
         guard=excluded.guard,note=excluded.note,shell=excluded.shell,added=excluded.added,
-        removed=excluded.removed,bytes=excluded.bytes,predecessor=excluded.predecessor,
+        removed=excluded.removed,bytes=excluded.bytes,predecessor=NULL,
         text_encodings=excluded.text_encodings,
         edit_patches=CASE WHEN excluded.note<>'' THEN NULL ELSE turn_file_changes.edit_patches END
       WHERE turn_file_changes.state='active'`
@@ -1321,40 +1107,33 @@ export async function storeObservation(
       added,
       removed,
       (original?.length ?? 0) + (result?.length ?? 0),
-      predecessor,
       encodings.some(encoding => encoding !== null) ? JSON.stringify(encodings) : null,
-      firstEditPatch,
+      previous ? null : preview,
       thread,
       input.incarnation
     )
-    // A tool can write the original bytes back. Carry its verified new identity
-    // through to the preceding real change without restoring or touching the file.
-    if (
-      stored.changes &&
-      guard &&
-      predecessor &&
-      original &&
-      result &&
-      Buffer.from(original).equals(result)
-    ) {
-      const [id, fingerprint] = JSON.parse(predecessor) as [number, string]
-      const prior = db.prepare(activePredecessorGuardSql).get(
-        id, thread, root, relative, bindFileSnapshot(original)
-      )
-      if (
-        typeof prior?.guard === "string" &&
-        matchesPredecessorGuard(prior.guard, fingerprint, guard)
-      ) {
-        const serialized = JSON.stringify(guard)
-        db.prepare("UPDATE turn_file_changes SET guard=? WHERE id=?").run(serialized, id)
-        // This turn may still write the file again and become a real change.
-        db.prepare("UPDATE turn_file_changes SET predecessor=? WHERE thread=? AND turn=? AND path=?")
-          .run(JSON.stringify([id, fingerprintFileGuard(serialized)]), thread, turn, relative)
-      }
-    }
     db.prepare(
       "UPDATE turn_file_capture_events SET state='recorded',edit_counts=? WHERE thread=? AND turn=? AND event=?"
-    ).run(firstEditCounts, thread, turn, event)
+    ).run(editCounts, thread, turn, event)
+    if (previous && preview && Number(stored.changes)) {
+      const remaining = MAX_IMAGE_BYTES - Buffer.byteLength(preview)
+      const saved = db.prepare(
+        `UPDATE turn_file_changes SET edit_patches=json_patch(COALESCE(edit_patches,'{}'),?)
+         WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
+           AND (edit_patches IS NULL OR json_valid(edit_patches))
+           AND COALESCE(length(CAST(edit_patches AS BLOB)),0)<=?`
+      ).run(preview, Number(previous.id), thread, turn, remaining)
+      // Creation previews must not displace edits that fit within the existing budget.
+      if (!saved.changes) {
+        const creation = `$.${CREATION_TOOL_PATCH_KEY}`
+        db.prepare(
+          `UPDATE turn_file_changes SET edit_patches=json_patch(json_remove(edit_patches,?),?)
+           WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
+             AND json_valid(edit_patches) AND json_type(edit_patches,?)='array'
+             AND length(CAST(json_remove(edit_patches,?) AS BLOB))<=max(2,?)`
+        ).run(creation, preview, Number(previous.id), thread, turn, creation, creation, remaining)
+      }
+    }
     // After undo, the live-file link only needs to know whether the original existed.
     db.prepare(
       `UPDATE turn_file_changes SET original=CASE WHEN state='reverted' AND original IS NOT NULL THEN x'' END,
@@ -1370,53 +1149,9 @@ export async function storeObservation(
       return false
     }
     db.exec("COMMIT")
-    didStore = Number(stored.changes) > 0
+    return Number(stored.changes) > 0
   } catch (error) {
     db.exec("ROLLBACK")
     throw error
   }
-
-  // A later edit's preimage differs from the turn's original. The turn record
-  // has already committed, so optional counts cannot make it incomplete.
-  if (didStore && previous && edit && current() && input.before !== undefined && input.after !== undefined) {
-    const encoding = input.encoding ?? null
-    const editPatch = await textPatch(relative, input.before, input.after, [encoding, encoding], false,
-      REPEATED_EDIT_COUNT_TIMEOUT_MS).catch(() => undefined)
-    if (editPatch && current()) {
-      const counts = JSON.stringify({ ...edit, path: relative, ...patchLineCounts(editPatch) })
-      const preview = serializeEditPatch(event, editPatch)
-      const timeout = Number(db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0)
-      db.exec("PRAGMA busy_timeout=0")
-      try {
-        db.exec("BEGIN IMMEDIATE")
-        db.prepare("UPDATE turn_file_capture_events SET edit_counts=? WHERE thread=? AND turn=? AND event=? AND state='recorded'")
-          .run(counts, thread, turn, event)
-        if (preview) {
-          const remaining = MAX_IMAGE_BYTES - Buffer.byteLength(preview)
-          const saved = db.prepare(
-            `UPDATE turn_file_changes SET edit_patches=json_patch(COALESCE(edit_patches,'{}'),?)
-             WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
-               AND COALESCE(length(CAST(edit_patches AS BLOB)),0)<=?`
-          ).run(preview, Number(previous.id), thread, turn, remaining)
-          // Creation previews must not displace edits that fit within the existing budget.
-          if (!saved.changes) {
-            const creation = `$.${CREATION_TOOL_PATCH_KEY}`
-            db.prepare(
-              `UPDATE turn_file_changes SET edit_patches=json_patch(json_remove(edit_patches,?),?)
-               WHERE id=? AND thread=? AND turn=? AND note='' AND result IS NOT NULL
-                 AND json_type(edit_patches,?)='array'
-                 AND length(CAST(json_remove(edit_patches,?) AS BLOB))<=max(2,?)`
-            ).run(creation, preview, Number(previous.id), thread, turn, creation, creation, remaining)
-          }
-        }
-        db.exec("COMMIT")
-      } catch {
-        if (db.isTransaction) db.exec("ROLLBACK")
-        // The turn record is already committed if the optional preview cannot be stored.
-      } finally {
-        db.exec(`PRAGMA busy_timeout=${timeout}`)
-      }
-    }
-  }
-  return didStore
 }
