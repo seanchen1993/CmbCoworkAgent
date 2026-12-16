@@ -240,14 +240,15 @@ export function BatchPrototypeDesignDialog({
                           })
                         }
                         className={cn(
-                          "relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors",
-                          checked ? "bg-primary" : "bg-background-interactive"
+                          "relative inline-flex h-6 w-10 shrink-0 items-center rounded-full border border-foreground transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground",
+                          checked ? "bg-foreground" : "bg-background-interactive"
                         )}
                       >
                         <span
+                          aria-hidden="true"
                           className={cn(
-                            "absolute left-1 size-4 rounded-full bg-white shadow-sm transition-transform",
-                            checked && "translate-x-4"
+                            "pointer-events-none absolute left-[3px] size-4 rounded-full transition-transform",
+                            checked ? "translate-x-4 bg-background" : "bg-foreground"
                           )}
                         />
                       </button>

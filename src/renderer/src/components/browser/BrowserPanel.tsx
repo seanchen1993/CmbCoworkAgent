@@ -87,6 +87,8 @@ const AUTO_COOKIE_IMPORT_RETRYABLE_ERROR_CODES = new Set([
   "import_timeout",
   "import_in_progress"
 ])
+// BrowserPanel can remount whenever its tab is reopened; the automatic import is per session.
+let automaticCookieImportTriggered = false
 function BrowserGuideLink(): React.JSX.Element | null {
   if (!BROWSER_GUIDE_URL) return null
   return (
@@ -155,6 +157,7 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
   return (
     a.sessionId === b.sessionId &&
     a.url === b.url &&
+    a.documentGeneration === b.documentGeneration &&
     a.title === b.title &&
     a.isLoading === b.isLoading &&
     a.canGoBack === b.canGoBack &&
@@ -322,7 +325,6 @@ export function BrowserPanel({
   const fullscreenControlled = fullscreen !== undefined
   const [isHiddenByModalDialog, setIsHiddenByModalDialog] = useState(false)
   const importFeedbackTimerRef = useRef<number | null>(null)
-  const autoImportTriggeredRef = useRef(false)
   const showBrowserWelcome = isInitialBrowserPage(state.url)
   const attachmentUrl = onInitialUrlHandled ? undefined : initialUrl
 
@@ -445,18 +447,18 @@ export function BrowserPanel({
     setPanelError(null)
   }, [])
 
-  const runAutomaticCookieImport = useCallback(async (): Promise<void> => {
+  const runAutomaticCookieImport = useCallback(async (): Promise<boolean> => {
     for (let attempt = 0; attempt <= AUTO_COOKIE_IMPORT_RETRY_DELAYS_MS.length; attempt += 1) {
       const result = await window.api.browser.importProfileData({
         autoImport: attempt === 0,
         importCookies: true,
         sourceBrowser: "chrome"
       })
-      if (result.errorCode === "import_in_progress") return
+      if (result.errorCode === "import_in_progress") return false
       if (result.success) {
         clearPanelError()
         markBrowserProfileImportFeedback(true)
-        return
+        return true
       }
 
       const message =
@@ -476,7 +478,7 @@ export function BrowserPanel({
             : `未能自动导入 Cookie：${message}。请点击钥匙按钮手动重试。`
         )
         markBrowserProfileImportFeedback(false)
-        return
+        return false
       }
       reportBrowserNotice(
         result.errorCode === "extension_not_connected"
@@ -485,6 +487,7 @@ export function BrowserPanel({
       )
       await new Promise((resolve) => window.setTimeout(resolve, retryDelay))
     }
+    return false
   }, [clearPanelError, markBrowserProfileImportFeedback, reportBrowserError, reportBrowserNotice])
 
   useEffect(() => {
@@ -599,6 +602,7 @@ export function BrowserPanel({
 
   useEffect(() => {
     let cancelled = false
+    let startedAutomaticImport = false
     let frame: number | null = null
     const timers: number[] = []
 
@@ -628,11 +632,15 @@ export function BrowserPanel({
         void window.api.browser
           .isProfileImportRuntimeEnabled()
           .then((enabled) => {
-            if (cancelled || !enabled || autoImportTriggeredRef.current) return null
-            autoImportTriggeredRef.current = true
-            return runAutomaticCookieImport()
+            if (cancelled || !enabled || automaticCookieImportTriggered) return null
+            automaticCookieImportTriggered = true
+            startedAutomaticImport = true
+            return runAutomaticCookieImport().then((success) => {
+              if (!success) automaticCookieImportTriggered = false
+            })
           })
           .catch((error) => {
+            if (startedAutomaticImport) automaticCookieImportTriggered = false
             if (cancelled) return
             const message = formatError(error) || "自动导入 Cookie 失败"
             console.warn(`${BROWSER_PANEL_LOG_PREFIX} Automatic Cookie import failed: ${message}`)
@@ -845,15 +853,12 @@ export function BrowserPanel({
     setIsCapturing(true)
     try {
       const result = await window.api.browser.captureScreenshot()
-      if (!result.success || !result.dataUrl) {
+      if (!result.success) {
         reportBrowserError(result.error || "截图失败")
         return
       }
-      const link = document.createElement("a")
-      link.href = result.dataUrl
-      link.download = `cmbdevclaw-browser-${Date.now()}.png`
-      link.click()
-      toast.success("截图已生成")
+      if (result.copied) toast.success("截图已保存到下载目录，并已复制到剪贴板")
+      else toast.warning("截图已保存到下载目录，但复制到剪贴板失败")
     } catch (error) {
       console.error(`${BROWSER_PANEL_LOG_PREFIX} Screenshot failed: ${formatError(error)}`)
       reportBrowserError(formatError(error) || "截图失败")
@@ -927,6 +932,7 @@ export function BrowserPanel({
 
       applyBrowserState(await window.api.browser.getState())
       clearPanelError()
+      automaticCookieImportTriggered = true
       markBrowserProfileImportFeedback(true)
     } catch (error) {
       const message = formatError(error) || "浏览器数据导入失败"
@@ -1135,7 +1141,7 @@ export function BrowserPanel({
         )}
       </BrowserDeviceToolbar>
 
-      <BrowserPageConfirmationBar loading={state.isLoading} url={state.url} />
+      <BrowserPageConfirmationBar loading={state.isLoading} url={state.url} documentGeneration={state.documentGeneration} />
 
       {visibleError && (
         <div className="flex shrink-0 items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -1152,7 +1158,7 @@ export function BrowserPanel({
       )}
 
       <div
-        className={`relative min-h-0 flex-1 ${deviceSettings.open ? "bg-white" : "bg-background"}`}
+        className={`relative min-h-0 flex-1 ${deviceSettings.open ? "bg-background-elevated" : "bg-background"}`}
       >
         {/* Keep the welcome panel mounted so any dialogs launched from it are not
             immediately unmounted by the BrowserView modal-hide guard. */}

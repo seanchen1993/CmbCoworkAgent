@@ -491,11 +491,7 @@ export async function resolveProjectKnowledgeBases(
   const result: Array<{ id: string; name: string; path: string }> = []
   for (const id of new Set(ids.map((id) => id.trim()).filter(Boolean))) {
     const item = state?.knowledgeBases.find((entry) => entry.idKey === id)
-    if (
-      item?.knowledgeType === 0 &&
-      item.workspaces.find((entry) => entry.role === "read")?.status === "success" &&
-      (await isValidKnowledgeDirectory(id, "read"))
-    ) {
+    if (item?.knowledgeType === 0 && (await isValidKnowledgeDirectory(id, "read"))) {
       result.push({ id: item.idKey, name: item.name, path: knowledgeDirectory(id, "read") })
     }
   }
@@ -579,7 +575,8 @@ async function assertSelectableKnowledgeBase(
   if (
     !item ||
     item.visibility !== "visible" ||
-    item.workspaces.find((entry) => entry.role === "read")?.status !== "success" ||
+    (knowledgeType === 1 &&
+      item.workspaces.find((entry) => entry.role === "read")?.status !== "success") ||
     !(await isValidKnowledgeDirectory(item.idKey, "read"))
   ) {
     throw new Error("所选知识库当前不可用，请刷新知识库列表后重试")

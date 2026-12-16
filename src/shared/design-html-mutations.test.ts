@@ -43,6 +43,16 @@ describe("structural design HTML edits", () => {
     expect(decorateDesignNodes(decorated)).toBe(decorated)
     expect(materializeTweaks(decorated)).toBe(decorated)
   })
+
+  it("marks generated IDs only in the preview and preserves source IDs and bindings", () => {
+    const html = '<p>Generated</p><p data-design-node="authored" data-design-bind="heading">Authored</p>'
+    const [generated] = designSourceNodes(html)
+    const preview = decorateDesignNodes(html, { preview: true })
+    expect(preview).toContain(`data-design-node="${generated.id}" data-design-preview-node="${generated.id}"`)
+    expect(preview).toContain('<p data-design-node="authored" data-design-bind="heading">Authored</p>')
+    expect(decorateDesignNodes(preview, { preview: true })).toBe(preview)
+    expect(decorateDesignNodes(html)).not.toContain("data-design-preview-node")
+  })
 })
 
 it("reports malformed source JS instead of presenting it as a repaired import", () => {

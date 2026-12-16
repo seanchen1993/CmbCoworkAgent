@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -464,12 +465,35 @@ function ToolFailure({
   )
 }
 
+const SubmissionContent = memo(function SubmissionContent({ value }: { value: string | ToolCall["args"] }) {
+  const content = typeof value === "string" ? value : JSON.stringify(value, null, 2)
+  let prose = typeof value === "string"
+  if (prose && /^\s*(?:\{|\[)/.test(content)) {
+    try {
+      // Validate once but highlight the source, so long numeric IDs stay exact.
+      JSON.parse(content)
+      prose = false
+    } catch {
+      // Plain text can also start with a bracket.
+    }
+  }
+
+  return prose ? (
+    <p className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-background-elevated px-4 py-3 text-sm leading-5 text-foreground">{content}</p>
+  ) : (
+    <div className="compact-workflow-json overflow-hidden rounded-xl border border-border bg-background-elevated">
+      <CodeViewer filePath="result.json" content={content} hideHeader />
+    </div>
+  )
+})
+
 // Workflow compilation and result submission are standalone rows, including inside an agent transcript.
-export function CompactWorkflowToolRow({ call, result, status, draftContext, expanded, onToggle }: {
+export function CompactWorkflowToolRow({ call, result, status, draftContext, submissionText, expanded, onToggle }: {
   call: ToolCall
   result?: Result
   status: ToolCallStatus
   draftContext?: React.ReactNode
+  submissionText?: string
   expanded: boolean
   onToggle: () => void
 }) {
@@ -492,10 +516,10 @@ export function CompactWorkflowToolRow({ call, result, status, draftContext, exp
 
   const Icon = submission ? ClipboardCheck : Workflow
   const preview = useMemo(() => {
-    if (submission) return compactSubmissionPreview(call.args)
+    if (submission) return submissionText?.trimStart() ?? compactSubmissionPreview(call.args)
     if (draft) return ""
     return typeof call.args.scriptPath === "string" ? call.args.scriptPath : ""
-  }, [submission, draft, call.args])
+  }, [submission, submissionText, draft, call.args])
   const script = typeof call.args.script === "string" ? call.args.script : ""
   const expandable = submission ? !failed && (!pending || Object.keys(call.args).length > 0) : !pending || status === "awaiting_approval"
   const heading = (
@@ -530,7 +554,7 @@ export function CompactWorkflowToolRow({ call, result, status, draftContext, exp
           {submission ? (
             <>
               <div className="text-xs text-muted-foreground">提交内容</div>
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-background-elevated px-3 py-2">{JSON.stringify(call.args, null, 2)}</pre>
+              <SubmissionContent value={submissionText ?? call.args} />
             </>
           ) : (
             <>

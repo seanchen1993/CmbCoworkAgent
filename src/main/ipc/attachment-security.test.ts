@@ -42,6 +42,19 @@ describe("attachment read authorization boundary", () => {
     expect(models).not.toContain('{ kind: "path"')
   })
 
+  it("keeps picker-only Design document parsing outside chat image staging", () => {
+    const handler = models.slice(models.indexOf('ipcMain.handle("file:parseSelectedDocument"'),
+      models.indexOf('"file:parseSelectedImage"'))
+    expect(handler).toContain("assertChatAttachmentWindow")
+    expect(handler).toContain('requiredScopePrefix: "attachment-picker:"')
+    expect(handler).toContain("attachmentExtensions.includes")
+    expect(handler).toContain("readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)")
+    expect(handler).toContain("attachmentParseLatestKey(event.sender.id), false")
+    expect(handler).toContain("delete parsed.documentImages")
+    expect(handler).not.toMatch(/stageOrdinaryDocument|captureOrdinaryImageDraft/)
+    expect(preload).toContain('ipcRenderer.invoke("file:parseSelectedDocument", request)')
+  })
+
   it("uses bounded browser bytes for drops and parses formats only in a node worker", () => {
     const sizeCheck = chat.indexOf("browserFileBudgetError(selected,")
     const browserRead = chat.indexOf("await file.arrayBuffer()")

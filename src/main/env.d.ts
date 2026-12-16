@@ -7,6 +7,7 @@ interface ImportMetaEnv {
   readonly MAIN_VITE_IDLE_MODEL_UAT_API_KEY?: string
   readonly VITE_UNIFIED_IM_GATEWAY_WS_URL?: string
   readonly VITE_API_BASE_URL?: string
+  readonly VITE_QUALITY_CONS_SERVICE_URL?: string
   readonly VITE_ENTERPRISE_PROJECT_QUERY_URL?: string
   readonly VITE_ENTERPRISE_PROJECT_LIST?: string
   readonly VITE_DEPLOY_UNIT_QUERY_URL?: string
@@ -17,6 +18,7 @@ interface ImportMetaEnv {
   readonly VITE_LEANSTAR_PROJECT_REVIEW_URL_TEMPLATE?: string
   readonly VITE_LEANSTAR_PERSONAL_TOKEN_URL?: string
   readonly VITE_ENTERPRISE_PROJECT_QUERY_MOCK?: string
+  readonly VITE_PROJECT_REQUIREMENT_CANDIDATES_MOCK?: string
   readonly VITE_ES_INDEX_SKILL_EVAL?: string
   readonly VITE_ES_INDEX_FEATURE_IMPL?: string
   readonly VITE_ES_INDEX_GITEE_PUSH_INFO?: string

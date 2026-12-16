@@ -1,6 +1,37 @@
-import { FilePlus2, FileText, Send, PanelsTopLeft } from "lucide-react"
-import type { ProductOperationsData } from "../../../../../shared/product-mode-operations"
+import { useEffect, useState } from "react"
+import { Check, Copy, FilePlus2, FileText, Send, PanelsTopLeft } from "lucide-react"
+import type {
+  LocalProductRequirementDetail,
+  ProductRequirementDetail,
+  ProductOperationCounts,
+  ProductOperationsData,
+  ProductRankingMetric
+} from "../../../../../shared/product-mode-operations"
 import { InfoHint } from "./dashboard-shared"
+
+const PAGE_SIZE = 20
+const DETAIL_PAGE_SIZE = 10
+
+const detailMetrics: ReadonlyArray<
+  readonly [key: keyof ProductOperationCounts, label: string, explanation: string]
+> = [
+  ["created", "新建需求", "成功创建的本地需求数，按需求 ID 去重。"],
+  ["prd", "形成 PRD", "首次形成规范 PRD 的需求数，按需求 ID 去重。"],
+  ["prototypes", "绑定原型", "绑定到需求的原型数，按原型 ID 去重。"],
+  ["published", "发布到需求空间 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
+  ["localDesign", "本地进入设计", "从本地需求入口建立设计关联的需求数，按需求 ID 去重。"],
+  [
+    "spaceDesign",
+    "需求空间 3.0 进入设计",
+    "从需求空间 3.0 入口建立设计关联的需求数，按需求 ID 去重。"
+  ],
+  ["localDevelopment", "本地进入开发", "从本地需求入口建立开发关联的需求数，按需求 ID 去重。"],
+  [
+    "spaceDevelopment",
+    "需求空间 3.0 进入开发",
+    "从需求空间 3.0 入口建立开发关联的需求数，按需求 ID 去重。"
+  ]
+]
 
 const count = (value: number): string => value.toLocaleString("zh-CN")
 const percent = (value: number | null): string =>
@@ -63,12 +94,18 @@ function Row({
 export function ProductModeOperationsPanel({
   data,
   loading,
-  error
+  error,
+  onUserClick
 }: {
   data: ProductOperationsData | null
   loading: boolean
   error: string | null
+  onUserClick: (userId: string) => void
 }): React.JSX.Element {
+  const [userMetric, setUserMetric] = useState<ProductRankingMetric>("created")
+  const [orgMetric, setOrgMetric] = useState<ProductRankingMetric>("created")
+  const [userPage, setUserPage] = useState(1)
+  const [orgPage, setOrgPage] = useState(1)
   if (loading) return <div className="p-4 text-sm text-muted-foreground">正在加载产品模式数据…</div>
   if (error)
     return (
@@ -78,8 +115,12 @@ export function ProductModeOperationsPanel({
     )
   if (!data) return <div className="p-4 text-sm text-muted-foreground">暂无产品模式数据</div>
   const t = data.totals
-  const maxUser = Math.max(1, ...data.users.map((item) => item.count))
-  const maxOrg = Math.max(1, ...data.orgs.map((item) => item.count))
+  const users = data.usersByMetric[userMetric]
+  const orgs = data.orgsByMetric[orgMetric]
+  const currentUserPage = Math.min(userPage, Math.max(1, Math.ceil(users.length / PAGE_SIZE)))
+  const currentOrgPage = Math.min(orgPage, Math.max(1, Math.ceil(orgs.length / PAGE_SIZE)))
+  const maxUser = users[0]?.count || 1
+  const maxOrg = orgs[0]?.count || 1
   return (
     <div className="space-y-5">
       <section className="space-y-3">
@@ -168,104 +209,441 @@ export function ProductModeOperationsPanel({
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="flex items-center gap-1 text-xs font-medium">
               用户分析
-              <InfoHint content="按所选日期内新建的本地需求个数排序，按需求 ID 去重，展示前 20 位用户。" />
-              <span className="ml-auto text-[10px] font-normal text-muted-foreground">
-                新建需求 Top 20
-              </span>
+              <InfoHint content="按所选日期内对应事件的需求个数排序，按需求 ID 去重，展示全部用户，每页 20 位。" />
             </div>
+            <MetricTabs
+              value={userMetric}
+              onChange={(metric) => {
+                setUserMetric(metric)
+                setUserPage(1)
+              }}
+            />
             <div className="mt-4 max-h-64 space-y-4 overflow-y-auto pr-2">
-              {data.users.map((user, index) => (
-                <div key={user.id} className="flex items-center gap-2 text-[11px]">
-                  <span className="w-5 text-amber-600">{index + 1}</span>
-                  <span className="w-28 truncate" title={user.name}>
-                    {user.name}
-                  </span>
-                  <div className="h-1 flex-1 rounded bg-muted">
-                    <div
-                      className="h-1 rounded bg-blue-400"
-                      style={{ width: `${(user.count / maxUser) * 100}%` }}
-                    />
-                  </div>
-                  <span className="w-10 text-right font-medium">{count(user.count)}</span>
-                </div>
-              ))}
+              {users
+                .slice((currentUserPage - 1) * PAGE_SIZE, currentUserPage * PAGE_SIZE)
+                .map((user, index) => (
+                  <button
+                    key={user.id}
+                    type="button"
+                    className="flex w-full items-center gap-2 text-left text-[11px] hover:text-primary focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => onUserClick(user.id)}
+                    aria-label={`查看${user.name}（${user.id}）的用户 Trace 分析`}
+                  >
+                    <span className="w-5 text-amber-600">
+                      {(currentUserPage - 1) * PAGE_SIZE + index + 1}
+                    </span>
+                    <span className="max-w-24 shrink-0 truncate" title={user.name}>
+                      {user.name}
+                    </span>
+                    <span
+                      className="max-w-32 shrink-0 truncate text-muted-foreground"
+                      title={user.id}
+                    >
+                      ({user.id})
+                    </span>
+                    <div className="h-1 flex-1 rounded bg-muted">
+                      <div
+                        className="h-1 rounded bg-blue-400"
+                        style={{ width: `${(user.count / maxUser) * 100}%` }}
+                      />
+                    </div>
+                    <span className="w-10 text-right font-medium">{count(user.count)}</span>
+                  </button>
+                ))}
             </div>
+            <Pagination page={currentUserPage} total={users.length} onChange={setUserPage} />
           </div>
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="flex items-center gap-1 text-xs font-medium">
               组织分布
-              <InfoHint content="按创建事件发生时的室归属，统计所选日期内新建的本地需求，按需求 ID 去重。" />
-              <span className="ml-auto text-[10px] font-normal text-muted-foreground">
-                新建需求
-              </span>
+              <InfoHint content="按对应事件发生时的室归属，统计所选日期内的需求，按需求 ID 去重。" />
             </div>
+            <MetricTabs
+              value={orgMetric}
+              onChange={(metric) => {
+                setOrgMetric(metric)
+                setOrgPage(1)
+              }}
+            />
             <div className="mt-4 max-h-64 space-y-4 overflow-y-auto pr-2">
-              {data.orgs.map((org) => (
-                <div key={org.name} className="flex items-center gap-2 text-[11px]">
-                  <span className="w-40 shrink-0 truncate" title={org.name}>
-                    {org.name}
-                  </span>
-                  <div className="h-1 flex-1 rounded bg-muted">
-                    <div
-                      className="h-1 rounded bg-blue-400"
-                      style={{ width: `${(org.count / maxOrg) * 100}%` }}
-                    />
+              {orgs
+                .slice((currentOrgPage - 1) * PAGE_SIZE, currentOrgPage * PAGE_SIZE)
+                .map((org) => (
+                  <div key={org.name} className="flex items-center gap-2 text-[11px]">
+                    <span className="w-40 shrink-0 truncate" title={org.name}>
+                      {org.name}
+                    </span>
+                    <div className="h-1 flex-1 rounded bg-muted">
+                      <div
+                        className="h-1 rounded bg-blue-400"
+                        style={{ width: `${(org.count / maxOrg) * 100}%` }}
+                      />
+                    </div>
+                    <span className="w-10 text-right font-medium">{count(org.count)}</span>
                   </div>
-                  <span className="w-10 text-right font-medium">{count(org.count)}</span>
-                </div>
-              ))}
+                ))}
             </div>
+            <Pagination page={currentOrgPage} total={orgs.length} onChange={setOrgPage} />
           </div>
         </div>
-        <div className="overflow-x-auto rounded-xl border border-border bg-card">
-          <div className="p-4 text-xs font-medium">组织明细</div>
-          <table className="w-full text-xs">
-            <thead className="bg-muted/40 text-muted-foreground">
-              <tr>
-                {[
-                  ["组织", "按事件发生时的室归属分组。"],
-                  ["新建需求", "成功创建的本地需求数，按需求 ID 去重。"],
-                  ["形成 PRD", "首次形成规范 PRD 的需求数，按需求 ID 去重。"],
-                  ["绑定原型", "绑定到需求的原型数，按原型 ID 去重。"],
-                  ["发布到需求空间 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
-                  ["本地进入设计", "从本地需求入口建立设计关联的需求数，按需求 ID 去重。"],
-                  ["需求空间 3.0 进入设计", "从需求空间 3.0 入口建立设计关联的需求数，按需求 ID 去重。"],
-                  ["本地进入开发", "从本地需求入口建立开发关联的需求数，按需求 ID 去重。"],
-                  ["需求空间 3.0 进入开发", "从需求空间 3.0 入口建立开发关联的需求数，按需求 ID 去重。"]
-                ].map(([label, explanation]) => (
-                  <th key={label} className="px-3 py-2 text-left font-medium whitespace-nowrap">
-                    {label}
-                    <InfoHint content={explanation} />
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {data.orgDetails.map((org) => (
-                <tr key={org.name} className="border-t border-border/60">
-                  <td className="px-3 py-2">{org.name}</td>
-                  {(
-                    [
-                      "created",
-                      "prd",
-                      "prototypes",
-                      "published",
-                      "localDesign",
-                      "spaceDesign",
-                      "localDevelopment",
-                      "spaceDevelopment"
-                    ] as const
-                  ).map((key) => (
-                    <td key={key} className="px-3 py-2 tabular-nums">
-                      {count(org[key])}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <OperationsDetailTable
+          title="组织明细"
+          groupLabel="组织"
+          groupHint="按事件发生时的室归属分组。"
+          rows={data.orgDetails}
+          sortTieBreak="数量相同则按组织首次出现的顺序。"
+        />
+        <OperationsDetailTable
+          title="用户明细"
+          groupLabel="用户"
+          groupHint="按事件操作人的 SAP ID 分组，不含缺少 SAP ID 的事件。"
+          rows={data.userDetails}
+          sortTieBreak="数量相同则按 SAP ID 升序。"
+          onRowClick={onUserClick}
+        />
+        {data.localRequirementDetails && data.spaceRequirementDetails ? (
+          <>
+            <RequirementDetailsTable kind="local" rows={data.localRequirementDetails} />
+            <RequirementDetailsTable kind="space" rows={data.spaceRequirementDetails} />
+          </>
+        ) : (
+          <p className="rounded-xl border border-border bg-card p-4 text-xs text-muted-foreground">
+            当前应用未加载需求明细数据，请重启应用。
+          </p>
+        )}
       </section>
+    </div>
+  )
+}
+
+const requirementTime = new Intl.DateTimeFormat("zh-CN", {
+  dateStyle: "short",
+  timeStyle: "medium",
+  hour12: false
+})
+
+const operationRecorded = (value: boolean): React.JSX.Element => (
+  <span role="img" aria-label={value ? "有记录" : "无记录"} className="inline-flex items-center">
+    {value ? (
+      <Check aria-hidden="true" className="size-4 text-emerald-600 dark:text-emerald-400" />
+    ) : (
+      <span aria-hidden="true" className="text-muted-foreground">
+        -
+      </span>
+    )}
+  </span>
+)
+
+const isLocalRequirement = (row: ProductRequirementDetail): row is LocalProductRequirementDetail =>
+  "prd" in row
+
+function CopyRequirementName({ name }: { name: string }): React.JSX.Element {
+  const [feedback, setFeedback] = useState<{ success: boolean } | null>(null)
+  useEffect(() => {
+    if (!feedback) return
+    const timer = window.setTimeout(() => setFeedback(null), 1500)
+    return () => window.clearTimeout(timer)
+  }, [feedback])
+
+  const copyName = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(name)
+      setFeedback({ success: true })
+    } catch {
+      setFeedback({ success: false })
+    }
+  }
+  const label = feedback?.success
+    ? "已复制需求名称"
+    : feedback
+      ? "复制失败，点击重试"
+      : "复制需求名称"
+
+  return (
+    <>
+      <button
+        type="button"
+        className="rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        aria-label={label}
+        title={label}
+        onClick={() => void copyName()}
+      >
+        {feedback?.success ? (
+          <Check aria-hidden="true" className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+        ) : (
+          <Copy aria-hidden="true" className="size-3.5" />
+        )}
+      </button>
+      <span role="status" className="sr-only">
+        {feedback ? label : ""}
+      </span>
+    </>
+  )
+}
+
+function RequirementDetailsTable(
+  props:
+    | { kind: "local"; rows: LocalProductRequirementDetail[] }
+    | { kind: "space"; rows: ProductRequirementDetail[] }
+): React.JSX.Element {
+  const local = props.kind === "local"
+  const timeLabel = local ? "创建时间" : "最近操作时间"
+  const labels = [
+    local ? "创建时需求名称" : "需求名称",
+    ...(local
+      ? ["形成 PRD", "发布至 3.0", "从本地进入设计", "从本地进入开发"]
+      : ["从 3.0 进入设计", "从 3.0 进入开发"]),
+    "绑定原型数",
+    timeLabel,
+    local ? "创建人" : "最近操作人",
+    local ? "创建时所属组织" : "最近操作时所属组织"
+  ]
+  return (
+    <PaginatedDetailTable<ProductRequirementDetail>
+      title={local ? "本地需求明细" : "需求空间 3.0 明细"}
+      description={`按${timeLabel}从新到旧排序。动作和原型数仅统计所选期间的记录。${
+        local ? "未记录创建时间的需求排在末尾。" : "仅显示在应用内有操作记录的需求。"
+      }`}
+      columns={labels.map((label) => ({ label }))}
+      sortedBy={timeLabel}
+      rows={props.rows}
+      rowKey={(row) => row.id}
+      renderCells={(row) => (
+        <>
+          <td className="px-3 py-2">
+            <div className="flex min-w-40 items-center gap-1">
+              <span
+                className="max-w-64 truncate"
+                title={row.name ?? (local ? "未记录创建时名称" : "未记录名称")}
+              >
+                {row.name ?? row.id}
+              </span>
+              {row.name && <CopyRequirementName name={row.name} />}
+            </div>
+          </td>
+          {isLocalRequirement(row) && (
+            <>
+              <td className="px-3 py-2 whitespace-nowrap">{operationRecorded(row.prd)}</td>
+              <td className="px-3 py-2 whitespace-nowrap">{operationRecorded(row.published)}</td>
+            </>
+          )}
+          <td className="px-3 py-2 whitespace-nowrap">{operationRecorded(row.designed)}</td>
+          <td className="px-3 py-2 whitespace-nowrap">{operationRecorded(row.developed)}</td>
+          <td className="px-3 py-2 tabular-nums">{count(row.prototypes)}</td>
+          <td className="px-3 py-2 whitespace-nowrap">
+            {row.time ? requirementTime.format(new Date(row.time)) : "未记录"}
+          </td>
+          <td className="px-3 py-2 whitespace-nowrap">{row.user ?? "未记录"}</td>
+          <td className="px-3 py-2 whitespace-nowrap">{row.org ?? "未记录"}</td>
+        </>
+      )}
+    />
+  )
+}
+
+function OperationsDetailTable({
+  title,
+  groupLabel,
+  groupHint,
+  rows,
+  sortTieBreak,
+  onRowClick
+}: {
+  title: string
+  groupLabel: string
+  groupHint: string
+  rows: ReadonlyArray<ProductOperationCounts & { name: string; id?: string }>
+  sortTieBreak: string
+  onRowClick?: (id: string) => void
+}): React.JSX.Element {
+  return (
+    <PaginatedDetailTable
+      title={title}
+      description={"按新建需求数从高到低排序。" + sortTieBreak}
+      columns={[
+        { label: groupLabel, hint: groupHint },
+        ...detailMetrics.map(([, label, hint]) => ({ label, hint }))
+      ]}
+      sortedBy={detailMetrics[0][1]}
+      rows={rows}
+      rowKey={({ id, name }) => id ?? name}
+      renderCells={(row) => {
+        const { id, name } = row
+        const label = id && id !== name ? name + "（" + id + "）" : name
+        return (
+          <>
+            <td className="px-3 py-2 whitespace-nowrap">
+              {id && onRowClick ? (
+                <button
+                  type="button"
+                  className="text-left text-primary hover:underline focus-visible:underline"
+                  onClick={() => onRowClick(id)}
+                >
+                  {label}
+                </button>
+              ) : (
+                label
+              )}
+            </td>
+            {detailMetrics.map(([metric]) => (
+              <td key={metric} className="px-3 py-2 tabular-nums">
+                {count(row[metric])}
+              </td>
+            ))}
+          </>
+        )
+      }}
+    />
+  )
+}
+
+function PaginatedDetailTable<Row>({
+  title,
+  description,
+  columns,
+  sortedBy,
+  rows,
+  rowKey,
+  renderCells
+}: {
+  title: string
+  description: string
+  columns: ReadonlyArray<{ label: string; hint?: string }>
+  sortedBy: string
+  rows: readonly Row[]
+  rowKey: (row: Row) => string
+  renderCells: (row: Row) => React.ReactNode
+}): React.JSX.Element {
+  const [page, setPage] = useState(1)
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(rows.length / DETAIL_PAGE_SIZE)))
+  const visibleRows = rows.slice(
+    (currentPage - 1) * DETAIL_PAGE_SIZE,
+    currentPage * DETAIL_PAGE_SIZE
+  )
+  return (
+    <section aria-label={title} className="rounded-xl border border-border bg-card">
+      <div className="space-y-1 p-4">
+        <h3 className="text-xs font-medium">{title}</h3>
+        <p className="text-[11px] text-muted-foreground">{description}</p>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-muted/40 text-muted-foreground">
+            <tr>
+              {columns.map(({ label, hint }) => (
+                <th
+                  key={label}
+                  scope="col"
+                  aria-sort={label === sortedBy ? "descending" : undefined}
+                  className="px-3 py-2 text-left font-medium whitespace-nowrap"
+                >
+                  {label}
+                  {hint && <InfoHint content={hint} />}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {visibleRows.map((row) => (
+              <tr key={rowKey(row)} className="border-t border-border/60">
+                {renderCells(row)}
+              </tr>
+            ))}
+            {rows.length === 0 && (
+              <tr className="border-t border-border/60">
+                <td
+                  colSpan={columns.length}
+                  className="px-3 py-6 text-center text-muted-foreground"
+                >
+                  暂无{title}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      {rows.length > 0 && (
+        <div className="px-3 pb-3">
+          <Pagination
+            page={currentPage}
+            total={rows.length}
+            pageSize={DETAIL_PAGE_SIZE}
+            onChange={setPage}
+          />
+        </div>
+      )}
+    </section>
+  )
+}
+
+function MetricTabs({
+  value,
+  onChange
+}: {
+  value: ProductRankingMetric
+  onChange: (value: ProductRankingMetric) => void
+}): React.JSX.Element {
+  const tabs: Array<[ProductRankingMetric, string]> = [
+    ["created", "新建需求"],
+    ["prd", "生成规范PRD"],
+    ["published", "发布需求空间3.0"]
+  ]
+  return (
+    <div role="tablist" className="mt-3 flex flex-wrap gap-1 border-b border-border">
+      {tabs.map(([metric, label]) => (
+        <button
+          key={metric}
+          type="button"
+          role="tab"
+          aria-selected={value === metric}
+          onClick={() => onChange(metric)}
+          className={`px-2 py-1.5 text-[11px] ${value === metric ? "border-b-2 border-primary font-medium text-primary" : "text-muted-foreground hover:text-foreground"}`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function Pagination({
+  page,
+  total,
+  pageSize = PAGE_SIZE,
+  onChange
+}: {
+  page: number
+  total: number
+  pageSize?: number
+  onChange: (page: number) => void
+}): React.JSX.Element {
+  const pages = Math.max(1, Math.ceil(total / pageSize))
+  return (
+    <div className="mt-3 flex items-center justify-between border-t border-border pt-3 text-[11px] text-muted-foreground">
+      <span>
+        共 {count(total)} 条 · 每页 {pageSize} 条
+      </span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onChange(page - 1)}
+          className="rounded border border-border px-2 py-1 enabled:hover:text-foreground disabled:opacity-40"
+        >
+          上一页
+        </button>
+        <span>
+          {page} / {pages}
+        </span>
+        <button
+          type="button"
+          disabled={page >= pages}
+          onClick={() => onChange(page + 1)}
+          className="rounded border border-border px-2 py-1 enabled:hover:text-foreground disabled:opacity-40"
+        >
+          下一页
+        </button>
+      </div>
     </div>
   )
 }

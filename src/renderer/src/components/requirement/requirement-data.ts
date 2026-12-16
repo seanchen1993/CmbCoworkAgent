@@ -34,6 +34,7 @@ export type RequirementPrdManifest = {
 
 export type RequirementRecord = {
   id: string
+  allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
   systemId: string
@@ -51,6 +52,7 @@ export type RequirementRecord = {
   sourceType: "file" | "text" | "link"
   sourceName: string
   initialDescription: string
+  skillInstructions?: string
   backgroundUrls?: string[]
   needDesign: NeedDesignChoice
   prdManifest: RequirementPrdManifest
@@ -72,6 +74,10 @@ export function normalizeRequirementHtmlFilePath(filePath: string): string {
   const absolutePath =
     /^[a-zA-Z]:\//.test(normalized) || normalized.startsWith("//") || normalized.startsWith("/")
   return absolutePath ? normalized : ""
+}
+
+export function isCanvasPrototypeFile(filePath?: string | null): boolean {
+  return /(?:^|[\\/])canvas\.json$/i.test(filePath?.trim() ?? "")
 }
 
 export function getRequirementThreadIds(
@@ -109,6 +115,7 @@ export function fromPersistedRequirement(
   const abnormal = item.coreFilesMissing || item.workspaceMissing
   return {
     id: item.reqId,
+    allowedSkillNames: item.allowedSkillNames,
     threadIds: getRequirementThreadIds(item),
     developmentThreadIds: [...new Set(item.developmentThreadIds ?? [])],
     systemId: item.systemId,
@@ -132,6 +139,7 @@ export function fromPersistedRequirement(
     sourceType: item.source.type,
     sourceName: item.source.fileName,
     initialDescription: item.source.initialDescription ?? "",
+    skillInstructions: item.source.skillInstructions ?? "",
     backgroundUrls: item.source.backgroundUrls ?? [],
     needDesign: item.needDesign === "1" || item.needDesign === "0" ? item.needDesign : "",
     prdManifest: item.prdManifest,

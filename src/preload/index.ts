@@ -1,4 +1,10 @@
 import { createFileJobsBridge } from "./file-jobs"
+import type { CommitPushTarget } from "../shared/dashboard-commit-push"
+import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
+import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
+import { CANVAS_API } from "../shared/design-canvas-app-ipc"
+import type { DesignCanvasApi } from "../shared/design-canvas"
+import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
@@ -21,7 +27,9 @@ import type { DesignSessionApi, DesignSessionChange, DesignSessionSnapshot } fro
 import type {
   DesignArtifactPackageRef,
   DesignAssetPreviewTicket,
+  DesignPreviewVariationId,
   DesignPackageCommitParams,
+  DesignPackageStageRequest,
   DesignPackageStageResult
 } from "../shared/design-package"
 import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
@@ -92,7 +100,6 @@ import type {
 import type { SubagentExportTarget } from "../shared/subagent-session-export"
 import type { UiGuideConfig, UiGuideState } from "../shared/ui-guides"
 import { contextBridge, ipcRenderer, shell } from "electron"
-import { randomUUID } from "node:crypto"
 import type { UpdateSourceInfo } from "../main/updater/channel-config"
 import { requirementsApi } from "./requirements-api"
 import {
@@ -201,6 +208,8 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
+  AttachmentPickerKind,
+  SelectedDocumentGrantParseRequest,
   AttachmentGrantParseRequest,
   ParsedInlineImage,
   SelectedImageGrantParseRequest,
@@ -240,6 +249,8 @@ import type {
   HarnessKnowledgePreviewResult,
   HarnessProjectReviewInput,
   HarnessProjectReviewResult,
+  HarnessProjectRequirementCandidatesInput,
+  HarnessProjectRequirementCandidatesResult,
   HarnessFeatureCreateInput,
   HarnessFeatureCreateResult,
   HarnessFeatureDeployUnitBinding,
@@ -632,7 +643,7 @@ async function invokeProjectAgent<T>(
   onEvent?: ProjectAgentRunListener
 ): Promise<T> {
   if (!onEvent) return ipcRenderer.invoke(channel, input)
-  const runId = randomUUID()
+  const runId = globalThis.crypto.randomUUID()
   const eventChannel = `${PROJECT_AGENT_RUN_CHANNEL}${runId}`
   const handler = (_event: unknown, payload: ProjectAgentRunEvent) => onEvent(payload)
   ipcRenderer.on(eventChannel, handler)
@@ -668,7 +679,7 @@ const api = {
       const ambientChannel = coordinatorInternalNotification
         ? `agent:stream:${threadId}:coordinator-internal`
         : `agent:stream:${threadId}`
-      const streamRequestId = randomUUID()
+      const streamRequestId = globalThis.crypto.randomUUID()
       const requestChannel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       const cleanup = listenForAgentStreamRequest(
         ambientChannel,
@@ -701,14 +712,15 @@ const api = {
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
       attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
       attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
-      legacyFrozenImageReplay?: true
+      legacyFrozenImageReplay?: true,
+      referencedDesignSnapshotIds?: string[]
     ): (() => void) => {
       const ambientChannel = command
         ? `agent:stream:${threadId}`
         : coordinatorInternalNotification
           ? `agent:stream:${threadId}:coordinator-internal`
           : `agent:stream:${threadId}`
-      const streamRequestId = randomUUID()
+      const streamRequestId = globalThis.crypto.randomUUID()
       const requestChannel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       const cleanup = listenForAgentStreamRequest(
         ambientChannel,
@@ -738,7 +750,8 @@ const api = {
           chatImages,
           ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : attachmentInputs?.partsV2
             ? { attachmentPresentationV2: attachmentInputs } : {}),
-          ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {})
+          ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {}),
+          ...(referencedDesignSnapshotIds?.length ? { referencedDesignSnapshotIds } : {})
         })
       }
 
@@ -750,7 +763,7 @@ const api = {
       onEvent?: (event: StreamEvent) => void
     ): (() => void) => {
       const ambientChannel = `agent:stream:${threadId}`
-      const streamRequestId = randomUUID()
+      const streamRequestId = globalThis.crypto.randomUUID()
       const requestChannel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       const cleanup = listenForAgentStreamRequest(
         ambientChannel,
@@ -1120,6 +1133,20 @@ const api = {
     }
   },
   threads: {
+    ...({
+      inspectDesignAttachments: (threadId, snapshotIds) =>
+        ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.inspect, { threadId, snapshotIds }),
+      renewDesignAttachment: (threadId, snapshotId) =>
+        ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.renew, { threadId, snapshotId }),
+      listDesignAttachments: threadId => ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.list, threadId),
+      revokeDesignAttachment: (threadId, snapshotId) =>
+        ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.revoke, { threadId, snapshotId }),
+      onDesignAttachmentsChanged: callback => {
+        const receive = (_event: Electron.IpcRendererEvent, threadId: string) => callback(threadId)
+        ipcRenderer.on(DESIGN_ATTACHMENT_IPC.changed, receive)
+        return () => ipcRenderer.removeListener(DESIGN_ATTACHMENT_IPC.changed, receive)
+      }
+    } satisfies DesignAttachmentThreadApi),
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void): (() => void) => {
       const listener = (_: Electron.IpcRendererEvent, change: ChatProjectChange) => callback(change)
       ipcRenderer.on("threads:chatProjectChanged", listener)
@@ -1744,8 +1771,8 @@ const api = {
     get: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:get", threadId)
     },
-    set: (threadId: string | undefined, path: string | null): Promise<string | null> => {
-      return ipcRenderer.invoke("workspace:set", { threadId, path })
+    set: (threadId: string | undefined, path: string | null, designAttachmentPolicy?: "revoke"): Promise<string | null> => {
+      return ipcRenderer.invoke("workspace:set", { threadId, path, designAttachmentPolicy })
     },
     select: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:select", threadId)
@@ -2183,6 +2210,7 @@ const api = {
       branch: string
     ): Promise<{
       success: boolean
+      canceled?: true
       path?: string
       branch?: string
       baseBranch?: string
@@ -2195,6 +2223,7 @@ const api = {
         branch
       }) as Promise<{
         success: boolean
+      canceled?: true
         path?: string
         branch?: string
         baseBranch?: string
@@ -2367,6 +2396,11 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseSelected", request)
     },
+    parseSelectedDocument: (request: SelectedDocumentGrantParseRequest): Promise<{
+      success: boolean
+      attachment?: ParsedAttachment
+      error?: string
+    }> => ipcRenderer.invoke("file:parseSelectedDocument", request),
     parseSelectedImage: (
       request: SelectedImageGrantParseRequest
     ): Promise<{
@@ -2385,8 +2419,8 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseBytes", request)
     },
-    select: (scope?: import("../shared/file-jobs").FileJobScope): Promise<AttachmentFileSelectionResult> => {
-      return scope ? ipcRenderer.invoke("file-jobs:select", scope) : ipcRenderer.invoke("file:select")
+    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope): Promise<AttachmentFileSelectionResult> => {
+      return scope && typeof scope === "object" ? ipcRenderer.invoke("file-jobs:select", scope) : ipcRenderer.invoke("file:select", scope)
     },
     selectDirectory: (options?: {
       title?: string
@@ -2398,8 +2432,6 @@ const api = {
     },
     selectCode: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
       ipcRenderer.invoke("file:select-code"),
-    selectPrototypeZip: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
-      ipcRenderer.invoke("file:select-prototype-zip"),
     reauthorizePath: (payload: {
       targetPath: string
       kind: "file" | "directory"
@@ -4069,6 +4101,11 @@ const api = {
       ipcRenderer.invoke("dashboard:isTraceEvolverReviewAdmin"),
     isUncommittedAnalysisAllowed: (): Promise<boolean> =>
       ipcRenderer.invoke("dashboard:isUncommittedAnalysisAllowed"),
+    isCommitPushAdmin: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isCommitPushAdmin"),
+    previewCommitPush: (target: CommitPushTarget) =>
+      ipcRenderer.invoke("dashboard:previewCommitPush", target),
+    markCommitPushed: (ticket: string, pushedAt?: string) =>
+      ipcRenderer.invoke("dashboard:markCommitPushed", ticket, pushedAt),
     isAwardsAdmin: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isAwardsAdmin"),
     isSkillEvalAllowed: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isSkillEvalAllowed"),
     awardsSkillContributions: (
@@ -4814,6 +4851,13 @@ const api = {
         "harnessBoard:getProjectReviews",
         input
       ) as Promise<HarnessProjectReviewResult>,
+    getProjectRequirementCandidates: (
+      input: HarnessProjectRequirementCandidatesInput
+    ): Promise<HarnessProjectRequirementCandidatesResult> =>
+      ipcRenderer.invoke(
+        "harnessBoard:getProjectRequirementCandidates",
+        input
+      ) as Promise<HarnessProjectRequirementCandidatesResult>,
     cancelEnterpriseRequests: (
       requestScope: "board-batch" | "selected-project" | "reviews"
     ): Promise<void> =>
@@ -4986,6 +5030,47 @@ const api = {
     }
   },
   design: {
+    describeScope: ((attachment) =>
+      ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.scope, attachment)) satisfies DesignAttachmentApi["describeScope"],
+    attachToThread: ((request) =>
+      ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.attach, request)) satisfies DesignAttachmentApi["attachToThread"],
+    canvas: {
+      pickImageAssets: (request) => ipcRenderer.invoke(CANVAS_API.pickImageAssets, request),
+      placeImage: (request) => ipcRenderer.invoke(CANVAS_API.placeImage, request),
+      create: (request) => ipcRenderer.invoke(CANVAS_API.create, request),
+      attach: (request) => ipcRenderer.invoke(CANVAS_API.attach, request),
+      setViewport: (request) => ipcRenderer.invoke(CANVAS_API.setViewport, request),
+      setTheme: (request) => ipcRenderer.invoke(CANVAS_API.setTheme, request),
+      refresh: (request) => ipcRenderer.invoke(CANVAS_API.refresh, request),
+      flush: (request) => ipcRenderer.invoke(CANVAS_API.flush, request),
+      detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),
+      getPreview: (request) => ipcRenderer.invoke(CANVAS_API.preview, request),
+      history: (request) => ipcRenderer.invoke(CANVAS_API.history, request),
+      stageImport: (request) => ipcRenderer.invoke(CANVAS_API.stageImport, request),
+      commitImport: (request) => ipcRenderer.invoke(CANVAS_API.commitImport, request),
+      stagePixsoImport: (request) => ipcRenderer.invoke(CANVAS_API.stagePixsoImport, request),
+      commitPixsoImport: (request) => ipcRenderer.invoke(CANVAS_API.commitPixsoImport, request),
+      cancelJob: (request) => ipcRenderer.invoke(CANVAS_API.cancelJob, request),
+      stageDomImport: (request) => ipcRenderer.invoke(CANVAS_API.stageDomImport, request),
+      renderDomImport: (request) => ipcRenderer.invoke(CANVAS_API.renderDomImport, request),
+      commitDomImport: (request) => ipcRenderer.invoke(CANVAS_API.commitDomImport, request),
+      cancelDomImport: (request) => ipcRenderer.invoke(CANVAS_API.cancelDomImport, request),
+      onDomImportProgress: (listener) => {
+        const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress)
+        ipcRenderer.on(CANVAS_API.domImportProgress, receive)
+        return () => ipcRenderer.removeListener(CANVAS_API.domImportProgress, receive)
+      },
+      onStatus: (listener) => {
+        const receive = (_event: Electron.IpcRendererEvent, status: Parameters<typeof listener>[0]) => listener(status)
+        ipcRenderer.on(CANVAS_API.status, receive)
+        return () => ipcRenderer.removeListener(CANVAS_API.status, receive)
+      },
+      onJobProgress: (listener) => {
+        const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress)
+        ipcRenderer.on(CANVAS_API.jobProgress, receive)
+        return () => ipcRenderer.removeListener(CANVAS_API.jobProgress, receive)
+      }
+    } satisfies DesignCanvasApi<DesignSessionSnapshot>,
     importTemplate: ((source, designSystemKey) =>
       ipcRenderer.invoke(
         "design:import-template",
@@ -5052,8 +5137,12 @@ const api = {
       open: (id) => ipcRenderer.invoke("design:session-open", id),
       close: (id) => ipcRenderer.invoke("design:session-close", id),
       patch: (id, patch, meta) => ipcRenderer.invoke("design:session-patch", { id, patch, meta }),
+      rename: (request) => ipcRenderer.invoke("design:session-rename", request),
       patchUi: (id, patch) => ipcRenderer.invoke("design:session-ui-patch", { id, patch }),
       start: (request) => ipcRenderer.invoke("design:session-start", request),
+      setOutputMode: (id, mode) => ipcRenderer.invoke("design:session-output-mode", { id, mode }),
+      saveBriefAnswer: (answer) => ipcRenderer.invoke("design:session-brief-answer", answer),
+      confirmBrief: (command) => ipcRenderer.invoke("design:session-confirm-brief", command),
       stop: (id) => ipcRenderer.invoke("design:session-stop", id),
       setWorkspace: (id, path) => ipcRenderer.invoke("design:session-workspace", { id, path }),
       retry: (id, requestId) => ipcRenderer.invoke("design:session-retry", { id, requestId }),
@@ -5108,6 +5197,8 @@ const api = {
     },
     storeHtml: (tabId: string, html: string): Promise<{ ok: boolean }> =>
       ipcRenderer.invoke("design:store-html", tabId, html),
+    projectedCanvasFile: (sessionId: string): Promise<string> =>
+      ipcRenderer.invoke("design:canvas-projected-file", sessionId),
     saveArtifact: (
       tabId: string,
       html: string,
@@ -5156,6 +5247,8 @@ const api = {
         requestId,
         keep
       )) satisfies DesignUrlImportApi["finishUrlImport"],
+    commitUrlImport: ((requestId, commit) =>
+      ipcRenderer.invoke("design:commit-url-import", requestId, commit)) satisfies DesignUrlImportApi["commitUrlImport"],
     prepareUrlImportForEditing: ((requestId, sessionId) =>
       ipcRenderer.invoke(
         "design:prepare-url-import-for-editing",
@@ -5176,16 +5269,8 @@ const api = {
       ipcRenderer.on("design:import-url-progress", listener)
       return () => ipcRenderer.removeListener("design:import-url-progress", listener)
     }) satisfies DesignUrlImportApi["onUrlImportProgress"],
-    pickImportHtmlOrZip: (): Promise<{
-      canceled: boolean
-      filePath?: string
-      error?: string
-    }> => ipcRenderer.invoke("design:pick-import-html-or-zip"),
-    stageImportPackage: (
-      filePath: string,
-      workspacePath?: string
-    ): Promise<DesignPackageStageResult> =>
-      ipcRenderer.invoke("design:stage-import-package", { filePath, workspacePath }),
+    stageImportPackage: (request: DesignPackageStageRequest): Promise<DesignPackageStageResult> =>
+      ipcRenderer.invoke("design:stage-import-package", request),
     cancelImportPackage: (stageId: string): Promise<{ canceled: boolean }> =>
       ipcRenderer.invoke("design:cancel-import-package", { stageId }),
     commitImportPackage: (
@@ -5199,45 +5284,20 @@ const api = {
       warnings?: string[]
       error?: string
     }> => ipcRenderer.invoke("design:commit-import-package", params),
+    importPageAssets: (request: DesignImportPageAssetsRequest) =>
+      ipcRenderer.invoke("design:import-page-assets", request) as Promise<DesignImportPageAssetsResult>,
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",
-      runId?: string
+      runId?: string,
+      variationId?: DesignPreviewVariationId
     ): Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket
       error?: string
-    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId }),
+    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId }),
     releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
       ipcRenderer.invoke("design:release-preview-url", { token }),
-    importPrototypeZip: (
-      filePath: string,
-      options?: {
-        workspacePath?: string
-        sessionId?: string | null
-        createNew?: boolean
-        designSystemId?: string | null
-      }
-    ): Promise<{
-      success: boolean
-      html?: string
-      title?: string
-      imageCount?: number
-      metadataCount?: number
-      snapshot?: DesignSessionSnapshot
-      artifactPackage?: DesignArtifactPackageRef | null
-      error?: string
-    }> =>
-      ipcRenderer.invoke("design:import-prototype-zip", { filePath, ...options }) as Promise<{
-        success: boolean
-        html?: string
-        title?: string
-        imageCount?: number
-        metadataCount?: number
-        snapshot?: DesignSessionSnapshot
-        artifactPackage?: DesignArtifactPackageRef | null
-        error?: string
-      }>,
     syncContextFiles: (params: {
       workspacePath?: string
       designSessionId?: string

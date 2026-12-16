@@ -1,6 +1,7 @@
 import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronRight, Info, Loader2 } from "lucide-react"
+import { CopyIdButton } from "./CopyIdButton"
 import { DrilldownArrow } from "./DrilldownArrow"
 import {
   Dialog,
@@ -234,7 +235,16 @@ function CodeTraceRow({
             </div>
             <div className="flex flex-wrap gap-x-6 gap-y-2 break-all text-[11px] text-muted-foreground">
               <span>
-                提交：{item.commitSha ?? "未记录"} · {item.pushed ? "已 Push" : "未确认 Push"}
+                提交：{item.commitSha ?? "未记录"}
+                {item.commitSha ? (
+                  <CopyIdButton
+                    value={item.commitSha}
+                    label="Commit SHA"
+                    className="ml-1 align-middle"
+                  />
+                ) : null}
+                {" · "}
+                {item.pushed ? "已 Push" : "未确认 Push"}
               </span>
               <span>
                 仓库 / 分支：

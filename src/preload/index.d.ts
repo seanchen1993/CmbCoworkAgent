@@ -1,4 +1,7 @@
 import type { ImageInputLimits } from "../shared/chat-image-budget"
+import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
+import type { DesignCanvasApi } from "../shared/design-canvas"
+import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
@@ -21,7 +24,9 @@ import type { DesignSessionApi, DesignSessionSnapshot } from "../shared/managed-
 import type {
   DesignArtifactPackageRef,
   DesignAssetPreviewTicket,
+  DesignPreviewVariationId,
   DesignPackageCommitParams,
+  DesignPackageStageRequest,
   DesignPackageStageResult
 } from "../shared/design-package"
 import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
@@ -194,6 +199,8 @@ import type {
   HarnessKnowledgePreviewResult,
   HarnessProjectReviewInput,
   HarnessProjectReviewResult,
+  HarnessProjectRequirementCandidatesInput,
+  HarnessProjectRequirementCandidatesResult,
   HarnessFeatureCreateInput,
   HarnessFeatureCreateResult,
   HarnessFeatureDeployUnitBinding,
@@ -288,6 +295,8 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
+  AttachmentPickerKind,
+  SelectedDocumentGrantParseRequest,
   AttachmentGrantParseRequest,
   ParsedInlineImage,
   SelectedImageGrantParseRequest,
@@ -1152,7 +1161,8 @@ interface CustomAPI {
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
       attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
       attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
-      legacyFrozenImageReplay?: true
+      legacyFrozenImageReplay?: true,
+      referencedDesignSnapshotIds?: string[]
     ) => () => void
     interrupt: (
       threadId: string,
@@ -1271,7 +1281,7 @@ interface CustomAPI {
      * runId+agentIndex). Best-effort, not persisted. Returns unsubscribe. */
     onWorkflowAgentStream: (threadId: string, callback: (payload: unknown) => void) => () => void
   }
-  threads: {
+  threads: import("../shared/design-capability").DesignAttachmentThreadApi & {
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void) => () => void
     workspaceProjects: () => Promise<Record<string, ChatProject>>
     setWorkspaceProject: (path: string, project: ChatProject | null) => Promise<void>
@@ -1607,7 +1617,7 @@ interface CustomAPI {
   turnFiles: import("../shared/turn-file-changes").TurnFilesApi
   workspace: {
     get: (threadId?: string) => Promise<string | null>
-    set: (threadId: string | undefined, path: string | null) => Promise<string | null>
+    set: (threadId: string | undefined, path: string | null, designAttachmentPolicy?: "revoke") => Promise<string | null>
     select: (threadId?: string) => Promise<string | null>
     loadFromDisk: (
       threadId: string,
@@ -1818,6 +1828,7 @@ interface CustomAPI {
       branch: string
     ) => Promise<{
       success: boolean
+      canceled?: true
       path?: string
       branch?: string
       baseBranch?: string
@@ -1901,6 +1912,11 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
+    parseSelectedDocument: (request: SelectedDocumentGrantParseRequest) => Promise<{
+      success: boolean
+      attachment?: ParsedAttachment
+      error?: string
+    }>
     parseSelectedImage: (request: SelectedImageGrantParseRequest) => Promise<{
       success: boolean
       image?: ParsedInlineImage
@@ -1911,13 +1927,12 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
-    select: (scope?: import("../shared/file-jobs").FileJobScope) => Promise<AttachmentFileSelectionResult>
+    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope) => Promise<AttachmentFileSelectionResult>
     selectDirectory: (options?: {
       title?: string
     }) => Promise<{ canceled: boolean; filePaths: string[] }>
     supportedExtensions: () => Promise<string[]>
     selectCode: () => Promise<{ canceled: boolean; filePaths: string[] }>
-    selectPrototypeZip: () => Promise<{ canceled: boolean; filePaths: string[] }>
     reauthorizePath: (payload: {
       targetPath: string
       kind: "file" | "directory"
@@ -2389,7 +2404,8 @@ interface CustomAPI {
     restart: () => Promise<void>
     cancelByThread: (threadId: string) => Promise<boolean>
   }
-  design: {
+  design: import("../shared/design-capability").DesignAttachmentApi & {
+    canvas: DesignCanvasApi<DesignSessionSnapshot>
     importTemplate: DesignTemplateApi["importTemplate"]
     updateTemplateAssociation: DesignTemplateApi["updateTemplateAssociation"]
     listImportedTemplates: DesignTemplateApi["listImportedTemplates"]
@@ -2419,6 +2435,7 @@ interface CustomAPI {
       tabId?: string
     ) => () => void
     storeHtml: (tabId: string, html: string) => Promise<{ ok: boolean }>
+    projectedCanvasFile: (sessionId: string) => Promise<string>
     saveArtifact: (
       tabId: string,
       html: string,
@@ -2434,19 +2451,12 @@ interface CustomAPI {
     importFromUrl: DesignUrlImportApi["importFromUrl"]
     cancelUrlImport: DesignUrlImportApi["cancelUrlImport"]
     finishUrlImport: DesignUrlImportApi["finishUrlImport"]
+    commitUrlImport: DesignUrlImportApi["commitUrlImport"]
     prepareUrlImportForEditing: DesignUrlImportApi["prepareUrlImportForEditing"]
     onUrlImportProgress: DesignUrlImportApi["onUrlImportProgress"]
     openImportBrowser: DesignUrlImportApi["openImportBrowser"]
     controlImportInteractions: DesignUrlImportApi["controlImportInteractions"]
-    pickImportHtmlOrZip: () => Promise<{
-      canceled: boolean
-      filePath?: string
-      error?: string
-    }>
-    stageImportPackage: (
-      filePath: string,
-      workspacePath?: string
-    ) => Promise<DesignPackageStageResult>
+    stageImportPackage: (request: DesignPackageStageRequest) => Promise<DesignPackageStageResult>
     cancelImportPackage: (stageId: string) => Promise<{ canceled: boolean }>
     commitImportPackage: (
       params: DesignPackageCommitParams
@@ -2459,34 +2469,18 @@ interface CustomAPI {
       warnings?: string[]
       error?: string
     }>
+    importPageAssets: (request: DesignImportPageAssetsRequest) => Promise<DesignImportPageAssetsResult>
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",
-      runId?: string
+      runId?: string,
+      variationId?: DesignPreviewVariationId
     ) => Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket
       error?: string
     }>
     releasePreviewUrl: (token: string) => Promise<{ released: boolean }>
-    importPrototypeZip: (
-      filePath: string,
-      options?: {
-        workspacePath?: string
-        sessionId?: string | null
-        createNew?: boolean
-        designSystemId?: string | null
-      }
-    ) => Promise<{
-      success: boolean
-      html?: string
-      title?: string
-      imageCount?: number
-      metadataCount?: number
-      snapshot?: DesignSessionSnapshot
-      artifactPackage?: DesignArtifactPackageRef | null
-      error?: string
-    }>
     syncContextFiles: (params: {
       workspacePath?: string
       designSessionId?: string
@@ -2978,6 +2972,9 @@ interface CustomAPI {
     orgFilterDefaults: () => Promise<string[]>
     isTraceEvolverReviewAdmin: () => Promise<boolean>
     isUncommittedAnalysisAllowed: () => Promise<boolean>
+    isCommitPushAdmin: CommitPushAdminApi["isCommitPushAdmin"]
+    previewCommitPush: CommitPushAdminApi["previewCommitPush"]
+    markCommitPushed: CommitPushAdminApi["markCommitPushed"]
     isAwardsAdmin: () => Promise<boolean>
     isSkillEvalAllowed: () => Promise<boolean>
     awardsSkillContributions: (
@@ -3499,6 +3496,9 @@ interface CustomAPI {
       input: HarnessEnterpriseProjectDetailInput
     ) => Promise<HarnessEnterpriseProjectDetailResult>
     getProjectReviews: (input: HarnessProjectReviewInput) => Promise<HarnessProjectReviewResult>
+    getProjectRequirementCandidates: (
+      input: HarnessProjectRequirementCandidatesInput
+    ) => Promise<HarnessProjectRequirementCandidatesResult>
     cancelEnterpriseRequests: (
       requestScope: "board-batch" | "selected-project" | "reviews"
     ) => Promise<void>

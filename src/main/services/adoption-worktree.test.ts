@@ -16,6 +16,8 @@ import {
 } from "./adoption-index"
 import {
   flushAdoptionEventOutbox,
+  flushAdoptionCommitJobs,
+  queuePublishedCommit,
   hasPendingGenerationsForCommit,
   initializeAdoptionTracker,
   readLocalCommitAdoptionLines,
@@ -148,6 +150,68 @@ it("handles paths outside the checkout, including a symlink and a stale registra
   expect(await tracker.check(join(repo, "a.py"))).toBe("outside")
   git(["init", "-q", repo])
   expect(await tracker.check(join(repo, "a.py"))).toBe("inside")
+})
+
+it("queues published commits before Git I/O and recovers their push receipt after restart", async () => {
+  const repo = await registeredRepo()
+  const file = join(repo, "page.jsx")
+  const content = "export const Page = () => <p>Hello</p>\n"
+  await writeFile(file, content)
+  expect(await initializeAdoptionTracker()).toBe(true)
+  recordGen({
+    tool: "write_file",
+    threadId: "published",
+    filePath: file,
+    workspacePath: repo,
+    generatedContent: content
+  })
+  await waitForAdoptionRecordGenIdleForTest()
+  git(["-C", repo, "add", "."])
+  git([
+    "-C",
+    repo,
+    "-c",
+    "user.name=test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "-qm",
+    "publish"
+  ])
+  const sha = git(["-C", repo, "rev-parse", "HEAD"])
+  const time = Date.now()
+  vi.stubEnv("GIT_DIR", join(fixture.root, "unavailable.git"))
+  expect(queuePublishedCommit(repo, sha, time)).toBe(true)
+  await flushAdoptionCommitJobs()
+  expect(await getCommitMeasurementStatus(repo, sha)).toBe("pending")
+  expect(findPendingGensForFile(file, 0)).toHaveLength(1)
+  rememberAdoptionPush([sha], {
+    pushOperationId: "early-push",
+    pushedAt: new Date(time).toISOString(),
+    remoteUrl: "https://h/g/r.git",
+    repositoryHost: "h",
+    repositoryName: "r",
+    repositoryFullName: "g/r",
+    repositoryWebUrl: "https://h/g/r",
+    commitUrlTemplate: "https://h/g/r/commit/{sha}"
+  })
+  shutdownAdoptionTracker()
+  vi.unstubAllEnvs()
+  vi.spyOn(Date, "now").mockReturnValue(time + 60_000)
+  expect(await initializeAdoptionTracker()).toBe(true)
+  await flushAdoptionCommitJobs()
+  await flushAdoptionEventOutbox()
+  expect(await getCommitMeasurementStatus(repo, sha)).toBe("completed")
+  const adoption = report.mock.calls
+    .map(([event]) => event)
+    .filter((e) => e.eventName === "code_adopt")
+  expect(adoption).toHaveLength(1)
+  expect(adoption[0].properties).toMatchObject({
+    pushed: true,
+    pushOperationId: "early-push",
+    commitSha: sha,
+    adoptedLineCount: 1
+  })
 })
 
 it("retains an unknown write on restart and confirms it exactly once from its commit", async () => {

@@ -1,3 +1,4 @@
+import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
 import type { PromptHistoryCursor } from "./prompt-history"
 import { checkpointDisplayContent } from "../../../shared/user-attachment-display"
@@ -802,6 +803,7 @@ export interface ThreadState {
   harnessAgentmdLoadStatus: HarnessAgentmdLoadStatusState | null
   draftInput: string
   draftInline?: import("./inline-composer").InlineDraft
+  pendingDesignHandoffs?: DesignComposerHandoffs
   draftPromptHistoryCursor?: PromptHistoryCursor
   draftBotReplyTo?: BotMessageReply | null
   draftBotMentions?: BotMessageMention[]
@@ -1066,6 +1068,7 @@ export interface ThreadActions {
   setContextReminder: (
     update: ContextReminderState | ((prev: ContextReminderState) => ContextReminderState)
   ) => void
+  setDesignHandoff: (snapshotId: string, handoff?: DesignComposerHandoff) => void
   setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
   setDraftBotReplyTo: (reply: BotMessageReply | null) => void
@@ -6327,6 +6330,18 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 ? update(state.contextReminder ?? createDefaultContextReminderState())
                 : update
           }))
+        },
+        setDesignHandoff: (snapshotId, handoff) => {
+          updateThreadState(threadId, (state) => {
+            if (!handoff && !state.pendingDesignHandoffs?.[snapshotId]) return {}
+            const pendingDesignHandoffs = Object.fromEntries(
+              Object.entries(state.pendingDesignHandoffs ?? {}).filter(([id, pending]) =>
+                id !== snapshotId && Date.parse(pending.expiresAt) > Date.now()
+              )
+            )
+            if (handoff) pendingDesignHandoffs[snapshotId] = handoff
+            return { pendingDesignHandoffs }
+          })
         },
         setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => {
           updateThreadState(threadId, (state) => ({

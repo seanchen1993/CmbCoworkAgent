@@ -15,7 +15,6 @@ import {
   Trash2,
   WandSparkles
 } from "lucide-react"
-import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -45,7 +44,7 @@ import type {
   RequirementPrdManifest,
   RequirementRecord
 } from "./requirement-data"
-import { getRequirementPrototypeFunctionKey, isRequirementSpacePublished } from "./requirement-data"
+import { getRequirementPrototypeFunctionKey, isCanvasPrototypeFile } from "./requirement-data"
 import {
   RequirementFunctionCard,
   RequirementPrototypeAction,
@@ -63,7 +62,7 @@ function normalizeClickableRequirementUrl(value: string): string {
   return value.trim().replace(/[。！？，；、]+$/u, "")
 }
 
-export type RequirementPreviewTab = "expert-process" | "source" | "prd"
+export type RequirementPreviewTab = "source" | "prd"
 export type RequirementPrototypeStatus = {
   functionInfo: RequirementPrdManifest["functions"][number]
   prototypePath: string
@@ -89,8 +88,6 @@ type RequirementDetailsPanelProps = {
   manifestError: string | null
   statusRefreshing: boolean
   conversationLoading: boolean
-  tokenSaving: boolean
-  publishRequestQueued: boolean
   prdGenerationCompleted: boolean
   prototypeCompleted: boolean
   fullPrdDesignEntry: RequirementDesignEntry | null
@@ -100,10 +97,8 @@ type RequirementDetailsPanelProps = {
   generatedPrototypeCount: number
   skippedPrototypeCount: number
   prdPreviewReloadToken: number
-  showExpertProcess: boolean
   onPreviewTabChange: (tab: RequirementPreviewTab) => void
   onFunctionWorkspaceChange: (open: boolean) => void
-  onFocusExpertProcess: () => void
   onRefreshStatus: () => void | Promise<void>
   onCollapse: () => void
   onReloadSource: () => void | Promise<void>
@@ -225,12 +220,14 @@ function PrototypeHtmlPreview({
   filePath,
   reloadToken,
   workspacePath,
+  onOpenDesign,
   fit = "thumbnail"
 }: {
   threadId: string
   filePath: string
   reloadToken: number
   workspacePath: string
+  onOpenDesign?: () => void
   fit?: "thumbnail" | "fill"
 }): React.JSX.Element {
   const previewKey = `${threadId}:${filePath}:${reloadToken}`
@@ -240,6 +237,7 @@ function PrototypeHtmlPreview({
     error: false
   })
   useEffect(() => {
+    if (isCanvasPrototypeFile(filePath)) return
     let cancelled = false
     void readRequirementWorkspaceTextFile(threadId, filePath, {
       lanePrefix: "requirement-prototype-html",
@@ -256,6 +254,12 @@ function PrototypeHtmlPreview({
       cancelled = true
     }
   }, [filePath, previewKey, threadId])
+  if (isCanvasPrototypeFile(filePath)) {
+    return <div className="flex h-full flex-col items-center justify-center gap-2 px-3 text-center text-xs text-muted-foreground">
+      <p>画布原型请前往设计模式预览</p>
+      {onOpenDesign && <Button size="sm" onClick={onOpenDesign}>前往设计模式</Button>}
+    </div>
+  }
   if (preview.key === previewKey && preview.error) {
     return (
       <div className="flex h-full items-center justify-center px-3 text-center text-[11px] text-destructive">
@@ -334,13 +338,15 @@ function FullPrdPrototypeCard({
   threadId,
   reloadToken,
   workspacePath,
-  description
+  description,
+  onOpenDesign
 }: {
   filePath: string
   threadId: string
   reloadToken: number
   workspacePath: string
   description: string
+  onOpenDesign: () => void
 }): React.JSX.Element {
   return (
     <section className="overflow-hidden rounded-xl border border-violet-500/30 bg-background-elevated shadow-sm">
@@ -357,6 +363,7 @@ function FullPrdPrototypeCard({
           threadId={threadId}
           reloadToken={reloadToken}
           workspacePath={workspacePath}
+          onOpenDesign={onOpenDesign}
           fit="fill"
         />
       </div>
@@ -380,8 +387,6 @@ export function RequirementDetailsPanel({
   manifestError,
   statusRefreshing,
   conversationLoading,
-  tokenSaving,
-  publishRequestQueued,
   prdGenerationCompleted,
   prototypeCompleted,
   fullPrdDesignEntry,
@@ -391,10 +396,8 @@ export function RequirementDetailsPanel({
   generatedPrototypeCount,
   skippedPrototypeCount,
   prdPreviewReloadToken,
-  showExpertProcess,
   onPreviewTabChange,
   onFunctionWorkspaceChange,
-  onFocusExpertProcess,
   onRefreshStatus: handleRefreshStatus,
   onCollapse,
   onReloadSource: loadSourcePreview,
@@ -571,12 +574,9 @@ export function RequirementDetailsPanel({
         value={previewTab}
         onValueChange={(value) => {
           const nextTab: RequirementPreviewTab =
-            value === "expert-process" ? "expert-process" : value === "prd" ? "prd" : "source"
+            value === "prd" ? "prd" : "source"
           onPreviewTabChange(nextTab)
           setSelectedFunction(null)
-          if (nextTab === "expert-process") {
-            onFocusExpertProcess()
-          }
         }}
         className="flex min-h-0 flex-1 flex-col"
       >
@@ -590,11 +590,6 @@ export function RequirementDetailsPanel({
                 {
                   value: "source",
                   label: "初始需求信息",
-                  enabled: true
-                },
-                {
-                  value: "expert-process",
-                  label: "专家思考过程",
                   enabled: true
                 },
                 {
@@ -814,30 +809,6 @@ export function RequirementDetailsPanel({
         ) : null}
 
         <TabsContent
-          value="expert-process"
-          className={cn(
-            "m-0 min-h-0 flex-1 overflow-hidden bg-background-elevated",
-            (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
-          )}
-        >
-          {showExpertProcess ? (
-            <SubagentStreamPanel showCloseButton={false} />
-          ) : (
-            <div className="flex h-full min-h-[260px] items-center justify-center px-6 py-10 text-center">
-              <div className="flex max-w-xs flex-col items-center">
-                <div className="mb-4 flex size-14 items-center justify-center rounded-full border border-status-info/25 bg-status-info/10 text-status-info">
-                  <Brain className="size-7" strokeWidth={1.7} />
-                </div>
-                <div className="text-sm font-semibold text-foreground">暂无专家执行记录</div>
-                <div className="mt-1.5 text-xs leading-5 text-muted-foreground">
-                  Agent 分析启动后，执行过程会显示在这里；简单需求可能直接完成，不产生专家思考记录
-                </div>
-              </div>
-            </div>
-          )}
-        </TabsContent>
-
-        <TabsContent
           value="source"
           className={cn(
             "m-0 min-h-0 flex-1 overflow-y-auto bg-background-elevated",
@@ -878,7 +849,7 @@ export function RequirementDetailsPanel({
                         等模型。
                       </li>
                       <li>
-                        开启 YOLO 模式（对话框右上角 →
+                        开启 YOLO 模式（中间底部的输入对话框的右上角 →
                         更多会话设置）后，文件写入将自动执行，无需逐次审批。
                       </li>
                     </ol>
@@ -1020,11 +991,6 @@ export function RequirementDetailsPanel({
               <RequirementPrdSummaryCard
                 prd={requirementSpaceManifest.prd}
                 fallbackName={requirement.title}
-                onOpenFile={() =>
-                  openWorkspaceFilePreview(
-                    normalizeRequirementPrdFilePath(requirementSpaceManifest.prd.file)
-                  )
-                }
                 onRevealFile={() => revealRequirementFile(requirementSpaceManifest.prd.file)}
                 onOpenDetails={() => setFullPrdWorkspaceOpen(true)}
               >
@@ -1061,7 +1027,7 @@ export function RequirementDetailsPanel({
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
                           hint={REQUIREMENT_ACTION_HINTS.resetDesign}
                           disabled={batchStarting || clearStarting}
                           onClick={() => {
@@ -1069,8 +1035,8 @@ export function RequirementDetailsPanel({
                             setClearDialogOpen(true)
                           }}
                         >
-                          <Trash2 className="size-3" />
-                          重置原型
+                          <RotateCcw className="size-3" />
+                          重置
                         </RequirementActionButton>
                       ) : null}
                       <RequirementActionButton
@@ -1137,26 +1103,22 @@ export function RequirementDetailsPanel({
                       <span
                         className={cn(
                           "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                          isRequirementSpacePublished(requirementSpaceManifest)
+                          Boolean(requirementSpaceManifest.prd.prDetailUrl?.trim())
                             ? "bg-status-nominal/10 text-status-nominal"
                             : "bg-amber-500/10 text-status-warning"
                         )}
                       >
-                        {isRequirementSpacePublished(requirementSpaceManifest)
-                          ? "已发布"
-                          : publishRequestQueued
-                            ? "发布中"
-                            : "待发布"}
+                        {requirementSpaceManifest.prd.prDetailUrl?.trim() ? "已发布" : "待发布"}
                       </span>
                     </div>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      {isRequirementSpacePublished(requirementSpaceManifest)
+                      {requirementSpaceManifest.prd.prDetailUrl?.trim()
                         ? "需求已写入需求空间3.0，可进入详情页查看。"
                         : "发布之后，其他同事可在【需求空间3.0Tab】里选择到你的需求～"}
                     </p>
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                    {isRequirementSpacePublished(requirementSpaceManifest) ? (
+                    {requirementSpaceManifest.prd.prDetailUrl?.trim() ? (
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -1182,37 +1144,22 @@ export function RequirementDetailsPanel({
                         </Tooltip>
                       </TooltipProvider>
                     ) : null}
-                    {!isRequirementSpacePublished(requirementSpaceManifest) ? (
+                    {prdGenerationCompleted && !requirementSpaceManifest.prd.prDetailUrl?.trim() ? (
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <span className="inline-flex">
-                              <Button
-                                type="button"
-                                size="sm"
-                                disabled={tokenSaving || publishRequestQueued}
-                                className="h-7 gap-1 rounded-md px-2 text-[11px]"
-                                onClick={handlePublishToRequirementSpace}
-                              >
-                                {tokenSaving || publishRequestQueued ? (
-                                  <Loader2 className="size-3 animate-spin" />
-                                ) : (
-                                  <Send className="size-3" />
-                                )}
-                                {tokenSaving
-                                  ? "验证身份中"
-                                  : publishRequestQueued
-                                    ? "发布请求已发送"
-                                    : "发布到需求空间3.0"}
-                              </Button>
-                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="h-7 gap-1 rounded-md px-2 text-[11px]"
+                              onClick={handlePublishToRequirementSpace}
+                            >
+                              <Send className="size-3" />
+                              发布到需求空间3.0
+                            </Button>
                           </TooltipTrigger>
                           <TooltipContent side="top" className="max-w-64 text-xs leading-relaxed">
-                            {tokenSaving
-                              ? "正在验证身份令牌，请稍候。"
-                              : publishRequestQueued
-                                ? "发布请求已提交到当前会话，请等待处理完成。"
-                                : "发布规范化 PRD 到需求空间3.0。已有身份令牌时直接发布，未配置时将先引导填写。"}
+                            发布规范化 PRD 到需求空间3.0。进度请在对话中查看。
                           </TooltipContent>
                         </Tooltip>
                       </TooltipProvider>
@@ -1239,7 +1186,7 @@ export function RequirementDetailsPanel({
                   <div>
                     <h4 className="text-xs font-semibold text-foreground">需求开发</h4>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      基于当前需求内容进入开发流程。
+                      携带当前需求内容，进入项目模式，开启开发流程
                     </p>
                   </div>
                   <RequirementDevelopmentActions
@@ -1260,6 +1207,7 @@ export function RequirementDetailsPanel({
                   reloadToken={prdPreviewReloadToken}
                   workspacePath={workspacePath}
                   description="基于完整 PRD 生成，不属于某个单独功能"
+                  onOpenDesign={() => void runBatchPrototypeDesign([], "full-prd")}
                 />
               ) : null}
 
@@ -1283,9 +1231,6 @@ export function RequirementDetailsPanel({
                           key={`${functionInfo.fr}-${functionInfo.file}`}
                           functionInfo={functionInfo}
                           onRevealFile={revealRequirementFile}
-                          onPreviewFile={(filePath) =>
-                            openWorkspaceFilePreview(normalizeRequirementPrdFilePath(filePath))
-                          }
                           onOpenDetails={
                             functionInfo.file ? () => setSelectedFunction(functionInfo) : undefined
                           }
@@ -1299,10 +1244,8 @@ export function RequirementDetailsPanel({
                                   threadId={threadId}
                                   reloadToken={prdPreviewReloadToken}
                                   workspacePath={workspacePath}
+                                  onOpenDesign={() => requestPrototypeDesign(functionInfo)}
                                 />
-                                <div className="absolute left-1.5 top-1.5 z-10">
-                                  <PrototypeScopeBadge scope="function" />
-                                </div>
                                 <RequirementPrototypeMenu
                                   needDesign={functionInfo.needDesign}
                                   disabled={false}

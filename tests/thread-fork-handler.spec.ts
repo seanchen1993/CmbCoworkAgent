@@ -6,7 +6,7 @@
  */
 
 import assert from "assert"
-import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "fs/promises"
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "fs/promises"
 import { AIMessage, HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { tmpdir } from "os"
 import { join } from "path"
@@ -3233,6 +3233,55 @@ async function testForkLatestRejectsThreadMarkerEraWithoutCheckpointMarker(): Pr
   }
 }
 
+async function testForkPreservesOnlyApprovedWorkspaceProvenance(): Promise<void> {
+  const db = await import("../src/main/db/index.ts")
+  const { SqlJsSaver } = await import("../src/main/checkpointer/sqljs-saver.ts")
+  const { deleteThreadCheckpoint, getThreadCheckpointPath } = await import("../src/main/storage.ts")
+  const { forkThread } = await import("../src/main/ipc/threads.ts")
+  const root = await mkdtemp(join(tmpdir(), "fork-workspace-provenance-"))
+  const approved = join(root, "approved")
+  const unapproved = join(root, "unapproved")
+  const sourceThreadId = "fork-workspace-provenance"
+  const checkpointId = "provenance-checkpoint"
+  const targets: string[] = []
+  await mkdir(approved)
+  await mkdir(unapproved)
+  await db.initializeDatabase()
+  try {
+    const proof = { path: approved, canonicalPath: await realpath(approved) }
+    db.createThread(sourceThreadId, {
+      title: "Workspace provenance", agentMode: "normal",
+      workspacePath: approved, workspacePathProvenance: proof
+    })
+    const saver = new SqlJsSaver(getThreadCheckpointPath(sourceThreadId))
+    await saver.put(
+      { configurable: { thread_id: sourceThreadId, checkpoint_ns: "" } },
+      makeCheckpoint(checkpointId),
+      makeForkBoundaryMetadata(checkpointId)
+    )
+    await saver.flushStrict()
+    await saver.close()
+
+    for (const workspacePath of [undefined, approved, unapproved]) {
+      const forked = await forkThread({
+        sourceThreadId, ...(workspacePath ? { overrides: { workspacePath } } : {})
+      })
+      const target = forked.thread.thread_id
+      targets.push(target)
+      const metadata = JSON.parse(db.getThreadCore(target)?.metadata ?? "{}")
+      assert.equal(metadata.workspacePath, workspacePath ?? approved)
+      assert.deepEqual(metadata.workspacePathProvenance, workspacePath === unapproved ? undefined : proof)
+    }
+  } finally {
+    for (const threadId of [sourceThreadId, ...targets]) {
+      db.deleteThread(threadId)
+      await closeAndDeleteThreadCheckpoint(threadId, deleteThreadCheckpoint)
+    }
+    await db.closeDatabase()
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
 async function testForkOverrideValidationRejectsInconsistentTargetMetadata(): Promise<void> {
   const db = await import("../src/main/db/index.ts")
   const { SqlJsSaver } = await import("../src/main/checkpointer/sqljs-saver.ts")
@@ -3994,6 +4043,7 @@ async function main(): Promise<void> {
         await testForkLatestAllowsUserInterruptedPendingWritesBoundary()
         await testForkLatestRejectsUnmarkedCheckpointAfterMarkerEra()
         await testForkLatestRejectsThreadMarkerEraWithoutCheckpointMarker()
+        await testForkPreservesOnlyApprovedWorkspaceProvenance()
         await testForkOverrideValidationRejectsInconsistentTargetMetadata()
         await testForkCopiesGoalStateAndEvents()
         await testHistoricalForkDoesNotCopyFutureGoalStateAndEvents()

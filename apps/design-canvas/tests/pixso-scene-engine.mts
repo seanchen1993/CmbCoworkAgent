@@ -1,0 +1,468 @@
+import type { SceneNode } from "@open-pencil/scene-graph"
+import assert from "node:assert/strict"
+import { getWorldMatrix } from "@open-pencil/scene-graph/coordinate"
+import { pixsoFixture } from "../../../tests/support/pixso-fixture"
+import { restorePixsoScene } from "../src/pixso-scene-engine"
+import { exportSceneJson, loadSceneJson } from "../src/scene-json"
+import { mergeCanvasRoots } from "../../../src/main/services/design/canvas/dom-to-scene"
+import { PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
+import { domSceneEngine } from "../src/dom-scene-engine"
+import { describeLayer } from "../src/components/layer-presentation"
+import { internalCanvas } from "@open-pencil/scene-graph/shared-styles"
+
+const json = JSON.stringify(pixsoFixture)
+const { graph, page, diagnostics } = restorePixsoScene(json, "Pixso 测试")
+const find = (id: string): SceneNode => {
+  const node = [...graph.getAllNodes()].find((node) => node.source.id === id)
+  assert.ok(node, `Missing source node ${id}`)
+  return node
+}
+const expectedMatrix = (id: string, expected: number[]): void => {
+  const actual = getWorldMatrix(find(id), graph)
+  assert.ok(
+    actual.every((entry, index) => Math.abs(entry - expected[index]) < 0.0001),
+    JSON.stringify(actual)
+  )
+}
+const frame = find("37:82")
+assert.equal(frame.layoutWrap, "WRAP")
+assert.equal(frame.counterAxisSizing, "HUG")
+assert.equal(frame.counterAxisAlign, "CENTER")
+assert.equal(frame.counterAxisSpacing, 6)
+assert.equal(frame.clipsContent, true)
+
+const mask = find("37:83")
+assert.equal(mask.maskType, "VECTOR")
+assert.equal(mask.isMask, true)
+assert.equal(mask.independentCorners, true)
+assert.equal(mask.independentStrokeWeights, false)
+assert.equal(mask.strokeWeight, 1)
+assert.equal(mask.fills[0].color.a, 1)
+assert.equal(mask.fills[1].type, "SOLID")
+assert.equal(mask.fills[1].opacity, 0.6)
+assert.equal(graph.images.size, 0)
+assert.ok(
+  diagnostics.some((item) => item.code === "pixso-image-placeholder" && item.nodeId === mask.id)
+)
+
+const group = find("37:84")
+assert.equal(group.effects[0].color.a, 0.4)
+assert.equal(group.effects[1].visible, false)
+assert.equal(find("37:90").x, 11)
+assert.equal(find("37:90").visible, false)
+assert.equal(find("37:92").x, 5)
+assert.equal(find("37:92").y, 6)
+assert.equal(
+  [...graph.getAllNodes()].some((node) => node.source.id === "37:91"),
+  false
+)
+const vector = find("37:89")
+assert.equal(vector.x, 40)
+assert.equal(vector.y, 35)
+assert.equal(vector.vectorNetwork?.vertices[1].x, 22)
+assert.equal(vector.vectorNetwork?.vertices[0].handleMirroring, "NONE")
+assert.deepEqual(vector.vectorNetwork?.segments[0].tangentStart, { x: 3, y: -2 })
+assert.equal(vector.vectorNetwork?.regions[0].fills?.[0].color.a, 1)
+assert.equal(find("37:118").vectorNetwork?.regions[0].windingRule, "EVENODD")
+
+const text = find("37:101")
+assert.equal(text.text, "文字😀")
+assert.equal(text.fontWeight, 500)
+assert.equal(text.strokeCap, "NONE")
+assert.equal(text.fills[0].color.r, 0)
+assert.equal(text.lineHeight, null)
+assert.equal(text.layoutAlignSelf, "AUTO")
+assert.equal(text.styleRuns[1].start, 2)
+assert.equal(text.styleRuns[1].length, 2)
+assert.equal(text.styleRuns[1].style.italic, true)
+assert.deepEqual(text.styleRuns[1].style.lineHeight, { unit: "PIXELS", value: 24 })
+
+const rotation = find("37:117")
+assert.equal(rotation.type, "FRAME")
+assert.equal(describeLayer(rotation).label, "Pixso 实例 · 已展开")
+assert.equal(rotation.rotation, -90)
+expectedMatrix("37:117", [0, 1, 558, -1, 0, 40, 0, 0, 1])
+expectedMatrix("I37:117;34:5724", [0, 1, 562, -1, 0, 38, 0, 0, 1])
+
+const bareText = {
+  id: "text",
+  type: "TEXT",
+  characters: "😀",
+  fills: [],
+  styledTextSegments: [{ start: 0, end: 1 }]
+}
+const empty = restorePixsoScene(JSON.stringify([bareText]), "空填充")
+const importedText = empty.graph.getChildren(empty.page.id)[0]
+assert.deepEqual(importedText.fills, [])
+assert.deepEqual(importedText.styleRuns, [])
+assert.ok(empty.diagnostics.some((item) => item.code === "pixso-text-range"))
+assert.throws(() => restorePixsoScene(JSON.stringify([bareText, bareText]), "重复"), /重复/)
+let deep: object = bareText
+for (let index = 0; index < 130; index++)
+  deep = { id: String(index), type: "FRAME", children: [deep] }
+assert.throws(() => restorePixsoScene(JSON.stringify([deep]), "过深"), /层级/)
+const oversized = Array.from({ length: 50_001 }, (_, index) => ({
+  id: "r" + index,
+  type: "RECTANGLE",
+  removed: true
+}))
+assert.throws(() => restorePixsoScene(JSON.stringify(oversized), "过多"), /数量/)
+const scene = JSON.parse(exportSceneJson(graph, page.id, 0))
+const joined = mergeCanvasRoots(scene, { scene, diagnostics }, "merge", domSceneEngine)
+const loaded = loadSceneJson(JSON.stringify(joined.scene))
+const roots = loaded.graph.getChildren(loaded.pageId)
+assert.equal(loaded.revision, 1)
+assert.equal(roots.length, 4)
+assert.equal(roots[3].x - roots[2].x, roots[1].x - roots[0].x)
+assert.equal(roots[3].y - roots[2].y, roots[1].y - roots[0].y)
+assert.ok(joined.diagnostics.some((item) => item.nodeId?.startsWith("pixso_merge_")))
+
+const rich = restorePixsoScene(JSON.stringify([
+  {
+    id: "instance", type: "INSTANCE", mainComponentId: "master", width: 200, height: 80,
+    overrides: [{ id: "Iinstance;copy-source", overriddenFields: ["characters"] }],
+    children: [{ id: "Iinstance;copy-source", type: "TEXT", name: "Renamed", characters: "Instance text" }]
+  },
+  {
+    id: "sparse", type: "INSTANCE", mainComponent: { id: "master" },
+    overrides: [{ id: "copy-source", field: "characters", value: "Sparse text" }]
+  },
+  {
+    id: "variants", type: "COMPONENT_SET", children: [{
+      id: "master", type: "COMPONENT", width: 200, height: 80, variantProperties: { State: "On" },
+      layoutMode: "GRID", gridTemplateRows: [{ sizing: "FIXED", value: 32 }],
+      gridTemplateColumns: [{ sizing: "FR", value: 1 }, { sizing: "AUTO" }],
+      gridRowGap: 7, gridColumnGap: 11,
+      layoutGrids: [{ pattern: "COLUMNS", count: 3, gutterSize: 8 }],
+      children: [{
+        id: "copy-source", type: "TEXT", name: "Title", characters: "Master text", fillStyleId: "style-red",
+        gridRowAnchorIndex: 0, gridColumnAnchorIndex: 1
+      }]
+    }]
+  },
+  {
+    id: "section", type: "SECTION", children: [{
+      id: "bool", type: "BOOLEAN_OPERATION", booleanOperation: "SUBTRACT",
+      children: [{ id: "round", type: "ROUNDED_RECTANGLE", cornerRadius: 4 }]
+    }]
+  },
+  {
+    id: "invalid-grid", type: "FRAME", layoutMode: "GRID", gridTemplateRows: [{ sizing: "FR", value: 0 }],
+    children: [{ id: "free", type: "RECTANGLE", x: 23, y: 12 }]
+  },
+  { id: "style-red", type: "STYLE", styleType: "FILL", fills: [{ type: "SOLID", color: { r: 1, g: 0, b: 0 } }] }
+]), "组件与网格")
+const bySource = (sceneGraph: typeof graph, sourceId: string): SceneNode => {
+  const node = [...sceneGraph.getAllNodes()].find((item) => item.source.id === sourceId)
+  assert.ok(node, sourceId)
+  return node
+}
+const g = rich.graph
+const master = bySource(g, "master")
+const definition = bySource(g, "copy-source")
+const instance = bySource(g, "instance")
+const copy = bySource(g, "Iinstance;copy-source")
+const sparse = bySource(g, "sparse")
+assert.equal(bySource(g, "variants").type, "COMPONENT_SET")
+assert.equal(bySource(g, "section").type, "SECTION")
+assert.equal(bySource(g, "bool").booleanOperation, "SUBTRACT")
+assert.equal(bySource(g, "round").type, "ROUNDED_RECTANGLE")
+assert.equal(master.type, "COMPONENT")
+assert.equal(master.layoutMode, "GRID")
+assert.equal(master.gridColumnGap, 11)
+assert.deepEqual(master.gridTemplateColumns, [{ sizing: "FR", value: 1 }, { sizing: "AUTO", value: 0 }])
+assert.deepEqual(definition.gridPosition, { row: 1, column: 2, rowSpan: 1, columnSpan: 1 })
+assert.equal(master.layoutGrids[0].count, 3)
+assert.equal(bySource(g, "invalid-grid").layoutMode, "NONE")
+assert.equal(bySource(g, "free").x, 23)
+assert.ok(rich.diagnostics.some(({ code }) => code === "pixso-grid-tracks"))
+assert.equal(instance.type, "INSTANCE")
+assert.equal(instance.componentId, master.id)
+assert.equal(copy.componentId, definition.id)
+assert.equal(instance.instanceOverrides.descendants.get(copy.id)?.get("text"), true)
+assert.equal(g.getChildren(sparse.id)[0].text, "Sparse text")
+assert.equal(g.getChildren(sparse.id)[0].componentId, definition.id)
+assert.equal(definition.fillStyleId, "style-red")
+assert.equal(definition.fills[0].color.r, 1)
+assert.equal(g.getPages().length, 1)
+assert.equal(bySource(g, "style-red").parentId, internalCanvas(g).id)
+g.updateNode(definition.id, { text: "Updated master" })
+g.syncInstances(master.id)
+assert.equal(copy.text, "Instance text")
+instance.instanceOverrides.descendants.get(copy.id)!.set("sourceComponentId", definition.id)
+instance.instanceOverrides.descendants.get(copy.id)!.set("fillStyleId", definition.fillStyleId)
+g.updateNode(master.id, { componentPropertyDefinitions: [
+  { id: "swap-prop", name: "Swap", type: "INSTANCE_SWAP", defaultValue: master.id }
+] })
+g.updateNode(instance.id, { componentPropertyAssignments: { "swap-prop": master.id } })
+instance.instanceOverrides.self.set("componentPropertyAssignments/swap-prop", master.id)
+
+const richScene = JSON.parse(exportSceneJson(g, rich.page.id, 0))
+const target = domSceneEngine.create("Target").serialize()
+const richMerge = mergeCanvasRoots(target, { scene: richScene, diagnostics: rich.diagnostics }, "rich", domSceneEngine)
+const mergedRich = loadSceneJson(JSON.stringify(richMerge.scene)).graph
+const newInstance = bySource(mergedRich, "instance")
+const newMaster = bySource(mergedRich, "master")
+const newDefinition = bySource(mergedRich, "copy-source")
+const newCopy = bySource(mergedRich, "Iinstance;copy-source")
+assert.equal(newInstance.componentId, newMaster.id)
+const property = newMaster.componentPropertyDefinitions[0]
+assert.notEqual(property.id, "swap-prop")
+assert.equal(property.defaultValue, newMaster.id)
+assert.equal(newInstance.componentPropertyAssignments[property.id], newMaster.id)
+assert.equal(newInstance.instanceOverrides.self.get("componentPropertyAssignments/" + property.id), newMaster.id)
+assert.equal(newCopy.componentId, newDefinition.id)
+assert.equal(newInstance.instanceOverrides.descendants.get(newCopy.id)?.get("text"), true)
+assert.equal(newInstance.instanceOverrides.descendants.get(newCopy.id)?.get("sourceComponentId"), newDefinition.id)
+assert.notEqual(newDefinition.fillStyleId, "style-red")
+const newStyle = [...mergedRich.getAllNodes()].find((node) => node.source.id === newDefinition.fillStyleId)
+assert.equal(newStyle?.sharedStyleType, "FILL")
+assert.equal(newInstance.instanceOverrides.descendants.get(newCopy.id)?.get("fillStyleId"), newStyle?.source.id)
+assert.equal(newStyle?.parentId, internalCanvas(mergedRich).id)
+assert.equal(mergedRich.getPages().length, 1)
+
+const instancePage = g.addPage("只有实例")
+g.reparentNode(instance.id, instancePage.id)
+const partialScene = JSON.parse(exportSceneJson(g, instancePage.id, 0))
+const partialMerge = mergeCanvasRoots(target, { scene: partialScene, diagnostics: [] }, "partial", domSceneEngine)
+const mergedPartial = loadSceneJson(JSON.stringify(partialMerge.scene)).graph
+const detached = bySource(mergedPartial, "instance")
+const detachedCopy = bySource(mergedPartial, "Iinstance;copy-source")
+assert.equal(detached.type, "FRAME")
+assert.equal(detached.componentId, null)
+assert.deepEqual(detached.componentPropertyAssignments, {})
+assert.equal(detachedCopy.componentId, null)
+assert.equal(detachedCopy.text, "Instance text")
+assert.equal(describeLayer(detached).label, "Pixso 实例 · 已展开")
+assert.ok(partialMerge.diagnostics.some(({ code }) => code === "pixso-instance-dependency"))
+
+const cyclic = restorePixsoScene(JSON.stringify([
+  { id: "a", type: "COMPONENT", children: [{ id: "b-instance", type: "INSTANCE", componentId: "b" }] },
+  { id: "b", type: "COMPONENT", children: [{ id: "a-instance", type: "INSTANCE", componentId: "a" }] }
+]), "循环组件")
+assert.equal(bySource(cyclic.graph, "b-instance").type, "INSTANCE")
+assert.equal(bySource(cyclic.graph, "a-instance").type, "FRAME")
+
+const pngA = Uint8Array.from(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    "base64"
+  )
+)
+const pngB = Uint8Array.from(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+    "base64"
+  )
+)
+const embeddedHash = "69b5845008d42c4e738bf8c86a42567401c2c8ae"
+const imageNodes = [
+  {
+    id: "30:5013",
+    type: "RECTANGLE",
+    name: "如何科学规划养老 1",
+    width: 1115.9638671875,
+    height: 462.1260986328125,
+    fills: [
+      {
+        type: "IMAGE",
+        blendMode: "NORMAL",
+        opacity: 1,
+        visible: true,
+        scaleMode: "FILL",
+        scalingFactor: 0.5,
+        imageTransform: [
+          [1, 0, 0],
+          [0, 1, 0]
+        ],
+        imageHash: embeddedHash.toUpperCase(),
+        rotation: 0,
+        filters: {
+          contrast: 0.25,
+          exposure: 0,
+          highlights: 0,
+          hue: 0.5,
+          shadows: 0,
+          temperature: -0.1,
+          tint: 0,
+          saturation: 0
+        }
+      },
+      {
+        type: "IMAGE",
+        scaleMode: "CROP",
+        imageTransform: [
+          [0.5, 0, 0.25],
+          [0, 0.5, 0.25]
+        ],
+        imageHash: embeddedHash,
+        rotation: 90
+      },
+      {
+        type: "IMAGE",
+        scaleMode: "TILE",
+        scalingFactor: 0.5,
+        imageHash: embeddedHash
+      }
+    ]
+  }
+]
+const restoredWithImages = restorePixsoScene(JSON.stringify(imageNodes), "嵌入图片", {
+  [embeddedHash]: pngA,
+  unused_image: pngB
+})
+const imageRect = restoredWithImages.graph.getChildren(restoredWithImages.page.id)[0]
+assert.equal(restoredWithImages.graph.images.size, 1)
+assert.deepEqual(restoredWithImages.graph.images.get(embeddedHash), pngA)
+assert.equal(restoredWithImages.graph.images.has("unused_image"), false)
+assert.equal(
+  restoredWithImages.diagnostics.some((item) => item.code === "pixso-image-placeholder"),
+  false
+)
+assert.equal(imageRect.fills[0].type, "IMAGE")
+assert.equal(imageRect.fills[0].imageHash, embeddedHash)
+assert.ok(imageRect.fills.every((fill) => fill.imageHash === embeddedHash))
+assert.equal(imageRect.fills[0].imageScaleMode, "FILL")
+assert.equal(imageRect.fills[0].imageTransform, undefined)
+assert.equal(imageRect.fills[0].scale, undefined)
+assert.deepEqual(imageRect.fills[0].filters, { contrast: 0.25, temperature: -0.1 })
+assert.equal(imageRect.fills[1].imageScaleMode, "CROP")
+assert.deepEqual(imageRect.fills[1].imageTransform, {
+  m00: 0.5,
+  m01: 0,
+  m02: 0.25,
+  m10: 0,
+  m11: 0.5,
+  m12: 0.25
+})
+assert.equal(imageRect.fills[1].imageRotation, 90)
+assert.equal(imageRect.fills[2].imageScaleMode, "TILE")
+assert.equal(imageRect.fills[2].scale, 0.5)
+
+const imageScene = JSON.parse(
+  exportSceneJson(restoredWithImages.graph, restoredWithImages.page.id, 0)
+)
+const collidingResult = restorePixsoScene(JSON.stringify(imageNodes), "冲突图片", {
+  [embeddedHash]: pngB
+})
+const collidingJson = JSON.parse(exportSceneJson(collidingResult.graph, collidingResult.page.id, 0))
+const mergedImages = mergeCanvasRoots(
+  imageScene,
+  { scene: collidingJson, diagnostics: collidingResult.diagnostics },
+  "img-merge",
+  domSceneEngine
+)
+const loadedMerged = loadSceneJson(JSON.stringify(mergedImages.scene))
+assert.equal(loadedMerged.graph.images.size, 2)
+assert.deepEqual(loadedMerged.graph.images.get(embeddedHash), pngA)
+assert.deepEqual(loadedMerged.graph.images.get(`${embeddedHash}_1`), pngB)
+const mergedRoots = loadedMerged.graph.getChildren(loadedMerged.pageId)
+assert.equal(mergedRoots[1].fills[0].imageHash, `${embeddedHash}_1`)
+
+const sceneSize = Buffer.byteLength(JSON.stringify(imageScene))
+const budget = { maxBytes: sceneSize, errorMessage: "Pixso 画布超过大小限制" }
+assert.equal(
+  Buffer.byteLength(
+    exportSceneJson(restoredWithImages.graph, restoredWithImages.page.id, 0, budget)
+  ),
+  sceneSize
+)
+assert.throws(
+  () =>
+    exportSceneJson(restoredWithImages.graph, restoredWithImages.page.id, 0, {
+      ...budget,
+      maxBytes: sceneSize - 1
+    }),
+  /Pixso 画布超过大小限制/
+)
+
+class OversizedImage extends Uint8Array {
+  override [Symbol.iterator](): ArrayIterator<number> {
+    throw new Error("Image bytes were materialized before checking the scene budget")
+  }
+}
+restoredWithImages.graph.images.set(embeddedHash, new OversizedImage(9 * 1024 * 1024).fill(255))
+assert.throws(
+  () =>
+    exportSceneJson(restoredWithImages.graph, restoredWithImages.page.id, 0, {
+      ...budget,
+      maxBytes: PIXSO_LIMITS.scene
+    }),
+  /Pixso 画布超过大小限制/
+)
+
+const imagePaint = { type: "IMAGE", imageHash: embeddedHash }
+const textWithImage = restorePixsoScene(
+  JSON.stringify([
+    {
+      id: "styled-text",
+      type: "TEXT",
+      characters: "字",
+      styledTextSegments: [{ start: 0, end: 1, fills: [imagePaint] }]
+    }
+  ]),
+  "文字样式图片",
+  { [embeddedHash]: pngA }
+)
+const [styledText] = textWithImage.graph.getChildren(textWithImage.page.id)
+assert.equal(styledText.styleRuns[0].style.fills?.[0].type, "SOLID")
+assert.ok(textWithImage.diagnostics.some((item) => item.code === "pixso-image-placeholder"))
+assert.equal(textWithImage.graph.images.size, 0)
+
+const vectorWithImage = {
+  id: "vector",
+  type: "VECTOR",
+  vectorNetwork: {
+    vertices: [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 0, y: 10 }
+    ],
+    segments: [
+      { start: 0, end: 1 },
+      { start: 1, end: 2 },
+      { start: 2, end: 0 }
+    ],
+    regions: [{ windingRule: "NONZERO", loops: [[0, 1, 3]], fills: [imagePaint] }]
+  },
+  vectorPaths: [{ windingRule: "NONZERO", data: "M 0 0 L 10 0 L 0 10 Z" }]
+}
+const fallback = restorePixsoScene(JSON.stringify([vectorWithImage]), "矢量回退", {
+  [embeddedHash]: pngA
+})
+const [fallbackVector] = fallback.graph.getChildren(fallback.page.id)
+assert.ok(fallbackVector.vectorNetwork?.regions.length)
+assert.ok(fallback.diagnostics.some((item) => item.code === "pixso-vector-network"))
+assert.equal(fallback.graph.images.size, 0)
+
+vectorWithImage.vectorNetwork.regions[0].loops = [[0, 1, 2]]
+const validVector = restorePixsoScene(JSON.stringify([vectorWithImage]), "矢量区域图片", {
+  [embeddedHash]: pngA
+})
+const [regionVector] = validVector.graph.getChildren(validVector.page.id)
+assert.equal(regionVector.vectorNetwork?.regions[0].fills?.[0].imageHash, embeddedHash)
+assert.equal(validVector.graph.images.size, 1)
+
+const wrapped = restorePixsoScene(JSON.stringify({ document: { type: "DOCUMENT", children: [
+  { id: "pixso-home", type: "CANVAS", name: "首页", children: [
+    { id: "first", type: "FRAME", name: "首页画板", width: 960, height: 600 }
+  ] },
+  { id: "pixso-empty", type: "CANVAS", name: "空页面", children: [] },
+  { id: "pixso-detail", type: "CANVAS", name: "明细", children: [
+    { id: "second", type: "FRAME", name: "明细画板", x: 480, y: 300, width: 120, height: 90 }
+  ] }
+] } }), "项目包")
+const wrappedPages = wrapped.graph.getPages()
+assert.deepEqual(wrappedPages.map(({ name, childIds }) => [name, childIds.length]),
+  [["首页", 1], ["空页面", 0], ["明细", 1]])
+const wrappedScene = JSON.parse(exportSceneJson(wrapped.graph, wrapped.page.id, 0))
+const selectedMerge = mergeCanvasRoots(target, { scene: wrappedScene, diagnostics: [] },
+  "selected-page", domSceneEngine, undefined, wrappedPages[2].id)
+const selectedResult = loadSceneJson(JSON.stringify(selectedMerge.scene))
+const insertedPages = selectedResult.graph.getChildren(selectedResult.pageId)
+assert.ok(insertedPages.some(node => node.name === "明细画板"))
+assert.ok(!insertedPages.some(node => node.name === "首页画板"))
+assert.throws(() => mergeCanvasRoots(target, { scene: wrappedScene, diagnostics: [] },
+  "empty-page", domSceneEngine, undefined, wrappedPages[1].id), /页面或导入画板无效/)
+
+console.log("Pixso editable scene, geometry, diagnostics and selected-page merge passed")

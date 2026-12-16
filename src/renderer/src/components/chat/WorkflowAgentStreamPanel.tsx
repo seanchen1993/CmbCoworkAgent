@@ -22,6 +22,7 @@ import {
   shiftStreamPanelMessageWindowEnd
 } from "@/lib/stream-panel-message-window"
 import { createWorkflowAgentMessageProjector } from "@/lib/workflow-agent-message-projection"
+import { workflowResultIsString } from "@/lib/workflow-run-view"
 import { useAgentStreamPresentation } from "./useAgentStreamPresentation"
 import { isCompactToolDisplayEnabled, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { openBtw, useBtwChat, useDesktopBtwViewport } from "@/lib/btw-chat"
@@ -772,6 +773,8 @@ function WorkflowAgentToolStreamPanel({
   }, [compact, status, agentDurationMs, messageWindow.start, isTailWindow, fullMessages])
   const { compactBubbles, compactProjection, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
     compact, messages, scope: messageWindowFocusKey, threadId: focusThreadId ?? "", workspacePath,
+    resultIsString: compact && (agentView ? workflowResultIsString(agentView) : workflowAgentFocusView?.resultIsString),
+    isCompleted: status === "completed" || isCached, nextMessageRole: fullMessages[messageWindow.end]?.role,
     isRunning, isTailWindow, durationMs: compactDurationMs, openAgentFile, toolResultMessages
   })
 

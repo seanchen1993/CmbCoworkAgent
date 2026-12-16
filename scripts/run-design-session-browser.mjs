@@ -12,6 +12,7 @@ try {
     ? requested
     : [
         "tests/design-attachment-menu-browser.spec.mts",
+        "tests/design-dark-theme-browser.spec.mts",
         "tests/design-reasoning-browser.spec.ts",
         "tests/design-background-session-browser.spec.ts",
         "tests/design-patch-layout-browser.spec.ts",

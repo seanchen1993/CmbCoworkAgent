@@ -1,3 +1,4 @@
+import { skippedDocumentImagesNotice } from "../../../../shared/file-attachment"
 import { useState } from "react"
 import {
   Archive,
@@ -12,6 +13,8 @@ import {
   X
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { DesignOutputSelector } from "./DesignControls"
+import type { DesignOutputMode } from "../../../../shared/managed-design-session"
 import { cn } from "@/lib/utils"
 import { DesignTemplateSelector } from "./DesignTemplateSelector"
 import { useDesignTemplateSelection } from "./use-design-template-selection"
@@ -25,6 +28,12 @@ import { getDetailCode } from "@/api/leanstar-requirements"
 import { NamespaceTreeSelector, type NamespaceTreeSelection } from "./RequirementCascadeSelector"
 
 type SelectionMode = "select" | "upload" | "none"
+const NO_TEMPLATE: DesignCreationSelection["template"] = {
+  mode: "none",
+  name: null,
+  html: null,
+  path: null
+}
 
 type UploadedFile = {
   name: string
@@ -37,8 +46,10 @@ function getPathName(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || filePath
 }
 
+type CreationMethod = DesignSessionKind | "fig"
+
 const CREATION_METHODS: Array<{
-  id: DesignSessionKind
+  id: CreationMethod
   label: string
   description: string
   icon: typeof PencilLine
@@ -46,25 +57,34 @@ const CREATION_METHODS: Array<{
   {
     id: "prompt",
     label: "从描述开始",
-    description: "输入目标和页面要求，进入问答生成流程。",
+    description: "选择 HTML 或矢量图，描述你想创建的页面。",
     icon: PencilLine
   },
   {
+    id: "canvas",
+    label: "新建空白画布",
+    description: "打开空白矢量画布，开始绘制。",
+    icon: PencilLine
+  },
+  {
+    id: "fig", label: "导入 .fig 到画布", description: "选择本地 Figma 文件和需要导入的页面或画板。", icon: FileCode2
+  },
+  {
     id: "import_url",
-    label: "通过内置浏览器打开",
-    description: "打开网页后，选择基于此页编辑或添加为页面参考。",
+    label: "从网页导入",
+    description: "在内置浏览器中选择网页，导入为 HTML、矢量画布或参考。",
     icon: ExternalLink
   },
   {
     id: "import_html",
     label: "导入 HTML / ZIP",
-    description: "选择本地 HTML 或 ZIP 项目包，独立保存图片、字体和脚本资源。",
+    description: "选择本地 HTML 或 ZIP，然后选择 HTML 设计或矢量画布。",
     icon: FileCode2
   },
   {
     id: "prototype_zip",
     label: "原型压缩包",
-    description: "导入原型压缩包并生成可预览页面。",
+    description: "选择 Pixso ZIP 或 JSON，导入为可编辑的离线画布。",
     icon: Archive
   }
 ]
@@ -84,7 +104,10 @@ export function DesignCreationPage({
   importingSource,
   onImportUrl,
   onImportHtml,
-  onImportPrototypeZip
+  onImportPrototypeZip,
+  onCreateCanvas,
+  onImportFig,
+  canvasBusy = false
 }: {
   onBack: () => void
   onEnterDesign: (selection: DesignCreationSelection) => void
@@ -101,17 +124,24 @@ export function DesignCreationPage({
   onImportUrl: () => void
   onImportHtml: () => void
   onImportPrototypeZip: () => void
+  onCreateCanvas?: () => void
+  onImportFig?: () => void
+  canvasBusy?: boolean
 }): React.JSX.Element {
   const selectedDesignSystem = designSystemGroups
     .flatMap((group) => group.items)
     .find((system) => system.id === selectedDesignSystemId)
   const templatePicker = useDesignTemplateSelection(
-    undefined,
+    NO_TEMPLATE,
     selectedDesignSystem,
     designSystemGroups.flatMap((group) => group.items),
     catalogRevision
   )
   const { templateMode, selectedTemplate, uploadedTemplate } = templatePicker
+  const [preferredOutputMode, setOutputMode] = useState<DesignOutputMode>("html")
+  const vectorConstraint =
+    templatePicker.selection.html || templatePicker.selection.package ? "页面模板仅支持 HTML" : null
+  const outputMode = vectorConstraint ? "html" : preferredOutputMode
   const [requirementMode, setRequirementMode] = useState<SelectionMode>("select")
   const [requirementSelection, setRequirementSelection] = useState<NamespaceTreeSelection | null>(
     null
@@ -120,18 +150,19 @@ export function DesignCreationPage({
   const [requirementUploading, setRequirementUploading] = useState(false)
   const [requirementError, setRequirementError] = useState<string | null>(null)
 
-  const busy = workspaceLoading || importingSource !== null
+  const requirementNotice = uploadedRequirement?.attachment && skippedDocumentImagesNotice(uploadedRequirement.attachment)
+  const busy = workspaceLoading || importingSource !== null || canvasBusy
   const canStart = !busy && !requirementUploading && templatePicker.canConfirm
 
   const selectRequirementFile = async (): Promise<void> => {
     setRequirementUploading(true)
     setRequirementError(null)
     try {
-      const picked = await window.api.file.select()
+      const picked = await window.api.file.select("document")
       if (picked.error) throw new Error(picked.error)
       if (picked.canceled || picked.files.length === 0) return
       const { filePath, grant } = picked.files[0]
-      const parsed = await window.api.file.parseSelected({ filePath, grant })
+      const parsed = await window.api.file.parseSelectedDocument({ filePath, grant })
       if (!parsed.success || !parsed.attachment) {
         throw new Error(parsed.error || "无法读取需求文件")
       }
@@ -165,6 +196,7 @@ export function DesignCreationPage({
     if (!canStart) return
     onEnterDesign({
       method: "prompt",
+      outputMode,
       workspacePath,
       template: templatePicker.selection,
       requirement: {
@@ -192,7 +224,9 @@ export function DesignCreationPage({
       designSystemId: selectedDesignSystemId
     })
   }
-  const handleCreationMethodClick = (nextMethod: DesignSessionKind): void => {
+  const handleCreationMethodClick = (nextMethod: CreationMethod): void => {
+    if (nextMethod === "canvas") onCreateCanvas?.()
+    if (nextMethod === "fig") onImportFig?.()
     if (nextMethod === "import_url") onImportUrl()
     if (nextMethod === "import_html") onImportHtml()
     if (nextMethod === "prototype_zip") onImportPrototypeZip()
@@ -290,7 +324,7 @@ export function DesignCreationPage({
           <section className="mt-6">
             <h2 className="mb-3 text-sm font-semibold text-foreground">创建方式</h2>
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-              {CREATION_METHODS.map((item) => {
+              {CREATION_METHODS.filter((item) => (item.id !== "canvas" || onCreateCanvas) && (item.id !== "fig" || onImportFig)).map((item) => {
                 const Icon = item.icon
                 const active = item.id === "prompt"
                 return (
@@ -304,7 +338,7 @@ export function DesignCreationPage({
                     className={cn(
                       "flex min-h-[122px] items-start gap-3 rounded-xl border p-4 text-left transition-colors disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
-                        ? "border-primary bg-primary/5 shadow-[0_0_0_3px_rgba(196,149,106,0.12)]"
+                        ? "border-primary bg-primary/5 ring-2 ring-primary/15"
                         : "border-border bg-background-elevated hover:border-border-emphasis hover:bg-muted/25"
                     )}
                   >
@@ -333,6 +367,14 @@ export function DesignCreationPage({
                   </button>
                 )
               })}
+            </div>
+            <div className="mt-3">
+              <DesignOutputSelector
+                mode={outputMode}
+                disabled={busy}
+                vectorConstraint={vectorConstraint}
+                onChange={setOutputMode}
+              />
             </div>
           </section>
 
@@ -420,6 +462,9 @@ export function DesignCreationPage({
                       选择文件
                     </Button>
                   </div>
+                  {requirementMode === "upload" && requirementNotice && (
+                    <p role="status" className="text-xs text-muted-foreground">{requirementNotice}</p>
+                  )}
                   {requirementError && (
                     <p role="alert" className="mt-2 text-xs text-destructive">
                       {requirementError}

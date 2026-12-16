@@ -72,6 +72,7 @@ import type {
 } from "./types"
 import { copyDirRecursive } from "./utils/fs"
 import Store from "electron-store"
+import { readPathProvenance, type PathProvenance } from "./services/workspace-metadata"
 import {
   discoverSkills,
   discoverSkillsSync,
@@ -126,8 +127,8 @@ const ENV_FILE = join(OPENWORK_DIR, ".env")
 const CUSTOM_API_KEY_PREFIX = "CUSTOM_API_KEY__"
 const BUILTIN_MODEL_API_KEY_ENV_NAME = "CMB_BUILTIN_MODEL_API_KEY"
 
-export function getOpenworkDir(): string {
-  if (!existsSync(OPENWORK_DIR)) {
+export function getOpenworkDir(options?: { ensureExists?: boolean }): string {
+  if (options?.ensureExists !== false && !existsSync(OPENWORK_DIR)) {
     mkdirSync(OPENWORK_DIR, { recursive: true })
   }
   return OPENWORK_DIR
@@ -2027,6 +2028,27 @@ function getSettingsStore(): Store {
   return _settingsStore
 }
 
+export function readGlobalWorkspacePathProvenance(
+  store: Pick<Store, "store"> = getSettingsStore()
+): PathProvenance | undefined {
+  const settings = store.store
+  return readPathProvenance(settings.workspacePath, settings.workspacePathProvenance)
+}
+
+export function writeGlobalWorkspaceBinding(
+  workspacePath: string | null,
+  provenance?: PathProvenance,
+  store: Pick<Store, "store"> = getSettingsStore()
+): void {
+  const settings = store.store
+  if (workspacePath === null) delete settings.workspacePath
+  else settings.workspacePath = workspacePath
+  const bound = readPathProvenance(workspacePath, provenance)
+  if (bound) settings.workspacePathProvenance = bound
+  else delete settings.workspacePathProvenance
+  store.store = settings
+}
+
 const MODEL_RETRY_SETTINGS_KEY = "modelRetry"
 let modelRetrySettingsCache: ModelRetrySettings | undefined
 
@@ -3379,14 +3401,19 @@ export function getPlugins(): PluginMetadata[] {
     const content = readFileSync(PLUGINS_FILE, "utf-8")
     const parsed = JSON.parse(content) as unknown
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (item): item is PluginMetadata =>
-        item != null &&
-        typeof item === "object" &&
-        typeof (item as Record<string, unknown>).id === "string" &&
-        typeof (item as Record<string, unknown>).name === "string" &&
-        typeof (item as Record<string, unknown>).path === "string"
-    )
+    return parsed
+      .filter(
+        (item): item is PluginMetadata =>
+          item != null &&
+          typeof item === "object" &&
+          typeof (item as Record<string, unknown>).id === "string" &&
+          typeof (item as Record<string, unknown>).name === "string" &&
+          typeof (item as Record<string, unknown>).path === "string"
+      )
+      .map((item) => {
+        Reflect.deleteProperty(item, "designCodegen")
+        return item
+      })
   } catch {
     return []
   }

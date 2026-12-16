@@ -38,6 +38,7 @@ import {
   StableBoundedReadError
 } from "../services/stable-file-handle"
 import { LIBRARY_AGENT_PROFILES } from "./library"
+import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 
 /** execute/shell policy for an agent. none = no shell at all; read_only = only
  * provably read-only commands (gated by exec-policy's isReadOnlyShellCommand);
@@ -61,8 +62,7 @@ export interface AgentProfile {
   shellAccess: AgentShellAccess
 }
 
-/** The built-in tools an allowlist/denylist can govern in this project. Mirrors
- * the tools provided by deepagents' filesystem/todo middleware plus task_output. */
+/** Built-in tools that require an explicit match in a profile's tool allowlist. */
 const KNOWN_TOOLS = [
   "read_file",
   "write_file",
@@ -72,7 +72,8 @@ const KNOWN_TOOLS = [
   "glob",
   "grep",
   "task_output",
-  "write_todos"
+  "write_todos",
+  ...DESIGN_CAPABILITY_TOOL_NAMES
 ] as const
 
 /** Claude Code tool name → this project's tool name. Names absent here (e.g.
@@ -108,7 +109,7 @@ export function stripCustomModelPrefix(model: string): string {
 }
 
 /** Project-native NON-filesystem tool names a denylist must be able to name.
- * KNOWN_TOOLS (used by the allowlist math) only covers fs/exec tools, so without
+ * Without these entries,
  * this a project-native tool denylist entry would normalize to null, get
  * filtered out, and silently no-op. These names are blocked by exact match in
  * the guard (registryAgentBlockedTools spreads disallowedTools into its blocked
@@ -227,7 +228,7 @@ function deriveToolPolicy(fm: Record<string, string>): ToolPolicy {
     // Grant Bash's background result tools with execute. Both names normalize to
     // task_output for policy matching, and the explicit denylist still wins.
     if (allow.has("execute")) allow.add("task_output")
-    // Block every known fs tool AND every fixed non-fs side-effect tool
+    // Block every known allowlisted tool and every fixed non-fs side-effect tool
     // (code_exec / deferred bridge / orchestration) not in the allowlist, then
     // add explicit denies. Including the side-effect set is what makes a
     // `tools: Read, Bash` allowlist not silently keep the deferred bridge.

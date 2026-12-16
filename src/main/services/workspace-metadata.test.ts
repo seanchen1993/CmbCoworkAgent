@@ -6,6 +6,8 @@ import { LatestRequestGate } from "./latest-request-gate"
 import {
   bindThreadWorkspace,
   bindThreadWorktree,
+  clearThreadWorktreeBinding,
+  readThreadWorkspacePathProvenance,
   findCanonicalPersistedWorkspaceBindingConflict,
   findPersistedWorkspaceBindingConflict,
   matchesExpectedWorktreeIdentity,
@@ -135,6 +137,25 @@ describe("workspace metadata identity", () => {
     bindThreadWorkspace(metadata, "C:\\ordinary")
 
     expect(metadata).toEqual({ workspacePath: "C:\\ordinary" })
+  })
+
+  it("keeps approval for the exact unchanged binding and clears stale approval on replacement", () => {
+    const base = tmpdir()
+    const workspacePath = join(base, "workspace")
+    const checkoutPath = join(base, "checkout")
+    const proof = { path: workspacePath, canonicalPath: join(base, "verified") }
+    const metadata: Record<string, unknown> = { workspacePath }
+    bindThreadWorkspace(metadata, workspacePath, proof)
+    expect(readThreadWorkspacePathProvenance(metadata)).toEqual(proof)
+    bindThreadWorktree(metadata, { workspacePath, gitRoot: workspacePath, branch: "original" })
+    clearThreadWorktreeBinding(metadata)
+    expect(readThreadWorkspacePathProvenance(metadata)).toEqual(proof)
+    bindThreadWorkspace(metadata, checkoutPath)
+    expect(metadata).not.toHaveProperty("workspacePathProvenance")
+    bindThreadWorkspace(metadata, checkoutPath, proof)
+    expect(metadata).not.toHaveProperty("workspacePathProvenance")
+    bindThreadWorkspace(metadata, checkoutPath, { path: checkoutPath, canonicalPath: "relative" })
+    expect(metadata).not.toHaveProperty("workspacePathProvenance")
   })
 
   it("publishes path and worktree context together and rejects stale expected identities", () => {

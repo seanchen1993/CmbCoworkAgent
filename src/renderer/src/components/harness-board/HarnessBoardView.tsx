@@ -74,6 +74,7 @@ import {
   SkipForward,
   Trash2,
   Workflow,
+  X,
   Zap,
   CircleCheckBig,
   TriangleAlert,
@@ -231,11 +232,9 @@ import {
   findMarketPluginForAdapter,
   findSelectedAdapter
 } from "./project-dialog-plugin-visibility"
-import {
-  isImeComposing,
-  resolveNormalizedInputValue,
-  sanitizeHarnessNameInput
-} from "./harness-ime-input"
+import { sanitizeHarnessNameInput } from "./harness-ime-input"
+import { FeatureNameCandidateInput } from "./FeatureNameCandidateInput"
+import { filterDeployUnitMappings } from "./feature-create-utils"
 import {
   HARNESS_PROJECT_DETAIL_BATCH_SIZE,
   MAX_HARNESS_PROJECT_DETAIL_CACHE_ENTRIES,
@@ -3358,6 +3357,8 @@ function FeatureCreateDialog({
   localAgentmdDeployUnitMappings,
   rows,
   deployUnitMappingsLoading,
+  leanToken,
+  leanTokenLoading,
   selectedDeployUnitIds,
   creating,
   error,
@@ -3384,6 +3385,8 @@ function FeatureCreateDialog({
   localAgentmdDeployUnitMappings: string[]
   rows: HarnessDeployUnitMapping[]
   deployUnitMappingsLoading: boolean
+  leanToken: string
+  leanTokenLoading: boolean
   selectedDeployUnitIds: Set<string>
   creating: boolean
   error: string | null
@@ -3396,13 +3399,14 @@ function FeatureCreateDialog({
   onSubmit: (target: BotFeatureTarget | null) => void
 }): React.JSX.Element {
   const [pathPickerId, setPathPickerId] = useState<string | null>(null)
+  const [deployUnitSearch, setDeployUnitSearch] = useState("")
   const [dialogContentElement, setDialogContentElement] = useState<HTMLDivElement | null>(null)
   const workspaceInputRef = useRef<HTMLInputElement>(null)
   const dialogTitleRef = useRef<HTMLHeadingElement>(null)
   const [botTarget, setBotTarget] = useState<BotFeatureTarget | null>(null)
-  const isFeatureNameComposingRef = useRef(false)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
   const editing = mode === "edit"
+  const showLeanTokenHint = !editing && !leanTokenLoading && !leanToken.trim()
   const featureNameError =
     isFeatureNameComposing || !featureName.trim() ? null : getHarnessFeatureNameError(featureName)
   const selectedTemplate = selectedWorkflowTemplate(workflowConfig, workflowTemplate)
@@ -3413,6 +3417,10 @@ function FeatureCreateDialog({
   const localAgentmdDeployUnitMappingIds = new Set(localAgentmdDeployUnitMappings)
   const supportsSessionContextInjection = project?.supportsSessionContextInjection === true
   const selectableDeployUnitMappings = rows.filter((mapping) => mapping.deployUnitIdMapping.trim())
+  const filteredDeployUnitMappings = useMemo(
+    () => filterDeployUnitMappings(selectableDeployUnitMappings, deployUnitSearch),
+    [deployUnitSearch, selectableDeployUnitMappings]
+  )
   const needsWideDialog = selectableDeployUnitMappings.some(
     (mapping) =>
       selectedDeployUnitIds.has(mapping.deployUnitIdMapping) &&
@@ -3425,9 +3433,6 @@ function FeatureCreateDialog({
     "--feature-actions-width": needsWideDialog ? "14.5rem" : "7rem",
     "--feature-extra-width": needsWideDialog ? "7.5rem" : "0rem"
   } as React.CSSProperties
-  const selectedDeployUnitCount = selectableDeployUnitMappings.filter((mapping) =>
-    selectedDeployUnitIds.has(mapping.deployUnitIdMapping)
-  ).length
   const sessionContextProviderName =
     project?.harnessAdapter.name.trim() || project?.harnessAdapter.id.trim() || "插件"
   const sessionContextStatusText = supportsSessionContextInjection
@@ -3448,7 +3453,7 @@ function FeatureCreateDialog({
       .catch((error) => toast.error(cleanIpcError(error)))
   }
   const rowClassName =
-    "grid min-w-[calc(41.5rem+var(--feature-extra-width))] grid-cols-[1rem_minmax(0,1fr)_19rem_var(--feature-actions-width)] items-center gap-2 rounded-sm border border-transparent px-2 py-2 text-sm transition-colors hover:bg-muted/60"
+    "grid min-w-[calc(41.5rem+var(--feature-extra-width))] grid-cols-[1rem_minmax(0,1fr)_19rem_var(--feature-actions-width)] items-center gap-2.5 border-l-2 px-3 py-2.5 text-sm transition-colors"
   const defaultTab = "deploy-units"
   const workflowPanel = workflowLoading ? (
     <div className="flex min-h-32 items-center justify-center rounded-md border border-border bg-background text-sm text-muted-foreground">
@@ -3491,35 +3496,63 @@ function FeatureCreateDialog({
     </div>
   )
   const deployUnitPanel = (
-    <section className="grid min-w-0 gap-3 rounded-md border border-border bg-muted/30 p-3">
-      <div className="flex min-w-0 items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="h-auto min-w-0 px-0 py-0 text-xs"
-            disabled={creating}
-            onClick={onOpenDeployUnitSettings}
-          >
-            管理发布单元
-          </Button>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <div className="text-xs text-muted-foreground">已选择 {selectedDeployUnitCount} 个发布单元</div>
-        </div>
+    <section className="grid min-w-0 gap-2.5 rounded-md border border-border bg-muted/30 p-3">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        {!deployUnitMappingsLoading && selectableDeployUnitMappings.length > 0 ? (
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={deployUnitSearch}
+              onChange={(event) => setDeployUnitSearch(event.target.value)}
+              placeholder="搜索发布单元"
+              aria-label="搜索发布单元"
+              disabled={creating}
+              className="h-8 bg-background pl-8 pr-8 text-xs shadow-none transition-colors hover:border-primary/40 focus-visible:border-ring focus-visible:ring-0"
+            />
+            {deployUnitSearch && (
+              <button
+                type="button"
+                aria-label="清空发布单元搜索"
+                disabled={creating}
+                onClick={() => setDeployUnitSearch("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-sm p-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="min-w-0 flex-1" />
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-8 shrink-0 cursor-pointer gap-1.5 bg-background px-2.5 text-xs font-normal shadow-none hover:border-primary/40"
+          disabled={creating}
+          onClick={onOpenDeployUnitSettings}
+        >
+          <Settings className="size-3.5 text-muted-foreground" />
+          管理发布单元
+        </Button>
       </div>
-      <div className="max-h-72 overflow-auto rounded-md border border-border bg-background px-3 py-2">
+      <div className="h-64 overflow-auto rounded-md border border-border bg-background">
         {deployUnitMappingsLoading ? (
-          <div className="flex min-h-20 items-center justify-center text-sm text-muted-foreground">
+          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
             <Loader2 className="mr-2 size-4 animate-spin" />
             加载发布单元
           </div>
         ) : selectableDeployUnitMappings.length === 0 ? (
-          <div className="px-2 py-4 text-sm text-muted-foreground">没有已配置的发布单元</div>
+          <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">
+            没有已配置的发布单元
+          </div>
+        ) : filteredDeployUnitMappings.length === 0 ? (
+          <div className="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">
+            未找到匹配的发布单元
+          </div>
         ) : (
-          <>
-            {selectableDeployUnitMappings.map((mapping) => {
+          <div className="divide-y divide-border/70 border-b border-border/70">
+            {filteredDeployUnitMappings.map((mapping) => {
               const checked = selectedDeployUnitIds.has(mapping.deployUnitIdMapping)
               const candidate = catalogUnits.find(
                 (item) => item.deployUnitId.trim() === mapping.deployUnitId.trim()
@@ -3544,7 +3577,13 @@ function FeatureCreateDialog({
               return (
                 <div
                   key={mapping.deployUnitIdMapping}
-                  className={rowClassName}
+                  className={cn(
+                    rowClassName,
+                    !creating && "cursor-pointer",
+                    checked
+                      ? "border-l-primary bg-primary/[0.06] hover:bg-primary/[0.09]"
+                      : "border-l-transparent hover:bg-muted/60"
+                  )}
                   onClick={(event) => {
                     if (
                       creating ||
@@ -3562,16 +3601,28 @@ function FeatureCreateDialog({
                     checked={checked}
                     disabled={creating}
                     aria-label={`选择发布单元 ${mapping.deployUnitId}`}
-                    className="size-4 shrink-0 accent-primary"
+                    className="size-4 shrink-0 cursor-pointer accent-primary"
                     onChange={(event) =>
                       onDeployUnitToggle(mapping.deployUnitIdMapping, event.target.checked)
                     }
                   />
                   <span
-                    className="flex min-w-0 items-center gap-2"
+                    className="flex min-w-0 flex-col gap-0.5"
                     title={[mapping.deployUnitId, mapping.description].filter(Boolean).join(" · ")}
                   >
-                    <span className="min-w-0 flex-1 truncate">{mapping.deployUnitId}</span>
+                    <span
+                      className={cn(
+                        "min-w-0 truncate text-foreground",
+                        checked && "font-medium"
+                      )}
+                    >
+                      {mapping.deployUnitId}
+                    </span>
+                    {mapping.description?.trim() && (
+                      <span className="min-w-0 truncate text-xs text-muted-foreground">
+                        {mapping.description.trim()}
+                      </span>
+                    )}
                   </span>
                   <Popover
                     open={pathPickerId === mapping.deployUnitIdMapping}
@@ -3585,9 +3636,10 @@ function FeatureCreateDialog({
                         variant="outline"
                         disabled={creating || paths.length === 0}
                         aria-label={`${mapping.deployUnitId}代码库路径`}
-                        className="h-9 min-w-0 flex-1 justify-start gap-2 px-2 font-normal"
+                        className="h-9 min-w-0 flex-1 cursor-pointer justify-start gap-2 bg-background px-2.5 font-normal shadow-none hover:border-primary/40 hover:bg-muted/40"
                         title={mapping.localRepoPath}
                       >
+                        <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
                         <span
                           className={cn(
                             "min-w-0 flex-1 truncate text-left text-sm",
@@ -3682,15 +3734,24 @@ function FeatureCreateDialog({
                 </div>
               )
             })}
-          </>
+          </div>
         )}
       </div>
-      <div className="text-xs text-muted-foreground">{sessionContextStatusText}</div>
+      <div className="flex items-center gap-1.5 text-xs text-muted-foreground/85">
+        <Info className="size-3.5 shrink-0" />
+        <span>{sessionContextStatusText}</span>
+      </div>
     </section>
   )
 
   return (
-    <Dialog open={project !== null} onOpenChange={onOpenChange}>
+    <Dialog
+      open={project !== null}
+      onOpenChange={(open) => {
+        if (!open) setDeployUnitSearch("")
+        onOpenChange(open)
+      }}
+    >
       <DialogContent
         ref={setDialogContentElement}
         style={layoutStyle}
@@ -3720,69 +3781,79 @@ function FeatureCreateDialog({
             onSubmit(editing ? null : botTarget)
           }}
         >
-          <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
-            特性名称 *
-            <Input
+          <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <span>特性名称 *</span>
+              {showLeanTokenHint && (
+                <TooltipProvider delayDuration={150}>
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      disabled={creating}
+                      className="h-auto shrink-0 px-0 py-0 text-xs"
+                      onClick={onOpenDeployUnitSettings}
+                    >
+                      配置精益 token 即可关联特性
+                    </Button>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span
+                          tabIndex={0}
+                          aria-label="精益特性关联说明"
+                          className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground"
+                        >
+                          <Info className="size-3.5" />
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="z-[70]">
+                        目前支持需求 3.0 特性
+                      </TooltipContent>
+                    </Tooltip>
+                  </span>
+                </TooltipProvider>
+              )}
+            </div>
+            <FeatureNameCandidateInput
               value={featureName}
-              onCompositionStart={() => {
-                isFeatureNameComposingRef.current = true
-                setIsFeatureNameComposing(true)
-              }}
-              onCompositionEnd={(event) => {
-                isFeatureNameComposingRef.current = false
-                setIsFeatureNameComposing(false)
-                onChange(sanitizeHarnessNameInput(event.currentTarget.value))
-              }}
-              onBlur={(event) => {
-                if (!isFeatureNameComposingRef.current) return
-                isFeatureNameComposingRef.current = false
-                setIsFeatureNameComposing(false)
-                onChange(sanitizeHarnessNameInput(event.currentTarget.value))
-              }}
-              onChange={(event) => {
-                const composing = isImeComposing(
-                  isFeatureNameComposingRef.current,
-                  event.nativeEvent as InputEvent
-                )
-                onChange(
-                  resolveNormalizedInputValue(
-                    event.target.value,
-                    composing,
-                    sanitizeHarnessNameInput
-                  )
-                )
-              }}
-              placeholder="请输入特性名称"
-              className="bg-background shadow-none focus-visible:border-ring focus-visible:ring-0"
-              autoFocus={!editing}
+              projectCode={project?.projectCode ?? ""}
+              enabled={project !== null && !editing}
               disabled={creating || editing}
-              aria-invalid={featureNameError ? true : undefined}
+              autoFocus={!editing}
+              ariaInvalid={featureNameError ? true : undefined}
+              portalContainer={dialogContentElement}
+              onChange={onChange}
+              onComposingChange={setIsFeatureNameComposing}
             />
             {featureNameError && <span className="text-status-critical">{featureNameError}</span>}
-          </label>
+          </div>
           <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
             会话工作区 *
-            <Input
-              ref={workspaceInputRef}
-              readOnly
-              value={workspacePath}
-              title={workspacePath}
-              placeholder="请选择会话工作区路径"
-              aria-label="会话工作区"
-              aria-required="true"
-              disabled={creating}
-              className={cn(
-                "min-w-0 cursor-pointer bg-background text-foreground shadow-none focus-visible:border-ring focus-visible:ring-0",
-                workspacePath && "truncate text-left [direction:rtl]"
-              )}
-              onClick={pickWorkspace}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault()
-                  pickWorkspace()
-                }
-              }}
-            />
+            <div className="relative">
+              <FolderOpen className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={workspaceInputRef}
+                readOnly
+                value={workspacePath}
+                title={workspacePath}
+                placeholder="请选择会话工作区路径"
+                aria-label="会话工作区"
+                aria-required="true"
+                disabled={creating}
+                className={cn(
+                  "min-w-0 cursor-pointer bg-background pl-9 text-foreground shadow-none transition-colors hover:border-primary/40 focus-visible:border-ring focus-visible:ring-0",
+                  workspacePath && "truncate text-left [direction:rtl]"
+                )}
+                onClick={pickWorkspace}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault()
+                    pickWorkspace()
+                  }
+                }}
+              />
+            </div>
           </label>
           <TooltipProvider delayDuration={150}>
             <Tabs
@@ -8752,10 +8823,19 @@ export function HarnessBoardView({
   }, [])
 
   useEffect(() => {
-    if (projectModeTab === "settings" || selectedProjectId !== null || knowledgeDialogOpen) {
+    if (
+      projectModeTab === "settings" || selectedProjectId !== null || knowledgeDialogOpen ||
+      featureDialogProject !== null
+    ) {
       void loadLeanTokenConfig()
     }
-  }, [knowledgeDialogOpen, loadLeanTokenConfig, projectModeTab, selectedProjectId])
+  }, [
+    featureDialogProject,
+    knowledgeDialogOpen,
+    loadLeanTokenConfig,
+    projectModeTab,
+    selectedProjectId
+  ])
 
   const handleAddDeployUnitMapping = useCallback((): string => {
     const mapping = createEmptyDeployUnitMapping()
@@ -11871,6 +11951,8 @@ export function HarnessBoardView({
           onWorkspaceChange={setFeatureWorkspace}
           onSelectPath={handleSelectFeaturePath}
           deployUnitMappingsLoading={deployUnitMappingsLoading}
+          leanToken={leanTokenConfig.leanToken}
+          leanTokenLoading={leanTokenLoading}
           selectedDeployUnitIds={selectedDeployUnitIds}
           creating={featureDialogSubmitting}
           error={featureError}
@@ -11980,6 +12062,8 @@ export function HarnessBoardView({
           onWorkspaceChange={setFeatureWorkspace}
           onSelectPath={handleSelectFeaturePath}
           deployUnitMappingsLoading={deployUnitMappingsLoading}
+          leanToken={leanTokenConfig.leanToken}
+          leanTokenLoading={leanTokenLoading}
           selectedDeployUnitIds={selectedDeployUnitIds}
           creating={featureDialogSubmitting}
           error={featureError}
@@ -12381,6 +12465,8 @@ export function HarnessBoardView({
         onWorkspaceChange={setFeatureWorkspace}
         onSelectPath={handleSelectFeaturePath}
         deployUnitMappingsLoading={deployUnitMappingsLoading}
+        leanToken={leanTokenConfig.leanToken}
+        leanTokenLoading={leanTokenLoading}
         selectedDeployUnitIds={selectedDeployUnitIds}
         creating={featureDialogSubmitting}
         error={featureError}

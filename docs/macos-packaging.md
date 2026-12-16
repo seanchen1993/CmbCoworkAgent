@@ -4,9 +4,7 @@
 
 ## 构建与配置说明
 
-Windows、Linux 与 macOS CI `uat` 配置均使用现有 `scripts/env-crypt.mjs` 和仓库 Secret `ENV_ENCRYPTION_KEY` 解密 `.env`，再执行 `npm run build`（在线更新服务地址、灰度清单和验收步骤见 [macOS 在线更新发布](macos-online-update.md)）。手动触发 macOS CI 时也可切换 `macos_configuration=smoke` 使用空 `.env` 进行离线冒烟。
-
-Windows/Linux 的原生依赖重建、打包、上传和 `v*` tag 触发规则保持原样；macOS 增加 ARM64 原生依赖处理、DMG/便携 ZIP 打包、在线更新清单生成及包内运行检查。
+Windows、Linux 与 macOS 的 CI 均使用 `scripts/env-crypt.mjs` 和仓库 Secret `ENV_ENCRYPTION_KEY` 解密 `.env`，再执行 `npm run build`。构建时嵌入应用的配置可由产物接收者读取。在线更新服务地址和灰度配置见 [macOS 在线更新发布](macos-online-update.md)。
 
 ## 本地构建
 
@@ -14,33 +12,41 @@ Windows/Linux 的原生依赖重建、打包、上传和 `v*` tag 触发规则�
 
 ```bash
 npm ci --include=optional
+npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
 npm run dist:mac
 ```
 
 产物位于 `dist/`：
 
 - `CMBDevClaw-<version>-macos-arm64.dmg`
-- `CMBDevClaw-<version>-macos-arm64.zip`（包含完整 `.app`，保留执行权限）
+- `CMBDevClaw-<version>-macos-arm64.zip`（electron-builder 生成的本地应用 ZIP，包含完整 `.app`）
 - `mac-arm64/CMBDevClaw.app`
 
 已有 `out/` 时可使用 `npm run package:mac` 只打包。默认采用 ad-hoc 签名，无需 Apple 开发者证书；首次打开时可能需要在“系统设置 → 隐私与安全性”中允许打开。
 
 ## GitHub Actions
 
-在 **Build Electron App → Run workflow** 中选择当前分支，支持以下触发参数：
+在 **Build Electron App → Run workflow** 中选择目标分支和唯一参数 `platform`。
 
-| 参数                          | 说明                                                               |
-| ----------------------------- | ------------------------------------------------------------------ |
-| `platform`                    | `all`（默认，全平台）、`windows-and-linux` 或 `macos-arm64`        |
-| `macos_configuration`         | `uat`（默认，解密 `.env`）或 `smoke`（空 `.env` 离线冒烟）         |
-| `sign_macos`                  | 是否执行 Developer ID Application 签名与 Apple 公证（默认 `false`） |
-| `macos_recipient_certificate` | 可选：用于 CMS 加密交付产物的 PEM RSA 公钥证书                     |
+| `platform` | 构建平台 |
+| --- | --- |
+| `windows-and-linux`（默认） | Windows 和 Linux |
+| `macos-arm64` | ARM64 macOS |
+| `all` | Windows、Linux 和 ARM64 macOS |
 
-macOS job 使用 `macos-26` ARM64 runner、Node.js 22 和完整 optional dependencies，并在依赖安装后校验 `package.json` 的 `electronVersion` 与已安装的 `electron` 一致、执行 macOS updater 回归和 `npm run test:packaging`。构建后挂载 DMG、提取并验证应用，再使用 `ditto --norsrc` 生成不包含 `__MACOSX` 资源分叉元数据的便携 ZIP 并校验 `CMB_MACOS_UPDATE_ZIP` 整包更新单测与解压包签名。Actions artifacts 分别上传 DMG、便携 ZIP 与 `-update.json` 更新清单片段（若配置接收方证书则交付 `.cms` 加密包）；推送 `v*` tag 会创建草稿 Release（手动 `workflow_dispatch` 仅上传 Actions artifacts，避免与 tag 发布竞争）。
+macOS job 使用 `macos-26` ARM64 runner、Node.js 22 和 `MACOSX_DEPLOYMENT_TARGET=13.0`。安装根目录和 `apps/design-canvas` 的依赖（含 optional dependencies）后，校验 `package.json` 的 `electronVersion` 与已安装的 `electron` 一致，并执行 macOS updater 回归和 `npm run test:packaging`。打包后挂载 DMG 并提取应用，使用 `ditto -c -k --norsrc --keepParent` 生成便携 ZIP，再执行 `CMB_MACOS_UPDATE_ZIP` 整包更新测试和解压包签名校验。
+
+macOS CI 直接上传以下三个文件，`<signing>` 为 `adhoc` 或 `notarized`。
+
+- `CMBDevClaw-<version>-macos-arm64-<signing>.dmg`
+- `CMBDevClaw-<version>-macos-arm64-<signing>-portable.zip`
+- `CMBDevClaw-<version>-macos-arm64-<signing>-update.json`
+
+在线更新使用 CI 生成的便携 ZIP 和对应的 `-update.json`。手动构建通过 Actions artifacts 交付，每项可直接下载。推送 `v*` tag 会构建所有平台，macOS 的三个文件也会作为同名附件上传到草稿 Release。
 
 ## 可选的正式签名和公证
 
-默认不需要 Apple Secrets。需要正式签名时，在手动触发勾选 `sign_macos=true` 并配置以下 Secrets：
+默认使用 ad-hoc 签名。正式签名和公证由仓库变量 `MACOS_SIGN_AND_NOTARIZE` 控制，手动构建和 `v*` tag 构建均使用此设置。在 **Settings → Secrets and variables → Actions → Variables** 将其设为 `true`，并配置以下 Secrets。
 
 | Secret                 | 内容                                                                                  |
 | ---------------------- | ------------------------------------------------------------------------------------- |
@@ -59,7 +65,7 @@ npm run test:packaging
 npm run test:mac-package -- dist/mac-arm64/CMBDevClaw.app --bundle-only
 ```
 
-打包回归检查覆盖 helper 权限修复、原生模块加载路径、缺失或错误架构产物失败，以及 Windows/Linux 打包后处理。CI 对 DMG 提取的应用始终执行 `--bundle-only` 校验，对解压后的便携 ZIP 在 `uat` 模式下执行 `--bundle-only`、在 `smoke` 模式下运行完整界面与终端检查：验证签名、ARM64 架构、可执行权限、`app.asar` 入口与设计资源/宠物资源完整性，并使用包内 Electron 实际执行 `ripgrep`、`out/main/code-exec-helper.js`（`node:vm`）、`sharp` WebP 编解码、`git-push-terminal-host.js`、`node-pty` 和 unpacked `pty-host.js`。
+打包回归检查覆盖 helper 权限修复、原生模块加载路径、缺失或错误架构产物失败，以及 Windows/Linux 打包后处理。CI 对 DMG 提取的应用和便携 ZIP 解压后的应用均执行签名验证和 `--bundle-only` 校验。包内校验涵盖 ARM64 架构、可执行权限、`app.asar` 入口与设计及宠物资源完整性，并使用包内 Electron 实际执行 `ripgrep`、`out/main/code-exec-helper.js`（`node:vm`）、`sharp` WebP 编解码、`git-push-terminal-host.js`、`node-pty` 和 unpacked `pty-host.js`。
 
 `scripts/smoke-macos-package.mjs` 是包内运行验证脚本，不是独立的构建环境。省略 `--bundle-only` 还可启动窗口，验证无 Mods 残留的 preload 接口（`threads`、`design` 与 `mods === false`）、本地回环在线更新下载及终端 IPC；该检查使用临时用户目录、代理配置和假的 Claude CLI。
 

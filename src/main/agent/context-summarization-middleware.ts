@@ -61,6 +61,8 @@ export interface CmbSummarizationMiddlewareOptions {
   projectArchiveHistory?: (messages: BaseMessage[]) => BaseMessage[]
   /** Application estimates for the selected outbound images, indexed by message. */
   getImageTokenEstimates?: (messages: BaseMessage[], context?: ChatImageRequestContext) => number[]
+  projectMessages?: (messages: BaseMessage[]) => BaseMessage[]
+  projectedImageTokens?: (messages: BaseMessage[]) => number
   model: string | BaseChatModel | BaseLanguageModel
   /**
    * Optional non-thinking model used only after a summary response contains no
@@ -1434,7 +1436,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       tools: Array.isArray(tools) ? tools : undefined,
       omitHistoryImages: imageRequestContexts.getStore()?.omitHistoryImages
     }).reduce((sum, tokens) => sum + tokens, 0)
-    return countTokensApproximately(countedMessages, toolsArray) + imageTokens
+    return countTokensApproximately(countedMessages, toolsArray) + imageTokens +
+      (systemMessage ? options.projectedImageTokens?.(messages) ?? 0 : 0)
   }
 
   function reportedUsageTokens(message: AIMessage): { total: number; input: number | null } | null {
@@ -2672,9 +2675,10 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
               throw new Error("无法更新当前会话的附件历史档案，请重试")
           }
         }
-        const effectiveMessages = event
+        const rawEffectiveMessages = event
           ? [event.summaryMessage, ...messages.slice(event.cutoffIndex)]
           : messages
+        const effectiveMessages = options.projectMessages?.(rawEffectiveMessages) ?? rawEffectiveMessages
         if (effectiveMessages.length === 0) return handler(request)
 
         const resolvedModel = await getChatModel()
@@ -2750,6 +2754,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           imageTokenEstimator: "configured_or_fallback_estimate_per_selected_image",
           systemAndToolsEstimatedTokens: countTotalTokens([], request.systemMessage, request.tools),
           estimatedTokensAfterArgumentTrimming: totalTokens,
+          proactiveProjectionApplied: effectiveMessages !== rawEffectiveMessages,
           argumentTrimmingApplied: truncateModified,
           ...triggerTokens,
           tokenEstimationMultiplier,
@@ -2781,7 +2786,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
             resolvedFallbackModel,
             maxInputTokens,
             owner,
-            effectiveMessages,
+            rawEffectiveMessages,
             diagnostics,
             rejectedRequest,
             event,

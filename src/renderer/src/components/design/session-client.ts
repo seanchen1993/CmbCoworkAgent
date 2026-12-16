@@ -1,3 +1,5 @@
+import type { CanvasAttachment } from "../../../../shared/design-canvas"
+import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import { isDesignUiPatch } from "../../../../shared/design-ui-patch"
 import {
   createDesignState,
@@ -6,6 +8,9 @@ import {
   type DesignSessionSnapshot,
   type DesignSessionSeed,
   type DesignRunRequest,
+  type DesignBriefAnswer,
+  type DesignBriefConfirmation,
+  type DesignOutputMode,
   type SessionMeta,
   type TabState
 } from "../../../../shared/managed-design-session"
@@ -16,6 +21,13 @@ import { compareDesignSessionOrder, withDesignSessionOrder } from "../../../../s
 import { setRequirementNavigation } from "@/lib/requirement-product-store"
 
 /** One client per renderer, not per DesignView. Sequenced snapshots make reconnect idempotent. */
+export function designPageAssetRequest(assets: readonly DesignPageAssetRef[]) {
+  return assets.length ? {
+    pageAssetIds: [...new Set(assets.map(({ assetId }) => assetId))],
+    pageAssetNotes: Object.fromEntries(assets.map(({ assetId, role, note }) => [assetId, { role: role ?? "content-image", note }]))
+  } : {}
+}
+
 export class DesignSessionClient {
   private readonly snapshots = new Map<string, DesignSessionSnapshot>()
   private readonly metas = new Map<string, SessionMeta>()
@@ -36,7 +48,25 @@ export class DesignSessionClient {
   private readonly versions = new Map<string, number>()
   private readonly openVersions = new Map<string, number>()
 
+  private canvasAttachment?: CanvasAttachment
+
   constructor(private readonly api: DesignSessionApi) {}
+
+  setCanvasAttachment(attachment: CanvasAttachment) {
+    this.canvasAttachment = attachment
+  }
+
+  getCanvasAttachment(sessionId: string) {
+    return this.canvasAttachment?.sessionId === sessionId ? this.canvasAttachment : undefined
+  }
+
+  clearCanvasAttachment(attachment: CanvasAttachment) {
+    if (this.canvasAttachment?.attachmentId === attachment.attachmentId) this.canvasAttachment = undefined
+  }
+
+  async flushCanvas() {
+    if (this.canvasAttachment) await window.api.design.canvas.flush(this.canvasAttachment)
+  }
 
   connect(): void {
     if (this.connected) return
@@ -220,6 +250,13 @@ export class DesignSessionClient {
       )
     })
   }
+  seedCanvasModel(id: string, selectedModelId: string, isCurrent: () => boolean) {
+    return this.enqueue(id, async () => {
+      return isCurrent() && this.get(id)?.state.selectedModelId === null
+        ? this.sendPatch(id, { selectedModelId }) : undefined
+    })
+  }
+
   patch(
     id: string,
     patch: Partial<TabState>,
@@ -250,6 +287,13 @@ export class DesignSessionClient {
     }
     return this.enqueue(id, () => this.sendPatch(id, patch, meta))
   }
+  rename(id: string, title: string, expectedTitle?: string): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.rename) throw new Error("当前应用不支持设计稿改名")
+      return this.apply(await this.api.rename({ id, title, expectedTitle }))
+    })
+  }
+
   tweak(id: string, command: DesignTweakCommand): Promise<DesignSessionSnapshot> {
     return this.enqueue(id, async () => {
       if (!this.api.tweak) throw new Error("当前应用不支持新版微调，请更新应用")
@@ -288,6 +332,30 @@ export class DesignSessionClient {
     return this.enqueue(request.designSessionId, async () => {
       if (isCurrent()) return this.apply(await this.api.start(request))
       return undefined
+    })
+  }
+  setOutputMode(id: string, mode: DesignOutputMode) {
+    return this.enqueue(id, async () => {
+      if (!this.api.setOutputMode) throw new Error("当前应用不支持切换输出格式")
+      return this.apply(await this.api.setOutputMode(id, mode))
+    })
+  }
+  saveBriefAnswer(answer: DesignBriefAnswer) {
+    return this.enqueue(answer.sessionId, async () => {
+      if (!this.api.saveBriefAnswer)
+        return this.sendPatch(answer.sessionId, {
+          answers: {
+            ...this.get(answer.sessionId)?.state.answers,
+            [answer.questionId]: answer.value
+          }
+        })
+      return this.apply(await this.api.saveBriefAnswer(answer))
+    })
+  }
+  confirmBrief(command: DesignBriefConfirmation) {
+    return this.enqueue(command.sessionId, async () => {
+      if (!this.api.confirmBrief) throw new Error("当前应用不支持确认澄清")
+      return this.apply(await this.api.confirmBrief(command))
     })
   }
   async open(id: string, refresh = false): Promise<DesignSessionSnapshot> {
@@ -339,12 +407,14 @@ export async function createPromptDesignSession(input: {
   title: string
   prompt: string
   attachment?: FileAttachment
+  outputMode?: "html" | "vector"
 }): Promise<string> {
   const id = `ds_${crypto.randomUUID().slice(0, 8)}`
   const now = Date.now()
   const state = createDesignState()
   state.inputValue = input.prompt
   state.attachedFiles = input.attachment ? [input.attachment] : null
+  state.outputMode = input.outputMode ?? "html"
   await getDesignSessionClient().create({
     id,
     meta: {

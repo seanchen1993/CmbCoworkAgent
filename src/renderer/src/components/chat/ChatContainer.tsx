@@ -1,3 +1,5 @@
+import { findDesignHandoffSkill, referencedDesignSnapshots, removeDesignSnapshotDirectives,
+  validateDesignDraft, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { prepareBtwComposerFocus } from "@/lib/btw-composer-focus"
@@ -46,6 +48,8 @@ import {
   ChatUserImagePresentationContext
 } from "./chat-presentation-context"
 import { AttachmentReceipt, MessageImageGallery } from "./MessageImageGallery"
+import type { SnapshotRef } from "../../../../shared/design-capability"
+import { DesignAttachmentChips } from "./DesignAttachmentChips"
 import { QueuedMessageActions } from "./QueuedMessageActions"
 import { projectBotExecution } from "@/lib/bot-execution-visibility"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
@@ -107,7 +111,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
-import { selectThreadSummary, useAppStore } from "@/lib/store"
+import { isThreadDeletionPending, isThreadRetired, selectThreadSummary, useAppStore } from "@/lib/store"
 import { GitChangeNotice } from "@/components/git/GitChangeNotice"
 import {
   consumePendingHarnessNextAction,
@@ -169,7 +173,8 @@ import { BackgroundTaskStatus } from "./BackgroundTaskStatus"
 import { getCreatedTime } from "@/lib/message-bubble-timing"
 import { SandboxModeSwitcher } from "./SandboxModeSwitcher"
 import { MemorySessionSwitcher } from "./MemorySessionSwitcher"
-import { ThreadRemoteAccessSwitcher } from "./ThreadRemoteAccessSwitcher"
+import { ThreadRemoteAccessBadge, ThreadRemoteAccessSwitcher } from "./ThreadRemoteAccessSwitcher"
+import { useThreadRemoteAccess } from "@/lib/builtin-robot-remote-access"
 import { OutputStyleSwitcher } from "./OutputStyleSwitcher"
 import { WorkspacePicker } from "./WorkspacePicker"
 import { TaskCommitBindingControl } from "../git/TaskCommitBindingControl"
@@ -333,7 +338,7 @@ import {
   runFrozenImageOutbox,
   type ImageSendPhase
 } from "@/lib/image-outbox"
-import { threadIncarnationKey } from "../../../../shared/thread-incarnation"
+import { matchesThreadIncarnationSnapshot, threadIncarnationKey } from "../../../../shared/thread-incarnation"
 import {
   getQueuedModelContent,
   getQueuedDisplayContent,
@@ -2137,10 +2142,16 @@ export function ChatContainer({
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const yoloModeLoaded = yoloModeLoadState === "loaded"
   const yoloModeLoadFailed = yoloModeLoadState === "failed"
+  const remoteAccess = useThreadRemoteAccess(
+    visible && !composerReadOnly && surface !== "btw" ? currentThread : null
+  )
+  const showYoloBadge = yoloMode || yoloModeLoadFailed
   const composerRightClearanceClass = composerEnvironmentRailCollapsed
-    ? yoloMode || yoloModeLoadFailed
-      ? "pr-20"
-      : "pr-12"
+    ? showYoloBadge && remoteAccess?.enabled
+      ? "pr-32"
+      : showYoloBadge || remoteAccess?.enabled
+        ? "pr-20"
+        : "pr-12"
     : null
   const [systemPromptPreviewAllowed, setSystemPromptPreviewAllowed] = useState(false)
   const [glowVisible, setGlowVisible] = useState(false)
@@ -2588,6 +2599,8 @@ export function ChatContainer({
     harnessAgentmdLoadStatus,
     currentModel,
     draftInput: input,
+    pendingDesignHandoffs,
+    setDesignHandoff,
     draftPromptHistoryCursor,
     draftBotReplyTo,
     draftBotMentions,
@@ -7080,6 +7093,183 @@ export function ChatContainer({
     [clearCapabilityQuery, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
   )
 
+  const ownsDesignHandoffComposer = useAppStore(
+    (state) =>
+      state.mainView === "thread" &&
+      state.currentThreadId === threadId &&
+      !state.showCustomizeView
+  )
+  const designHandoffReady =
+    surface === "default" &&
+    visible &&
+    ownsDesignHandoffComposer &&
+    !readOnly &&
+    !managedTurn &&
+    Boolean(workspacePath) &&
+    !historyLoading &&
+    !historyRestorationPending &&
+    !historyRestorationFailed
+  const canUseDesignHandoff =
+    designHandoffReady && !isLoading && !pendingUserInput && !pendingApproval
+  const canPrefillDesignHandoff =
+    canUseDesignHandoff &&
+    !input.trim() &&
+    !hasPendingFilePayload &&
+    !selectedSkill &&
+    !selectedBuiltinBrowser &&
+    !draftBotReplyTo &&
+    !draftBotMentions?.length
+
+  const applyDesignHandoff = useCallback(
+    async (
+      handoff: DesignComposerHandoff,
+      action: "prefill" | "insert" | "prompt",
+      isAvailable: () => boolean
+    ) => {
+      const currentDraft = () => {
+        const app = useAppStore.getState()
+        const thread = selectThreadSummary(app, threadId)
+        const draft = threadContext.getThreadState(threadId)
+        if (
+          !canUseDesignHandoff ||
+          !isAvailable() ||
+          !chatViewMountedRef.current ||
+          readOnlyRef.current ||
+          managedTurnRef.current ||
+          app.mainView !== "thread" ||
+          app.showCustomizeView ||
+          app.currentThreadId !== threadId ||
+          !thread ||
+          isThreadRetired(threadId) ||
+          isThreadDeletionPending(threadId) ||
+          handoff.threadId !== threadId ||
+          handoff.workspacePath !== draft.workspacePath ||
+          thread.metadata?.workspacePath !== handoff.workspacePath ||
+          !matchesThreadIncarnationSnapshot(threadDraftIncarnation(thread), handoff.incarnation) ||
+          Date.parse(handoff.expiresAt) <= Date.now() ||
+          draft.pendingDesignHandoffs?.[handoff.snapshotId] !== handoff ||
+          draft.historyLoading ||
+          draft.historyRestorationPending ||
+          draft.historyRestorationFailed ||
+          draft.scheduledTaskLoading ||
+          draft.pendingUserInput ||
+          draft.pendingApproval ||
+          isComposingRef.current ||
+          threadContext.getStreamData(threadId).isLoading ||
+          liveSubmitPreparingThreads.has(threadId)
+        )
+          return
+        return draft
+      }
+
+      const before = currentDraft()
+      if (!before) return
+      const requestedSkill = action === "prompt" ? undefined : handoff.skill
+      const existingSkill = before.draftSkill
+      if (
+        action === "prefill" &&
+        (before.draftInput.trim() ||
+          before.draftAttachments.length ||
+          before.draftMentionedWorkspaceFiles.length ||
+          existingSkill ||
+          before.draftBuiltinBrowser ||
+          before.draftBotReplyTo ||
+          before.draftBotMentions?.length)
+      )
+        return
+      if (
+        requestedSkill &&
+        (before.draftBuiltinBrowser ||
+          (existingSkill &&
+            (existingSkill.name !== requestedSkill.name ||
+              existingSkill.path !== requestedSkill.path)))
+      ) {
+        toast.info("当前草稿已有技能或能力。可仅插入设计提示。")
+        return
+      }
+
+      let skill: NonNullable<typeof selectedSkill> | undefined
+      if (requestedSkill) {
+        try {
+          const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion)
+          if (!currentDraft()) return
+          if (isSkillCatalogFresh(catalog, useAppStore.getState().pluginVersion)) {
+            const { skills, disabledSkillIds } = projectChatSkillCatalog(catalog)
+            const match = findDesignHandoffSkill(requestedSkill, skills, disabledSkillIds)
+            if (match) skill = { name: match.name, path: match.path, restored: true }
+          }
+        } catch {
+          if (!currentDraft()) return
+        }
+        if (!skill) {
+          toast.info("所选技能暂不可用。可仅插入设计提示，或重试。")
+          return
+        }
+      }
+
+      const latest = currentDraft()
+      if (
+        !latest ||
+        latest.draftInput !== before.draftInput ||
+        latest.draftSkill !== before.draftSkill ||
+        latest.draftBuiltinBrowser !== before.draftBuiltinBrowser ||
+        (action === "prefill" &&
+          (latest.draftAttachments.length ||
+            latest.draftMentionedWorkspaceFiles.length ||
+            latest.draftBotReplyTo ||
+            latest.draftBotMentions?.length))
+      )
+        return
+      const text = latest.draftInput.trim()
+        ? latest.draftInput + "\n\n" + handoff.prompt
+        : handoff.prompt
+      if (text.trim().length > MAX_INPUT_CHARS) {
+        toast.error("插入后会超过消息长度上限。可复制提示后编辑。")
+        return
+      }
+      const actions = threadContext.getThreadActions(threadId)
+      actions.setDraftInput(text)
+      if (skill && !existingSkill) actions.setDraftSkill(skill)
+      actions.setDesignHandoff(handoff.snapshotId)
+    },
+    [canUseDesignHandoff, threadContext, threadId]
+  )
+
+  const confirmDesignHandoff = useCallback((ref: SnapshotRef) => {
+    const draft = threadContext.getThreadState(threadId)
+    const handoff = draft.pendingDesignHandoffs?.[ref.snapshotId]
+    if (handoff && draft.workspacePath &&
+      (handoff.workspacePath !== draft.workspacePath || handoff.expiresAt !== ref.expiresAt)) {
+      threadContext.getThreadActions(threadId).setDesignHandoff(ref.snapshotId, {
+        ...handoff, workspacePath: draft.workspacePath, expiresAt: ref.expiresAt
+      })
+    }
+  }, [threadContext, threadId])
+
+  const [rejectedDesignDraft, setRejectedDesignDraft] = useState<{
+    threadId: string
+    ids: string[]
+    text: string
+    queuedId?: string
+  }>()
+
+  const visibleRejectedDesignDraft = rejectedDesignDraft?.threadId === threadId &&
+    (rejectedDesignDraft.queuedId
+      ? queuedMessages.find(message => message.id === rejectedDesignDraft.queuedId)?.text
+      : input.trim()) === rejectedDesignDraft.text ? rejectedDesignDraft : undefined
+  useEffect(() => {
+    if (rejectedDesignDraft && !visibleRejectedDesignDraft) {
+      setRejectedDesignDraft(current => current === rejectedDesignDraft ? undefined : current)
+    }
+  }, [rejectedDesignDraft, visibleRejectedDesignDraft])
+
+  const clearRejectedDesignDraft = useCallback((text: string, queuedId?: string) => {
+    setRejectedDesignDraft(current =>
+      current?.threadId === threadId && current.text === text && current.queuedId === queuedId
+        ? undefined : current
+    )
+  }, [threadId])
+
   async function openSideQuestion(question: string, clearComposer = true) {
     if (question.length > MAX_INPUT_CHARS) {
       toast.error(`辅助问题超过 ${MAX_INPUT_CHARS.toLocaleString()} 字符，请精简后发送。`)
@@ -7502,7 +7692,9 @@ export function ChatContainer({
     setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
   }, [compactEnabled, recordCompactTurnOutcome, setError])
 
-  const handleSubmit = async (e: Pick<Event, "preventDefault">, defaultText = ""): Promise<void> => {
+  const handleSubmit = async (
+    e: Pick<Event, "preventDefault">, defaultText = "", correctedDesignText?: string
+  ): Promise<void> => {
     e.preventDefault()
     const liveComposerSource = () => {
       const draft = threadContext.getThreadState(threadId)
@@ -7526,11 +7718,14 @@ export function ChatContainer({
       setError("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
       return
     }
-    const submissionParts = inlineEnabled && !defaultText ? inline.parts(input) : undefined
+    const submitInput = correctedDesignText ?? input
+    const submissionParts = inlineEnabled && !defaultText ? inline.parts(submitInput) : undefined
     const trimmedInput = defaultText || (submissionParts
-      ? submissionParts.map(part => part.type === "text" ? part.text : "").join("") : input).trim()
+      ? submissionParts.map(part => part.type === "text" ? part.text : "").join("") : submitInput).trim()
     const legacyError = (inlineEnabled || surface === "bot") && !v2WriteEnabled && legacyLiteralAttachmentError(trimmedInput)
     if (legacyError) { setError(legacyError); return }
+    const designReferences = referencedDesignSnapshots(trimmedInput)
+    const keepDesignDraft = designReferences.length > 0
     if (!defaultText && isBtwInput) {
       void openSideQuestion(trimmedInput.replace(/^\/(?:btw|side)\s*/i, ""))
       return
@@ -7702,6 +7897,16 @@ export function ChatContainer({
     let releaseImageSource: (() => void) | undefined
 
     try {
+      if (keepDesignDraft) {
+        const problem = await validateDesignDraft(threadId, designReferences)
+        if (problem) {
+          setRejectedDesignDraft({ threadId, ids: designReferences, text: trimmedInput })
+          setError(problem)
+          return
+        }
+        if (!defaultText && threadContext.getThreadState(threadId).draftInput.trim() !== trimmedInput) return
+        setRejectedDesignDraft(undefined)
+      }
       const pendingApprovalRecord = pendingApproval as unknown as Record<string, unknown> | null
       if (
         pendingApproval &&
@@ -7874,7 +8079,7 @@ export function ChatContainer({
       const retainTextFiles = inlineEnabled && !submissionParts &&
         (claimedAttachments.some(file => file.content.length || file.fileInfoOnly) ||
           mentionedFiles.length > 0 || trimmedInput.includes("@"))
-      const keepComposerDraft = keepImageDraft || retainTextFiles || Boolean(submissionParts &&
+      const keepComposerDraft = keepDesignDraft || keepImageDraft || retainTextFiles || Boolean(submissionParts &&
         (claimedAttachments.length || mentionedFiles.length || trimmedInput.includes("@") || /<\/?attachment\b/i.test(trimmedInput)))
       let imageSource: string | undefined
       // A retained text draft can also re-enter through the queue while the
@@ -7882,7 +8087,7 @@ export function ChatContainer({
       if (keepComposerDraft && !managedTurn && !sideComposer) {
         const state = threadContext.getThreadState(threadId)
         if (state.draftAttachments !== claimedAttachments || state.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
-            (!defaultText && state.draftInput.trim() !== input.trim())) return
+            (!defaultText && state.draftInput.trim() !== submitInput.trim())) return
         imageSource = imageComposerSource(state, inlineEnabled ? inline.semanticParts(state.draftInput) : undefined)
         releaseImageSource = claimImageComposer(threadId, workspacePath, imageSource)
         if (!releaseImageSource) return
@@ -8221,7 +8426,7 @@ export function ChatContainer({
         // A pending drop changes the layout without changing the visible text.
         // Expanding a long paste changes the visible text without editing the message.
         const unchangedText = imageSource === undefined
-          ? currentDraft.draftInput === input : liveComposerSource() === imageSource
+          ? currentDraft.draftInput === submitInput : liveComposerSource() === imageSource
         if (!sideComposer && !managedTurn && keepComposerDraft && !defaultText &&
             (!unchangedText || currentDraft.draftAttachments !== claimedAttachments ||
               currentDraft.draftMentionedWorkspaceFiles !== claimedMentionedFiles)) return
@@ -8399,9 +8604,10 @@ export function ChatContainer({
       }
 
       if (isBtwSubmissionBlocked(threadId)) return
-      const sideUserMessageId = sideComposer && shouldAppendVisibleUserMessage ? crypto.randomUUID() : undefined
+      const deferredUserMessageId = (sideComposer || keepDesignDraft) && shouldAppendVisibleUserMessage
+        ? crypto.randomUUID() : undefined
       let visibleUserMessage: Message | null = null
-      if (shouldAppendVisibleUserMessage && !sideComposer) {
+      if (shouldAppendVisibleUserMessage && !sideComposer && !keepDesignDraft) {
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
         const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
@@ -8413,7 +8619,7 @@ export function ChatContainer({
         })
         visibleUserMessage = await visibleUserMessagePromise
       }
-      const hookTurnId = sideUserMessageId ?? visibleUserMessage?.id
+      const hookTurnId = deferredUserMessageId ?? visibleUserMessage?.id
 
       const shouldGenerateTitleForGoalSet =
         isGoalSlashInput &&
@@ -8457,13 +8663,14 @@ export function ChatContainer({
       // that should lift a Stop-driven pause, not merely having reached past the
       // early-return guards (a later failed attempt, e.g. MAX_INPUT_CHARS or a
       // held lock, would otherwise un-suppress without anything having sent).
-      if (!sideComposer) clearSubmittedReply()
+      if (!sideComposer && !keepDesignDraft) clearSubmittedReply()
       setQueueAutoDrainSuppressed(false)
       // Payload preparation and the optimistic bubble are committed. A later
       // Enter is now new input and should queue behind the held run lock even
       // before useStream propagates isLoading.
-      if (shouldLockSubmit && !sideComposer) liveSubmitPreparingThreads.delete(threadId)
+      if (shouldLockSubmit && !sideComposer && !keepDesignDraft) liveSubmitPreparingThreads.delete(threadId)
       let sidePromptAccepted = false
+      let designPromptAccepted = false
       try {
         history?.preview()
         await stream.submit(
@@ -8472,10 +8679,19 @@ export function ChatContainer({
           },
           {
             trackCompactOutcome: compactEnabled,
+            onSubmitError: keepDesignDraft ? () => {
+              if (!designPromptAccepted && currentThreadIdRef.current === threadId) {
+                setRejectedDesignDraft({ threadId, ids: designReferences, text: trimmedInput })
+              }
+            } : undefined,
             onPromptAccepted: (sideComposer || keepComposerDraft || history) ? acceptedWorkspace => {
-              if (sideUserMessageId && !isBtwSubmissionBlocked(threadId)) {
+              if (keepDesignDraft) {
+                designPromptAccepted = true
+                clearRejectedDesignDraft(trimmedInput)
+              }
+              if (deferredUserMessageId && !isBtwSubmissionBlocked(threadId)) {
                 sidePromptAccepted = true
-                void appendVisibleUserMessageWithTime(displayContent, { id: sideUserMessageId,
+                void appendVisibleUserMessageWithTime(displayContent, { id: deferredUserMessageId,
                   controls: composedDraft.attachmentInputs?.partsV2 ? composedDraft : undefined, layoutV2: composedDraft.attachmentInputs })
                 clearClaimedDraft()
                 liveSubmitPreparingThreads.delete(threadId)
@@ -8494,6 +8710,7 @@ export function ChatContainer({
                 chat_images: composedDraft.chatImages,
                 ...(composedDraft.attachmentInputs?.partsV2 ? { attachment_inputs: composedDraft.attachmentInputs,
                   attachment_delivery: composedDraft.attachmentConsent } : {}),
+                ...(keepDesignDraft ? { referenced_design_snapshot_ids: designReferences } : {}),
                 agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
                 ...(hookTurnId ? { hook_turn_id: hookTurnId } : {})
               }
@@ -8502,10 +8719,10 @@ export function ChatContainer({
         )
       } finally {
         setActiveTurnStartTime(null)
-        if (sideUserMessageId && !sidePromptAccepted && !isBtwSubmissionBlocked(threadId)) {
+        if (sideComposer && deferredUserMessageId && !sidePromptAccepted && !isBtwSubmissionBlocked(threadId)) {
           // Stop can drop the receipt after the user row was committed. Stream
           // settlement syncs the row, so consume only this draft after checking its ID.
-          const durable = await confirmBtwMessageDurable(threadId, sideUserMessageId)
+          const durable = await confirmBtwMessageDurable(threadId, deferredUserMessageId)
           if (!isBtwSubmissionBlocked(threadId)) {
             if (durable) {
               clearClaimedDraft()
@@ -8624,14 +8841,22 @@ export function ChatContainer({
         unpin: async id => { await window.api.file.updateImageOwners({ action: "unpin", ...scope, messageId: id }) },
         replace: entry => threadContext.getThreadActions(threadId).replaceQueuedImage(message, entry)
       })
-      if (replaced) { clearImageQueueError(message.id); setQueueAutoDrainSuppressed(false) }
+      if (replaced) {
+        clearImageQueueError(message.id)
+        if (rejectedDesignDraft?.queuedId === message.id && !referencedDesignSnapshots(updated.text).length) {
+          setRejectedDesignDraft(undefined)
+          clearError()
+        }
+        setQueueAutoDrainSuppressed(false)
+      }
     } catch (error) {
       setError(error instanceof Error ? error.message : "图片草稿恢复失败。")
     } finally {
       editingImageIds.delete(message.id)
       setQueuePumpTick(tick => tick + 1)
     }
-  }, [clearImageQueueError, getQueuedMessage, setError, setQueueAutoDrainSuppressed, threadContext, threadId])
+  }, [clearError, clearImageQueueError, getQueuedMessage, rejectedDesignDraft?.queuedId, setError,
+    setQueueAutoDrainSuppressed, threadContext, threadId])
 
   const saveEditingQueuedMessage = useCallback(async (): Promise<void> => {
     if (!editingQueueId) return
@@ -8656,7 +8881,7 @@ export function ChatContainer({
     const quotes = sideComposer ? readBtwReferences(message.text).quotes : []
     // A reference, attachment, or skill can supply the entire draft payload.
     const hasNonTextPayload =
-      quotes.length > 0 || Boolean(message.attachmentInputs?.files.length) ||
+      quotes.length > 0 || Boolean(message.chatImages?.length) || Boolean(message.attachmentInputs?.files.length) ||
       Boolean(message.attachmentModelBlocks?.trim()) || Boolean(message.skillBlock?.trim())
     if (!nextBody.trim() && !hasNonTextPayload && !parts?.some(part => part.type === "attachment")) return
     // Mirror handleSubmit's hard cap. A freshly-composed draft is already checked
@@ -8907,6 +9132,16 @@ export function ChatContainer({
       const current = getQueuedMessage(message.id)
       if (!current || current.handoffRequestedAt || current.botExplicitSkill || current.imageDelivery ||
           current.attachmentInputs || current.botAttachmentSubmission || current.chatImages?.length) return
+      const ids = referencedDesignSnapshots(current.text)
+      if (ids.length) {
+        const problem = await validateDesignDraft(threadId, ids)
+        if (getQueuedMessage(current.id) !== current) return
+        if (problem) {
+          setRejectedDesignDraft({ threadId, ids, text: current.text, queuedId: current.id })
+          setError(problem)
+          return
+        }
+      }
       // Claim ownership before crossing the IPC boundary. This synchronously
       // blocks local editing, reordering, and auto-drain while main is deciding
       // whether it can accept the steer.
@@ -8997,6 +9232,7 @@ export function ChatContainer({
       hasActiveGoalRunning,
       promoteQueuedMessage,
       setQueueAutoDrainSuppressed,
+      setError,
       threadMessages,
       threadId,
       updateQueuedMessage
@@ -9017,6 +9253,18 @@ export function ChatContainer({
         return
       }
       if (!stream) return
+      const designReferences = referencedDesignSnapshots(queued.text)
+      const validateQueuedDesign = async () => {
+        const problem = await validateDesignDraft(threadId, designReferences)
+        if (getQueuedMessage(queued.id) !== queued) return false
+        if (!problem) {
+          setRejectedDesignDraft(previous => previous?.queuedId === queued.id ? undefined : previous)
+          return true
+        }
+        setRejectedDesignDraft({ threadId, ids: designReferences, text: queued.text, queuedId: queued.id })
+        setError(problem)
+        return false
+      }
       let delivery = queued.imageDelivery
       const queueImageIds = queued.chatImages?.map(ref => ref.id)
       if (queueImageIds?.length && !delivery) {
@@ -9088,6 +9336,15 @@ export function ChatContainer({
             status: () => window.api.file.chatImageSubmissionStatus(imageScope),
             canSend,
             send: async (request, id) => {
+              if (designReferences.length) {
+                const problem = await validateDesignDraft(threadId, designReferences)
+                if (!canSend()) return
+                if (problem) {
+                  setRejectedDesignDraft({ threadId, ids: designReferences, text: entry.text, queuedId: entry.id })
+                  setError(problem)
+                  throw new Error(problem)
+                }
+              }
               setPhase("submitted")
               setActiveTurnStartTime(Date.now())
               clearFinishedWorkflowRun()
@@ -9097,10 +9354,15 @@ export function ChatContainer({
                 onCompactWorkFinished: id => { workUserMessageId = id },
                 onSubmitError: error => {
                   transportError = error instanceof Error ? error : new Error(String(error))
+                  if (!acknowledged && designReferences.length && currentThreadIdRef.current === threadId) {
+                    setRejectedDesignDraft({ threadId, ids: designReferences, text: entry.text, queuedId: entry.id })
+                    setError(transportError.message)
+                  }
                 },
                 onPromptAccepted: () => {
                   if (acknowledged) return
                   acknowledged = true
+                  if (designReferences.length) clearRejectedDesignDraft(entry.text, entry.id)
                   setPhase("accepted")
                   const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
                   void appendVisibleUserMessageWithTime(display, { id, controls: entry.attachmentInputs?.partsV2 ? entry : undefined, layoutV2: entry.attachmentInputs,
@@ -9113,7 +9375,8 @@ export function ChatContainer({
                 config: { configurable: { thread_id: threadId, hook_turn_id: id, chat_images: entry.chatImages,
                   attachment_delivery: request.attachmentDelivery, attachment_inputs: entry.attachmentInputs,
                   legacy_frozen_image_replay: !request.attachmentDelivery || undefined,
-                  model_id: request.modelId, agent_mode: request.mode } }
+                  model_id: request.modelId, agent_mode: request.mode,
+                  ...(designReferences.length ? { referenced_design_snapshot_ids: designReferences } : {}) } }
               })
               if (transportError) throw transportError
             },
@@ -9327,6 +9590,7 @@ export function ChatContainer({
       // the authoritative queue still contains the exact same version and it
       // has not been handed to the active run. No await occurs between this
       // check and deletion, so the claim is atomic on the renderer event loop.
+      if (designReferences.length && !await validateQueuedDesign()) return
       const currentQueued = getQueuedMessage(queued.id)
       if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued)) return
       if (draftForSubmission !== queued && (currentQueued !== queued || !chatViewMountedRef.current ||
@@ -9347,17 +9611,18 @@ export function ChatContainer({
         if (saved?.imageDelivery?.frozen === frozen) await sendFrozenImage(saved, scope)
         return
       }
-      deleteQueuedMessage(queued.id)
+      if (!designReferences.length) deleteQueuedMessage(queued.id)
       // Reuse the draft's own id for the optimistic bubble. If stream.submit below
       // throws, the catch re-parks this same draft and the pump retries it — without
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
       // a new orphaned "ghost" user bubble behind every attempt (appendMessage upserts
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
-      await appendVisibleUserMessageWithTime(displayContent, {
+      const appendQueued = () => appendVisibleUserMessageWithTime(displayContent, {
         id: queued.id,
         controls: queued.attachmentInputs?.partsV2 ? queued : undefined, layoutV2: queued.attachmentInputs,
         contextLabel: queued.contextLabel
       })
+      if (!designReferences.length) await appendQueued()
       if (isBtwSubmissionBlocked(threadId)) {
         removeLocalMessage(queued.id)
         prependQueuedMessage(queued)
@@ -9384,8 +9649,20 @@ export function ChatContainer({
       try {
         await stream.submit({ messages: [{ type: "human", content: fullMessage }] }, {
           trackCompactOutcome: compactEnabled,
+          onSubmitError: designReferences.length ? () => {
+            if (!promptAccepted && currentThreadIdRef.current === threadId) {
+              setRejectedDesignDraft({ threadId, ids: designReferences, text: queued.text, queuedId: queued.id })
+            }
+          } : undefined,
           onPromptAccepted: () => {
             promptAccepted = true
+            if (designReferences.length) {
+              clearRejectedDesignDraft(queued.text, queued.id)
+              if (getQueuedMessage(queued.id) === queued) {
+                deleteQueuedMessage(queued.id)
+                void appendQueued()
+              }
+            }
             // Queued sends can reuse the ID of a previous run, even after a mode switch.
             const stoppedGuideIds = forgetCompactStopBeforeGuideReply(threadId, queued.id)
             const clearPreviousOutcome = retryingAbnormalTurn || compactStopRestorePending || stoppedGuideIds.length > 0
@@ -9407,6 +9684,7 @@ export function ChatContainer({
               chat_images: draftForSubmission.chatImages,
               ...(draftForSubmission.attachmentInputs?.partsV2 ? { attachment_inputs: draftForSubmission.attachmentInputs,
                 attachment_delivery: draftForSubmission.attachmentConsent } : {}),
+              ...(designReferences.length ? { referenced_design_snapshot_ids: designReferences } : {}),
               agent_mode: submitAgentMode === "multi" ? "normal" : submitAgentMode,
               hook_turn_id: queued.id
             }
@@ -9427,6 +9705,7 @@ export function ChatContainer({
       appendVisibleUserMessageWithTime,
       canChangeAgentMode,
       clearFinishedWorkflowRun,
+      clearRejectedDesignDraft,
       currentModel,
       currentThread,
       deleteQueuedMessage,
@@ -11043,6 +11322,34 @@ export function ChatContainer({
       {!historyOnly && threadError && !isLoading && (
         <>
           <ChatErrorCard error={threadError} detail={errorDetail} onDismiss={handleDismissError} />
+          {visibleRejectedDesignDraft && (
+            <button type="button" className="mx-4 mb-3 self-start rounded-full border px-4 py-2 text-sm hover:bg-muted"
+              onClick={event => {
+                const { ids, text, queuedId } = visibleRejectedDesignDraft
+                const queued = queuedId ? getQueuedMessage(queuedId) : undefined
+                const current = queuedId ? queued?.text : threadContext.getThreadState(threadId).draftInput.trim()
+                if (current !== text) return
+                const edited = removeDesignSnapshotDirectives(text, ids)
+                if (queued?.imageDelivery?.frozen) {
+                  startEditingQueuedMessage(queued)
+                  setEditingQueueText(edited)
+                  return
+                }
+                setRejectedDesignDraft(undefined)
+                clearError()
+                if (queued) {
+                  if (edited || queued.attachmentModelBlocks || queued.skillBlock ||
+                    queued.builtinBrowser || queued.chatImages?.length) {
+                    updateQueuedMessage(queued.id, { text: edited })
+                  } else {
+                    deleteQueuedMessage(queued.id)
+                  }
+                } else {
+                  setInput(edited)
+                  if (edited || hasPendingFilePayload) void handleSubmit(event, "", edited)
+                }
+              }}>移除引用后发送</button>
+          )}
           {managedTurn?.configureModel &&
             !models.some((model) => model.id === currentModel && model.available) && (
               <button
@@ -12288,6 +12595,9 @@ export function ChatContainer({
                           </Tooltip>
                         </TooltipProvider>
                       ) : null}
+                      {remoteAccess?.enabled && !composerEnvironmentRailCollapsed && (
+                        <ThreadRemoteAccessBadge />
+                      )}
                       <Popover open={composerSettingsOpen} onOpenChange={setComposerSettingsOpen}>
                         <TooltipProvider delayDuration={180}>
                           <Tooltip>
@@ -12415,10 +12725,13 @@ export function ChatContainer({
                                 {(agentMode === "normal" || agentMode === "multi") && (
                                   <OutputStyleSwitcher threadId={threadId} disabled={isLoading} />
                                 )}
-                                <ThreadRemoteAccessSwitcher
-                                  threadId={threadId}
-                                  onOpenSettings={handleOpenRobotSettings}
-                                />
+                                {remoteAccess && (
+                                  <ThreadRemoteAccessSwitcher
+                                    key={threadId}
+                                    access={remoteAccess}
+                                    onOpenSettings={handleOpenRobotSettings}
+                                  />
+                                )}
                                 {surface === "default" && (
                                   <div className="contents" ref={setCommitSettingsContainer} />
                                 )}
@@ -12517,32 +12830,24 @@ export function ChatContainer({
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
-                                aria-label={
-                                  yoloModeLoadFailed
-                                    ? "YOLO 状态读取失败，显示环境栏"
-                                    : yoloMode
-                                      ? "YOLO 模式已开启，显示环境栏"
-                                      : "显示环境栏"
-                                }
+                                aria-label={[
+                                  yoloModeLoadFailed ? "YOLO 状态读取失败" : yoloMode && "YOLO 模式已开启",
+                                  remoteAccess?.enabled && "当前会话已接入招乎",
+                                  "显示环境栏"
+                                ].filter(Boolean).join("，")}
                                 aria-expanded={false}
                                 onClick={() => handleComposerEnvironmentRailCollapsedChange(false)}
-                                className="absolute right-3 top-2.5 z-20 inline-flex h-7 min-w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                className="absolute right-3 top-2.5 z-20 inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                               >
-                                {yoloModeLoadFailed ? (
+                                {showYoloBadge && (
                                   <span className="inline-flex h-[18px] items-center gap-0.5 rounded-full bg-status-warning/15 px-1 text-[10px] font-normal leading-none text-status-warning hover:bg-status-warning/20">
-                                    <CircleAlert className="size-2.5" />
-                                    YOLO?
-                                    <ChevronUp className="size-2.5" />
+                                    {yoloModeLoadFailed ? <CircleAlert className="size-2.5" /> : <Zap className="size-2.5" />}
+                                    {yoloModeLoadFailed ? "YOLO?" : "YOLO"}
+                                    {!remoteAccess?.enabled && <ChevronUp className="size-2.5" />}
                                   </span>
-                                ) : yoloMode ? (
-                                  <span className="inline-flex h-[18px] items-center gap-0.5 rounded-full bg-status-warning/15 px-1 text-[10px] font-normal leading-none text-status-warning hover:bg-status-warning/20">
-                                    <Zap className="size-2.5" />
-                                    YOLO
-                                    <ChevronUp className="size-2.5" />
-                                  </span>
-                                ) : (
-                                  <ChevronUp className="size-3.5" />
                                 )}
+                                {remoteAccess?.enabled && <ThreadRemoteAccessBadge collapsed />}
+                                {!showYoloBadge && !remoteAccess?.enabled && <ChevronUp className="size-3.5" />}
                               </button>
                             </TooltipTrigger>
                             <TooltipContent side="top" sideOffset={6}>
@@ -12665,6 +12970,23 @@ export function ChatContainer({
                             <span className="text-xs text-status-warning">已达到附件数量上限（{MAX_ATTACHMENTS} 个）</span>
                           )}
                         </div>
+                      )}
+                      {surface === "default" && !managedTurn && workspacePath && (
+                        <DesignAttachmentChips
+                          key={JSON.stringify([threadId, workspacePath])}
+                          threadId={threadId}
+                          running={isLoading}
+                          input={input}
+                          setInput={setInput}
+                          handoffs={pendingDesignHandoffs}
+                          prefillReady={designHandoffReady}
+                          canPrefill={canPrefillDesignHandoff}
+                          canApplyHandoff={canUseDesignHandoff}
+                          onApplyHandoff={applyDesignHandoff}
+                          onClearHandoff={setDesignHandoff}
+                          onConfirmAttachment={confirmDesignHandoff}
+                          className={composerRightClearanceClass ?? undefined}
+                        />
                       )}
                       {/* Textarea */}
                       {managedTurn?.mentionOptions ? (
