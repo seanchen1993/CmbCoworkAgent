@@ -446,22 +446,6 @@ function formatLocator(selector: string, source: LocatorSource, includeOccurrenc
   return `page.${chooseLocatorVariant(locators, source)}`
 }
 
-// 项目适配器：将 Playwright 录制器直接产出的内部 selector 格式化为
-// 可写入录制动作的 locator 链。这里不再重新推断 role、label 等项目字段。
-export function formatPlaywrightSelector(
-  selector: string,
-  framePath?: string[]
-): string {
-  const locators = asLocators(
-    "javascript",
-    buildFullSelector(framePath, selector),
-    false,
-    20,
-    '"'
-  )
-  return chooseLocatorVariant(locators, { framePath })
-}
-
 function resolveInternalPlaywrightLocator(
   source: LocatorSource,
   options: LocatorBuildOptions = {}

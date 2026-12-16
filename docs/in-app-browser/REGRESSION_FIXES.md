@@ -8,6 +8,14 @@
 
 ## 历史修复记录
 
+### 2026-12-16：清理上游录制接入后的无引用入口
+
+- 问题表现：录制和回放改由 Playwright 执行后，项目仍保留无调用方的导出入口及两个辅助函数。
+- 根因：迁移时保留了旧的公共导出，后续脚本编辑与续录流程并不使用它们。
+- 修复方式：删除无引用的 `playwright-codegen/index.ts`、`formatPlaywrightSelector` 和 `extractScriptRecordingVariableNames`，并移除已不可达的 `legacy recorded flow` 测试名分支；保留当前脚本编辑、脚本解析及上游 Codegen 的实际依赖。
+- 回归测试：`npm run typecheck:node`、`npm run typecheck:web` 和录制、脚本编辑相关 32 项 Vitest 测试均通过。
+- 相关文件：`src/main/browser/record/common/playwright-codegen/index.ts`、`src/main/browser/record/common/playwright-codegen/projectLocatorAdapter.ts`、`src/shared/browser-script-recording.ts`。
+
 ### 2026-12-07：录制脚本点击隐藏的单选框和开关时回放超时
 
 - 问题表现：录制脚本对页面中零尺寸的 radio/checkbox input 调用 `click()`，Playwright 已找到节点，但等待可见性直至超时；旧脚本还可能对文件 input 调用 `fill('C:\\fakepath\\...')`。

@@ -45,6 +45,10 @@ let sessionNumber = 0
 let pendingNavigation: { url?: string; expiresAt: number } | null = null
 const listeners = new Set<(session: BrowserRecordingSession) => void>()
 
+// npm Playwright 的 _startRecording 负责采集动作，但 sink 只返回单步代码，
+// 没有公开的 API 可将选中页面的 Action[] 生成完整 Playwright Test 脚本。
+// 直接拼接回调代码曾产生 page1 与测试中的 page 不匹配；因此这里复用
+// 从上游复制的 Codegen 生成器。若上游提供公开的完整脚本 API，可替换此处。
 function generateUpstreamTest(actions: ActionInContext[]) {
   return generateCode(actions, new JavaScriptLanguageGenerator(true), {
     browserName: "chromium",

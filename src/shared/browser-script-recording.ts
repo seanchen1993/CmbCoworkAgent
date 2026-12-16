@@ -1389,21 +1389,6 @@ function generateScriptRecordingActionLines(
   return lines
 }
 
-export function extractScriptRecordingVariableNames(script: string): string[] {
-  const variableNames = new Set<string>(
-    extractScriptRecordingVariables(script).map((variable) => `变量-${variable.displayName}`)
-  )
-
-  for (const match of script.matchAll(/变量(?:_[\p{L}\p{N}_]+|\d+)/gu)) {
-    const identifier = match[0]
-    variableNames.add(
-      identifier.startsWith("变量_") ? toPromptVariableName(identifier) : identifier
-    )
-  }
-
-  return Array.from(variableNames)
-}
-
 export function extractScriptRecordingVariables(script: string): ScriptRecordingVariable[] {
   const variables: ScriptRecordingVariable[] = []
   const seenIdentifiers = new Set<string>()
@@ -1467,7 +1452,6 @@ export function generateScriptRecording(
   actions: BrowserRecordedAction[],
   options: ScriptRecordingOptions = {}
 ): string {
-  const source = options.source ?? actions[0]?.source ?? "script"
   const scriptedActions = actions
   const variableDescriptorMap = buildVariableDescriptorMap(
     scriptedActions,
@@ -1489,8 +1473,6 @@ export function generateScriptRecording(
     lines.length > 0
       ? lines.map((line) => `  ${line}`).join("\n")
       : "  // No supported Playwright browser actions were recorded."
-  const testName = source === "script" ? "recorded script flow" : "legacy recorded flow"
-
   const deviceViewportMetadata = options.deviceViewport
     ? `\n// cmb-browser-device-viewport: ${Math.round(options.deviceViewport.width)}x${Math.round(options.deviceViewport.height)}`
     : ""
@@ -1499,7 +1481,7 @@ export function generateScriptRecording(
 
 ${variableDeclarations ? `${variableDeclarations}\n` : ""}
 
-test(${quote(testName)}, async ({ page }) => {
+test("recorded script flow", async ({ page }) => {
   // Review generated locators before committing this test.
 ${body}
 });
