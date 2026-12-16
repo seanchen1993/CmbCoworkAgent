@@ -79,6 +79,16 @@ describe("Playwright Test playback on the in-app CDP page", () => {
     expect(getBrowserScriptExecutionState().status).toBe("completed")
   }, 30_000)
 
+  it("replays a recorded fakepath upload when the file is beside the recorded page", async () => {
+    await executeRecordingScriptInBuiltinBrowser({ script: `import { test, expect } from '@playwright/test';
+      test('recorded upload', async ({ page }) => {
+        await page.goto(${JSON.stringify(`file://${path.join(fixtureDirectory, "register.html")}`)});
+        await page.locator('#avatar').fill('C:\\\\fakepath\\\\img.png');
+        await expect(page.locator('#fileName')).toContainText('img.png');
+      });` })
+    expect(getBrowserScriptExecutionState().status).toBe("completed")
+  }, 30_000)
+
   it("resolves relative upload paths from the supplied workspace", async () => {
     await executeRecordingScriptInBuiltinBrowser({
       workspacePath: fixtureDirectory,

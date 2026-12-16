@@ -8,6 +8,22 @@
 
 ## 历史修复记录
 
+### 2026-12-07：录制脚本点击隐藏的单选框和开关时回放超时
+
+- 问题表现：录制脚本对页面中零尺寸的 radio/checkbox input 调用 `click()`，Playwright 已找到节点，但等待可见性直至超时；旧脚本还可能对文件 input 调用 `fill('C:\\fakepath\\...')`。
+- 根因：页面以可见 label 包裹隐藏 input；浏览器提供的 `fakepath` 无法定位原始文件，不能作为上传路径。
+- 修复方式：在统一的回放兼容 adapter 中，对这些录制的选择控件点击在 input 不可见时转向外层 label；对不可恢复的 fakepath 上传尽早给出明确错误，要求用真实路径和 `setInputFiles()` 修正。动态头像文本定位器依赖上传完成后的页面状态，不能脱离真实上传步骤安全改写。
+- 回归测试：兼容 adapter、上游录制、脚本解析和回放服务共 35 项 Vitest 测试通过；遗留的未定义 recorder 调用及回放状态类型问题已在后续修正。
+- 相关文件：`src/main/browser/record/common/recording-compatibility-adapter.ts`、`src/main/browser/record/common/browser-script-execution-service.ts`、`tests/browser/record/common/recording-compatibility-adapter.test.ts`。
+
+### 2026-12-16：本地页面录制的文件上传伪路径无法回放
+
+- 问题表现：录制脚本调用 `fill('C:\\fakepath\\img.png')`，回放 adapter 只能报伪路径错误；实际图片与录制页面 `register2.html` 位于同一目录。
+- 根因：浏览器只暴露文件名和伪路径，不能从伪路径本身得到原路径；回放没有核对录制页面及工作区附近是否存在同名文件。
+- 修复方式：回放前在录制的 `file://` 页面目录、当前本地页面目录和工作区根目录依次查找同名文件，确认是普通文件后将该步转换为 `setInputFiles(绝对路径)`。没有找到时提示具体文件名，并明确要求把文件直接放入当前工作区根目录（不搜索工作区子目录）、保持文件名不变后重试。
+- 回归测试：adapter、上游录制、脚本解析与回放服务共 37 项 Vitest 测试通过，覆盖真实 Runner 上传和未找到文件的报错；`npm run typecheck:node` 通过。
+- 相关文件：`src/main/browser/record/common/recording-compatibility-adapter.ts`、`src/main/browser/record/common/browser-script-execution-service.ts`、`tests/browser/record/common/recording-compatibility-adapter.test.ts`、`tests/browser/browser-script-execution-service.test.ts`。
+
 ### 2026-10-19：录制脚本点击 Ant Design 单选按钮时发生 strict mode 冲突
 
 - 问题表现：录制脚本使用全页面 `getByText(..., { exact: true })` 点击单选项；当 iframe 内表格也出现相同文字时，一个 locator 命中多个元素，回放报 `strict mode violation`。
@@ -75,3 +91,11 @@
 - 修复方式：将 `outputDir` 指向回放临时目录，随回放清理；Windows 使用 `taskkill /T /F` 结束 Runner 进程树。
 - 回归测试：`npx vitest run tests/browser/browser-script-execution-service.test.ts`；`npx tsc --noEmit`。Windows 进程树行为仍需 Windows 环境实测。
 - 相关文件：`src/main/browser/record/common/browser-script-execution-service.ts`、`tests/browser/browser-script-execution-service.test.ts`。
+
+### 2026-12-02：录制工具栏出现在主界面和 Pet
+
+- 问题表现：调用 npm Playwright 的 `_startRecording` 后，录制工具栏除了内置浏览器，也出现在应用主界面和 Pet 窗口。
+- 根因：程序化 recorder 按 Playwright `BrowserContext` 安装录制脚本和工具栏；经 CDP 接入 Electron 时，这些页面被当前 recorder 覆盖。
+- 修复方式：保留 npm Playwright 录制与上游 Codegen 脚本生成，在主界面、Pet 和内置浏览器页面隐藏 Playwright 的 `x-pw-glass` 浮层。内置浏览器每次文档加载时重新应用样式，以覆盖页面导航。此修复只隐藏界面，不改变脚本注入范围或相关内存开销。
+- 回归验证：`npx tsc --noEmit`、`npm run build`、上游录制相关 8 项 Vitest 测试通过；仍需重新实测内置浏览器和 Pet 的隐藏效果。
+- 相关文件：`src/renderer/src/index.css`、`src/main/pet.ts`、`src/main/browser/core/browser-service.ts`。

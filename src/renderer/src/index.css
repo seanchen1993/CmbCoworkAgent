@@ -49,6 +49,11 @@
   width: anchor-size(--side-chat-panel width, 0px);
 }
 
+/* The app renderer is a CDP target, but only the built-in browser shows recorder UI. */
+x-pw-glass {
+  display: none !important;
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.85); }

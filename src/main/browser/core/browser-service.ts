@@ -1149,6 +1149,12 @@ export class BrowserService {
     const webContents = session.view.webContents
     const emit = (): void => this.emitState(session.id)
 
+    webContents.on("dom-ready", () => {
+      void webContents.insertCSS("x-pw-glass { display: none !important; }").catch((error) => {
+        console.warn(`${BROWSER_SERVICE_LOG_PREFIX} failed to hide recorder overlay`, error)
+      })
+    })
+
     webContents.on("did-start-loading", () => {
       session.error = undefined
       session.consoleEntries = []
@@ -1161,7 +1167,7 @@ export class BrowserService {
     webContents.on("page-title-updated", () => {
       emit()
     })
-    webContents.on("console-message", (details, level, message, line, sourceId) => {
+    webContents.on("console-message", (_details, level, message, line, sourceId) => {
       session.consoleEntries = appendBrowserConsoleEntry(session.consoleEntries, {
         id: `${session.id}:${session.nextConsoleEntryId++}`,
         timestamp: new Date().toISOString(),
@@ -1183,7 +1189,6 @@ export class BrowserService {
         session.error = permissionError
       }
       recordScriptNavigation(url, "implicit")
-      ensureScriptRecorder()
       emit()
     })
     webContents.on("did-navigate-in-page", (_event, _url, isMainFrame) => {
