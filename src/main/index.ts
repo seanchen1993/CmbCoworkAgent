@@ -1320,7 +1320,7 @@ if (browserNativeMessagingHostLaunch) {
     registerManagedLinkHandlers(ipcMain)
     registerPetHandlers(ipcMain)
     registerUserInputHandlers(ipcMain)
-    registerBuiltinRobotHandlers(ipcMain)
+    registerBuiltinRobotHandlers(ipcMain, trustedTaskRenderer)
     browserService = registerBuiltinBrowserIpc(ipcMain, () => mainWindow, browserCdpPort)
 
     ipcMain.on(APP_ATTENTION_CHANNEL, (event, payload: unknown) => {

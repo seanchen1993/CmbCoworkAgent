@@ -1,3 +1,4 @@
+import type { DesignSessionSettings } from "../../../../shared/managed-design-session"
 import type { CanvasAttachment } from "../../../../shared/design-canvas"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import { isDesignUiPatch } from "../../../../shared/design-ui-patch"
@@ -379,6 +380,22 @@ export class DesignSessionClient {
   stop(id: string): Promise<DesignSessionSnapshot> {
     return this.enqueue(id, async () => this.apply(await this.api.stop(id)))
   }
+  patchSettings(id: string, patch: Partial<DesignSessionSettings>): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.patchSettings) throw new Error("当前应用不支持设计会话设置")
+      const snapshot = this.get(id)
+      if (!snapshot) throw new Error("设计会话已关闭")
+      try {
+        return this.apply(await this.api.patchSettings({
+          id, patch, expectedRevision: snapshot.settingsRevision ?? 0
+        }))
+      } catch (error) {
+        if (this.opened.has(id)) await this.api.open(id).then((latest) => this.apply(latest)).catch(() => {})
+        throw error
+      }
+    })
+  }
+
   setWorkspace(id: string, path: string): Promise<DesignSessionSnapshot> {
     return this.enqueue(id, async () => this.apply(await this.api.setWorkspace(id, path)))
   }

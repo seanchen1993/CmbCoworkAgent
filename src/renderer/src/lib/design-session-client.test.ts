@@ -378,3 +378,24 @@ it("serializes page-image chips as IDs and user metadata only", async () => {
   })
   expect(designPageAssetRequest([])).toEqual({})
 })
+
+
+it("serializes settings with the latest server revision before starting a run", async () => {
+  const h = fixture()
+  await h.client.initialize([])
+  h.client.ingest(snapshot(1, "快照"))
+  const calls: number[] = []
+  h.api.patchSettings = vi.fn(async ({ expectedRevision, patch }) => {
+    calls.push(expectedRevision)
+    return {
+      ...snapshot(expectedRevision + 2, "设置"),
+      settingsRevision: expectedRevision + 1,
+      settings: { memoryEnabled: true, outputStyle: "default", ...patch }
+    }
+  })
+  const first = h.client.patchSettings("ds_a", { memoryEnabled: true })
+  const second = h.client.patchSettings("ds_a", { outputStyle: "learning" })
+  await Promise.all([first, second])
+  expect(calls).toEqual([0, 1])
+  expect(h.client.get("ds_a")?.settings).toEqual({ memoryEnabled: true, outputStyle: "learning" })
+})

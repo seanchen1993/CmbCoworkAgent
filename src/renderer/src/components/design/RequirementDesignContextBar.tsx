@@ -281,7 +281,7 @@ export function RequirementDesignContextBar({
         <button
           type="button"
           onClick={() => sessionListRef.current?.scrollBy({ left: -260, behavior: "smooth" })}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-white hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
+          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background-elevated hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
           aria-label="查看前面的设计会话"
         >
           <ChevronLeft className="size-3.5" />
@@ -306,7 +306,7 @@ export function RequirementDesignContextBar({
             return (
               <div
                 key={designEntry.htmlId}
-                className={`flex h-8 max-w-80 shrink-0 items-center rounded-md border bg-white transition-colors dark:bg-background-elevated ${
+                className={`flex h-8 max-w-80 shrink-0 items-center rounded-md border bg-background-elevated transition-colors dark:bg-background-elevated ${
                   active ? "border-primary/60 ring-1 ring-primary/20" : "border-slate-200 hover:border-primary/40 dark:border-border"
                 }`}
               >
@@ -352,7 +352,7 @@ export function RequirementDesignContextBar({
         <button
           type="button"
           onClick={() => sessionListRef.current?.scrollBy({ left: 260, behavior: "smooth" })}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-white hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
+          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background-elevated hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
           aria-label="查看更多设计会话"
         >
           <ChevronRight className="size-3.5" />
@@ -392,7 +392,7 @@ export function RequirementDesignContextBar({
         <button
           type="button"
           onClick={() => returnToRequirementConversation(entry.requirementId)}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-[11px] font-medium text-foreground transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:border-border dark:bg-background-elevated dark:hover:bg-background-interactive"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-background-elevated px-3 text-[11px] font-medium text-foreground transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:border-border dark:bg-background-elevated dark:hover:bg-background-interactive"
         >
           <ArrowLeft className="size-3" />
           {isRemote ? "返回需求列表" : "返回需求"}

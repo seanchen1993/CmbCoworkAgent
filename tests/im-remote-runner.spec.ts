@@ -754,7 +754,33 @@ const tests: Array<[string, () => void | Promise<void>]> = [
   ]
 ]
 
+async function testDesignTargetUsesItsOwnLane(): Promise<void> {
+  const context = await createContext()
+  try {
+    const workspaceRevision = 2
+    const design = { kind: "thread", subjectKind: "design", threadId: target.threadId,
+      targetId: "design-target", title: "Design", workspaceRevision,
+      grantId: "design-grant", grantVersion: 1, workspacePath: target.workspacePath } as const
+    await context.conversations.registerTarget("conversation-1", design, { activate: true })
+    const incoming = eventFixture(1)
+    await context.events.receiveEvent(incoming, design)
+    const event = await context.events.queueEvent(incoming.eventId)
+    const gateway = new TestGateway()
+    const runner = new ImRemoteRunner({
+      gateway, eventStore: context.events, conversationState: context.conversations,
+      readDesignSession: () => ({ busy: true, workspaceRevision, workspacePath: design.workspacePath,
+        title: design.title, artifactRevision: 0, hasPendingApproval: false })
+    })
+    assert.equal(await runner.invoke(event, new AbortController().signal), "deferred_thread_busy")
+    assert.equal(context.events.getEvent(event.eventId)?.targetSnapshot?.targetId, design.targetId)
+  } finally {
+    context.database.close()
+  }
+}
+
 async function main(): Promise<void> {
+  await testDesignTargetUsesItsOwnLane()
+  console.log("PASS testDesignTargetUsesItsOwnLane")
   for (const [name, test] of tests) {
     await test()
     console.log(`PASS ${name}`)

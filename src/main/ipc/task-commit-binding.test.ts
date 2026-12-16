@@ -1,3 +1,5 @@
+import { DesignSessionStore } from "../services/design/session-store"
+import { createDesignState } from "../../shared/managed-design-session"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
@@ -430,7 +432,7 @@ describe("persisted task commit grants on upgrade", { timeout: 30_000 }, () => {
       const stale = await invoke("open", id)
       await invoke("choose", stale.token)
       const db = getDb()
-      db.run("INSERT INTO task_commit_edits VALUES (?, ?, 'file', NULL, NULL)", [
+      db.run("INSERT INTO task_commit_edits(thread_id, version, path, before_hash, after_hash) VALUES (?, ?, 'file', NULL, NULL)", [
         id,
         binding.version
       ])
@@ -540,4 +542,46 @@ describe("persisted task commit grants on upgrade", { timeout: 30_000 }, () => {
       getDb().exec("SELECT 1 FROM task_commit_bindings WHERE thread_id='retry-upgrade'")[0].values
     ).toEqual([])
   })
+})
+
+
+it("keeps same-ID design authorization, receipts and edits independent of a chat thread", async () => {
+  const id = "shared-commit-id"
+  const subject = { kind: "design", id } as const
+  createThread(id, { workspacePath: workspace })
+  const store = new DesignSessionStore(getDb())
+  store.save({ id, seq: 0, meta: { id, title: id, createdAt: 1, updatedAt: 1 },
+    state: createDesignState(), workspacePath: workspace, activeRunId: null, lastSeenSeq: 0 }, [])
+  const authorize = async (target: string | typeof subject, card: string) => {
+    const editor = await invoke("open", target)
+    state.pick = [repo]
+    await invoke("choose", editor.token)
+    return invoke("save", editor.token, card, [repo])
+  }
+  const chat = await authorize(id, "CHAT-1")
+  await authorize(subject, "DESIGN-1")
+  const db = getDb()
+  for (const kind of ["design", "thread"]) {
+    db.run("INSERT INTO task_commit_receipts(subject_kind,thread_id,call_id,digest) VALUES (?,?,?,?)",
+      [kind, id, "same-call", kind])
+    db.run("INSERT INTO task_commit_edits(subject_kind,thread_id,version,path) VALUES (?,?,?,?)",
+      [kind, id, "same-version", "same-path"])
+  }
+  const moved = store.get(id)!
+  moved.workspacePath = otherRepo
+  db.run(`CREATE TEMP TRIGGER fail_design_scope_update BEFORE DELETE ON task_commit_edits
+    WHEN OLD.subject_kind = 'design' BEGIN SELECT RAISE(ABORT, 'test rollback'); END;`)
+  expect(() => store.save(moved, [])).toThrow("test rollback")
+  expect(await invoke("read", subject)).toMatchObject({ cardNumber: "DESIGN-1" })
+  expect(store.get(id)?.workspaceRevision).toBe(0)
+  db.run("DROP TRIGGER fail_design_scope_update")
+  store.save(moved, [])
+  expect(store.get(id)?.workspaceRevision).toBe(1)
+  expect(await invoke("read", subject)).toBeNull()
+  expect(await invoke("read", id)).toMatchObject(chat)
+  for (const table of ["task_commit_receipts", "task_commit_edits"]) {
+    expect(db.exec(`SELECT subject_kind FROM ${table} WHERE thread_id=?`, [id])[0].values).toEqual([["thread"]])
+  }
+  store.remove(id)
+  expect(await invoke("read", id)).toMatchObject(chat)
 })

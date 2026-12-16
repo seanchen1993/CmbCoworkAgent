@@ -338,10 +338,12 @@ export interface DesignExecutionEvent {
 }
 
 export interface DesignApprovalRequest {
+  approvalThreadId?: string
   _orchestratorRequestId?: string
   _approvalTypes?: DesignApprovalDecision[]
   operation?: string
   command?: string
+  suggestedGitWorktreePath?: string
   code?: string
   filePath?: string
   reason?: string

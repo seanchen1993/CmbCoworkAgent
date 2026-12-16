@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "../shared/conversation-subject"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
@@ -2312,7 +2313,7 @@ interface CustomAPI {
     getStatus: () => Promise<BuiltinRobotStatus>
     getRemoteAccess: () => Promise<BuiltinRobotRemoteAccessOverview>
     setThreadRemoteAccess: (
-      threadId: string,
+      threadId: string | ConversationSubject,
       enabled: boolean
     ) => Promise<BuiltinRobotRemoteAccessOverview>
     setFeatureRemoteAccess: (

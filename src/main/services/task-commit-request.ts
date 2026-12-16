@@ -1,3 +1,5 @@
+import { withDesignSessionMutationLock } from "./design/conversation-execution"
+import { normalizeConversationSubject, type ConversationSubject } from "../../shared/conversation-subject"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import path from "node:path"
@@ -24,6 +26,7 @@ const exec = promisify(execFile)
 type Binding = NonNullable<Awaited<ReturnType<typeof readTaskCommitBinding>>>
 type Request = {
   threadId: string
+  subject?: ConversationSubject
   binding: Binding
   target: string
   files: string[]
@@ -77,14 +80,18 @@ export async function tryTaskBoundCommit(request: Request): Promise<Outcome> {
   const digest = createHash("sha256")
     .update(JSON.stringify([binding.version, target, message, [...files].sort()]))
     .digest("hex")
-  const key = JSON.stringify([threadId, call.callId])
+  const subject = request.subject ?? normalizeConversationSubject(threadId)
+  if (call.subject && (call.subject.kind !== subject.kind || call.subject.id !== subject.id))
+    return { status: "failed", message: "提交目标与当前工具调用不一致。" }
+  const key = JSON.stringify([subject.kind, subject.id, call.callId])
   const existing = pending.get(key)
   const conflict: Outcome = {
     status: "failed",
     message: "同一工具调用的提交参数已变更，请核对仓库。"
   }
   if (existing) return existing.digest === digest ? existing.promise : conflict
-  const promise = executeRequest(request, call.callId, digest, message, conflict)
+  const execute = () => executeRequest(request, call.callId, digest, message, conflict)
+  const promise = subject.kind === "design" ? withDesignSessionMutationLock(subject.id, execute) : execute()
   pending.set(key, { digest, promise })
   try {
     return await promise
@@ -103,10 +110,11 @@ async function executeRequest(
   const { threadId, binding, target, files, signal } = request
   const gitRoot = binding.checkoutRoots?.[target] ?? target
   const db = getDb()
-  const keys = [threadId, callId]
+  const subject = request.subject ?? normalizeConversationSubject(threadId)
+  const keys = [subject.kind, subject.id, callId]
   const row = db.exec(
     `SELECT digest, candidate, result, recorded FROM task_commit_receipts
-    WHERE thread_id = ? AND call_id = ?`,
+    WHERE subject_kind = ? AND thread_id = ? AND call_id = ?`,
     keys
   )[0]?.values[0]
   if (row && row[0] !== digest) return conflict
@@ -165,7 +173,7 @@ async function executeRequest(
     const revalidate = async () => {
       if (signal?.aborted) return false
       const resolved = await resolveTaskCommitTarget(
-        threadId,
+        subject,
         binding.workspacePath,
         target,
         binding.version
@@ -180,11 +188,11 @@ async function executeRequest(
       path.relative(gitRoot, path.resolve(target, file)).split(path.sep).join("/")
     )
     const verifyEdits = () =>
-      verifyTaskCommitEdits(threadId, binding.version, gitRoot, repoFiles, preimages)
+      verifyTaskCommitEdits(subject, binding.version, gitRoot, repoFiles, preimages)
     if (!(await verifyEdits())) {
       return { status: "review", message: "文件中含有无法归属到本任务的变更，请在桌面确认。" }
     }
-    db.run("INSERT INTO task_commit_receipts(thread_id,call_id,digest) VALUES(?,?,?)", [
+    db.run("INSERT INTO task_commit_receipts(subject_kind,thread_id,call_id,digest) VALUES(?,?,?,?)", [
       ...keys,
       digest
     ])
@@ -194,11 +202,11 @@ async function executeRequest(
       message,
       revalidate: async () => (await verifyEdits()) && (await revalidate()),
       canPublish: () =>
-        !signal?.aborted && readCurrentTaskCommitBinding(threadId)?.version === binding.version,
+        !signal?.aborted && readCurrentTaskCommitBinding(subject)?.version === binding.version,
       onPrepared: async (prepared) => {
         if (
           !(await verifyTaskCommitEdits(
-            threadId,
+            subject,
             binding.version,
             gitRoot,
             repoFiles,
@@ -215,7 +223,7 @@ async function executeRequest(
           indexRecovery: prepared.indexRecovery
         }
         db.run(
-          "UPDATE task_commit_receipts SET candidate=? WHERE thread_id=? AND call_id=? AND digest=?",
+          "UPDATE task_commit_receipts SET candidate=? WHERE subject_kind=? AND thread_id=? AND call_id=? AND digest=?",
           [JSON.stringify(candidate), ...keys, digest]
         )
         if (db.getRowsModified() !== 1) throw new Error("提交请求已失效")
@@ -227,7 +235,7 @@ async function executeRequest(
       // A known pre-publication rejection can go through normal desktop review.
       // An interrupted/unknown publication keeps its candidate for recovery.
       if (outcome.status === "review" || !candidate) {
-        db.run("DELETE FROM task_commit_receipts WHERE thread_id=? AND call_id=? AND digest=?", [
+        db.run("DELETE FROM task_commit_receipts WHERE subject_kind=? AND thread_id=? AND call_id=? AND digest=?", [
           ...keys,
           digest
         ])
@@ -255,22 +263,22 @@ async function executeRequest(
         .join("\n")
   try {
     db.run(
-      "UPDATE task_commit_receipts SET result=?, recorded=? WHERE thread_id=? AND call_id=? AND digest=?",
+      "UPDATE task_commit_receipts SET result=?, recorded=? WHERE subject_kind=? AND thread_id=? AND call_id=? AND digest=?",
       [output, needsIndexRecovery ? -1 : 0, ...keys, digest]
     )
     if (!row) {
       if (!needsIndexRecovery) forgetTaskCommitIndex(gitRoot, published)
       for (const file of files) {
         const absolute = path.resolve(target, file)
-        db.run("DELETE FROM task_commit_edits WHERE thread_id=? AND version=? AND path=?", [
-          threadId,
+        db.run("DELETE FROM task_commit_edits WHERE subject_kind=? AND thread_id=? AND version=? AND path=?", [
+          subject.kind, subject.id,
           binding.version,
           process.platform === "win32" ? absolute.toLowerCase() : absolute
         ])
       }
     }
     const { recordPublishedTaskCommit } = await import("../ipc/models")
-    await recordPublishedTaskCommit({
+    if (subject.kind === "thread") await recordPublishedTaskCommit({
       threadId,
       workspacePath: binding.workspacePath,
       worktreePath: target,
@@ -281,7 +289,7 @@ async function executeRequest(
     })
     if (!needsIndexRecovery)
       db.run(
-        "UPDATE task_commit_receipts SET recorded=1 WHERE thread_id=? AND call_id=? AND digest=?",
+        "UPDATE task_commit_receipts SET recorded=1 WHERE subject_kind=? AND thread_id=? AND call_id=? AND digest=?",
         [...keys, digest]
       )
   } catch (error) {

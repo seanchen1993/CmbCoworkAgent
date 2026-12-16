@@ -1,3 +1,4 @@
+import { canPreviewSystemPrompt } from "../agent/system-prompt-preview-access"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
@@ -193,7 +194,6 @@ import {
   getWorkspaceHooks,
   getEnabledPluginHooks,
   getEnabledSkillHooks,
-  getUserInfo,
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
@@ -579,34 +579,12 @@ function formatTurnCompletionRecoveryNotice(input: TurnCompletionRecoveryNotice)
     : `模型未给出有效结果（${input.detail}），已请求模型重新作答（${input.attempt}/${input.maxAttempts}）。`
 }
 
-const SYSTEM_PROMPT_PREVIEW_IDS_ENV = "VITE_SYSTEM_PROMPT_PREVIEW_YST_IDS"
 const PROJECT_MODE_AGENT_TEAM_ENABLED = isProjectModeAgentTeamEnabled(
   import.meta.env?.VITE_PROJECT_MODE_AGENT_TEAM_ENABLED
 )
 
 function allowsForcedCoordinatorRequests(metadata: Record<string, unknown>): boolean {
   return areForcedCoordinatorRequestsAllowed(metadata, PROJECT_MODE_AGENT_TEAM_ENABLED)
-}
-
-function splitEnvIds(value: string | undefined): Set<string> {
-  return new Set(
-    String(value || "")
-      .split(/[,\s;]+/)
-      .map((id) => id.trim())
-      .filter(Boolean)
-  )
-}
-
-function canPreviewSystemPrompt(): boolean {
-  if (import.meta.env.DEV) return true
-  let userInfo: ReturnType<typeof getUserInfo> = null
-  try {
-    userInfo = getUserInfo()
-  } catch {
-    userInfo = null
-  }
-  const ids = splitEnvIds(import.meta.env[SYSTEM_PROMPT_PREVIEW_IDS_ENV] as string | undefined)
-  return [userInfo?.ystId, userInfo?.sapId].some((id) => Boolean(id?.trim() && ids.has(id.trim())))
 }
 
 // Track active runs for cancellation

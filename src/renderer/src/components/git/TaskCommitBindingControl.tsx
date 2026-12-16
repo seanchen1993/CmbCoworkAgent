@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react"
+import type { ConversationSubject } from "../../../../shared/conversation-subject"
+import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { GitCommitHorizontal, Loader2, FolderPlus } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -25,7 +26,7 @@ interface ConversationSettings {
 }
 
 interface TaskCommitBindingControlProps {
-  surface: ChatSurface
+  surface: ChatSurface | "design"
   threadId: string
   workspacePath: string | null
   readOnly: boolean
@@ -46,9 +47,8 @@ export function TaskCommitBindingControl({
   if (
     !projectSurface &&
     !(
-      surface === "default" &&
-      conversationSettings &&
-      isOrdinaryTaskCommitThread(threadId, metadata ?? {})
+      conversationSettings && (surface === "design" ||
+        (surface === "default" && isOrdinaryTaskCommitThread(threadId, metadata ?? {})))
     )
   )
     return null
@@ -56,6 +56,7 @@ export function TaskCommitBindingControl({
     <TaskCommitBindingButton
       key={JSON.stringify([threadId, workspacePath, projectSurface])}
       threadId={threadId}
+      design={surface === "design"}
       conversationSettings={projectSurface ? undefined : conversationSettings}
     />
   )
@@ -63,9 +64,11 @@ export function TaskCommitBindingControl({
 
 function TaskCommitBindingButton({
   threadId,
+  design,
   conversationSettings
 }: {
   threadId: string
+  design: boolean
   conversationSettings?: ConversationSettings
 }): React.JSX.Element {
   const [binding, setBinding] = useState<TaskCommitBinding | null>(null)
@@ -74,6 +77,16 @@ function TaskCommitBindingButton({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
+  const mounted = useRef(true)
+  const editorToken = useRef<string | null>(null)
+  const subject: string | ConversationSubject = design ? { kind: "design", id: threadId } : threadId
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (editorToken.current) void window.api.taskCommitBinding.close?.(editorToken.current).catch(() => {})
+    }
+  }, [])
   const inSettings = Boolean(conversationSettings)
 
   useEffect(() => {
@@ -97,7 +110,12 @@ function TaskCommitBindingButton({
     setError("")
     setDraft(null)
     try {
-      const next = await window.api.taskCommitBinding.open(threadId)
+      const next = await window.api.taskCommitBinding.open(subject)
+      if (!mounted.current) {
+        void window.api.taskCommitBinding.close?.(next.token).catch(() => {})
+        return
+      }
+      editorToken.current = next.token
       setDraft(next)
       if (next.warning) setError(next.warning)
       if (!next.active) setBinding(null)
@@ -168,7 +186,10 @@ function TaskCommitBindingButton({
       <Dialog
         open={open}
         onOpenChange={(next) => {
-          if (!busy) setOpen(next)
+          if (!busy) {
+            if (!next && editorToken.current) void window.api.taskCommitBinding.close?.(editorToken.current).catch(() => {})
+            setOpen(next)
+          }
         }}
       >
         <DialogContent

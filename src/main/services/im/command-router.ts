@@ -1,3 +1,5 @@
+import { conversationSubjectKey, type ConversationSubject } from "../../../shared/conversation-subject"
+import { readDesignConversation } from "../design/conversation-execution"
 import { parseStandardThreadMetadata } from "../../agent/standard-thread-turn"
 import { getLocalThreadRunLease } from "../../agent/thread-run-lease"
 import { getThreadHydrationCore } from "../../db"
@@ -109,8 +111,8 @@ interface ImCommandRouterDependencies {
   humanGates: Pick<ImHumanGateAdapter, "resolveCode">
   managedBizRetries: Pick<ImBizRetryAdapter, "resolveCode">
   selections: ImSelectionContextStore
-  abortCurrent: (conversationKey: string, threadId?: string) => boolean
-  getCurrentEventId: (conversationKey: string, threadId?: string) => string | null
+  abortCurrent: (conversationKey: string, threadId?: string, subjectKind?: "thread" | "design") => boolean
+  getCurrentEventId: (conversationKey: string, threadId?: string, subjectKind?: "thread" | "design") => string | null
   getThread: typeof getThreadHydrationCore
   readThreadActivity: typeof readImThreadActivity
   cards: ImCardPublisher
@@ -379,7 +381,7 @@ export class ImCommandRouter {
       "可用目标：",
       ...targets.map((target, index) =>
         target.kind === "thread_grant"
-          ? `${index + 1}. ${target.label}（${target.sessionKind === "project" ? "项目会话" : "普通会话"}）`
+          ? `${index + 1}. ${target.label}（${target.sessionKind === "design" ? "设计会话" : target.sessionKind === "project" ? "项目会话" : "普通会话"}）`
           : `${index + 1}. ${target.label}（特性，可创建新会话）`
       ),
       "发送 /绑定 <编号> 切换。",
@@ -463,7 +465,8 @@ export class ImCommandRouter {
           })
     const currentEventId = this.dependencies.getCurrentEventId(
       input.conversationKey,
-      previous?.threadId
+      previous?.threadId,
+      previous?.kind === "thread" ? previous.subjectKind : undefined
     )
     const switchedDuringRun = Boolean(
       currentEventId && previous?.kind !== "inbox" && previous?.targetId !== target.targetId
@@ -560,7 +563,8 @@ export class ImCommandRouter {
     })
     const currentEventId = this.dependencies.getCurrentEventId(
       input.conversationKey,
-      previous?.threadId
+      previous?.threadId,
+      previous?.kind === "thread" ? previous.subjectKind : undefined
     )
     const switchedDuringRun = Boolean(
       currentEventId && previous?.kind !== "inbox" && previous?.targetId !== target.targetId
@@ -588,13 +592,13 @@ export class ImCommandRouter {
     )
     const link = this.dependencies.events.sessionLinks.get(code)
     if (
-      !link ||
+      !link || link.invalidated_at != null ||
       link.principal_id !== input.principalId ||
       link.conversation_key !== input.conversationKey
     ) {
       return "未找到此聊天可用的会话码，请发送 /会话 重新选择。"
     }
-    if (!this.dependencies.getThread(link.thread_id))
+    if (link.subject_kind !== "design" && !this.dependencies.getThread(link.thread_id))
       return "该会话已删除，无法切换。请发送 /会话 选择其他会话。"
     let label = link.target_label
     if (link.target_kind === "inbox") {
@@ -612,10 +616,11 @@ export class ImCommandRouter {
         target.snapshot.targetId
       )
     } else {
-      const grant = this.dependencies.access.getThreadGrant(link.thread_id)
+      const grant = this.dependencies.access.getThreadGrant(link.thread_id, link.subject_kind)
       if (
         !grant ||
         grant.state !== "active" ||
+        (link.subject_kind === "design" && grant.grantVersion !== link.link_generation) ||
         grant.principalId !== input.principalId ||
         grant.conversationKey !== input.conversationKey
       ) {
@@ -641,7 +646,8 @@ export class ImCommandRouter {
     await this.dependencies.conversations.setActiveTarget(input.conversationKey, inbox.targetId)
     const currentEventId = this.dependencies.getCurrentEventId(
       input.conversationKey,
-      previous?.threadId
+      previous?.threadId,
+      previous?.kind === "thread" ? previous.subjectKind : undefined
     )
     const switchedDuringRemoteRun = Boolean(currentEventId && previous?.kind !== "inbox")
     return switchedDuringRemoteRun
@@ -661,22 +667,30 @@ export class ImCommandRouter {
     const queued = this.dependencies.events.countQueuedConversationEvents(conversationKey)
     // Route-scoped grants avoid discovering unrelated desktop sessions or
     // scanning feature catalogs/workspaces just to answer a status command.
-    const candidates = new Map<string, string>()
+    const candidates = new Map<string, { subject: ConversationSubject; label: string }>()
+    const currentSubject: ConversationSubject = {
+      kind: target.kind === "thread" ? target.subjectKind ?? "thread" : "thread", id: target.threadId
+    }
+    const currentKey = conversationSubjectKey(currentSubject)
+    const addCandidate = (subject: ConversationSubject, label: string) => {
+      candidates.set(conversationSubjectKey(subject), { subject, label })
+    }
     const threads = new Map<string, ReturnType<typeof getThreadHydrationCore>>()
     const readThread = (id: string) => {
       if (!threads.has(id)) threads.set(id, this.dependencies.getThread(id))
       return threads.get(id) ?? null
     }
-    if (selected?.state === "active") candidates.set(target.threadId, targetLabel(target))
+    if (selected?.state === "active") addCandidate(currentSubject, targetLabel(target))
     const knownTargets = this.dependencies.conversations.listTargets(conversationKey)
     const targetsByThread = new Map(
       knownTargets
         .filter((known) => known.state === "active")
+        .filter(({ snapshot }) => snapshot.kind !== "thread" || snapshot.subjectKind !== "design")
         .map((known) => [known.snapshot.threadId, known.snapshot])
     )
     for (const known of knownTargets) {
       if (known.state === "active" && known.snapshot.kind === "inbox") {
-        candidates.set(known.snapshot.threadId, IM_DEFAULT_CHAT_LABEL)
+        addCandidate({ kind: "thread", id: known.snapshot.threadId }, IM_DEFAULT_CHAT_LABEL)
       }
     }
     for (const grant of this.dependencies.access.listThreadGrants(conversationKey)) {
@@ -686,11 +700,16 @@ export class ImCommandRouter {
         grant.conversationKey !== conversationKey
       )
         continue
+      if (grant.subjectKind === "design") {
+        addCandidate({ kind: "design", id: grant.threadId }, grant.titleSnapshot)
+        continue
+      }
       const snapshot = targetsByThread.get(grant.threadId)
       const thread = readThread(grant.threadId)
-      if (!candidates.has(grant.threadId) && thread) {
-        candidates.set(
-          grant.threadId,
+      const subject = { kind: "thread", id: grant.threadId } as const
+      if (!candidates.has(conversationSubjectKey(subject)) && thread) {
+        addCandidate(
+          subject,
           snapshot ? targetLabel(snapshot) : thread.title?.trim() || grant.titleSnapshot
         )
       }
@@ -700,12 +719,21 @@ export class ImCommandRouter {
     const entries = [...candidates]
     for (let offset = 0; offset < entries.length; offset += 4) {
       await Promise.all(
-        entries.slice(offset, offset + 4).map(async ([id]) => {
+        entries.slice(offset, offset + 4).map(async ([key, { subject }]) => {
+          const id = subject.id
+          if (subject.kind === "design") {
+            const design = readDesignConversation(id)
+            if (design) statuses.set(key, {
+              busy: design.busy, label: design.busy ? "设计运行中" : "空闲",
+              interaction: design.hasPendingApproval ? "等待审批" : null
+            })
+            return
+          }
           const thread = readThread(id)
           if (!thread) return
           try {
             statuses.set(
-              id,
+              key,
               await this.dependencies.readThreadActivity(
                 thread,
                 Boolean(this.dependencies.getCurrentEventId(conversationKey, id))
@@ -713,12 +741,12 @@ export class ImCommandRouter {
             )
           } catch (error) {
             this.dependencies.warn("Could not read remote session activity.", error)
-            statuses.set(id, { busy: false, label: "状态暂时无法读取", interaction: null })
+            statuses.set(key, { busy: false, label: "状态暂时无法读取", interaction: null })
           }
         })
       )
     }
-    const current = statuses.get(target.threadId)
+    const current = statuses.get(currentKey)
     const running = entries.filter(([id]) => statuses.get(id)?.busy)
     const unknown = entries.filter(([id]) => statuses.get(id)?.label === "状态暂时无法读取")
     return [
@@ -731,13 +759,13 @@ export class ImCommandRouter {
       "正在运行的会话（已接入此招乎聊天）：",
       ...(running.length
         ? running.map(
-            ([id, label], index) =>
-              `${index + 1}. 【${label}】${id === target.threadId ? "（当前目标）" : ""}：${statuses.get(id)!.label}`
+            ([id, { label }], index) =>
+              `${index + 1}. 【${label}】${id === currentKey ? "（当前目标）" : ""}：${statuses.get(id)!.label}`
           )
         : [unknown.length ? "暂无已确认正在运行的会话。" : "暂无正在运行的会话。"]),
       ...(unknown.length
         ? [
-            `状态暂时无法读取：${unknown.map(([, label]) => `【${label}】`).join("、")}，可稍后再发 /当前。`
+            `状态暂时无法读取：${unknown.map(([, { label }]) => `【${label}】`).join("、")}，可稍后再发 /当前。`
           ]
         : []),
       "新消息会发送到当前目标；发送 /会话 切换，/默认 返回默认聊天。"
@@ -807,10 +835,11 @@ export class ImCommandRouter {
 
   private stopCurrent(conversationKey: string): string {
     const target = this.selectedTarget(conversationKey)
-    if (target && this.dependencies.abortCurrent(conversationKey, target.threadId)) {
+    if (target && this.dependencies.abortCurrent(conversationKey, target.threadId, target.kind === "thread" ? target.subjectKind : undefined)) {
       return "已请求停止当前会话的招乎任务。"
     }
-    const lease = target ? getLocalThreadRunLease(target.threadId) : undefined
+    const lease = target && !(target.kind === "thread" && target.subjectKind === "design")
+      ? getLocalThreadRunLease(target.threadId) : undefined
     if (lease?.owner === "desktop") return "当前是桌面任务，请在桌面停止。"
     if (lease?.owner === "scheduler") return "当前是定时任务，不能通过 IM 跨来源停止。"
     return "当前没有可由 /停止 停止的招乎主任务。发送 /当前 查看运行情况；子任务请在桌面查看或停止。"

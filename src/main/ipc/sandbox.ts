@@ -1,3 +1,4 @@
+import { getDesignApprovalOwner } from "../services/design/conversation-execution"
 import { app, BrowserWindow, IpcMain } from "electron"
 import fs from "fs/promises"
 import { execFile } from "child_process"
@@ -768,6 +769,7 @@ export function registerSandboxHandlers(ipcMain: IpcMain): void {
     }
 
     const pending = pendingApprovals.get(decision.requestId)
+    if (pending && getDesignApprovalOwner(pending.runtimeThreadId)) return
     if (pending) {
       // P3 fix: accept decisions from any known BrowserWindow, not just the original targets.
       // After window reload / hot-reload the webContents.id changes, so the original

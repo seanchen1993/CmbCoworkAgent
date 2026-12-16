@@ -1,3 +1,9 @@
+import { getYoloMode } from "../storage"
+import { readDesignConversation, withDesignSessionMutationLock, getDesignApprovalOwner,
+  recordDesignPushResult } from "../services/design/conversation-execution"
+import { designReviewIncludes, requireDesignCommitReview, readDesignCommitReviewReceipt,
+  recordDesignCommitReviewReceipt } from "../services/design/commit-review"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import {
   IpcMain,
   dialog,
@@ -2485,6 +2491,15 @@ async function resolveThreadWorkspaceContext(
   }
 }
 
+async function resolveDesignWorkspaceContext(id: string): ReturnType<typeof resolveThreadWorkspaceContext> {
+  const session = readDesignConversation(id)
+  if (!session) throw new Error("设计会话工作区不可用")
+  const workspacePath = session.workspacePath
+  const repositories = await discoverWorkspaceGitRepositories(workspacePath)
+  return { metadata: {}, workspacePath, repositories, isGitRepo: Boolean(repositories.length || await getGitRoot(workspacePath)),
+    isWorktree: await detectIsWorktreePath(workspacePath), worktreeBaseCommit: null, worktreeBranch: null }
+}
+
 async function resolveKnowledgeGitContext(
   knowledgeBaseId: string
 ): ReturnType<typeof resolveThreadWorkspaceContext> {
@@ -3748,6 +3763,7 @@ function describeCommitPreviewBranch(revision: string): string {
 
 interface TaskCommitPreview {
   threadId: string
+  designReviewId?: string
   version: string
   scope: string
   revision: string
@@ -3763,12 +3779,14 @@ function getTaskCommitPreview(
   token: string | undefined,
   threadId: string,
   version: string,
-  scope: string
+  scope: string,
+  designReviewId?: string
 ) {
   const preview = token ? reviewedTaskCommits.get(token) : undefined
   if (
     !preview ||
     preview.threadId !== threadId ||
+    preview.designReviewId !== designReviewId ||
     preview.version !== version ||
     path.relative(scope, preview.scope) !== ""
   )
@@ -4283,6 +4301,7 @@ export async function buildGitPanelDiffState(
     worktreePath?: string
     commitBindingVersion?: string
     includeCommitTarget?: boolean
+    designReview?: ReturnType<typeof requireDesignCommitReview>
     panelRepository?: boolean
   }
 ): Promise<GitPanelDiffStatePayload> {
@@ -4304,7 +4323,7 @@ export async function buildGitPanelDiffState(
   }
 
   const target = await resolveTaskCommitTarget(
-    threadId,
+    options?.designReview ? { kind: "design", id: threadId } : threadId,
     context.workspacePath,
     options?.worktreePath,
     options?.commitBindingVersion
@@ -4345,6 +4364,11 @@ export async function buildGitPanelDiffState(
   let unavailableFileCount = 0
   let previewToken: string | undefined
   if (revision && options?.commitBindingVersion) {
+    if (options.designReview) {
+      const review = options.designReview
+      files = files.filter((file) => getGitPanelFileOperationPaths(file)
+        .every((filePath) => designReviewIncludes(review, target.worktreePath, filePath)))
+    }
     const visiblePaths = getChangedFilesFromEntries(files)
     const [, branch, parent] = JSON.parse(revision) as [string, string, string]
     const snapshot = await captureEligibleTaskCommitPreview(target.worktreePath, visiblePaths, parent)
@@ -4355,7 +4379,7 @@ export async function buildGitPanelDiffState(
     if (changedFiles.length) {
       previewToken = randomUUID()
       reviewedTaskCommits.set(previewToken, {
-        threadId, version: options.commitBindingVersion, scope: target.worktreePath, revision,
+        threadId, designReviewId: options.designReview?.reviewId, version: options.commitBindingVersion, scope: target.worktreePath, revision,
         parent, branch, tree: snapshot.tree, files: new Set(changedFiles)
       })
       if (reviewedTaskCommits.size > 64) reviewedTaskCommits.delete(reviewedTaskCommits.keys().next().value!)
@@ -4366,7 +4390,7 @@ export async function buildGitPanelDiffState(
   }
   if (options?.commitBindingVersion) {
     const current = await resolveTaskCommitTarget(
-      threadId,
+      options.designReview ? { kind: "design", id: threadId } : threadId,
       context.workspacePath,
       options.worktreePath,
       options.commitBindingVersion
@@ -4449,7 +4473,7 @@ export async function buildGitPanelFileDiffState(
   threadId: string,
   context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>>,
   filePath: string,
-  options?: { worktreePath?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
+  options?: { designReviewId?: string; worktreePath?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
 ): Promise<GitPanelFileDiffPayload> {
   if (!context.workspacePath) {
     return createEmptyGitPanelFileDiffState(threadId, { error: "未配置工作区" })
@@ -4489,7 +4513,7 @@ export async function buildGitPanelFileDiffState(
     }
   } else {
     const target = await resolveTaskCommitTarget(
-      threadId,
+      options?.designReviewId ? { kind: "design", id: threadId } : threadId,
       context.workspacePath,
       options.worktreePath,
       options.commitBindingVersion
@@ -4522,7 +4546,8 @@ export async function buildGitPanelFileDiffState(
           options.commitPreviewRevision,
           threadId,
           options.commitBindingVersion,
-          targetWorktreePath
+          targetWorktreePath,
+          options.designReviewId
         )
       : undefined
   if (options?.commitBindingVersion && !preview?.files.has(requestedPath)) {
@@ -4540,7 +4565,7 @@ export async function buildGitPanelFileDiffState(
     : await buildGitPanelFileDiff(targetWorktreePath, requestedPath, { silent: true })
   if (options?.commitBindingVersion) {
     const current = await resolveTaskCommitTarget(
-      threadId,
+      options?.designReviewId ? { kind: "design", id: threadId } : threadId,
       context.workspacePath,
       options.worktreePath,
       options.commitBindingVersion
@@ -6438,6 +6463,15 @@ export function registerModelHandlers(
       return gitReadRequestCoordinator.run(event.sender, family, "diffs", knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (options?.designReviewId) {
+            if (!trustedTaskRenderer(event)) throw new Error("请在桌面设计会话查看提交预览")
+            const designReview = requireDesignCommitReview(options.designReviewId, threadId, event.sender.id)
+            context = await resolveDesignWorkspaceContext(threadId)
+            return await buildGitPanelDiffState(threadId, context, {
+              ...options, worktreePath: designReview.worktreePath,
+              commitBindingVersion: designReview.bindingVersion, designReview
+            })
+          }
           if (knowledgeBaseId !== undefined) {
             context = await resolveKnowledgeGitContext(knowledgeBaseId)
             return await buildGitPanelDiffState(threadId, context, {
@@ -6502,6 +6536,14 @@ export function registerModelHandlers(
       return gitReadRequestCoordinator.run(event.sender, family, "file-diff", knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (options?.designReviewId) {
+            if (!trustedTaskRenderer(event)) throw new Error("请在桌面设计会话查看提交预览")
+            const review = requireDesignCommitReview(options.designReviewId, threadId, event.sender.id)
+            context = await resolveDesignWorkspaceContext(threadId)
+            return await buildGitPanelFileDiffState(threadId, context, filePath, {
+              ...options, worktreePath: review.worktreePath, commitBindingVersion: review.bindingVersion
+            })
+          }
           if (knowledgeBaseId !== undefined) {
             context = await resolveKnowledgeGitContext(knowledgeBaseId)
             return await buildGitPanelFileDiffState(threadId, context, filePath, {
@@ -6752,20 +6794,32 @@ export function registerModelHandlers(
       if (options?.knowledgeBaseId !== undefined) {
         return commitKnowledgeGitFiles(options.knowledgeBaseId, message, filePaths)
       }
-      const manualSelection = options?.manualCommitSelection === true
+      const commit = async () => {
+      const designReview = options?.designReviewId && trustedTaskRenderer(event)
+        ? requireDesignCommitReview(options.designReviewId, threadId, event.sender.id) : null
+      if (options?.designReviewId && !designReview) return { success: false, error: "设计提交预览无效" }
+      if (designReview) {
+        const existing = readDesignCommitReviewReceipt(threadId, designReview.reviewId)
+        if (existing) return { success: true, commitSha: existing.commitSha, warning: existing.warning }
+        if (designReview.requestId && !approvalDecisionBroker.get(designReview.requestId))
+          return { success: false, error: "设计提交审批已过期" }
+        if (!filePaths?.length || !filePaths.every((file) => designReviewIncludes(designReview, designReview.worktreePath, file)))
+          return { success: false, error: "只能提交设计预览选中的文件" }
+      }
+      const manualSelection = !designReview && options?.manualCommitSelection === true
       const preparation = prepareGitPanelWrite(options?.panelRepository || manualSelection ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
       try {
         logGitStep(threadId, "commit", "开始提交")
-        const commitEntryThread = getThreadCoreSync(threadId)
-        if (!commitEntryThread) {
+        const commitEntryThread = designReview ? null : getThreadCoreSync(threadId)
+        if (!commitEntryThread && !designReview) {
           return { success: false, error: "当前任务不存在" }
         }
-        const commitThreadIncarnation = captureThreadIncarnation(commitEntryThread)
-        const context = manualSelection
+        const commitThreadIncarnation = commitEntryThread && captureThreadIncarnation(commitEntryThread)
+        const context = designReview ? await resolveDesignWorkspaceContext(threadId) : manualSelection
           ? await readThreadWorkspaceLocation(threadId)
           : await resolveThreadWorkspaceContext(threadId)
-        if (!matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation)) {
+        if (commitThreadIncarnation && !matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation)) {
           return { success: false, error: THREAD_INCARNATION_CHANGED_ERROR }
         }
         if (!context.workspacePath) return { success: false, error: "当前任务未配置工作区" }
@@ -6785,10 +6839,10 @@ export function registerModelHandlers(
         }
         const resolveTarget = () =>
           resolveTaskCommitTarget(
-            threadId,
+            designReview ? { kind: "design", id: threadId } : threadId,
             workspacePath,
-            options?.worktreePath,
-            options?.commitBindingVersion
+            designReview?.worktreePath ?? options?.worktreePath,
+            designReview?.bindingVersion ?? options?.commitBindingVersion
           )
         const target = authorized ? { ...authorized, external: true }
           : manualSelection ? { ...await assertManualCatalog(event, threadId, workspacePath, options?.worktreePath), external: false }
@@ -6798,7 +6852,7 @@ export function registerModelHandlers(
         if (manualSelection) assertExactPanelFiles(worktreePath, filePaths)
         const assertManualCurrent = async (): Promise<void> => {
           const live = await readThreadWorkspaceLocation(threadId)
-          if (!matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation) ||
+          if (!commitThreadIncarnation || !matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation) ||
               !live.workspacePath || path.relative(live.workspacePath, workspacePath)) {
             throw new Error("任务工作区已变更，请刷新仓库列表")
           }
@@ -6812,9 +6866,9 @@ export function registerModelHandlers(
             }
           }
         }
-        const version = options?.commitBindingVersion
+        const version = designReview?.bindingVersion ?? options?.commitBindingVersion
         const preview = version
-          ? getTaskCommitPreview(options?.commitPreviewRevision, threadId, version, worktreePath)
+          ? getTaskCommitPreview(options?.commitPreviewRevision, threadId, version, worktreePath, designReview?.reviewId)
           : undefined
         if (preview) {
           const approved =
@@ -6834,6 +6888,11 @@ export function registerModelHandlers(
         }
         const checkReviewedCommit = async (): Promise<void> => {
           if (!preview) return
+          if (designReview) {
+            requireDesignCommitReview(designReview.reviewId, threadId, event.sender.id)
+            if (designReview.requestId && !approvalDecisionBroker.get(designReview.requestId))
+              throw new Error("设计提交审批已过期")
+          }
           const current = await resolveTarget()
           if ("error" in current) throw new Error(current.error)
           if (
@@ -6973,8 +7032,8 @@ export function registerModelHandlers(
             const db = getDb()
             for (const file of result.files) {
               const fullPath = path.resolve(target.gitRoot, file)
-              db.run("DELETE FROM task_commit_edits WHERE thread_id=? AND version=? AND path=?", [
-                threadId,
+              db.run("DELETE FROM task_commit_edits WHERE subject_kind=? AND thread_id=? AND version=? AND path=?", [
+                designReview ? "design" : "thread", threadId,
                 version,
                 process.platform === "win32" ? fullPath.toLowerCase() : fullPath
               ])
@@ -7003,6 +7062,10 @@ export function registerModelHandlers(
             await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")
           ).trim()
         }
+        if (designReview && commitSha) {
+          recordDesignCommitReviewReceipt(designReview, { commitSha, commitMessage: message, warning })
+          return { success: true, commitSha, warning }
+        }
         // The commit has already succeeded. Failures below must not invite a second commit.
         try {
           await recordPublishedTaskCommit(
@@ -7021,7 +7084,7 @@ export function registerModelHandlers(
             const changedFiles = await getPostCommitChangedFilesForMetadata(worktreePath, tracked)
             const thread = getThreadCoreSync(threadId)
             if (
-              thread &&
+              thread && commitThreadIncarnation &&
               matchesThreadIncarnation(thread, commitThreadIncarnation) &&
               parseThreadMetadata(thread.metadata).workspacePath === workspacePath
             ) {
@@ -7050,6 +7113,8 @@ export function registerModelHandlers(
         releaseWrite?.()
         preparation.dispose()
       }
+      }
+      return options?.designReviewId ? withDesignSessionMutationLock(threadId, commit) : commit()
     }
   )
 
@@ -7066,6 +7131,7 @@ export function registerModelHandlers(
       event,
       { threadId, options }: { threadId: string; options?: GitPanelPushOptions }
     ) => {
+      const push = async () => {
       logGitStep(threadId, "push", "开始推送流程")
       const knowledgeBaseId = options?.knowledgeBaseId
       const request = options?.pushRequest
@@ -7077,6 +7143,16 @@ export function registerModelHandlers(
           !trustedTaskRenderer(event) || !request || options?.panelRepository || knowledgeBaseId !== undefined)) {
         return { success: false, kind: "stale", error: "当前推送审批无效" }
       }
+      const approval = approvalId ? approvalDecisionBroker.get(approvalId) : null
+      const designOwner = approval && getDesignApprovalOwner(approval.runtimeThreadId)
+      const design = options?.designPush === true
+      if ((designOwner && !design) || (design && (!approvalId || designOwner?.id !== threadId))) {
+        return { success: false, kind: "stale", error: "设计推送审批已失效" }
+      }
+      if (design && options?.designAutoApproved && !getYoloMode()) {
+        return { success: false, kind: "stale", error: "YOLO 已关闭，请手动确认推送" }
+      }
+      const designWorkspaceRevision = design ? readDesignConversation(threadId)?.workspaceRevision : undefined
       const sender = event.sender
       const owner = JSON.stringify([
         sender.id,
@@ -7118,7 +7194,7 @@ export function registerModelHandlers(
           ? await resolveAuthorizedGitPanelWrite(threadId, options, trustedTaskRenderer(event))
           : undefined
         const context = knowledgeBaseId === undefined
-          ? authorized?.context ?? await resolveThreadWorkspaceContext(threadId)
+          ? authorized?.context ?? (design ? await resolveDesignWorkspaceContext(threadId) : await resolveThreadWorkspaceContext(threadId))
           : await resolveKnowledgeGitContext(knowledgeBaseId)
         if (!context.workspacePath || !context.isGitRepo) {
           logGitStep(threadId, "push", "失败：当前任务不在 Git 仓库中")
@@ -7184,7 +7260,7 @@ export function registerModelHandlers(
           const { pendingApprovals } = await import("../agent/runtime")
           const pending = pendingApprovals.get(approvalId)
           const original = pending?.request
-          if (retryId || !pending || pending.threadId !== threadId ||
+          if (retryId || !pending || (design ? getDesignApprovalOwner(pending.runtimeThreadId)?.id !== threadId : pending.threadId !== threadId) ||
               !pending.targetWebContentsIds.includes(sender.id) ||
               original?.operation !== "git_push" || !original.gitPushArgs ||
               !original.suggestedGitWorktreePath ||
@@ -7223,7 +7299,11 @@ export function registerModelHandlers(
             }
           } else if (authorized) await authorized.assertCurrent()
           else if (approvalId || retryId || request?.mode || phase === "verify") {
-            const current = await resolveThreadWorkspaceContext(threadId)
+            if (design && (getDesignApprovalOwner(approval!.runtimeThreadId)?.id !== threadId ||
+              readDesignConversation(threadId)?.workspaceRevision !== designWorkspaceRevision)) {
+              throw new Error("设计工作区或推送审批已变化")
+            }
+            const current = design ? await resolveDesignWorkspaceContext(threadId) : await resolveThreadWorkspaceContext(threadId)
             const checked = await resolveGitOperationTarget(current, worktreePath)
             if ("error" in checked || path.relative(target.gitRoot, checked.gitRoot)) {
               throw new Error("工作区或仓库已变化，请刷新后重新审核推送")
@@ -7253,6 +7333,7 @@ export function registerModelHandlers(
           },
           lfsCompat: true
         })
+        if (design && approvalId) recordDesignPushResult(approvalId, outcome)
         if (!outcome.success) {
           const detail = outcome.error || "推送失败"
           steps.push({ step: "push", status: "failed", detail })
@@ -7337,6 +7418,9 @@ export function registerModelHandlers(
           "push",
           `异常：${detail || (e instanceof Error ? e.message : "推送失败")}`
         )
+        if (design && approvalId && approvalDecisionBroker.get(approvalId)) {
+          recordDesignPushResult(approvalId, { success: false, error: detail || "流程异常中断" })
+        }
         steps.push({ step: "final", status: "failed", detail: detail || "流程异常中断" })
         return {
           success: false,
@@ -7352,6 +7436,8 @@ export function registerModelHandlers(
         releaseWrite?.()
         preparation.dispose()
       }
+      }
+      return options?.designPush ? withDesignSessionMutationLock(threadId, push) : push()
     }
   )
 

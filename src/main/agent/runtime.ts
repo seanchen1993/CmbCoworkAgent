@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "../../shared/conversation-subject"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
@@ -986,7 +987,7 @@ function createGradedToolConcurrencyMiddleware(
   })
 }
 
-function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
+function createTrustedToolFilePreviewContextMiddleware(threadId: string, subject?: ConversationSubject) {
   return createMiddleware({
     name: "trustedToolFilePreviewContext",
     wrapToolCall: (request, handler) => {
@@ -994,7 +995,7 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const toolCallId = toolCall?.id?.trim()
       const toolName = toolCall?.name?.trim()
       if (toolName === "execute" && toolCallId) {
-        return withTaskCommitCall(threadId, toolCallId, () => handler(request))
+        return withTaskCommitCall(threadId, toolCallId, () => handler(request), subject)
       }
       if (
         !toolCallId ||
@@ -1006,7 +1007,7 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const invoke = () => runWithTrustedToolFilePreviewContext({ threadId, toolCallId, toolName }, () =>
         handler(request)
       )
-      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke)
+      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke, subject)
     }
   })
 }
@@ -1307,7 +1308,7 @@ export interface CapturedSystemPromptPreview {
 const systemPromptPreviewByThread = new Map<string, CapturedSystemPromptPreview>()
 const MAX_SYSTEM_PROMPT_PREVIEW_ENTRIES = 10
 
-function setCapturedSystemPromptPreview(preview: CapturedSystemPromptPreview): void {
+export function setCapturedSystemPromptPreview(preview: CapturedSystemPromptPreview): void {
   systemPromptPreviewByThread.delete(preview.threadId)
   systemPromptPreviewByThread.set(preview.threadId, preview)
 
@@ -2650,6 +2651,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onToolFailureSignal,
     sideConversationSignal,
     onFinalSystemPrompt,
+    systemPromptPreviewId,
+    taskCommitSubject,
     onFailureFuseNotice,
     onTurnCompletionRecovery,
     checkFinalDelivery,
@@ -2661,6 +2664,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     toolStrategy = "standard",
     conciseModeEnabled = false
   }: {
+    systemPromptPreviewId?: string
+    taskCommitSubject?: ConversationSubject
     onFinalSystemPrompt?: (prompt: string) => void
     onTaskSubagentPromptsResolved?: (prompts: Array<{ name: string; systemPrompt: string }>) => void
     onToolFailureSignal?: (input: RuntimeToolFailure) => FailureFuseDecision | void
@@ -3208,7 +3213,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           })
         ]
       : []),
-    ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId)] : []),
+    ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId, taskCommitSubject)] : []),
     todoListMiddleware(),
     createFsMiddleware(),
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
@@ -3412,7 +3417,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             wrapModelCall: (request: any, handler: any) => {
               setCapturedSystemPromptPreview({
-                threadId,
+                threadId: systemPromptPreviewId ?? threadId,
                 prompt: stringifySystemPromptForPreview(request.systemMessage),
                 updatedAt: Date.now()
               })
@@ -5290,6 +5295,8 @@ export interface CreateAgentRuntimeOptions {
   /** Domain-specific guidance for main-agent file tools; never inherited by Task subagents. */
   mainFilesystemToolDescriptions?: Record<string, string>
   /** Domain-specific middleware for the main agent only. */
+  systemPromptPreviewId?: string
+  taskCommitSubject?: ConversationSubject
   mainMiddleware?: Array<ReturnType<typeof createMiddleware>>
   /** Trusted host main-Bot role; never inherited by independent/project executors. */
   botCommunication?: boolean
@@ -5870,7 +5877,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       : undefined,
     onTaskCommitEdit: (file, before, after) => {
       const version = callBinding()?.version
-      if (version) recordTaskCommitEdit(threadId, version, file, before, after)
+      if (version) recordTaskCommitEdit(options.taskCommitSubject ?? threadId, version, file, before, after)
     },
     worktreeIsolation: options.worktreeIsolation,
     virtualMode: false,
@@ -6147,6 +6154,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     threadId === approvalThreadId && !options.worktreeIsolation
       ? {
           threadId,
+          subject: options.taskCommitSubject,
           canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() &&
             BrowserWindow.getAllWindows().some(win => !win.isDestroyed())
         }
@@ -7842,6 +7850,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     outputStyle,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     onFinalSystemPrompt,
+    systemPromptPreviewId: options.systemPromptPreviewId,
+    taskCommitSubject: options.taskCommitSubject,
     filesystemSystemPrompt,
     mainFilesystemToolDescriptions: options.mainFilesystemToolDescriptions,
     subagentExtraSystemPrompt: taskSubagentExtraSystemPrompt,

@@ -1,3 +1,4 @@
+import { createDesignCommitReview } from "../services/design/commit-review"
 import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
@@ -19,6 +20,7 @@ const mock = vi.hoisted(() => ({
   binding: vi.fn(),
   currentBinding: vi.fn(),
   dbRun: vi.fn(),
+  dbExec: vi.fn<(...args: unknown[]) => Array<{ values: unknown[][] }>>(() => []),
   thread: vi.fn(),
   projection: vi.fn(),
   history: vi.fn(),
@@ -36,7 +38,7 @@ vi.mock("../services/task-commit-binding", () => ({
 }))
 vi.mock("../db", async (load) => ({
   ...(await load<typeof import("../db")>()),
-  getDb: () => ({ run: mock.dbRun, exec: () => [] }),
+  getDb: () => ({ run: mock.dbRun, exec: mock.dbExec }),
   updateThread: (_threadId: string, patch: { metadata?: string }) => ({ ...mock.thread(), ...patch }),
   getThreadCore: mock.thread
 }))
@@ -91,6 +93,7 @@ beforeAll(() => {
   registerModelHandlers(ipcMain, undefined, (event) => event.sender.id === 77)
 })
 beforeEach(() => {
+  mock.dbExec.mockImplementation(() => [])
   mock.currentBinding.mockReturnValue({ version: "v1" })
   mock.binding.mockResolvedValue({
     version: "v1",
@@ -180,6 +183,35 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(max(results[1], "rootProbes")).toBeLessThanOrEqual(8 * (1 + max(results[0], "rootProbes")))
     expect(max(results[2], "commands")).toBeLessThanOrEqual(max(results[1], "commands") + 8)
   }, 240_000)
+
+  it("limits a design review to the authorized artifact and writes its receipt in the design namespace", async () => {
+    const repo = mkdtempSync(path.join(container, "design-review-"))
+    git(repo, "init", "-q")
+    git(repo, "-c", "user.name=test", "-c", "user.email=test@invalid.example", "commit", "--allow-empty", "-qm", "base")
+    mock.binding.mockResolvedValue({ workspacePath: workspace, version: "v1", repositoryPaths: [repo] })
+    mock.dbExec.mockImplementation((sql) => typeof sql === "string" && sql.includes("FROM design_sessions")
+      ? [{ values: [[workspace, 0, null, "Design", 1]] }] : [])
+    const artifact = path.join(repo, "design.html")
+    writeFileSync(artifact, "<main>Design</main>\n")
+    writeFileSync(path.join(repo, "foreign.txt"), "unrelated\n")
+    const review = createDesignCommitReview({
+      sessionId: "task", owner: 77, workspaceRevision: 0, artifactRevision: 1, workspacePath: workspace,
+      worktreePath: repo, bindingVersion: "v1", files: ["design.html"],
+      message: "Design", repositories: [], absoluteFiles: new Set([artifact])
+    })
+    const preview = await invoke("getGitPanelDiffs", { options: { designReviewId: review.reviewId } })
+    expect(preview.success, preview.error).toBe(true)
+    expect(preview.files.map(({ path }: { path: string }) => path)).toEqual(["design.html"])
+    const options = { designReviewId: review.reviewId, commitPreviewRevision: preview.commitPreviewRevision }
+    const message = "C-1 #comment fix:design #CMBDevClaw"
+    expect(await invoke("commitWorktree", { options, message, filePaths: ["foreign.txt"] })).toMatchObject({ success: false })
+    const committed = await invoke("commitWorktree", { options, message, filePaths: ["design.html"] })
+    expect(committed.success, committed.error).toBe(true)
+    expect(git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")).toBe("design.html")
+    expect(git(repo, "status", "--short")).toContain("?? foreign.txt")
+    expect(mock.dbRun).toHaveBeenCalledWith(expect.stringContaining("VALUES ('design'"),
+      expect.arrayContaining(["task", `review:${review.reviewId}`]))
+  })
 
   it("rejects an aggregate workspace diff after a same-SHA checkout or scope change", async () => {
     const repo = mkdtempSync(path.join(container, "panel-detail-"))

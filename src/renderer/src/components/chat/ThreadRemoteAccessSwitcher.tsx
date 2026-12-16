@@ -15,6 +15,7 @@ import type { BuiltinRobotRemoteAccessOverview } from "@/types"
 interface ThreadRemoteAccessSwitcherProps {
   threadId?: string | null
   onOpenSettings?: () => void
+  designWorkspace?: boolean
 }
 
 export const ThreadRemoteAccessSwitcher = memo(ThreadRemoteAccessSwitcherImpl)
@@ -25,6 +26,7 @@ function errorMessage(error: unknown): string {
 
 function ThreadRemoteAccessSwitcherImpl({
   threadId,
+  designWorkspace,
   onOpenSettings
 }: ThreadRemoteAccessSwitcherProps): JSX.Element | null {
   const threads = useAppStore((state) => state.threads)
@@ -32,7 +34,7 @@ function ThreadRemoteAccessSwitcherImpl({
     () => threads.find((thread) => thread.thread_id === threadId) ?? null,
     [threadId, threads]
   )
-  const eligible = isBuiltinRobotThreadRemoteAccessEligible(currentThread)
+  const eligible = designWorkspace ?? isBuiltinRobotThreadRemoteAccessEligible(currentThread)
   const [open, setOpen] = useState(false)
   const [overview, setOverview] = useState<BuiltinRobotRemoteAccessOverview | null>(null)
   const [loading, setLoading] = useState(false)
@@ -90,10 +92,10 @@ function ThreadRemoteAccessSwitcherImpl({
 
   if (!threadId || !eligible) return null
 
-  const grant = overview?.threadGrants.find((candidate) => candidate.threadId === threadId)
+  const grant = overview?.threadGrants.find((candidate) => candidate.threadId === threadId && (candidate.subjectKind === "design") === (designWorkspace !== undefined))
   const enabled = grant?.state === "active"
   const routeAvailable = overview?.routeAvailable === true
-  const botWorkBlocked = botWorkRemoteAccessBlockedReason(currentThread)
+  const botWorkBlocked = designWorkspace === undefined && botWorkRemoteAccessBlockedReason(currentThread)
   const toggleDisabled = pending || loading || (!enabled && (!routeAvailable || Boolean(botWorkBlocked)))
   const triggerLabel = enabled ? "已接入招乎" : "接入招乎"
   const triggerValue = pending
@@ -110,7 +112,7 @@ function ThreadRemoteAccessSwitcherImpl({
     if (pending || toggleDisabled) return
     setPending(true)
     try {
-      const next = await window.api.builtinRobot.setThreadRemoteAccess(threadId, nextEnabled)
+      const next = await window.api.builtinRobot.setThreadRemoteAccess(designWorkspace === undefined ? threadId : { kind: "design", id: threadId }, nextEnabled)
       if (!mountedRef.current) return
       setOverview(next)
       setLoadError(null)

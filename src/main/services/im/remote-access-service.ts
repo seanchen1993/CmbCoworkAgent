@@ -1,3 +1,4 @@
+import { readDesignConversation, withDesignSessionMutationLock } from "../design/conversation-execution"
 import { randomUUID } from "node:crypto"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute } from "node:path"
@@ -43,7 +44,7 @@ export type ImAuthorizedRemoteTarget =
       label: string
       threadId: string
       sourceTitle?: string
-      sessionKind: "ordinary" | "project"
+      sessionKind: "ordinary" | "project" | "design"
     }
   | {
       kind: "feature_grant"
@@ -154,6 +155,21 @@ export class ImRemoteAccessService {
     })
   }
 
+  async setDesignAccess(route: ImGrantRouteIdentity | undefined, id: string, enabled: boolean): Promise<void> {
+    await withDesignSessionMutationLock(id, async () => {
+      if (enabled && route) {
+        await this.dependencies.conversations.ensureConversation(route)
+        const session = readDesignConversation(id)
+        if (!session) throw new ImRemoteAccessError("REMOTE_THREAD_UNAVAILABLE", "设计会话工作区不可用。")
+        await this.dependencies.grants.enableThreadGrant({ route, threadId: id, title: session.title,
+          subjectKind: "design", workspaceRevision: session.workspaceRevision })
+      } else if (!enabled) {
+        const grant = await this.dependencies.grants.revokeThreadGrant(id, "design")
+        if (grant) await this.suspendTargetsForGrant(grant.grantId, "REMOTE_GRANT_REVOKED")
+      }
+    })
+  }
+
   private async threadLabel(
     thread: ThreadRow,
     fallback: string,
@@ -222,6 +238,14 @@ export class ImRemoteAccessService {
     const featureTitles = new Map<string, Promise<Map<string, string>>>()
     for (const grant of this.dependencies.grants.listThreadGrants(route.conversationKey)) {
       if (grant.state !== "active" || !threadGrantRouteMatches(route, grant)) continue
+      if (grant.subjectKind === "design") {
+        const session = readDesignConversation(grant.threadId)
+        if (session?.workspaceRevision === grant.workspaceRevision) {
+          targets.push({ kind: "thread_grant", sessionKind: "design", grantId: grant.grantId,
+            grantVersion: grant.grantVersion, label: session!.title, threadId: grant.threadId })
+        }
+        continue
+      }
       let thread: ThreadRow
       try {
         thread = this.validateGrantableThread(grant.threadId).thread
@@ -304,6 +328,31 @@ export class ImRemoteAccessService {
     const grant = this.dependencies.grants.getThreadGrantById(input.grantId)
     if (!grant || grant.grantVersion !== input.grantVersion || grant.state !== "active") {
       throw new ImRemoteAccessError("REMOTE_GRANT_STALE", "会话授权已变化，请重新发送 /会话。")
+    }
+    if (grant.subjectKind === "design") {
+      return withDesignSessionMutationLock(grant.threadId, async () => {
+        this.dependencies.grants.assertActiveThreadGrant({
+          ...input, threadId: grant.threadId, subjectKind: "design"
+        })
+        const session = readDesignConversation(grant.threadId)
+        if (!session || session.workspaceRevision !== grant.workspaceRevision)
+          throw new ImRemoteAccessError("REMOTE_THREAD_UNAVAILABLE", "设计会话已移动或删除。")
+        const existing = this.dependencies.conversations.listTargets(input.route.conversationKey)
+          .find(({ snapshot }) => snapshot.kind === "thread" &&
+            snapshot.subjectKind === "design" && snapshot.threadId === grant.threadId)
+        const target: Extract<ImTargetSnapshot, { kind: "thread" }> = {
+          kind: "thread", subjectKind: "design",
+          targetId: existing?.snapshot.targetId ?? this.dependencies.createId(),
+          grantId: grant.grantId, grantVersion: grant.grantVersion, threadId: grant.threadId,
+          title: session.title, workspacePath: session.workspacePath, workspaceRevision: session.workspaceRevision
+        }
+        if (existing) {
+          await this.dependencies.conversations.refreshGrantTarget({ ...target, activate: true })
+        } else {
+          await this.dependencies.conversations.registerTarget(input.route.conversationKey, target, { activate: true })
+        }
+        return target
+      })
     }
     this.dependencies.grants.assertActiveThreadGrant({
       grantId: input.grantId,
@@ -435,8 +484,8 @@ export class ImRemoteAccessService {
     }
   }
 
-  getThreadGrant(threadId: string): ImThreadGrantRecord | null {
-    return this.dependencies.grants.getThreadGrant(threadId)
+  getThreadGrant(threadId: string, subjectKind?: "thread" | "design"): ImThreadGrantRecord | null {
+    return this.dependencies.grants.getThreadGrant(threadId, subjectKind)
   }
 
   getFeatureGrant(projectId: string, featureSlug: string): ImFeatureGrantRecord | null {

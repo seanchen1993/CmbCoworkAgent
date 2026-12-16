@@ -1,3 +1,8 @@
+import { DesignSystemConstraintsDialog } from "./DesignSystemConstraintsDialog"
+import { AgentGitCommitDialog } from "../chat/AgentGitCommitDialog"
+import { useDesignApprovalPresentation } from "./use-design-approval-presentation"
+import { DesignConversationSettings } from "./DesignConversationSettings"
+import { useYoloMode } from "../chat/use-yolo-mode"
 import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
 import { DesignCanvasHost } from "./DesignCanvasHost"
 import { DesignCodegenEntry } from "./codegen/DesignCodegenEntry"
@@ -123,7 +128,6 @@ import type {
   AnswerValue,
   ChatTab,
   CommentItem,
-  DesignApprovalDecision,
   DesignContextSyncResult,
   DesignCreationSelection,
   DesignElementAnchor,
@@ -1401,6 +1405,13 @@ export function DesignView({
   const [requirementEntry, setRequirementEntry, removeRequirementEntry] =
     usePersistentRequirementDesignEntry(currentSessionId)
   const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  const yolo = useYoloMode(Boolean(currentSessionId))
+  const settingsTrigger = useRef<HTMLButtonElement>(null)
+  const [constraintsSessionId, setConstraintsSessionId] = useState<string | null>(null)
+  useEffect(() => {
+    yolo.setYoloEnableConfirmOpen(false)
+    setConstraintsSessionId(null)
+  }, [currentSessionId, yolo.setYoloEnableConfirmOpen])
   // Open the creation workspace when there is no editor session to restore.
   const [creationPageOpen, setCreationPageOpen] = useState(
     () =>
@@ -2112,13 +2123,17 @@ export function DesignView({
     setWorkspaceLoading(true)
     try {
       const id = currentSessionIdRef.current
-      if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== id) return
-      const selectedPath = await window.api.workspace.select()
-      if (selectedPath && currentSessionIdRef.current === id) {
+      const epoch = sessionEpochRef.current
+      const isCurrent = () => sessionEpochRef.current === epoch && currentSessionIdRef.current === id
+      if (!(await flushBeforeNavigation()) || !isCurrent()) return
+      const selectedPath = id
+        ? (await window.api.file.selectDirectory({ title: "选择设计会话工作目录" })).filePaths[0]
+        : await window.api.workspace.select()
+      if (selectedPath && isCurrent()) {
         if (selectedPath !== workspacePath) cancelImports()
-        if (id) await getDesignSessionClient().setWorkspace(id, selectedPath)
-        if (currentSessionIdRef.current !== id) return
-        setWorkspacePath(selectedPath)
+        const updated = id ? await getDesignSessionClient().setWorkspace(id, selectedPath) : undefined
+        if (!isCurrent()) return
+        setWorkspacePath(updated?.workspacePath ?? selectedPath)
         if (requirementEntry?.source === "space") {
           setRequirementEntry({ ...requirementEntry, workspacePath: selectedPath })
         }
@@ -2247,7 +2262,7 @@ export function DesignView({
         state.iframeContentHeight = previous.iframeContentHeight
       }
       sourceHtml = snapshot.state.html
-      if (initial) setWorkspacePath(snapshot.workspacePath)
+      setWorkspacePath(snapshot.workspacePath)
       initial = false
       tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: state }
       setTabStates(tabStatesRef.current)
@@ -4771,23 +4786,22 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         .catch((error) => showToast(`停止失败：${String(error)}`))
   }, [showToast])
 
-  const handleDesignApprovalDecision = useCallback(
-    (decision: DesignApprovalDecision) => {
-      const pendingApproval = tabStates[activeTabId]?.pendingApproval
-      if (!pendingApproval) return
+  const approvalPresentation = useDesignApprovalPresentation({
+    sessionId: currentSessionId,
+    runId: currentSessionId ? getDesignSessionClient().get(currentSessionId)?.activeRunId : null,
+    approval: ts.pendingApproval,
+    autoApprove: yolo.yoloModeLoaded && yolo.yoloMode,
+    report: showToast
+  })
 
-      if (pendingApproval._orchestratorRequestId) {
-        window.api.sandbox.sendApprovalDecision({
-          requestId: pendingApproval._orchestratorRequestId,
-          type: decision,
-          tool_call_id: pendingApproval.tool_call?.id || ""
-        })
-      }
-
-      updateTs(activeTabId, { pendingApproval: null })
-    },
-    [activeTabId, tabStates, updateTs]
-  )
+  const handleArtifactCommitReview = async () => {
+    const id = currentSessionIdRef.current
+    const epoch = sessionEpochRef.current
+    if (!id || !(await flushBeforeNavigation()) || sessionEpochRef.current !== epoch) return
+    const snapshot = getDesignSessionClient().get(id)
+    if (!snapshot) return
+    await approvalPresentation.startReview(snapshot.state.canvas?.revision ?? snapshot.state.artifactRevision ?? 0)
+  }
 
   // ── Slash-command skill picker ────────────────────────────
   // Triggered when the input value is just "/" optionally followed by a filter word
@@ -6091,12 +6105,20 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   )}
                 </div>
               )}
-              {ts.pendingApproval && (
-                <DesignApprovalBar
-                  approval={ts.pendingApproval}
-                  onDecision={handleDesignApprovalDecision}
-                />
-              )}
+              {ts.pendingApproval && (approvalPresentation.working || approvalPresentation.shouldAutoApprove
+                ? <p role="status" className="px-3 text-xs text-muted-foreground">正在处理审批…</p>
+                : ts.pendingApproval.operation === "git_commit"
+                  ? approvalPresentation.activeReview?.committed
+                    ? <button type="button" className="px-3 text-xs"
+                      onClick={() => void approvalPresentation.decide("approve", approvalPresentation.activeReview?.reviewId)}>
+                      确认提交结果
+                    </button>
+                    : !approvalPresentation.activeReview && <div className="flex gap-2 px-3 text-xs">
+                    <button type="button" onClick={() => void approvalPresentation.startReview()}>查看 Git 提交</button>
+                    <button type="button" onClick={() => void approvalPresentation.decide("reject")}>拒绝本次提交</button>
+                  </div>
+                  : <DesignApprovalBar approval={ts.pendingApproval}
+                    onDecision={(decision) => void approvalPresentation.decide(decision)} />)}
               <textarea
                 ref={composerRef}
                 defaultValue={inputValue}
@@ -6169,6 +6191,16 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       setModelDialogOpen(true)
                     }}
                   />
+                  {currentSessionId && <DesignConversationSettings key={currentSessionId}
+                    sessionId={currentSessionId} disabled={isGenerating || isAsking} yolo={yolo}
+                    trigger={settingsTrigger} onOpenConstraints={() => setConstraintsSessionId(currentSessionId)} />}
+                  {!ts.pendingApproval && !isGenerating && !isAsking && (ts.artifactPath || ts.canvas) &&
+                    workspacePath && window.api.design.sessions.openCommitReview &&
+                    <button type="button" className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
+                      disabled={approvalPresentation.working}
+                      onClick={() => void handleArtifactCommitReview()}>
+                      提交设计产物
+                    </button>}
                 </div>
                 {isGenerating || isAsking ? (
                   <button onClick={handleCancel} style={S.cancelBtn}>
@@ -7115,6 +7147,29 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           </div>
         </div>}
       </DesignWorkspaceLayout>
+      {constraintsSessionId && constraintsSessionId === currentSessionId &&
+        <DesignSystemConstraintsDialog key={constraintsSessionId} sessionId={constraintsSessionId}
+          trigger={settingsTrigger} onClose={() => setConstraintsSessionId(null)} />}
+      {currentSessionId && approvalPresentation.activeReview && !approvalPresentation.activeReview.committed && (() => {
+        const review = approvalPresentation.activeReview
+        return <AgentGitCommitDialog key={review.reviewId} open threadId={currentSessionId}
+          designReviewId={review.reviewId} workspacePath={review.workspacePath}
+          commitBindingVersion={review.bindingVersion} suggestedMessage={review.message}
+          suggestedFilePaths={review.files} suggestedFileBasePath={review.worktreePath}
+          suggestedGitRepositories={review.repositories} suggestedGitWorktreePath={review.worktreePath}
+          suggestedFileSelectionSource="pathspec" onNoEligibleFiles={showToast}
+          onCancel={approvalPresentation.dismissReview}
+          onCommitted={({ success }) => {
+            if (!success) return
+            if (review.requestId) {
+              approvalPresentation.markCommitPublished()
+              void approvalPresentation.decide("approve", review.reviewId)
+            } else {
+              approvalPresentation.dismissReview()
+              showToast("设计产物已提交")
+            }
+          }} />
+      })()}
     </div>
   )
 }

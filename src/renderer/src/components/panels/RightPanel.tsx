@@ -159,10 +159,8 @@ import {
   type HarnessPluginRunArtifactPreviewAuthorization,
   type HarnessPluginRunArtifactsContext
 } from "@/lib/harness-plugin-run-artifacts"
-import {
-  getSystemConstraintsLoadCounts,
-  SystemConstraintsPanel
-} from "@/components/panels/SystemConstraintsPanel"
+import { getSystemConstraintsLoadCounts } from "@/lib/system-constraints-status"
+import { SystemConstraintsPanel } from "@/components/panels/SystemConstraintsPanel"
 import {
   createCompletedResourceProjector,
   getPathExtension,

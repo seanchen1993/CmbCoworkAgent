@@ -24,6 +24,8 @@ const sources = [
   ...collectSourceFiles(DESIGN_ROOT),
   ...[
     "components/browser/BrowserDeviceToolbar.tsx",
+    "components/chat/ConversationSettingsPopover.tsx",
+    "components/chat/SystemPromptPreviewButton.tsx",
     "components/browser/BrowserPanel.tsx",
     "components/requirement/BatchPrototypeDesignDialog.tsx",
     "components/requirement/ProductModeNavigation.tsx",
