@@ -6,6 +6,7 @@ import {
   applyThreadProjectChange,
   initializeStartupWorkspace,
   registerSideThreadSummary,
+  rememberFinishedWorkflowAgents,
   retireRendererThread,
   useAppStore
 } from "./store"
@@ -57,6 +58,48 @@ describe("app store thread-directory loading", () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+  })
+
+  it.each(["active", "file", "other tab", "detailed"])("keeps completed agent metadata without navigating away (%s)", (where) => {
+    let compact = where !== "detailed"
+    vi.stubGlobal("window", { localStorage: { getItem: () => String(compact) } })
+    const store = useAppStore.getState()
+    const focus = { threadId: "thread", runId: "run", runStartedAtMs: 10, agentIndex: 0, label: "A", status: "running" as const }
+    store.openWorkflowAgentFocusView(focus)
+    const messages = [{ type: "ai", content: "done" }]
+    store.setWorkflowAgentFocusSnapshot(messages)
+    const origin = useAppStore.getState().workflowAgentFocusView!
+    if (origin.kind !== undefined) throw new Error("expected an agent")
+    if (where === "file") {
+      store.openWorkflowInspectorFile(focus, "/project", "/project/example.txt")
+      store.closeWorkflowInspectorTab(useAppStore.getState().workflowInspectorTabs!.open[0].id)
+    }
+    if (where === "other tab") store.openWorkflowInspectorNewTab()
+    const agent = { ...focus, phase: null, outputTokens: 1, durationMs: 20, status: "completed" as const, resultPreview: '"完成"' }
+    const run = { runId: "run", startedAtMs: 10, agents: [agent] }
+    const before = useAppStore.getState()
+    rememberFinishedWorkflowAgents("other", run)
+    rememberFinishedWorkflowAgents("thread", { ...run, startedAtMs: 11 })
+    expect(origin.finished?.current).toBeUndefined()
+    rememberFinishedWorkflowAgents("thread", run)
+    const after = useAppStore.getState()
+    expect(after).toBe(before)
+    expect(origin.finished?.current).toEqual({ status: "completed", resultIsString: true, durationMs: 20 })
+    if (where === "active") expect(after.workflowAgentFocusSnapshot).toBe(messages)
+    if (where === "detailed") {
+      expect(after.workflowInspectorTabs).toBeNull()
+      compact = true
+      store.openWorkflowAgentFocusView(origin)
+      expect(useAppStore.getState().workflowInspectorTabs?.open[0].focus).toMatchObject({ finished: origin.finished })
+    }
+    if (where === "file") {
+      expect(after.workflowAgentFocusView?.kind).toBe("file")
+      if (after.workflowAgentFocusView?.kind === "file") {
+        store.openWorkflowAgentFocusView(after.workflowAgentFocusView.agent)
+        expect(useAppStore.getState().workflowAgentFocusView).toMatchObject({ finished: origin.finished })
+      }
+    }
+    store.closeWorkflowAgentFocusView()
   })
 
   it.each(["select", "create", "fork"] as const)("discards a collapsed workflow inspector on project session %s", async (action) => {

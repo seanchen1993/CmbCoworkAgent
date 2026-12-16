@@ -220,6 +220,12 @@ describe.each([undefined, "desktop", "managed"] as const)(
       await expect(read({ [runId]: resumeAttempt })).resolves.toEqual([])
       expect(state.launchEvidence).not.toHaveBeenCalled()
       const run = JSON.parse(before)
+      run.agents[0].resultPreview = JSON.stringify("验收通过")
+      run.agents[1].resultPreview = JSON.stringify({ value: "验收通过" })
+      writeFileSync(path, JSON.stringify(run))
+      const [card] = await read() as ArchivedWorkflowCard[]
+      expect(card.agents.map(agent => agent.resultIsString)).toEqual([true, false])
+      for (const agent of card.agents) expect(agent).not.toHaveProperty("resultPreview")
       for (const override of [{ status: "running" }, { agents: [{ ...run.agents[0], endedAt: { toString: 0 } }] }]) {
         writeFileSync(path, JSON.stringify({ ...run, ...override }))
         await expect(read()).resolves.toEqual([])
