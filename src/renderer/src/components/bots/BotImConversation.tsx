@@ -98,6 +98,7 @@ export function BotImConversation({
   revision,
   works = [],
   tasks = [],
+  schedules,
   backgroundThreads = [],
   collaborationPending = false,
   detailOpen,
@@ -112,6 +113,7 @@ export function BotImConversation({
   revision: number
   works?: import("../../../../shared/bots/work").BotWorkSummary[]
   tasks?: BotTask[]
+  schedules?: BotSchedule[]
   backgroundThreads?: string[]
   collaborationPending?: boolean
   detailOpen: boolean
@@ -387,6 +389,9 @@ export function BotImConversation({
             botId={bot.id}
             imConversationId={conversation.id}
             conversationThreadId={executionThreadId}
+            schedules={schedules}
+            scheduleAudience={`im:${conversation.groupScopeId ?? conversation.id}`}
+            schedulesReadOnly={conversation.state !== "active" || Boolean(bot.archived || bot.deleting)}
             imComposer={imComposer}
             bots={[bot]}
             onOpenWork={onWork}

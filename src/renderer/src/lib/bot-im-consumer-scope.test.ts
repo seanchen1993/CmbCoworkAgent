@@ -80,14 +80,14 @@ vi.mock("./use-resource-preview-request", () => ({ useResourcePreviewRequest: ()
   request: previews.request() ?? { filePath: "/snapshot/report.md", markdownBasePath: "/original/Report.md", intentId: 1 },
   clear: vi.fn()
 }) }))
-vi.mock("../components/tabs/FileViewer", () => ({ FileViewer: () => null }))
+vi.mock("../components/tabs/lazy-file-viewer", () => ({ LazyFileViewer: () => null }))
 
 import { BotConversationTools } from "../components/bots/BotConversationTools"
 import { BotHistorySources } from "../components/bots/BotHistorySources"
 import { BotDeliveredFile, BotDeliveredFiles } from "../components/bots/BotDeliveredFile"
 import { BotFileDeliveryPreview, BotMessageFilePreview } from "../components/bots/BotMessageFilePreview"
 import { BotBrowserHelpCard } from "../components/bots/BotBrowserHelpCard"
-import { FileViewer } from "../components/tabs/FileViewer"
+import { LazyFileViewer as FileViewer } from "../components/tabs/lazy-file-viewer"
 import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext } from "../components/chat/chat-presentation-context"
 import { toast } from "sonner"
 
@@ -156,15 +156,17 @@ describe("Bot conversation scoped consumers", () => {
     }
   )
 
-  it.each(["current", "removed", "other-bot", "other-group"] as const)("opens only the matching live routine in place (%s)", (scope) => {
+  it.each(["current", "reconnected", "removed", "other-bot", "other-group", "private-in-group"] as const)("opens only the matching live routine in place (%s)", (scope) => {
     const schedule: BotSchedule = {
       id: "routine", botId: "bot", version: 1, name: "Report reminder", message: "Review the report",
       enabled: true, frequency: "daily", runAtTime: "14:25", nextRunAt: null, timezone: "UTC"
     }
     const current = { ...schedule, version: 2, name: "Updated reminder", botId: scope === "other-bot" ? "other" : "bot",
-      audienceKey: scope === "other-group" ? "im:other" : "desktop" }
+      audienceKey: scope === "other-group" ? "im:other" : scope === "reconnected" ? "im:original" : "desktop" }
+    const group = scope === "reconnected" || scope === "private-in-group"
     const tree = BotConversationTools({
       client: { hostId: "local" } as BotClient, botId: "bot", conversationThreadId: "main",
+      imConversationId: group ? "new-binding" : undefined, scheduleAudience: group ? "im:original" : "desktop",
       bots: [], tasks: [], schedules: scope === "removed" ? [] : [current], children: null
     })
     const presentTool = find(tree, ChatToolPresentationContext.Provider)!.props.value
@@ -172,7 +174,7 @@ describe("Bot conversation scoped consumers", () => {
       content: JSON.stringify(schedule)
     })
     const button = find(receipt, "button")
-    if (scope !== "current") {
+    if (scope !== "current" && scope !== "reconnected") {
       expect(button).toBeUndefined()
       return
     }

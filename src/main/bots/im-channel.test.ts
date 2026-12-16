@@ -1308,6 +1308,33 @@ describe("Bot conversation foundation", () => {
     expect(f.calls[1].mockSource?.bindingId).not.toBe(original.mockSource?.bindingId)
     expect(f.store.getTask(original.id).mockSource).toEqual(original.mockSource)
   })
+  it("observes a task from the connected App conversation without an incoming IM message", async () => {
+    const f = setup(false), id = f.bot.id
+    const group = await f.active(await f.service.create(id, "group", "watch-group", undefined,
+      { mode: "connect_current" }), "观察组")
+    const scope = botImScopeId("realm", "owner", group.id)
+    const { work, task } = f.store.createWork({ botId: id, operationId: "watch", title: "Weekly", goal: "Draft" })
+    expect(work.audienceKey).toBe("im:" + scope)
+    f.store.transition(task.id, "running")
+    f.store.settle(task.id, "completed", null, "OK")
+    const parent = f.store.sendAppGroupConversation(id, scope, "check", "观察周报", "app")
+    f.store.transition(parent.id, "running")
+    f.store.recordPreparedInput(parent.id, parent.message)
+    const runAt = "2099-01-01T10:00:00Z"
+    const routine = f.store.saveSchedule(id, { name: "Weekly", frequency: "once", enabled: true,
+      runAt, message: "检查周报" }, runAt, undefined, undefined, undefined, {
+        input: { workId: work.id, mode: "report" }, source: { taskId: parent.id, callId: "watch", key: "watch" }
+      })
+    f.store.transition(parent.id, "completed")
+    f.store.fireSchedule(routine, null)
+    const trigger = f.store.recentTasks().find(t => t.origin.kind === "schedule" && t.origin.scheduleId === routine.id)!
+    expect(trigger.threadContext?.groupScopeId).toBe(scope)
+    expect(trigger.mockSource).toBeUndefined()
+    f.store.transition(trigger.id, "running")
+    expect(f.store.readScheduledWorkObservation(trigger.id).title).toBe("Weekly")
+    expect(f.store.settleScheduledWorkObservation(trigger.id).kind).toBe("notify")
+  })
+
   it("reuses the original task workspace for a new local delegation after the same group reconnects", async () => {
     const f = setup(false), bot = f.bot
     const group = await f.binding(), scope = botImScopeId("realm", "owner", group.id)
@@ -3180,7 +3207,7 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.host.snapshot().imConversations![0].title).toBe("恢复后的群名")
   })
 
-  it("aggregates private, group, work and IM activity into the local unread indicator", async () => {
+  it("aggregates private, group and IM conversation activity into the local unread indicator without work sub-sessions", async () => {
     const f = fixture(undefined, undefined, () => false)
     const expectUnread = (unread: boolean) => {
       const revision = f.store.revision()
@@ -3205,8 +3232,10 @@ describe("authenticated IM on the existing Bot host", () => {
     })
     f.store.transition(task.id, "running")
     f.store.settle(task.id, "completed", null, "Draft ready")
-    expectUnread(true)
+    expect(f.store.getWork(f.bot.id, work.id).activity!.unread).toBe(true)
+    expectUnread(false)
     f.host.markRead("work", work.id, f.store.getWork(f.bot.id, work.id).activity!.version)
+    expect(f.store.getWork(f.bot.id, work.id).activity!.unread).toBe(false)
     expectUnread(false)
 
     const binding = await f.binding()

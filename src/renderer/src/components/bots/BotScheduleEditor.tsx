@@ -18,11 +18,12 @@ import {
 } from "@/components/ui/select"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botSchedulePresentation, botWorkMonitorModeLabel } from "@/lib/bot-schedule-view"
-import type {
-  BotClient,
-  BotSchedule,
-  BotScheduleEditInput,
-  BotScheduleInput
+import {
+  botTaskAudience,
+  type BotClient,
+  type BotSchedule,
+  type BotScheduleEditInput,
+  type BotScheduleInput
 } from "../../../../shared/bots/contracts"
 import {
   BOT_WORK_MONITOR_MODES,
@@ -43,6 +44,7 @@ function ObservationFields({
   botId,
   client,
   groupId,
+  audience,
   original,
   value,
   disabled,
@@ -51,6 +53,7 @@ function ObservationFields({
   botId: string
   client: BotClient
   groupId?: string
+  audience: string
   original: BotWorkScheduleMonitor
   value: ObservationEdit
   disabled: boolean
@@ -58,12 +61,13 @@ function ObservationFields({
 }) {
   const [choosing, setChoosing] = useState(false)
   const [title, setTitle] = useState(original.lastSuccessful?.title ?? "当前任务")
-  const directory = useBotWorks(client, choosing ? botId : undefined, null, 0, groupId)
+  const directory = useBotWorks(client, choosing ? botId : undefined, null, 0, groupId, undefined, audience)
   const tasks = [
     ...new Map([...directory.priority, ...directory.items].map((work) => [work.id, work])).values()
   ].filter(
     (work) =>
-      (groupId ? work.source?.transport === "im" && work.source.bindingId === groupId : !work.source || work.source.personal === true) &&
+      work.botId === botId && (!work.source || work.source.transport === "im") &&
+      botTaskAudience({ threadContext: work.threadContext, mockSource: work.source }) === audience &&
       !work.deletionPending &&
       !work.deletionCommitted &&
       (!work.conversation || work.conversation.state === "bound")
@@ -362,6 +366,7 @@ export function BotScheduleEditor({
                   botId={botId}
                   client={client}
                   groupId={groupId}
+                  audience={editing.audienceKey ?? (groupId ? `im:${groupId}` : "desktop")}
                   original={editing.workMonitor}
                   value={observation}
                   disabled={busy}

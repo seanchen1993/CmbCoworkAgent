@@ -990,7 +990,7 @@ describe("durable local independent works", () => {
     finish(f.store, second.task.id)
     f.store.markRead("work-bot", f.bot.id, firstVersion)
     expect(overview().unread).toBe(true)
-    expect(f.store.hasUnread()).toBe(true)
+    expect(f.store.hasUnread()).toBe(false)
     f.store.markRead("work", second.work.id, f.store.getWork(f.bot.id, second.work.id).activity!.version)
     expect(overview().unread).toBe(false)
     expect(f.store.getWork(f.bot.id, first.work.id).activity!.unread).toBe(true)

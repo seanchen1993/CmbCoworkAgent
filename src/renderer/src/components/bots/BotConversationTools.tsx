@@ -130,6 +130,13 @@ export function BotConversationTools({
 }) {
   const [exchangeId, setExchangeId] = useState<string | null>(null)
   const [routineEditor, setRoutineEditor] = useState<{ schedule: BotSchedule; opener: HTMLButtonElement } | null>(null)
+  // A reconnect can replace the live binding while the schedule keeps its original group scope.
+  const groupSchedule = scheduleAudience.startsWith("im:")
+  const scheduleRoute = routineEditor && groupSchedule ? publicationGroups?.find(group =>
+    group.botId === botId && group.state === "active" &&
+    (!imConversationId || group.id === imConversationId) &&
+    `im:${group.groupScopeId ?? group.id}` === scheduleAudience
+  ) : undefined
   const routinesById = useMemo(() => {
     const index = new Map<string, BotSchedule>()
     for (const schedule of schedules ?? []) {
@@ -855,7 +862,8 @@ export function BotConversationTools({
       )}
       {routineEditor && routinesById.has(routineEditor.schedule.id) && (
         <BotScheduleEditor target={routineEditor} client={client} botId={botId}
-          readOnly={schedulesReadOnly} onClose={() => setRoutineEditor(null)} />
+          groupId={scheduleRoute?.id}
+          readOnly={schedulesReadOnly || (groupSchedule && !scheduleRoute)} onClose={() => setRoutineEditor(null)} />
       )}
       {exchangeId && (
         <BotExchangePanel

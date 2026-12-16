@@ -364,7 +364,7 @@ export async function publishWorkResult(
     publication = (!written || unfinished ? host.workResultPublication(task.id, true) : pending) ?? pending
     work = host.getWork(bot.id, publication.workId)
     identity = verifiedWorkResultThread(work)
-    if ((work.source ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||
+    if ((work.source || work.threadContext?.groupScopeId ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||
         work.threadId !== publication.workThreadId || identity.incarnation !== publication.incarnation)
       throw new BotError("CONFLICT", "原任务会话已变化，无法交付。")
   } catch (error) {

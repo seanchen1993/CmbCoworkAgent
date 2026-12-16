@@ -1523,13 +1523,6 @@ export class BotStore {
   hasUnread(): boolean {
     return this.rows(`SELECT 1 FROM bot_activity a
       WHERE a.kind IN ('bot','group') AND a.attention_version>a.seen_version
-      UNION ALL SELECT 1 FROM bot_activity a JOIN bot_work_items w ON w.id=a.id
-      JOIN bot_activity clock ON clock.kind='work-bot' AND clock.id=w.bot_id
-      JOIN bots b ON b.id=w.bot_id
-      WHERE a.kind='work' AND a.attention_version>a.seen_version AND w.detached=0
-        AND a.attention_version>clock.seen_version
-        AND (COALESCE(json_extract(w.source_json,'$.transport'),'')!='im'
-          OR json_extract(w.source_json,'$.personal')=1)
       UNION ALL SELECT 1 FROM bot_activity a JOIN bot_im_routes r ON r.id=a.id
       JOIN bot_im_bindings g ON g.id=r.id JOIN bots b ON b.id=r.bot_id
       WHERE a.kind='im' AND a.attention_version>a.seen_version AND g.kind='group'
@@ -1988,7 +1981,7 @@ export class BotStore {
       throw new BotError("INVALID_INPUT", "工作摘要批次无效")
     if (!workIds.length) return []
     const rows = this.rows(
-      `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,w.title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
+      `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,w.title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,w.thread_context_json,
       ${this.workActivityProjection()} FROM bot_work_items w WHERE w.bot_id=? AND w.id IN (${workIds.map(() => "?").join(",")})`,
       [botId, ...workIds]
     )
@@ -2097,7 +2090,7 @@ export class BotStore {
     const filter = words.map(() => `AND instr(lower(${title}),lower(?))>0`).join(" ")
     const order = recent ? "w.updated_at DESC,w.ordinal DESC" : "w.ordinal DESC"
     const rows = this.rows(
-      `SELECT w.ordinal,w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
+      `SELECT w.ordinal,w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,w.thread_context_json,
       ${this.workActivityProjection(view)}
       FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} ${recent ? "" : "AND w.ordinal<?"} ${filter} ORDER BY ${order} LIMIT ?`,
       [botId, ...(audience === undefined ? [] : [audience]), ...(recent ? [] : [before]), ...words, pageSize + 1]
@@ -2108,7 +2101,7 @@ export class BotStore {
     return {
       items: rows.slice(0, pageSize).map((row) => this.workSummary(row)),
       priority: this.rows(
-        `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
+        `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,w.thread_context_json,
         ${this.workActivityProjection(view)} FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? AND 1=1 ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.state='active'
         ${filter} AND w.id IN (
           SELECT work_id FROM bot_tasks WHERE work_id IS NOT NULL AND state IN ('queued','running','waiting_user')
@@ -6511,7 +6504,7 @@ export class BotStore {
       THEN substr(message,instr(message,${boundary})+length(${boundary}),600)
       ELSE substr(message,1,600) END`
     const projection = previewsOnly
-      ? `id,bot_id,thread_id,work_id,request_id,injected_into,${preview} AS message,state,error,created_at,updated_at,origin_json,mock_source_json`
+      ? `id,bot_id,thread_id,work_id,request_id,injected_into,${preview} AS message,state,error,created_at,updated_at,origin_json,mock_source_json,thread_context_json`
       : "*"
     return this.rows(
       `SELECT ${projection} FROM bot_tasks WHERE state IN ('queued','running','waiting_user')
@@ -10871,7 +10864,7 @@ export class BotStore {
     const { bot, task, observation } = this.liveScheduledWorkObservation(taskId)
     if (observation.expiresAt && Date.parse(observation.expiresAt) <= this.now())
       throw new BotError("CONFLICT", "本次观察已过期")
-    return this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, task.mockSource?.audienceKey)
+    return this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, this.taskWorkAudience(task))
   }
 
   /** An internal, bounded read and its decision commit together, without running an agent. */
@@ -10885,7 +10878,7 @@ export class BotStore {
       const expired = observation.expiresAt && Date.parse(observation.expiresAt) <= this.now()
       if (!expired) {
         try {
-          snapshot = this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, task.mockSource?.audienceKey)
+          snapshot = this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, this.taskWorkAudience(task))
         } catch (cause) {
           if (!(cause instanceof BotError) || !["CONFLICT", "NOT_FOUND"].includes(cause.code)) throw cause
           error = cause.message

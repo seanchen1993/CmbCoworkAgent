@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import { botTaskAudience } from "../../shared/bots/contracts"
 import { workTitleCandidates } from "./work-recall"
 
 const databases: NativeSqliteAdapter[] = []
@@ -57,6 +58,54 @@ function addPrivateHistory(f: ReturnType<typeof fixture>, count: number) {
 }
 
 describe("work activity projection query boundaries", () => {
+  it("keeps the current group on work summaries even when the task has no IM source", () => {
+    const { db, store, owner, works } = fixture()
+    const { work } = works[0]
+    const context = {
+      threadId: work.threadId, projectId: null, revision: 1,
+      mode: "connect_current", groupScopeId: "pay", nativeConversationId: "original-group"
+    }
+    db.run("UPDATE bot_work_items SET audience_key=?, thread_context_json=? WHERE id=?", [
+      "im:pay", JSON.stringify(context), work.id
+    ])
+    db.run("UPDATE bot_activity SET attention_version=seen_version+1 WHERE kind='work' AND id=?", [work.id])
+
+    const page = store.listWorks(owner.id, undefined, "", "im:pay")
+    for (const rows of [
+      page.items, page.priority,
+      store.workSummaries(owner.id, [work.id]),
+      store.workActivityPage(owner.id, "im:pay").items
+    ]) {
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ id: work.id, threadContext: { groupScopeId: "pay" } })
+      expect(rows[0].source).toBeUndefined()
+    }
+    expect(store.workActivityPage(owner.id, "im:other").items).toEqual([])
+  })
+
+  it("keeps group ownership on both live and completed task previews without an IM grant", () => {
+    const { db, store, owner, works } = fixture()
+    const { work, task } = works[0]
+    const reply = store.enqueue({ botId: owner.id, requestId: "chat", message: "Follow up" })
+    for (const row of [task, reply]) {
+      db.run("UPDATE bot_tasks SET thread_context_json=? WHERE id=?", [
+        JSON.stringify({
+          threadId: row.threadId, projectId: null, revision: 1, mode: "connect_current",
+          groupScopeId: "pay", nativeConversationId: "original-group"
+        }), row.id
+      ])
+    }
+    const previews = new Map(store.recentTasks(true).map(item => [item.id, item]))
+    expect(previews.get(task.id)?.threadId).toBe(work.threadId)
+    expect(previews.get(reply.id)?.threadId).toBe(owner.threadId)
+    for (const row of [task, reply]) {
+      const preview = previews.get(row.id)!
+      expect(preview.mockSource).toBeUndefined()
+      expect(botTaskAudience(preview)).toBe("im:pay")
+    }
+    expect(botTaskAudience(previews.get(works[1].task.id)!)).toBe("desktop")
+  })
+
   it("pages by activity and ordinal across the directory boundary and keeps cursors scoped", () => {
     const { db, store, owner, other, works } = fixture()
     const ids = works.map(({ work }) => work.id)

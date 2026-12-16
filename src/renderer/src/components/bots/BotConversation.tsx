@@ -19,6 +19,7 @@ import type { QueuedMessage } from "@/types"
 import {
   BOT_REQUEST_RECEIPT_LIMIT,
   botTaskAcceptsUserInput,
+  botTaskAudience,
   type BotDefinition,
   type BotGroup,
   type BotClient,
@@ -115,11 +116,6 @@ export function BotConversation({
       throw new Error("这条引用属于其他对话，请返回原对话。")
     return client.send(input)
   }, [client, threadId, bot.id, directGroup, work?.id])
-  const source = work?.source
-  const schedulesReadOnly = Boolean(bot.archived || bot.deleting || (
-    source?.transport === "im" && !source.personal &&
-    !imGroups.some(group => group.id === source.bindingId && group.botId === bot.id && group.state === "active")
-  ))
   const reactionsEnabled = (!work || supportsBotWorkReactions(work))
   const reactionIdsKey = useThreadStateSelector(threadId, (state) =>
     reactionsEnabled && JSON.stringify(
@@ -697,8 +693,8 @@ export function BotConversation({
           workRevision={workRevision}
           onOpenWork={onOpenWorkConversation ?? onOpenWork}
           onPreviewWork={onPreviewWork}
-          scheduleAudience={work?.audienceKey}
-          schedulesReadOnly={schedulesReadOnly}
+          scheduleAudience={work?.audienceKey ?? botTaskAudience(bot)}
+          schedulesReadOnly={Boolean(bot.archived || bot.deleting)}
           imComposer={imComposer}
           onOpenBot={onOpenBot}
           onOpenGroup={onOpenGroup}

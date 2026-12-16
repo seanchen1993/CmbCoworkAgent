@@ -339,6 +339,33 @@ describe("Bot work result runtime", () => {
     expect(f.notify).toHaveBeenCalledOnce()
   })
 
+  it("delivers a local group result to its own parent, never to the private Bot thread", async () => {
+    const groupWork = {
+      ...work, parentThreadId: "group-thread", audienceKey: "im:scope",
+      threadContext: { threadId: work.threadId, projectId: null, groupScopeId: "scope", revision: 1 }
+    }
+    f.metadata = { botAudienceKey: groupWork.audienceKey }
+    const publication = { id: "group-result", workId: work.id, workThreadId: work.threadId,
+      incarnation: incarnation(groupWork), kind: "ready", summary: "Verified", attachments: [] }
+    const acknowledge = vi.fn(() => true)
+    const host = { workResultPublication: () => publication, getWork: () => groupWork,
+      acknowledgeWorkResultPublication: acknowledge } as unknown as LocalBotHost
+    const signal = new AbortController().signal
+    const group = { ...task, threadId: groupWork.parentThreadId }
+    claimLocalThreadRunLease({ threadId: group.threadId, owner: "bot", runId: task.id })
+    try {
+      f.write.mockReturnValueOnce(1)
+      await publishWorkResult(host, bot, group, signal, vi.fn())
+      expect(f.mirror).toHaveBeenCalledWith(group.threadId, expect.anything())
+    } finally {
+      releaseLocalThreadRunLease(group.threadId, "bot", task.id)
+    }
+    claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+    await expect(publishWorkResult(host, bot, task, signal, vi.fn())).rejects.toThrow("原任务会话已变化")
+    expect(f.write).toHaveBeenCalledOnce()
+    expect(acknowledge).toHaveBeenCalledOnce()
+  })
+
   it("retries a transient main-thread preparation failure before publishing the result", async () => {
     const publication = { id: task.requestId, workId: work.id, workThreadId: work.threadId,
       incarnation: incarnation(), kind: "ready", summary: "Verified", attachments: [] }

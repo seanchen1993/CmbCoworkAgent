@@ -1,5 +1,3 @@
-import { lazy, Suspense } from "react"
-import { BotImChannelDialog } from "./BotImChannelDialog"
 import { BotRecentActivity } from "./BotRecentActivity"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { configurablePublicationMode } from "@/lib/bot-group-publication"
@@ -12,7 +10,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botCreateShortcut } from "@/lib/bot-create-shortcut"
 import { BotGroupAvatar } from "./BotGroupAvatar"
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import {
   Archive,
   ArrowLeft,
@@ -154,6 +152,7 @@ import {
 import "./bots.css"
 
 const BotEditor = lazy(() => import("./BotEditor").then(m => ({ default: m.BotEditor })))
+const BotImChannelDialog = lazy(() => import("./BotImChannelDialog").then(m => ({ default: m.BotImChannelDialog })))
 const BotTemplateShare = lazy(() => import("./BotTemplates").then(m => ({ default: m.BotTemplateShare })))
 const openingDialog = <span role="status" className="sr-only">正在打开设置…</span>
 
@@ -704,26 +703,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     if (!legacySelection || !snapshot) return
     useBotViewStore.getState().update(client.hostId, { selectedId: visible[0]?.id ?? null })
   }, [client.hostId, legacySelection, snapshot, visible])
-  const mainActivityByConversation = useMemo(
+  const activityByConversation = useMemo(
     () => new Map((snapshot?.activities ?? []).map((item) => [`${item.kind}:${item.id}`, item])),
     [snapshot?.activities]
   )
-  const activityByConversation = useMemo(() => {
-    const result = new Map(mainActivityByConversation)
-    for (const work of snapshot?.workActivity ?? []) {
-      const key = `bot:${work.botId}`,
-        main = result.get(key)
-      result.set(key, {
-        kind: "bot",
-        id: work.botId,
-        version: main?.version ?? 0,
-        updatedAt: Math.max(main?.updatedAt ?? 0, work.updatedAt),
-        preview: work.updatedAt > (main?.updatedAt ?? 0) ? work.preview : (main?.preview ?? ""),
-        unread: Boolean(main?.unread || work.unread)
-      })
-    }
-    return result
-  }, [mainActivityByConversation, snapshot?.workActivity])
   const sidebarSelectionKey = newChat
     ? null
     : selectedIm
@@ -1119,18 +1102,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     ? selectedWork?.activity
     : selectedIm
       ? undefined
-      : mainActivityByConversation.get(selectedConversationKey)
+      : activityByConversation.get(selectedConversationKey)
   useBotReadState(client, conversationActivity, canAcknowledge)
 
   const privateMainId = !selectedIm && !activeWorkId ? selected?.id : undefined
-  const overview = privateMainId
-    ? snapshot?.workActivity?.find((item) => item.botId === privateMainId)
-    : undefined
-  useBotReadState(
-    client,
-    overview && { kind: "work-bot", id: overview.botId, version: overview.version, unread: overview.unread },
-    canAcknowledge
-  )
   const personalIm = privateMainId
     ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId)
     : undefined
@@ -1460,13 +1435,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     if (!activity?.unread) setSuppressedRead(key)
     try {
       if (activity?.unread) {
-        const main = mainActivityByConversation.get(key)
-        const work =
-          kind === "bot" ? snapshot?.workActivity?.find((item) => item.botId === id) : undefined
-        await Promise.all([
-          ...(main?.version ? [client.markRead(kind, id, main.version)] : []),
-          ...(work?.version && client.works ? [client.works.markAllRead(id, work.version)] : [])
-        ])
+        if (activity.version) await client.markRead(kind, id, activity.version)
         setSuppressedRead((previous) => (previous === key ? null : previous))
       } else await client.markUnread(kind, id)
     } catch (cause) {
@@ -2489,6 +2458,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             <BotImConversation
               works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
               tasks={snapshot?.tasks ?? []}
+              schedules={snapshot?.schedules}
               backgroundThreads={snapshot?.backgroundThreads ?? []}
               collaborationPending={Boolean(
                 selectedIm.threadId && snapshot?.collaborationThreads?.includes(selectedIm.threadId)
@@ -3158,7 +3128,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               useAppStore.getState().setMainView("market")
             }} />
         </Suspense>}
-        {renaming && (
+        {renaming && <Suspense fallback={openingDialog}>
           <BotEditor
             key={renaming.id}
             bot={renaming}
@@ -3168,8 +3138,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             onClose={() => setRenaming(null)}
             onSaved={() => setRenaming(null)}
           />
-        )}
-        {imBot && client.im && (!imEntry?.groupId || imGroup) && (
+        </Suspense>}
+        {imBot && client.im && (!imEntry?.groupId || imGroup) && <Suspense fallback={openingDialog}>
           <BotImChannelDialog
             key={`${client.hostId}:${imBot.id}:${imGroup?.id ?? "setup"}`}
             client={client}
@@ -3212,8 +3182,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               })
             }
           />
-        )}
-        {editor && (
+        </Suspense>}
+        {editor && <Suspense fallback={openingDialog}>
           <BotEditor
             bot={editor === "new" ? null : editor}
             initialName={newBotName}
@@ -3262,7 +3232,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               setEditor(null)
             }}
           />
-        )}
+        </Suspense>}
       </div>
     </TooltipProvider>
   )

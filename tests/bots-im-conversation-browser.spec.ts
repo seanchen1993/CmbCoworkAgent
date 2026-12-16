@@ -76,9 +76,12 @@ function previewTasks(
 }
 
 async function verifyPrivateSidebar(page: Page) {
-  // A private Bot badge includes work activity. Entering from a group acknowledges only its overview.
+  // A task keeps its own unread state even when the Bot main conversation has been read.
   await page.evaluate(() => {
     const f = (window as any).fixture
+    const main = f.activities.find((entry: { id: string }) => entry.id === "bot")
+    main.version++
+    main.unread = true
     f.setView({ pinnedBotIds: ["bot"] })
     f.personalIm = [{ botId: "bot", connected: true }]
     f.workActivity = [{ botId: "bot", version: 21, updatedAt: Date.now(), preview: "任务已回复", unread: true }]
@@ -101,9 +104,12 @@ async function verifyPrivateSidebar(page: Page) {
     f.setView({ pinnedBotIds: [] })
     f.bump()
   })
-  await privateDot.waitFor()
+  const preview = privateRow.locator(".bot-list-preview")
+  await preview.waitFor()
+  assert.equal((await preview.innerText()).trim(), "私人主对话")
+  assert.equal(await privateDot.count(), 0)
+  assert.equal(await page.evaluate(() => (window as any).fixture.reads.some(([kind]: string[]) => kind === "work-bot")), false)
   await privateRow.click()
-  await privateDot.waitFor({ state: "detached" })
   await page.getByRole("status").filter({ hasText: "招呼已离线" }).locator('[data-online="false"]').waitFor()
   await page.evaluate(() => {
     const f = (window as any).fixture
@@ -111,7 +117,7 @@ async function verifyPrivateSidebar(page: Page) {
     f.bump()
   })
   await page.getByText("招呼已离线", { exact: true }).waitFor({ state: "detached" })
-  console.log("PASS: pinned and unpinned Bot overview read cursors and personal connection status")
+  console.log("PASS: pinned and unpinned private Bot badges, main preview and task unread isolation")
 }
 
 async function main() {
@@ -146,6 +152,12 @@ async function main() {
                     "./BotImConversationRows",
                     "./BotDeliveredFile",
                     "./BotBrowserPanel",
+                    "./BotBrowserPages",
+                    "./BotWorkReference",
+                    "./BotQuestionHeader",
+                    "./BotGroupPublicationNotice",
+                    "./BotRecentActivity",
+                    "./BotShareWorkResult",
                     "./BotSchedulePanel",
                     "./BotScheduleEditor",
                     "./BotAvatar",
@@ -183,7 +195,7 @@ async function main() {
             b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => {
               let contents = ""
               if (a.path === "@/lib/store")
-                contents = `import {create} from 'zustand';export const useAppStore=create(set=>({models:[],threads:[],mainView:'bots',showCustomizeView:false,loadThreads:async()=>{window.fixture.calls.push(['load-threads'])},selectThread:async id=>{window.fixture.calls.push(['select-thread',id]);set({mainView:'thread'})},setMainView:mainView=>set({mainView})}));`
+                contents = `import {create} from 'zustand';export const selectThreadSummary=(state,id)=>state.threads.find(t=>t.thread_id===id);export const useAppStore=create(set=>({models:[],threads:[],mainView:'bots',showCustomizeView:false,loadThreads:async()=>{window.fixture.calls.push(['load-threads'])},selectThread:async id=>{window.fixture.calls.push(['select-thread',id]);set({mainView:'thread'})},setMainView:mainView=>set({mainView})}));`
               else if (a.path === "@/lib/thread-context")
                 contents = `const state={messages:[],draftInput:'',draftAttachments:[],queuedMessages:[],pendingApprovals:[],coordinatorWorkers:[]};const context={initializeThread:()=>{},getThreadState:()=>state,getStreamData:()=>({isLoading:false,liveMessages:[]}),getThreadActions:id=>({setActiveTab:tab=>window.fixture.calls.push(['active-tab',id,tab]),setDraftInput:()=>{},setDraftAttachments:()=>{}}),subscribeToThreadState:()=>()=>{},subscribeToStream:()=>()=>{}};export const useThreadActions=()=>({});export const useThreadContext=()=>context;export const useThreadStateSummaries=()=>({});export const useThreadStateSelector=(id,selector)=>id?selector({...state,historyLoading:window.fixture.executionReady===false,historyConversationPresence:window.fixture.executionReady===false?"unknown":"nonempty"}):null;`
               else if (a.path === "@/components/chat/ChatContainer")
@@ -199,7 +211,7 @@ async function main() {
               else
                 contents = [
                   "BotSkillSelect", "BotUnlinkDialog", "BotWorkPreview",
-                  "BotNameInput",
+                  "BotNameInput", "BotTemplateLibrary", "BotTemplateShare",
                   "BotGroupMembers",
                   "BotGroupConversation",
                   "BotNewChat",
@@ -290,7 +302,7 @@ async function main() {
     await compose.press("Enter")
     await page.getByRole("alert").getByText("发送回执未收到").waitFor()
     assert.equal((await compose.inputValue()).trim(), "产品群的补充")
-    await page.getByRole("button",{name:"发送到产品协作群"}).click()
+    await page.getByRole("button",{ name: "发到「产品协作群」", exact: true }).click()
     await page.waitForFunction(() => (window as any).fixture.groupPosts.length === 2)
     const [firstPost, secondPost] = await page.evaluate(() => (window as any).fixture.groupPosts)
     assert.deepEqual(firstPost, secondPost)
@@ -565,6 +577,38 @@ async function main() {
     await taskHeader.getByRole("button", { name: "返回群聊「产品协作群」", exact: true }).click()
     await page.getByLabel("产品协作群消息记录").waitFor()
     await unread("group-a").waitFor({ state: "detached" })
+    // The list endpoint uses the new binding. App work still belongs to the original group.
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      f.groups[0].groupScopeId = "original-group"
+      f.previousWork = { ...f.work }
+      Object.assign(f.work, {
+        source: undefined, conversation: undefined, audienceKey: "im:original-group",
+        threadContext: { threadId: f.work.threadId, projectId: null, revision: 1, groupScopeId: "original-group" }
+      })
+      f.schedules = [{ id: "group-watch", botId: "bot", audienceKey: "im:original-group", version: 1,
+        name: "跟进演示", message: "查看准备进度", frequency: "daily", runAtTime: "17:00",
+        timezone: "Asia/Shanghai", enabled: false, nextRunAt: null,
+        workMonitor: { workId: f.work.id, mode: "report", generation: 1 } }]
+      f.bump()
+    })
+    const editWatch = details.getByRole("button", { name: "编辑例行任务", exact: true })
+    await editWatch.click()
+    const watchDialog = page.getByRole("dialog")
+    await watchDialog.getByRole("button", { name: "更换观察任务" }).click()
+    await watchDialog.getByRole("button", { name: "演示准备清单", exact: true }).waitFor()
+    await page.keyboard.press("Escape")
+    await watchDialog.waitFor({ state: "detached" })
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      delete f.groups[0].groupScopeId
+      delete f.work.threadContext
+      Object.assign(f.work, f.previousWork)
+      delete f.previousWork
+      f.schedules = []
+      f.bump()
+    })
+    await editWatch.waitFor({ state: "detached" })
     const groupSettings = details.getByRole("region", { name: "群聊设置", exact: true })
     const linkProject = groupSettings.getByRole("button", { name: "关联项目", exact: true })
     await linkProject.getByText("未关联", { exact: false }).waitFor()
@@ -791,7 +835,7 @@ async function main() {
     await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     const dialog = page.getByRole("dialog")
     await dialog.getByRole("button", { name: "删除已撤销测试群接入记录", exact: true }).waitFor()
-    assert.equal(await dialog.getByRole("button", { name: "撤销", exact: true }).count(), 1)
+    assert.equal(await dialog.getByRole("button", { name: "解除本群接入", exact: true }).count(), 1)
     assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 2)
     await page.screenshot({
       animations: "disabled",
@@ -807,7 +851,7 @@ async function main() {
       .getByRole("button", { name: "招乎接入", exact: true })
       .click()
     await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
-    await dialog.getByRole("button", { name: "撤销", exact: true }).waitFor()
+    await dialog.getByRole("button", { name: "解除本群接入", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 0)
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
@@ -853,7 +897,7 @@ async function main() {
     await groupConnection.getByRole("button", { name: "解除本群接入" }).waitFor()
     await page.keyboard.press("Escape")
     await page.getByRole("textbox", {name:"发到「体验优化小组」"}).fill("离线草稿")
-    assert(await page.getByRole("button", {name:"发送到体验优化小组"}).isDisabled())
+    assert(await page.getByRole("button", {name: "发到「体验优化小组」", exact: true}).isDisabled())
     await details.getByRole("button", { name: /本群招乎连接/ }).click()
     await groupConnection.getByRole("button", { name: "解除本群接入" }).click()
     await groupConnection.getByRole("button", { name: "取消", exact: true }).click()
