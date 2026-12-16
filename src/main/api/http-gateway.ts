@@ -43,7 +43,7 @@ import {
   runApiAgentTurn
 } from "./agent-bridge"
 import { readApiGatewayConfig, apiGatewayStartBlockReason, type ApiGatewayConfig } from "./config"
-import { createOpenAiStreamEncoder } from "./openai-stream"
+import { createOpenAiStreamEncoder, encodeSseData } from "./openai-stream"
 import { subscribePendingUserInput } from "../services/user-input"
 import { apiSubmitUserInputResponse } from "./user-input"
 
@@ -140,7 +140,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
  * `format` controls the wire shape:
  *  - "openai" (default): clean OpenAI chat.completion.chunk stream (text deltas,
  *    tool calls, tool results), ending with `data: [DONE]`.
- *  - "raw": the agent's internal payloads verbatim (debugging / full fidelity).
+ *  - "raw": the agent's internal payloads with event timestamps (debugging / full fidelity).
  */
 function handleSendMessage(
   res: ServerResponse,
@@ -163,7 +163,7 @@ function handleSendMessage(
   if (encoder) {
     res.write(": open\n\n")
   } else {
-    res.write(`event: open\ndata: ${JSON.stringify({ threadId })}\n\n`)
+    res.write(`event: open\n${encodeSseData({ threadId })}`)
   }
 
   let ended = false
@@ -194,11 +194,7 @@ function handleSendMessage(
 
   const fail = (message: string): void => {
     if (ended) return
-    res.write(
-      encoder
-        ? encoder.error(message)
-        : `data: ${JSON.stringify({ type: "error", error: message })}\n\n`
-    )
+    res.write(encoder ? encoder.error(message) : encodeSseData({ type: "error", error: message }))
     end()
   }
 
@@ -219,7 +215,7 @@ function handleSendMessage(
       const frame = encoder.encode(payload)
       if (frame) res.write(frame)
     } else {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`)
+      res.write(encodeSseData(payload))
       if (isTerminalPayload(payload)) end()
     }
   })
@@ -227,14 +223,14 @@ function handleSendMessage(
   const unsubscribeUserInput = subscribePendingUserInput((request) => {
     if (ended || request.threadId !== threadId) return
     res.write(
-      `event: user_input_required\ndata: ${JSON.stringify({
+      `event: user_input_required\n${encodeSseData({
         thread_id: threadId,
         request_id: request.requestId,
         questions: request.questions,
         ...(request.autoResolutionMs !== undefined
           ? { auto_resolution_ms: request.autoResolutionMs }
           : {})
-      })}\n\n`
+      })}`
     )
   })
 

@@ -613,6 +613,10 @@ Content-Type: application/json
 
 ## 9. SSE 流格式
 
+`POST /v1/threads/:id/messages` 的默认流和 `?format=raw` 流都在每个 JSON 事件的顶层返回 `created_at`，包括子 Agent、工具、提问、错误和结束事件。格式与历史消息一致，采用带毫秒的 UTC ISO 8601 字符串。它记录网关发送该事件的时间，同一条消息的多个片段可能有不同时间。展示消息开始时间时可取首个片段的 `created_at`，重新加载后以历史消息的 `created_at` 为准。
+
+默认流原有的 `created` 仍是整轮开始时的 Unix 秒数。事件按接收顺序处理，同一毫秒内可以有多个事件。`: open`、`: ping` 注释和 `data: [DONE]` 保持原样。
+
 ### 9.1 默认:OpenAI 兼容(`format=openai`)
 
 每个事件是一行 `data: <json>`,`json` 是 OpenAI `chat.completion.chunk` 结构。以 `data: [DONE]` 结束。连接建立时发送 `: open`，期间可能夹带 `: ping` 心跳注释行(标准 SSE,客户端应忽略 `:` 开头的行)。
@@ -623,6 +627,7 @@ Content-Type: application/json
   "id": "chatcmpl-<threadId前缀>",
   "object": "chat.completion.chunk",
   "created": 1784273606,
+  "created_at": "2026-07-17T07:33:26.569Z",
   "model": "deepseek-chat",
   "choices": [{ "index": 0, "delta": { /* 见下 */ }, "finish_reason": null }]
 }
@@ -652,7 +657,7 @@ Content-Type: application/json
 
 - 主回复只拼接主层助手的 `content`。按 `subagent.tool_call_id` 单独处理 `subagent.delta` 内的文本、思考摘要、工具调用及结果。没有可靠归属的子消息不混入主回复。这里跟踪普通 `task` 子 Agent，不展开独立 Workflow 和协调器工作线程。
 - 用 `message_id`（上游提供时）区分消息，用 `index` 拼接同一消息中的参数片段。`content_mode`、`reasoning_mode` 和 `tool_calls[].arguments_mode` 为 `delta` 时追加，为 `snapshot` 时替换相应字段。思考与正文分开更新。
-- 收到 `tool_status` 时按 `tool_call_id` 更新调用状态。流结束前仍缺结果的调用列在 `unfinished_tool_calls`，含 `id`、可选 `name`、可选 `subagent_id` 和 `status: "interrupted"`。该标记说明流内缺少终态，重新查询历史可核实最终结果。原始流保持原有格式。
+- 收到 `tool_status` 时按 `tool_call_id` 更新调用状态。流结束前仍缺结果的调用列在 `unfinished_tool_calls`，含 `id`、可选 `name`、可选 `subagent_id` 和 `status: "interrupted"`。该标记说明流内缺少终态，重新查询历史可核实最终结果。原始流除顶层时间字段外保持原有格式。
 
 **完整示例(一次含工具的回合)**
 ```
@@ -683,7 +688,7 @@ data: [DONE]
 
 ```text
 event: user_input_required
-data: {"thread_id":"thread-123","request_id":"request-456","questions":[{"id":"deploy_env","header":"部署环境","question":"请选择部署环境","options":[{"label":"测试环境","description":"用于功能验证"},{"label":"生产环境","description":"用于正式运行"}]}]}
+data: {"created_at":"2026-07-17T07:33:31.082Z","thread_id":"thread-123","request_id":"request-456","questions":[{"id":"deploy_env","header":"部署环境","question":"请选择部署环境","options":[{"label":"测试环境","description":"用于功能验证"},{"label":"生产环境","description":"用于正式运行"}]}]}
 
 ```
 
@@ -693,6 +698,7 @@ data: {"thread_id":"thread-123","request_id":"request-456","questions":[{"id":"d
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
+| `created_at` | string | 该提问事件的 UTC 发送时间，精确到毫秒 |
 | `thread_id` | string | 当前请求所属会话，供回答接口使用 |
 | `request_id` | string | 本次提问请求的唯一 ID，供回答接口使用 |
 | `questions` | array | 完整问题列表，一次展示并收集所有答案；数组顺序为展示顺序 |

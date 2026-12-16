@@ -40,6 +40,15 @@ function extractText(content: unknown): string {
   return ""
 }
 
+/** Stamp each JSON event at emission without mutating the renderer's shared payload. */
+export function encodeSseData(payload: unknown): string {
+  const data =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...payload, created_at: new Date().toISOString() }
+      : payload
+  return `data: ${JSON.stringify(data)}\n\n`
+}
+
 export interface OpenAiStreamEncoder {
   /** Encode one raw payload to SSE text, or "" when it carries nothing useful. */
   encode(payload: unknown): string
@@ -60,13 +69,13 @@ export function createOpenAiStreamEncoder(
   const key = (owner: string | undefined, id: string) => JSON.stringify([owner, id])
 
   const frame = (delta: Record<string, unknown>, finishReason: string | null): string =>
-    `data: ${JSON.stringify({
+    encodeSseData({
       id,
       object: "chat.completion.chunk",
       created: createdSec,
       model,
       choices: [{ index: 0, delta, finish_reason: finishReason }]
-    })}\n\n`
+    })
 
   // Child deltas never enter the main assistant text or its tool index space.
   function scopedFrame(owner: string | undefined, delta: Record<string, unknown>) {

@@ -112,6 +112,47 @@ describe("HTTP message SSE lifecycle", () => {
     })
   }
 
+  it.each(["openai", "raw"] as const)(
+    "timestamps each %s JSON event without changing the original stream payload",
+    async (format) => {
+      const start = "2026-07-17T07:33:26.569Z"
+      const end = "2026-07-17T07:33:41.009Z"
+      const payload = {
+        type: "stream",
+        mode: "messages",
+        data: [{ id: ["AIMessageChunk"], kwargs: { content: "hello" } }, {}]
+      }
+      vi.useFakeTimers({ toFake: ["Date"] })
+      try {
+        vi.setSystemTime(new Date(start))
+        bridge.runApiAgentTurn.mockImplementationOnce(async () => {
+          emit(payload)
+          vi.setSystemTime(new Date(end))
+          emit({ type: "done" })
+        })
+        const body = await (await send(format)).text()
+        const frames = body
+          .split("\n")
+          .filter((line) => line.startsWith("data: {"))
+          .map((line) => JSON.parse(line.slice(6)))
+        if (format === "openai") {
+          expect(frames.map((frame) => frame.created_at)).toEqual([start, end])
+          expect(frames.map((frame) => frame.created)).toEqual([1784273606, 1784273606])
+          expect(body.endsWith("data: [DONE]\n\n")).toBe(true)
+        } else {
+          expect(frames).toEqual([
+            { threadId: "thread-a", created_at: start },
+            { ...payload, created_at: start },
+            { type: "done", created_at: end }
+          ])
+        }
+        expect(payload).not.toHaveProperty("created_at")
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
   it("pages child history within the requested thread and validates cursors", async () => {
     const result = { messages: [], subagents: [{ id: "task", status: "completed" }] }
     bridge.apiGetThreadMessages.mockReturnValueOnce(result)
@@ -282,6 +323,9 @@ describe("HTTP message SSE lifecycle", () => {
       const response = await send(format)
       const body = await response.text()
       expect(body).toContain("model unavailable")
+      const failure = body.split("\n").find((line) => line.includes("model unavailable"))
+      const { created_at } = JSON.parse(failure!.slice(6))
+      expect(new Date(created_at).toISOString()).toBe(created_at)
       expect(body).toContain(format === "openai" ? "data: [DONE]" : '"type":"error"')
       expect(bridge.apiCancelThread).not.toHaveBeenCalled()
       expect(hasAgentStreamSink("thread-a")).toBe(false)

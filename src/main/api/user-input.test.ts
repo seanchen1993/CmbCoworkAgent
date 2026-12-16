@@ -141,6 +141,7 @@ describe("HTTP user input", () => {
       })
       const { reader, event, received } = await openStream(format)
       expect(event).toEqual({
+        created_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/),
         thread_id: "thread-a",
         request_id: expect.any(String),
         questions,
