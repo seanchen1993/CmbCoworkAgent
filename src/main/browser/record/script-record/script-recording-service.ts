@@ -1,3 +1,4 @@
+import { basename, isAbsolute, win32 } from "node:path"
 import type {
   BrowserDeviceSize,
   BrowserRecordedAction,
@@ -55,6 +56,26 @@ function generateUpstreamTest(actions: ActionInContext[]) {
     launchOptions: {},
     contextOptions: {}
   })
+}
+
+function filePathForRecordedUpload(value: string): string {
+  if (isAbsolute(value) || win32.isAbsolute(value) && !/^[a-z]:\\fakepath\\/iu.test(value)) return value
+  const fileName = basename(win32.basename(value))
+  return `/请填写文件的完整路径/${fileName}`
+}
+
+function normalizeRecordedAction(action: Action): Action {
+  if (action.name === "fill" && /^[a-z]:\\fakepath\\/iu.test(action.text)) {
+    return {
+      name: "setInputFiles",
+      selector: action.selector,
+      files: [filePathForRecordedUpload(action.text)]
+    }
+  }
+  if (action.name === "setInputFiles") {
+    return { ...action, files: action.files.map(filePathForRecordedUpload) }
+  }
+  return action
 }
 
 function normalizeViewport(value?: BrowserDeviceSize): BrowserDeviceSize | undefined {
@@ -176,15 +197,15 @@ export async function startUpstreamScriptRecording(): Promise<void> {
   await upstream._startRecording({ language: "playwright-test" }, {
     actionAdded: (eventPage, action) => {
       if (eventPage !== next.page || activeSession?.status !== "recording") return
-      next.actions.push({ pageGuid: "page", action: action as Action, signals: [] })
+      next.actions.push({ pageGuid: "page", action: normalizeRecordedAction(action as Action), signals: [] })
       next.lastActionIndex = next.actions.length - 1
       renderRecordedCode(next)
     },
     actionUpdated: (eventPage, action) => {
       if (eventPage !== next.page || activeSession?.status !== "recording") return
-      if (next.lastActionIndex >= 0) next.actions[next.lastActionIndex] = { pageGuid: "page", action: action as Action, signals: next.actions[next.lastActionIndex].signals }
+      if (next.lastActionIndex >= 0) next.actions[next.lastActionIndex] = { pageGuid: "page", action: normalizeRecordedAction(action as Action), signals: next.actions[next.lastActionIndex].signals }
       else {
-        next.actions.push({ pageGuid: "page", action: action as Action, signals: [] })
+        next.actions.push({ pageGuid: "page", action: normalizeRecordedAction(action as Action), signals: [] })
         next.lastActionIndex = next.actions.length - 1
       }
       renderRecordedCode(next)

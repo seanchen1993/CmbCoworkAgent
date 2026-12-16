@@ -6,3 +6,7 @@ export function countTextLines(value: string): number {
   }
   return count
 }
+
+export function hasRecordedFileUpload(value: string): boolean {
+  return value.includes("setInputFiles")
+}

@@ -8,6 +8,41 @@
 
 ## 历史修复记录
 
+### 2026-12-16：保存上传脚本时提示填写真实路径
+
+- 问题表现：录制结果页的常驻提示不易被用户看到；脚本仍含上传路径占位符时，可以保存为任务，直到回放才报文件不存在。
+- 根因：保存和另存为入口没有检查 `setInputFiles()` 中尚未替换的“请填写文件的完整路径”。
+- 修复方式：移除录制结果页常驻提示；在录制结果保存、可复用操作保存和另存为时检查脚本，若上传步骤仍含占位符，则打开说明弹窗并停止本次保存，提示用户把 `setInputFiles()` 引号内的内容替换为真实绝对路径。
+- 回归测试：`browser-script-editor.test.ts` 覆盖占位符识别；`npm run typecheck:web`。
+- 相关文件：`src/renderer/src/components/browser/BrowserScriptRecordingResultDialog.tsx`、`src/renderer/src/components/browser/BrowserRecordingListDialog.tsx`、`src/renderer/src/components/browser/BrowserUploadPathReminderDialog.tsx`、`src/renderer/src/lib/browser-script-text.ts`。
+- 当前状态：保存或另存为时只检查脚本是否包含 `setInputFiles`；提示用户确认完整路径，提供“返回修改”和“继续保存”，确认后允许继续保存。
+
+### 2026-12-16：文件上传录制改为手动填写真实绝对路径
+
+- 问题表现：上传步骤录制为对文件 input 调用 `fill('C:\\fakepath\\...')`，回放只能猜测文件位置；此前弹窗要求文件放工作区根目录，限制了文件位置。
+- 根因：浏览器不会向录制器暴露所选文件的真实本地路径，回放 adapter 依赖伪路径文件名自动搜索。
+- 修复方式：录制时将伪路径上传动作生成为 `setInputFiles('/请填写文件的完整路径/文件名')`；录制结果弹窗提示用户把占位符替换为真实绝对路径，文件可放任意位置。移除回放 adapter 对伪路径的搜索和错误改写，由 Playwright 直接执行用户确认的路径。
+- 回归测试：上游录制、回放服务、adapter、脚本编辑及脚本解析相关测试；`npm run typecheck:node`、`npm run typecheck:web`。
+- 相关文件：`src/main/browser/record/script-record/script-recording-service.ts`、`src/main/browser/record/common/recording-compatibility-adapter.ts`、`src/main/browser/record/common/browser-script-execution-service.ts`、`src/renderer/src/components/browser/BrowserScriptRecordingResultDialog.tsx`。
+- 当前状态：录制结果页的常驻提示已由上方保存时弹窗取代。
+
+### 2026-12-16：录制结果提示上传文件的工作区位置
+
+- 问题表现：录制脚本包含文件上传时，用户直到回放报错才知道文件需要放在当前工作区根目录。
+- 根因：录制结果弹窗没有根据脚本内容显示上传文件的准备要求。
+- 修复方式：录制结束后，草稿包含 `setInputFiles()` 或浏览器伪路径时，在弹窗中提示将同名文件放入当前工作区根目录；草稿移除上传步骤后提示同步消失。
+- 回归测试：`src/renderer/src/lib/browser-script-editor.test.ts` 覆盖上传和普通脚本识别；`npm run typecheck:web` 通过。
+- 相关文件：`src/renderer/src/components/browser/BrowserScriptRecordingResultDialog.tsx`、`src/renderer/src/lib/browser-script-text.ts`、`src/renderer/src/lib/browser-script-editor.test.ts`。
+- 当前状态：提示文案已按上方新方案更新为手动填写真实绝对路径，不再要求放在工作区根目录。
+
+### 2026-12-16：重置内置浏览器时停止录制并释放共享 CDP 连接
+
+- 问题表现：重置内置浏览器时，回放会被取消，但上游录制器与主进程复用的 CDP 连接仍可能引用旧页面。
+- 根因：`browser:detach` 只调用回放取消和 BrowserView 销毁，遗漏录制停止与共享连接释放。
+- 修复方式：在销毁 BrowserView 前依次取消回放、停止录制并断开共享 CDP 连接；即使停止录制失败，也尝试断开连接。
+- 回归测试：`npm run typecheck:node`；录制、回放、兼容 adapter 与 detach 清理相关 38 项 Vitest 测试通过，其中新测试核对清理顺序。
+- 相关文件：`src/main/ipc/browser.ts`、`src/main/ipc/browser-detach.test.ts`。
+
 ### 2026-12-16：清理上游录制接入后的无引用入口
 
 - 问题表现：录制和回放改由 Playwright 执行后，项目仍保留无调用方的导出入口及两个辅助函数。
@@ -23,6 +58,7 @@
 - 修复方式：在统一的回放兼容 adapter 中，对这些录制的选择控件点击在 input 不可见时转向外层 label；对不可恢复的 fakepath 上传尽早给出明确错误，要求用真实路径和 `setInputFiles()` 修正。动态头像文本定位器依赖上传完成后的页面状态，不能脱离真实上传步骤安全改写。
 - 回归测试：兼容 adapter、上游录制、脚本解析和回放服务共 35 项 Vitest 测试通过；遗留的未定义 recorder 调用及回放状态类型问题已在后续修正。
 - 相关文件：`src/main/browser/record/common/recording-compatibility-adapter.ts`、`src/main/browser/record/common/browser-script-execution-service.ts`、`tests/browser/record/common/recording-compatibility-adapter.test.ts`。
+- 当前状态：伪路径上传的回放改写已按上方新方案移除；隐藏的 radio/checkbox 处理仍保留。
 
 ### 2026-12-16：本地页面录制的文件上传伪路径无法回放
 
@@ -31,6 +67,7 @@
 - 修复方式：回放前在录制的 `file://` 页面目录、当前本地页面目录和工作区根目录依次查找同名文件，确认是普通文件后将该步转换为 `setInputFiles(绝对路径)`。没有找到时提示具体文件名，并明确要求把文件直接放入当前工作区根目录（不搜索工作区子目录）、保持文件名不变后重试。
 - 回归测试：adapter、上游录制、脚本解析与回放服务共 37 项 Vitest 测试通过，覆盖真实 Runner 上传和未找到文件的报错；`npm run typecheck:node` 通过。
 - 相关文件：`src/main/browser/record/common/recording-compatibility-adapter.ts`、`src/main/browser/record/common/browser-script-execution-service.ts`、`tests/browser/record/common/recording-compatibility-adapter.test.ts`、`tests/browser/browser-script-execution-service.test.ts`。
+- 当前状态：伪路径自动查找与对应测试已按上方新方案移除；用户在录制脚本中填写真实绝对路径后，Playwright 直接使用该路径上传。
 
 ### 2026-10-19：录制脚本点击 Ant Design 单选按钮时发生 strict mode 冲突
 

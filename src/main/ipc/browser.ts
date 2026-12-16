@@ -29,6 +29,7 @@ import { setGlobalBrowserService } from "../browser/core/browser-service-registr
 import { registerBrowserProfileImportHandlers } from "./browser-profile-import"
 import {
   cancelRecordingScriptExecutionInBuiltinBrowser,
+  disposeSharedBrowserScriptExecutionConnection,
   executeRecordingScriptInBuiltinBrowser,
   getBrowserScriptExecutionState,
   isBrowserScriptExecutionCancelledError,
@@ -101,10 +102,14 @@ function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContex
   })
 
   ipcMain.handle("browser:detach", async () => {
-    // detach is the Browser workspace reset boundary. Make playback shutdown
-    // authoritative in the main process so no renderer caller can accidentally
-    // leave a script driving a disposed/recreated BrowserView.
+    // Stop automation before disposing its BrowserView. The recorder and the
+    // shared CDP connection otherwise keep the old page/context alive.
     await cancelRecordingScriptExecutionInBuiltinBrowser()
+    try {
+      await stopScriptRecording()
+    } finally {
+      await disposeSharedBrowserScriptExecutionConnection()
+    }
     return browserService.detach()
   })
 

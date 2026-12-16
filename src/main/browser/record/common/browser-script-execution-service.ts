@@ -7,7 +7,7 @@ import { getCurrentBrowserCdpPort } from "../../cdp/browser-cdp"
 import { BrowserScriptExecutionCancelledError, connectInAppBrowser } from "./browser-connection-service"
 export { disposeSharedBrowserScriptExecutionConnection } from "./browser-connection-service"
 import { applyScriptRecordingVariableValues, extractScriptRecordingDeviceViewport, normalizeScriptForPlaywrightTest } from "../../../../shared/browser-script-recording"
-import { adaptRecordedScriptForPlayback, resolveRecordedFileUploads } from "./recording-compatibility-adapter"
+import { adaptRecordedScriptForPlayback } from "./recording-compatibility-adapter"
 import type { BrowserScriptExecutionInput, BrowserScriptExecutionState } from "../../../../shared/browser-types"
 
 const require = createRequire(import.meta.url)
@@ -150,11 +150,8 @@ const test = base.extend({ page: async ({}, use) => {
 } });
 module.exports = { test, expect };
 `)
-    const resolvedScript = await resolveRecordedFileUploads(
-      normalizeScriptForPlaywrightTest(applyScriptRecordingVariableValues(script, input.variableValues)),
-      { pageUrl: page.url(), workspacePath: input.workspacePath }
-    )
-    await fs.writeFile(path.join(directory, "recorded.spec.ts"), makeTestSource(adaptRecordedScriptForPlayback(resolvedScript), fixturePath))
+    const normalizedScript = normalizeScriptForPlaywrightTest(applyScriptRecordingVariableValues(script, input.variableValues))
+    await fs.writeFile(path.join(directory, "recorded.spec.ts"), makeTestSource(adaptRecordedScriptForPlayback(normalizedScript), fixturePath))
     await fs.writeFile(path.join(directory, "playwright.config.cjs"), `module.exports = { testDir: __dirname, testMatch: 'recorded.spec.ts', outputDir: ${JSON.stringify(path.join(directory, "test-results"))}, workers: 1, reporter: [['json', { outputFile: ${JSON.stringify(path.join(directory, "report.json"))} }]], use: { trace: 'off', screenshot: 'off', video: 'off' } };\n`)
     if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
     await runTestRunner(directory, cdpPort, targetId, input.workspacePath, execution)

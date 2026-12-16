@@ -74,6 +74,27 @@ describe("upstream Playwright recording", () => {
     await stopScriptRecording()
   })
 
+  it("records file uploads as setInputFiles with a path the user must replace", async () => {
+    startScriptRecording()
+    await startUpstreamScriptRecording()
+    fixture.sink?.actionAdded(fixture.page, {
+      name: "fill",
+      selector: 'input[type="file"]',
+      text: 'C:\\fakepath\\avatar.png'
+    }, "")
+    const script = getScriptRecording().script
+    expect(script).toContain("setInputFiles('/请填写文件的完整路径/avatar.png')")
+    expect(script).not.toContain("fakepath")
+    expect(getScriptRecording().actions[0]).toMatchObject({ kind: "fileUpload" })
+    fixture.sink?.actionAdded(fixture.page, {
+      name: "setInputFiles",
+      selector: 'input[name="attachment"]',
+      files: ["report.pdf"]
+    }, "")
+    expect(getScriptRecording().script).toContain("setInputFiles('/请填写文件的完整路径/report.pdf')")
+    await stopScriptRecording()
+  })
+
   it("keeps a seeded script and appends upstream code after resuming", async () => {
     const seed = `import { test } from "@playwright/test";
 test("recorded script flow", async ({ page }) => {
