@@ -26,6 +26,7 @@ export function ordinaryDocumentSeal(threadId: string, scope: DraftScope, file: 
         file.mimeType,
         file.size,
         file.truncated,
+        ...(file.draftTextToken ? [file.draftTextToken, file.attachmentId] : []),
         file.textSource?.firstAuthorOffset,
         ...(file.figureAnchors?.length ? [file.figureAnchors] : []),
         file.embeddedImageCount ?? 0,

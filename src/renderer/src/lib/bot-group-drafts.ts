@@ -1,6 +1,6 @@
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
-import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
+import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout } from "./bot-editor-layout"
 import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
@@ -205,6 +205,11 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
       return
     }
     const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts(key, draft.text, draft.attachments) : undefined
+    const fallbackError = !parts && botPreviewFallbackError(draft.attachments)
+    if (fallbackError) {
+      useBotGroupDrafts.setState(state => ({ drafts: { ...state.drafts, [key]: { ...draft, error: fallbackError } } }))
+      return
+    }
     const literal = writeV2 && !draft.attachments.length && /<\/?attachment\b/i.test(draft.text)
     const text = parts ? draft.text.trim() || "📎 附件" :
       `${draft.text.trim() || (visual ? "" : attachmentFallbackText(draft.attachments))}${buildAttachmentMessageParts(draft.attachments).attachmentModelBlocks}`.trim()
@@ -247,7 +252,8 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
         })
         const outcome = await authorizeAttachmentDelivery(check, recipients =>
           useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), recipients => {
-            if (visual && useBotGroupDrafts.getState().drafts[key] === draft) showPlan?.(recipients)
+            if ((visual || recipients.some(r => r.scope.textPlan?.partial)) &&
+              useBotGroupDrafts.getState().drafts[key] === draft) showPlan?.(recipients)
           })
         if (useBotGroupDrafts.getState().drafts[key] !== draft) return
         attachmentSubmission = { userText, ...(parts ? { parts } : {}), recipients: outcome.recipients, ...(outcome.allowTextOnly ? { allowTextOnly: true } : {}) }

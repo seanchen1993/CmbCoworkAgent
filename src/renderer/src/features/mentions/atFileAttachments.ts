@@ -292,16 +292,17 @@ export function botMentionTextBudgets(paths: readonly string[], initialRemaining
 
 /** Only facts enter the draft notice. Submission rereads every original under its own current grant. */
 export async function inspectDraftWorkspaceMentions(files: readonly FileAttachment[], paths: readonly string[], bot: boolean,
-  inspect: (path: string, maxChars: number, existingBytes: number) => Promise<WorkspaceMentionInspection>) {
+  inspect: (path: string, maxChars: number, existingBytes: number) => Promise<WorkspaceMentionInspection>,
+  fairText = false) {
   if (paths.length + files.length > MAX_ATTACHMENT_PICKER_FILES) throw new Error("附件超过客户端处理上限")
   const inspections: WorkspaceMentionInspection[] = []
   let existingBytes = files.reduce((sum, file) => sum + file.size, 0)
   let remaining = MAX_ATTACHMENT_TOTAL_CHARS - files.reduce((sum, file) => sum + file.content.length, 0)
-  const budgetFor = bot ? botMentionTextBudgets(paths, remaining) : undefined
+  const budgetFor = bot && !fairText ? botMentionTextBudgets(paths, remaining) : undefined
   for (const path of paths) {
     const visual = isChatImagePath(path) || isVisualDocumentPath(path)
-    if (!bot && remaining <= 0 && !visual) continue
-    const budget = budgetFor?.(path, remaining) ?? Math.max(0, remaining)
+    if (!fairText && !bot && remaining <= 0 && !visual) continue
+    const budget = fairText ? MAX_ATTACHMENT_TOTAL_CHARS : budgetFor?.(path, remaining) ?? Math.max(0, remaining)
     const result = await inspect(path, budget, existingBytes)
     const error = attachmentSourceBudgetError([result], existingBytes)
     if (error) throw new Error(error)

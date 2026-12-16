@@ -4,6 +4,12 @@ import { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFi
 import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
 import { captureOrdinaryImageDraft, stageOrdinaryDocument } from "./workspace-chat-image"
 import { randomUUID } from "node:crypto"
+import { fitDocumentExcerpt } from "./attachment-allocation"
+import { DraftTextCandidates } from "./draft-text-candidates"
+import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
+import { validateOrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
+import { attachmentVisualCount } from "../shared/attachment-delivery"
+import { threadIncarnationKey } from "../shared/thread-incarnation"
 import path from "node:path"
 import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { FileJobManager, missingFigureBytes, validateFileJobBudget, type ObservedFileJobBudget, type PreparedFileJob } from "./file-job-manager"
@@ -18,33 +24,20 @@ import { assertOriginalContent } from "./services/market-content"
 type BotScope = Extract<FileJobScope, { kind: "bot" }>
 type Location = { root: string; path: string }
 
-/** Keep only complete figure anchors and authored text in a shorter, pre-seal excerpt. */
-export function fitDocumentExcerpt<T extends FileAttachment>(file: T, maxLength: number): T {
-  if (file.content.length <= maxLength) return file
-  let end = maxLength
-  const partial = file.figureAnchors?.find(anchor => anchor.start < end && end < anchor.end)
-  if (partial) end = partial.start
-  if (end && /[\uD800-\uDBFF]/.test(file.content[end - 1])) end--
-  const offset = file.textSource?.firstAuthorOffset
-  return {
-    ...file, content: file.content.slice(0, end), truncated: true,
-    figureAnchors: file.figureAnchors?.filter(anchor => anchor.end <= end),
-    ...(file.figureAnchors?.some(anchor => anchor.end > end) && !file.visualNotice?.includes("部分图片没有对应") ? {
-      visualNotice: [file.visualNotice, "正文已截断，部分图片没有对应的正文位置。"].filter(Boolean).join(" ")
-    } : {}),
-    textSource: { firstAuthorOffset: offset != null && offset < end ? offset : null }
-  }
-}
+export { fitDocumentExcerpt } from "./attachment-allocation"
 
 export interface FileJobAdapter {
   receiptOwner: FileJobReceiptOwner
+  seal?(file: FileAttachment): string
   assertCurrent(): void
   textBudget?(images: number): number | Promise<number>
+  textPlan?(images: number): Promise<{ chars: number; textOnly: boolean }>
   draftImages?(ids: string[]): { count: number; bytes: number; missing?: string[] }
   measureDraftImages?(ids: string[], signal: AbortSignal): Promise<void>
   workspaceSource(filePath: string): Promise<Location>
   recoverUnaccepted?(job: PendingFileJob): Promise<void>
   run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number; jobToken: string;
+    fairText?: true
     textLimitWithImages?: (newImages: number) => Promise<number>;
     signal: AbortSignal; assertCurrent(): void }): Promise<FileAttachment>
   rollback(file: FileAttachment): Promise<void>
@@ -86,8 +79,10 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
   const threadId = scope.threadId
   return {
     receiptOwner: { threadId, workspacePath: draft.root, incarnation: draft.identity },
+    seal: file => ordinaryDocumentSeal(threadId, draft, file),
     assertCurrent: draft.assertCurrent,
-    async textBudget(images) {
+    async textBudget(images) { return (await this.textPlan!(images)).chars },
+    async textPlan(images) {
       const { ordinaryAttachmentTextBudget } = await import("./ordinary-attachment-delivery")
       return ordinaryAttachmentTextBudget(threadId, draft, scope, images)
     },
@@ -97,7 +92,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
       const { resolveWorkspacePreviewCandidate } = await import("./workspace-file-preview/reader")
       return { path: resolveWorkspacePreviewCandidate(filePath, draft.root, "relative").candidate, root: draft.root }
     },
-    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages }) {
+    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText }) {
       const source = item.source
       const filePath = source.kind === "selected" ? source.filePath : source.kind === "workspace" && draft.root
         ? (await import("./workspace-file-preview/reader")).resolveWorkspacePreviewCandidate(source.filePath, draft.root, "relative").candidate : filename
@@ -107,7 +102,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
         result = await stageChatImage(threadId, filename, bytes, options)
       } else {
         const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
-        const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: filename, bytes, chatFile: true,
+        const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: filename, bytes, chatFile: true, fairText,
           ...(source.kind === "workspace" ? { allowHtmlSource: true as const } : {}) }, maxLength || 1,
           "file-job:" + randomUUID(), true, signal)
         assertCurrent()
@@ -175,12 +170,14 @@ async function snapshot(location: Location) {
 
 export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | null) {
   const jobs = new FileJobManager()
+  const candidates = new DraftTextCandidates()
   type Pick = Awaited<ReturnType<typeof snapshot>> & { owner: number; draft: string; assertCurrent(): void; expires: number }
   const picks = new Map<string, Pick>()
   const watched = new Set<number>()
   // Bound reservations while paths are being authorized, before they enter the execution queue.
   let preparing = 0
   const expire = () => {
+    candidates.expire()
     for (const [key, pick] of picks) if (pick.expires <= Date.now()) picks.delete(key)
     void jobs.sweep()
   }
@@ -195,6 +192,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     if (!watched.has(owner)) {
       watched.add(owner)
       const clear = () => {
+        candidates.clearOwner(owner)
         for (const [key, pick] of picks) if (pick.owner === owner) picks.delete(key)
         void jobs.sweep(owner)
       }
@@ -247,6 +245,29 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     }) }
   })
 
+  const candidateDraft = (draft: string, adapter: FileJobAdapter) =>
+    JSON.stringify([draft, threadIncarnationKey(adapter.receiptOwner.incarnation)])
+  ipc.handle("file-jobs:allocate", async (event, scope: FileJobScope, files: FileAttachment[]) => {
+    win(event)
+    const owner = event.sender.id, draft = scopeKey(owner, scope)
+    if (scope.kind !== "thread") throw new Error("仅普通或项目会话可重排草稿正文")
+    const adapter = captureAdapter(scope, event, () => { win(event) })
+    validateOrdinaryAttachmentInputs({ files, userText: "", allowTextOnly: false })
+    const images = files.reduce((sum, file) => sum + attachmentVisualCount(file), 0)
+    const plan = await adapter.textPlan!(images)
+    adapter.assertCurrent()
+    const result = candidates.allocate(owner, candidateDraft(draft, adapter), files,
+      plan.chars, adapter.seal!, scope.previewOnly === true, plan.textOnly)
+    validateOrdinaryAttachmentInputs({ files: result, userText: "", allowTextOnly: false })
+    return result
+  })
+  ipc.handle("file-jobs:release-text", (event, tokens: string[]) => {
+    win(event)
+    if (!Array.isArray(tokens) || tokens.length > MAX_ATTACHMENT_PICKER_FILES ||
+        tokens.some(token => !validId(token))) throw new Error("无效的附件草稿版本")
+    for (const token of tokens) candidates.release(event.sender.id, token)
+  })
+
   ipc.handle("file-jobs:reserve", async (event, scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget) => {
     win(event)
     watch(event)
@@ -289,8 +310,18 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         const sizeError = attachmentFileLimitError(filename, size)
         if (sizeError) throw new Error(sizeError)
         const saved = snap
+        const fairText = scope.fairText === true && process.env.CMB_ATTACHMENT_D41_DISABLED !== "1"
+          && !isChatImagePath(filename) ? true : undefined
         tasks.push({ item, size, imageOnly: isChatImagePath(filename), textBudget: images => adapter.textBudget?.(images) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS,
-          trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check, rollback: file => adapter.rollback(file),
+          previewText: fairText ? (file, limit) => scope.kind === "bot"
+            ? fitDocumentExcerpt(file, limit, "preview")
+            : candidates.preview(owner, candidateDraft(draft, adapter),
+              { ...file, attachmentId: item.attachmentId }, limit, adapter.seal!) : undefined,
+          trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check,
+          rollback: file => {
+            if (file.draftTextToken) candidates.release(owner, file.draftTextToken)
+            return adapter.rollback(file)
+          },
           begin: token => beginFileJob({ token, scope, owner: adapter.receiptOwner }),
           releasePending: token => rollbackPendingFileJob(token, adapter.recoverUnaccepted),
           recordHandoff: (tickets, durable) => acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable),
@@ -305,7 +336,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
                 if (fingerprint(opened) !== saved.identity) throw new Error("文件已变更，请重新选择")
                 const raw = await readStableFileHandleBounded(opened, saved.size, signal)
                 assertCurrent()
-                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken, textLimitWithImages })
+                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText })
                 try {
                   await opened.assertPathIdentity()
                   const current = await opened.handle.stat({ bigint: true })
@@ -318,7 +349,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               } finally { await opened.close() }
             }
             if (!(input instanceof ArrayBuffer) || input.byteLength !== size) throw new Error("附件大小已变更，请重新选择")
-            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken, textLimitWithImages })
+            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText })
           } })
       }
       await jobs.waitForCancelled(draft, items)

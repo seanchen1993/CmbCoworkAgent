@@ -61,6 +61,7 @@ export type FileAttachmentParserSource = LegacyDocumentOptions & {
   fileName: string
   bytes: ArrayBuffer
   chatFile?: true
+  fairText?: true
   allowHtmlSource?: true
 }
 

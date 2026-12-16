@@ -791,7 +791,7 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
         return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
       },
-      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages }) {
+      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
         check()
         const filename = item.source.kind === "bytes" ? botImportFilename(sourceName) : sourceName
@@ -803,7 +803,7 @@ export function registerBotFileHandlers(
         // a workspace copy. The parser takes ownership of its transfer buffer.
         const document = !directImage && !isVisualDocumentPath(filename) && !/\.xls$/i.test(filename)
           ? await getFileAttachmentParserClient().parse({
-              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true
+              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText
             }, maxLength, "bot-file-job:" + jobToken, false, signal)
           : undefined
         check()
@@ -831,12 +831,13 @@ export function registerBotFileHandlers(
         } else {
           attachment = await retainedAttachment({
             target: { id: reference, path: prepared.path }, filename, size: prepared.size, maxChars: maxLength,
-            owner: event.sender.id, signal, lane: "bot-file-job:" + jobToken, managed, privateGroupInput: privateInput,
+            owner: event.sender.id, signal, lane: "bot-file-job:" + jobToken, managed, privateGroupInput: privateInput || fairText,
             visualOnly: maxLength === 0, assertVisualInput: () => { check(); imageWindow(event) },
             ...(document
               ? { readText: async (budget: number) => fitDocumentExcerpt(document, budget) }
               : { readBytes: async () => bytes })
           })
+          if (fairText && !attachment.fileInfoOnly) attachment.fairText = true
           if (textLimitWithImages && attachment.embeddedImageCount) {
             const limit = await textLimitWithImages(attachment.embeddedImageCount)
             const prefix = reference ? retainedAttachmentReference(reference, managed).length : 0

@@ -10,7 +10,7 @@ function callsFor(requests, question, model) {
     JSON.stringify(call.messages?.filter(message => message.role === "user").at(-1)?.content ?? "").includes(question))
 }
 
-async function waitForCall(requests, question, model) {
+export async function waitForCall(requests, question, model) {
   for (let attempt = 0; attempt < 600; attempt++) {
     const call = callsFor(requests, question, model)[0]
     if (call) return call.messages.filter(message => message.role === "user").at(-1).content
@@ -19,7 +19,7 @@ async function waitForCall(requests, question, model) {
   throw new Error(`No HTTP delivery for ${model}: ${question}`)
 }
 
-async function dispatchFiles(page, target, files, pastedText, requireFocusedEditor = false) {
+export async function dispatchFiles(page, target, files, pastedText, requireFocusedEditor = false) {
   const data = await page.evaluateHandle(({ files, pastedText }) => {
     const transfer = new DataTransfer()
     for (const [name, data, type] of files) {
@@ -289,6 +289,8 @@ async function verifyOrdinaryJobs({ app, page, workspacePath: profileRoot, png, 
     await window.api.workspace.set(created.thread_id, workspacePath)
     return created.thread_id
   }, { title, workspacePath })
+  // A hover popover for the previous workspace can otherwise cover the new sidebar row.
+  await page.mouse.move(2, 2)
   await page.reload({ waitUntil: "domcontentloaded" })
   await page.getByText(title, { exact: true }).first().click()
   const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
@@ -665,7 +667,11 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   if (formats) await dropFormats(page, group, group, png, "main.go", "D2_GROUP_SOURCE")
   if (large) {
     await dispatchFiles(page, group, [["group.txt", { largeExcerpt: "D1_GROUP" }]])
-    await group.getByRole("status").filter({ hasText: "group.txt — 发送文字和可读附件内容" }).first().waitFor()
+    const notice = group.getByRole("status").filter({ hasText: "group.txt — 仅发送部分正文" }).first()
+    await notice.waitFor()
+    const details = await notice.innerText()
+    assert.match(details, /B file job visual：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，发送 1 张图\n附件 2 · group\.txt — 仅发送部分正文/)
+    assert.match(details, /B file job text：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，省略 1 张图\n附件 2 · group\.txt — 仅发送部分正文/)
   }
   await group.getByRole("textbox").press("End")
   await page.keyboard.insertText(" group trailing question")
@@ -685,8 +691,13 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     await checkPagedFigures(visual)
   }
   if (large) {
-    assert.ok(JSON.stringify(visual).includes("D1_LONG_BODY"))
-    assert.ok(JSON.stringify(text).includes("D1_LONG_BODY"))
+    // Both models reserve output, safety, history and the minimum question allowance.
+    // Only the vision recipient pays for the image and its parser-owned figure label.
+    const available = Math.floor((64_000 - 2048 - 1000) * 0.8) - 2048
+    const length = body => JSON.stringify(body).match(/D1_GROUPx+D1_LONG_BODYz+/)?.[0].length
+    assert.equal(length(visual), available - 128 - "Row 1【图 1】".length)
+    assert.equal(length(text), available - "Row 1".length)
+    console.log("Large group HTTP text units", length(visual), length(text))
   }
   const groupLiteral = literal.replace("LITERAL_BOT_1207", "LITERAL_GROUP_1207")
   await group.getByRole("textbox").fill(groupLiteral)

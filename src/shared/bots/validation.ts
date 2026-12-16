@@ -19,7 +19,7 @@ import {
 import { isBotThreadMessageId } from "./message-reply"
 import { parseBotMessageMentions } from "./message-mentions"
 import { parseBotInputFileIds } from "./input-files"
-import { MAX_ATTACHMENT_PICKER_FILES } from "../file-attachment"
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../file-attachment"
 import { parseBotExcerpts } from "./attachment-excerpts"
 import { BOT_WORK_MONITOR_MODES, type BotFixedReminderInput, type BotWorkScheduleMonitorInput } from "./schedule-observation"
 
@@ -57,7 +57,17 @@ function parseBotAttachmentSubmission(value: unknown): import("./contracts").Bot
         !Number.isSafeInteger(scope.omittedImages) || Number(scope.omittedImages) < 0 ||
         typeof scope.modelId !== "string" || scope.modelId.length > 512)
       throw new BotError("INVALID_INPUT", "附件发送范围无效")
+    let textPlan
+    if (scope.textPlan !== undefined) {
+      const plan = record(scope.textPlan)
+      if (!Array.isArray(input.parts) || !Number.isSafeInteger(plan.chars) || Number(plan.chars) < 0 ||
+          Number(plan.chars) > MAX_ATTACHMENT_TOTAL_CHARS || typeof plan.partial !== "boolean" ||
+          typeof plan.digest !== "string" || !/^[a-f0-9]{64}$/.test(plan.digest))
+        throw new BotError("INVALID_INPUT", "附件正文范围无效")
+      textPlan = { chars: Number(plan.chars), digest: plan.digest, partial: plan.partial }
+    }
     return { botId: botIdentifier(recipient.botId), scope: { version: 1 as const,
+      ...(textPlan ? { textPlan } : {}),
       modelId: scope.modelId, mode: scope.mode as "text" | "images",
       capability: scope.capability as import("../model-catalog").ImageCapability,
       omittedImages: Number(scope.omittedImages) } }

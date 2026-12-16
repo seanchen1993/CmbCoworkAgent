@@ -1,11 +1,12 @@
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
-import { attachmentV2WriteEnabled } from "@/lib/attachment-write-rollout"
+import { attachmentV2WriteEnabled, fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { FileJobChip } from "@/components/chat/FileJobChip"
 import { browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
-import { reviewAttachmentChange, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { presentDraftDelivery, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { toast } from "sonner"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { DraftAttachmentCard } from "@/components/chat/AttachmentCard"
@@ -234,7 +235,8 @@ export function BotGroupConversation({
     [filePreviewThreadId, fileWorkspace, client, group.id]
   )
   const jobScope = useMemo(() => client.hostId === "local" && attachmentBotId
-    ? { kind: "bot" as const, botId: attachmentBotId, groupId: group.id } : null,
+    ? { kind: "bot" as const, botId: attachmentBotId, groupId: group.id,
+      ...(fairTextEnabled("bot-group") ? { fairText: true as const } : {}) } : null,
   [client.hostId, attachmentBotId, group.id])
   const jobs = useComposerFileJobs({
     scope: jobScope,
@@ -531,7 +533,7 @@ export function BotGroupConversation({
     const shownAtSubmit = presentedDelivery.current
     const name = (id: string) => members.find(bot => bot.id === id)?.name ?? id
     await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, name),
-      recipients => reviewAttachmentChange(shownAtSubmit, recipients, name))
+      recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning, name))
     if (!mounted.current) return
     if (useBotGroupDrafts.getState().drafts[draftKey]?.error) scrollAfterOrdinal.current = null
     refreshRef.current()
@@ -1281,7 +1283,7 @@ function GroupComposer({
           </button>
         </div>
       )}
-      {!retrying && draft.attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
+      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       {(draft.attachments.length > 0 || jobs.blocked) && (
         <ul

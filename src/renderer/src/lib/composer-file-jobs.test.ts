@@ -58,6 +58,20 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("ordered composer file jobs", () => {
+  it("keeps all Bot @file candidates when earlier previews used the entire excerpt budget", async () => {
+    const { jobs, api, budget } = fixture()
+    budget.chars = 96_000
+    jobs.configure({
+      scope: { kind: "bot", botId: "bot", fairText: true }, key: "current",
+      budget: () => budget, publish: vi.fn(), retract: vi.fn()
+    })
+    await jobs.add(["long.txt", "short.txt"].map(filePath => ({ kind: "workspace", filePath })),
+      { replacedCount: 0, claim: vi.fn() })
+    expect(api.reserveJobs.mock.calls[0][0]).toMatchObject({ fairText: true })
+    expect(api.runJob).toHaveBeenCalledTimes(2)
+    expect(api.runJob).toHaveBeenNthCalledWith(1, expect.anything(), undefined, 96_000, budget)
+    expect(api.runJob).toHaveBeenNthCalledWith(2, expect.anything(), undefined, 96_000, budget)
+  })
   it.each([false, true])("sends private/work Bot workspace IDs from suggestions and typed paths (work=%s)", async work => {
     const scope = { kind: "bot" as const, botId: "bot", ...(work ? { workId: "work" } : {}) }
     const index = [{ path: "/nested/report.txt", is_dir: false } as FileInfo]

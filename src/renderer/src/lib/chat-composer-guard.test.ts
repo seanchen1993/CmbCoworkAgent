@@ -1,4 +1,5 @@
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
+import { releaseDraftText } from "./draft-text"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import React from "react"
@@ -471,6 +472,7 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   const queued = { id: "long", text: "summary", modelId: "removed", attachmentInputs: inputs }
   const preflight = vi.fn().mockRejectedValue(new Error("当前模型的上下文不足"))
   const bindings = {
+    referencedDesignSnapshots,
     threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
     isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
     models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
@@ -852,7 +854,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     "btwAvailable",
     "isBtwInput",
     "slash",
-    "desktopImageSurface", "managedUpload", "inlineEnabled", "v2WriteEnabled",
+    "desktopImageSurface", "managedUpload", "inlineEnabled", "writeEntry", "v2WriteEnabled",
     "allowWorkspaceImages",
     "inspectBotMention",
     "atFileMentions"
@@ -875,7 +877,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const routing = submit.body.statements.slice(0, parentStart).map(statement => statement.getText(source))
   const evaluate = new Function(...Object.keys(bindings), "referencedDesignSnapshots", `
     ${predicates.join("\n")}
-    return { v2WriteEnabled, sideEntryAvailable, isBtwInput, slashMode: slash.mode, mentionPickerDisabled: atFileMentions.disabled, submit: async (e, defaultText = "", correctedDesignText) => {
+    return { v2WriteEnabled, sideEntryAvailable, isBtwInput, slashMode: slash.mode, mentionPickerDisabled: atFileMentions.disabled, submit: async (e, defaultText = "") => {
       ${routing.join("\n")}
       return "parent";
     } };
@@ -930,6 +932,8 @@ function bindSideReceipt(keepDesignDraft = false) {
     currentThreadIdRef: { current: "side-id" },
     clearRejectedDesignDraft: vi.fn(),
     setRejectedDesignDraft: vi.fn(),
+    releaseDraftText,
+    keepComposerDraft: keepDesignDraft,
     defaultText: "",
     threadId: "side-id",
     submitsSideReferences: true,
@@ -1404,7 +1408,7 @@ describe("Chat composer rendered decision guards", () => {
   it("hides design recovery on a thread switch, after editing, or after removing a queue item", () => {
     const start = source.text.indexOf("const visibleRejectedDesignDraft =")
     const end = source.text.indexOf("  useEffect", start)
-    const visible = new Function("rejectedDesignDraft", "threadId", "queuedMessages", "input",
+    const visible = new Function("rejectedDesignDraft", "threadId", "queuedMessages", "previewInput",
       source.text.slice(start, end) + "return visibleRejectedDesignDraft")
     const draft = { threadId: "origin", text: "原始设计请求", ids: ["design-id"] }
     const queuedDraft = { ...draft, queuedId: "queue-id" }

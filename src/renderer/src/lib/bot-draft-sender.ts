@@ -333,11 +333,19 @@ export class BotDraftSender {
       if (draft.botAttachmentSubmission && !draft.handoffRequestedAt) {
         const previous = draft.botAttachmentSubmission
         const original = draft
+        // Keep the receipt order for transport. Recheck the displayed order used
+        // by the initial preflight, without authorizing new IDs from the layout.
+        const ids = original.botInputFileIds ?? []
+        const rank = new Map(previous.parts?.flatMap(p => p.type === "attachment" ? [p.attachmentId] : [])
+          .map((id, index) => [id, index]))
+        const inputIds = rank.size
+          ? [...ids].sort((a, b) => (rank.get(a) ?? rank.size) - (rank.get(b) ?? rank.size))
+          : ids
         const current = () => epoch === this.dispatchEpoch && this.queue.getQueuedMessage(original.id) === original
         const outcome = await authorizeAttachmentDelivery(allowTextOnly => {
           if (!this.client.preflightAttachments) throw new Error("当前主机无法核对附件范围")
           return this.client.preflightAttachments({ botId: this.botId, workId: this.target?.workId,
-            inputIds: original.botInputFileIds ?? [], userText: previous.userText, allowTextOnly,
+            inputIds, userText: previous.userText, allowTextOnly,
             ...(previous.excerpts ? { excerpts: previous.excerpts } : {}) })
         }, recipients => current() && (previous.allowTextOnly === true && recipients.every(item =>
           sameDeliveryScope(previous.recipients.find(prior => prior.botId === item.botId)?.scope, item.scope)) ||

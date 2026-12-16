@@ -35,6 +35,21 @@ describe("card-only Bot attachments", () => {
   const parts = (state: EditorState) => botEditorParts(state.doc.toJSON()).map(part =>
     part.type === "text" ? part.text : part.attachmentId)
 
+  it("keeps the first keystroke after a card-only row even before selectionchange", () => {
+    const cards = schema.node("doc", null, [schema.node("paragraph", null, [file("a"), file("b")])])
+    for (const at of [1, 2, 3]) {
+      let state = EditorState.create({ schema, doc: cards, plugins: [botAttachmentPlugin(), history()] })
+      const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }
+      dispatch(state.tr.insertText("g", at))
+      expect(parts(state)).toEqual(["a", "b", "g"])
+      expect(undo(state, dispatch)).toBe(true)
+      expect(state.doc.eq(cards)).toBe(true)
+      expect(redo(state, dispatch)).toBe(true)
+      dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)).insertText("roup 能看到吗"))
+      expect(parts(state)).toEqual(["a", "b", "group 能看到吗"])
+    }
+  })
+
   it("preserves edge files and remaps internal files through replacement, undo and redo", () => {
     let state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin(), history()] })
     const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }

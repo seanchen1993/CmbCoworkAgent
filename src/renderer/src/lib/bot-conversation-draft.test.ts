@@ -137,6 +137,19 @@ describe("ordinary composer workspace changes", () => {
     return { inline, stop, errors }
   }
 
+  it("restores the signed D4 draft preview without rewriting its sealed identity", () => {
+    const session = fixture()
+    const original = open(session, "/a")
+    const candidate = { ...selected, sourceSeal: "e".repeat(64), draftTextToken: crypto.randomUUID(),
+      fairText: true as const, truncated: true, content: "short preview" }
+    session.actions.setDraftInput("", undefined, [candidate], original.inline.edit("", 0, 0, [anchor]))
+    original.stop()
+    const cold = fixture()
+    const restored = open(cold, "/a")
+    expect(cold.state().draftAttachments).toEqual([candidate])
+    restored.stop()
+  })
+
   it("clears the remounted file-only editor when an earlier instance consumes the same draft", () => {
     const session = fixture()
     const original = open(session, "/a")
@@ -555,7 +568,8 @@ describe("drafts that remain with an unlinked native thread", () => {
     const ordinary = fixture()
     const saveError = vi.fn()
     const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, row, saveError, vi.fn())!
-    const textFile = { ...file, attachmentId: crypto.randomUUID(), draftJobId: crypto.randomUUID(), draftJobAttempt: 1 }
+    const fixed = { ...file, attachmentId: crypto.randomUUID(), draftJobId: crypto.randomUUID(), draftJobAttempt: 1 }
+    const textFile = { ...fixed, draftTextToken: crypto.randomUUID(), fairText: true as const, sourceSeal: "a".repeat(64) }
     vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })
     ordinary.actions.setDraftAttachments([attachment, textFile])
     expect(saveError).toHaveBeenLastCalledWith(expect.stringContaining("暂未保存"))
@@ -582,7 +596,7 @@ describe("drafts that remain with an unlinked native thread", () => {
     const linked = fixture()
     const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId,
       error => expect(error).toBeNull(), "new-work", ref)
-    expect(linked.state().draftAttachments).toEqual([attachment, { ...textFile, originalUnavailable: true }])
+    expect(linked.state().draftAttachments).toEqual([attachment, { ...fixed, originalUnavailable: true }])
     stop()
   })
 

@@ -46,6 +46,20 @@ describe("application model catalog", () => {
     expect(results.every((result) => result.defaultModelId === "model-a")).toBe(true)
   })
 
+  it("refreshes the same model's attachment preview when only its budgets change", async () => {
+    const catalog = snapshot("same")
+    const policies = new Set<string>()
+    const getCatalog = vi.fn()
+    vi.stubGlobal("window", { api: { models: { getCatalog } } })
+    for (const model of [{}, { maxTokens: 80000 }, { maxTokens: 80000, maxOutputTokens: 1500 },
+      { maxTokens: 80000, maxOutputTokens: 1500, imageInputLimits: { estimatedTokensPerImage: 750 } }]) {
+      getCatalog.mockResolvedValueOnce({ ...catalog, models: [{ ...catalog.models[0], ...model }] })
+      await revalidateModelCatalog(true)
+      policies.add(readAttachmentModelPolicy())
+    }
+    expect(policies.size).toBe(4)
+  })
+
   it("refreshes attachment checks for routing or capability changes without rereading for equivalent catalogs", async () => {
     const original = snapshot("same")
     const visual = { ...original, models: [{ ...original.models[0], inputModalities: ["text", "image"] }] }

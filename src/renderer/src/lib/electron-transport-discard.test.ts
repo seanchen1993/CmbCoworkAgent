@@ -23,7 +23,8 @@ it("passes the original legacy turn ID and model without adding a new attachment
   } finally { vi.unstubAllGlobals() }
 })
 
-it("sends the original preview manifest and separate zero-image scope through agent.streamAgent", async () => {
+it.each([false, true])("sends the preview manifest and zero-image scope with design references %s", async design => {
+  const ids = design ? ["da802b90-28e1-4450-9f97-79451405f563"] : undefined
   const scope = { version: 1, modelId: "text", capability: "text", mode: "text", omittedImages: 1 }
   const images = [{ id: "preview", filename: "photo.png", slot: 0 }]
   const inputs = { files: [], userText: "review", allowTextOnly: true }
@@ -37,13 +38,16 @@ it("sends the original preview manifest and separate zero-image scope through ag
     const result = await transport.stream({
       input: { messages: [{ type: "human", content: "review" }] },
       config: { configurable: { thread_id: "thread", model_id: "text", hook_turn_id: "submission",
-        chat_images: images, attachment_delivery: scope, attachment_inputs: inputs } },
+        chat_images: images, attachment_delivery: scope, attachment_inputs: inputs,
+        referenced_design_snapshot_ids: ids } },
       context: undefined, command: undefined, signal: new AbortController().signal
     })
     for await (const event of result) {
       if (event.event === "done") break
     }
-    expect(streamAgent.mock.calls[0].slice(7)).toEqual(["submission", images, scope, inputs])
+    expect(streamAgent.mock.calls[0].slice(7)).toEqual([
+      "submission", images, scope, inputs, ...(ids ? [undefined, ids] : [])
+    ])
   } finally { vi.unstubAllGlobals() }
 })
 

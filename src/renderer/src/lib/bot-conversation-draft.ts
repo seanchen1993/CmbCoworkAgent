@@ -88,7 +88,8 @@ const ordinaryImageFile = z.object({
 })
 const ordinaryImageDraft = schema.safeExtend({
   attachments: z.array(z.union([ordinaryImageFile, botDraftContentSchema.shape.attachments.element
-    .safeExtend({ sourceSeal: z.string().max(256).optional(), embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
+    .safeExtend({ sourceSeal: z.string().max(256).optional(), draftTextToken: z.string().uuid().optional(),
+      embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 const detachedThreadSchema = threadSchema.extend({
@@ -370,9 +371,13 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
     ? draft.attachments.map(file => {
         if (file.botInputId || file.originalUnavailable) return file
         // POSIX names can contain backslashes or line breaks. Excerpts require a single path-free label.
-        const excerpt = {
+        const excerpt: FileAttachment = {
           ...file, filename: file.filename.replace(/[\\\r\n]/g, "_"), originalUnavailable: true as const
         }
+        // The linked Bot owns only this excerpt, never an ordinary draft's expansion capability.
+        delete excerpt.draftTextToken
+        delete excerpt.fairText
+        delete excerpt.sourceSeal
         if (!file.embeddedImageCount) return excerpt
         return { ...excerpt, embeddedImageCount: undefined,
           visualNotice: "草稿只转入了文档文字，请在 Bot 会话中重新上传原件以读取图片。" }

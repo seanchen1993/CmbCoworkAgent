@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery,
+import { ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
   inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
 import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 
@@ -39,6 +39,90 @@ it("sends detached Bot text beside an ordinary image without carrying the Bot's 
 })
 
 describe("renderer attachment delivery decisions", () => {
+  it("shows a single non-blocking partial text notice before preview settles", () => {
+    const actual = [{ botId: "b", fileSummaries: [{ position: 1, filename: "a.txt",
+      kind: "document" as const, mode: "text" as const, imageCount: 0, textCoverage: "partial" as const }], scope: { ...text, omittedImages: 0,
+      textPlan: { chars: 42, partial: true, digest: "b".repeat(64) } } }]
+    const warn = vi.fn()
+    presentDraftDelivery(undefined, actual, warn)
+    presentDraftDelivery(actual, actual, warn)
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("附件 1 · a.txt — 仅发送部分正文"))
+  })
+  it("retains the per-recipient D4 projection across a cold group retry and notices changed content", async () => {
+    const { loadGroupDraft, saveGroupDraft } = await import("./bot-group-draft-storage")
+    let saved = ""
+    vi.stubGlobal("localStorage", { setItem: (_key: string, value: string) => { saved = value }, getItem: () => saved })
+    try {
+      const scope = deliveryScope({ ...text, textPlan: { chars: 42, partial: true, digest: "a".repeat(64) } })
+      expect(describeDelivery(scope)).toContain("附件正文未完整发送")
+      expect(sameDeliveryScope(scope, { ...scope, textPlan: { ...scope.textPlan!, digest: "b".repeat(64) } })).toBe(false)
+      expect(saveGroupDraft("key", {
+        revision: 1, text: "question", targets: ["b"], attachments: [],
+        request: { revision: 1, id: "request", text: "question", targets: '["b"]',
+          attachmentSubmission: { userText: "question", recipients: [{ botId: "b", scope }] } }
+      })).toBeNull()
+      expect(loadGroupDraft("key").draft?.request?.attachmentSubmission?.recipients[0].scope).toEqual(scope)
+    } finally { vi.unstubAllGlobals() }
+  })
+  it("uses projected text rather than the replay budget for empty and mixed file summaries", () => {
+    const scope = { ...text, omittedImages: 0, textPlan: { chars: 1, partial: true, digest: "a".repeat(64) } }
+    const empty = { position: 1, filename: "emoji.txt", kind: "document", mode: "text",
+      imageCount: 0, textCoverage: "none" } as const
+    const recipient = { botId: "b", scope, fileSummaries: [empty] }
+    expect(describeRecipientDelivery(recipient)).toEqual(["m：未发送附件正文", "附件 1 · emoji.txt — 未发送附件正文"])
+    const second = { ...empty, position: 2, filename: "short.txt", textCoverage: "full" as const }
+    expect(describeRecipientDelivery({ ...recipient, fileSummaries: [empty, second] })[0]).toBe("m：仅发送部分正文")
+  })
+  it("distinguishes partial, full and empty same-name excerpts for a single recipient", () => {
+    const doc = { filename: "same.txt", mimeType: "text/plain", filePath: "", size: 90,
+      truncated: true, content: "12345678" }
+    const scope = { ...text, omittedImages: 0, textPlan: { chars: 10, partial: true, digest: "a".repeat(64) } }
+    const files = [doc, { ...doc, size: 2, content: "ab", truncated: false }, { ...doc, content: "" }]
+    const fileSummaries = summarizeAttachmentFiles(files, scope)
+    expect(describeRecipientDelivery({ botId: "b", scope, fileSummaries })).toEqual([
+      "m：仅发送部分正文", "附件 1 · same.txt — 仅发送部分正文",
+      "附件 2 · same.txt — 发送全部已提取正文", "附件 3 · same.txt — 未发送附件正文"
+    ])
+  })
+  it("does not call an omitted ordinary or project document image-only after its text budget runs out", () => {
+    const doc = { filename: "mixed.docx", mimeType: "application/docx", filePath: "", size: 30,
+      truncated: true, content: "", embeddedImageCount: 1, textSource: { firstAuthorOffset: null } }
+    const scope = { ...text, omittedImages: 1 }
+    const fileSummaries = summarizeAttachmentFiles([doc], scope)
+    const lines = describeRecipientDelivery({ botId: "", scope, fileSummaries })
+    expect(lines[1]).toBe("附件 1 · mixed.docx — 完全跳过该文档，未发送附件正文，省略 1 张图")
+    expect(fileSummaries[0].mode).toBe("omitted")
+  })
+  it("preserves itemized image decisions for a document with no text in a partial delivery", () => {
+    const doc = { filename: "empty.docx", mimeType: "application/docx", filePath: "", size: 30,
+      truncated: true, content: "", embeddedImageCount: 1, textSource: { firstAuthorOffset: null } }
+    const partial = { ...text, omittedImages: 1, textPlan: { chars: 1, partial: true, digest: "a".repeat(64) } }
+    const line = (scope: AttachmentDeliveryScope) => describeRecipientDelivery({
+      botId: "b", scope, fileSummaries: summarizeAttachmentFiles([doc], scope)
+    })[1]
+    expect(line(partial)).toContain("完全跳过该文档，未发送附件正文，省略 1 张图")
+    doc.truncated = false
+    expect(line(partial)).toContain("完全跳过纯图文档，省略 1 张图")
+    expect(line({ ...partial, mode: "images", capability: "vision", omittedImages: 0 }))
+      .toContain("未发送附件正文，发送 1 张图")
+  })
+  it("does not hide a sent DOCX excerpt lacking proof of authorship", async () => {
+    const { excerptFile } = await import("../../../shared/bots/attachment-excerpts")
+    const { compileAttachmentMessageV2 } = await import("../../../shared/attachment-message-v2")
+    const { hasAuthoredAttachmentText } = await import("../../../shared/attachment-delivery")
+    const doc = { ...excerptFile({ position: 1, filename: "report.docx", mimeType: "application/docx",
+      size: 12, truncated: false, content: "CONFIDENTIAL" }), attachmentId: "excerpt-1" }
+    const empty = { ...doc, filename: "empty.txt", originalUnavailable: undefined, content: "", attachmentId: "b" }
+    const scope = { ...text, omittedImages: 0, textPlan: { chars: 0, partial: true, digest: "a".repeat(64) } }
+    const files = [doc, empty]
+    const lines = describeRecipientDelivery({ botId: "b", scope, fileSummaries: summarizeAttachmentFiles(files, scope) })
+    expect(hasAuthoredAttachmentText(doc)).toBe(false)
+    expect(lines[0]).toContain("仅发送部分正文")
+    expect(lines[1]).toContain("仅发送已保存的文字摘要")
+    expect(lines[2]).toContain("未发送附件正文")
+    const parts = files.map(file => ({ type: "attachment" as const, attachmentId: file.attachmentId }))
+    expect(compileAttachmentMessageV2(parts, files, true).message).toContain("CONFIDENTIAL")
+  })
   it("does not claim a model limitation for a plain text attachment", () => {
     expect(describeDelivery({ ...text, omittedImages: 0, capability: "vision" })).toBe("文字和可读附件")
   })

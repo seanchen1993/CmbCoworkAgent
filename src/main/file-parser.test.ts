@@ -277,6 +277,39 @@ describe("document visuals", () => {
     expect(parsed.figureAnchors?.map(a => parsed.content.slice(a.start, a.end))).toEqual(["【图 1】"])
   })
 
+  it.each(["log", "csv", "jsonl", "tsv"])("keeps a long second line for new %s jobs only", async ext => {
+    const input = bytes("AB\n" + "x".repeat(95_996) + "🙂" + "y".repeat(4_000))
+    const parse = (fairText?: true) => parseFileBytes("test." + ext, input, 96_000,
+      false, false, undefined, { chatFile: true, fairText })
+    expect((await parse()).content).toBe("AB")
+    const candidate = await parse(true)
+    expect(candidate.truncated).toBe(true)
+    expect(candidate.content).toBe("AB\n" + "x".repeat(95_996))
+  })
+
+  it("keeps the long second line after falling back to legacy text decoding", async () => {
+    const input = Uint8Array.from(encode("中文测试报告\n" + "这里是中文报告正文".repeat(500), "gbk")).buffer
+    const result = await parseFileBytes("legacy.csv", input, 256, false, false, undefined,
+      { chatFile: true, fairText: true })
+    expect(result.content.length).toBe(256)
+    expect(result.truncated).toBe(true)
+  })
+
+  it("retains the 96k tail when an image-only DOCX is omitted from a V2 text request", async () => {
+    const { allocateAttachmentText } = await import("./attachment-allocation")
+    const { compileAttachmentMessageV2 } = await import("../shared/attachment-message-v2")
+    const doc = await parseFileBytes("only.docx", buffer(visualDocx([image], { imageOnly: true })),
+      96_000, true, false, undefined, { chatFile: true, fairText: true })
+    const txt = await parseFileBytes("real.txt", bytes("x".repeat(95_997) + "END"), 96_000)
+    const files = [doc, txt].map((file, index) => ({ ...file, attachmentId: String(index), fairText: true as const }))
+    const result = allocateAttachmentText(files, 96_000, true)
+    expect(result.map(f => f.content.length)).toEqual([0, 96_000])
+    const parts = files.map(file => ({ type: "attachment" as const, attachmentId: file.attachmentId }))
+    const compiled = compileAttachmentMessageV2(parts, result, true)
+    expect(compiled.message).toContain("END")
+    expect(compiled.message).not.toContain("only.docx")
+  })
+
   it("counts only retained author content when an endpoint cannot see document images", async () => {
     const { hasAuthoredAttachmentText, planAttachmentDelivery, compileTextAttachmentParts } =
       await import("../shared/attachment-delivery")

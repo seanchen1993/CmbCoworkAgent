@@ -8,6 +8,7 @@ const escXml = (value: string): string =>
 
 /** Strip the Bot-generated path only when it matches this retained file. */
 export function withoutOriginalReference(file: FileAttachment): FileAttachment {
+  if (file.fairText) return file // New Bot imports never prepend a generated path.
   const ref = [`Original file retained in your workspace: ${JSON.stringify(file.filePath)}.`,
     `Original file retained at ${JSON.stringify(file.filePath)}.`]
     .find(text => file.content.startsWith(text) || (file.truncated && text.startsWith(file.content)))

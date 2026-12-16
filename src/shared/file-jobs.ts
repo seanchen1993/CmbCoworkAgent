@@ -8,6 +8,8 @@ export type FileJobScope = (
   modelId?: string
   usedInputTokens?: number
   userTextChars?: number
+  fairText?: true
+  previewOnly?: true
 }
 
 export type FileJobSource =
@@ -40,6 +42,8 @@ export interface FileJobBudget {
 }
 
 export interface FileJobsApi {
+  allocateDraft(scope: FileJobScope, files: FileAttachment[]): Promise<FileAttachment[]>
+  releaseDraftText(tokens: string[]): Promise<void>
   reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>
   activateJob(ticket: FileJobTicket): Promise<void>
   runJob(ticket: FileJobTicket, bytes?: ArrayBuffer, maxLength?: number, existing?: FileJobBudget): Promise<FileAttachment>

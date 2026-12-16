@@ -82,7 +82,7 @@ import {
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
-import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
+import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
 import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout, transferBotEditorLayout } from "@/lib/bot-editor-layout"
 import { BotStorefrontIcon } from "./BotStorefrontIcon"
 import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../shared/bots/contracts"
@@ -1178,7 +1178,6 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     if (useBotGroupDrafts.getState().drafts[key]?.revision !== current?.revision)
       throw new Error("群聊草稿已变化，请重试。")
     const text = newChatDraftRef.current
-    if (attachments.some(file => file.truncated)) toast.warning("部分附件正文超出可用额度，仅发送已截取的部分。")
     if (!text.trim() && !attachments.length) return
     const staged = {
       text: replacePrepared
@@ -1397,7 +1396,6 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         if (attempt !== newChatAttempt.current) return
         if (selectedFiles !== newChatFilesRef.current) throw new Error("附件已变化，已保留新聊天草稿，请重试。")
         const text = newChatDraftRef.current
-        if (attachments.some(file => file.truncated)) toast.warning("部分附件正文超出可用额度，仅发送已截取的部分。")
         const actions = threadContext.getThreadActions(bot.threadId)
         if (send) {
           const infoNotice = newChatInfoNotice(attachments)
@@ -1413,11 +1411,19 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const literalError = !writeV2 && legacyLiteralAttachmentError(text)
           if (literalError) throw new Error(literalError)
           const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
+          const fallbackError = !parts && botPreviewFallbackError(attachments)
+          if (fallbackError) throw new Error(fallbackError)
           const delivery = parts || attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file))
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
                 botId: bot.id, inputIds: botPreflightFiles(attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
                 userText: text.trim(), allowTextOnly
-              }), confirmTextDelivery) : undefined
+              }), confirmTextDelivery, recipients => {
+                const partial = recipients.find(recipient => recipient.scope.textPlan?.partial)
+                if (partial) toast.warning(describeRecipientDelivery(partial).join("\n") + "\n可调整附件或切换模型。")
+              }) : undefined
+          if (!delivery?.recipients.some(recipient => recipient.scope.textPlan?.partial) &&
+              attachments.some(file => file.truncated && !file.fairText))
+            toast.warning("仅发送部分正文，可调整附件或切换模型。")
           if (attempt !== newChatAttempt.current || text !== newChatDraftRef.current || selectedFiles !== newChatFilesRef.current) return
           const id = crypto.randomUUID()
           const handoff = newChatTransfer.current.beginHandoff(selectedFiles, { sourceText: text }, bot.threadId, id)

@@ -10,6 +10,7 @@ import * as registry from "../models/registry"
 import * as storage from "../storage"
 import * as imageImport from "./image-import"
 import { BotStore } from "./store"
+import { botTaskParts, compileBotParts } from "./input-images"
 import { botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
@@ -42,6 +43,253 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("uses all ten text units even when the other selected document has a figure only", () => {
+    const f = fixture()
+    try {
+      const { store, group, b } = f
+      const chart = store.retainGroupImage(group.id, { ...report, fairText: true, content: "【图 1】",
+        textSource: { firstAuthorOffset: null }, figureAnchors: [{ index: 0, start: 0, end: 5 }],
+        embeddedImageCount: 1, previewImageBytes: [70] },
+        join(tmpdir(), ".bot-deliveries", "a".repeat(64), "report.docx")).botInputId!
+      const text = store.retainGroupImage(group.id, { filename: "text.txt", mimeType: "text/plain",
+        content: "1234567END", size: 10, textSource: { firstAuthorOffset: 0 }, fairText: true,
+        truncated: false, filePath: "" }, "/private/text").botInputId!
+      store.attachmentTextBudget = () => 10
+      const inputIds = [chart, text], targetBotIds = [b.id]
+      const recipients = store.preflightAttachments({ groupId: group.id, inputIds, userText: "read",
+        targetBotIds, allowTextOnly: true })
+      expect(recipients[0].scope.textPlan?.partial).toBe(false)
+      expect(recipients[0].fileSummaries?.[0].mode).toBe("omitted")
+      const parts = [...inputIds.map(attachmentId => ({ type: "attachment" as const, attachmentId })),
+        { type: "text" as const, text: "read" }]
+      store.sendGroup({ ...f.request, replyToId: undefined, text: "read", inputImageIds: inputIds,
+        targetBotIds, attachmentSubmission: { userText: "read", parts, recipients, allowTextOnly: true } })
+      const task = f.tasks(b.id)[0]
+      store.attachmentTextBudget = () => 1
+      const result = compileBotParts(task, botTaskParts(task)!, store.groupImagesForTask(task))
+      expect(result.message).toContain("1234567END")
+      expect(result.message).not.toContain("【图 1】")
+    } finally { f.db.close() }
+  })
+
+  it("reports no authored text when a replay budget cannot fit one complete emoji", () => {
+    const { store, group, a, db } = fixture()
+    try {
+      const file = store.retainGroupImage(group.id, {
+        filename: "emoji.txt", filePath: "", mimeType: "text/plain", size: 4, content: "🙂",
+        textSource: { firstAuthorOffset: 0 }, fairText: true, truncated: false
+      }, "/private/snapshot")
+      for (const budget of [0, 1]) {
+        store.attachmentTextBudget = () => budget
+        const input = { groupId: group.id, targetBotIds: [a.id], inputIds: [file.botInputId!], userText: "hello" }
+        const [recipient] = store.preflightAttachments(input)
+        expect(recipient.scope.textPlan).toMatchObject({ chars: budget, partial: true })
+        expect(recipient.fileSummaries?.[0].textCoverage).toBe("none")
+        expect(() => store.preflightAttachments({ ...input, userText: "" })).toThrow("没有可发送")
+      }
+    } finally { db.close() }
+  })
+
+  it("freezes different V2 excerpts for two recipients and reuses them on group retry", () => {
+    const f = fixture()
+    try {
+      const { store, a, b, group } = f
+      const add = (content: string) => store.retainGroupImage(group.id, {
+        filename: "same.txt", filePath: "", mimeType: "text/plain", size: content.length, content,
+        textSource: { firstAuthorOffset: 0 }, fairText: true, truncated: false
+      }, "/private/snapshot").botInputId!
+      const long = add("A".repeat(89_995) + "FINAL"), short = add("B".repeat(2_000))
+      const parts = [{ type: "attachment" as const, attachmentId: short },
+        { type: "attachment" as const, attachmentId: long }, { type: "text" as const, text: "read" }]
+      store.attachmentTextBudget = endpoint => endpoint.modelId === "model-A" ? 96_000 : 6_000
+      const recipients = store.preflightAttachments({ ...f.input, userText: "read", inputIds: [short, long] })
+      expect(recipients.find(r => r.botId === a.id)?.scope.textPlan).toMatchObject({ chars: 92_000, partial: false })
+      expect(recipients.find(r => r.botId === b.id)?.scope.textPlan).toMatchObject({ chars: 6_000, partial: true })
+      expect(recipients.find(r => r.botId === b.id)?.fileSummaries?.map(file => file.textCoverage))
+        .toEqual(["full", "partial"])
+      const request = { ...f.request, replyToId: undefined, text: "read", inputImageIds: [long, short],
+        attachmentSubmission: { userText: "read", parts, recipients } }
+      const changed = structuredClone(request)
+      changed.attachmentSubmission.recipients[0].scope.textPlan!.digest = "a".repeat(64)
+      expect(() => store.sendGroup(changed)).toThrow("范围已变化")
+      expect(store.sendGroup(request)).toBe(true)
+      expect(store.sendGroup(request)).toBe(false)
+      expect(() => store.sendGroup(changed)).toThrow("标识已被使用")
+      const compile = (task: ReturnType<BotStore["getTask"]>) =>
+        compileBotParts(task, botTaskParts(task)!, store.groupImagesForTask(task)).message
+      const first = f.tasks(a.id)[0], second = f.tasks(b.id)[0]
+      expect(compile(first)).toContain("FINAL")
+      const smaller = compile(second)
+      expect(smaller).toContain("B".repeat(2_000))
+      expect(smaller).toContain("A".repeat(4_000))
+      expect(smaller).not.toContain("A".repeat(4_001))
+      expect(smaller).not.toContain("FINAL")
+      store.transition(first.id, "running")
+      store.attachmentTransportEvent(first.id, "attempt")
+      store.attachmentTransportEvent(first.id, "confirmed")
+      store.publishGroupMessage(first.id, "new-post", "NEW_ROOM_ACTIVITY")
+      store.transition(first.id, "completed")
+      store.transition(second.id, "running")
+      store.attachmentTransportEvent(second.id, "attempt")
+      store.attachmentTransportEvent(second.id, "rejected", 400)
+      store.transition(second.id, "failed")
+      store.attachmentTextBudget = () => 96_000
+      store.retryGroupAttachment(group.id, "parent", b.id, 1)
+      const retry = f.tasks(b.id)[1]
+      expect(compile(retry)).toBe(smaller)
+      const started = store.nextQueued([])!
+      expect(started.id).toBe(retry.id)
+      expect(started.message).toContain("NEW_ROOM_ACTIVITY")
+      expect(started.message.endsWith(retry.message)).toBe(true)
+      expect(started.message.endsWith("read")).toBe(true)
+      expect(compile(first)).toContain("FINAL")
+      const invalid = store.groupImagesForTask(first)
+      invalid[0].attachment!.content = "forged"
+      expect(() => compileBotParts(first, parts, invalid)).toThrow("版本已变化")
+    } finally { f.db.close() }
+  })
+
+  it.each(["workspace", "managed", "partial", "literal"])(
+    "strips exactly one D3 reference before freezing a mixed private submission (%s)", variant => {
+      const { store, a, db } = fixture()
+      try {
+        const path = "/private/.bot-deliveries/old.txt"
+        const ref = variant === "workspace" ? `Original file retained in your workspace: "${path}".`
+          : `Original file retained at "${path}".`
+        const prefix = ref + "\n\n"
+        const body = variant === "literal" ? prefix + "Old" : variant === "partial" ? "" : "Old"
+        const raw = variant === "partial" ? ref.slice(0, -5) : prefix + body
+        const old = store.retainInputFile(a.id, {
+          filename: "old.txt", filePath: path, content: raw, mimeType: "text/plain", size: 200,
+          textSource: { firstAuthorOffset: body ? prefix.length : null }, truncated: !body
+        }, "/private/unchanged")
+        const fresh = store.retainInputFile(a.id, {
+          filename: "fresh.txt", filePath: "fresh.txt", content: "a".repeat(87) + "END", size: 90,
+          textSource: { firstAuthorOffset: 0 }, mimeType: "text/plain", fairText: true, truncated: false
+        }, "/private/new")
+        const inputIds = [old.botInputId!, fresh.botInputId!]
+        const originals = store.inputFiles(a.id, inputIds)
+        const userText = "read"
+        const parts = [{ type: "text" as const, text: userText },
+          ...inputIds.map(attachmentId => ({ type: "attachment" as const, attachmentId }))]
+        store.attachmentTextBudget = () => body.length + 90
+        const recipients = store.preflightAttachments({ botId: a.id, inputIds, userText })
+        expect(recipients[0].scope.textPlan).toMatchObject({ chars: body.length + 90, partial: !body })
+        const task = store.enqueue({ botId: a.id, requestId: "mixed", message: userText,
+          inputFileIds: inputIds, attachmentSubmission: { userText, recipients, parts } })
+        const first = compileBotParts(task, parts, originals).message
+        expect(first).toContain("END")
+        if (body) expect(first).toContain(body)
+        expect(first.split("Original file retained").length).toBe(variant === "literal" ? 2 : 1)
+        if (variant !== "literal") expect(first).not.toContain(".bot-deliveries")
+        store.attachmentTextBudget = () => 96_000
+        const again = store.inputFiles(a.id, inputIds)
+        expect(compileBotParts(store.getTask(task.id), parts, again).message).toBe(first)
+        expect(again[0].attachment!.content).toBe(raw)
+        expect(again[0].blockHash).toBe(originals[0].blockHash)
+      } finally { db.close() }
+    })
+
+  it("reserves the full wire question when a private mention is present", () => {
+    const { store, a, c, db } = fixture()
+    try {
+      const userText = "@C " + "X".repeat(2_200)
+      const literal = 'Original file retained at "notes.txt".'
+      const content = literal + " Should stay literal"
+      const file = store.retainInputFile(a.id, {
+        filename: "notes.txt", filePath: "notes.txt", content, mimeType: "text/plain",
+        size: content.length, textSource: { firstAuthorOffset: 0 }, fairText: true, truncated: false
+      }, "/private/snapshot")
+      store.attachmentTextBudget = (_endpoint, _images, chars) => userText.length + literal.length - chars
+      const id = file.botInputId!
+      const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: id }]
+      const recipients = store.preflightAttachments({ botId: a.id, inputIds: [id], userText })
+      const task = store.enqueue({ botId: a.id, requestId: "mention", message: userText, inputFileIds: [id],
+        mentions: [{ start: 0, end: 2, botId: c.id, label: "C" }], attachmentSubmission: { userText, recipients, parts } })
+      const compiled = compileBotParts(task, parts, store.inputFiles(a.id, [id]))
+      expect(compiled.message).toContain(literal)
+      expect(compiled.message).not.toContain("Should")
+      expect(compiled.message).not.toContain("/private/")
+    } finally { db.close() }
+  })
+
+  it("normalizes mixed legacy prefixes before the main skill hands off a frozen work input", () => {
+    const { store, a, db } = fixture()
+    try {
+      const prefix = 'Original file retained at "old.txt".\n\n'
+      const old = store.retainInputFile(a.id, {
+        filename: "old.txt", filePath: "old.txt", content: prefix + prefix + "ABC", size: 100,
+        mimeType: "text/plain", truncated: false, textSource: { firstAuthorOffset: prefix.length }
+      }, "/private/old")
+      const fresh = store.retainInputFile(a.id, {
+        filename: "new.txt", filePath: "new.txt", content: "NEXT-HIDDEN", size: 11, mimeType: "text/plain",
+        truncated: false, fairText: true, textSource: { firstAuthorOffset: 0 }
+      }, "/private/new")
+      const inputIds = [old.botInputId!, fresh.botInputId!], userText = "Review"
+      const parts = [{ type: "text" as const, text: userText },
+        ...inputIds.map(attachmentId => ({ type: "attachment" as const, attachmentId }))]
+      store.attachmentTextBudget = () => prefix.length + 7
+      const recipients = store.preflightAttachments({ botId: a.id, inputIds, userText })
+      const parent = store.enqueue({ botId: a.id, requestId: "mixed-skill", message: userText,
+        explicitSkill: { name: "review", path: "/skills/review" }, inputFileIds: inputIds,
+        attachmentSubmission: { userText, parts, recipients } })
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      const originals = store.inputFiles(a.id, inputIds)
+      store.recordPreparedInput(parent.id, userText + originals.map(botSkillAttachmentLabel).join(""))
+      expect(store.workInputFiles(parent.id, inputIds.slice(0, 1))[0].attachment!.content).toBe(prefix + "ABC")
+      const { task } = store.createWork({ botId: a.id, operationId: "dispatch", title: "Report",
+        goal: "Review", inputFileIds: inputIds }, { taskId: parent.id, callId: "dispatch", key: "skill:mixed-skill" })
+      if (task.origin.kind !== "work") throw new Error("Expected a work handoff")
+      const inputs = store.inputFiles(a.id, task.origin.inputFileIds!)
+      expect(inputs.map(f => f.attachment!.content)).toEqual([prefix + "ABC", "NEXT"])
+      const compiled = compileBotParts(task, botTaskParts(task)!, inputs).message
+      expect(compiled.split(prefix)).toHaveLength(2)
+      expect(compiled).not.toMatch(/HIDDEN|private\//)
+    } finally { db.close() }
+  })
+
+  it("keeps the original candidate private and clips skill transfer to the confirmed text", () => {
+    const { store, a, db } = fixture()
+    try {
+      const file = store.retainInputFile(a.id, {
+        filename: "notes.txt", filePath: "notes.txt", content: "HEAD-HIDDEN", mimeType: "text/plain",
+        size: 11, textSource: { firstAuthorOffset: 0 }, fairText: true, truncated: false
+      }, "/private/snapshot")
+      const id = file.botInputId!, question = "Review"
+      const parts = [{ type: "text" as const, text: question }, { type: "attachment" as const, attachmentId: id }]
+      const input = { botId: a.id, inputIds: [id], userText: question }
+      store.attachmentTextBudget = () => 0
+      expect(() => store.preflightAttachments({ ...input, userText: "" })).toThrow("没有可发送")
+      expect(store.preflightAttachments(input)[0].scope.textPlan?.chars).toBe(0)
+      store.attachmentTextBudget = () => 4
+      const recipients = store.preflightAttachments(input)
+      const explicitSkill = { name: "review", path: "/skills/review" }
+      const request = { botId: a.id, requestId: "skill-private", message: question, explicitSkill,
+        inputFileIds: [id], attachmentSubmission: { userText: question, parts, recipients } }
+      const parsed = parseSendBotMessage(request)
+      expect(parsed.attachmentSubmission?.recipients[0].scope.textPlan).toEqual(recipients[0].scope.textPlan)
+      expect(() => store.enqueue({ ...parsed, attachmentSubmission: undefined })).toThrow("新版")
+      store.attachmentTextBudget = () => 20
+      expect(() => store.enqueue(parsed)).toThrow("范围已变化")
+      store.attachmentTextBudget = () => 4
+      const parent = store.enqueue(parsed)
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      const [sourceFile] = store.inputFiles(a.id, [id])
+      store.recordPreparedInput(parent.id, question + botSkillAttachmentLabel(sourceFile))
+      const source = { taskId: parent.id, callId: "dispatch", key: "skill:skill-private" }
+      store.attachmentTextBudget = () => 96_000
+      const { task } = store.createWork({ botId: a.id, operationId: "dispatch",
+        title: "Report", goal: "Review the report", inputFileIds: [id] }, source)
+      if (task.origin.kind !== "work") throw new Error("Expected a work handoff")
+      const inputs = store.inputFiles(a.id, task.origin.inputFileIds!)
+      expect(inputs[0].attachment!.content).toBe("HEAD")
+      expect(compileBotParts(task, botTaskParts(task)!, inputs).message).not.toContain("HIDDEN")
+      expect(store.inputFiles(a.id, [id])[0].attachment!.content).toBe("HEAD-HIDDEN")
+    } finally { db.close() }
+  })
+
   it.each([[true, false], [true, true], [false, false], [false, true]])(
     "checks the skill work goal after preparation (ordered=%s, rewritten=%s)", async (ordered, rewritten) => {
       const { db, store, a } = fixture()

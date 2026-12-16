@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
-import { canReadGroupOriginal, withoutOriginalReference } from "./attachment-delivery"
+import { canReadGroupOriginal, frozenBotInputs, withoutOriginalReference } from "./attachment-delivery"
 import { hasAuthoredAttachmentText } from "../../shared/attachment-delivery"
 import type { BotTask } from "../../shared/bots/contracts"
 import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
@@ -42,12 +42,22 @@ export function botTaskParts(task: Pick<BotTask, "origin">) {
 }
 
 export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files: readonly BotInputFile[]) {
+  return compileProjectedParts(task, parts, frozenBotInputs(task, files))
+}
+
+/** The parent plan has already been checked in full before withholding these originals. */
+export function compileTransferredBotPart(task: BotTask, part: AttachmentPartV2, projected: readonly BotInputFile[]) {
+  return compileProjectedParts(task, [part], projected).message
+}
+
+function compileProjectedParts(task: BotTask, parts: AttachmentPartV2[], files: readonly BotInputFile[]) {
   const origin = task.origin
   const textOnly = (origin.kind === "user" || origin.kind === "work" || origin.kind === "group") &&
     origin.attachmentDelivery?.mode === "text"
   const inputs = files.map(file => {
     const projected = taskInputAttachment(task, file)
-    const attachment = textOnly && hasBotInputImages(file) ? withoutOriginalReference(projected) : projected
+    const attachment = textOnly && !origin.attachmentDelivery?.textPlan && hasBotInputImages(file)
+      ? withoutOriginalReference(projected) : projected
     const refs = Array.from({ length: botInputImageCount(file) }, (_, index) => ({
       id: chatImageIdForKey(imageKey(task, file, index)), filename: file.file.filename, width: 0, height: 0
     }))

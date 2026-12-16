@@ -2,6 +2,7 @@ import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { botDraftContentSchema } from "./bot-draft-storage"
+import { fairTextEnabled } from "./attachment-write-rollout"
 import { loadBotEditorLayout, restoreTransferredBotLayout, type BotEditorLayout } from "./bot-editor-layout"
 import { browserFileBudgetError, draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
 import {
@@ -494,9 +495,11 @@ export class BotDraftFileTransfer {
       }), { ...draftFigureBudget(attachments, true), jobIds: [...jobIds], count: 0, bytes: 0, chars: 0, images: 0, imageBytes: 0 })
     }
     if (needed.length) {
+      const fairText = fairTextEnabled("bot-new")
       let tickets
       try {
-        const scope = { kind: "bot" as const, botId, groupId, userTextChars }
+        const scope = { kind: "bot" as const, botId, groupId, userTextChars,
+          ...(fairText ? { fairText: true as const } : {}) }
         if (!isCurrent()) throw new Error("草稿已变更，请重新选择附件")
         tickets = await api.reserveJobs(scope, needed.map((file,i) => ({
           attachmentId: states[i].id, attempt: states[i].attempt,
@@ -522,7 +525,9 @@ export class BotDraftFileTransfer {
           const bytes = "kind" in file ? await api.readClipboardImage(file.token, ticket) : await readFileJobBytes(file, state.controller.signal)
           check()
           const currentBudget = budget()
-          const result = await api.runJob(ticket, bytes, Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars), currentBudget)
+          const maxLength = fairText ? MAX_ATTACHMENT_TOTAL_CHARS :
+            Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
+          const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
           check()
           this.retained.set(file, { ...result, attachmentId: labelId(file) })
           state.phase = "ready"

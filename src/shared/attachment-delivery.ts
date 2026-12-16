@@ -10,6 +10,8 @@ export type AttachmentDeliveryScope = AttachmentEndpoint & {
   version: 1
   mode: "images" | "text"
   omittedImages: number
+  /** Bot V2 only. Rebuild the recipient's excerpts from the immutable picker receipts. */
+  textPlan?: { chars: number; digest: string; partial: boolean }
 }
 
 const inspectedMention = Symbol("workspace mention inspection")
@@ -46,6 +48,8 @@ export interface AttachmentFileSummary {
   mode: "images" | "text" | "omitted" | "info"
   imageCount: number
   excerptOnly?: true
+  /** Preflight only. The replay budget cannot tell whether a complete character fit. */
+  textCoverage?: "none" | "partial" | "full"
 }
 
 export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
@@ -55,7 +59,17 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
       ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
     const mode = file.fileInfoOnly ? "info" : !imageCount ? "text" : scope.mode === "images" ? "images" :
       hasAuthoredAttachmentText(file) ? "text" : "omitted"
+    let textCoverage: AttachmentFileSummary["textCoverage"]
+    // An empty, clipped document does not prove the original was image-only.
+    // Ordinary and project submissions do not carry a Bot replay plan.
+    if (!directImage && !file.fileInfoOnly && !(inspectedMention in file) &&
+        (mode === "omitted" ? file.truncated : scope.textPlan?.partial)) {
+      // Detached excerpts are sent even if they cannot establish A2 authorship.
+      const sendsText = imageCount ? hasAuthoredAttachmentText(file) : file.content.length > 0
+      textCoverage = !sendsText ? "none" : file.truncated ? "partial" : "full"
+    }
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
+      ...(textCoverage ? { textCoverage } : {}),
       ...("originalUnavailable" in file && file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
   })
 }

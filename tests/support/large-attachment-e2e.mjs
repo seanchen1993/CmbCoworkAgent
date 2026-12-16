@@ -10,13 +10,13 @@ import { checkPagedFigures } from "./file-jobs-e2e.mjs"
 const mib = 1024 * 1024
 
 /** Synthetic local files and the loopback model from chat-attachment-e2e.spec.mjs. */
-async function setupChatFiles({ app, page, workspacePath }, title) {
-  const scope = await page.evaluate(async ({ title, workspacePath }) => {
+export async function setupChatFiles({ app, page, workspacePath }, title, model = "custom:image-history") {
+  const scope = await page.evaluate(async ({ title, workspacePath, model }) => {
     const api = window.api
-    const thread = await api.threads.create({ title, workspacePath, model: "custom:image-history" })
+    const thread = await api.threads.create({ title, workspacePath, model })
     await api.workspace.set(thread.thread_id, workspacePath)
     return { kind: "thread", threadId: thread.thread_id, workspacePath }
-  }, { title, workspacePath })
+  }, { title, workspacePath, model })
   await page.reload({ waitUntil: "domcontentloaded" })
   await page.getByText(title, { exact: true }).first().click()
   const chat = page.locator('[data-chat-thread-id="' + scope.threadId + '"]')

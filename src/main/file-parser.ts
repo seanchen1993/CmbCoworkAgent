@@ -49,7 +49,8 @@ export function getSupportedExtensions(): string[] {
 function truncateContent(
   content: string,
   isLineBased: boolean,
-  maxLen: number = MAX_ATTACHMENT_TEXT_LENGTH
+  maxLen: number = MAX_ATTACHMENT_TEXT_LENGTH,
+  keepPrefix = false
 ): { content: string; truncated: boolean } {
   if (content.length <= maxLen) {
     return { content, truncated: false }
@@ -61,7 +62,7 @@ function truncateContent(
   const prefix = content.slice(0, splitPair ? maxLen - 1 : maxLen)
   const boundary = prefix.lastIndexOf("\n")
   return {
-    content: boundary > 0 && (isLineBased || boundary > maxLen * 0.8)
+    content: !keepPrefix && boundary > 0 && (isLineBased || boundary > maxLen * 0.8)
       ? prefix.slice(0, boundary)
       : prefix,
     truncated: true
@@ -76,7 +77,7 @@ export async function parseFileBytes(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions & { chatFile?: true }
+  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true }
 ): Promise<ParsedDocument> {
   if (
     typeof fileName !== "string" ||
@@ -99,7 +100,7 @@ async function parseAttachmentBuffer(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions & { chatFile?: true }
+  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true }
 ): Promise<ParsedDocument> {
   checkCancelled?.()
   if (
@@ -124,10 +125,12 @@ async function parseAttachmentBuffer(
   })
   if (legacy?.chatFile && !paged && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
     const { readChatDocument } = await import("./chat-document")
-    const text = readChatDocument(buffer, ext, known, limit, checkCancelled)
+    let text = readChatDocument(buffer, ext, known, limit, checkCancelled)
     if (text === null) return metadata()
+    // A recognized legacy encoding still gets the same bounded, scalar-safe candidate.
+    if (text === undefined && legacy.fairText) text = decodeTextFileAutoEncoding(buffer, limit, checkCancelled)
     if (text !== undefined) {
-      const excerpt = truncateContent(text, [".csv", ".jsonl", ".log", ".tsv"].includes(ext), limit)
+      const excerpt = truncateContent(text, [".csv", ".jsonl", ".log", ".tsv"].includes(ext), limit, legacy.fairText)
       const first = excerpt.content.search(/\S/u)
       return { filename, filePath, size: buffer.byteLength, mimeType: attachmentMimeTypes[ext] ?? "text/plain",
         ...excerpt, textSource: { firstAuthorOffset: first < 0 ? null : first } }

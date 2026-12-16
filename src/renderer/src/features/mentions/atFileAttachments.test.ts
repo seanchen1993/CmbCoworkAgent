@@ -48,6 +48,18 @@ describe("bounded @file attachment reads", () => {
     expect(resolved.attachments).toEqual([prepared])
     expect(read).not.toHaveBeenCalled()
   })
+  it.each([true, false])("inspects every @file before sizing the final excerpts (bot=%s)", async bot => {
+    const file = { filename: "already.txt", mimeType: "text/plain", filePath: "/already.txt",
+      truncated: false, content: "A".repeat(96_000), size: 96_000 }
+    const inspect = vi.fn(async (filename: string, chars: number) => ({
+      filename, chars, size: 96_000, firstAuthorOffset: 0, imageCount: 0, mimeType: "text/plain",
+      endpoint: { modelId: "model", capability: "text" as const }
+    }))
+    const results = await inspectDraftWorkspaceMentions([file], ["one", "two"], bot, inspect, true)
+    expect(results.map(result => result.chars)).toEqual([96_000, 96_000])
+    expect(inspect.mock.calls).toEqual([["one", 96_000, 96_000], ["two", 96_000, 192_000]])
+  })
+
   it("plans workspace references alone and mixed with a dropped photo across model changes", async () => {
     const { attachmentVisualCount, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles } =
       await import("../../../../shared/attachment-delivery")

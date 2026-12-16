@@ -1,4 +1,4 @@
-import { findDesignHandoffSkill, referencedDesignSnapshots, removeDesignSnapshotDirectives,
+import { appendDesignPrompt, editDesignDraftText, findDesignHandoffSkill, referencedDesignSnapshots, withoutDesignDirectives,
   validateDesignDraft, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
@@ -13,7 +13,8 @@ import { useFloatingChatLayout, useMainComposerActionsRef } from "./use-floating
 import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import type { BotGroupInputControl } from "@/components/bots/BotGroupMentionInput"
-import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
+import { attachmentV2WriteEnabled, botPreviewFallbackError, fairTextEnabled, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
+import { releaseDraftText, useDraftTextPreview } from "@/lib/draft-text"
 import { botAttachmentLabels, botPreflightFiles, botSubmissionParts, clearBotEditorLayout, loadBotEditorLayout, projectBotMentions } from "@/lib/bot-editor-layout"
 import { botEditorParts } from "@/lib/bot-editor-document"
 import { parseBotMessageMentions } from "../../../../shared/bots/message-mentions"
@@ -304,7 +305,7 @@ import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, p
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import type { AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
-import { ordinarySubmissionFile, reviewAttachmentChange, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { ordinarySubmissionFile, reviewAttachmentChange, presentDraftDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -3037,6 +3038,10 @@ export function ChatContainer({
   const fileJobScope: FileJobScope | null = managedUpload ? managedTurn?.fileJobScope ?? null :
     { kind: "thread", threadId, workspacePath: workspacePath ?? null }
   const desktopImageSurface = THREAD_ATTACHMENT_SURFACES.includes(surface)
+  const writeEntry = surface === "bot" ? "bot-private" :
+    surface === "harness-project" ? "feature" : surface === "harness-feature-session" ? "project" : "ordinary"
+  const v2WriteEnabled = attachmentV2WriteEnabled(writeEntry)
+  const fairText = (desktopImageSurface || surface === "bot") && fairTextEnabled(writeEntry)
   const inlineKey = JSON.stringify([surface, threadId, workspacePath, currentThread && threadDraftIncarnation(currentThread)])
   const inline = useMemo(() => new InlineComposerSession(), [inlineKey])
   const inlineEnabled = desktopImageSurface && !managedUpload
@@ -3051,7 +3056,9 @@ export function ChatContainer({
   const retainedInlineFiles = useMemo(() => new Map<string, FileAttachment>(), [inline])
   const retainedInlineJobs = useMemo(() => new Map<string, { filename: string; attempt: number }>(), [inline])
   const releaseInlineFiles = useCallback((expired: readonly FileAttachment[]) => {
-    const visible = new Set(threadContext.getThreadState(threadId).draftAttachments.flatMap(file => attachmentImages(file).map(image => image.id)))
+    const draft = threadContext.getThreadState(threadId).draftAttachments
+    releaseDraftText(expired, draft)
+    const visible = new Set(draft.flatMap(file => attachmentImages(file).map(image => image.id)))
     const ids = [...new Set(expired.flatMap(file => attachmentImages(file).map(image => image.id)))].filter(id => !visible.has(id))
     if (ids.length) void window.api.file.updateImageOwners({ action: "discard", threadId,
       workspacePath: workspacePath ?? null, ids }).catch(() => undefined)
@@ -3121,7 +3128,7 @@ export function ChatContainer({
     deferRecovery: !managedUpload && desktopImageSurface,
     holds: desktopImageSurface || managedUpload
       ? ticket => holdsFileJob(threadContext.getThreadState(threadId).draftAttachments, ticket) : undefined,
-    scope: fileJobScope,
+    scope: fairText && fileJobScope ? { ...fileJobScope, fairText: true } : fileJobScope,
     context: () => {
       const state = threadContext.getThreadState(threadId)
       const expanded = inlineEnabled && inline.semanticParts(state.draftInput, state.draftInline)
@@ -3149,7 +3156,8 @@ export function ChatContainer({
           uploadDraftRef.current !== uploadDraft) throw new Error("草稿已更改，请重新选择文件。")
       const imageCount = attachmentVisualCount(file)
       if (surface === "btw" && imageCount) throw new Error("请在主对话发送图片或含图片的文档。")
-      if (!managedUpload && !imageCount && !file.fileInfoOnly && !file.content.trim()) {
+      if (!managedUpload && !imageCount && !file.fileInfoOnly && !file.content.trim() &&
+        !(file.fairText && file.truncated)) {
         throw new Error(file.filename.toLowerCase().endsWith(".docx") ?
           `文件“${file.filename}”内容为空；若原始文件为 doc，请${DOC_SAVE_AS_DOCX_HINT}` : `文件“${file.filename}”内容为空`)
       }
@@ -3289,6 +3297,7 @@ export function ChatContainer({
       }
       const ids = removed ? attachmentImages(removed).map(image => image.id) : []
       const next = threadContext.getThreadState(threadId).draftAttachments.filter(file => file !== removed)
+      if (removed) releaseDraftText([removed], next)
       attachmentsRef.current = next
       setAttachments(next)
       if (ids.length && !managedUpload)
@@ -6804,8 +6813,6 @@ export function ChatContainer({
     currentThread?.metadata?.botWorkModelRoutingMode, currentThread?.metadata?.model])
   const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
   const botPreflight = managedTurn?.preflightAttachments
-  const v2WriteEnabled = attachmentV2WriteEnabled(surface === "bot" ? "bot-private" :
-    surface === "harness-project" ? "feature" : surface === "harness-feature-session" ? "project" : "ordinary")
   const anchorParts = !v2WriteEnabled ? undefined : inlineEnabled ? inline.parts(input) :
     botPreflight ? loadBotEditorLayout("private:" + threadId, input)?.parts : undefined
   const anchorOrder = JSON.stringify(anchorParts?.flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) ?? [])
@@ -6852,7 +6859,12 @@ export function ChatContainer({
   const draftHasVisuals = attachments.some(attachmentVisualCount) ||
     mentionView.paths.some(path => isChatImagePath(path) || isVisualDocumentPath(path))
   const mentionPathKey = JSON.stringify(mentionView.paths)
-  const authorPresent = Boolean(attachmentUserText(previewInput, previewInput, [...mentionView.textEdits, ...(draftBotMentions ?? [])]))
+  const previewUserText = attachmentUserText(previewInput, previewInput, [...mentionView.textEdits, ...(draftBotMentions ?? [])])
+  const textPreview = useDraftTextPreview(inlineEnabled, attachments, threadId, workspacePath ?? null,
+    currentModel, tokenUsage?.inputTokens, Math.max(2048, previewUserText.length), draftEndpointPolicy)
+  const previewAttachments = textPreview?.result ?? attachments
+  const previewQuestion = attachments.some(file => file.fairText && file.botInputId)
+    ? previewUserText : previewUserText ? "?" : ""
   const mentionOwner = currentThread && threadDraftIncarnation(currentThread)
   const mentionOwnerKey = mentionOwner && threadIncarnationKey(mentionOwner)
   const inspectMentionFiles = useMemo(() => {
@@ -6861,19 +6873,21 @@ export function ChatContainer({
     let pending: Promise<import("../../../../shared/file-attachment").WorkspaceMentionInspection[]> | undefined
     return () => pending ??= inspectDraftWorkspaceMentions(attachments, paths, Boolean(inspectBotMention),
       (path, maxLength, existingBytes) => inspectBotMention ? inspectBotMention(path.replace(/^\//, ""), maxLength, existingBytes) :
-        window.api.file.inspectMentionAttachment({ threadId, workspacePath, filePath: path, maxLength, existingBytes }, currentModel))
+        window.api.file.inspectMentionAttachment({ threadId, workspacePath, filePath: path, maxLength, existingBytes }, currentModel),
+      fairText)
       .catch(error => { pending = undefined; throw error })
-  }, [attachments, mentionPathKey, workspacePath, mentionOwnerKey, inspectBotMention, threadId, currentModel, draftEndpointPolicy])
+  }, [attachments, mentionPathKey, workspacePath, mentionOwnerKey, inspectBotMention, threadId, currentModel, draftEndpointPolicy, fairText])
   const previewDelivery = useCallback(async (allow: boolean) => {
-    const userText = authorPresent ? "?" : ""
-    if (!inspectMentionFiles) return preflightFiles(attachments, userText, allow, true)
+    const userText = previewQuestion
+    if (!inspectMentionFiles) return preflightFiles(previewAttachments, userText, allow, true)
     const inspected = await inspectMentionFiles()
-    if (!inspected.length) return attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file)) ? preflightFiles(attachments, userText, allow, true) : []
-    const files = [...attachments, ...inspected.map(mentionForDisplay)]
+    if (!inspected.length) return previewAttachments.some(file => file.fileInfoOnly || file.fairText || attachmentVisualCount(file))
+      ? preflightFiles(previewAttachments, userText, allow, true) : []
+    const files = [...previewAttachments, ...inspected.map(mentionForDisplay)]
     if (!files.some(file => file.fileInfoOnly || attachmentVisualCount(file))) return []
     const scope = planAttachmentDelivery(files, userText, inspected[0].endpoint, allow)
     return [{ botId: recipientId, scope, fileSummaries: summarizeAttachmentFiles(files, scope) }]
-  }, [preflightFiles, attachments, authorPresent, inspectMentionFiles, recipientId, draftEndpointPolicy])
+  }, [preflightFiles, previewAttachments, previewQuestion, inspectMentionFiles, recipientId, draftEndpointPolicy])
   const imageDraftIdentity = currentThread && threadDraftIncarnation(currentThread)
   const imageDraftBinding = imageDraftIdentity?.token ?? imageDraftIdentity?.legacyCreatedAt
   const imageIncarnation = imageDraftIdentity && threadIncarnationKey(imageDraftIdentity)
@@ -7220,19 +7234,20 @@ export function ChatContainer({
             latest.draftBotMentions?.length))
       )
         return
-      const text = latest.draftInput.trim()
-        ? latest.draftInput + "\n\n" + handoff.prompt
-        : handoff.prompt
-      if (text.trim().length > MAX_INPUT_CHARS) {
+      const previous = latest.draftInline && inlineDisplay(latest.draftInline.parts) === latest.draftInput
+        ? latest.draftInline : inline.current(latest.draftInput)
+      const next = appendDesignPrompt(previous, handoff.prompt)
+      if (next.parts.reduce((n, part) => n + (part.type === "attachment" ? 0 : part.text.length), 0) > MAX_INPUT_CHARS) {
         toast.error("插入后会超过消息长度上限。可复制提示后编辑。")
         return
       }
       const actions = threadContext.getThreadActions(threadId)
-      actions.setDraftInput(text)
+      if (inlineEnabled) inline.restore(next)
+      actions.setDraftInput(inlineDisplay(next.parts), undefined, undefined, inlineEnabled ? next : undefined)
       if (skill && !existingSkill) actions.setDraftSkill(skill)
       actions.setDesignHandoff(handoff.snapshotId)
     },
-    [canUseDesignHandoff, threadContext, threadId]
+    [canUseDesignHandoff, inline, inlineEnabled, threadContext, threadId]
   )
 
   const confirmDesignHandoff = useCallback((ref: SnapshotRef) => {
@@ -7256,7 +7271,7 @@ export function ChatContainer({
   const visibleRejectedDesignDraft = rejectedDesignDraft?.threadId === threadId &&
     (rejectedDesignDraft.queuedId
       ? queuedMessages.find(message => message.id === rejectedDesignDraft.queuedId)?.text
-      : input.trim()) === rejectedDesignDraft.text ? rejectedDesignDraft : undefined
+      : previewInput.trim()) === rejectedDesignDraft.text ? rejectedDesignDraft : undefined
   useEffect(() => {
     if (rejectedDesignDraft && !visibleRejectedDesignDraft) {
       setRejectedDesignDraft(current => current === rejectedDesignDraft ? undefined : current)
@@ -7692,8 +7707,21 @@ export function ChatContainer({
     setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
   }, [compactEnabled, recordCompactTurnOutcome, setError])
 
+  // Submit from the next render so @file positions, preview, and guards all see the edited draft.
+  const pendingDesignRetry = useRef<{ threadId: string; source: string; workspace: typeof workspacePath } | null>(null)
+  useLayoutEffect(() => {
+    const pending = pendingDesignRetry.current
+    if (!pending) return
+    pendingDesignRetry.current = null
+    if (pending.threadId !== threadId || pending.workspace !== workspacePath || readOnly || !visible) return
+    const draft = threadContext.getThreadState(threadId)
+    if (draft.draftInput !== input || pending.source !== imageComposerSource(draft,
+      inlineEnabled ? inline.semanticParts(input, draft.draftInline) : undefined)) return
+    inputRef.current?.form?.requestSubmit()
+  })
+
   const handleSubmit = async (
-    e: Pick<Event, "preventDefault">, defaultText = "", correctedDesignText?: string
+    e: Pick<Event, "preventDefault">, defaultText = ""
   ): Promise<void> => {
     e.preventDefault()
     const liveComposerSource = () => {
@@ -7718,10 +7746,9 @@ export function ChatContainer({
       setError("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
       return
     }
-    const submitInput = correctedDesignText ?? input
-    const submissionParts = inlineEnabled && !defaultText ? inline.parts(submitInput) : undefined
+    const submissionParts = inlineEnabled && !defaultText ? inline.parts(input) : undefined
     const trimmedInput = defaultText || (submissionParts
-      ? submissionParts.map(part => part.type === "text" ? part.text : "").join("") : submitInput).trim()
+      ? submissionParts.map(part => part.type === "text" ? part.text : "").join("") : input).trim()
     const legacyError = (inlineEnabled || surface === "bot") && !v2WriteEnabled && legacyLiteralAttachmentError(trimmedInput)
     if (legacyError) { setError(legacyError); return }
     const designReferences = referencedDesignSnapshots(trimmedInput)
@@ -7898,13 +7925,15 @@ export function ChatContainer({
 
     try {
       if (keepDesignDraft) {
+        const source = liveComposerSource()
         const problem = await validateDesignDraft(threadId, designReferences)
+        if (currentThreadIdRef.current !== threadId || liveComposerSource() !== source) return
         if (problem) {
           setRejectedDesignDraft({ threadId, ids: designReferences, text: trimmedInput })
           setError(problem)
           return
         }
-        if (!defaultText && threadContext.getThreadState(threadId).draftInput.trim() !== trimmedInput) return
+        if (!defaultText && threadContext.getThreadState(threadId).draftInput !== input) return
         setRejectedDesignDraft(undefined)
       }
       const pendingApprovalRecord = pendingApproval as unknown as Record<string, unknown> | null
@@ -8087,7 +8116,7 @@ export function ChatContainer({
       if (keepComposerDraft && !managedTurn && !sideComposer) {
         const state = threadContext.getThreadState(threadId)
         if (state.draftAttachments !== claimedAttachments || state.draftMentionedWorkspaceFiles !== claimedMentionedFiles ||
-            (!defaultText && state.draftInput.trim() !== submitInput.trim())) return
+            (!defaultText && state.draftInput.trim() !== input.trim())) return
         imageSource = imageComposerSource(state, inlineEnabled ? inline.semanticParts(state.draftInput) : undefined)
         releaseImageSource = claimImageComposer(threadId, workspacePath, imageSource)
         if (!releaseImageSource) return
@@ -8249,7 +8278,7 @@ export function ChatContainer({
       }
       const useOrdered = v2WriteEnabled && submissionParts && surface !== "bot" &&
         (parsedAttachments.length > 0 || /<\/?attachment\b/i.test(rawMessage))
-      const resolvedAttachments = useOrdered ? parsedAttachments.map(file => file.attachmentId ? file :
+      let resolvedAttachments = useOrdered ? parsedAttachments.map(file => file.attachmentId ? file :
         { ...file, attachmentId: crypto.randomUUID() }) : parsedAttachments
       const ordered = useOrdered ? resolveSubmissionParts(submissionParts!, resolvedAttachments,
         rawMessage, atFileResolution.textEdits) : undefined
@@ -8258,9 +8287,28 @@ export function ChatContainer({
         [...atFileResolution.textEdits, ...selectedBotMentions])
       const botParts = v2WriteEnabled && surface === "bot"
         ? botSubmissionParts("private:" + threadId, input, resolvedAttachments, rawMessage, atFileResolution.textEdits) : undefined
+      const fallbackError = surface === "bot" && !botParts && botPreviewFallbackError(resolvedAttachments)
+      if (fallbackError) { setError(fallbackError); return }
       const botText = botParts?.map(part => part.type === "text" ? part.text : "").join("")
       const authoredInput = ordered ? ordered.map(part => part.type === "text" ? part.text : "").join("") :
         botText?.trim() ?? legacyInput
+      if (fileJobScope?.kind === "thread" && resolvedAttachments.some(file => file.draftTextToken || file.fairText)) {
+        try {
+          resolvedAttachments = await window.api.file.allocateDraft({
+            ...fileJobScope, modelId: currentModel, userTextChars: authoredInput.length,
+            usedInputTokens: threadContext.getThreadState(threadId).tokenUsage?.inputTokens
+          }, resolvedAttachments)
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : "附件正文无法核实，草稿已保留。")
+          return
+        }
+        if (!chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||
+            latestModelSelection.current !== currentModel ||
+            (imageSource !== undefined && liveComposerSource() !== imageSource)) return
+        if (resolvedAttachments.some(file => file.truncated && !textPreview?.result?.some(shown =>
+          shown.attachmentId === file.attachmentId && shown.truncated && shown.content === file.content)))
+          toast.warning("本次只能发送部分附件正文，可调整附件或切换模型。")
+      }
       selectedBotMentions = projectBotMentions(selectedBotMentions, atFileResolution.textEdits, botText)
       rawMessage = submitsSideReferences ? appendBtwReferences(cleanedMessage, sideReferences) : cleanedMessage
       if ((sideComposer || queueRestoredDraft || managedTurn?.attachWorkspaceFile) &&
@@ -8358,7 +8406,7 @@ export function ChatContainer({
       const inputFileIds = surface === "bot" ? botInputFileIds(attachmentPayload ?? []) : []
       let deliveryPlan: Awaited<ReturnType<typeof authorizeAttachmentDelivery>> | undefined
       const checkTextBudget = inlineEnabled && !hasVisualFiles &&
-        (hasInfoFiles || resolvedAttachments.some(file => file.content.length))
+        (hasInfoFiles || resolvedAttachments.some(file => file.content.length || file.truncated))
       if (checkTextBudget) {
         // Check available context without pinning a route or creating an image receipt.
         try {
@@ -8375,7 +8423,7 @@ export function ChatContainer({
               allow, false, botParts ?? ordered), recipients =>
               chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
               latestModelSelection.current === currentModel && confirmTextDelivery(recipients),
-            recipients => { if (hasVisualFiles) reviewAttachmentChange(shownAtSubmit, recipients) }
+            recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning)
           )
         } catch (error) {
           setError(error instanceof Error ? error.message : "附件发送范围无法确认，草稿已保留。")
@@ -8426,7 +8474,7 @@ export function ChatContainer({
         // A pending drop changes the layout without changing the visible text.
         // Expanding a long paste changes the visible text without editing the message.
         const unchangedText = imageSource === undefined
-          ? currentDraft.draftInput === submitInput : liveComposerSource() === imageSource
+          ? currentDraft.draftInput === input : liveComposerSource() === imageSource
         if (!sideComposer && !managedTurn && keepComposerDraft && !defaultText &&
             (!unchangedText || currentDraft.draftAttachments !== claimedAttachments ||
               currentDraft.draftMentionedWorkspaceFiles !== claimedMentionedFiles)) return
@@ -8441,7 +8489,10 @@ export function ChatContainer({
           }
           setInput("")
         }
-        if (currentDraft.draftAttachments === claimedAttachments) setAttachments([])
+        if (currentDraft.draftAttachments === claimedAttachments) {
+          releaseDraftText(claimedAttachments)
+          setAttachments([])
+        }
         else if (sideComposer && claimedAttachments.length) {
           setAttachments(currentDraft.draftAttachments.filter(file => !claimedAttachments.includes(file)))
         }
@@ -11324,30 +11375,42 @@ export function ChatContainer({
           <ChatErrorCard error={threadError} detail={errorDetail} onDismiss={handleDismissError} />
           {visibleRejectedDesignDraft && (
             <button type="button" className="mx-4 mb-3 self-start rounded-full border px-4 py-2 text-sm hover:bg-muted"
-              onClick={event => {
+              onClick={() => {
                 const { ids, text, queuedId } = visibleRejectedDesignDraft
-                const queued = queuedId ? getQueuedMessage(queuedId) : undefined
-                const current = queuedId ? queued?.text : threadContext.getThreadState(threadId).draftInput.trim()
-                if (current !== text) return
-                const edited = removeDesignSnapshotDirectives(text, ids)
-                if (queued?.imageDelivery?.frozen) {
-                  startEditingQueuedMessage(queued)
-                  setEditingQueueText(edited)
-                  return
+                if (queuedId) {
+                  const queued = getQueuedMessage(queuedId)
+                  if (!queued || queued.text !== text) return
+                  const edited = editDesignDraftText(text, ids, queued.attachmentInputs)
+                  if (queued.imageDelivery) {
+                    startEditingQueuedMessage(queued)
+                    const parts = edited.attachmentInputs?.partsV2
+                    if (queueLayout.current && parts) queueLayout.current.parts = parts
+                    setEditingQueueText(parts ? submissionText(parts) : edited.text)
+                    return
+                  }
+                  if (edited.text || queued.attachmentInputs?.files.length || queued.attachmentModelBlocks ||
+                    queued.skillBlock || queued.builtinBrowser || queued.chatImages?.length) {
+                    updateQueuedMessage(queued.id, edited)
+                  } else deleteQueuedMessage(queued.id)
+                } else {
+                  const draft = threadContext.getThreadState(threadId)
+                  if (draft.draftInput !== input || previewInput.trim() !== text) return
+                  const current = inlineEnabled ? inline.current(input).parts : [{ type: "text" as const, text: input }]
+                  const parts = withoutDesignDirectives(current, ids)
+                  const value = inlineDisplay(parts)
+                  const next: InlineDraft = { version: 2, parts, start: value.length, end: value.length }
+                  if (inlineEnabled) inline.restore(next)
+                  if (value.trim() || hasPendingFilePayload) {
+                    pendingDesignRetry.current = {
+                      threadId, workspace: workspacePath,
+                      source: imageComposerSource({ ...draft, draftInput: value },
+                        inlineEnabled ? inline.semanticParts(value, next) : undefined)
+                    }
+                  }
+                  writeInput(value, undefined, undefined, inlineEnabled ? next : undefined)
                 }
                 setRejectedDesignDraft(undefined)
                 clearError()
-                if (queued) {
-                  if (edited || queued.attachmentModelBlocks || queued.skillBlock ||
-                    queued.builtinBrowser || queued.chatImages?.length) {
-                    updateQueuedMessage(queued.id, { text: edited })
-                  } else {
-                    deleteQueuedMessage(queued.id)
-                  }
-                } else {
-                  setInput(edited)
-                  if (edited || hasPendingFilePayload) void handleSubmit(event, "", edited)
-                }
               }}>移除引用后发送</button>
           )}
           {managedTurn?.configureModel &&
@@ -12262,7 +12325,8 @@ export function ChatContainer({
                 />
                 <div className="flex flex-col gap-2">
                   {composerNotice}
-                  {(draftHasVisuals || attachments.some(file => file.fileInfoOnly)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}
+                  {textPreview?.error && <div role="status" className="text-xs text-status-warning">{textPreview.error}</div>}
+                  {(draftHasVisuals || attachments.some(file => file.fileInfoOnly || (file.fairText && file.botInputId))) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}
                     models={models} selectedModel={surface === "bot" ? undefined : currentModel} />}
                   {botReplyActions && draftBotReplyTo && (
                     <div className="bot-group-reply-draft">
@@ -12955,7 +13019,9 @@ export function ChatContainer({
                                 onReselect={id => void handleAttachClick(undefined, id)} />
                               const { file: att, index: idx } = row
                               return <DraftAttachmentCard key={att.attachmentId ?? att.filename + idx}
-                                file={att} read={readAttachmentImages} onRemove={() => removeAttachment(idx)}
+                                file={att} textPreview={att.draftTextToken ? textPreview?.result?.[idx] : undefined}
+                                pendingText={Boolean(att.draftTextToken && !textPreview)}
+                                read={readAttachmentImages} onRemove={() => removeAttachment(idx)}
                                 reselectDisabled={attachmentLoading}
                                 onReselect={surface === "bot" && managedTurn?.attachFiles && !managedTurn.textOnlyReason
                                   ? () => void handleAttachClick(att) : undefined} />

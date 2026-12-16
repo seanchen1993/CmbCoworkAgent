@@ -47,6 +47,21 @@ describe("durable group drafts", () => {
     size: 12,
     truncated: false
   }
+  it("does not compile a pending fair-text Bot preview as V1 after rollback", async () => {
+    const note = { ...file, filePath: "", attachmentId: crypto.randomUUID(), fairText: true as const,
+      botInputId: "input-00000000-0000-0000-0000-000000000001" }
+    const client = { hostId: "local", sendGroup: vi.fn(), preflightAttachments: vi.fn() } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "read", attachments: [note], targets: ["a"] })
+    vi.stubGlobal("window", { api: { disabledAttachmentV2Writes: "bot-group" } })
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(key)
+    await sendGroupDraft(client, group)
+    expect(client.sendGroup).not.toHaveBeenCalled()
+    expect(useBotGroupDrafts.getState().drafts[key]).toMatchObject({
+      error: expect.stringContaining("草稿已保留"), attachments: [note]
+    })
+  })
+
   it("replays a frozen V2 group request after rollback, then sends new files using V1", async () => {
     const note = { ...file, filePath: "", attachmentId: crypto.randomUUID(),
       botInputId: "input-00000000-0000-0000-0000-000000000001" }

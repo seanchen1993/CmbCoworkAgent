@@ -24,13 +24,17 @@ export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
   return { attachmentId, filename, content, mimeType, size, truncated, filePath: "", originalUnavailable: true }
 }
 
-export function describeDelivery(scope: AttachmentDeliveryScope): string {
-  if (scope.mode === "images") return "正文和图片"
-  if (scope.omittedImages === 0) return "文字和可读附件"
+export function describeDelivery(scope: AttachmentDeliveryScope, files?: BotAttachmentRecipient["fileSummaries"]): string {
+  const text = scope.textPlan?.partial
+    ? files?.some(file => file.textCoverage === "partial" || file.textCoverage === "full") ? "仅发送部分正文"
+      : files?.some(file => file.textCoverage === "none") ? "未发送附件正文" : "附件正文未完整发送"
+    : undefined
+  if (scope.mode === "images") return text ? "发送图片，" + text : "正文和图片"
+  if (scope.omittedImages === 0) return text ?? "文字和可读附件"
   const reason = scope.capability === "text" ? "模型仅支持文字"
     : scope.capability === "catalog-unavailable" ? "模型目录暂不可读，图片能力未确认"
     : "模型未声明图片能力"
-  return `文字和可读附件，发送 0 张图，省略 ${scope.omittedImages} 张图（${reason}）`
+  return `${text ?? "文字和可读附件"}，发送 0 张图，省略 ${scope.omittedImages} 张图（${reason}）`
 }
 
 export function attachmentModelName(ref: string, models?: readonly { id: string; name: string }[]) {
@@ -50,19 +54,30 @@ export function attachmentModelName(ref: string, models?: readonly { id: string;
 }
 
 export function describeRecipientDelivery(recipient: BotAttachmentRecipient, name?: (id: string) => string) {
-  const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${describeDelivery(recipient.scope)}`]
+  const summary = describeDelivery(recipient.scope, recipient.fileSummaries)
+  const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${summary}`]
   if (recipient.fileSummaries?.some(file => file.mode === "images" && /\.pptx$/i.test(file.filename)))
     lines[0] += " · " + presentationImageNotice
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${file.filename}`
     if (file.mode === "info") {
       lines.push(`${label} — 仅文件信息，未提取正文`)
-    } else if (file.excerptOnly) {
-      lines.push(`${label} — 仅发送已保存的文字摘要（无原件）`)
-    } else if (file.mode === "images") {
-      lines.push(`${label} — ${file.kind === "image" ? "发送独立图片" : `发送文档内容和 ${file.imageCount} 张图`}`)
+    } else if (file.mode === "omitted" && file.textCoverage === "none") {
+      lines.push(`${label} — 完全跳过该文档，未发送附件正文，省略 ${file.imageCount} 张图`)
     } else if (file.mode === "omitted") {
       lines.push(`${label} — 完全跳过${file.kind === "image" ? "独立图片" : "纯图文档"}，省略 ${file.imageCount} 张图`)
+    } else if (file.textCoverage === "none") {
+      const images = file.mode === "images" ? `，发送 ${file.imageCount} 张图` : ""
+      lines.push(`${label} — 未发送附件正文${images}`)
+    } else if (file.excerptOnly) {
+      lines.push(`${label} — 仅发送已保存的文字摘要（无原件）`)
+    } else if (file.textCoverage) {
+      const text = file.textCoverage === "partial" ? "仅发送部分正文" : "发送全部已提取正文"
+      const images = file.imageCount
+        ? `，${file.mode === "images" ? "发送" : "省略"} ${file.imageCount} 张图` : ""
+      lines.push(`${label} — ${text}${images}`)
+    } else if (file.mode === "images") {
+      lines.push(`${label} — ${file.kind === "image" ? "发送独立图片" : `发送文档内容和 ${file.imageCount} 张图`}`)
     } else {
       lines.push(`${label} — ${file.imageCount ? `仅发送正文和表格，省略 ${file.imageCount} 张图` : "发送文字和可读附件内容"}`)
     }
@@ -79,13 +94,15 @@ export function attachmentUserText(raw: string, cleaned: string, tokens: readonl
 }
 
 export function deliveryScope(scope: AttachmentDeliveryScope): AttachmentDeliveryScope {
-  const { version, mode, modelId, capability, omittedImages } = scope
-  return { version, mode, modelId, capability, omittedImages }
+  const { version, mode, modelId, capability, omittedImages, textPlan } = scope
+  return { version, mode, modelId, capability, omittedImages, ...(textPlan ? { textPlan } : {}) }
 }
 
 export function sameDeliveryScope(left: AttachmentDeliveryScope | undefined, right: AttachmentDeliveryScope) {
   return left?.version === right.version && left.modelId === right.modelId && left.mode === right.mode &&
-    left.capability === right.capability && left.omittedImages === right.omittedImages
+    left.capability === right.capability && left.omittedImages === right.omittedImages &&
+    left.textPlan?.digest === right.textPlan?.digest && left.textPlan?.chars === right.textPlan?.chars &&
+    left.textPlan?.partial === right.textPlan?.partial
 }
 
 /** Compare what the user saw with the authoritative preflight. Group order is presentational. */
@@ -101,13 +118,27 @@ export function sameRecipientDelivery(prior: readonly BotAttachmentRecipient[], 
 /** A changed scope can be reviewed in the submit gesture, including before a refreshed notice paints. */
 export function reviewAttachmentChange(prior: readonly BotAttachmentRecipient[] | undefined,
   actual: BotAttachmentRecipient[], name?: (id: string) => string, compareFiles = true) {
-  if (prior ? sameRecipientDelivery(prior, actual, compareFiles) : actual.every(item => item.scope.mode === "images")) return
+  if (prior ? sameRecipientDelivery(prior, actual, compareFiles) :
+    actual.every(item => item.scope.mode === "images" && !item.scope.textPlan?.partial)) return
   const lines = actual.flatMap(item => describeRecipientDelivery(item, name))
   if (!window.confirm([...lines, "", "请核对当前附件发送范围。确认发送？"].join("\n")))
     throw new Error("草稿已保留，请核对当前附件发送范围。")
 }
 
 export type DeliveryCheck = (allowTextOnly: boolean) => Promise<BotAttachmentRecipient[]>
+
+/** Text previews can still be debouncing when Enter is pressed. A partial text
+ * notice needs no extra consent. Keep image and already frozen queue checks. */
+export function presentDraftDelivery(prior: readonly BotAttachmentRecipient[] | undefined,
+  actual: BotAttachmentRecipient[], warn: (message: string) => void, name?: (id: string) => string) {
+  if (actual.some(item => item.scope.mode === "images" || item.scope.omittedImages)) {
+    reviewAttachmentChange(prior, actual, name)
+    return
+  }
+  const partial = actual.filter(item => item.scope.textPlan?.partial)
+  if (partial.length && !(prior && sameRecipientDelivery(prior, actual, false)))
+    warn(partial.flatMap(item => describeRecipientDelivery(item, name)).join("\n"))
+}
 
 export async function inspectAttachmentDelivery(check: DeliveryCheck) {
   try {

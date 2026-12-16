@@ -19,6 +19,8 @@ export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
     .update(buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim())
     .update(attachment.figureAnchors ? "\0figures:" + JSON.stringify(attachment.figureAnchors) : "")
+    .update(attachment.fairText ? "\0fair:" + JSON.stringify([attachment.content, attachment.textSource?.firstAuthorOffset,
+      attachment.embeddedImageSources, attachment.embeddedImageCount]) : "")
     .digest("hex")
 }
 
@@ -27,9 +29,10 @@ export function projectWorkInputAttachment(file: BotInputFile, snapshotPath = fi
   if (!original || !file.blockHash || inputAttachmentHash(original) !== file.blockHash)
     throw new Error("原草稿附件已不可用，请重新选择")
   if (restrictBotOriginal(file)) return { ...original, filePath: "" }
+  if (original.fairText) return { ...original, filePath: snapshotPath }
   if (!original.filePath && /^image\/(png|jpeg|webp)$/.test(original.mimeType)) return { ...original }
   const quotedPath = JSON.stringify(original.filePath)
-  const sourceReference = [
+  const sourceReference = original.filePath && [
     `Original file retained in your workspace: ${quotedPath}.`,
     `Original file retained at ${quotedPath}.`
   ].find(reference => original.content.startsWith(reference) ||

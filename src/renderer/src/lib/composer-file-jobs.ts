@@ -358,7 +358,7 @@ export class ComposerFileJobs {
       if (prior.length) await Promise.all(prior)
       const current = reservable.filter(row => this.current(row.id, row.attempt))
       if (!current.length) return
-      const paths = shareMentionText ? current.flatMap(row => {
+      const paths = shareMentionText && !scope.fairText ? current.flatMap(row => {
         const input = this.inputs.get(row.id)
         return input?.kind === "workspace" ? [input.filePath] : []
       }) : []
@@ -427,7 +427,8 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       const currentBudget = this.options().budget()
       const available = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
-      const maxLength = input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
+      const maxLength = scope.fairText ? MAX_ATTACHMENT_TOTAL_CHARS :
+        input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
       const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)

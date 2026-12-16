@@ -57,6 +57,7 @@ export const botDraftContentSchema = z.object({
         mimeType: z.string().max(256),
         size: z.number().int().nonnegative(),
         truncated: z.boolean(),
+        fairText: z.literal(true).optional(),
         fileInfoOnly: z.literal(true).optional(),
         textSource: z.object({ firstAuthorOffset: z.number().int().nonnegative().nullable() }).optional(),
         embeddedImageCount: z.number().int().min(1).max(MAX_CHAT_IMAGE_REFERENCES).optional(),

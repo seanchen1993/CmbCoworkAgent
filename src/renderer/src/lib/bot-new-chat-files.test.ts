@@ -141,13 +141,13 @@ describe("new Bot chat attachment handoff", () => {
       runJob: vi.fn(async (ticket: FileJobTicket) => retained(ticket.token === "1-1" ? fast.name : slow.name)),
       cancelJob: vi.fn(async () => {}), acceptJobs: vi.fn<(batch: FileJobTicket[]) => Promise<void>>().mockResolvedValue(undefined)
     }
-    vi.stubGlobal("window", { api: { file: api } })
+    vi.stubGlobal("window", { api: { file: api, disabledAttachmentD41: false } })
     try {
       const transfer = new BotDraftFileTransfer(), client = { hostId: "local" } as BotClient
       const first = transfer.retain(client, "bot", "group", files, [], () => true, 37)
       await vi.waitFor(() => expect(transfer.state(fast)?.phase).toBe("ready"))
       expect(api.reserveJobs).toHaveBeenCalledTimes(1)
-      expect(api.reserveJobs.mock.calls[0][0]).toMatchObject({ userTextChars: 37, groupId: "group" })
+      expect(api.reserveJobs.mock.calls[0][0]).toMatchObject({ userTextChars: 37, groupId: "group", fairText: true })
       expect(readSlow).not.toHaveBeenCalled()
       transfer.cancel(slow)
       release()
@@ -161,6 +161,7 @@ describe("new Bot chat attachment handoff", () => {
       expect(await transfer.retain(client, "bot", "group", files, [], () => true)).toMatchObject([
         { filename: slow.name }, { filename: fast.name }])
       expect(api.runJob).toHaveBeenCalledTimes(2)
+      expect(api.runJob).toHaveBeenLastCalledWith(tickets[2], expect.any(ArrayBuffer), 96_000, expect.anything())
       expect(api.acceptJobs).not.toHaveBeenCalled()
       await transfer.accept()
       expect(api.acceptJobs).toHaveBeenCalledTimes(1)

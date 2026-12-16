@@ -148,6 +148,26 @@ function fixture() {
 }
 
 describe("Bot sends through the original durable draft queue", () => {
+  it("rechecks reordered D4 files in visual order while sending the original receipt IDs", async () => {
+    const f = fixture()
+    const first = "input-" + crypto.randomUUID(), second = "input-" + crypto.randomUUID()
+    const scope = { version: 1, mode: "text", modelId: "text-only", capability: "text", omittedImages: 0,
+      textPlan: { chars: 5, partial: false, digest: "a".repeat(64) } } as const
+    const recipients = [{ botId: "bot-1", scope }]
+    f.patch({ botInputFileIds: [first, second], botAttachmentSubmission: {
+      userText: f.draft().text, recipients, parts: [
+        { type: "attachment", attachmentId: second }, { type: "text", text: f.draft().text },
+        { type: "attachment", attachmentId: first }
+      ]
+    } })
+    const preflightAttachments = vi.fn().mockResolvedValue(recipients)
+    const send = vi.fn().mockResolvedValue({ id: "t", state: "queued", origin: { kind: "user" } })
+    const sender = new BotDraftSender({ send, preflightAttachments, requestReceipts: vi.fn() },
+      "bot-1", f.queue, f.report, f.changed)
+    await sender.send(f.draft())
+    expect(preflightAttachments.mock.calls[0][0].inputIds).toEqual([second, first])
+    expect(send.mock.calls[0][0].inputFileIds).toEqual([first, second])
+  })
   it("keeps the original zero-image submission when a restarted transport has an unknown result", async () => {
     const f = fixture()
     const scope = { version: 1, mode: "text", modelId: "text-only", capability: "text", omittedImages: 20 } as const

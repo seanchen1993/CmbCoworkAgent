@@ -24,6 +24,8 @@ const stopQuestion = "STOP_AFTER_SEND 能看到吗"
 const cardsOnly = stopCards || process.argv.includes("--cards")
 const formats = process.argv.includes("--formats")
 const largeFiles = process.argv.includes("--large-files")
+const baseline = process.argv.includes("--fair-baseline")
+const fairFiles = baseline || process.argv.includes("--fair-files")
 const onlyFileJobs = process.argv.includes("--file-jobs")
 const matrixOnly = process.argv.includes("--attachment-matrix")
 const botMatrixOnly = process.argv.includes("--bot-matrix")
@@ -39,6 +41,7 @@ env.HOME = env.USERPROFILE
 env.TMP = env.TEMP
 env.CMB_E2E_ELECTRON_BIN = createRequire(import.meta.url)("electron")
 env.CMB_E2E_DISABLE_GPU = "1"
+if (baseline && process.env.CMB_ATTACHMENT_D41_DISABLED === "1") env.CMB_ATTACHMENT_D41_DISABLED = "1"
 env.HTTPS_PROXY = env.HTTP_PROXY = "http://127.0.0.1:9"
 env.NO_PROXY = "localhost,127.0.0.1"
 const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
@@ -76,7 +79,7 @@ try {
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
-  if (formats || cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
+  if (fairFiles || formats || cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
   else await verifyAllAttachments(page, bytes)
 } finally {
   try {
@@ -262,7 +265,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         response.end(JSON.stringify({ error: { message: "Fixture rejects the desktop attachment" } }))
         return
       }
-      if (rejectFirstTextRecipient && body.model === "attachment-text" && raw.includes("A2 mixed recipient report")) {
+      if (rejectFirstTextRecipient && (body.model === "attachment-text" && raw.includes("A2 mixed recipient report") ||
+          fairFiles && body.model === "image-history" && raw.includes("D41_GROUP_DELIVERY"))) {
         rejectFirstTextRecipient = false
         response.writeHead(400, { "content-type": "application/json" })
         response.end(JSON.stringify({ error: { message: "Fixture rejects the first text delivery" } }))
@@ -276,7 +280,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
-      const content = livePrivate ? "Private card reply completed." : raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ? "(pass)" : answer
+      const noPublicReply = raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ||
+        (fairFiles && raw.includes("D41_GROUP_DELIVERY"))
+      const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
       const base = { id: "inline-image-reply", created: 1, model: body.model }
       const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
         name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
@@ -318,6 +324,12 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     if (cardsOnly) {
       await configureTextEndpoint(page, server.address().port)
       await verifyAttachmentCards(page, workspacePath, bytes, modelRequests)
+      return
+    }
+    if (fairFiles) {
+      const { verifyFairFiles } = await import("./support/fair-files-e2e.mjs")
+      await verifyFairFiles({ app, page, workspacePath, requests: modelRequests, baseline,
+        baseUrl: "http://127.0.0.1:" + server.address().port + "/v1" })
       return
     }
     if (formats) {
@@ -700,7 +712,8 @@ async function verifyTypedBotWorkspaceFiles(
     const filename = path.split("/").at(-1)
     const heading = text.lastIndexOf(filename + "\n", offset)
     assert.ok(heading > last, `@${path} must own its own excerpt`)
-    assert.match(text.slice(heading + filename.length, offset), /^\nOriginal file retained (?:in your workspace:|at )[^\n]+\.\n\n$/)
+    assert.equal(text.slice(heading + filename.length, offset), "\n")
+    assert.doesNotMatch(text, /Original file retained (?:in your workspace:|at )/)
     assert.doesNotMatch(text, /<\/?attachment\b/)
     const prefix = head.padEnd(22_000, "x") + kept
     assert.ok(text.startsWith(prefix, offset), `@${path} must retain at least 22,000 original characters`)
@@ -711,7 +724,8 @@ async function verifyTypedBotWorkspaceFiles(
     lengths.push(chars)
     last = offset
   }
-  assert.ok(Math.abs(lengths[0] - lengths[1]) < 32, "Both equally large inputs must share the budget evenly")
+  assert.deepEqual(lengths.sort((a, b) => a - b), [23_356, 23_357],
+    "Two equally large inputs share all 46,713 units without a generated path prefix")
 }
 
 function linkedWorkEditor(chat) {
@@ -776,7 +790,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.deepEqual(await atoms.allTextContents(), ["", "", ""])
   assert.doesNotMatch(await editor.innerText(), /@budget-mention/)
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 完全跳过独立图片，省略 1 张图",
-    "附件 3 · budget-mention.docx — 完全跳过纯图文档，省略 1 张图"]
+    "附件 3 · budget-mention.docx — 完全跳过该文档，未发送附件正文，省略 1 张图"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, editor, lines, true)
   const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>
@@ -1992,6 +2006,13 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     const statusChannel = "workspace:chatImageSubmissionStatus"
     const originalStatus = ipcMain._invokeHandlers.get(statusChannel)
     const fixture = globalThis.attachmentQueueFixture = { hold: true, runs: [], cancelled: false }
+    const allocate = ipcMain._invokeHandlers.get("file-jobs:allocate")
+    ipcMain.removeHandler("file-jobs:allocate")
+    ipcMain.handle("file-jobs:allocate", async (event, scope, files) => {
+      const result = await allocate(event, scope, files)
+      if (scope.previewOnly) fixture.projectedChars = scope.userTextChars
+      return result
+    })
     ipcMain.removeHandler(statusChannel)
     ipcMain.handle(statusChannel, async (event, request) => {
       if (fixture.hold) {
@@ -2156,7 +2177,17 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   const docToggle = chat.getByRole("button", { name: "draft-preview.docx · 含 2 张图", exact: true })
   await docToggle.waitFor()
   await docToggle.click()
-  await chat.getByRole("button", { name: /预览图片.*draft-preview\.docx/ }).nth(1).waitFor()
+  const secondFigure = chat.getByRole("button", { name: /预览图片.*draft-preview\.docx/ }).nth(1)
+  await secondFigure.waitFor()
+  // Crossing the question reserve schedules a new text projection. The expanded
+  // gallery and decoded thumbnails must survive that asynchronous update.
+  const original = await secondFigure.elementHandle()
+  await composer.fill("x".repeat(2050))
+  await waitForFixture(() => globalThis.attachmentQueueFixture.projectedChars === 2050)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.ok(await original.evaluate(node => node.isConnected), "text reallocation closed the draft gallery")
+  await composer.fill("")
+  await original.dispose()
   await chat.getByRole("button", { name: "移除附件 draft-preview.docx" }).click()
 
   await sendImage("cancel-before-handoff.png", "Cancel this visual turn")

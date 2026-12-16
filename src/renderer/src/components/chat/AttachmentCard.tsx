@@ -2,16 +2,23 @@ import { X } from "lucide-react"
 import type { FileAttachment } from "../../../../shared/file-attachment"
 import { AttachmentImagePreview, type DraftFigureReader } from "./AttachmentImagePreview"
 
-export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect, reselectDisabled }: {
+export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect, reselectDisabled, pendingText, textPreview }: {
   file: FileAttachment
+  textPreview?: FileAttachment
   read: DraftFigureReader
   onRemove: () => void
   disabled?: boolean
   onReselect?: () => void
   reselectDisabled?: boolean
+  pendingText?: boolean
 }) {
   const excerpt = !file.fileInfoOnly && file.originalUnavailable && !file.botInputId
-  const warning = [file.visualNotice, file.truncated && "正文已截取", excerpt && "仅文本"].filter(Boolean).join(" · ")
+  // A Bot draft has a shared preview. Only the recipient preflight knows each delivered length.
+  // A text budget refresh must not replace the image reader and close an expanded gallery.
+  const text = textPreview ?? file
+  const partial = !pendingText && text.truncated && !(file.fairText && file.botInputId)
+  const warning = [text.visualNotice, partial && (text.content.length ? "仅发送部分正文" : "未发送附件正文"),
+    excerpt && "仅文本"].filter(Boolean).join(" · ")
   return <li data-draft-attachment className="group/file relative flex max-w-full shrink-0 flex-col gap-1 text-xs">
     <AttachmentImagePreview attachment={file} read={read} />
     {file.fileInfoOnly && <span className="absolute inset-x-0 top-[60px] text-center text-xs text-muted-foreground"

@@ -15,6 +15,8 @@ export interface PreparedFileJob {
   item: FileJobItem
   imageOnly?: boolean
   textBudget?(images: number): number | Promise<number>
+  /** Bound the renderer preview only after the parser has retained its independent candidate. */
+  previewText?(file: FileAttachment, limit: number): FileAttachment
   trustedBudget?(budget: FileJobBudget): ObservedFileJobBudget
   handoffScope: string
   begin?(token: string): void
@@ -305,10 +307,17 @@ export class FileJobManager {
         entry.controller.signal.throwIfAborted()
         return Math.min(remaining, share(adjusted))
       }
-      result = await entry.task.run(bytes, remaining,
-        entry.controller.signal, entry.ticket.token, textLimitWithImages)
+      const preview = entry.task.previewText
+      result = await entry.task.run(bytes, preview ? MAX_ATTACHMENT_TOTAL_CHARS : remaining,
+        entry.controller.signal, entry.ticket.token, preview ? undefined : textLimitWithImages)
       entry.controller.signal.throwIfAborted()
       entry.task.assertCurrent()
+      if (preview && result.content.length) {
+        const limit = await textLimitWithImages(attachmentVisualCount(result))
+        entry.controller.signal.throwIfAborted()
+        entry.task.assertCurrent()
+        result = preview(result, Math.min(limit, share(textLimit)))
+      }
       while (entry.budget.measureMissing) await this.measurePending(entry, entry.budget.measureMissing)
       const chars = entry.budget.chars + result.content.length
       const images = entry.budget.images + attachmentVisualCount(result)

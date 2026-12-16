@@ -48,7 +48,7 @@ describe("attachment read authorization boundary", () => {
     expect(handler).toContain("assertChatAttachmentWindow")
     expect(handler).toContain('requiredScopePrefix: "attachment-picker:"')
     expect(handler).toContain("attachmentExtensions.includes")
-    expect(handler).toContain("readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)")
+    expect(handler).toContain("readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)")
     expect(handler).toContain("attachmentParseLatestKey(event.sender.id), false")
     expect(handler).toContain("delete parsed.documentImages")
     expect(handler).not.toMatch(/stageOrdinaryDocument|captureOrdinaryImageDraft/)

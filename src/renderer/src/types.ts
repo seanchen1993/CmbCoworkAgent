@@ -70,6 +70,7 @@ export interface ModelConfig {
   notice?: string
   unavailableReason?: string
   maxTokens?: number
+  maxOutputTokens?: number
   /** Routing tier — absent means premium */
   tier?: "premium" | "economy"
 }

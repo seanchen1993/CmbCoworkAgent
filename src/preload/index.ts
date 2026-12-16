@@ -656,6 +656,7 @@ async function invokeProjectAgent<T>(
 
 const api = {
   disabledAttachmentV2Writes: process.env.CMB_ATTACHMENT_V2_DISABLED ?? "",
+  disabledAttachmentD41: process.env.CMB_ATTACHMENT_D41_DISABLED === "1",
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>

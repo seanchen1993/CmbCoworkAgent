@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../shared/file-attachment"
 import { pruneBotEditorLayouts } from "./bot-editor-layout"
 import {
   FILE_JOB_DRAFT_PREFIX,
@@ -51,7 +51,12 @@ const savedDraft = botDraftContentSchema.extend({
         recipients: z.array(z.object({ botId: identifier, scope: z.object({
           version: z.literal(1), mode: z.enum(["images", "text"]), modelId: z.string().min(1),
           capability: z.enum(["vision", "text", "undeclared", "catalog-unavailable"]),
-          omittedImages: z.number().int().nonnegative()
+          omittedImages: z.number().int().nonnegative(),
+          textPlan: z.object({
+            chars: z.number().int().min(0).max(MAX_ATTACHMENT_TOTAL_CHARS),
+            digest: z.string().regex(/^[a-f0-9]{64}$/),
+            partial: z.boolean()
+          }).optional()
         }) })).max(8)
       }).optional(),
       inputImageIds: z.array(identifier).max(MAX_ATTACHMENT_PICKER_FILES).optional(),

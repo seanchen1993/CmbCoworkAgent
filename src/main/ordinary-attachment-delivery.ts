@@ -139,9 +139,10 @@ export async function ordinaryAttachmentTextBudget(
   try {
     endpoint = current(images > 0)
   } catch {
-    return DEFAULT_ATTACHMENT_TOTAL_CHARS
+    return { chars: DEFAULT_ATTACHMENT_TOTAL_CHARS, textOnly: true }
   }
-  return modelAttachmentTextBudget(endpoint, images, hints.userTextChars, hints.usedInputTokens)
+  return { chars: modelAttachmentTextBudget(endpoint, images, hints.userTextChars, hints.usedInputTokens),
+    textOnly: endpoint.capability !== "vision" }
 }
 
 async function prepare(

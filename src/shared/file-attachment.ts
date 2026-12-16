@@ -133,6 +133,10 @@ export const MAX_ATTACHMENT_IMAGE_BYTES = 20 * MIB
 export const MAX_ATTACHMENT_EMBEDDED_BYTES = 24 * MIB
 export const MAX_ATTACHMENT_TOTAL_BYTES = 100 * MIB
 export const MAX_REQUIREMENT_DRAFT_BYTES = 5 * MIB
+// Design canvas requests embed the references directly, outside the chat job pipeline.
+export const MAX_DESIGN_FILE_BYTES = 5 * MIB
+export const MAX_DESIGN_PICKER_FILES = 3
+export const MAX_DESIGN_ATTACHMENT_CHARS = 24_000
 export const DEFAULT_ATTACHMENT_TOTAL_CHARS = 24_000
 export const MAX_ATTACHMENT_TOTAL_CHARS = 96_000
 
@@ -226,6 +230,10 @@ export function fileInfoDescription(size: number): string {
 
 /** Text extraction plus the retained original file identity. */
 export interface FileAttachment {
+  /** Parser-owned candidate. Only the main process can issue a new delivery projection. */
+  fairText?: true
+  /** Temporary lookup key for an ordinary draft, never a filesystem grant. */
+  draftTextToken?: string
   /** D2 chat receipt. Generated descriptions never establish authored content or a tool grant. */
   fileInfoOnly?: true
   /** Local selection identity, independent of display name and retained bytes. */

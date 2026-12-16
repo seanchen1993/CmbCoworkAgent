@@ -97,7 +97,9 @@ import {
   chatUploadLabel,
   attachmentFileByteLimit,
   attachmentFileLimitError,
-  MAX_ATTACHMENT_IMAGE_BYTES,
+  MAX_DESIGN_ATTACHMENT_CHARS,
+  MAX_DESIGN_FILE_BYTES,
+  MAX_DESIGN_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
   isVisualDocumentPath,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
@@ -4770,6 +4772,7 @@ function toRendererModelConfig(config: ReturnType<typeof getModelConfigs>[number
     notice: config.notice,
     unavailableReason: config.unavailableReason,
     maxTokens: config.maxTokens,
+    maxOutputTokens: config.maxOutputTokens,
     ...(config.origin !== undefined && { origin: config.origin }),
     ...(config.tier !== undefined && { tier: config.tier })
   }
@@ -7616,12 +7619,13 @@ export function registerModelHandlers(
       try {
         const openedError = documentError(opened.filePath)
         if (openedError) return { success: false, error: openedError }
-        const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+        const bytes = await readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)
         assertChatAttachmentWindow(event, getMainWindow)
         attachAttachmentParserCleanup(event)
         const parsed = await getFileAttachmentParserClient().parse({
           kind: "bytes", fileName: path.basename(opened.filePath), bytes: Uint8Array.from(bytes).buffer
-        }, request.maxLength, attachmentParseLatestKey(event.sender.id), false)
+        }, Math.min(request.maxLength ?? MAX_DESIGN_ATTACHMENT_CHARS, MAX_DESIGN_ATTACHMENT_CHARS),
+        attachmentParseLatestKey(event.sender.id), false)
         assertChatAttachmentWindow(event, getMainWindow)
         delete parsed.documentImages
         return { success: true, attachment: { ...parsed, filePath: opened.filePath } }
@@ -7677,7 +7681,7 @@ export function registerModelHandlers(
             return { success: false, error: "不支持的图片类型，仅支持 png、jpg、jpeg、webp" }
           }
           openedFilePath = opened.filePath
-          bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_IMAGE_BYTES)
+          bytes = await readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7785,12 +7789,16 @@ export function registerModelHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, files: [] }
     }
+    if (kind !== "all" && result.filePaths.length > MAX_DESIGN_PICKER_FILES)
+      return { canceled: false, files: [], error: `单次最多选择 ${MAX_DESIGN_PICKER_FILES} 个附件` }
     if (result.filePaths.length > MAX_ATTACHMENT_PICKER_FILES)
       return { canceled: false, files: [], error: "所选附件超过客户端工作量上限" }
     let selectedBytes = 0
     for (const filePath of result.filePaths) {
       try {
         const info = await fs.stat(filePath)
+        if (kind !== "all" && info.size > MAX_DESIGN_FILE_BYTES)
+          return { canceled: false, files: [], error: "单个设计附件不能超过 5 MiB" }
         const error = attachmentFileLimitError(filePath, info.size) ??
           attachmentSourceBudgetError([{ size: info.size }], selectedBytes)
         if (!info.isFile() || error)

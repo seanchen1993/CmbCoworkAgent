@@ -246,6 +246,24 @@ export function botAttachmentPlugin() {
       // anchors. Reinsert them in the same history event as the text edit.
       if (transactions.some(tr => isHistoryTransaction(tr) || tr.getMeta("removeBotAttachments")))
         return null
+      // Chrome can commit the first keystroke on the left of a zero-width card
+      // before selectionchange. Keep the same right affinity as a pointer click.
+      const prior = previous.doc.firstChild
+      const paragraph = doc.firstChild
+      if (previous.doc.childCount === 1 && doc.childCount === 1 && prior?.childCount &&
+          paragraph?.childCount === prior.childCount + 1 && selection.empty &&
+          prior.content.content.every(node => node.type.name === "botAttachment")) {
+        const inserted = paragraph.content.content.findIndex(node => node.isText)
+        if (inserted >= 0 && inserted < prior.childCount) {
+          const text = paragraph.child(inserted)
+          const from = 1 + inserted
+          const moved = state.tr.delete(from, from + text.nodeSize)
+          if (moved.doc.eq(previous.doc)) {
+            moved.insert(1 + prior.childCount, text)
+            return moved.setSelection(TextSelection.atEnd(moved.doc))
+          }
+        }
+      }
       const live = new Set<string>()
       state.doc.descendants(node => {
         if (node.type.name === "botAttachment") live.add(node.attrs.attachmentId)
