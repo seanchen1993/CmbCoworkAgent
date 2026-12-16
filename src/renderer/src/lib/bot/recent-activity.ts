@@ -35,10 +35,10 @@ export function recentConversationTurns(tasks: readonly BotTask[], botId: string
   const latest = new Map<string, ActivityTurn>()
   for (const task of tasks) {
     if (task.botId !== botId || task.spaceId || task.injectedInto || botTaskAudience(task) !== audience) continue
-    // Direct task turns keep the recent selection stable while the directory is filtered.
-    // Their messages are never projected into the parent as discussions.
+    // Resolve the referenced work even off-page. Only actual dispatches, results
+    // and errors may promote it, not questions, timers or internal repairs.
     const workId = task.threadId === threadId ? topic(task)?.workId :
-      (task.origin.kind === "work" || task.origin.kind === "user" || task.origin.kind === "schedule") ? task.workId : undefined
+      ((task.origin.kind === "work" && task.origin.dispatch !== "repair") || task.origin.kind === "user") ? task.workId : undefined
     if (!workId) continue
     const prior = latest.get(workId)
     if (!prior || turnTime(task) > turnTime(prior.task)) latest.set(workId, { task, workId })
@@ -52,7 +52,7 @@ export type BotActivityEntry = {
   title: string
   detail: string
   tone: Tone
-  discussion: boolean
+  status: ReturnType<typeof resolveBotWorkStatus>
   work: BotWorkSummary
 }
 
@@ -66,20 +66,33 @@ function waitingDetail(work: BotWorkSummary) {
   return work.resultNeedsUser || work.blockedInfo?.reason
 }
 
+function progressFor(work: BotWorkSummary) {
+  // Older work has only a board check. Keep the same fallback as workActivityPage.
+  const progress = work.recentProgress ?? work.lastCheck
+  return progress?.status === "unchanged" ? undefined : progress
+}
+
 function workTime(work: BotWorkSummary) {
-  return work.closedAt ?? Math.max(work.activity?.updatedAt ?? work.lastExecution?.updatedAt ?? work.updatedAt,
-    work.lastCheck?.checkedAt ?? 0)
+  const activity = work.activity?.updatedAt ?? (work.lastCheck ? work.createdAt : work.lastExecution?.updatedAt ?? work.updatedAt)
+  return work.closedAt ?? Math.max(activity, progressFor(work)?.checkedAt ?? 0)
+}
+
+function recentStatus(work: BotWorkSummary) {
+  const progress = progressFor(work)
+  const current = progress && progress.checkedAt >= (work.activity?.updatedAt ?? 0)
+  return resolveBotWorkStatus({ ...work, lastCheck: current ? progress : null })
 }
 
 function activityFor(work: BotWorkSummary, turn?: BotTask): BotActivityEntry {
-  const status = resolveBotWorkStatus(work)
+  const progress = progressFor(work)
+  const status = recentStatus(work)
   const base = { id: work.id, title: work.title, work }
   const time = workTime(work)
   const attention = status.tone === "attention" || status.tone === "error"
-  if (turn?.origin.kind === "user" && turnTime(turn) > time && !attention) {
+  if (turn?.origin.kind === "user" && turn.error && turnTime(turn) > time && !attention) {
     return {
-      ...base, time: turnTime(turn), discussion: true, tone: turn.error ? "error" : "idle",
-      detail: turn.error ? visible(turn.error) : "你说 · " + (botTaskPreview(turn).trim() || "补充了附件")
+      ...base, time: turnTime(turn), tone: "error", detail: visible(turn.error) || "讨论出错",
+      status: { label: "讨论出错", tone: "error", icon: "alert" }
     }
   }
   const activity = work.activity?.preview
@@ -87,13 +100,13 @@ function activityFor(work: BotWorkSummary, turn?: BotTask): BotActivityEntry {
   if (status.tone === "attention") description = waitingDetail(work) || status.summary
   else if (status.tone === "error") description = work.lastExecution?.error || status.summary
   else if (!work.closedAt && status.tone !== "active" && status.icon !== "queued" && status.icon !== "stopped") {
-    if (work.lastCheck?.checkedAt === time) description = work.lastCheck.summary
+    if (progress?.checkedAt === time) description = progress.summary
     else description = status.summary ?? (work.state === "completed" ? work.resultConclusion?.summary : undefined) ??
       (activity === "工作正在等待你处理" ? undefined : activity)
   }
   const detail = description && visible(description)
   return {
-    ...base, time, discussion: false, tone: status.tone,
+    ...base, time, status, tone: status.tone,
     detail: detail && detail !== work.title ? detail : status.label
   }
 }
@@ -115,9 +128,10 @@ export function botRecentActivity(
     const candidate = latest.get(work.id)
     const turn = candidate?.threadId === threadId && topic(candidate)?.threadId === work.threadId ? candidate : undefined
     const priority = work.state !== "completed" && work.boardStatus !== "cancelled" &&
-      Boolean(work.execution?.waitingFor.length || work.resultNeedsUser || work.executionState === "waiting_user")
+      Boolean(work.execution?.waitingFor.length || work.pendingApprovalRequestId || work.resultNeedsUser ||
+        work.executionState === "waiting_user")
     if (!priority && !turn && !work.activity && !work.resultConclusion && !work.execution?.runActive) continue
-    const time = Math.max(turn?.origin.kind === "user" && !priority ? turnTime(turn) : 0, workTime(work))
+    const time = Math.max(turn?.origin.kind === "user" && turn.error && !priority ? turnTime(turn) : 0, workTime(work))
     candidates.push({ work, time, priority, turn })
   }
   // Limit Markdown projection to visible candidates, independent of directory size.
@@ -157,8 +171,6 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
         messageId: source?.requestId })
     } else if (origin.kind === "user" && task.requestId !== "work-start-" + work.id && task.createdAt > work.createdAt) {
       events.push({ id: task.id, time: task.createdAt, label: "补充要求", text: botTaskPreview(task) })
-    } else if (origin.kind === "schedule") {
-      events.push({ id: task.id, time: task.createdAt, label: origin.taskWakeup ? "跟进检查" : "例行任务触发" })
     }
   }
   for (const task of parent.values()) {
@@ -167,26 +179,37 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
     events.push({ id: task.id, time: turnTime(task), label: task.error ? "讨论出错" : "主对话讨论",
       text: task.error ? visible(task.error) : botTaskPreview(task), messageId: task.requestId })
   }
+  const startText = goal && visible(goal.slice(0, 600))
   events.push({ id: "start", time: work.createdAt, label: work.conversation?.origin === "existing" ? "关联会话" : "创建任务",
-    text: goal && visible(goal.slice(0, 600)), messageId: initial?.requestId })
-  const status = resolveBotWorkStatus(work)
+    text: startText, messageId: initial?.requestId })
+  const progress = progressFor(work)
   const latest = activityFor(work)
-  const publishedText = work.resultNeedsUser || work.resultConclusion?.summary
-  if (work.resultPublicationId && publishedText) {
+  const status = latest.status
+  const publishedText = work.resultPublicationId && visible(work.resultNeedsUser || work.resultConclusion?.summary || "")
+  if (publishedText) {
     events.push({ id: "result", time: work.activity?.updatedAt ?? work.lastExecution?.updatedAt ?? work.updatedAt,
       label: work.resultNeedsUser ? "需要确认" : work.resultConclusion?.kind === "blocked" ? "成果待核对" : "已回传主对话",
-      text: visible(publishedText), messageId: work.resultPublicationId })
+      text: publishedText, messageId: work.resultPublicationId })
   }
-  if (work.lastCheck && work.lastCheck.summary !== publishedText) {
-    events.push({ id: "check", time: work.lastCheck.checkedAt,
-      label: work.lastCheck.status === "waiting_external" ? "等待外部处理" : "跟进核查",
-      text: visible(work.lastCheck.summary), tone: work.lastCheck.status === "failed" ? "error" : "idle" })
+  const update = progress && visible(progress.summary)
+  if (progress && update && update !== publishedText) {
+    const label = progress.status === "waiting_external" ? "等待外部处理"
+      : progress.status === "ready_for_review" ? "待验收"
+      : progress.status === "failed" ? "遇到问题" : "最新进展"
+    events.push({ id: "progress", time: progress.checkedAt, label, text: update,
+      tone: progress.status === "failed" ? "error" : progress.status === "ready_for_review" ? "attention" : "idle" })
   }
-  if ((!work.resultPublicationId && work.lastCheck?.checkedAt !== latest.time) ||
-      work.state === "completed" || status.tone === "error" ||
-      status.icon === "waiting" || status.tone === "active") {
+  // Keep the linked result when it already conveys the same update or question.
+  const distinctDetail = latest.detail !== status.label && latest.detail !== publishedText && latest.detail !== update
+  const needsAction = status.tone === "error" || status.icon === "waiting"
+  const showStatus = work.state === "completed" || status.tone === "active" ||
+    status.icon === "queued" || status.icon === "stopped"
+  const showDetail = needsAction
+    ? distinctDetail || (!update && !publishedText)
+    : !publishedText && distinctDetail && latest.detail !== startText
+  if (showStatus || showDetail) {
     events.push({ id: "state", time: latest.time, label: status.label, tone: status.tone,
-      text: latest.detail !== status.label && (!work.resultPublicationId || status.icon === "waiting") ? latest.detail : undefined })
+      text: distinctDetail ? latest.detail : undefined })
   }
   return events.sort((a, b) => b.time - a.time || Number(a.id === "start") - Number(b.id === "start"))
 }

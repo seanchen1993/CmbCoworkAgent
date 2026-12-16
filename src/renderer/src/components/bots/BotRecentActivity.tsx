@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { ChevronRight, CircleCheck, History, MessageCircle } from "lucide-react"
+import { ChevronRight, CircleCheck, History } from "lucide-react"
 import type { BotClient, BotTask } from "../../../../shared/bots/contracts"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
 import { ACTIVITY_STEP, ACTIVITY_VISIBLE, botRecentActivity, recentConversationTurns } from "@/lib/bot/recent-activity"
@@ -96,13 +96,12 @@ export function BotRecentActivity({ client, botId, threadId, audience, groupId, 
         <ChevronRight size={14} aria-hidden="true" />
       </summary>
       {open && <div className="bot-recent-list" ref={list} onScroll={event => showWhileScrolling(event.currentTarget)}>
-        {visible.map(({ id, title, detail, tone, work, time, discussion }) => (
+        {visible.map(({ id, title, detail, tone, work, time, status }) => (
           <div className="bot-recent-entry" key={id} data-tone={tone}>
             <button type="button" className="bot-recent-row" title={title + "\n" + detail} aria-description={detail}
               aria-label={`查看任务：${title}`} onClick={event => onOpen(work, event.currentTarget)}>
-              {discussion ? <MessageCircle size={15} aria-hidden="true" /> :
-                tone === "idle" && work.resultConclusion?.kind === "reported" && !work.dispatchStopped
-                  ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon work={work} />}
+              {tone === "idle" && work.resultConclusion?.kind === "reported" && !work.dispatchStopped
+                ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon work={work} status={status} />}
               <span className="bot-recent-detail">{detail}</span>
               <span className="bot-recent-title">{title}</span>
               <time dateTime={new Date(time).toISOString()}>{botSidebarTime(time)}</time>

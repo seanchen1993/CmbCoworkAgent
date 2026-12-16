@@ -54,6 +54,7 @@ vi.mock("react", async (original) => ({
   useCallback: (callback: unknown) => callback,
   useMemo: (factory: () => unknown) => factory(),
   useEffect: () => {},
+  useLayoutEffect: () => {},
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot()
 }))
 vi.mock("./thread-context", () => ({

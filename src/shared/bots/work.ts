@@ -201,6 +201,8 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   /** Verified services are the only background work. Result readiness also requires acknowledged delivery. */
   readyServiceState?: "running" | "result_ready"
   activity?: BotConversationActivity
+  /** Last distinct update for Bots' recent activity. Board checks keep their own clock. */
+  recentProgress?: Pick<BotWorkLastCheck, "checkedAt" | "status" | "summary">
   source?: BotMockSource
   conversation?: BotWorkConversationLink
   /** Fixed on creation. Absent on legacy work and externally linked conversations. */

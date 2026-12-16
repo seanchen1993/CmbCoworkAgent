@@ -240,6 +240,38 @@ describe("T02 Bot 预约与代次校验", () => {
 })
 
 describe("T03 核查结算", () => {
+  it("updates the board clock on every wakeup and only promotes material changes in Bots", async () => {
+    let round = 0
+    const f = fixture(async (host, task) => {
+      round++
+      host.reportBoardOutcome(task.id, round <= 6
+        ? { status: "in_progress", waitingExternal: true, waitingOn: "财务审批", summary: `等待审批（第 ${round} 次）` }
+        : { status: "in_progress", summary: "审批通过", evidence: "已收到审批回执" })
+      return { state: "completed", result: "内部检查信息" }
+    })
+    const { work, task } = f.store.createWork({ botId: f.bot.id, title: "跟进审批", goal: "检查审批", operationId: "check" })
+    f.store.transition(task.id, "running")
+    f.store.transition(task.id, "completed")
+    const before = f.store.getBoardWork(work.id)
+    f.save(work.id, { frequency: "interval", intervalMinutes: 5 })
+    for (let i = 1; i <= 7; i++) {
+      f.advance(fiveMinutes)
+      f.host.resume()
+      await vi.waitFor(() => expect(f.store.getBoardWork(work.id).lastCheck?.checkedAt).toBe(f.now()))
+      const current = f.store.getBoardWork(work.id)
+      expect(current.boardStatus).toBe(before.boardStatus)
+      expect(current.activity).toEqual(before.activity)
+      expect(current).not.toHaveProperty("recentProgress")
+      const item = f.store.workActivityPage(f.bot.id, "desktop").items.find(row => row.id === work.id)
+      expect(item?.recentProgress).toMatchObject({
+        checkedAt: i <= 6 ? start + fiveMinutes : f.now(),
+        summary: i <= 6 ? "等待审批（第 1 次）" : "审批通过"
+      })
+    }
+    expect(f.tasks()).toHaveLength(7)
+    expect(f.notifications).not.toHaveBeenCalled()
+  })
+
   it.each(["unchanged", "progressed", "waiting_external", "failed", "blocked"] as const)(
     "%s 核查正确结算并保留历史成功时间", async status => {
       const blocked = status === "failed" || status === "blocked"

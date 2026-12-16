@@ -55,6 +55,48 @@ function addPrivateHistory(f: ReturnType<typeof fixture>, count: number) {
 }
 
 describe("work activity projection query boundaries", () => {
+  it("keeps repeated checks off the front page without changing the board's latest check", () => {
+    const { db, store, owner, works } = fixture()
+    const { id, boardEpoch } = store.getBoardWork(works[0].work.id)
+    const check = (checkedAt: number, status: "waiting_external" | "unchanged" | "progressed",
+      summary: string, waitingOn?: string) => {
+      expect(store.transitionBoardStatusWithCas(id, boardEpoch, "in_progress", "in_progress", {
+        actor: "bot", lastCheck: { status, checkedAt, summary, waitingOn }
+      })).toBe(true)
+    }
+    const page = (s: BotStore) => s.workActivityPage(owner.id, "desktop").items.map(item => item.id)
+    const before = page(store)
+    const activity = store.getWork(owner.id, id).activity
+    check(10_000, "unchanged", "暂无变化")
+    expect(page(store)).toEqual(before)
+    check(11_000, "waiting_external", "等待审批", "财务审批")
+    expect(page(store)[0]).toBe(id)
+    db.run("UPDATE bot_activity SET updated_at=12000 WHERE kind='work' AND id=?", [works[1].work.id])
+    for (let i = 0; i < 6; i++) check(13_000 + i, "waiting_external", "仍在等待审批", "财务审批")
+    expect(store.getBoardWork(id).lastCheck).toMatchObject({ checkedAt: 13_005, summary: "仍在等待审批" })
+    expect(store.getBoardWork(id)).not.toHaveProperty("recentProgress")
+    const modelRow = store.listWorks(owner.id, undefined, "Work 0", "desktop", "model").items.find(row => row.id === id)
+    expect(modelRow).toBeDefined()
+    expect(modelRow).not.toHaveProperty("recentProgress")
+    expect(store.getWork(owner.id, id).activity).toEqual(activity)
+    expect(page(store).slice(0, 2)).toEqual([works[1].work.id, id])
+    check(14_000, "unchanged", "没有新结果")
+    const reopened = new BotStore(db)
+    expect(reopened.getBoardWork(id).lastCheck?.checkedAt).toBe(14_000)
+    expect(reopened.getWork(owner.id, id).recentProgress).toMatchObject({ checkedAt: 11_000, summary: "等待审批" })
+    expect(page(reopened).slice(0, 2)).toEqual([works[1].work.id, id])
+    check(15_000, "progressed", "审批已通过")
+    check(16_000, "progressed", "审批已通过")
+    expect(page(store)[0]).toBe(id)
+    expect(store.workSummaries(owner.id, [id])[0].recentProgress?.checkedAt).toBe(15_000)
+    expect(store.getBoardWork(id).lastCheck?.checkedAt).toBe(16_000)
+    check(17_000, "waiting_external", "等待复核", "财务复核")
+    check(18_000, "waiting_external", "等待复核", "合规复核")
+    expect(store.getWork(owner.id, id).recentProgress).toEqual({
+      status: "waiting_external", summary: "等待复核", checkedAt: 18_000
+    })
+  })
+
   it("keeps the current group on work summaries even when the task has no IM source", () => {
     const { db, store, owner, works } = fixture()
     const { work } = works[0]

@@ -12,6 +12,9 @@ import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { botTestAppOutput } from "./support/bot-test-app"
 import { waitForBotAppState } from "./support/bot-app-state"
 
+const progressTitle = "核对支付渠道的退款明细、异常交易和本周对账差异，等待财务部门审批"
+const progressSummary = "已核对 3 个渠道的退款明细，等待财务审批。"
+
 function seed(database: string) {
   const db = new NativeSqliteAdapter(new DatabaseSync(database))
   try {
@@ -26,12 +29,26 @@ function seed(database: string) {
     const historyStart = Date.now() - 50 * 60_000
     for (let i = 1; i <= 48; i++) {
       const { work, task } = store.createWork({ botId: other.id, operationId: "history-" + i,
-        title: "交付核对 " + i, goal: "检查交付记录" })
+        title: i === 47 ? progressTitle : "交付核对 " + i, goal: "检查交付记录" })
       store.transition(task.id, "running")
       store.transition(task.id, "completed")
       // The oldest task has a new result, beyond the first 40 directory entries.
+      db.run("UPDATE bot_work_items SET created_at=? WHERE id=?", [historyStart + i * 30_000, work.id])
       db.run("UPDATE bot_activity SET preview=?,updated_at=? WHERE kind='work' AND id=?",
         ["第 " + i + " 份交付已核对，详细结果请查看原任务。", historyStart + (i === 1 ? 49 : i) * 60_000, work.id])
+      if (i === 47) {
+        const { boardEpoch } = store.getBoardWork(work.id)
+        for (let attempt = 0; attempt <= 6; attempt++) {
+          const checkedAt = historyStart + 48.5 * 60_000 + attempt * 10_000
+          store.transitionBoardStatusWithCas(work.id, boardEpoch, "in_progress", "in_progress", {
+            lastCheck: { status: "waiting_external", checkedAt, waitingOn: "财务审批",
+              summary: attempt ? "仍未审批" : progressSummary }
+          })
+        }
+        store.transitionBoardStatusWithCas(work.id, boardEpoch, "in_progress", "in_progress", {
+          lastCheck: { status: "unchanged", checkedAt: historyStart + 49.8 * 60_000, summary: "无变化" }
+        })
+      }
     }
     const titles = ["整理产品反馈", "准备演示材料", "已交付的周报"]
     const works = titles.map((title, i) => {
@@ -81,6 +98,9 @@ function seed(database: string) {
       return { id: work.id, threadId: work.threadId, marker, imConversationId }
     })
     const target = works[0]
+    store.transitionBoardStatusWithCas(target.id, store.getBoardWork(target.id).boardEpoch, "in_progress", "in_progress", {
+      lastCheck: { status: "progressed", checkedAt: Date.now(), summary: "已整理 3 条导出报表的改进建议。" }
+    })
     const request = store.enqueue({ botId: bot.id, requestId: "feedback-progress", message: "反馈里提到最多的是什么？",
       workReference: { botId: bot.id, workId: target.id, threadId: target.threadId,
         parentThreadId: bot.threadId, title: target.title } })
@@ -213,6 +233,18 @@ async function main() {
     const more = history.getByRole("button", { name: "加载更多" })
     await history.getByRole("button", { name: "查看任务：交付核对 1", exact: true }).waitFor()
     assert.equal(await rows.count(), 2)
+    await rows.nth(1).getByText(progressSummary, { exact: true }).waitFor()
+    assert.deepEqual(await history.locator(".bot-recent-title").allTextContents(), ["交付核对 1", progressTitle])
+    await history.screenshot({ path: join(artifacts, "bot-recent-summary.png"), animations: "disabled" })
+    await rows.nth(1).getByRole("button", { name: "查看任务：" + progressTitle }).press("Enter")
+    const timeline = page.getByRole("list", { name: "任务动态" })
+    await timeline.getByText(progressSummary, { exact: true }).waitFor()
+    assert.equal(await timeline.getByRole("listitem").count(), 2)
+    assert.match(await timeline.getByRole("listitem").first().innerText(), /等待外部处理/)
+    assert.doesNotMatch(await timeline.innerText(), /仍未审批|无变化|跟进检查|跟进核查|例行任务触发/)
+    await timeline.screenshot({ path: join(artifacts, "bot-recent-timeline.png"), animations: "disabled" })
+    await page.getByRole("region", { name: "任务预览" }).getByRole("button", { name: /返回任务列表|关闭任务预览/ }).click()
+    await timeline.waitFor({ state: "detached" })
     await more.press("Enter")
     assert.equal(await rows.count(), 7)
     assert.ok(await rows.nth(2).evaluate(row => row.contains(document.activeElement)))
@@ -272,6 +304,8 @@ async function main() {
       const recent = targetPane.locator(".bot-detail-activity")
       if (!index) {
         const more = recent.getByRole("button", { name: "加载更多" })
+        await recent.getByText("已整理 3 条导出报表的改进建议。", { exact: true }).waitFor()
+        assert.doesNotMatch(await recent.innerText(), /反馈里提到最多的是什么/)
         await more.waitFor()
         assert.equal(await recent.locator(".bot-recent-entry").count(), 2)
         await more.press("Enter")

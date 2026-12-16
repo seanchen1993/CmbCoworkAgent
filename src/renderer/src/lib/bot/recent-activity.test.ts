@@ -44,10 +44,10 @@ it("does not expose internal events, detached tasks or unrelated groups when a r
   expect(recentWorkEvents({ ...work, conversation: { state: "detached" } } as BotWorkItem, [question], "")).toEqual([])
 })
 
-it("timestamps a discussion at submission and leaves the earlier result and its source intact", () => {
+it("keeps a question in the timeline without replacing or promoting the earlier result", () => {
   const entries = recent([result, question], [work])
   expect(entries).toHaveLength(1)
-  expect(entries[0]).toMatchObject({ work, time: 25, discussion: true, title: work.title, detail: "你说 · 进展如何？" })
+  expect(entries[0]).toMatchObject({ work, time: 16, title: work.title, detail: "已核对 3 个页面" })
   const history = recentWorkEvents(work, [result, question], "检查应用状态")
   expect(history).toMatchObject([
     { time: 25, messageId: "q", text: "进展如何？" },
@@ -55,7 +55,9 @@ it("timestamps a discussion at submission and leaves the earlier result and its 
     { time: 1, label: "创建任务" }
   ])
   const updated = { ...work, activity: { ...work.activity!, updatedAt: 30 } }
-  expect(recent([question], [updated])[0]).toMatchObject({ time: 30, discussion: false })
+  expect(recent([question], [updated])[0]).toMatchObject({ time: 30, detail: "已核对 3 个页面" })
+  expect(recent([{ ...question, error: "查询失败" }], [updated])[0])
+    .toMatchObject({ time: 50, detail: "查询失败", tone: "error" })
 })
 
 it("shows one follow-up per actual dispatch, using the parent user's wording and no review prompts", () => {
@@ -80,6 +82,47 @@ it("keeps the latest check separate from the previously published answer and hid
     activity: { ...work.activity!, preview: "工作正在等待你处理" } }
   expect(recent([], [idle])[0].detail).not.toContain("等待")
   expect(recent([], [{ ...work, closedAt: 34, state: "completed" }])[0]).toMatchObject({ time: 34, detail: "已完成" })
+})
+
+it("ignores routine triggers and no-change checks, including when a check follows a discussion", () => {
+  const scheduled = { ...result, id: "wake", threadId: work.threadId, workId: work.id,
+    createdAt: 58, updatedAt: 60, origin: { kind: "schedule", scheduleId: "watch" } } as BotTask
+  const wake = { ...scheduled, origin: { ...scheduled.origin, taskWakeup: { mode: "check_in" } } } as BotTask
+  const quiet: BotWorkItem = { ...work, updatedAt: 60,
+    lastCheck: { checkedAt: 60, status: "unchanged", summary: "本轮无变化" } }
+  const newer = { ...work, id: "newer", activity: { ...work.activity!, updatedAt: 40 } }
+  const entries = recent([result, scheduled, wake], [quiet, newer])
+  expect(entries.map(row => row.id)).toEqual(["newer", "w"])
+  expect(entries[1]).toMatchObject({ detail: "已核对 3 个页面", time: 16 })
+  expect(recent([question, wake], [quiet])[0]).toMatchObject({ time: 16, detail: "已核对 3 个页面" })
+  expect(recentWorkEvents(quiet, [result, scheduled, wake], "").map(event => event.label))
+    .toEqual(["已回传主对话", "创建任务"])
+})
+
+it("uses the last meaningful update across checks and shows a single progress summary", () => {
+  const item: BotWorkItem = { ...work, resultPublicationId: undefined, resultConclusion: undefined,
+    lastCheck: { checkedAt: 90, status: "unchanged", summary: "无变化" },
+    recentProgress: { checkedAt: 31, status: "progressed", summary: "已核对 **3 个**页面" } }
+  const newer = { ...work, id: "newer", activity: { ...work.activity!, updatedAt: 40 } }
+  const entries = recent([], [item, newer])
+  expect(entries[1]).toMatchObject({ id: item.id, detail: "已核对 3 个页面", time: 31 })
+  expect(recentWorkEvents(item, [], "")).toMatchObject([
+    { label: "最新进展", text: "已核对 3 个页面", time: 31 }, { label: "创建任务" }
+  ])
+  const published = { ...item, resultConclusion: work.resultConclusion, resultPublicationId: "published" }
+  expect(recentWorkEvents(published, [], "").map(event => event.label)).toEqual(["已回传主对话", "创建任务"])
+})
+
+it("keeps one actionable reason per event and preserves distinct results", () => {
+  const blocked: BotWorkItem = { ...work, boardStatus: "blocked", executionState: "failed",
+    blockedInfo: { kind: "execution_failed", reason: "需要恢复查询权限", sinceAt: 35 },
+    lastCheck: { checkedAt: 35, status: "failed", summary: "需要恢复查询权限" } }
+  expect(recentWorkEvents(blocked, [], "")).toMatchObject([
+    { text: "需要恢复查询权限", tone: "error" }, { label: "已回传主对话" }, { label: "创建任务" }
+  ])
+  const review: BotWorkItem = { ...work, boardStatus: "in_review", resultNeedsUser: "请确认范围",
+    lastCheck: { checkedAt: 36, status: "ready_for_review", summary: "请确认范围" } }
+  expect(recentWorkEvents(review, [], "").map(event => event.label)).toEqual(["需要确认", "创建任务"])
 })
 
 it("places actionable waits before newer items and keeps the activity list bounded", () => {
@@ -107,7 +150,8 @@ it("retains distinct older discussions when more than six tasks have updates", (
   const turns = recentConversationTurns([...messages, ...messages], "bot", "main", "desktop")
   const rows = botRecentActivity(turns, works, "bot", "main", "desktop", 20)
   expect(rows).toHaveLength(14)
-  expect(rows.at(-1)).toMatchObject({ discussion: true, detail: "你说 · 追问0" })
+  expect(rows.every(row => row.time === 16 && !row.detail.includes("追问"))).toBe(true)
+  expect(recentWorkEvents(works[0], messages, "")[0]).toMatchObject({ label: "主对话讨论", text: "追问0" })
 })
 
 it("chooses the next enabled check in scope without treating a recurring execution as an observation", () => {

@@ -1302,7 +1302,7 @@ export class BotStore {
     const fields = {
       deleting: "INTEGER NOT NULL DEFAULT 0", task_key: "TEXT", space_id: "TEXT", entity_type: "TEXT", entity_id: "TEXT", task_origin_kind: "TEXT", board_status: "TEXT NOT NULL DEFAULT 'in_progress'",
       board_epoch: "INTEGER NOT NULL DEFAULT 1", completion_policy: "TEXT NOT NULL DEFAULT 'chat_continuous'",
-      completion_rule_json: "TEXT", last_check_json: "TEXT", allowed_skill_names_json: "TEXT", feature_slug: "TEXT",
+      completion_rule_json: "TEXT", last_check_json: "TEXT", recent_progress_json: "TEXT", allowed_skill_names_json: "TEXT", feature_slug: "TEXT",
       allow_group_input: "INTEGER NOT NULL DEFAULT 0", sync_to_group: "INTEGER NOT NULL DEFAULT 1",
       allow_autonomous_followup: "INTEGER NOT NULL DEFAULT 1", followup_epoch: "INTEGER NOT NULL DEFAULT 1",
       due_at: "INTEGER", review_info_json: "TEXT", blocked_info_json: "TEXT", closed_at: "INTEGER"
@@ -2006,11 +2006,14 @@ export class BotStore {
       const now = this.now()
       this.db.run(`UPDATE bot_work_items SET board_status=?,board_epoch=board_epoch+?,state=?,closed_at=?,
         review_info_json=?,blocked_info_json=?,last_check_json=COALESCE(?,last_check_json),
+        recent_progress_json=COALESCE(?,recent_progress_json),
         dispatch_stopped=CASE WHEN ?='cancelled' THEN 1 WHEN ? THEN 0 ELSE dispatch_stopped END,updated_at=?,version=version+1
         WHERE id=? AND board_epoch=? AND board_status=? AND detached=0`,
         [to, Number(Boolean(options.bumpEpoch)), closed ? "completed" : "active", closed ? now : null,
           options.review ? JSON.stringify(options.review) : null, options.blocked ? JSON.stringify(options.blocked) : null,
-          options.lastCheck ? JSON.stringify(options.lastCheck) : null, to, Number(Boolean(options.clearDispatchStop)),
+          options.lastCheck ? JSON.stringify(options.lastCheck) : null,
+          options.lastCheck ? this.recentProgressUpdate(workId, options.lastCheck) : null,
+          to, Number(Boolean(options.clearDispatchStop)),
           now, workId, epoch, from])
       if (!this.db.getRowsModified()) return false
       this.recordBoardStatus(workId, from, to, options.actor ?? "system",
@@ -2399,6 +2402,36 @@ export class BotStore {
         .find((value) => value.trim())
         ?.trim() ?? ""
     return [speaker ? `${speaker}：` : "", line].join("").replace(/\s+/g, " ").slice(0, 600)
+  }
+
+  // The board records every check. Keep one separate, bounded summary for the Bots
+  // list and its cursor, including after a restart or an unchanged check.
+  private recentProgressUpdate(workId: string, check: BotWorkLastCheck): string | null {
+    const row = this.rows(`SELECT recent_progress_json,last_check_json FROM bot_work_items
+      WHERE id=? AND space_id IS NULL`, [workId])[0]
+    if (!row) return null
+    const compact = (item: BotWorkLastCheck) => ({
+      checkedAt: item.checkedAt, status: item.status,
+      summary: this.activityPreview(splitBotInlineReasoning(item.summary ?? "").body),
+      waitingOn: item.waitingOn?.trim()
+    })
+    // Existing work may only have a last check. Capture it before it is overwritten.
+    const previous = row.recent_progress_json
+      ? JSON.parse(String(row.recent_progress_json)) as BotWorkLastCheck
+      : row.last_check_json ? compact(JSON.parse(String(row.last_check_json))) : undefined
+    const next = compact(check)
+    const repeated = previous?.status === next.status && previous.waitingOn === next.waitingOn &&
+      (next.status === "waiting_external" || next.summary === previous.summary)
+    if (next.status !== "unchanged" && next.summary && !repeated) return JSON.stringify(next)
+    if (!row.recent_progress_json && previous?.summary && previous.status !== "unchanged")
+      return JSON.stringify(previous)
+    return null
+  }
+
+  private addRecentProgress(work: BotWorkSummary, row: Record<string, unknown>): void {
+    if (!row.recent_progress_json || work.deletionPending || work.deletionCommitted || work.spaceId) return
+    const { checkedAt, status, summary } = JSON.parse(String(row.recent_progress_json)) as BotWorkLastCheck
+    work.recentProgress = { checkedAt, status, summary }
   }
 
   private noteWorkActivity(
@@ -2914,18 +2947,20 @@ export class BotStore {
         ) THEN 'result_ready' ELSE 'running' END END AS ready_service_state`}`
   }
   getWork(botId: string, workId: string): BotWorkItem {
-    return this.readWork(botId, workId)
+    return this.readWork(botId, workId, true)
   }
 
   private workDetailSql?: string
 
-  private readWork(botId: string, workId: string): BotBoardWorkItem {
+  private readWork(botId: string, workId: string, includeRecentProgress = false): BotBoardWorkItem {
     this.getBot(botId)
     this.workDetailSql ??= `SELECT w.*, ${this.workActivityProjection()}
       FROM bot_work_items w WHERE w.bot_id=? AND w.id=?`
     const row = this.rows(this.workDetailSql, [botId, workId])[0]
     if (!row) throw new BotError("NOT_FOUND", "工作不属于当前 Bot")
-    return this.work(row, true)
+    const work = this.work(row, true)
+    if (includeRecentProgress) this.addRecentProgress(work, row)
+    return work
   }
   workForThread(botId: string, threadId: string): BotWorkItem | null {
     const row = this.rows(
@@ -3016,12 +3051,13 @@ export class BotStore {
       ])
     })
   }
-  private workSummary(row: Record<string, unknown>): BotBoardWorkSummary {
+  private workSummary(row: Record<string, unknown>, includeRecentProgress = false): BotBoardWorkSummary {
     const summary: BotBoardWorkSummary & Partial<Pick<BotWorkItem, "goal" | "audienceKey" | "threadInitialized">> =
       this.work(row)
     delete summary.goal
     delete summary.audienceKey
     delete summary.threadInitialized
+    if (includeRecentProgress) this.addRecentProgress(summary, row)
     return summary
   }
   workSummaries(botId: string, workIds: string[], allowMissing?: true) {
@@ -3036,7 +3072,7 @@ export class BotStore {
     )
     if (!allowMissing && rows.length !== workIds.length)
       throw new BotError("NOT_FOUND", "工作摘要不属于当前 Bot")
-    return rows.map((row) => this.workSummary(row))
+    return rows.map((row) => this.workSummary(row, true))
   }
   /** The durable binding itself is the notice; replaying a link never duplicates it. */
   associatedWorks(botId: string, view: "display" | "model" = "display") {
@@ -3109,7 +3145,9 @@ export class BotStore {
     }
     const rows = this.rows(
       `SELECT w.id,w.ordinal,COALESCE(w.closed_at,
-          MAX(a.updated_at,COALESCE(json_extract(w.last_check_json,'$.checkedAt'),0))) AS activity_at
+          MAX(a.updated_at,COALESCE(json_extract(w.recent_progress_json,'$.checkedAt'),
+            CASE WHEN json_extract(w.last_check_json,'$.status') IS NOT 'unchanged'
+                 THEN json_extract(w.last_check_json,'$.checkedAt') END,0))) AS activity_at
        FROM bot_work_items w JOIN bot_activity a ON a.kind='work' AND a.id=w.id
        WHERE w.bot_id=? AND w.audience_key=? AND w.detached=0 AND w.space_id IS NULL
          AND (activity_at,w.ordinal)<(?,?)
@@ -3149,7 +3187,7 @@ export class BotStore {
     // history to enumerate command owners. Keep every active/pending receipt;
     // x.detached=0 also matches the outer filter and enables the live-thread index.
     return {
-      items: rows.slice(0, pageSize).map((row) => this.workSummary(row)),
+      items: rows.slice(0, pageSize).map((row) => this.workSummary(row, view === "display")),
       priority: this.rows(
         `SELECT w.*,${title} AS title,
         ${this.workActivityProjection(view)} FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? AND 1=1 ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.state='active'
@@ -3161,7 +3199,7 @@ export class BotStore {
           UNION SELECT json_extract(t.origin_json,'$.rootWorkId') FROM bot_commands c CROSS JOIN bot_tasks t ON t.id=c.source_task_id WHERE ${PENDING_WORK_COMMAND})
         ORDER BY CASE execution_state WHEN 'waiting_user' THEN 0 WHEN 'running' THEN 1 ELSE 2 END,w.updated_at DESC,w.ordinal DESC LIMIT 6`,
         [botId, ...(audience === undefined ? [] : [audience]), ...words]
-      ).map((row) => this.workSummary(row)),
+      ).map((row) => this.workSummary(row, view === "display")),
       lastOrdinal: rows.length > pageSize ? Number(rows[pageSize - 1].ordinal) : null
     }
   }
