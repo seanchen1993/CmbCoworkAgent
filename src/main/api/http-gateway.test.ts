@@ -5,6 +5,7 @@ const bridge = vi.hoisted(() => {
   const consumed = new Set<string>()
   return {
     consumed,
+    apiGetThreadMessages: vi.fn(),
     apiCreateThread: vi.fn(),
     apiCancelThread: vi.fn(),
     runApiAgentTurn: vi.fn<() => Promise<void>>(),
@@ -48,7 +49,7 @@ vi.mock("./agent-bridge", () => ({
   apiCreateThread: bridge.apiCreateThread,
   apiGetThread: bridge.apiGetThread,
   apiGetThreadRuntime: bridge.apiGetThreadRuntime,
-  apiGetThreadMessages: vi.fn(),
+  apiGetThreadMessages: bridge.apiGetThreadMessages,
   apiCancelThread: bridge.apiCancelThread,
   apiDecideThreadApproval: bridge.apiDecideThreadApproval,
   runApiAgentTurn: bridge.runApiAgentTurn
@@ -110,6 +111,123 @@ describe("HTTP message SSE lifecycle", () => {
       signal: client.signal
     })
   }
+
+  it("pages child history within the requested thread and validates cursors", async () => {
+    const result = { messages: [], subagents: [{ id: "task", status: "completed" }] }
+    bridge.apiGetThreadMessages.mockReturnValueOnce(result)
+    const path = origin + "/v1/threads/thread-a/messages"
+    expect(await (await fetch(path + "?subagent_id=task&subagent_before=9")).json()).toEqual(result)
+    expect(bridge.apiGetThreadMessages).toHaveBeenCalledWith("thread-a", { id: "task", before: 9 })
+    for (const suffix of [
+      "?subagent_before=9",
+      "?subagent_id=task&subagent_before=-1",
+      "?subagent_after=other&subagent_id=task"
+    ]) {
+      expect((await fetch(path + suffix)).status).toBe(400)
+    }
+    expect((await fetch(origin + "/v1/threads/missing/messages")).status).toBe(404)
+    expect(bridge.apiGetThreadMessages).toHaveBeenCalledOnce()
+  })
+
+  it("streams parallel child messages and errors separately from the main answer", async () => {
+    bridge.runApiAgentTurn.mockImplementationOnce(async () => {
+      const push = (cls: string, kwargs: object, meta = {}) =>
+        emit({ type: "stream", mode: "messages", data: [{ id: [cls], kwargs }, meta] })
+      const child = (id: string) => ({
+        cmb_subagent_owner_tool_call_id: id,
+        checkpoint_ns: "tools:n"
+      })
+      push("AIMessageChunk", { id: "m", additional_kwargs: { reasoning_content: "summary" } })
+      push("AIMessage", {
+        id: "m",
+        tool_calls: ["a", "b"].map((id) => ({ id, name: "task", args: {} }))
+      })
+      push(
+        "AIMessageChunk",
+        { id: "c", content: "child", reasoning: "updated" },
+        { ...child("a"), cmb_stream_message_reasoning_mode: "snapshot" }
+      )
+      push(
+        "AIMessageChunk",
+        { tool_call_chunks: [{ id: "same", name: "read", args: "{" }] },
+        child("b")
+      )
+      push(
+        "AIMessageChunk",
+        { tool_call_chunks: [{ id: "same", name: "read", args: "{}" }] },
+        child("a")
+      )
+      push(
+        "ToolMessage",
+        { tool_call_id: "same", content: "failed", additional_kwargs: { is_error: true } },
+        child("a")
+      )
+      push("ToolMessage", { tool_call_id: "same", content: "ok" }, child("b"))
+      push(
+        "ToolMessage",
+        { tool_call_id: "a", name: "read", content: "unowned" },
+        { checkpoint_ns: "tools:unknown" }
+      )
+      push("ToolMessage", { tool_call_id: "a", status: "rejected", content: "no" })
+      push(
+        "ToolMessage",
+        { tool_call_id: "b", name: "task", content: "yes" },
+        { checkpoint_ns: "tools:parent" }
+      )
+      push("AIMessageChunk", { content: "unowned" }, { checkpoint_ns: "tools:unknown" })
+      push("SystemMessage", { content: "hidden" })
+      push("AIMessageChunk", { content: "answer" })
+      emit({ type: "done" })
+    })
+    const body = await (await send("openai")).text()
+    expect(body).not.toMatch(/unowned|hidden|unfinished_tool_calls/)
+    const deltas = body
+      .split("\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)).choices[0].delta)
+    expect(deltas[0]).toMatchObject({
+      message_id: "m",
+      reasoning_content: "summary",
+      reasoning_mode: "delta"
+    })
+    expect(deltas[1].tool_calls[1]).toMatchObject({
+      id: "b",
+      status: "running",
+      arguments_mode: "snapshot"
+    })
+    expect(deltas[2]).toMatchObject({
+      subagent: {
+        tool_call_id: "a",
+        status: "running",
+        delta: { content: "child", reasoning_content: "updated", reasoning_mode: "snapshot" }
+      }
+    })
+    expect(deltas[2].content).toBeUndefined()
+    expect(deltas[5].subagent.delta.tool_status).toBe("failed")
+    expect(deltas[6].subagent.delta.tool_status).toBe("completed")
+    expect(deltas[7].subagent).toEqual({ tool_call_id: "a", status: "rejected" })
+    expect(deltas[8].subagent.status).toBe("completed")
+    expect(deltas[9].content).toBe("answer")
+    expect(body.trimEnd()).toMatch(/data: \[DONE\]$/)
+  })
+
+  it("marks pending calls interrupted when the turn fails", async () => {
+    bridge.runApiAgentTurn.mockImplementationOnce(async () => {
+      emit({
+        type: "stream",
+        mode: "messages",
+        data: [
+          { id: ["AIMessageChunk"], kwargs: { tool_call_chunks: [{ id: "open", name: "task" }] } }
+        ]
+      })
+      emit({ type: "error", error: "cancelled" })
+    })
+    const body = await (await send("openai")).text()
+    expect(body).toContain(
+      '"unfinished_tool_calls":[{"id":"open","name":"task","status":"interrupted"}]'
+    )
+    expect(body).toContain("[error] cancelled")
+  })
 
   it.each([
     { format: "openai" as const, lateRequestClose: false },

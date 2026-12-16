@@ -24,6 +24,8 @@ import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import { setThreadYoloOverride, setThreadSandboxDisabled } from "../agent/api-run-flags"
 import { getThread, getThreadMessageCount, getThreadMessages } from "../db"
 import type { Thread } from "../types"
+import { withExecutionStatus } from "./execution-status"
+import { readSubagentHistory, type SubagentPage } from "./subagent-history"
 import {
   buildApiThreadRuntime,
   remoteAllowedApprovalActions,
@@ -127,14 +129,18 @@ export function apiGetThread(threadId: string): Thread | null {
  * timeline. (The app itself restores from the langgraph checkpoint, so this only
  * affects the HTTP read endpoint.)
  */
-export function apiGetThreadMessages(threadId: string): unknown {
-  const messages = getThreadMessages(threadId)
-  return [...messages].sort((a, b) => {
+export async function apiGetThreadMessages(threadId: string, page: SubagentPage = {}) {
+  const { messages, tasks } = withExecutionStatus(
+    getThreadMessages(threadId),
+    getAgentThreadActivity(threadId).foreground
+  )
+  messages.sort((a, b) => {
     const ta = new Date(a.created_at).getTime()
     const tb = new Date(b.created_at).getTime()
     if (ta !== tb) return ta - tb
     return String(a.id ?? "").localeCompare(String(b.id ?? ""))
   })
+  return { messages, ...(await readSubagentHistory(threadId, tasks, page)) }
 }
 
 /** Return the live execution and approval state for a persisted thread. */

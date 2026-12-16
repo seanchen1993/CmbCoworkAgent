@@ -24,9 +24,17 @@ vi.mock("../agent/api-run-flags", () => ({
 vi.mock("../db", () => ({
   getThread: vi.fn(),
   getThreadMessageCount: vi.fn(),
-  getThreadMessages: vi.fn()
+  getThreadMessages: vi.fn(),
+  getThreadSubagentBucketIdPage: vi.fn(),
+  getThreadSubagentManifestPage: vi.fn()
 }))
-import { apiDecideThreadApproval } from "./agent-bridge"
+import { getAgentThreadActivity } from "../ipc/agent"
+import {
+  getThreadMessages,
+  getThreadSubagentBucketIdPage,
+  getThreadSubagentManifestPage
+} from "../db"
+import { apiGetThreadMessages, apiDecideThreadApproval } from "./agent-bridge"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 
 const approvalIds = ["approval-a", "approval-owned-by-b", "approval-once"]
@@ -55,6 +63,142 @@ function registerApproval(id: string, threadId: string): ReturnType<typeof vi.fn
   })
   return resolve
 }
+
+describe("HTTP message history", () => {
+  beforeEach(() => {
+    vi.mocked(getAgentThreadActivity).mockReturnValue({
+      foreground: true,
+      workflow: false,
+      coordinator: false,
+      background_shell: false,
+      active: true
+    })
+    vi.mocked(getThreadSubagentBucketIdPage).mockReturnValue({ subagentIds: [], hasMore: false })
+  })
+
+  it("resolves repeated call IDs before sorting and keeps old incomplete calls unknown", async () => {
+    const call = { id: "repeat", name: "read", args: {} }
+    const created_at = new Date(1)
+    const rows = [
+      {
+        id: "a",
+        role: "assistant" as const,
+        content: "",
+        reasoning: "visible",
+        created_at,
+        tool_calls: [call, { ...call, id: "old" }]
+      },
+      {
+        id: "b",
+        role: "tool" as const,
+        content: "error",
+        is_error: true,
+        tool_call_id: "repeat",
+        created_at
+      },
+      { id: "c", role: "user" as const, content: "next", created_at },
+      {
+        id: "d",
+        role: "assistant" as const,
+        content: "",
+        created_at,
+        tool_calls: [call, { ...call, id: "live" }]
+      },
+      {
+        id: "e",
+        role: "tool" as const,
+        content: "ok",
+        tool_call_id: "repeat",
+        created_at: new Date(0)
+      }
+    ]
+    vi.mocked(getThreadMessages).mockReturnValueOnce(rows)
+    expect((await apiGetThreadMessages("t")).messages).toMatchObject([
+      { id: "e", tool_status: "completed" },
+      {
+        id: "a",
+        reasoning_content: "visible",
+        tool_calls: [{ status: "failed" }, { status: "unknown" }]
+      },
+      { id: "b", tool_status: "failed" },
+      { id: "c" },
+      { id: "d", tool_calls: [{ status: "completed" }, { status: "running" }] }
+    ])
+    expect(call).not.toHaveProperty("status")
+  })
+
+  it("pages only this thread's stored executions without exposing prompt or storage metadata", async () => {
+    vi.mocked(getThreadMessages).mockReturnValueOnce([
+      {
+        role: "assistant",
+        id: "m",
+        content: "",
+        created_at: new Date(),
+        tool_calls: [{ name: "task", id: "call", args: {} }]
+      }
+    ])
+    vi.mocked(getThreadSubagentBucketIdPage).mockReturnValueOnce({
+      subagentIds: ["call::execution-2"],
+      hasMore: true,
+      nextAfterSubagentId: "call::execution-2"
+    })
+    vi.mocked(getThreadSubagentManifestPage).mockReturnValueOnce({
+      start: 3,
+      end: 7,
+      ordinals: [3, 4, 5, 6],
+      total: 7,
+      hasMore: true,
+      nextBefore: 3,
+      messages: [
+        { id: "secret", role: "system", content: "secret" },
+        {
+          id: "c",
+          role: "assistant",
+          content: "preview",
+          content_ref: "secret",
+          content_is_projection: true,
+          reasoning: "summary",
+          tool_calls: [{ id: "read", name: "read", args: {}, extra: "secret" }]
+        },
+        { id: "r", role: "tool", tool_call_id: "read", content: "out", status: "interrupted" },
+        {
+          id: "subagent-final-call::execution-2",
+          role: "assistant",
+          content: "failed",
+          status: "error"
+        }
+      ]
+    })
+    const page = await apiGetThreadMessages("thread", { after: "prev" })
+    expect(getThreadSubagentBucketIdPage).toHaveBeenCalledWith("thread", "prev", 16)
+    expect(getThreadSubagentManifestPage).toHaveBeenCalledWith(
+      "thread",
+      "call::execution-2",
+      undefined,
+      50
+    )
+    expect(page.next_subagent_after).toBe("call::execution-2")
+    expect(page.subagents).toMatchObject([
+      {
+        id: "call::execution-2",
+        tool_call_id: "call",
+        status: "failed",
+        next_before: 3,
+        messages: [
+          {
+            content: "preview",
+            reasoning_content: "summary",
+            truncated: true,
+            tool_calls: [{ status: "interrupted" }]
+          },
+          { tool_status: "interrupted" },
+          { content: "failed" }
+        ]
+      }
+    ])
+    expect(JSON.stringify(page)).not.toContain("secret")
+  })
+})
 
 describe("HTTP approval bridge", () => {
   beforeEach(() => {

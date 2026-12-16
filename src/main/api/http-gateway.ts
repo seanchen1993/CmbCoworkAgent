@@ -16,7 +16,7 @@ import {
  *   GET  /healthz                       -> { ok: true }                (no auth)
  *   POST /v1/threads                    -> Thread                      (body: metadata?)
  *   GET  /v1/threads/:id                -> Thread | 404
- *   GET  /v1/threads/:id/messages       -> Message[]
+ *   GET  /v1/threads/:id/messages       -> { messages, subagents }
  *   POST /v1/threads/:id/messages       -> text/event-stream           (body: { message, modelId? })
  *   POST /v1/threads/:id/cancel         -> { aborted: boolean }
  *   POST /v1/threads/:id/approvals/:approvalId/decision
@@ -410,7 +410,18 @@ async function route(
         sendJson(res, 404, { error: "thread_not_found" })
         return
       }
-      sendJson(res, 200, { messages: apiGetThreadMessages(threadId) })
+      const id = url.searchParams.get("subagent_id") ?? undefined
+      const after = url.searchParams.get("subagent_after") ?? undefined
+      const cursor = url.searchParams.get("subagent_before")
+      const before = cursor === null ? undefined : Number(cursor)
+      if (
+        (id !== undefined && (!id.trim() || after !== undefined)) ||
+        (cursor !== null && (!id || !/^\d+$/.test(cursor) || !Number.isSafeInteger(before)))
+      ) {
+        sendJson(res, 400, { error: "invalid_subagent_cursor" })
+        return
+      }
+      sendJson(res, 200, await apiGetThreadMessages(threadId, { id, after, before }))
       return
     }
 

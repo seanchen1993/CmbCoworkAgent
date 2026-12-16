@@ -306,6 +306,36 @@ Workflow 只有在审阅材料完整时才会在 `remote_allowed_actions` 中返
 | `tool_calls` | assistant | 该回合发起的工具调用:`{name, args, id, type:"tool_call"}` |
 | `tool_call_id` / `name` | tool | 工具返回对应的调用 id 与工具名 |
 | `created_at` | 全部 | 创建时间(排序依据) |
+| `tool_calls[].status` | assistant | 每次工具调用的状态，按执行顺序关联对应结果 |
+| `tool_status` | tool | 统一的结果状态，保留已有 `status` 和 `is_error` |
+| `reasoning_content` | assistant | 模型服务提供并已保存的可展示思考文本或摘要，与原字段 `reasoning` 相同 |
+
+工具和子 Agent 的状态包括 `running`、`completed`、`failed`、`rejected`、`interrupted` 和 `unknown`。当前前台回合中已发起且未收到结果的调用按 `running` 展示，可能正在等待审批。审批详情见 §5.3。历史缺少结果或无法确认状态时显示 `unknown`。
+
+**子 Agent 执行记录**
+
+响应顶层保留 `messages`，新增 `subagents` 数组。用 `tool_call_id` 关联主消息的 `task` 调用，用 `id` 区分重复执行。子消息中的工具调用和结果仅在该次执行内配对。
+
+```json
+{
+  "messages": [
+    {"id":"m1","role":"assistant","content":"","tool_calls":[{"id":"t1","name":"task","args":{},"status":"completed"}]},
+    {"id":"m2","role":"tool","tool_call_id":"t1","tool_status":"completed","content":"检查结束"}
+  ],
+  "subagents": [{
+    "id":"t1","tool_call_id":"t1","status":"completed",
+    "messages":[
+      {"id":"c1","role":"assistant","content":"检查配置文件","tool_calls":[{"id":"r1","name":"read_file","status":"completed"}]},
+      {"id":"c2","role":"tool","tool_call_id":"r1","tool_status":"completed","content":"读取完成"}
+    ]
+  }]
+}
+```
+
+- 每页最多 16 次执行。将 `next_subagent_after` 作为查询参数 `subagent_after` 获取下一页。
+- 每次执行从最近约 50 条存储记录开始读取，尽量保留完整的工具调用组。使用 `?subagent_id=<id>&subagent_before=<next_before>` 查询较早记录。游标按原样传回并进行 URL 编码，省略 `subagent_before` 可单独查看某次执行的最新记录。错误游标组合返回 400。
+- 返回已落库的助手和工具消息。长内容受读取预算限制，`truncated: true` 表示预览。单独查询一次执行的读取预算为 1 MiB，列表模式为每次执行 128 KiB。系统提示、存储路径和内部引用不随子记录返回。未保存子记录的旧会话或无界面执行可能只含主消息中的 `task` 调用及结果。
+- 两个接口均只输出模型服务明确提供的可见思考文本或摘要。未提供时省略，不推断隐藏推理。工具和子消息可能含工作区数据，对外开放前请配置 `CMB_API_TOKEN`。
 
 > **配对工具调用与返回**:用 `assistant.tool_calls[].id` ↔ `tool.tool_call_id`,靠 id 不靠顺序。
 
@@ -607,6 +637,22 @@ Content-Type: application/json
 | 工具调用 | `{"tool_calls":[{"index":0,"id":"...","type":"function","function":{"name":"write_file","arguments":"{...}"}}]}` | agent 发起工具调用(`arguments` 可能分多个 chunk 逐段拼) |
 | 工具返回 | `{"role":"tool","tool_call_id":"...","name":"write_file","content":"Successfully wrote ..."}` | 工具执行结果(服务端执行,故会回传结果) |
 | 结束 | `{}` + `"finish_reason":"stop"` | 本回合结束,随后 `data: [DONE]` |
+
+**执行进度扩展**
+
+默认 SSE 仍使用 `choices[0].delta`。以下是连续事件中的 delta 示例，省略外层字段。
+
+```jsonl
+{"role":"assistant","message_id":"m1","reasoning_content":"先核对配置","reasoning_mode":"delta"}
+{"message_id":"m1","tool_calls":[{"id":"t1","index":0,"type":"function","status":"running","function":{"name":"task","arguments":"{}"}}]}
+{"subagent":{"tool_call_id":"t1","status":"running","delta":{"message_id":"c1","content":"检查配置文件","content_mode":"delta"}}}
+{"subagent":{"tool_call_id":"t1","status":"running","delta":{"role":"tool","tool_call_id":"r1","tool_status":"completed","content":"读取完成"}}}
+{"role":"tool","tool_call_id":"t1","tool_status":"completed","content":"检查结束","subagent":{"tool_call_id":"t1","status":"completed"}}
+```
+
+- 主回复只拼接主层助手的 `content`。按 `subagent.tool_call_id` 单独处理 `subagent.delta` 内的文本、思考摘要、工具调用及结果。没有可靠归属的子消息不混入主回复。这里跟踪普通 `task` 子 Agent，不展开独立 Workflow 和协调器工作线程。
+- 用 `message_id`（上游提供时）区分消息，用 `index` 拼接同一消息中的参数片段。`content_mode`、`reasoning_mode` 和 `tool_calls[].arguments_mode` 为 `delta` 时追加，为 `snapshot` 时替换相应字段。思考与正文分开更新。
+- 收到 `tool_status` 时按 `tool_call_id` 更新调用状态。流结束前仍缺结果的调用列在 `unfinished_tool_calls`，含 `id`、可选 `name`、可选 `subagent_id` 和 `status: "interrupted"`。该标记说明流内缺少终态，重新查询历史可核实最终结果。原始流保持原有格式。
 
 **完整示例(一次含工具的回合)**
 ```
