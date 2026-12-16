@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join, relative } from "node:path"
@@ -349,6 +349,76 @@ function atomicWrite(file, content) {
     rmSync(temporary, { force: true })
   }
 }
+
+function patchWoff2Decoder() {
+  const coreRequire = createRequire(require.resolve("@open-pencil/core"))
+  const packageFile = coreRequire.resolve("woff2-encoder/package.json")
+  if (JSON.parse(readFileSync(packageFile, "utf8")).version !== "2.0.0")
+    throw new Error("Canvas WOFF2 decoder patch requires woff2-encoder 2.0.0")
+
+  const file = coreRequire.resolve("woff2-encoder/decompress")
+  const source = readFileSync(file, "utf8")
+  const fingerprint = (content) => createHash("sha256").update(content).digest("hex")
+  const upstream = "6910ba38d0a981513b297701d309fa2efc4f67a311815bcc4de5837085d2ee46"
+  const installed = "982508b7a5904a58b9905eb84dab598e49a227f89d912d8c80f054e208ef226e"
+  const hash = fingerprint(source)
+  if (hash === installed) return
+  if (hash !== upstream) throw new Error("Unexpected woff2-encoder 2.0.0 decoder source")
+
+  // This pinned build exports one embind function, with std::string input and emscripten::val output.
+  const invokerStart = source.indexOf("Ab(A,function(A,I,C,g,B,Q){")
+  const invokerEnd = source.indexOf(",I-1),[]})},b:", invokerStart)
+  const wrapperStart = source.indexOf(
+    "let C=new Promise(A=>{I({onRuntimeInitialized(){A(this)}})});",
+    invokerEnd
+  )
+  if (invokerStart < 0 || invokerEnd <= invokerStart || wrapperStart <= invokerEnd)
+    throw new Error("Could not locate the woff2-encoder bindings")
+
+  const runtime = `
+function bindWoff2Decompress(name, types, invoker, fn, throwBindingError) {
+  const [result, argument] = types;
+  if (name !== "decompress" || types.length !== 2 || result.name !== "emscripten::val" ||
+      argument.name !== "std::string" || typeof argument.destructorFunction !== "function")
+    throw new Error("Unexpected WOFF2 decoder binding");
+
+  return function decompress(input) {
+    if (arguments.length !== 1) throwBindingError("decompress expects one argument");
+    const inputPointer = argument.toWireType(null, input);
+    let resultHandle;
+    try {
+      resultHandle = invoker(fn, inputPointer);
+    } finally {
+      argument.destructorFunction(inputPointer);
+    }
+    return result.fromWireType(resultHandle);
+  };
+}
+
+let woff2Runtime;
+export default async function decompress(input) {
+  woff2Runtime ??= Promise.resolve().then(() => I()).catch((cause) => {
+    woff2Runtime = undefined;
+    throw new Error("Failed to initialize the WOFF2 decoder.", { cause });
+  });
+  const module = await woff2Runtime;
+  const output = module.decompress(input);
+  if (!output) throw new Error("Failed to decompress the font data.");
+  // Copy before yielding because the next call can reuse the WASM memory.
+  return Uint8Array.from(output);
+}
+`
+  const content =
+    "// cmb-design-woff2-decoder-v1\n" +
+    source.slice(0, invokerStart) +
+    "Ab(A,bindWoff2Decompress(A,C,B,Q,P)" +
+    source.slice(invokerEnd, wrapperStart) +
+    runtime
+  if (fingerprint(content) !== installed) throw new Error("Unexpected patched WOFF2 decoder source")
+  atomicWrite(file, content)
+}
+
+patchWoff2Decoder()
 
 const runtimes = new Map(
   [

@@ -207,6 +207,21 @@ describe("Pixso job lifecycle", () => {
   const owner = { webContents: { id: 12 } } as BrowserWindow
   const target = { mode: "insert", sessionId: "ds_target", attachmentId: "lease" } as const
 
+  async function selectJsonAndWaitForDecode() {
+    const path = join(directory, "target.json")
+    await writeFile(path, json)
+    pick.mockResolvedValue({ canceled: false, filePaths: [path] })
+    const started = Promise.withResolvers<void>()
+    decode.mockImplementationOnce(
+      (_input, signal: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+          started.resolve()
+        })
+    )
+    return started
+  }
+
   it("cancels a picker-stage job before decoding", async () => {
     const shown = Promise.withResolvers<void>()
     const picker = Promise.withResolvers<{ canceled: boolean; filePaths: string[] }>()
@@ -227,6 +242,39 @@ describe("Pixso job lifecycle", () => {
     picker.resolve({ canceled: false, filePaths: ["/ignored.json"] })
     await expect(staging).resolves.toBeNull()
     expect(decode).not.toHaveBeenCalled()
+  })
+
+  it("reports a decode timeout with its cause and releases the job for retry", async () => {
+    const started = await selectJsonAndWaitForDecode()
+    const deadline = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal)
+    try {
+      const staging = importer.stage(owner, "retry", directory, { mode: "new" }, vi.fn(), vi.fn())
+      await started.promise
+      expect(timeout).toHaveBeenCalledWith(60_000)
+      const cause = new DOMException("", "TimeoutError")
+      const rejected = expect(staging).rejects.toMatchObject({
+        message: "读取或解码 Pixso 设计文件超时",
+        cause
+      })
+      deadline.abort(cause)
+      await rejected
+    } finally {
+      timeout.mockRestore()
+    }
+
+    decode.mockResolvedValueOnce({ scene: "fixture", pages: [], diagnostics: [] })
+    await expect(
+      importer.stage(owner, "retry", directory, { mode: "new" }, vi.fn(), vi.fn())
+    ).resolves.toMatchObject({ jobId: "retry", fileName: "target.json" })
+  })
+
+  it("returns null when explicitly cancelled during decoding", async () => {
+    const started = await selectJsonAndWaitForDecode()
+    const staging = importer.stage(owner, "cancel", directory, { mode: "new" }, vi.fn(), vi.fn())
+    await started.promise
+    importer.cancel(owner.webContents.id, "cancel")
+    await expect(staging).resolves.toBeNull()
   })
 
   it("binds commit to the owner, attachment and command, and retries a revision conflict once confirmed", async () => {

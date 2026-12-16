@@ -259,6 +259,7 @@ export class CanvasPixsoImporter {
       expiry: setTimeout(() => this.cancel(ownerId, jobId), jobLifetime).unref()
     }
     this.jobs.set(jobId, job)
+    let signal: AbortSignal | undefined
     try {
       const workspacePath = await realpath(workspace)
       if (!(await stat(workspacePath)).isDirectory()) throw new Error("画布工作目录不可用")
@@ -275,7 +276,7 @@ export class CanvasPixsoImporter {
       }
       assertCurrent()
       progress("decoding")
-      const signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(PIXSO_LIMITS.timeout)])
+      signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(PIXSO_LIMITS.timeout)])
       const filePath = selection.filePaths[0]
       const input = await readPixsoBundle(filePath, signal)
       const decoded = await decodeCanvasInView(input, signal, this.options)
@@ -295,6 +296,12 @@ export class CanvasPixsoImporter {
       const cancelled = job.abort.signal.aborted
       this.cancel(job.owner, jobId)
       if (cancelled) return null
+      if (
+        signal?.aborted &&
+        signal.reason instanceof DOMException &&
+        signal.reason.name === "TimeoutError"
+      )
+        throw new Error("读取或解码 Pixso 设计文件超时", { cause: error })
       throw error
     }
   }
