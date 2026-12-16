@@ -503,10 +503,11 @@ function WorkflowAgentToolStreamPanel({
     liveRun.runId === workflowAgentFocusView?.runId && liveRun.startedAtMs !== expectedStart
   const isFocusedRunLive =
     !!liveRun && !!workflowAgentFocusView && liveRun.runId === workflowAgentFocusView.runId && !differentAttempt
-  const agentView = useMemo(() => {
+  const liveAgent = useMemo(() => {
     if (!isFocusedRunLive || !liveRun || !workflowAgentFocusView) return undefined
     return liveRun.agents.find((agent) => agent.agentIndex === workflowAgentFocusView.agentIndex)
   }, [isFocusedRunLive, liveRun, workflowAgentFocusView])
+  const agentView = liveAgent ?? (compact && !differentAttempt ? workflowAgentFocusView?.finished?.current : undefined)
   const visibleStatus = agentView?.status ?? workflowAgentFocusView?.status
   // The running UI (waiting note + rainbow-spinner) is gated on the focused run being
   // the current, still-running run — never on the frozen click-time status alone, so a

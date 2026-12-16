@@ -848,6 +848,9 @@ function MessageBubbleImpl({
   const content = previewNotice ? <>{messageContent}{previewNotice}</> : messageContent
   const shouldShowAssistantActions =
     showAssistantMeta && !isLoading && Boolean(content || hasToolCalls)
+  // Message copy needs visible body text even when the submission card has a result.
+  const hideSubmissionCopy = compact && message.tool_calls?.at(-1)?.name === "structured_output" &&
+    (compact.hideBody || !plainTextForCopy.trim())
   const canSetGoalFromMessage =
     isUser && Boolean(onSetGoalFromMessage) && !plainTextForCopy.trim().startsWith("/goal")
 
@@ -1616,19 +1619,17 @@ function MessageBubbleImpl({
             className="flex items-center gap-1 px-3 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
           >
             {replyButton}
-            <button
-              type="button"
-              onClick={handleCopyMessage}
-              className="inline-flex items-center justify-center rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background-interactive transition-colors"
-              title="复制消息"
-              aria-label="复制消息"
-            >
-              {copySuccess ? (
-                <Check className="size-3 text-status-nominal" />
-              ) : (
-                <Copy className="size-3" />
-              )}
-            </button>
+            {!hideSubmissionCopy && (
+              <button
+                type="button"
+                onClick={handleCopyMessage}
+                className="inline-flex items-center justify-center rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background-interactive transition-colors"
+                title="复制消息"
+                aria-label="复制消息"
+              >
+                {copySuccess ? <Check className="size-3 text-status-nominal" /> : <Copy className="size-3" />}
+              </button>
+            )}
             {canForkFromMessage ? (
               <button
                 type="button"

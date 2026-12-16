@@ -143,6 +143,7 @@ function AgentRow({
       agentIndex: agent.agentIndex,
       label: agent.label,
       status: agent.status,
+      resultIsString: workflowResultIsString(agent),
       durationMs: agent.durationMs,
       error: agent.error
     })

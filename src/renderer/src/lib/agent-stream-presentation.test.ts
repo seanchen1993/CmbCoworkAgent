@@ -1,9 +1,11 @@
 import { createElement } from "react"
 import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { useAgentStreamPresentation } from "../components/chat/useAgentStreamPresentation"
 import { workflowResultIsString } from "./workflow-run-view"
 import type { Message } from "../types"
+
+vi.mock("../components/chat/markdown-file-preview-components", () => ({ useMarkdownFilePreviewComponents: () => ({}) }))
 
 const messages: Message[] = [
   { id: "prompt", role: "user", content: "Run", created_at: new Date(0) },
@@ -18,6 +20,7 @@ function HistoryHeader({ index = 1, ...props }: {
   messages?: Message[]
   isTailWindow?: boolean
   isCompleted?: boolean
+  resultIsString?: boolean
   isRunning?: boolean
   nextMessageRole?: Message["role"]
   useRecordedDuration?: boolean
@@ -30,6 +33,41 @@ function HistoryHeader({ index = 1, ...props }: {
 }
 
 describe("compact agent history", () => {
+  it("only offers message copy when the progress text before a submission is visible", async ({ onTestFinished }) => {
+    const { MessageBubble } = await import("../components/chat/MessageBubble")
+    vi.stubGlobal("window", {})
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    function Submission({ compact, completed, content }: { compact: boolean; completed: boolean; content: string }) {
+      const message: Message = { ...messages[1], content,
+        tool_calls: [{ id: "cmd", name: "structured_output", args: { value: "验收通过" } }] }
+      const { compactBubbles, toolResults } = useAgentStreamPresentation({
+        compact, scope: "test", threadId: "parent", isTailWindow: true, isRunning: false,
+        isCompleted: completed, resultIsString: true, messages: [messages[0], message, messages[2]]
+      })
+      return createElement(MessageBubble, {
+        message, threadId: "parent", compact: compactBubbles?.get(1), toolResults, isLoading: false, isStreaming: false
+      })
+    }
+    const render = async (compact: boolean, completed: boolean, content = "正在核对") => {
+      const stream = await renderToReadableStream(createElement(Submission, { compact, completed, content }))
+      await stream.allReady
+      return new Response(stream).text()
+    }
+    const folded = await render(true, true)
+    expect(folded).toContain("验收通过")
+    expect(folded).not.toContain("正在核对")
+    expect(folded).not.toContain('aria-label="复制消息"')
+    expect(folded).toContain('aria-label="点赞"')
+    expect(folded).toContain('aria-label="点踩"')
+    const withoutBody = await render(true, true, "")
+    expect(withoutBody).toContain("验收通过")
+    expect(withoutBody).not.toContain('aria-label="复制消息"')
+    for (const visible of [await render(true, false), await render(false, true)]) {
+      expect(visible).toContain("正在核对")
+      expect(visible).toContain('aria-label="复制消息"')
+    }
+  }, 20_000)
+
   it("only unwraps confirmed text submissions and mounts the JSON viewer on demand", async () => {
     const { CompactWorkflowToolRow } = await import("../components/chat/CompactToolGroup")
     function Submission({ value, resultPreview, expanded = true }: { value: string; resultPreview?: string; expanded?: boolean }) {
@@ -83,6 +121,11 @@ describe("compact agent history", () => {
     const work = [...messages.slice(0, -1), submit]
     const submitted = [...work, receipt]
     expect(await renderHeader({ messages: submitted })).toContain('aria-expanded="false"')
+    for (const args of [undefined, null]) {
+      const damaged = { ...submit, tool_calls: [{ ...call, args }] } as unknown as Message
+      expect(await renderHeader({ messages: [...messages.slice(0, -1), damaged, receipt], resultIsString: true }))
+        .toContain('aria-expanded="false"')
+    }
     const read = { id: "cmd", name: "ls", args: {} }
     const batch = (tool_calls: Message["tool_calls"]) => [messages[0], { ...submit, tool_calls }, messages[2], receipt]
     expect(await renderHeader({ messages: batch([read, call]) })).toContain('aria-expanded="false"')

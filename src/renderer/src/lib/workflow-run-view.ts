@@ -3,7 +3,7 @@
  * `workflow_progress` custom stream events emitted by the main process.
  */
 
-import { WORKFLOW_CARD_LIMIT, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../../shared/workflow-card"
+import { WORKFLOW_CARD_LIMIT, workflowResultIsString, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../../shared/workflow-card"
 import { workflowDraftDiagnostic } from "./tool-call-display-state"
 
 export interface WorkflowAgentView {
@@ -22,9 +22,7 @@ export interface WorkflowAgentView {
   resultIsString?: boolean
 }
 
-export function workflowResultIsString(agent: Pick<WorkflowAgentView, "resultPreview" | "resultIsString">): boolean {
-  return agent.resultIsString ?? (typeof agent.resultPreview === "string" && agent.resultPreview.startsWith('"'))
-}
+export { workflowResultIsString }
 
 export function compactWorkflowAgentView(agent: WorkflowAgentView): WorkflowAgentView {
   const { agentIndex, label, phase, status, durationMs, outputTokens, error } = agent

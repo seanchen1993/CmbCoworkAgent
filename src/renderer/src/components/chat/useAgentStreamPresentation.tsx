@@ -90,7 +90,7 @@ export function useAgentStreamPresentation({
         finalSubmissionKey = key
         // Only a JSON-encoded string result confirms a scalar wrapper. {value: "..."} can itself be the requested object.
         if (resultIsString) {
-          const values = Object.values(call.args)
+          const values = Object.values(call.args ?? {})
           if (values.length === 1 && typeof values[0] === "string") submissionText = values[0]
         }
       }

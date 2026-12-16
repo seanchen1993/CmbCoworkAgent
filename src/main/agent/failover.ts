@@ -1,4 +1,5 @@
 import { getModelFetchError } from "../models/model-fetch-error"
+import { readLailasFailure } from "../models/lailas-error"
 import { isModelAvailable } from "../../shared/model-catalog"
 import { getModelConfigByRef, getModelConfigs, toModelRef } from "../models/registry"
 
@@ -429,6 +430,8 @@ export interface ApiErrorDetail {
   rawBody?: string
 }
 
+export type ApiErrorSummary = Pick<ApiErrorDetail, "status" | "statusLabel" | "reason">
+
 const ERROR_DETAIL_MAX_BODY = 800
 /** Body keys commonly used by gateways/relays to carry the human reason. */
 const BODY_REASON_KEYS = [
@@ -624,16 +627,24 @@ export function extractErrorDetail(
   // Prefer the fetch-layer raw body (schema-independent), then the SDK's parsed
   // body, then the provider message, then the dictionary label.
   const bodyReason = extractBodyReason(fetchDetail?.rawBody) ?? reasonFromErrorObject(error)
+  // Unwrap errorMsg before IM removes embedded JSON. Preserve the original HTTP
+  // status and hook classification, and use the rate-limit label only for this gateway code.
+  const gateway = status === 485
+    ? readLailasFailure(fetchDetail?.rawBody ?? bodyReason ?? providerMessage)
+    : undefined
+  const displayInfo = gateway?.rateLimited ? getStatusInfo(429) : info
   const reason =
+    gateway?.errorMsg ||
+    (gateway?.rateLimited && displayInfo?.label) ||
     bodyReason ||
     providerMessage ||
-    info?.label ||
+    displayInfo?.label ||
     (typeof status === "number" ? `状态码 ${status}` : "未知错误")
   return {
     code,
     status: typeof status === "number" ? status : undefined,
-    statusLabel: info?.label,
-    hint: info?.hint,
+    statusLabel: displayInfo?.label,
+    hint: displayInfo?.hint,
     requestId,
     reason,
     providerMessage,
