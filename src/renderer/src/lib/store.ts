@@ -61,6 +61,7 @@ import { DEFAULT_STARTUP_VIEW, type StartupView } from "../../../shared/startup-
 import { useChatSourceNavigation } from "./chat-source-navigation"
 import { isBtwThreadId } from "../../../shared/btw-chat"
 import type { WorkflowAgentView, WorkflowRunView } from "./workflow-run-view"
+import { workflowResultIsString } from "../../../shared/workflow-card"
 import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
 import type { OrdinaryPreviewSession } from "../components/panels/RightPanel"
 import { compactWorkspaceRequestPath } from "./resource-preview-paths"
@@ -1056,6 +1057,8 @@ export type RightModule = "work" | "preview" | "git" | "browser" | "btw"
  * threadId (the live panel's thread) + the run's agentIndex. Display-only. */
 export interface WorkflowAgentFocusView {
   resultIsString?: boolean
+  /** Read only when live progress clears. Files share their originating tab's reference. */
+  finished?: { current?: Pick<WorkflowAgentView, "status" | "durationMs" | "error" | "resultIsString"> }
   runStartedAtMs?: number
   /** An inspector tab stays on the selected attempt when switching display modes. */
   pinnedAttempt?: true
@@ -1197,6 +1200,27 @@ export function workflowInspectorTabId(focus: WorkflowInspectorFocus): string {
     return JSON.stringify([focus.runId, focus.agentIndex, focus.runStartedAtMs])
   }
   return JSON.stringify([focus.runId, focus.kind === "phase" ? null : focus.agentIndex])
+}
+
+// A follow-up clears the live run. Keep the final display fields on tabs opened while it ran.
+export function rememberFinishedWorkflowAgents(
+  threadId: string, run: Pick<WorkflowRunView, "runId" | "startedAtMs" | "agents">
+): void {
+  const { workflowInspectorTabs: tabs, workflowAgentFocusView: active } = useAppStore.getState()
+  // Replacing a focus object navigates away from an auxiliary conversation.
+  const finish = (view: WorkflowInspectorFocus): void => {
+    const focus = view.kind === "file" ? view.agent : view
+    if (focus.kind !== undefined || !focus.finished || focus.finished.current ||
+        focus.runId !== run.runId || focus.runStartedAtMs !== run.startedAtMs) return
+    const agent = run.agents.find(item => item.agentIndex === focus.agentIndex)
+    if (!agent || agent.status === "running") return
+    focus.finished.current = { status: agent.status, durationMs: agent.durationMs,
+      error: agent.error, resultIsString: workflowResultIsString(agent) }
+  }
+  if (active?.threadId === threadId) finish(active)
+  if (tabs?.threadId !== threadId) return
+  for (const tab of tabs.open) finish(tab.focus)
+  for (const tab of tabs.closed) finish(tab.focus)
 }
 
 function addWorkflowInspectorTab(
@@ -2119,6 +2143,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const remembered = compact && tabs?.threadId === view.threadId && tabs.collapsedWorkspacePath !== undefined ? tabs : null
       const savedAgent = remembered?.open.find((tab) => tab.id === workflowInspectorTabId(view))?.focus
       const origin = source ?? (savedAgent && savedAgent.kind === undefined ? savedAgent.returnTo : undefined)
+      if (view.status === "running" && view.runStartedAtMs !== undefined && !view.finished) {
+        view = { ...view, finished: {} }
+      }
       const focus = compact && view.runStartedAtMs !== undefined
         ? { ...view, pinnedAttempt: true as const, returnTo: origin ?? view.returnTo }
         : origin ? { ...view, returnTo: origin } : view

@@ -12,6 +12,11 @@ import {
 import { attachmentRequestImageMode } from "./chat-image-plan"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import {
+  LAILAS_INPUT_ERROR_RETURN_CODE,
+  parseLailasErrorDetail,
+  readLailasFailure
+} from "../models/lailas-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
@@ -4444,37 +4449,6 @@ function publishModelRetry(hooks: ModelRetryHooks, info: ModelRetryInfo): void {
   else hooks.onRetry?.(info)
 }
 
-const LAILAS_INPUT_ERROR_RETURN_CODE = "LAILAS1485"
-const LAILGW_RATE_LIMIT_RETURN_CODE = "LAILGW0429"
-
-/** LAILAS embeds the provider error as JSON text after a human-readable prefix. */
-function parseLailasErrorDetail(message: string): {
-  returnCode?: unknown
-  error?: { code?: unknown; param?: unknown; message?: unknown }
-} | undefined {
-  const start = message.indexOf("{")
-  return start >= 0 ? JSON.parse(message.slice(start)) : undefined
-}
-
-function isLailasRateLimitError(rawBody: string | undefined): boolean {
-  if (!rawBody) return false
-  try {
-    const body = rawBody.trimStart()
-    if (body.startsWith("输入参数异常.")) {
-      return parseLailasErrorDetail(body)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
-    }
-    const envelope = JSON.parse(body)
-    if (envelope?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE) return true
-    return (
-      envelope?.returnCode === LAILAS_INPUT_ERROR_RETURN_CODE &&
-      typeof envelope.errorMsg === "string" &&
-      parseLailasErrorDetail(envelope.errorMsg)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
-    )
-  } catch {
-    return false
-  }
-}
-
 function normalizeLailasInputOverflow(response: Response, rawBody: string): Response {
   try {
     const envelope = JSON.parse(rawBody)
@@ -4858,7 +4832,7 @@ export function createRetryingFetch(
           capturedBody = readModelErrorBody(res)
           const rawBody = await capturedBody
           const failure = { status: res.status, responseBody: rawBody }
-          retryable = (res.status !== 485 || isLailasRateLimitError(rawBody)) &&
+          retryable = (res.status !== 485 || readLailasFailure(rawBody)?.rateLimited === true) &&
             !isCmbContextOverflow(failure) &&
             !getMaodouQuotaStatus(failure, { status: res.status, rawBody })
         }

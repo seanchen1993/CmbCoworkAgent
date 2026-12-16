@@ -112,7 +112,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
-import { isThreadDeletionPending, isThreadRetired, selectThreadSummary, useAppStore } from "@/lib/store"
+import { isThreadDeletionPending, isThreadRetired, rememberFinishedWorkflowAgents, selectThreadSummary, useAppStore } from "@/lib/store"
 import { GitChangeNotice } from "@/components/git/GitChangeNotice"
 import {
   consumePendingHarnessNextAction,
@@ -5097,6 +5097,7 @@ export function ChatContainer({
   const terminalWorkflowRun = workflowRun?.status === "running" ? undefined : workflowRun
   useLayoutEffect(() => {
     if (!workflowCardCache) return
+    if (terminalWorkflowRun) rememberFinishedWorkflowAgents(threadId, terminalWorkflowRun)
     if (canResolveWorkflowReceipt) {
       workflowCardCache.receipt = workflowCallKey && workflowRunId && workflowStartedAt !== undefined
         ? { runId: workflowRunId, startedAtMs: workflowStartedAt, callKey: workflowCallKey } : undefined
@@ -5107,7 +5108,7 @@ export function ChatContainer({
     } else if (resumedStart !== undefined && workflowRunId && workflowCardCache.cards.get(workflowRunId)?.startedAtMs !== resumedStart) {
       workflowCardCache.cards.delete(workflowRunId)
     }
-  }, [workflowCardCache, canResolveWorkflowReceipt, workflowCallKey, workflowRunId, workflowStartedAt, terminalWorkflowRun, resumedStart])
+  }, [workflowCardCache, canResolveWorkflowReceipt, workflowCallKey, workflowRunId, workflowStartedAt, terminalWorkflowRun, resumedStart, threadId])
   const completeHistoryStart = historyWindowGap ? historyGapMessageIndex ?? Infinity : 0
   const requestedCards = useMemo(() => archivedWorkflowCardRequests(workflowCards?.cards, workflowSites,
     completeHistoryStart, workflowRunId, workflowCardCache?.cards),

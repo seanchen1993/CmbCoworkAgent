@@ -352,13 +352,15 @@ import {
   type CoordinatorWorkerSnapshot
 } from "../agent/coordinator-worker-manager"
 import {
+  isRetryableApiError,
   isRetryableManagedProviderError,
   isEmptyModelResponseError,
   isResumableStreamFailure,
   extractErrorDetail,
   getStatusInfo,
   type FailoverAttempt,
-  type ApiErrorDetail
+  type ApiErrorDetail,
+  type ApiErrorSummary
 } from "../agent/failover"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
 import type { ModelRetryInfo } from "../../shared/model-retry-settings"
@@ -4289,6 +4291,25 @@ function scheduleDesktopTurnCompletion(threadId: string, runToken: string, curso
   })()
 }
 
+function toApiErrorSummary({ status, statusLabel, reason }: ApiErrorSummary): ApiErrorSummary {
+  return { status, statusLabel, reason }
+}
+
+function scheduleDesktopTurnFailure(
+  threadId: string,
+  runToken: string,
+  error: unknown,
+  detail: ApiErrorSummary = extractErrorDetail(error)
+): void {
+  void imDesktopCompletionObserver.observe({
+    source: "desktop",
+    threadId,
+    failedRunId: runToken,
+    retryable: isRetryableApiError(error),
+    detail: toApiErrorSummary(detail)
+  })
+}
+
 async function deliverManagedAgentRunCompletion(
   context: AgentRunExecutionContext,
   threadId: string,
@@ -6890,6 +6911,12 @@ export function registerAgentHandlers(
           (runExecutionContext.source === "bot" &&
             runExecutionContext.workflowInternalNotification === true &&
             hasBotWorkflowCapability(initialInvokeMetadata)))
+      const shouldReportDesktopFailure =
+        runExecutionContext.source === "desktop" &&
+        !runExecutionContext.onFinalAssistant &&
+        !runExecutionContext.localRunLease?.managedExternally &&
+        !isTrustedCoordinatorNotificationInvoke &&
+        !isWorkflowNotificationInvoke
       const ambientChannel = isTrustedCoordinatorNotificationInvoke
         ? `${baseChannel}:coordinator-internal`
         : baseChannel
@@ -7488,6 +7515,7 @@ export function registerAgentHandlers(
             const errorMessage = error instanceof Error ? error.message : String(error)
             safeSendToWindow(window, channel, { type: "error", error: errorMessage })
             safeSendToWindow(window, channel, { type: "done" })
+            if (shouldReportDesktopFailure) scheduleDesktopTurnFailure(threadId, runToken, error)
           }
         })
         pendingPhysicalStreamRunSetupGuard = physicalStreamRunSetupGuard
@@ -8120,7 +8148,8 @@ export function registerAgentHandlers(
           outcome: AgentTurnEndEvent["outcome"],
           code: AutoModeTerminalCode,
           terminalMessage?: string,
-          terminalError?: unknown
+          terminalError?: unknown,
+          errorDetail?: ApiErrorSummary
         ): void => {
           autoModeTerminal = createAutoModeTerminal(outcome, code, terminalMessage, terminalError)
           // Failures are reported to the renderer and then swallowed, so this
@@ -8134,7 +8163,8 @@ export function registerAgentHandlers(
             code,
             ...(coordinatorNotificationsEnteredContext ? { coordinatorNotificationDelivered: true } : {}),
             ...(terminalMessage ? { message: terminalMessage } : {}),
-            ...(terminalError !== undefined ? { error: terminalError } : {})
+            ...(terminalError !== undefined ? { error: terminalError } : {}),
+            ...(errorDetail ? { errorDetail: toApiErrorSummary(errorDetail) } : {})
           })
         }
         // Actual model used after failover — hoisted for catch/finally routing feedback
@@ -11391,7 +11421,7 @@ export function registerAgentHandlers(
             // Sent BEFORE the error event: the error event terminates the stream
             // in the renderer (useStream), so any custom event sent after it is
             // dropped. error_detail must go first to populate the detail card.
-            emitErrorDetail(window, channel, error, {
+            const errorDetail = emitErrorDetail(window, channel, error, {
               modelId: usedModelId,
               ...(isCoordinatorNotificationTurn ? { coordinatorNotificationRunId: runToken } : {})
             })
@@ -11399,6 +11429,9 @@ export function registerAgentHandlers(
               type: "error",
               error: errMsg
             })
+            if (shouldReportDesktopFailure && !isInternalNotificationTurn && !autoModeTerminal) {
+              scheduleDesktopTurnFailure(threadId, runToken, error, errorDetail)
+            }
             if (runExecutionContext.source !== "bot") {
               notifyIfBackground("❌ 任务失败", errMsg)
             }
@@ -11419,7 +11452,7 @@ export function registerAgentHandlers(
                 lastInputTokens: highWaterInputTokens > 0 ? highWaterInputTokens : undefined
               })
             }
-            markAutoModeTerminal("error", "provider_error", errMsg, error)
+            markAutoModeTerminal("error", "provider_error", errMsg, error, errorDetail)
             turnStateShouldDispose = true
           } else {
             notifyManagedAgentRunCancelled(runExecutionContext)
@@ -12005,6 +12038,7 @@ export function registerAgentHandlers(
             const errorMessage = error instanceof Error ? error.message : String(error)
             safeSendToWindow(window, channel, { type: "error", error: errorMessage })
             safeSendToWindow(window, channel, { type: "done" })
+            scheduleDesktopTurnFailure(threadId, runToken, error)
           }
         })
         pendingPhysicalStreamRunSetupGuard = physicalStreamRunSetupGuard
@@ -12940,11 +12974,12 @@ export function registerAgentHandlers(
               boundaryGoalActiveWindowId
             )
             // Before the error event — see note in agent:invoke handler.
-            emitErrorDetail(window, channel, error, { modelId: resumeErrorModelId })
+            const errorDetail = emitErrorDetail(window, channel, error, { modelId: resumeErrorModelId })
             safeSendToWindow(window, channel, {
               type: "error",
               error: error instanceof Error ? error.message : "Unknown error"
             })
+            scheduleDesktopTurnFailure(threadId, runToken, error, errorDetail)
           } else {
             interruptedForkBoundary = {
               turnId: turnState.turnId,
@@ -13200,6 +13235,7 @@ export function registerAgentHandlers(
           const errorMessage = error instanceof Error ? error.message : String(error)
           safeSendToWindow(window, channel, { type: "error", error: errorMessage })
           safeSendToWindow(window, channel, { type: "done" })
+          scheduleDesktopTurnFailure(threadId, runToken, error)
         }
       })
       pendingPhysicalStreamRunSetupGuard = physicalStreamRunSetupGuard
@@ -14120,11 +14156,12 @@ export function registerAgentHandlers(
             boundaryGoalActiveWindowId
           )
           // Before the error event — see note in agent:invoke handler.
-          emitErrorDetail(window, channel, error, { modelId: interruptErrorModelId })
+          const errorDetail = emitErrorDetail(window, channel, error, { modelId: interruptErrorModelId })
           safeSendToWindow(window, channel, {
             type: "error",
             error: error instanceof Error ? error.message : "Unknown error"
           })
+          scheduleDesktopTurnFailure(threadId, runToken, error, errorDetail)
         } else {
           interruptedForkBoundary = {
             turnId: turnState.turnId,
