@@ -172,7 +172,8 @@ import { BackgroundTaskStatus } from "./BackgroundTaskStatus"
 import { getCreatedTime } from "@/lib/message-bubble-timing"
 import { SandboxModeSwitcher } from "./SandboxModeSwitcher"
 import { MemorySessionSwitcher } from "./MemorySessionSwitcher"
-import { ThreadRemoteAccessSwitcher } from "./ThreadRemoteAccessSwitcher"
+import { ThreadRemoteAccessBadge, ThreadRemoteAccessSwitcher } from "./ThreadRemoteAccessSwitcher"
+import { useThreadRemoteAccess } from "@/lib/builtin-robot-remote-access"
 import { OutputStyleSwitcher } from "./OutputStyleSwitcher"
 import { WorkspacePicker } from "./WorkspacePicker"
 import { TaskCommitBindingControl } from "../git/TaskCommitBindingControl"
@@ -2126,10 +2127,16 @@ export function ChatContainer({
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const yoloModeLoaded = yoloModeLoadState === "loaded"
   const yoloModeLoadFailed = yoloModeLoadState === "failed"
+  const remoteAccess = useThreadRemoteAccess(
+    visible && !composerReadOnly && surface !== "btw" ? currentThread : null
+  )
+  const showYoloBadge = yoloMode || yoloModeLoadFailed
   const composerRightClearanceClass = composerEnvironmentRailCollapsed
-    ? yoloMode || yoloModeLoadFailed
-      ? "pr-20"
-      : "pr-12"
+    ? showYoloBadge && remoteAccess?.enabled
+      ? "pr-32"
+      : showYoloBadge || remoteAccess?.enabled
+        ? "pr-20"
+        : "pr-12"
     : null
   const [systemPromptPreviewAllowed, setSystemPromptPreviewAllowed] = useState(false)
   const [glowVisible, setGlowVisible] = useState(false)
@@ -12142,6 +12149,9 @@ export function ChatContainer({
                           </Tooltip>
                         </TooltipProvider>
                       ) : null}
+                      {remoteAccess?.enabled && !composerEnvironmentRailCollapsed && (
+                        <ThreadRemoteAccessBadge />
+                      )}
                       <Popover open={composerSettingsOpen} onOpenChange={setComposerSettingsOpen}>
                         <TooltipProvider delayDuration={180}>
                           <Tooltip>
@@ -12269,10 +12279,13 @@ export function ChatContainer({
                                 {(agentMode === "normal" || agentMode === "multi") && (
                                   <OutputStyleSwitcher threadId={threadId} disabled={isLoading} />
                                 )}
-                                <ThreadRemoteAccessSwitcher
-                                  threadId={threadId}
-                                  onOpenSettings={handleOpenRobotSettings}
-                                />
+                                {remoteAccess && (
+                                  <ThreadRemoteAccessSwitcher
+                                    key={threadId}
+                                    access={remoteAccess}
+                                    onOpenSettings={handleOpenRobotSettings}
+                                  />
+                                )}
                                 {surface === "default" && (
                                   <div className="contents" ref={setCommitSettingsContainer} />
                                 )}
@@ -12371,32 +12384,24 @@ export function ChatContainer({
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
-                                aria-label={
-                                  yoloModeLoadFailed
-                                    ? "YOLO 状态读取失败，显示环境栏"
-                                    : yoloMode
-                                      ? "YOLO 模式已开启，显示环境栏"
-                                      : "显示环境栏"
-                                }
+                                aria-label={[
+                                  yoloModeLoadFailed ? "YOLO 状态读取失败" : yoloMode && "YOLO 模式已开启",
+                                  remoteAccess?.enabled && "当前会话已接入招乎",
+                                  "显示环境栏"
+                                ].filter(Boolean).join("，")}
                                 aria-expanded={false}
                                 onClick={() => handleComposerEnvironmentRailCollapsedChange(false)}
-                                className="absolute right-3 top-2.5 z-20 inline-flex h-7 min-w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                className="absolute right-3 top-2.5 z-20 inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                               >
-                                {yoloModeLoadFailed ? (
+                                {showYoloBadge && (
                                   <span className="inline-flex h-[18px] items-center gap-0.5 rounded-full bg-status-warning/15 px-1 text-[10px] font-normal leading-none text-status-warning hover:bg-status-warning/20">
-                                    <CircleAlert className="size-2.5" />
-                                    YOLO?
-                                    <ChevronUp className="size-2.5" />
+                                    {yoloModeLoadFailed ? <CircleAlert className="size-2.5" /> : <Zap className="size-2.5" />}
+                                    {yoloModeLoadFailed ? "YOLO?" : "YOLO"}
+                                    {!remoteAccess?.enabled && <ChevronUp className="size-2.5" />}
                                   </span>
-                                ) : yoloMode ? (
-                                  <span className="inline-flex h-[18px] items-center gap-0.5 rounded-full bg-status-warning/15 px-1 text-[10px] font-normal leading-none text-status-warning hover:bg-status-warning/20">
-                                    <Zap className="size-2.5" />
-                                    YOLO
-                                    <ChevronUp className="size-2.5" />
-                                  </span>
-                                ) : (
-                                  <ChevronUp className="size-3.5" />
                                 )}
+                                {remoteAccess?.enabled && <ThreadRemoteAccessBadge collapsed />}
+                                {!showYoloBadge && !remoteAccess?.enabled && <ChevronUp className="size-3.5" />}
                               </button>
                             </TooltipTrigger>
                             <TooltipContent side="top" sideOffset={6}>

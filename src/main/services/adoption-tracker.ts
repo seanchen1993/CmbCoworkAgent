@@ -30,8 +30,8 @@
  */
 
 import { ADOPTION_GIT_TIMEOUT_MS, backgroundGitExecutable } from "./background-git"
-import { appendFile, readdir, readFile, stat, unlink, rename } from "fs/promises"
-import { existsSync, mkdirSync, statSync } from "fs"
+import { appendFile, lstat, readdir, readFile, stat, unlink, rename } from "fs/promises"
+import { existsSync, mkdirSync } from "fs"
 import {
   basename,
   dirname,
@@ -64,7 +64,7 @@ import {
 } from "../agent/trace/types"
 import { ensureVersionedSkillIdentifier } from "../utils/skill-identifiers"
 import { normalizeSkillSourceRefs } from "../utils/skill-source"
-import { extractShellFileOps } from "../agent/exec-policy"
+import { extractShellFileOps, type CommandShellSyntax, type ShellFileOp } from "../agent/exec-policy"
 import type {
   LocalAdoptionLine,
   LocalGeneratedLineDetail,
@@ -136,6 +136,7 @@ import {
   getAdoptLineDetails,
   flushAdoptionIndex,
   getCommitJob,
+  getGenerationForRemoval,
   getGenRowByEventId,
   initializeAdoptionIndex,
   insertGenEventWithOutbox,
@@ -454,6 +455,8 @@ let appendChain: Promise<unknown> = Promise.resolve()
 
 /** Accepted recordGen calls that have not finished their asynchronous git/JSONL/index work. */
 const inFlightRecordGenTasks = new Set<Promise<void>>()
+let shellFileOpTail: Promise<void> | undefined
+const pendingShellMoves = new Map<Promise<void>, () => ShellFileOp[]>()
 const pendingGenerationPaths = new Map<Promise<void>, { absPath: string; createdAt: number }>()
 const generationTailByPath = new Map<string, Promise<void>>()
 let pendingShellBytes = 0
@@ -1321,8 +1324,8 @@ export function recordShellEdit(input: RecordShellEditInput): Promise<void> {
 }
 
 async function waitForPendingGenerationWrites(): Promise<void> {
-  while (inFlightRecordGenTasks.size > 0) {
-    await Promise.all([...inFlightRecordGenTasks])
+  while (inFlightRecordGenTasks.size > 0 || shellFileOpTail) {
+    await Promise.all([...inFlightRecordGenTasks, shellFileOpTail])
   }
 }
 
@@ -1966,16 +1969,19 @@ async function buildSupersededAdoptionWrite(
   console.log(
     `[AdoptionTracker] measure verdict=superseded reason=${reason} genEventId=${pending.event_id} generatedLines=${generatedLineCount} commitSha=${commitSha ?? "none"}`
   )
-  const details = buildLocalAdoptLineDetailsRow({
-    commitSha,
-    pending,
-    details: buildLocalGeneratedLineDetails(
-      getStoredGeneratedLineTexts(pending, generatedLineCount),
-      Array<LocalGeneratedLineStatus>(generatedLineCount).fill("superseded_by_agent")
-    ),
-    measuredAt,
-    relPath: localTraceRelPath
-  })
+  // Agent cleanup has no commit to attach line details to.
+  const details = commitSha
+    ? buildLocalAdoptLineDetailsRow({
+        commitSha,
+        pending,
+        details: buildLocalGeneratedLineDetails(
+          getStoredGeneratedLineTexts(pending, generatedLineCount),
+          Array<LocalGeneratedLineStatus>(generatedLineCount).fill("superseded_by_agent")
+        ),
+        measuredAt,
+        relPath: localTraceRelPath
+      })
+    : null
   return {
     genEventId: pending.event_id,
     outboxEvent: toOutboxEvent(event, measuredAt),
@@ -3199,6 +3205,17 @@ async function runCommitJob(
           paths.has(info.absPath) && (maxCreated === undefined || info.createdAt <= maxCreated)
       )
       .map(([task]) => task)
+    // A hook can arrive after mv exits but before the original write is indexed.
+    // Share the existing 250 ms budget and retry path only for relevant moves.
+    for (const [task, operations] of pendingShellMoves) {
+      if (
+        operations().some(
+          ({ dest }) => dest && measurable.some((file) => isPathAtOrUnder(file.absPath, dest))
+        )
+      ) {
+        pending.push(task)
+      }
+    }
     if (pending.length) {
       let timer: NodeJS.Timeout | undefined
       try {
@@ -3457,19 +3474,34 @@ export function hasPendingGenerationsForCommit(
   // would re-process (and re-emit git.commit.created for) commits whose only
   // pending gens are newer than the commit and would be skipped anyway.
   const maxCreated = resolveMaxGenCreatedAt(commitTimeMs)
+  const hasGeneration = (absPath: string): boolean => {
+    for (const info of pendingGenerationPaths.values()) {
+      if (
+        info.absPath === absPath &&
+        info.createdAt >= minCreated &&
+        (maxCreated === undefined || info.createdAt <= maxCreated)
+      )
+        return true
+    }
+    return hasPendingGenForFile(absPath, minCreated, maxCreated)
+  }
   for (const snap of snapshots) {
     if (!isCodeFile(snap.absPath)) continue
     const absPath = resolvePath(snap.absPath)
-    if (
-      [...pendingGenerationPaths.values()].some(
-        (info) =>
-          info.absPath === absPath &&
-          info.createdAt >= minCreated &&
-          (maxCreated === undefined || info.createdAt <= maxCreated)
-      )
-    )
-      return true
-    if (hasPendingGenForFile(snap.absPath, minCreated, maxCreated)) return true
+    if (hasGeneration(absPath)) return true
+    // Do not retire a snapshot during a move. Probe only the corresponding
+    // original file, never treat all files under a destination as generated.
+    for (const operations of pendingShellMoves.values()) {
+      for (const { paths, dest } of operations()) {
+        if (!dest || !isPathAtOrUnder(absPath, dest)) continue
+        for (const source of paths) {
+          const inside = join(dest, basename(source))
+          const base = isPathAtOrUnder(absPath, inside) ? inside : dest
+          if (paths.length > 1 && base === dest) continue
+          if (hasGeneration(join(source, relative(base, absPath)))) return true
+        }
+      }
+    }
   }
   if (repoPath && getWorktreeTransferPathsForCommit(snapshots, repoPath, commitTimeMs).size)
     return true
@@ -3499,15 +3531,11 @@ export function hasPendingGenerationsForCommit(
 //   • mv / git mv  → the generated code moved. Transfer the pending gen's
 //     file_path so commit-time attribution finds it at its new home.
 //
-// Only AGENT commands flow through LocalSandbox.execute → here; a human deleting
+// Only completed foreground/background agent commands arrive here. A human deleting
 // or moving a file in their own editor is intentionally NOT intercepted (that is
 // a genuine rejection/relocation and must keep its real outcome). Side-effect
 // only; never throws; acts only on exit code 0.
 // ─────────────────────────────────────────────────────────
-
-function pathHasGlobMeta(p: string): boolean {
-  return /[*?[\]{}]/.test(p)
-}
 
 /** True when `candidate` equals `base` or is nested under it. Both absolute,
  *  both produced by `resolvePath` so separators already agree per-platform.
@@ -3522,53 +3550,114 @@ export function isPathAtOrUnder(candidate: string, base: string): boolean {
  * so generations relocated/deleted before commit are not orphaned. Returns
  * immediately; work happens in a background microtask. Never throws.
  */
-export function recordShellFileOps(command: string, cwd: string, exitCode: number | null): void {
-  if (!initialized) return
-  if (exitCode !== 0 || !command) return
-  queueMicrotask(() => {
-    // A preceding Shell generation can still be diffing when rm/mv finishes.
-    // Resolve accepted generations first so the path operation can find them.
-    Promise.all([...inFlightRecordGenTasks])
-      .then(() => doRecordShellFileOps(command, cwd))
-      .catch((e) => {
-        console.warn("[AdoptionTracker] recordShellFileOps unexpected error:", e)
-      })
+export function recordShellFileOps(
+  command: string,
+  cwd: string,
+  exitCode: number | null,
+  syntax: CommandShellSyntax = "posix"
+): void {
+  if (!initialized || exitCode !== 0 || !command || !/\b(?:rm|mv)\b/i.test(command)) return
+  const through = Date.now()
+  const lifecycle = outboxLifecycleGeneration
+  // A generation or a prior mv can still be pending. Order only the bookkeeping,
+  // never the shell commands themselves, and do not consume later generations.
+  const previous = shellFileOpTail
+  let parsed: ShellFileOp[] | undefined
+  const operations = () => (parsed ??= extractShellFileOps(command, cwd || process.cwd(), syntax))
+  const task = Promise.resolve()
+    .then(async () => {
+      if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+      const ops = operations()
+      if (previous) await previous
+      if (!ops.length || lifecycle !== outboxLifecycleGeneration) return
+      // Do not wait for slow diffs or Git checks in unrelated workspaces.
+      if (pendingGenerationPaths.size) {
+        const sources = new Set(ops.flatMap((op) => op.paths))
+        const writes: Promise<void>[] = []
+        for (const [write, { absPath, createdAt }] of pendingGenerationPaths) {
+          if (createdAt > through) continue
+          let current = absPath
+          while (!sources.has(current) && current !== dirname(current)) current = dirname(current)
+          if (sources.has(current)) writes.push(write)
+        }
+        await Promise.all(writes)
+      }
+      await doRecordShellFileOps(ops, through, lifecycle)
+    })
+    .catch((e) => {
+      console.warn("[AdoptionTracker] recordShellFileOps failed:", e)
+    })
+  shellFileOpTail = task
+  if (/\bmv\b/i.test(command)) pendingShellMoves.set(task, operations)
+  void task.then(() => {
+    pendingShellMoves.delete(task)
+    if (shellFileOpTail === task) shellFileOpTail = undefined
   })
 }
 
-async function doRecordShellFileOps(command: string, cwd: string): Promise<void> {
+// Permission errors and inaccessible volumes are not evidence of deletion.
+// lstat also protects a symlink that still exists but whose target disappeared.
+async function inspectShellPath(
+  file: string
+): Promise<"missing" | "directory" | "file" | "unknown"> {
   try {
-    const ops = extractShellFileOps(command)
-    if (ops.length === 0) return
-    const baseDir = cwd ? resolvePath(cwd) : process.cwd()
-    for (const op of ops) {
+    const info = await lstat(file)
+    return info.isDirectory() ? "directory" : "file"
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown"
+  }
+}
+
+async function doRecordShellFileOps(
+  ops: ShellFileOp[],
+  through: number,
+  lifecycle: number
+): Promise<void> {
+  const minCreated = through - GEN_ATTRIBUTION_WINDOW_MS
+  const removed = new Map<string, string>()
+  let inspected = 0
+  for (const op of ops) {
+    let destination: Awaited<ReturnType<typeof inspectShellPath>> | undefined
+    for (const source of new Set(op.paths)) {
+      // Keep large cleanup commands from monopolising the main process.
+      if (++inspected % 64 === 0) await new Promise<void>((resume) => setImmediate(resume))
+      if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+      const pending = listPendingGenPaths(minCreated, { path: source, through })
+      if (!pending.length || (await inspectShellPath(source)) !== "missing") continue
       if (op.op === "rm") {
-        for (const raw of op.paths) {
-          if (!raw || pathHasGlobMeta(raw)) continue
-          const target = resolvePath(baseDir, raw)
-          // Only void when the path is actually gone. Guards `git rm --cached`
-          // (un-tracks but keeps the file), `rm`/`git rm`/`git mv` dry-runs
-          // (`-n`), and any flag we don't model — if it still exists it was not
-          // deleted, so the generation must not be voided.
-          if (existsSync(target)) continue
-          await voidPendingGensUnderPath(target)
-        }
-      } else if (op.op === "mv" && op.dest && !pathHasGlobMeta(op.dest)) {
-        const destAbs = resolvePath(baseDir, op.dest)
-        for (const raw of op.paths) {
-          if (!raw || pathHasGlobMeta(raw)) continue
-          const srcAbs = resolvePath(baseDir, raw)
-          // Only transfer when the move actually happened: source gone AND
-          // destination present. Guards `mv -n` no-clobber skips and `git mv -n`
-          // dry-runs (source untouched), and mangled/unresolved paths.
-          if (existsSync(srcAbs) || !existsSync(destAbs)) continue
-          transferPendingGensUnderPath(srcAbs, resolveMvFinalBase(srcAbs, destAbs))
+        for (const row of pending) removed.set(row.event_id, row.file_path)
+      } else if (op.dest) {
+        destination ??= await inspectShellPath(op.dest)
+        if (destination === "unknown" || destination === "missing") break
+        const child =
+          destination === "directory"
+            ? await inspectShellPath(join(op.dest, basename(source)))
+            : "missing"
+        if (child === "unknown") continue
+        // A file or a multi-source move into a directory must have left a child.
+        if (
+          destination === "directory" &&
+          child === "missing" &&
+          (op.paths.length > 1 || pending.some((row) => row.file_path === source))
+        )
+          continue
+        const finalBase = resolveMvFinalBase(source, op.dest, child !== "missing")
+        for (const { event_id, file_path } of pending) {
+          if (removed.has(event_id)) continue
+          if (++inspected % 64 === 0) await new Promise<void>((resume) => setImmediate(resume))
+          if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+          const newPath = finalBase + file_path.slice(source.length)
+          updateGenFilePath(event_id, newPath)
+          console.log(
+            `[AdoptionTracker] agent mv transferred pending gen: eventId=${event_id} ${file_path} -> ${newPath}`
+          )
         }
       }
     }
-  } catch (e) {
-    console.warn("[AdoptionTracker] doRecordShellFileOps failed:", e)
   }
+  // One transaction and one durable index flush, even for a multi-file rm.
+  if (removed.size) await voidRemovedGenerations(removed, lifecycle)
 }
 
 /**
@@ -3576,80 +3665,47 @@ async function doRecordShellFileOps(command: string, cwd: string): Promise<void>
  * "rename SRC → DEST" from "move SRC into directory DEST". Runs post-`mv`, so
  * DEST exists; if DEST is a directory AND DEST/basename(SRC) now exists, SRC was
  * moved inside it; otherwise SRC was renamed to DEST. Best-effort.
- * Exported for unit testing.
+ * The tracker passes the result of its asynchronous child lookup.
  */
-export function resolveMvFinalBase(srcAbs: string, destAbs: string): string {
-  try {
-    if (existsSync(destAbs) && statSync(destAbs).isDirectory()) {
-      const inside = join(destAbs, basename(srcAbs))
-      if (existsSync(inside)) return inside
-    }
-  } catch {
-    // fall through to rename semantics
-  }
-  return destAbs
+export function resolveMvFinalBase(
+  srcAbs: string,
+  destAbs: string,
+  movedInside = existsSync(join(destAbs, basename(srcAbs)))
+): string {
+  return movedInside ? join(destAbs, basename(srcAbs)) : destAbs
 }
 
-/** Void every pending gen at or under `prefixAbs` (an agent-deleted file/dir). */
-async function voidPendingGensUnderPath(prefixAbs: string): Promise<void> {
-  const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
-  let pending: { event_id: string; file_path: string }[]
-  try {
-    pending = listPendingGenPaths(minCreated)
-  } catch {
-    return
-  }
+async function voidRemovedGenerations(
+  removed: Map<string, string>,
+  lifecycle: number
+): Promise<void> {
   const writes: AdoptionMeasurementWrite[] = []
   const measured: Array<{ eventId: string; filePath: string; generatedLineCount: number }> = []
-  for (const { event_id, file_path } of pending) {
-    if (!isPathAtOrUnder(file_path, prefixAbs)) continue
-    const row = getGenRowByEventId(event_id)
-    if (!row || row.measured) continue
-    const storedHashes = row.line_hashes ? unpackLineHashes(row.line_hashes) : null
-    const generatedLineCount = storedHashes ? storedHashes.length : 0
-    if (generatedLineCount > 0) {
-      writes.push(
-        await buildSupersededAdoptionWrite(
-          row,
-          generatedLineCount,
-          null,
-          "agent_rm",
-          "agent_file_op"
-        )
-      )
-    } else {
-      writes.push({ genEventId: event_id })
-    }
+  for (const [event_id, file_path] of removed) {
+    if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+    const row = getGenerationForRemoval(event_id, file_path)
+    if (!row) continue
+    const generatedLineCount = (row.line_hashes?.byteLength ?? 0) / Uint32Array.BYTES_PER_ELEMENT
+    const write =
+      generatedLineCount > 0
+        ? await buildSupersededAdoptionWrite(
+            row,
+            generatedLineCount,
+            null,
+            "agent_rm",
+            "agent_file_op"
+          )
+        : { genEventId: event_id }
+    writes.push({ ...write, removedFilePath: file_path })
     measured.push({ eventId: event_id, filePath: file_path, generatedLineCount })
   }
-  if (writes.length === 0) return
+  if (!writes.length || !initialized || lifecycle !== outboxLifecycleGeneration) return
   const result = commitAdoptionMeasurements(writes)
   if (!result.success) throw new Error("failed to persist agent rm adoption measurements")
   if (result.enqueuedCount > 0) scheduleOutboxDrain()
   for (const item of measured) {
     console.log(
       `[AdoptionTracker] agent rm voided pending gen: eventId=${item.eventId} file=${item.filePath} generatedLines=${item.generatedLineCount}`
-    )
-  }
-}
-
-/** Transfer pending gens at or under `srcAbs` to `finalBase` (an agent mv). */
-function transferPendingGensUnderPath(srcAbs: string, finalBase: string): void {
-  if (srcAbs === finalBase) return
-  const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
-  let pending: { event_id: string; file_path: string }[]
-  try {
-    pending = listPendingGenPaths(minCreated)
-  } catch {
-    return
-  }
-  for (const { event_id, file_path } of pending) {
-    if (!isPathAtOrUnder(file_path, srcAbs)) continue
-    // Suffix is "" for an exact-file move, "/sub/x.ts" for a dir move.
-    const newPath = finalBase + file_path.slice(srcAbs.length)
-    updateGenFilePath(event_id, newPath)
-    console.log(
-      `[AdoptionTracker] agent mv transferred pending gen: eventId=${event_id} ${file_path} -> ${newPath}`
     )
   }
 }
@@ -4232,6 +4288,8 @@ export async function initializeAdoptionTracker(): Promise<boolean> {
 
 export function shutdownAdoptionTracker(): void {
   layouts.clear()
+  pendingShellMoves.clear()
+  shellFileOpTail = undefined
   initialized = false
   outboxLifecycleGeneration += 1
   outboxLifecycleController.abort()
