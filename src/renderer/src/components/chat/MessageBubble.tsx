@@ -340,6 +340,7 @@ const CompactWorkflowToolRow = React.lazy(() =>
 
 export interface CompactBubblePresentation {
   renderWorkflowContext?: (callKey: string) => React.ReactNode
+  submissionText?: string
   finalBody?: true
   beforeContent?: React.ReactNode
   hideReasoning?: boolean
@@ -1458,6 +1459,7 @@ function MessageBubbleImpl({
                       {linkedRun ?? (
                         <React.Suspense fallback={null}>
                           <CompactWorkflowToolRow call={resolvedToolCall} result={result} status={displayStatus}
+                            submissionText={compact.submissionText}
                             draftContext={resolvedToolCall.name === "workflow" && workflowDraftDiagnostic(result?.content)
                               ? compact.renderWorkflowContext?.(toolId) : undefined}
                             expanded={isExpanded} onToggle={() => toggleToolExpansion(toolId, false)} />

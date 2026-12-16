@@ -8,6 +8,7 @@ import { restorePreviewScrollPosition, type PreviewScrollPosition } from "@/lib/
 interface CodeViewerProps {
   filePath: string
   content: string
+  hideHeader?: boolean
   showLineNumbers?: boolean
   firstLineNumber?: number
   scrollPosition?: PreviewScrollPosition
@@ -67,6 +68,7 @@ export function getCodePreviewLanguage(filePath: string): string | null {
 export function CodeViewer({
   filePath,
   content: rawContent,
+  hideHeader = false,
   showLineNumbers = false,
   firstLineNumber = 1,
   scrollPosition
@@ -137,7 +139,7 @@ export function CodeViewer({
 
   return (
     <div className="flex h-full flex-1 flex-col min-h-0 overflow-hidden">
-      {!showLineNumbers && <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-background/50 text-xs text-muted-foreground shrink-0">
+      {!showLineNumbers && !hideHeader && <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-background/50 text-xs text-muted-foreground shrink-0">
         <span className="truncate">{filePath}</span>
         <span className="text-muted-foreground/50">•</span>
         <span>{lineCount} lines</span>

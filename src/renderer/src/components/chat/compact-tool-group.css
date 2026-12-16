@@ -430,8 +430,10 @@
   flex: none;
 }
 
-/* The virtualized code viewer needs a bounded viewport. Short scripts size to
+/* The virtualized code viewer needs a bounded viewport. Short blocks size to
    the rendered lines, including wrapping when the inspector narrows. */
-.compact-workflow-script { height: 20rem; }
-.compact-workflow-script:has([data-radix-scroll-area-viewport]) { height: auto; }
-.compact-workflow-script [data-radix-scroll-area-viewport] { max-height: 20rem; }
+.compact-workflow-script { --code-height: 20rem; }
+.compact-workflow-json { --code-height: 18rem; }
+:is(.compact-workflow-script, .compact-workflow-json) { height: var(--code-height); }
+:is(.compact-workflow-script, .compact-workflow-json):has([data-radix-scroll-area-viewport]) { height: auto; }
+:is(.compact-workflow-script, .compact-workflow-json) [data-radix-scroll-area-viewport] { max-height: var(--code-height); }

@@ -117,6 +117,8 @@ export interface CompactProjectionInput {
   openHistoryKeys?: ReadonlySet<string>
   /** The last visible reply in a partial or unsuccessful agent turn may only be progress. */
   keepLastTurnOpen?: boolean
+  /** A completed agent's submitted result stays visible outside its work history. */
+  finalSubmissionKey?: string
   /** Identities for groups and history headers the reader interacted with in an earlier window. */
   reading?: CompactToolReadingStore
   revealMessageId?: string | null
@@ -527,12 +529,13 @@ function project(
     }
     while (usedHistoryKeys.has(historyKey)) historyKey += ":split"
     const tailShape = shapes.get(lastContentIndex)!
-    // The last visible work item must be text. A progress message followed by another
-    // call, including one in its own message, stays in the work history.
+    // Text preceding a tool call is progress. An accepted submission is itself the
+    // result and keeps its original slot outside the folded steps.
     const tailIsReply = tailShape.body && !tailShape.calls.some(call => !omitTodo(call))
     const finalTextIndex = !live && tailIsReply ? lastContentIndex : undefined
-    const hasPrior =
-      finalTextIndex !== undefined && (finalTextIndex !== head || shapes.get(head)!.reasoning)
+    const hasPrior = input.finalSubmissionKey && tailShape.calls.at(-1)?.key === input.finalSubmissionKey
+      ? lastContentIndex !== head || tailShape.reasoning || tailShape.body || tailShape.calls.length > 1
+      : finalTextIndex !== undefined && (finalTextIndex !== head || shapes.get(head)!.reasoning)
     const collapsible = hasWork && !live && hasPrior && !abnormal &&
       !(input.keepLastTurnOpen && head > lastUserIndex)
     const revealed =
@@ -607,7 +610,7 @@ function project(
           pendingGroup.push({ key: call.key, messageIndex: i, slot, category: call.category })
         } else {
           finishGroup(!inHistory || open, head, false)
-          if (open || !inHistory || isPinned(call)) {
+          if (open || !inHistory || isPinned(call) || call.key === input.finalSubmissionKey) {
             layout.afterBody.push({ kind: "original", slot })
           }
         }
@@ -808,6 +811,7 @@ export function createCompactToolProjector(now = () => performance.now()) {
       previous!.gapIndex !== input.gapIndex ||
       previous!.openHistoryKeys !== input.openHistoryKeys ||
       previous!.keepLastTurnOpen !== input.keepLastTurnOpen ||
+      previous!.finalSubmissionKey !== input.finalSubmissionKey ||
       previous!.reading !== input.reading ||
       previous!.revealMessageId !== input.revealMessageId ||
       previous!.fileAnchors !== input.fileAnchors ||

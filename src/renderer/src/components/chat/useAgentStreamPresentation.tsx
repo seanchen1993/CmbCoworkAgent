@@ -17,7 +17,7 @@ const CompactWorkedHeader = lazy(() =>
 )
 
 export function useAgentStreamPresentation({
-  compact, messages, scope, threadId, workspacePath, isRunning, isCompleted, isTailWindow,
+  compact, messages, scope, threadId, workspacePath, isRunning, isCompleted, isTailWindow, resultIsString,
   durationMs, useRecordedDuration, nextMessageRole, toolResultMessages, transcriptFilePreview, openAgentFile, hasExtraRow
 }: {
   compact: boolean
@@ -28,6 +28,7 @@ export function useAgentStreamPresentation({
   isRunning: boolean
   isCompleted: boolean
   isTailWindow: boolean
+  resultIsString?: boolean
   durationMs?: number
   useRecordedDuration?: boolean
   nextMessageRole?: Message["role"]
@@ -74,6 +75,27 @@ export function useAgentStreamPresentation({
   const [openHistory, setOpenHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
   const openHistoryKeys = openHistory?.scope === scope ? openHistory.keys : undefined
   const keepLastTurnOpen = isTailWindow ? !isCompleted : nextMessageRole !== "user"
+  // A schema-bound workflow agent ends on the accepted submission, without a text reply.
+  let finalSubmissionKey: string | undefined
+  let submissionText: string | undefined
+  if (compact && isCompleted && isTailWindow && !isRunning) {
+    const last = layoutMessages[visibleMessageLayout.lastVisibleMessageIndex]
+    const calls = last?.tool_calls
+    const call = calls?.at(-1)
+    // Earlier sibling tools are work. Multiple submissions in one batch are ambiguous.
+    if (call?.name === "structured_output" && calls && calls.findIndex(c => c.name === call.name) === calls.length - 1) {
+      const key = getWorkerToolUiKey(last.id, call.id, calls.length - 1)
+      const result = toolResults.get(key)
+      if (result && !getCompactToolResultStatus(call, result)) {
+        finalSubmissionKey = key
+        // Only a JSON-encoded string result confirms a scalar wrapper. {value: "..."} can itself be the requested object.
+        if (resultIsString) {
+          const values = Object.values(call.args)
+          if (values.length === 1 && typeof values[0] === "string") submissionText = values[0]
+        }
+      }
+    }
+  }
   const projectTools = useMemo(
     () => compact ? createCompactToolProjector() : undefined,
     [compact, scope]
@@ -88,8 +110,9 @@ export function useAgentStreamPresentation({
     structureVersion: 0,
     isLoading: isRunning && isTailWindow,
     openHistoryKeys,
+    finalSubmissionKey,
     keepLastTurnOpen
-  }), [openHistoryKeys, keepLastTurnOpen, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
+  }), [openHistoryKeys, finalSubmissionKey, keepLastTurnOpen, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
   const compactBubbles = useMemo(() => {
     if (!compactProjection) return undefined
     const toggleHistory = (key: string): void => {
@@ -139,6 +162,7 @@ export function useAgentStreamPresentation({
       })
       const { history } = layout
       bubbles.set(index, {
+        submissionText: index === visibleMessageLayout.lastVisibleMessageIndex ? submissionText : undefined,
         finalBody: layout.finalBody,
         hideBody: !layout.showBody,
         hideReasoning: layout.hideReasoning,
@@ -162,7 +186,7 @@ export function useAgentStreamPresentation({
       })
     }
     return bubbles
-  }, [openHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults])
+  }, [openHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults, submissionText, visibleMessageLayout.lastVisibleMessageIndex])
 
   return { compactProjection, compactBubbles, toolResults, visibleMessageLayout, visibleIndexes }
 }

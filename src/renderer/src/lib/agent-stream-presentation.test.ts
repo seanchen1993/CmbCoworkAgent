@@ -1,7 +1,8 @@
 import { createElement } from "react"
-import { renderToReadableStream } from "react-dom/server"
+import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { useAgentStreamPresentation } from "../components/chat/useAgentStreamPresentation"
+import { workflowResultIsString } from "./workflow-run-view"
 import type { Message } from "../types"
 
 const messages: Message[] = [
@@ -29,6 +30,43 @@ function HistoryHeader({ index = 1, ...props }: {
 }
 
 describe("compact agent history", () => {
+  it("only unwraps confirmed text submissions and mounts the JSON viewer on demand", async () => {
+    const { CompactWorkflowToolRow } = await import("../components/chat/CompactToolGroup")
+    function Submission({ value, resultPreview, expanded = true }: { value: string; resultPreview?: string; expanded?: boolean }) {
+      const call = { id: "cmd", name: "structured_output", args: { value } }
+      const { compactBubbles } = useAgentStreamPresentation({
+        compact: true, scope: "test", threadId: "parent", isTailWindow: true, isRunning: false, isCompleted: true,
+        messages: [messages[0], { ...messages[1], tool_calls: [call] }, messages[2]],
+        resultIsString: workflowResultIsString({ resultPreview })
+      })
+      return createElement(CompactWorkflowToolRow, {
+        call, status: "completed", expanded, onToggle: () => {}, submissionText: compactBubbles?.get(1)?.submissionText
+      })
+    }
+    const render = (value: string, resultPreview?: string, expanded = true) =>
+      renderToStaticMarkup(createElement(Submission, { value, resultPreview, expanded }))
+    for (const text of ["第一行\n第二行", "null", "[未完成]", "42"]) {
+      const body = render(text, JSON.stringify(text))
+      expect(body).toContain(`>${text}</p>`)
+      expect(body).not.toContain("shiki-wrapper")
+    }
+    expect(render("<b>标题</b>", '"<b>标题</b>"')).toContain("&lt;b&gt;标题&lt;/b&gt;")
+    const padded = " ".repeat(170) + "正文"
+    expect(render(padded, JSON.stringify(padded), false)).toContain(">正文</span>")
+    const identifier = '{"id":901122334455667788}'
+    expect(render(identifier, JSON.stringify(identifier))).toContain("901122334455667788}</pre>")
+    for (const json of ['{"ok":true}', "[1,2]"]) {
+      expect(render(json, JSON.stringify(json))).toContain("shiki-wrapper")
+    }
+    for (const preview of [undefined, '{"value":"保留"}']) {
+      const html = render("保留", preview)
+      expect(html).toContain("shiki-wrapper")
+      expect(html).toContain("&quot;value&quot;: &quot;保留&quot;")
+      expect(html).not.toContain("result.json")
+      expect(render("保留", preview, false)).not.toContain("shiki-wrapper")
+    }
+  }, 20_000)
+
   it("only folds work after a confirmed completion with a final reply", async () => {
     const renderHeader = async (props: Parameters<typeof HistoryHeader>[0]) => {
       const stream = await renderToReadableStream(createElement(HistoryHeader, props))
@@ -36,6 +74,29 @@ describe("compact agent history", () => {
       return new Response(stream).text()
     }
     expect(await renderHeader({})).toContain('aria-expanded="false"')
+    const call = { id: "submit", name: "structured_output", args: { pass: true } }
+    const submit: Message = { ...messages[3], content: "", tool_calls: [call] }
+    const receipt: Message = {
+      ...messages[2], id: "accepted", tool_call_id: call.id,
+      content: "Structured output recorded successfully. End your turn now — no further text is needed."
+    }
+    const work = [...messages.slice(0, -1), submit]
+    const submitted = [...work, receipt]
+    expect(await renderHeader({ messages: submitted })).toContain('aria-expanded="false"')
+    const read = { id: "cmd", name: "ls", args: {} }
+    const batch = (tool_calls: Message["tool_calls"]) => [messages[0], { ...submit, tool_calls }, messages[2], receipt]
+    expect(await renderHeader({ messages: batch([read, call]) })).toContain('aria-expanded="false"')
+    for (const props of [
+      { messages: batch([call, read]) },
+      { messages: batch([{ ...call, id: "cmd" }, call]) },
+      { messages: work },
+      { messages: submitted, isCompleted: false },
+      { messages: submitted, isTailWindow: false },
+      { messages: [...work, { ...receipt, is_error: true }] },
+      { messages: [...work, { ...receipt, content: "StructuredOutput schema mismatch:\ninvalid" }] }
+    ]) {
+      expect(await renderHeader(props)).not.toContain("aria-expanded")
+    }
     expect(await renderHeader({ isRunning: true, isCompleted: false })).not.toContain("已工作")
     for (const props of [{ isCompleted: false }, { messages: messages.slice(0, -1) }]) {
       const header = await renderHeader(props)

@@ -1050,6 +1050,7 @@ export type RightModule = "work" | "preview" | "git" | "browser" | "btw"
 /** Focus on one dynamic-workflow subagent's live tool stream. Keyed by the PARENT
  * threadId (the live panel's thread) + the run's agentIndex. Display-only. */
 export interface WorkflowAgentFocusView {
+  resultIsString?: boolean
   runStartedAtMs?: number
   /** An inspector tab stays on the selected attempt when switching display modes. */
   pinnedAttempt?: true
