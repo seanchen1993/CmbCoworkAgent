@@ -2,15 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ThreadSummaryPage } from "../../../main/types"
 import type { Thread } from "../types"
 import {
+  admitSidebarThread,
   adoptThreadSearchSummary,
   applyThreadProjectChange,
   initializeStartupWorkspace,
   registerSideThreadSummary,
+  rememberFinishedWorkflowAgents,
   retireRendererThread,
   useAppStore
 } from "./store"
 import { useChatSourceNavigation } from "./chat-source-navigation"
 import * as threadDirectoryPagination from "./thread-directory-pagination"
+import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
 import { getThreadPreview, updateThreadPreview } from "@/components/panels/thread-preview-memory"
 import { beginOpenResourcePreviewIntent, isCurrentOpenResourcePreviewIntent } from "./resource-preview-events"
@@ -57,6 +60,48 @@ describe("app store thread-directory loading", () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+  })
+
+  it.each(["active", "file", "other tab", "detailed"])("keeps completed agent metadata without navigating away (%s)", (where) => {
+    let compact = where !== "detailed"
+    vi.stubGlobal("window", { localStorage: { getItem: () => String(compact) } })
+    const store = useAppStore.getState()
+    const focus = { threadId: "thread", runId: "run", runStartedAtMs: 10, agentIndex: 0, label: "A", status: "running" as const }
+    store.openWorkflowAgentFocusView(focus)
+    const messages = [{ type: "ai", content: "done" }]
+    store.setWorkflowAgentFocusSnapshot(messages)
+    const origin = useAppStore.getState().workflowAgentFocusView!
+    if (origin.kind !== undefined) throw new Error("expected an agent")
+    if (where === "file") {
+      store.openWorkflowInspectorFile(focus, "/project", "/project/example.txt")
+      store.closeWorkflowInspectorTab(useAppStore.getState().workflowInspectorTabs!.open[0].id)
+    }
+    if (where === "other tab") store.openWorkflowInspectorNewTab()
+    const agent = { ...focus, phase: null, outputTokens: 1, durationMs: 20, status: "completed" as const, resultPreview: '"完成"' }
+    const run = { runId: "run", startedAtMs: 10, agents: [agent] }
+    const before = useAppStore.getState()
+    rememberFinishedWorkflowAgents("other", run)
+    rememberFinishedWorkflowAgents("thread", { ...run, startedAtMs: 11 })
+    expect(origin.finished?.current).toBeUndefined()
+    rememberFinishedWorkflowAgents("thread", run)
+    const after = useAppStore.getState()
+    expect(after).toBe(before)
+    expect(origin.finished?.current).toEqual({ status: "completed", resultIsString: true, durationMs: 20 })
+    if (where === "active") expect(after.workflowAgentFocusSnapshot).toBe(messages)
+    if (where === "detailed") {
+      expect(after.workflowInspectorTabs).toBeNull()
+      compact = true
+      store.openWorkflowAgentFocusView(origin)
+      expect(useAppStore.getState().workflowInspectorTabs?.open[0].focus).toMatchObject({ finished: origin.finished })
+    }
+    if (where === "file") {
+      expect(after.workflowAgentFocusView?.kind).toBe("file")
+      if (after.workflowAgentFocusView?.kind === "file") {
+        store.openWorkflowAgentFocusView(after.workflowAgentFocusView.agent)
+        expect(useAppStore.getState().workflowAgentFocusView).toMatchObject({ finished: origin.finished })
+      }
+    }
+    store.closeWorkflowAgentFocusView()
   })
 
   it.each(["select", "create", "fork"] as const)("discards a collapsed workflow inspector on project session %s", async (action) => {
@@ -345,6 +390,30 @@ describe("app store thread-directory loading", () => {
     expect(recordedIds).toEqual([parentId])
   })
 
+  it("retires only the deleted private editor, including any memory-only edits", () => {
+    const saved = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => saved.get(key) ?? null,
+      removeItem: (key: string) => saved.delete(key),
+      setItem: (key: string, value: string) => {
+        if (key.endsWith("memory")) throw Error("quota")
+        saved.set(key, value)
+      }
+    }
+    vi.stubGlobal("window", { localStorage: storage })
+    vi.stubGlobal("localStorage", storage)
+    const draft = { text: "private", doc: { type: "doc" }, parts: [], mentions: [], from: 1, to: 1 }
+    for (const id of ["deleted", "memory", "kept"]) {
+      saveBotEditorLayout("private:" + id, draft)
+      expect(loadBotEditorLayout("private:" + id, "private")).toBeDefined()
+    }
+    for (const id of ["deleted", "memory"]) {
+      retireRendererThread(id, true)
+      expect(loadBotEditorLayout("private:" + id, "private")).toBeUndefined()
+    }
+    expect(loadBotEditorLayout("private:kept", "private")).toBeDefined()
+  })
+
   it("releases remembered previews when their ordinary or side conversation is retired", () => {
     const parentId = "10000000-0000-4000-8000-000000000010"
     const sideId = `btw-${parentId}-10000000-0000-4000-8000-000000000011`
@@ -383,6 +452,33 @@ describe("app store thread-directory loading", () => {
     expect(isCurrentOpenResourcePreviewIntent(parentId, pendingIntent, 0)).toBe(false)
     expect(getThreadPreview(otherId)?.panelOpen).toBe(true)
     updateThreadPreview(otherId, { panelOpen: false })
+  })
+
+  it("admits cold sidebar rows without selecting, replacing a different lifetime, or dropping rich fields", () => {
+    const first = createThread("first")
+    const old = { ...createThread("pin"), metadata: { cmb_thread_incarnation: "one", llmFileHistory: [1] } }
+    useAppStore.setState({ threads: [first], currentThreadId: "first" })
+    expect(admitSidebarThread(old)).toBe(true)
+    expect(admitSidebarThread({ ...old, metadata: { cmb_thread_incarnation: "two" } })).toBe(false)
+    expect(admitSidebarThread({ ...old, metadata: {} })).toBe(false)
+    expect(admitSidebarThread({
+      ...old, updated_at: new Date(10), metadata: { cmb_thread_incarnation: "one", workspacePath: "/new" }
+    })).toBe(true)
+    const { threads, currentThreadId } = useAppStore.getState()
+    expect(currentThreadId).toBe("first")
+    expect(threads[0]).toBe(first)
+    expect(threads[1].metadata).toMatchObject({ llmFileHistory: [1], workspacePath: "/new" })
+  })
+
+  it("repairs a truncated path and permissions even when a local stream touch advanced the timestamp", () => {
+    const thread = createThread("p")
+    const path = "x".repeat(10000)
+    useAppStore.setState({ threads: [{...thread, updated_at: new Date(5),
+      metadata: { workspacePath: path.slice(0, 8192), llmFileHistory: [1] }}] })
+    expect(admitSidebarThread({ ...thread, metadata: { workspacePath: path, remoteReadOnly: true } })).toBe(true)
+    expect(useAppStore.getState().threads[0]).toMatchObject({
+      updated_at: new Date(5), metadata: { workspacePath: path, remoteReadOnly: true, llmFileHistory: [1] }
+    })
   })
 
   it("adopts an updated search summary without discarding local file history", () => {

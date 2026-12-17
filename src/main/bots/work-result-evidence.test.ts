@@ -122,6 +122,10 @@ describe("work result evidence", () => {
       expect(descriptor.reference).toEqual({ sourceTaskId: "execution", callId: "delivery", fileIndex: 0 })
       expect(await reader.read(descriptor.id, { signal })).toMatchObject({ status: "ok", text: "original" })
 
+      const oversized: BotResultEvidence = { ...entry, file: { ...entry.file, size: 5 * 1024 * 1024 + 1 } }
+      const review = createBotResultEvidenceReader(binding, () => [oversized], parse)
+      await expect(review.read(review.list().items[0].id, { signal }))
+        .resolves.toMatchObject({ status: "unavailable", reason: "too_large" })
       await writeFile(attachmentPath, "tampered")
       expect(await reader.read(descriptor.id, { signal })).toMatchObject({ status: "unavailable" })
       expect(parse).toHaveBeenCalledTimes(1)

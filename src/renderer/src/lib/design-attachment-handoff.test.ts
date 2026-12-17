@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { InlineComposerSession } from "./inline-composer-session"
+import { inlineDisplay } from "./inline-composer"
+import { submissionText } from "./ordered-submission"
 import {
+  appendDesignPrompt,
+  withoutDesignDirectives,
+  editDesignDraftText,
   formatDesignSnapshotPrompt,
   referencedDesignSnapshots,
   removeDesignSnapshotDirectives,
@@ -22,6 +28,40 @@ const ref = {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("design snapshot directives", () => {
+  it("appends a design request without flattening a collapsed paste or moving cards across reload", () => {
+    const card = { type: "attachment" as const, attachmentId: "doc" }
+    const paste = { type: "paste" as const, text: "正文".repeat(1001) }
+    const prompt = formatDesignSnapshotPrompt(ref, "保留表单")
+    const parts = [paste, card, { type: "text" as const, text: " @notes.txt" }]
+    const next = appendDesignPrompt({ version: 2, parts, start: 0, end: 0 }, prompt)
+    const editor = new InlineComposerSession()
+    editor.restore(structuredClone(next))
+    const display = inlineDisplay(next.parts)
+    expect(display).toContain("[粘贴文本")
+    const sent = editor.parts(display)
+    expect(sent[1]).toEqual(card)
+    expect(submissionText(sent)).toBe(paste.text + " @notes.txt\n\n" + prompt)
+    expect(referencedDesignSnapshots(submissionText(sent))).toEqual([snapshotId])
+    const recovered = withoutDesignDirectives(next.parts, [snapshotId])
+    expect(recovered.slice(0, 2)).toEqual([paste, card])
+    expect(inlineDisplay(recovered)).toContain("@notes.txt")
+    expect(inlineDisplay(recovered)).not.toContain(snapshotId)
+    expect(appendDesignPrompt({ version: 2, parts: [card], start: 0, end: 0 }, prompt).parts[0]).toEqual(card)
+  })
+
+  it("removes stale snapshot text from the queued model payload while keeping file identities", () => {
+    const text = `请基于设计快照 ${snapshotId}\n保留表单`
+    const attachment = { type: "attachment" as const, attachmentId: "doc" }
+    const edited = editDesignDraftText(text, [snapshotId], {
+      userText: text, files: [], allowTextOnly: true, partsV2: [{ type: "text", text }, attachment]
+    })
+    expect(edited.text).toBe("保留表单")
+    expect(edited.attachmentInputs).toMatchObject({
+      userText: edited.text, allowTextOnly: false, partsV2: [{ type: "text", text: edited.text }, attachment]
+    })
+    expect(edited).toHaveProperty("attachmentConsent", undefined)
+  })
+
   it("finds generated handoffs and preserves prose mentioning the same UUID", () => {
     const prose = `旧快照 ${snapshotId} 报错了，请调查。`
     const text = `${prose}\n\n${formatDesignSnapshotPrompt(ref, "保留表单")}`

@@ -48,7 +48,10 @@ vi.mock("../services/user-input", async original => ({
   ...await original<typeof import("../services/user-input")>(),
   summarizePendingUserInputForRuntimeThread: native.question
 }))
-vi.mock("../agent/agent-run-service", () => ({ hasActiveTopLevelAgentRun: native.active }))
+vi.mock("../agent/agent-run-service", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../agent/agent-run-service")>(),
+  hasActiveTopLevelAgentRun: native.active
+}))
 vi.mock("../agent/runtime", () => ({ hasPendingApprovalForRuntimeThread: native.approval,
   setCurrentRunTranscriptFlushBeforeInjection: vi.fn() }))
 vi.mock("../services/thread-service", () => ({ createThreadService: vi.fn() }))

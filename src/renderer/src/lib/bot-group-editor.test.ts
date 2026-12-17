@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { getSchema } from "@tiptap/core"
-import { EditorState, TextSelection } from "@tiptap/pm/state"
+import { AllSelection, EditorState, TextSelection } from "@tiptap/pm/state"
 import type { EditorView } from "@tiptap/pm/view"
 import { history, undo, redo, closeHistory } from "@tiptap/pm/history"
 import {
+  appendAtBotCards,
+  botAttachmentPlugin,
+  botEditorParts,
   groupEditorContent,
   privateEditorContent,
   privateEditorDraft,
@@ -18,10 +21,98 @@ import {
   pasteBotEditorFiles
 } from "./bot-group-editor"
 import { groupMessageRecipients, groupMentionQuery } from "./bot-group-mentions"
+import { InlineComposerSession } from "./inline-composer-session"
 
 const schema = getSchema(groupEditorExtensions())
 const member = { start: 0, end: 3, botId: "a", label: "甲乙" }
 afterEach(() => vi.unstubAllGlobals())
+
+describe("card-only Bot attachments", () => {
+  const file = (attachmentId: string) => schema.node("botAttachment", { attachmentId })
+  const doc = schema.node("doc", null, [schema.node("paragraph", null, [
+    file("before"), schema.text("甲"), file("one"), file("two"), schema.text("乙"), file("after")
+  ])])
+  const parts = (state: EditorState) => botEditorParts(state.doc.toJSON()).map(part =>
+    part.type === "text" ? part.text : part.attachmentId)
+
+  it("keeps the first keystroke after a card-only row even before selectionchange", () => {
+    const cards = schema.node("doc", null, [schema.node("paragraph", null, [file("a"), file("b")])])
+    for (const at of [1, 2, 3]) {
+      let state = EditorState.create({ schema, doc: cards, plugins: [botAttachmentPlugin(), history()] })
+      const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }
+      dispatch(state.tr.insertText("g", at))
+      expect(parts(state)).toEqual(["a", "b", "g"])
+      expect(undo(state, dispatch)).toBe(true)
+      expect(state.doc.eq(cards)).toBe(true)
+      expect(redo(state, dispatch)).toBe(true)
+      dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)).insertText("roup 能看到吗"))
+      expect(parts(state)).toEqual(["a", "b", "group 能看到吗"])
+    }
+  })
+
+  it("preserves edge files and remaps internal files through replacement, undo and redo", () => {
+    let state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin(), history()] })
+    const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }
+    dispatch(state.tr.setSelection(new AllSelection(doc)))
+    expect([state.selection.from, state.selection.to]).toEqual([2, 6])
+    dispatch(state.tr.insertText("新"))
+    expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+    expect(undo(state, dispatch)).toBe(true)
+    expect(state.doc.eq(doc)).toBe(true)
+    expect(redo(state, dispatch)).toBe(true)
+    expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+    dispatch(closeHistory(state.tr).delete(2, 3).setMeta("removeBotAttachments", true))
+    expect(parts(state)).toEqual(["before", "two", "新", "after"])
+    expect(undo(state, dispatch)).toBe(true)
+    expect(parts(state)).toEqual(["before", "one", "two", "新", "after"])
+  })
+
+  it("places mixed paste files after existing right-edge cards in both editors", () => {
+    let state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin(), history()] })
+    const dispatch = (tr: typeof state.tr) => { state = state.apply(tr) }
+    dispatch(state.tr.setSelection(TextSelection.create(doc, 2, 3)))
+    dispatch(closeHistory(state.tr))
+    dispatch(state.tr.insertText("新"))
+    dispatch(appendAtBotCards(state, ["added"])!)
+    expect(state.selection.head).toBe(6)
+    expect(parts(state)).toEqual(["before", "新", "one", "two", "added", "乙", "after"])
+
+    const session = new InlineComposerSession()
+    const original = botEditorParts(doc.toJSON())
+    session.restore({ version: 2, parts: original, start: 0, end: 1 })
+    const next = session.edit("甲乙", 0, 1, [
+      { type: "text", text: "新" }, { type: "attachment", attachmentId: "added" }
+    ])
+    expect(next.parts).toEqual(botEditorParts(state.doc.toJSON()))
+    expect([next.start, next.end]).toEqual([1, 1])
+    expect(session.undo("新乙", false)?.parts).toEqual(original)
+    expect(undo(state, dispatch)).toBe(true)
+    expect(state.doc.eq(doc)).toBe(true)
+    expect(redo(state, dispatch)).toBe(true)
+    expect(botEditorParts(state.doc.toJSON())).toEqual(next.parts)
+  })
+
+  it("keeps reversed selection direction and gives consecutive anchors no visible width", () => {
+    const state = EditorState.create({ schema, doc, plugins: [botAttachmentPlugin()] })
+    const reversed = state.apply(state.tr.setSelection(TextSelection.create(doc, 7, 1)))
+    expect([reversed.selection.anchor, reversed.selection.head]).toEqual([6, 2])
+    const hidden = state.apply(state.tr.setSelection(TextSelection.create(doc, 5, 3)))
+    expect(hidden.selection.empty).toBe(true)
+    expect(groupEditorOffset(doc, hidden.selection.head)).toBe(1)
+    expect(groupEditorOffset(doc, 3)).toBe(groupEditorOffset(doc, 5))
+  })
+
+  it("keeps a single paragraph after clearing all text spanning an attachment", () => {
+    const mixed = schema.node("doc", null, [
+      schema.node("paragraph", null, [schema.text("前"), file("one")]),
+      schema.node("paragraph", null, [file("two"), schema.text("后")])
+    ])
+    const state = EditorState.create({ schema, doc: mixed, plugins: [botAttachmentPlugin()] })
+    const cleared = state.apply(state.tr.setSelection(new AllSelection(mixed)).deleteSelection())
+    expect(cleared.doc.childCount).toBe(1)
+    expect(parts(cleared)).toEqual(["one", "two"])
+  })
+})
 
 describe("group editor draft projection", () => {
   it("retains the selected channel after editing and restoring a private group mention", () => {
@@ -210,6 +301,23 @@ describe("group editor clipboard", () => {
     )
     return state.apply(state.tr.replaceSelection(slice!).setMeta("uiEvent", "paste"))
   }
+
+  it.each([["🙂".repeat(500), "text"], ["a".repeat(1000), "text"], ["🙂".repeat(1001), "pastedText"]])(
+    "uses the same Unicode paste threshold as the plain composer", (text, expected) => {
+      expect(paste(EditorState.create({ schema }), text).doc.firstChild?.firstChild?.type.name).toBe(expected)
+    })
+
+  it("retains interleaved atom identity, literal labels and the full folded paste", () => {
+    const text = "中文🙂".repeat(500)
+    const state = paste(EditorState.create({ schema }), text)
+    expect(state.doc.firstChild?.firstChild?.type.name).toBe("pastedText")
+    expect(groupEditorDraft(state.doc.toJSON()).text).toBe(text)
+    const doc = schema.node("doc", null, [schema.node("paragraph", null, [
+      schema.text("[附件 1]前"), schema.node("botAttachment", { attachmentId: "chosen" }), schema.text("后")
+    ])])
+    expect(botEditorParts(doc.toJSON())).toEqual([{ type: "text", text: "[附件 1]前" },
+      { type: "attachment", attachmentId: "chosen" }, { type: "text", text: "后" }])
+  })
 
   it.each([
     "首段\n\n第二段\n\n- 第一项\n- 第二项\n\n```js\nconsole.log(82)\n```",

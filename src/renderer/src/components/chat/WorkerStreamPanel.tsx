@@ -1155,6 +1155,7 @@ export function WorkerStreamPanel(): React.JSX.Element {
     Boolean(workerHookLogs.bucketByMessageId.get(message.id)?.entries.length), [workerHookLogs.bucketByMessageId])
   const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
     transcriptFilePreview: "workspace", compact, messages: windowMessages, scope: workerFocusView?.workerThreadId ?? "", threadId: focusedParentThreadId ?? "",
+    isCompleted: (currentWorker?.status ?? workerFocusView?.status) === "completed", nextMessageRole: messages[effectiveMessageWindowEnd]?.role,
     workspacePath: threadState?.workspacePath, isRunning, isTailWindow, toolResultMessages, hasExtraRow: hasHookRow
   })
   const showAssistantMetaByIndex = useMemo(() => {

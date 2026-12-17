@@ -302,7 +302,7 @@ async function testSuccessfulRunAndDurableOutbox(): Promise<void> {
   }
 }
 
-async function testFailedRunReturnsSafeDetailAndKeepsItsRetryCode(): Promise<void> {
+async function testFailedRunReturnsSafeDetailWithoutEventCode(): Promise<void> {
   const context = await createContext()
   const gateway = new TestGateway()
   const runner = new ImRemoteRunner({
@@ -327,8 +327,8 @@ async function testFailedRunReturnsSafeDetailAndKeepsItsRetryCode(): Promise<voi
     assert.equal(reply.conversationKey, queued.conversationKey)
     assert.match(reply.message.content, /本轮处理失败（504 访问超时）/u)
     assert.match(reply.message.content, /错误原因：服务响应超时。/u)
-    assert.match(reply.message.content, /可稍后重试。事件短码：[A-F0-9]{8}/u)
-    assert.doesNotMatch(reply.message.content, /test-only-payload/u)
+    assert.match(reply.message.content, /可稍后重新发送消息。$/u)
+    assert.doesNotMatch(reply.message.content, /事件短码|[A-F0-9]{8}|test-only-payload/u)
     assert.equal(context.events.getEvent(queued.eventId)?.retryable, true)
   } finally {
     context.database.close()
@@ -761,8 +761,8 @@ function testInboxSchedulerDeliveryContextIsExplicitAndStrict(): void {
 const tests: Array<[string, () => void | Promise<void>]> = [
   ["testSuccessfulRunAndDurableOutbox", testSuccessfulRunAndDurableOutbox],
   [
-    "testFailedRunReturnsSafeDetailAndKeepsItsRetryCode",
-    testFailedRunReturnsSafeDetailAndKeepsItsRetryCode
+    "testFailedRunReturnsSafeDetailWithoutEventCode",
+    testFailedRunReturnsSafeDetailWithoutEventCode
   ],
   ["testForeignOwnerDefersWithoutRuntime", testForeignOwnerDefersWithoutRuntime],
   [

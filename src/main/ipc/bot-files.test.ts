@@ -1,8 +1,9 @@
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_DOCUMENT_BYTES } from "../../shared/file-attachment"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, join } from "node:path"
-import { createHash } from "node:crypto"
+import { join, sep } from "node:path"
+import { createHash, randomBytes } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { Worker, type WorkerOptions } from "node:worker_threads"
@@ -21,6 +22,9 @@ const fixture = vi.hoisted(() => ({
   dataRoot: vi.fn(() => "/test-data"),
   retainImageSelection: vi.fn(),
   groupMessageImageInputs: vi.fn(),
+  desktopMessagePreviewInputs: vi.fn(),
+  rememberPreviewSizes: vi.fn(),
+  desktopAttachmentPreviewInput: vi.fn(),
   getBot: vi.fn(),
   getGroupMember: vi.fn(),
   getGroup: vi.fn(),
@@ -177,6 +181,16 @@ beforeEach(() => {
   })
 })
 
+it("preserves empty previews for authorized text-only files in old mixed messages", async () => {
+  fixture.desktopAttachmentPreviewInput.mockReturnValue({ id: "input-a", file: { filename: "a.txt", size: 12 } })
+  const read = (id: string) => register()("read-attachment-images", "bot", id, undefined, undefined, "sent")
+  expect(await read("input-a")).toEqual([])
+  expect(fixture.desktopAttachmentPreviewInput).toHaveBeenCalledWith("bot", "input-a", undefined, undefined, "sent")
+  expect(fixture.desktopMessagePreviewInputs).not.toHaveBeenCalled()
+  fixture.desktopAttachmentPreviewInput.mockImplementation(() => { throw Error("foreign") })
+  await expect(read("foreign")).rejects.toThrow("foreign")
+})
+
 it("checks the desktop window and revalidates group ownership before returning message pixels", async () => {
   const bytes = Buffer.from(await pngBytes())
   const digest = createHash("sha256").update(bytes).digest("hex")
@@ -186,8 +200,11 @@ it("checks the desktop window and revalidates group ownership before returning m
   const receipt = { id: "input-1", file, attachment: file, blockHash: "selected" }
   fixture.groupMessageImageInputs.mockReturnValue([receipt])
   fixture.stableRead.mockResolvedValue(bytes)
-  for (const source of ["subframe", "secondary"] as const)
+  for (const source of ["subframe", "secondary"] as const) {
     await expect(register(source)("read-group-message-images", "g", "msg")).rejects.toThrow()
+    await expect(register(source)("preview-figures", { kind: "group-message", groupId: "g", messageId: "msg" },
+      { kind: "manifest" })).rejects.toThrow()
+  }
   expect(fixture.groupMessageImageInputs).not.toHaveBeenCalled()
   const invoke = register()
   await expect(invoke("read-group-message-images", "g", "msg")).resolves.toEqual([
@@ -196,6 +213,148 @@ it("checks the desktop window and revalidates group ownership before returning m
   expect(fixture.groupMessageImageInputs).toHaveBeenCalledWith("g", "msg")
   fixture.groupMessageImageInputs.mockReturnValueOnce([receipt]).mockReturnValueOnce([])
   await expect(invoke("read-group-message-images", "g", "msg")).rejects.toThrow("已变更")
+})
+
+it("reads one exact sent document in display order, preserving parser anchors but no private fields", async () => {
+  const root = await mkdtemp(join(tmpdir(), "bot-sent-document-"))
+  try {
+    const image = Buffer.from(await pngBytes()).toString("base64")
+    const bytes = Buffer.from('<p>before</p><img src="data:image/png;base64,' + image + '"><p>after</p>')
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(bytes).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const filename = "report.html"
+    const file = { filename, filePath: join(dir, filename), size: bytes.length, mimeType: "text/html" }
+    await writeFile(file.filePath, bytes)
+    const attachment = { ...file, embeddedImageCount: 1, embeddedImageSources: [0], content: "old excerpt",
+      botInputId: "hidden", sourceSeal: "secret" }
+    const receipt = { id: "second", file, attachment, blockHash: "private", cardPosition: 1 }
+    const files = [{ ...receipt, id: "first", cardPosition: 0 }, receipt]
+    fixture.groupMessageImageInputs.mockReturnValue(files)
+    fixture.desktopMessagePreviewInputs.mockReturnValue(files)
+    fixture.stableRead.mockResolvedValue(bytes)
+    const { parseFileBytes } = await import("../file-parser")
+    fixture.parse.mockImplementation(async (source, limit, _lane, images, _signal, capture) => {
+      const parsed = await parseFileBytes(source.fileName, source.bytes, limit, images, false, undefined, source)
+      capture({ ...parsed, sourceSeal: "private" })
+      return parsed
+    })
+    const query = { position: 1, filename, parentAttachmentId: "second" }
+    const group = { kind: "group-message", groupId: "g", messageId: "msg" }
+    const work = { kind: "message", botId: "b", messageId: "msg", workId: "w" }
+    for (const source of ["subframe", "secondary"] as const)
+      await expect(register(source)("preview-document", group, query)).rejects.toThrow()
+    expect(fixture.groupMessageImageInputs).not.toHaveBeenCalled()
+    const invoke = register()
+    await expect(invoke("preview-document", { kind: "draft", botId: "b", inputId: "first" }, query)).rejects.toThrow()
+    await expect(invoke("preview-document", work, { ...query, position: -1 })).rejects.toThrow()
+    await expect(invoke("preview-document", group, { ...query, position: 0 })).resolves.toBeNull()
+    await expect(invoke("preview-document", group, { ...query, filename: file.filePath })).resolves.toBeNull()
+    await expect(invoke("preview-document", group, { ...query, parentAttachmentId: undefined })).resolves.toBeNull()
+    expect(fixture.stableOpen).not.toHaveBeenCalled()
+    expect(await invoke("preview-figures", group, { kind: "manifest" })).toMatchObject([
+      { parentAttachmentId: "first", cardPosition: 0 }, { parentAttachmentId: "second", cardPosition: 1 }
+    ])
+    fixture.desktopAttachmentPreviewInput.mockReturnValue(receipt)
+    const draft = await invoke("preview-figures", { kind: "draft", botId: "b", inputId: "second" },
+      { kind: "manifest" }) as unknown[]
+    expect(draft[0]).not.toHaveProperty("cardPosition")
+    const result = await invoke("preview-document", group, query) as { file: FileAttachment }
+    expect(result).toEqual({ file: { ...file, filePath: "", content: expect.stringMatching(/before.*【图 1】.*after/s),
+      figureAnchors: [{ index: 0, start: expect.any(Number), end: expect.any(Number) }], truncated: false } })
+    const [anchor] = result.file.figureAnchors!
+    expect(result.file.content.slice(anchor.start, anchor.end)).toBe("【图 1】")
+    expect(fixture.groupMessageImageInputs).toHaveBeenCalledWith("g", "msg", "document")
+    expect(await invoke("preview-document", work, query)).toEqual(result)
+    expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "msg", "w", "document")
+    fixture.desktopMessagePreviewInputs.mockReturnValueOnce(files).mockReturnValueOnce([])
+    await expect(invoke("preview-document", work, query)).rejects.toThrow("已变更")
+    fixture.stableRead.mockRejectedValueOnce(new Error("private storage path"))
+    await expect(invoke("preview-document", work, query)).rejects.toThrow("无法读取消息文档，请稍后重试")
+    expect(await invoke("preview-document", work, query)).toEqual(result)
+    fixture.stableRead.mockResolvedValueOnce(Buffer.alloc(bytes.length))
+    await expect(invoke("preview-document", work, query)).rejects.toThrow("无法读取消息文档")
+    attachment.embeddedImageSources = [1]
+    await expect(invoke("preview-document", work, query)).resolves.toBeNull()
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it("rejects excerpt-only and unbound originals and never reads metadata-only files", async () => {
+  const invoke = register()
+  const scope = { kind: "message", botId: "b", messageId: "m" }
+  const filename = "report.bin"
+  const file = { filename, filePath: "/private", mimeType: "application/octet-stream", size: 123 }
+  const receipt = { id: "opaque", file, attachment: { ...file, fileInfoOnly: true }, blockHash: "hidden" }
+  fixture.desktopMessagePreviewInputs.mockReturnValue([{ id: "excerpt-1", file }, receipt])
+  await expect(invoke("preview-document", scope, { filename, position: 0 })).resolves.toBeNull()
+  await expect(invoke("preview-document", scope, { filename: "仅文件信息 · " + filename, position: 1 }))
+    .resolves.toEqual({ file: { ...file, filePath: "", fileInfoOnly: true, content: "", truncated: false } })
+  expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "m", undefined, "document")
+  expect(fixture.stableOpen).not.toHaveBeenCalled()
+})
+
+it("keeps full photo detail among 255 tiny document figures and learns the legacy receipt size", async () => {
+  const root = await mkdtemp(join(tmpdir(), "bot-full-detail-"))
+  try {
+    const width = 1240
+    const png = await sharp(randomBytes(width * width * 3), { raw: { width, height: width, channels: 3 } }).png().toBuffer()
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(png).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, "photo.png")
+    await writeFile(path, png)
+    const file = { filename: "photo.png", filePath: path, mimeType: "image/png", size: png.length }
+    const photo = { id: "photo", file, attachment: file, blockHash: "selected" }
+    const doc = { id: "doc", file: { filename: "report.docx", filePath: join(dir, "report.docx"), size: 1000 },
+      attachment: { embeddedImageCount: 255, previewImageBytes: Array(255).fill(74) }, blockHash: "selected" }
+    fixture.groupMessageImageInputs.mockReturnValue([photo, doc])
+    fixture.stableRead.mockResolvedValue(png)
+    const [preview] = await register()("preview-figures", { kind: "group-message", groupId: "g", messageId: "msg" },
+      { kind: "full", ids: ["photo/0"] }) as { url: string }[]
+    const bytes = Buffer.from(preview.url.split(",")[1], "base64")
+    const metadata = await sharp(bytes).metadata()
+    expect([metadata.width, metadata.height]).toEqual([width, width])
+    expect(bytes.length).toBeGreaterThan(1024 * 1024)
+    expect(fixture.rememberPreviewSizes).toHaveBeenCalledWith(photo, [bytes.length])
+    fixture.desktopAttachmentPreviewInput.mockReturnValue(photo)
+    fixture.desktopMessagePreviewInputs.mockReturnValue([photo, doc])
+    fixture.stableRead.mockClear()
+    const [legacy] = await register()("read-attachment-images", "bot", "photo", undefined, undefined, "sent") as
+      { filename: string; url: string }[]
+    expect(legacy).toEqual({ filename: "photo.png", url: preview.url })
+    expect(fixture.stableRead).toHaveBeenCalledOnce()
+    expect(fixture.parse).not.toHaveBeenCalled()
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it("cancels queued and running decodes independently and gives the freed slot to the next image", async () => {
+  const png = await pngBytes()
+  const gate = new Int32Array(new SharedArrayBuffer(4))
+  fixture.sendImageGate.mockReturnValue(gate.buffer)
+  const running = new AbortController()
+  const waiting = new AbortController()
+  const jobs: Array<ReturnType<typeof decodeChatImage>> = []
+  try {
+    for (const signal of [running.signal, undefined, undefined]) {
+      jobs.push(decodeChatImage("image.png", png.slice(0), undefined, signal))
+      await vi.waitFor(() => expect(fixture.sendImageGate).toHaveBeenCalledTimes(jobs.length))
+    }
+    const original = png.slice(0)
+    const queued = decodeChatImage("removed.png", original, undefined, waiting.signal)
+    const next = decodeChatImage("next.png", png.slice(0), undefined, new AbortController().signal)
+    waiting.abort()
+    await expect(queued).rejects.toMatchObject({ name: "AbortError" })
+    expect(original.byteLength).toBe(png.byteLength)
+    running.abort()
+    await expect(jobs[0]).rejects.toMatchObject({ name: "AbortError" })
+    await vi.waitFor(() => expect(fixture.sendImageGate).toHaveBeenCalledTimes(4))
+    Atomics.store(gate, 0, 1)
+    Atomics.notify(gate, 0)
+    await expect(next).resolves.toHaveProperty("normalizedBytes")
+  } finally {
+    Atomics.store(gate, 0, 1)
+    Atomics.notify(gate, 0)
+    await Promise.allSettled(jobs)
+  }
+  expect((await Promise.allSettled(jobs)).map(job => job.status)).toEqual(["rejected", "fulfilled", "fulfilled"])
 })
 
 it("queues history reads before opening snapshots without taking an image send slot", async () => {
@@ -231,7 +390,7 @@ it("queues history reads before opening snapshots without taking an image send s
   expect(await Promise.all(sends)).toHaveLength(3)
 })
 
-it.each(["private", "group"] as const)("issues an image receipt only to its %s owner", async scope => {
+it.each(["private", "group"] as const)("issues four ordered image receipts only to their %s owner", async scope => {
   const groupId = scope === "group" ? "g" : undefined
   const bytes = await pngBytes()
   const dir = await mkdtemp(join(tmpdir(), "bot-image-selection-"))
@@ -240,8 +399,8 @@ it.each(["private", "group"] as const)("issues an image receipt only to its %s o
     inputs.map((input: { attachment: object }) => ({ ...input.attachment,
       botInputId: "input-22222222-2222-2222-2222-222222222222" })))
   try {
-    const result = await register()("attach-bytes", "a", [{ fileName: "photo.png", bytes }], 0, groupId)
-    expect(result).toEqual([expect.objectContaining({ mimeType: "image/png", filePath: "", content: "" })])
+    const result = await register()("attach-bytes", "a", Array.from({ length: 4 }, (_, index) => ({ fileName: `photo${index}.png`, bytes })), 0, groupId)
+    expect(result).toEqual(Array.from({ length: 4 }, (_, index) => expect.objectContaining({ filename: `photo${index}.png`, mimeType: "image/png", filePath: "", content: "" })))
     const call = fixture.retainImageSelection.mock.calls[0]
     expect(call.slice(0, 3)).toEqual(["a", groupId, undefined])
     expect(await readFile(call[3][0].path)).toEqual(Buffer.from(bytes))
@@ -251,8 +410,27 @@ it.each(["private", "group"] as const)("issues an image receipt only to its %s o
     expect(fixture.parse).not.toHaveBeenCalled()
     const bad = [{ fileName: "draft.png", bytes }, { fileName: "empty.png", bytes: new ArrayBuffer(0) }]
     await expect(register()("attach-bytes", "a", bad, 500, groupId)).rejects.toThrow()
-    expect(await readdir(join(dir, "bot-image-inputs"))).toHaveLength(1)
+    expect(await readdir(join(dir, "bot-image-inputs"))).toHaveLength(4)
     expect(fixture.retainImageSelection).toHaveBeenCalledTimes(1)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it("normalizes a real PNG above the old 5 MiB limit and retains the private group original", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-large-group-photo-"))
+  fixture.dataRoot.mockReturnValue(dir)
+  const png = await sharp({ create: { width: 1600, height: 1400, channels: 3, background: "#0077cc" } })
+    .png({ compressionLevel: 0 }).toBuffer()
+  expect(png.byteLength).toBeGreaterThan(5 * 1024 * 1024)
+  try {
+    const call = register()
+    const [file] = await call("attach-bytes", "a",
+      [{ fileName: "large.png", bytes: Uint8Array.from(png).buffer }], 0, "g") as FileAttachment[]
+    expect(file).toMatchObject({ filePath: "", mimeType: "image/png", size: png.length })
+    expect(file.previewImageBytes![0]).toBeLessThanOrEqual(2 * 1024 * 1024)
+    const path = fixture.retainImageSelection.mock.calls[0][3][0].path
+    expect(createHash("sha256").update(await readFile(path)).digest("hex"))
+      .toBe(createHash("sha256").update(png).digest("hex"))
+    expect(fixture.publishEditable).not.toHaveBeenCalled()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -284,24 +462,29 @@ it("keeps picker, mixed group selection and unreferenced original cleanup in the
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-it.skipIf(process.platform === "win32")("preserves literal backslashes when checking picked attachment names", async () => {
+it.skipIf(process.platform === "win32")("preserves literal backslashes when checking picked attachment names", async ({ onTestFinished }) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-private-filenames-"))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  fixture.dataRoot.mockReturnValue(dir)
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/报告\\.txt", "/selected/报告.txt\\"] })
   const [text, other] = await register()("attach", "a", 2, 1000, "g") as FileAttachment[]
-  expect(fixture.parse).toHaveBeenCalledTimes(1)
+  expect(fixture.parse).toHaveBeenCalledTimes(2)
   expect(fixture.parse).toHaveBeenCalledWith(
     expect.objectContaining({ fileName: "报告\\.txt" }), expect.any(Number), "bot-attachment:1"
   )
   expect(text.content).toContain("# parsed report")
-  expect(other.content).not.toContain("# parsed report")
+  expect(other.content).toContain("# parsed report")
 })
 
-it("retains group document images at zero text budget through the picker and drop", async () => {
+it("retains group document images outside the shared workspace through the picker and drop", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-private-group-document-"))
+  fixture.dataRoot.mockReturnValue(dir)
+  await useRealFileStorage()
+  try {
   const png = await pngBytes()
-  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/report.docx"] })
-  fixture.destination.mockImplementation(async (root, input: string) => {
-    const name = basename(input)
-    return { id: "shared/" + name, path: root + "/shared/" + name }
-  })
+  const selected = join(dir, "report.docx")
+  await writeFile(selected, Buffer.from([1, 2]))
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: [selected] })
   fixture.retainImageSelection.mockImplementation((_bot, _group, _work, inputs) =>
     inputs.map(({ attachment }: { attachment: FileAttachment }) => ({
       ...attachment, botInputId: "input-document-test"
@@ -332,6 +515,18 @@ it("retains group document images at zero text budget through the picker and dro
   fixture.parse.mockResolvedValueOnce({ content: "", mimeType: "application/docx", truncated: false })
   await expect(call("attach-bytes", "a", [document], 0, "g")).rejects.toThrow("正文字数已达上限")
   expect(fixture.retainImageSelection).toHaveBeenCalledTimes(3)
+  const snapshots = fixture.retainImageSelection.mock.calls.flatMap(([, , , inputs]) =>
+    inputs as { path: string; attachment: FileAttachment }[])
+  const documents = snapshots.filter(item => item.attachment.embeddedImageCount)
+  expect(documents).toHaveLength(3)
+  const privateRoot = join(await realpath(dir), "bot-image-inputs") + sep
+  for (const item of documents) {
+    expect((await realpath(item.path)).startsWith(privateRoot)).toBe(true)
+    expect(item.attachment.filePath).toBe("")
+    expect(await readFile(item.path)).toEqual(Buffer.from([1, 2]))
+  }
+  expect(fixture.publishEditable.mock.calls.some(([, , path]) => String(path).endsWith("report.docx"))).toBe(false)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
 it("checks the actual decoder before publishing any group visuals from a bad batch", async () => {
@@ -422,17 +617,24 @@ it.each([
     expect(fixture.publishSnapshot).not.toHaveBeenCalled()
     expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 
-    fixture.publishSnapshot.mockRejectedValueOnce(new Error("Version storage temporarily unavailable"))
+    if (groupId) fixture.retainImageSelection.mockImplementationOnce(() => { throw new Error("Version storage temporarily unavailable") })
+    else fixture.publishSnapshot.mockRejectedValueOnce(new Error("Version storage temporarily unavailable"))
     await expect(call("attach-bytes", "a", [first], 0, groupId)).rejects.toThrow("Version storage")
     expect(await readdir(join(workspace, "shared"))).toEqual([])
     expect(await readFile(existing)).toEqual(Buffer.from(first.bytes))
-    expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+    if (groupId) expect(await readdir(join(dir, "bot-image-inputs"))).toEqual([])
+    else expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 
     const [committed] = await call("attach-bytes", "a", [first], 0, groupId) as FileAttachment[]
     expect(committed).toMatchObject({ filename: first.fileName, embeddedImageCount: 1, content: "" })
-    const editable = join(workspace, committed.filePath)
-    expect(await readFile(editable)).toEqual(Buffer.from(first.bytes))
-    await writeFile(editable, "edited after attachment")
+    if (groupId) {
+      expect(committed.filePath).toBe("")
+      expect(await readdir(join(workspace, "shared"))).toEqual([])
+    } else {
+      const editable = join(workspace, committed.filePath)
+      expect(await readFile(editable)).toEqual(Buffer.from(first.bytes))
+      await writeFile(editable, "edited after attachment")
+    }
     expect(await readFile(existing)).toEqual(Buffer.from(first.bytes))
     if (scope === "group" && ingress === "drop") {
       const selected = [
@@ -775,28 +977,47 @@ describe("Bot file IPC group scope", () => {
   })
 
   it("binds picked and dropped composer attachments to the group and rejects membership changes before copying", async () => {
-    const call = register()
-    const picked = (await call("attach", "a", 3, 500, "g")) as Array<{ filePath: string }>
-    expect(picked[0].filePath).toBe("shared/copy.md")
-    expect(fixture.destination).toHaveBeenCalledWith("/group/.staging", "/selected/report.md")
-    const bytes = new TextEncoder().encode("synthetic").buffer
-    const dropped = (await call(
-      "attach-bytes",
-      "a",
-      [{ fileName: "data.csv", bytes }],
-      500,
-      "g"
-    )) as Array<{ filePath: string }>
-    expect(dropped[0].filePath).toBe("shared/copy.md")
-    expect(fixture.copyBytes).toHaveBeenCalledWith("/group/.staging/shared/copy.md", bytes)
-    expect(fixture.snapshot).not.toHaveBeenCalled()
-    expect(fixture.retainInputFile).not.toHaveBeenCalled()
-    fixture.copy.mockClear()
-    fixture.getGroupMember.mockImplementation(() => {
-      throw new Error("Not a member")
-    })
-    await expect(call("attach", "a", 3, 500, "g")).rejects.toThrow("Not a member")
-    expect(fixture.copy).not.toHaveBeenCalled()
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "bot-private-mixed-group-")))
+    try {
+      await useRealFileStorage()
+      const groupRoot = join(dir, "group-workspace")
+      await mkdir(groupRoot)
+      fixture.prepare.mockReturnValue(groupRoot)
+      fixture.dataRoot.mockReturnValue(dir)
+      const source = join(dir, "notes.txt")
+      await writeFile(source, "Recipient-only notes")
+      fixture.open.mockResolvedValue({ canceled: false, filePaths: [source] })
+      fixture.parse.mockImplementation(async ({ fileName, bytes }) => {
+        expect(await readdir(groupRoot, { recursive: true })).toEqual([])
+        return { filename: fileName, content: Buffer.from(bytes).toString(), mimeType: "text/plain",
+          truncated: false, textSource: { firstAuthorOffset: 0 } }
+      })
+      const call = register()
+      const picked = await call("attach", "a", 3, 500, "g") as FileAttachment[]
+      const bytes = new TextEncoder().encode("Recipient-only table").buffer
+      const dropped = await call("attach-bytes", "a", [
+        { fileName: "photo.png", bytes: await pngBytes() }, { fileName: "table.docx", bytes },
+        { fileName: "notes.txt", bytes }], 500, "g") as FileAttachment[]
+      expect([...picked, ...dropped].every(f => f.filePath === "")).toBe(true)
+      expect(picked[0].content).toBe("Recipient-only notes")
+      expect(dropped.map(f => f.filename)).toEqual(["photo.png", "table.docx", "notes.txt"])
+      expect(dropped[1].content).toBe("Recipient-only table")
+      expect(await readdir(groupRoot, { recursive: true })).toEqual([])
+      for (const [, group, , inputs] of fixture.retainImageSelection.mock.calls) {
+        expect(group).toBe("g")
+        for (const input of inputs) {
+          expect(input.path.startsWith(join(dir, "bot-image-inputs"))).toBe(true)
+          expect((await readFile(input.path)).length).toBeGreaterThan(0)
+        }
+      }
+      expect(fixture.publishEditable).not.toHaveBeenCalled()
+      const [shared] = await call("import", "a", "g") as string[]
+      expect(await readFile(join(groupRoot, shared), "utf8")).toBe("Recipient-only notes")
+      fixture.copy.mockClear()
+      fixture.getGroupMember.mockImplementation(() => { throw new Error("Not a member") })
+      await expect(call("attach", "a", 3, 500, "g")).rejects.toThrow("Not a member")
+      expect(fixture.copy).not.toHaveBeenCalled()
+    } finally { await rm(dir, { recursive: true, force: true }) }
   })
   it("enforces the composer capacity before copying any selected file", async () => {
     const call = register()
@@ -827,10 +1048,10 @@ describe("Bot file IPC group scope", () => {
       "/selected/report.md",
       "/private/a/.staging/shared/copy.md",
       undefined,
-      5 * 1024 * 1024
+      MAX_ATTACHMENT_DOCUMENT_BYTES
     )
     expect(fixture.stableOpen).toHaveBeenCalledWith("/private/a/.staging", "/private/a/.staging/.bot-deliveries/hash/copy.md")
-    expect(fixture.stableRead).toHaveBeenCalledWith(expect.anything(), 5 * 1024 * 1024)
+    expect(fixture.stableRead).toHaveBeenCalledWith(expect.anything(), MAX_ATTACHMENT_DOCUMENT_BYTES)
     expect(fixture.parse).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "bytes",
@@ -844,7 +1065,7 @@ describe("Bot file IPC group scope", () => {
       botInputId: "input-11111111-1111-1111-1111-111111111111" })
     expect(result[0].content).toContain("# parsed report")
     expect(result[0].content.length).toBeLessThanOrEqual(500)
-    expect(fixture.stableClose).toHaveBeenCalledOnce()
+    expect(fixture.stableClose).toHaveBeenCalledTimes(2)
     expect(fixture.retainInputFile).toHaveBeenCalledWith("a", expect.objectContaining({
       filePath: "shared/copy.md"
     }), "/private/a/.bot-deliveries/hash/copy.md")
@@ -852,31 +1073,32 @@ describe("Bot file IPC group scope", () => {
 
   it("does not retain or parse a file rejected by the parser-size copy bound", async () => {
     const call = register()
-    fixture.copy.mockImplementation(async (_root, _source, _target, _signal, maxBytes) => {
-      if (maxBytes === 5 * 1024 * 1024) throw new Error("单个文件不能超过 5 MiB")
+    fixture.copy.mockImplementationOnce(async (_root, _source, _target, _signal, maxBytes) => {
+      if (maxBytes === MAX_ATTACHMENT_DOCUMENT_BYTES) throw new Error("单个文件不能超过 50 MiB")
     })
-    await expect(call("attach", "a", 1, 500)).rejects.toThrow("5 MiB")
+    await expect(call("attach", "a", 1, 500)).rejects.toThrow("50 MiB")
     expect(fixture.snapshot).not.toHaveBeenCalled()
     expect(fixture.retainInputFile).not.toHaveBeenCalled()
     expect(fixture.parse).not.toHaveBeenCalled()
     await expect(call("import", "a")).resolves.toEqual(["shared/copy.md"])
     fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/archive.zip"] })
     await expect(call("attach", "a", 1, 500)).resolves.toHaveLength(1)
-    expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md")
-    expect(fixture.parse).not.toHaveBeenCalled()
+    expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md", undefined, MAX_ATTACHMENT_DOCUMENT_BYTES)
+    expect(fixture.parse).toHaveBeenCalledWith(expect.objectContaining({ fileName: "archive.zip", chatFile: true }),
+      expect.any(Number), "bot-attachment:1")
   })
 
   it("closes the stable file on parse failure and refuses a revoked Bot before returning attachment text", async () => {
     const call = register()
     fixture.parse.mockRejectedValueOnce(new Error("parse failed"))
     await expect(call("attach", "a", 3, 500)).rejects.toThrow("parse failed")
-    expect(fixture.stableClose).toHaveBeenCalledOnce()
+    expect(fixture.stableClose).toHaveBeenCalledTimes(2)
     fixture.parse.mockImplementationOnce(async () => {
       fixture.getBot.mockReturnValue({ id: "a", threadId: "private-a", archived: true })
       return { content: "text", size: 4, filename: "report.md", truncated: false }
     })
     await expect(call("attach", "a", 3, 500)).rejects.toThrow("归档")
-    expect(fixture.stableClose).toHaveBeenCalledTimes(2)
+    expect(fixture.stableClose).toHaveBeenCalledTimes(4)
     expect(fixture.retainInputFile).not.toHaveBeenCalled()
   })
 
@@ -956,10 +1178,10 @@ describe("Bot file IPC group scope", () => {
       call(
         "attach-bytes",
         "a",
-        Array.from({ length: 4 }, () => ({ fileName: "a.txt", bytes })),
+        Array.from({ length: MAX_ATTACHMENT_PICKER_FILES + 1 }, () => ({ fileName: "a.txt", bytes })),
         500
       )
-    ).rejects.toThrow("3 个文件")
+    ).rejects.toThrow(`${MAX_ATTACHMENT_PICKER_FILES} 个文件`)
     expect(fixture.copyBytes).toHaveBeenCalledTimes(1)
   })
 
@@ -982,7 +1204,7 @@ describe("Bot file IPC group scope", () => {
       500
     )) as Array<{ content: string; filePath: string }>
     expect(fixture.parse).toHaveBeenCalledWith(
-      { kind: "bytes", fileName: "copy.md", bytes: expect.any(ArrayBuffer) },
+      { kind: "bytes", fileName: "copy.md", bytes: expect.any(ArrayBuffer), chatFile: true },
       expect.any(Number),
       "bot-attachment:1"
     )
@@ -1120,4 +1342,120 @@ it("exports only the receipt-selected snapshot from a private workspace and reva
     await expect(invoke("export-im-delivery", "a", "group", "receipt", path)).rejects.toThrow(/字节已变化/)
     expect(await readFile(destination, "utf8")).toBe(bytes)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it.each([
+  ["large.docx", MAX_ATTACHMENT_DOCUMENT_BYTES, "50 MiB"],
+  ["large.PNG", MAX_ATTACHMENT_IMAGE_BYTES, "20 MiB"]
+] as const)("bounds %s at both picker and drop before staging", async (fileName, limit, message) => {
+  const call = register()
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/" + fileName] })
+  fixture.stableOpen.mockResolvedValue({ size: limit + 1, handle: { close: fixture.stableClose } })
+  await expect(call("attach", "a", 1, 96_000)).rejects.toThrow(message)
+  await expect(call("attach-bytes", "a", [{ fileName, bytes: new ArrayBuffer(limit + 1) }], 96_000))
+    .rejects.toThrow(message)
+  expect(fixture.stableClose).toHaveBeenCalledOnce()
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.copy).not.toHaveBeenCalled()
+  expect(fixture.copyBytes).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("keeps the 50 MiB boundary and permits larger excerpts without changing library import limits", async () => {
+  const call = register()
+  const size = MAX_ATTACHMENT_DOCUMENT_BYTES
+  fixture.stableOpen.mockResolvedValue({ size, handle: { close: fixture.stableClose } })
+  fixture.parse.mockResolvedValue({ truncated: true, content: "文".repeat(40_000), mimeType: "text/markdown" })
+  const [file] = await call("attach", "a", 1, 96_000) as FileAttachment[]
+  expect(file.content).toContain("文".repeat(40_000))
+  expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/report.md",
+    "/private/a/.staging/shared/copy.md", undefined, size)
+  await expect(call("attach", "a", 1, 96_001)).rejects.toThrow("预算")
+  await call("import", "a")
+  expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/report.md", "/private/a/shared/copy.md")
+})
+
+it("rolls back a picker batch whose staged size grows beyond 100 MiB", async () => {
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/a.txt", "/selected/b.txt", "/selected/c.txt"] })
+  const handle = { close: fixture.stableClose }
+  fixture.stableOpen.mockResolvedValueOnce({ size: 1, handle })
+    .mockResolvedValueOnce({ size: MAX_ATTACHMENT_DOCUMENT_BYTES, handle })
+    .mockResolvedValueOnce({ size: MAX_ATTACHMENT_DOCUMENT_BYTES - 1, handle })
+    .mockResolvedValueOnce({ size: 2, handle })
+  await expect(register()("attach", "a", 3, 96_000)).rejects.toThrow("100 MiB")
+  expect(fixture.publishEditable).not.toHaveBeenCalled()
+  expect(fixture.publishSnapshot).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("rejects aggregate dropped source bytes before decoding, parsing or retaining any file", async () => {
+  const bytes = new ArrayBuffer(MAX_ATTACHMENT_IMAGE_BYTES)
+  await expect(register()("attach-bytes", "a", Array.from({ length: 7 }, (_, i) => ({
+    fileName: `photo${i}.png`, bytes
+  })), 0)).rejects.toThrow("100 MiB")
+  expect(fixture.parse).not.toHaveBeenCalled()
+  expect(fixture.copyBytes).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("checks selected source sizes before copying a batch and accepts the expanded attachment picker limit", async () => {
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: Array.from({ length: 7 }, (_, i) => `/selected/photo${i}.png`) })
+  fixture.stableOpen.mockResolvedValue({ size: MAX_ATTACHMENT_IMAGE_BYTES, handle: { close: fixture.stableClose } })
+  await expect(register()("attach", "a", MAX_ATTACHMENT_PICKER_FILES, 0)).rejects.toThrow("100 MiB")
+  expect(fixture.stableClose).toHaveBeenCalledTimes(6)
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.copy).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("refuses an over-budget Bot workspace mention before reading any document bytes", async () => {
+  const leases = await import("./thread-run-mutation-lock")
+  const acquire = vi.spyOn(leases, "requireThreadMutationLease")
+    .mockReturnValue({ threadId: "private-b" } as import("./thread-run-mutation-lock").ThreadMutationLease)
+  const current = vi.spyOn(leases, "isThreadMutationLeaseCurrent").mockReturnValue(true)
+  try {
+    await expect(register()("attach-workspace", "b", "private-b", "extra.docx", 24_000, undefined,
+      true, 100 * 1024 * 1024 - 11)).rejects.toThrow("100 MiB")
+  } finally {
+    acquire.mockRestore()
+    current.mockRestore()
+  }
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.stableClose).toHaveBeenCalledOnce()
+})
+
+it("classifies desktop replacement picks before publishing a workspace copy or issuing a tool path", async () => {
+  await useRealFileStorage()
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "bot-chat-replacement-")))
+  try {
+    const workspace = join(dir, "workspace")
+    await mkdir(workspace)
+    fixture.prepare.mockReturnValue(workspace)
+    fixture.dataRoot.mockReturnValue(dir)
+    const { parseFileBytes } = await import("../file-parser")
+    fixture.parse.mockImplementation(async (source, limit, _key, images) =>
+      parseFileBytes(source.fileName, source.bytes, limit, images, false, undefined, source))
+    const pick = async (name: string, body: string | Buffer) => {
+      const path = join(dir, name)
+      await writeFile(path, body)
+      fixture.open.mockResolvedValue({ canceled: false, filePaths: [path] })
+      return await register()("attach", "a", 1, 500) as FileAttachment[]
+    }
+    const [pdf] = await pick("archive.pdf", "%PDF-1.7 SECRET")
+    expect(pdf).toMatchObject({ fileInfoOnly: true, content: "", filePath: "" })
+    expect(fixture.retainImageSelection.mock.calls.at(-1)?.[3][0].path).toContain("bot-image-inputs")
+    expect(fixture.publishEditable).not.toHaveBeenCalled()
+    const { visualPdf } = await import("../../../tests/support/document-attachment-fixtures.mjs")
+    const [readable] = await pick("archive.pdf", visualPdf())
+    expect(readable).toMatchObject({ filePath: "", embeddedImageCount: 1, embeddedImageSources: [0] })
+    expect(readable.content).toContain("D3_PAGE_1")
+    expect(readable.content).not.toContain(dir)
+    expect(fixture.retainImageSelection.mock.calls.at(-1)?.[3][0].path).toContain("bot-image-inputs")
+    for (const name of ["bad.html", "bad.xls"]) {
+      await expect(pick(name, "%PDF-1.7 SECRET")).rejects.toThrow("扩展名")
+    }
+    expect(fixture.publishEditable).not.toHaveBeenCalled()
+    const [code] = await pick("source.ts", "const test = 3")
+    expect(code.content).toContain("const test = 3")
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

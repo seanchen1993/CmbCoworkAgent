@@ -1,3 +1,4 @@
+import { deliveredHistoryInputs, providerInputProjection } from "./provider-input-projection"
 import { createHash } from "node:crypto"
 import { BotError } from "../../shared/bots/contracts"
 import { nativeBotWorkAudience, nativeBotWorkSource, type BotWorkItem } from "../../shared/bots/work"
@@ -15,12 +16,12 @@ import { readThreadMessagesPageInWorker } from "../thread-message-hydration/clie
 import { captureThreadIncarnation } from "../services/thread-incarnation"
 import { verifyWorkConversationThread, verifyWorkThreadMetadata } from "./conversation-link-authority"
 import { assertDetachedWorkDeliveryThread, readDesktopBotDelivery } from "./delivery-receipt"
-import { botHistoryInputProjection, type BotHistoryOwner } from "./history-input-projection"
+import type { BotHistoryOwner } from "./history-input-projection"
 import { createBotThreadReplyResolver } from "./thread-message-replies"
 import type { LocalBotHost } from "./host"
 import type { Message } from "../types"
 import { isVisibleTranscriptMessage } from "../../shared/checkpoint-transcript"
-import { cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
+import { admittedTranscriptContent, attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
 import { projectCoordinatorTranscriptNoise } from "../../shared/internal-notification-turn"
 import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { createChatSearchPlan } from "../../shared/chat-search-plan"
@@ -70,9 +71,10 @@ export function botHistoryMessageBody(message: Message, reply?: { id: string; or
     message.role === "user" && typeof message.content === "string"
       ? cleanUserAttachmentContentForDisplay(message.content)
       : message.content
+  const replyText = attachmentDisplayText(content) ?? content
   const parsed =
-    message.role === "user" && reply && typeof content === "string"
-      ? parseBotMessageReply(content)
+    message.role === "user" && reply && typeof replyText === "string"
+      ? parseBotMessageReply(replyText)
       : null
   if (
     parsed &&
@@ -80,7 +82,7 @@ export function botHistoryMessageBody(message: Message, reply?: { id: string; or
     parsed.reply.ordinal === reply.ordinal &&
     parsed.reply.role === reply.role
   )
-    content = parsed.message
+    content = admittedTranscriptContent(content, parsed.message)
   const projection = projectCoordinatorTranscriptNoise(message.role, content, message.tool_calls)
   if (projection.hidden) return null
   const plan = createChatSearchPlan(
@@ -182,9 +184,10 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
         messageId,
         incarnation: resolved.incarnation
       })
-      const inputProjections = botHistoryInputProjection(work.threadId, resolved.row, {
+      const botInputs = providerInputProjection(work.threadId, resolved.row, {
         botId: work.botId, workId: work.id
-      }) ?? ((ids: readonly string[]) => getHost().inputProjections(work.botId, work.threadId, ids))
+      }, ids => getHost().inputProjections(work.botId, work.threadId, ids))
+      const inputProjections = (ids: readonly string[]) => deliveredHistoryInputs(work.threadId, ids, botInputs)
       let entries: BotWorkHistoryEntry[], scanned: number, truncated: boolean, more: boolean
       let nextOrdinal: number | null, nextMessageId: string | null
       const migrationStatus = getLegacyCheckpointMigrationStatus(work.threadId)
@@ -243,7 +246,8 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
         entries = rows.flatMap((message) => {
           const content = message.role === "user" ? prepared.get(message.id) : undefined
           if (content === null || content === "") return []
-          const projected = botHistoryMessageBody(typeof content === "string" ? { ...message, content } : message,
+          const projected = botHistoryMessageBody(typeof content === "string"
+            ? { ...message, content: admittedTranscriptContent(message.content, content) } : message,
             replies?.get(message.id))
           if (!projected) return []
           return [

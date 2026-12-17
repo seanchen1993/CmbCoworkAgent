@@ -45,6 +45,7 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
   const [loading, setLoading] = useState(true)
   const [activeDraft, setActiveDraft] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const saveError = useRef<string | null>(null)
   const [attempt, retry] = useState(0)
   useEffect(() => {
     if (props.historyOnly) return undefined
@@ -52,7 +53,11 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
     let unbind: (() => void) | undefined
     void window.api.threads.get(threadId).then(row => {
       if (disposed || !row) return
-      unbind = bindDetachedBotThreadDraft(context, threadId, row, setError, () => setActiveDraft(false))
+      unbind = bindDetachedBotThreadDraft(context, threadId, row, cause => {
+        // The upload must see a failed storage write before returning the host's receipt.
+        saveError.current = cause
+        setError(cause)
+      }, () => setActiveDraft(false))
       setActiveDraft(Boolean(unbind))
     }).catch(() => {
       if (!disposed) setError("暂时无法恢复原任务的草稿，请重试。")
@@ -73,6 +78,7 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
       <button type="button" onClick={() => { setLoading(true); setError(null); retry(value => value + 1) }} className="ml-2 underline">重试</button>
     </div>}
     <ChatContainer {...props} threadId={threadId} restoredBotDraft={activeDraft} restoredBotDraftError={recoveryError}
+      restoredBotDraftSaveError={saveError}
       readOnlyReason={props.readOnlyReason ?? (hasResidentDraft ? null : recoveryError)} />
   </>
 }

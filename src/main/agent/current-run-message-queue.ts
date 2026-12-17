@@ -35,7 +35,7 @@ import { createMiddleware } from "langchain"
 import { randomUUID } from "crypto"
 import type { SkillUseBlockMetadata } from "../../shared/skill-use-block"
 import type { Message } from "../types"
-import { BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
+import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
 import {
   getCheckpointTranscriptMessageIdentity,
   isInternalNotificationMessage,
@@ -69,6 +69,7 @@ export interface CurrentRunQueuedMessage {
   allowTrustedTransportSkillMarker?: boolean
   /** Set only after the Bot's trusted submit preparation. Empty means omit the request anchor. */
   botPreparedUserRequest?: string
+  botAttachmentInput?: boolean
   /** Trusted Bot-only data, never a user instruction or permission grant. */
   peerFeedback?: { senderBotId: string; sourceTaskId: string; targetTaskId: string }
   /** Optional Bot work authority for admission and foreground command handoff. */
@@ -593,10 +594,11 @@ async function drainCurrentRunMessagesForInjection(
                   cmb_peer_feedback_source: message.peerFeedback
                 }
               }
-            : visibleContent !== message.content || message.botPreparedUserRequest !== undefined
+            : visibleContent !== message.content || message.botPreparedUserRequest !== undefined || message.botAttachmentInput !== undefined
               ? {
                 additional_kwargs: {
                   ...(visibleContent !== message.content ? { [VISIBLE_USER_MESSAGE_KEY]: visibleContent } : {}),
+                  ...(message.botAttachmentInput !== undefined ? { [BOT_ATTACHMENT_INPUT_KEY]: message.botAttachmentInput } : {}),
                   ...(message.botPreparedUserRequest !== undefined
                     ? { [BOT_PREPARED_USER_REQUEST_KEY]: message.botPreparedUserRequest } : {})
                 }

@@ -106,7 +106,8 @@ it("保留、发送和预览空间任务的桌面输入附件，校验附件属�
       expectedVersion: draft.version, operationId: "start" })
     const path = "/snapshot/report.txt"
     const attachment = host.retainInputFile(f.bot.id, {
-      filename: "report.txt", filePath: path, size: 6, truncated: false, content: "report", mimeType: "text/plain"
+      filename: "report.txt", filePath: path, size: 6, truncated: false, content: "report", mimeType: "text/plain",
+      textSource: { firstAuthorOffset: 0 }
     }, path, work.id)
     const id = attachment.botInputId!
     expect(host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, work.id)).toMatchObject({ id, workId: work.id })
@@ -118,6 +119,22 @@ it("保留、发送和预览空间任务的桌面输入附件，校验附件属�
     expect(() => host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, work.id, "other-message")).toThrow("此消息没有该附件")
     expect(() => host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, f.work("other-work").work.id))
       .toThrow("附件不属于此会话")
+
+    // The inline composer preflights and previews the same grant through different endpoints.
+    f.store.attachmentEndpoint = () => ({ modelId: "space-model", capability: "text" })
+    const input = { botId: f.bot.id, workId: work.id, inputIds: [id], userText: "核对附件" }
+    const recipients = await host.preflightAttachments(input)
+    const inline = f.store.enqueue({ botId: f.bot.id, workId: work.id, requestId: "space-inline",
+      inputFileIds: [id], message: input.userText, attachmentSubmission: {
+        userText: input.userText, recipients,
+        parts: [{ type: "attachment", attachmentId: id }, { type: "text", text: input.userText }]
+      } })
+    expect(inline).toMatchObject({ spaceId: config.spaceId, origin: { attachmentDelivery: recipients[0].scope } })
+    expect(host.desktopMessagePreviewInputs(f.bot.id, inline.requestId, work.id, "document"))
+      .toMatchObject([{ id, workId: work.id }])
+    await expect(host.preflightAttachments({ ...input, workId: undefined })).rejects.toThrow("附件不属于目标对话")
+    expect(() => host.desktopMessagePreviewInputs(f.bot.id, inline.requestId, undefined, "document"))
+      .toThrow("此消息没有可预览的附件")
   } finally {
     await host.stop()
   }

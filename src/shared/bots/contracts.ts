@@ -31,7 +31,7 @@ export interface BotRequestCheck {
 export interface BotRequestReceipt {
   requestId: string
   /** Acceptance is independent of execution success. No other conversation's data is returned. */
-  state: "accepted" | "conflict" | "absent" | "rejected" | "queued" | "admitting" | "withdrawn"
+  state: "accepted" | "conflict" | "absent" | "rejected" | "queued" | "admitting" | "withdrawn" | "unknown"
 }
 export const BOT_AVATAR_SHAPES = [
   "circle",
@@ -117,6 +117,8 @@ export type BotTaskState =
   | "superseded"
   | "outcome_unknown"
 
+export type BotAttachmentReceiptStatus = import("../attachment-delivery").AttachmentReceiptStatus
+
 export interface BotTask {
   /** Persisted owner of a consumed input receipt; not a separate execution. */
   injectedInto?: string
@@ -140,6 +142,8 @@ export interface BotTask {
   createdAt: number
   updatedAt: number
   origin: BotTaskOrigin
+  /** Host projection of the actual attachment executor, including a delegated skill worker. */
+  attachmentDeliveryStatus?: BotAttachmentReceiptStatus
 }
 
 /** Stable visibility of objects, independent of the per-request delivery grant. */
@@ -191,7 +195,7 @@ export interface BotExchangePage {
   before?: string
 }
 
-export type BotMessageOrigin = Pick<BotTask, "id" | "requestId" | "origin" | "state">
+export type BotMessageOrigin = Pick<BotTask, "id" | "requestId" | "origin" | "state" | "attachmentDeliveryStatus">
 
 export function botTaskStateLabel(state: BotTaskState): string {
   return {
@@ -205,6 +209,38 @@ export function botTaskStateLabel(state: BotTaskState): string {
     superseded: "已由新消息接续",
     outcome_unknown: "执行结果待确认"
   }[state]
+}
+
+export interface BotAttachmentRecipient {
+  fileSummaries?: import("../attachment-delivery").AttachmentFileSummary[]
+  botId: string
+  scope: import("../attachment-delivery").AttachmentDeliveryScope
+}
+
+export interface BotAttachmentSubmission {
+  parts?: import("../attachment-message-v2").AttachmentPartV2[]
+  excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
+  userText: string
+  allowTextOnly?: boolean
+  recipients: BotAttachmentRecipient[]
+}
+
+export interface BotAttachmentPreflight {
+  displayOnly?: boolean
+  excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
+  botId?: string
+  workId?: string
+  groupId?: string
+  targetBotIds?: string[]
+  inputIds: string[]
+  userText: string
+  mentions?: BotGroupMention[]
+  allowTextOnly?: boolean
+}
+
+export interface BotAttachmentDelivery extends BotAttachmentRecipient {
+  status: "pending" | "running" | "succeeded" | "failed" | "unknown"
+  attempt: number
 }
 
 export type BotTaskOrigin = {
@@ -226,6 +262,7 @@ export type BotTaskOrigin = {
       controlMode?: "takeover"
       /** Verified selection for this parent turn, also retained for transcript rendering. */
       workReference?: import("./work-reference").BotWorkReference
+      attachmentLayoutVersion?: 2
       replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role"> & {
         /** Host-validated quote transferred from another thread; never a local jump target. */
         sourceThreadId?: string
@@ -238,12 +275,24 @@ export type BotTaskOrigin = {
       /** Host receipt from this submission's actual prompt preparation. */
       allowedInputFileIds?: string[]
       imageAdmission?: "pending" | "accepted" | "withdrawn"
+      attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
+      attachmentSubmission?: BotAttachmentSubmission
+      /** The admitted body exactly matches the compiled attachment layout. */
+      attachmentDisplayAdmitted?: true
+      attachmentDeliveryConfirmed?: true
+      attachmentTargetTaskId?: string
+      attachmentTransport?: "started" | "unknown" | "rejected"
       explicitSkill?: import("./skill-selection").BotSkillSelection
     }
   | { kind: "introduction" }
   | {
       kind: "work"
+      attachmentDisplayAdmitted?: true
+      attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       sourceTaskId: string
+      /** The worker owns the actual model request for the desktop skill router's frozen submission. */
+      attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope
+      attachmentDeliveryConfirmed?: true
       /** Present on new dispatches; their message is the actual Bot-authored instruction. */
       dispatch?: "create" | "follow_up" | "repair"
       /** Host-owned original execution request for a bounded automatic repair. */
@@ -337,8 +386,18 @@ export type BotTaskOrigin = {
       fixedReminder?: import("./schedule-observation").BotScheduledFixedReminder
     }
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
-  | { kind: "group"; groupId: string; messageId: string }
+  | { kind: "group"; groupId: string; messageId: string
+      attachmentLayoutVersion?: 2
+      groupInputFiles?: true; allowedInputFileIds?: string[]; attachmentAccessRevoked?: true
+      attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
+      attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope; attachmentDeliveryConfirmed?: true }
 )
+
+export function usesBotAttachmentLayout(origin: BotTaskOrigin | undefined): boolean {
+  if (origin?.kind === "user") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentSubmission?.parts)
+  if (origin?.kind === "group") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts)
+  return origin?.kind === "work" && Boolean(origin.attachmentParts)
+}
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
   return (
@@ -385,12 +444,17 @@ export interface BotGroupMessage {
   authorBotId: string | null
   text: string
   mentions?: BotGroupMention[]
+  attachmentLayoutVersion?: 2
   /** Resolved by the host from this group's persisted message, never caller-supplied quote text. */
-  replyTo?: { id: string; ordinal: number; authorBotId: string | null; text: string }
+  replyTo?: { id: string; ordinal: number; authorBotId: string | null; text: string; attachmentLayoutVersion?: 2 }
   createdAt: number
   exchange?: { taskId: string; botId: string }
   files?: BotDeliveredFile[]
   hasInputImages?: true
+  /** Display labels only. A local message receipt is still required to load a preview. */
+  inputFileNames?: string[]
+  inputFileInfoPositions?: number[]
+  attachmentDeliveries?: BotAttachmentDelivery[]
   /** A group transcript entry; answers are read from the exact original Runtime receipt. */
   question?: {
     taskId: string
@@ -414,6 +478,8 @@ export type BotMessageMention = Omit<BotGroupMention, "botId"> &
     | { kind: "group"; groupId: string; groupSource?: "app" | "zhaohu"; botId?: never }
   )
 export interface SendBotGroupMessageInput {
+  literalAttachments?: true
+  attachmentSubmission?: BotAttachmentSubmission
   inputImageIds?: string[]
   groupId: string
   requestId: string
@@ -490,6 +556,7 @@ export interface BotSchedule extends BotScheduleInput {
 export interface SendBotMessageInput {
   /** A task the user is discussing in the main conversation. Mutually exclusive with workId. */
   workReference?: import("./work-reference").BotWorkReference
+  attachmentSubmission?: BotAttachmentSubmission
   /** Older desktop drafts retained this run ID. Never replay them as new task turns. */
   supplementRunId?: string
   botId: string
@@ -510,6 +577,7 @@ export interface SendBotMessageInput {
 
 /** A bounded reference resolved from this Bot's existing durable private transcript. */
 export interface BotMessageReply {
+  attachmentLayoutVersion?: 2
   id: string
   ordinal: number
   role: "user" | "assistant"
@@ -702,10 +770,16 @@ export interface BotClient {
     groupId?: string,
     workId?: string
   ): Promise<import("../file-attachment").FileAttachment[]>
+  previewDocument?(scope: import("../attachment-preview").BotPreviewScope,
+    query: import("../attachment-preview").SentDocumentQuery): Promise<import("../attachment-preview").SentDocument | null>
+  previewFigures?(scope: import("../attachment-preview").BotPreviewScope,
+    query: import("../attachment-preview").PreviewQuery): Promise<import("../attachment-preview").PreviewFigure[]>
   readGroupMessageImages?(groupId: string, messageId: string): Promise<import("../file-attachment").DraftAttachmentImage[]>
   readAttachmentImages?(
     botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string
   ): Promise<import("../file-attachment").DraftAttachmentImage[]>
+  inspectWorkspaceMention?(botId: string, threadId: string, fileId: string, maxChars: number, workId?: string, existingBytes?: number):
+    Promise<import("../file-attachment").WorkspaceMentionInspection>
   /** Retain a selected file from the exact local Bot conversation's workspace. */
   attachWorkspaceFile?(
     botId: string, threadId: string, fileId: string, maxChars: number, workId?: string
@@ -796,6 +870,9 @@ export interface BotClient {
   removeGroup(groupId: string, expectedVersion: number): Promise<void>
   groupMessages(groupId: string, cursor?: BotGroupHistoryCursor): Promise<BotGroupMessage[]>
   sendGroup(input: SendBotGroupMessageInput): Promise<void>
+  preflightAttachments(input: BotAttachmentPreflight): Promise<BotAttachmentRecipient[]>
+  queryGroupAttachmentSubmission(groupId: string, requestId: string): Promise<"accepted" | "absent">
+  retryGroupAttachment(groupId: string, messageId: string, botId: string, attempt: number): Promise<void>
   create(input: CreateBotInput): Promise<BotDefinition>
   update(input: UpdateBotInput): Promise<BotDefinition>
   remove(botId: string, expectedVersion: number): Promise<void>

@@ -1,3 +1,5 @@
+import { createFileJobsBridge } from "./file-jobs"
+import type { SidebarGuard, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
 import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
@@ -55,10 +57,12 @@ import type {
   ProjectAnalysisAgentResponse
 } from "../shared/project-analysis-agent"
 import type {
+  RunAnalysisExportRequest,
+  RunAnalysisExportResult
+} from "../shared/project-run-analysis-metrics"
+import type {
   RunAnalysisData,
   RunAnalysisOptions,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   RunAnalysisRange,
   RunAnalysisSessionRequest,
   RunAnalysisStages,
@@ -654,6 +658,8 @@ async function invokeProjectAgent<T>(
 }
 
 const api = {
+  disabledAttachmentV2Writes: process.env.CMB_ATTACHMENT_V2_DISABLED ?? "",
+  disabledAttachmentD41: process.env.CMB_ATTACHMENT_D41_DISABLED === "1",
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>
@@ -708,6 +714,9 @@ const api = {
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
+      legacyFrozenImageReplay?: true,
       referencedDesignSnapshotIds?: string[]
     ): (() => void) => {
       const ambientChannel = command
@@ -743,6 +752,9 @@ const api = {
           coordinatorInternalNotification,
           userMessageId,
           chatImages,
+          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : attachmentInputs?.partsV2
+            ? { attachmentPresentationV2: attachmentInputs } : {}),
+          ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {}),
           ...(referencedDesignSnapshotIds?.length ? { referencedDesignSnapshotIds } : {})
         })
       }
@@ -1145,10 +1157,10 @@ const api = {
       return () => ipcRenderer.removeListener("threads:chatProjectChanged", listener)
     },
     workspaceProjects: (): Promise<Record<string, ChatProject>> => ipcRenderer.invoke("threads:workspaceProjects"),
-    setWorkspaceProject: (path: string, project: ChatProject | null): Promise<void> =>
-      ipcRenderer.invoke("threads:setWorkspaceProject", path, project),
-    setChatProject: (id: string, project: ChatProject | null): Promise<void> =>
-      ipcRenderer.invoke("threads:setChatProject", id, project),
+    setWorkspaceProject: (path: string, project: ChatProject | null, guard?: SidebarGuard): Promise<void> =>
+      ipcRenderer.invoke("threads:setWorkspaceProject", path, project, guard),
+    setChatProject: (id: string, project: ChatProject | null, guard?: SidebarGuard): Promise<void> =>
+      ipcRenderer.invoke("threads:setChatProject", id, project, guard),
     searchEnabled: process.env.CMB_DISABLE_THREAD_SEARCH !== "1",
     searchStart: (request: ThreadSearchStartRequest): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-start", request),
     searchContinue: (cursor: string): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-continue", cursor),
@@ -1181,6 +1193,18 @@ const api = {
       }
       return threads
     },
+    sidebarEnabled: process.env.CMB_DISABLE_CHAT_SIDEBAR !== "1",
+    onSidebarInvalidated: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on("threads:sidebar-invalidated", listener)
+      return () => { ipcRenderer.removeListener("threads:sidebar-invalidated", listener) }
+    },
+    sidebarPreferences: (): Promise<SidebarPreferences> =>
+      ipcRenderer.invoke("threads:sidebar-preferences"),
+    sidebarChange: (request: SidebarWrite): Promise<SidebarPreferences> =>
+      ipcRenderer.invoke("threads:sidebar-change", request),
+    sidebarPage: (query: SidebarQuery, session: string): Promise<ThreadSummaryPage> =>
+      ipcRenderer.invoke("threads:sidebar-page", query, session),
     listPage: (options?: ThreadSummaryPageOptions): Promise<ThreadSummaryPage> => {
       return ipcRenderer.invoke("threads:list-page", options)
     },
@@ -1193,22 +1217,22 @@ const api = {
     ): Promise<Thread | null> => {
       return ipcRenderer.invoke("threads:get", threadId, options)
     },
-    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject): Promise<Thread> => {
-      return ipcRenderer.invoke("threads:create", metadata, newWorkspaceProject)
+    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject, guard?: SidebarGuard): Promise<Thread> => {
+      return ipcRenderer.invoke("threads:create", metadata, newWorkspaceProject, guard)
     },
     fork: (params: ThreadForkParams): Promise<ThreadForkResponse> => {
       return ipcRenderer.invoke("threads:fork", params)
     },
-    listForkableCheckpoints: (threadId: string): Promise<ForkableCheckpoint[]> => {
-      return ipcRenderer.invoke("threads:list-forkable-checkpoints", threadId)
+    listForkableCheckpoints: (threadId: string, guard?: SidebarGuard): Promise<ForkableCheckpoint[]> => {
+      return ipcRenderer.invoke("threads:list-forkable-checkpoints", threadId, guard)
     },
     resolveForkCheckpointForMessage: (
       params: ThreadForkCheckpointForMessageParams
     ): Promise<ForkableCheckpoint | null> => {
       return ipcRenderer.invoke("threads:resolve-fork-checkpoint-for-message", params)
     },
-    update: (threadId: string, updates: Partial<Thread>): Promise<Thread> => {
-      return ipcRenderer.invoke("threads:update", { threadId, updates })
+    update: (threadId: string, updates: Partial<Thread>, guard?: SidebarGuard): Promise<Thread> => {
+      return ipcRenderer.invoke("threads:update", { threadId, updates, sidebarGuard: guard })
     },
     patchMetadata: (threadId: string, patch: ThreadMetadataPatch): Promise<Thread> => {
       return ipcRenderer.invoke("threads:patchMetadata", { threadId, patch })
@@ -1289,9 +1313,9 @@ const api = {
       return ipcRenderer.invoke("threads:exportSession", target.threadId, target)
     },
     exportSession: (
-      threadId: string
+      threadId: string, guard?: SidebarGuard
     ): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> => {
-      return ipcRenderer.invoke("threads:exportSession", threadId)
+      return ipcRenderer.invoke("threads:exportSession", threadId, undefined, guard)
     },
     getHistory: (threadId: string): Promise<unknown[]> => {
       return ipcRenderer.invoke("threads:history", threadId)
@@ -1497,6 +1521,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1516,6 +1542,8 @@ const api = {
           name: string
           baseUrl: string
           model: string
+          inputModalities?: ("text" | "image")[]
+          inputModalitiesDeclared?: boolean
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
@@ -1537,6 +1565,8 @@ const api = {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1554,6 +1584,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1576,6 +1608,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1625,6 +1659,8 @@ const api = {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1640,6 +1676,7 @@ const api = {
       return ipcRenderer.invoke("models:setCustomConfig", config) as Promise<void>
     },
     upsertCustomConfig: (config: {
+      inputModalitiesDeclared?: boolean
       inputModalities?: ("text" | "image")[]
       id?: string
       name: string
@@ -2347,14 +2384,25 @@ const api = {
     }
   },
   file: {
+    ...createFileJobsBridge(),
     readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
+    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) =>
+      ipcRenderer.invoke("workspace:previewMessageDocument", request, query),
+    previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
+      ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
+    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) =>
+      ipcRenderer.invoke("workspace:preflightAttachmentDelivery", request),
+    previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) =>
+      ipcRenderer.invoke("workspace:previewDraftFigures", request, query),
     readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>
       ipcRenderer.invoke("workspace:readMessageChatImages", request),
     updateImageOwners: (request: ChatImageOwnerRequest): Promise<void> =>
       ipcRenderer.invoke("workspace:updateChatImageOwners", request),
     chatImageSubmissionStatus: (request: ChatImageStatusRequest): Promise<ChatImageSubmissionStatus> =>
       ipcRenderer.invoke("workspace:chatImageSubmissionStatus", request),
+    inspectMentionAttachment: (request: WorkspaceChatImageRequest, modelId?: string) =>
+      ipcRenderer.invoke("workspace:inspectMentionAttachment", request, modelId),
     attachWorkspaceImage: (request: WorkspaceChatImageRequest): Promise<ParsedAttachment> =>
       ipcRenderer.invoke("workspace:attachChatImage", request),
     parseSelected: (
@@ -2389,8 +2437,8 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseBytes", request)
     },
-    select: (kind?: AttachmentPickerKind): Promise<AttachmentFileSelectionResult> => {
-      return ipcRenderer.invoke("file:select", kind)
+    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope): Promise<AttachmentFileSelectionResult> => {
+      return scope && typeof scope === "object" ? ipcRenderer.invoke("file-jobs:select", scope) : ipcRenderer.invoke("file:select", scope)
     },
     selectDirectory: (options?: {
       title?: string
@@ -2815,10 +2863,10 @@ const api = {
       }
     },
     listenToThreadActivity: (
-      callback: (activity: { threadId: string; type: string }) => void
+      callback: (activity: { threadId: string; type: string; internalNotificationTurn?: boolean }) => void
     ): (() => void) => {
       const channel = "scheduler:thread-activity"
-      const handler = (_: unknown, activity: { threadId: string; type: string }): void => {
+      const handler = (_: unknown, activity: Parameters<typeof callback>[0]): void => {
         callback(activity)
       }
       ipcRenderer.on(channel, handler)
@@ -4077,21 +4125,15 @@ const api = {
       ipcRenderer.invoke("dashboard:markCommitPushed", ticket, pushedAt),
     isAwardsAdmin: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isAwardsAdmin"),
     isSkillEvalAllowed: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isSkillEvalAllowed"),
-    awardsSkillContributions: (
-      range: { from: string; to: string },
-      skillNames: string[]
-    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:awardsSkillContributions", range, skillNames),
-    awardsUserApplications: (range: {
-      from: string
-      to: string
-    }): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:awardsUserApplications", range),
-    awardsTeamBenchmark: (range: {
-      from: string
-      to: string
-    }): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:awardsTeamBenchmark", range),
+    awardsReport: (
+      range: import("../shared/dashboard-awards").AwardRange,
+      skillNames: string[],
+      rooms: string[]
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/dashboard-awards").AwardReport
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:awardsReport", range, skillNames, rooms),
     awardsTeamSkillCoverage: (
       range: { from: string; to: string },
       groups: Array<{ shi: string; skillNames: string[] }>
@@ -4272,12 +4314,12 @@ const api = {
       options?: RunAnalysisOptions
     ): Promise<{ success: boolean; data?: RunAnalysisData; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeRunAnalysis", range, options),
-    projectModeRunAnalysisExportStages: (
+    projectModeRunAnalysisExport: (
       range: RunAnalysisRange,
       options: RunAnalysisOptions,
-      request: RunAnalysisStageExportRequest
-    ): Promise<{ success: boolean; data?: RunAnalysisPluginStages[]; error?: string }> =>
-      ipcRenderer.invoke("dashboard:projectModeRunAnalysisExportStages", range, options, request),
+      request: RunAnalysisExportRequest
+    ): Promise<RunAnalysisExportResult> =>
+      ipcRenderer.invoke("dashboard:projectModeRunAnalysisExport", range, options, request),
     projectModeRunAnalysisStages: (
       request: RunAnalysisSessionRequest
     ): Promise<{ success: boolean; data?: RunAnalysisStages; error?: string }> =>
@@ -4531,7 +4573,7 @@ const api = {
     userProfiles: (
       sapIds: string[],
       options?: {
-        family?: "dashboard-market" | "project-mode-market" | "harness-market" | "customize-market"
+        family?: "dashboard-market" | "project-mode-market" | "awards-market" | "harness-market" | "customize-market"
       }
     ): Promise<{
       success: boolean
@@ -4682,12 +4724,7 @@ const api = {
     }): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("dashboard:exportUserTraces", payload),
     exportExcel: (
-      sheets: Array<{
-        name: string
-        header: string[]
-        rows: (string | number)[][]
-        summaryRows?: (string | number)[][]
-      }>,
+      sheets: import("../shared/dashboard-excel").DashboardExcelSheet[],
       options?: { fileName?: string }
     ): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("dashboard:exportExcel", sheets, options)

@@ -103,7 +103,7 @@ interface SchedulerDependencies {
 const defaultDependencies: SchedulerDependencies = {
   getThread: getThreadMetadataRow,
   startRun: startAgentRun,
-  getDelivery: createManagedTransportAgentRunDelivery,
+  getDelivery: () => createManagedTransportAgentRunDelivery({ internalNotificationTurn: true }),
   createRunId: () => randomUUID(),
   isCoordinatorModeForcedByEnvironment,
   setTimer: (callback, delayMs) => setTimeout(callback, delayMs),

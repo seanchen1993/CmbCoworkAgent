@@ -3,7 +3,7 @@
  * `workflow_progress` custom stream events emitted by the main process.
  */
 
-import { WORKFLOW_CARD_LIMIT, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../../shared/workflow-card"
+import { WORKFLOW_CARD_LIMIT, workflowResultIsString, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../../shared/workflow-card"
 import { workflowDraftDiagnostic } from "./tool-call-display-state"
 
 export interface WorkflowAgentView {
@@ -18,6 +18,15 @@ export interface WorkflowAgentView {
   promptPreview?: string
   /** Truncated final text — drill-down: what it returned. */
   resultPreview?: string
+  /** Compact cards discard the preview but can retain its JSON string type. */
+  resultIsString?: boolean
+}
+
+export { workflowResultIsString }
+
+export function compactWorkflowAgentView(agent: WorkflowAgentView): WorkflowAgentView {
+  const { agentIndex, label, phase, status, durationMs, outputTokens, error } = agent
+  return { agentIndex, label, phase, status, durationMs, outputTokens, error, resultIsString: workflowResultIsString(agent) }
 }
 
 export interface WorkflowRunStatsView {
@@ -103,8 +112,7 @@ export function rememberCompletedWorkflowCard(
   cards.set(run.runId, {
     callKey, startedAtMs: run.startedAtMs, status: run.status, phases: run.phases, currentPhase: run.currentPhase,
     phaseHistory: run.phaseHistory,
-    agents: run.agents.map(({ agentIndex, label, phase, status, durationMs, outputTokens, error }) =>
-      ({ agentIndex, label, phase, status, durationMs, outputTokens, error })),
+    agents: run.agents.map(compactWorkflowAgentView),
     error: run.error, warning: run.warning, worktreeReadError: run.worktreeReadError, worktreeCount: run.worktrees.length
   })
   if (cards.size > WORKFLOW_CARD_LIMIT) cards.delete(cards.keys().next().value!)

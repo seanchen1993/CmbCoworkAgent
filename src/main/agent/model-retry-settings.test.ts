@@ -34,6 +34,37 @@ describe("managed session model retries", () => {
     })
   })
 
+  it.each([false, true])("never retries an unconfirmed attachment (managed=%s)", async managed => {
+    const send = vi.fn(async () => new Response(null, { status: 433 }))
+    vi.stubGlobal("fetch", send)
+    const delivery = { attempt: vi.fn(), confirmed: vi.fn(), rejected: vi.fn() }
+    const onRetry = vi.fn()
+    const request = createRetryingFetch({ isManagedSession: () => managed, onRetry }, 4, { delivery })
+    expect((await request(endpoint)).status).toBe(433)
+    expect(delivery.attempt).toHaveBeenCalledOnce()
+    expect(delivery.confirmed).not.toHaveBeenCalled()
+    expect(delivery.rejected).toHaveBeenCalledWith(433)
+    await expect(request(endpoint)).rejects.toThrow("待核对")
+    expect(onRetry).not.toHaveBeenCalled()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("rechecks attachment access on managed retries after the first receipt", async () => {
+    const send = vi.fn(async () => new Response(null, { status: 503 }))
+    vi.stubGlobal("fetch", send)
+    const delivery = { previouslyConfirmed: true, attempt: vi.fn() }
+    const validateImageAccess = vi.fn().mockImplementationOnce(() => {}).mockImplementation(() => {
+      throw new Error("revoked")
+    })
+    const request = createRetryingFetch({ isManagedSession: () => true }, 1, { delivery, validateImageAccess })
+    const result = request(endpoint)
+    await vi.runAllTimersAsync()
+    expect((await result).status).toBe(403)
+    expect(validateImageAccess).toHaveBeenCalledTimes(2)
+    expect(send).toHaveBeenCalledOnce()
+    expect(delivery.attempt).not.toHaveBeenCalled()
+  })
+
   it.each(["api", "pro", "ultra"])("shares one hour across mixed errors on %s", async (model) => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
     vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })

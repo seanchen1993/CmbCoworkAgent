@@ -72,6 +72,7 @@ vi.mock("../components/bots/BotActivity", () => ({ BotActivity: () => null }))
 vi.mock("../components/bots/BotMentionLabel", () => ({ BotMentionLabel: () => null }))
 vi.mock("../components/bots/BotQuestionHistory", () => ({ BotQuestionHistory: () => null }))
 vi.mock("./resource-preview-events", () => ({
+  reservePreviewIntent: () => 42,
   beginOpenResourcePreviewIntent: () => 42,
   emitOpenResourcePreview: previews.open
 }))

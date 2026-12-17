@@ -1,24 +1,19 @@
 import * as XLSX from "xlsx"
 import {
-  addStageTurnCounts,
-  emptyStageTurnCounts,
-  runAnalysisKey,
   RUN_ANALYSIS_MEMBERSHIP_LABELS,
   RUN_ANALYSIS_NOTES,
-  type RunAnalysisData,
-  type RunAnalysisPluginStages,
-  type StageTurnCounts
-} from "../../../../shared/project-run-analysis"
+  type RunAnalysisData
+} from "../../shared/project-run-analysis"
 import {
   formatRunAnalysisExportTime,
   runAnalysisExportRows,
   runAnalysisFilterChips,
   RUN_ANALYSIS_SORT_LABELS,
   type RunAnalysisMatch,
-  type RunAnalysisProjectMatch,
-  type RunAnalysisFilters,
-  type RunAnalysisSort
-} from "./project-run-analysis-view"
+  type RunAnalysisExportRequest,
+  filterRunAnalysis,
+  groupRunAnalysis
+} from "../../shared/project-run-analysis-metrics"
 
 type Row = Record<string, unknown>
 function tableSheet(rows: Row[]): XLSX.WorkSheet {
@@ -63,11 +58,7 @@ function pluginSheetName(adapter: string | null, existing: string[]): string {
   }
 }
 
-function pluginFeatureRows(
-  data: RunAnalysisData,
-  matches: RunAnalysisMatch[],
-  stages: RunAnalysisPluginStages["stages"]
-): Row[] {
+function pluginFeatureRows(data: RunAnalysisData, matches: RunAnalysisMatch[]): Row[] {
   const stageNames = new Set<string | null>()
   for (const id of new Set(matches.map(({ row }) => row.projectId))) {
     const catalog = data.workflowStageNamesByProject
@@ -75,32 +66,25 @@ function pluginFeatureRows(
       for (const name of catalog[id]) stageNames.add(name)
     }
   }
-  const byFeature = new Map<string, Map<string | null, StageTurnCounts>>()
   const historicalNames = new Set<string>()
-  for (const stage of stages) {
-    const key = runAnalysisKey(stage.projectId, stage.featureSlug)
-    const counts = byFeature.get(key) ?? new Map<string | null, StageTurnCounts>()
-    if (counts.has(stage.nodeName)) throw new Error("特性阶段数据重复，请刷新后重新导出")
-    counts.set(stage.nodeName, stage)
-    byFeature.set(key, counts)
-    if (stage.nodeName !== null && !stageNames.has(stage.nodeName))
-      historicalNames.add(stage.nodeName)
+  let hasUnknownStage = false
+  for (const { row } of matches) {
+    for (const { nodeName } of row.stageTurns ?? []) {
+      if (nodeName === null) hasUnknownStage = true
+      else if (!stageNames.has(nodeName)) historicalNames.add(nodeName)
+    }
   }
   for (const name of [...historicalNames].sort((a, b) => a.localeCompare(b, "zh-CN")))
     stageNames.add(name)
   let unknown = "未记录阶段"
-  if (stages.some((stage) => stage.nodeName === null)) {
+  if (hasUnknownStage) {
     while (stageNames.has(unknown)) unknown += "（缺失）"
     stageNames.add(null)
   }
 
   const details = runAnalysisExportRows(data, matches)
-  const zero = emptyStageTurnCounts()
-  const rows = matches.map(({ row }, i) => {
-    const key = runAnalysisKey(row.projectId, row.featureSlug)
-    const counts = byFeature.get(key)
-    byFeature.delete(key)
-    const total = emptyStageTurnCounts()
+  return matches.map(({ row }, i) => {
+    const counts = new Map(row.stageTurns?.map((stage) => [stage.nodeName, stage]))
     // Lead with the feature identity and its stage columns, then the existing detail fields.
     const result: Row = {
       项目名称: row.projectName,
@@ -108,60 +92,23 @@ function pluginFeatureRows(
       特性名称: row.featureTitle
     }
     for (const stage of stageNames) {
-      const turns = counts?.get(stage) ?? zero
-      addStageTurnCounts(total, turns)
+      const turns = counts.get(stage)
       const name = stage ?? unknown
-      result[`${name} · 主对话（轮）`] = turns.conversationCount
-      result[`${name} · 节点完成后（次）`] = observedCount(
-        turns.conversationCount,
-        turns.nodeStatusReported,
-        turns.completedNode
-      )
-      result[`${name} · 无 Skill 归因（次）`] = observedCount(
-        turns.conversationCount,
-        turns.skillAttributionReported,
-        turns.unattributedSkill
-      )
+      result[`${name} · 主对话（轮）`] = turns?.conversationCount ?? 0
+      result[`${name} · 节点完成后（次）`] = turns ? turns.completedNodeConversationCount : 0
+      result[`${name} · 无 Skill 归因（次）`] = turns ? turns.unattributedSkillConversationCount : 0
     }
-    // Validate each feature separately: offsetting discrepancies can cancel in a plugin total.
-    if (
-      total.conversationCount !== row.conversationCount ||
-      observedCount(total.conversationCount, total.nodeStatusReported, total.completedNode) !==
-        row.completedNodeConversationCount ||
-      observedCount(
-        total.conversationCount,
-        total.skillAttributionReported,
-        total.unattributedSkill
-      ) !== row.unattributedSkillConversationCount
-    )
-      throw new Error("对话数据已更新，请刷新项目分析后重新导出")
     return Object.assign(result, details[i])
   })
-  if (byFeature.size) throw new Error("特性名单已变化，请刷新后重新导出")
-  return rows
 }
 
-function observedCount(turns: number, reported: number, count: number): number | null {
-  return turns > 0 && reported === 0 ? null : count
-}
-
-export function downloadRunAnalysisWorkbook({
-  data,
-  matches,
-  groups,
-  filters,
-  sort,
-  desc,
-  plugins
-}: {
-  data: RunAnalysisData
-  matches: RunAnalysisMatch[]
-  groups?: RunAnalysisProjectMatch[]
-  filters: RunAnalysisFilters
-  sort: RunAnalysisSort
-  desc: boolean
-  plugins: RunAnalysisPluginStages[]
-}): void {
+export function buildRunAnalysisWorkbook(
+  data: RunAnalysisData,
+  { filters, sort, desc, mode }: RunAnalysisExportRequest
+) {
+  const matches = filterRunAnalysis(data, filters, sort, desc)
+  if (!matches.length) throw new Error("当前筛选范围已无匹配记录，请刷新项目分析")
+  const groups = mode === "project" ? groupRunAnalysis(data, matches, sort, desc) : undefined
   const book = XLSX.utils.book_new()
   const appendRows = (name: string, rows: Row[]) => {
     const sheet = tableSheet(rows)
@@ -235,18 +182,18 @@ export function downloadRunAnalysisWorkbook({
     if (rows) rows.push(match)
     else byPlugin.set(match.row.adapterName, [match])
   }
-  for (const { adapterName, stages } of plugins.sort((a, b) =>
-    (a.adapterName ?? "").localeCompare(b.adapterName ?? "", "zh-CN")
-  )) {
-    const pluginMatches = byPlugin.get(adapterName)
-    if (!pluginMatches) throw new Error("插件名单已变化，请刷新项目分析后重新导出")
-    byPlugin.delete(adapterName)
+  const plugins = [...byPlugin].sort(([a], [b]) => (a ?? "").localeCompare(b ?? "", "zh-CN"))
+  for (const [adapterName, pluginMatches] of plugins) {
     const sheet = appendRows(
       pluginSheetName(adapterName, book.SheetNames),
-      pluginFeatureRows(data, pluginMatches, stages)
+      pluginFeatureRows(data, pluginMatches)
     )
     if (sheet["!ref"]) sheet["!autofilter"] = { ref: sheet["!ref"] }
   }
-  if (byPlugin.size) throw new Error("插件阶段数据不完整，请刷新后重新导出")
-  XLSX.writeFile(book, `项目分析-${new Date(data.dataAsOf).toISOString().slice(0, 10)}.xlsx`)
+  return {
+    buffer: XLSX.write(book, { type: "buffer", bookType: "xlsx" }) as Buffer,
+    fileName: `项目分析-${new Date(data.dataAsOf).toISOString().slice(0, 10)}`,
+    matchedCount: matches.length,
+    pluginCount: plugins.length
+  }
 }

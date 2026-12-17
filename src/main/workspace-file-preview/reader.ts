@@ -1,4 +1,5 @@
 import path from "node:path"
+import { MAX_ATTACHMENT_DOCUMENT_BYTES } from "../../shared/file-attachment"
 import { realpath } from "node:fs/promises"
 import { assertOriginalContent } from "../services/market-content"
 import {
@@ -12,9 +13,9 @@ import type { WorkspaceFilePreviewWorkerSource } from "./protocol"
 import {
   openStableFileHandle,
   readStableFileHandleBounded,
+  StableBoundedReadError,
   type StableFileHandle
 } from "../services/stable-file-handle"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
 
 export interface ResolvedPreviewFile {
   resolvedPath: string
@@ -273,18 +274,32 @@ export async function readPreviewTextPage(
         throw new Error("Office 预览仅支持从文件起始读取 DOCX、XLSX")
       }
       // Keep archive/parser dependencies out of ordinary text-preview startup.
-      const [{ assertBoundedOfficeArchive }, { parseOfficePreview }] = await Promise.all([
-        import("../file-parser"),
-        import("./office-preview")
-      ])
+      const [{ assertBoundedOfficeArchive, verifyOfficeEntries }, { parseOfficePreview }] =
+        await Promise.all([import("../file-parser"), import("./office-preview")])
       throwIfCancelled(cancellation)
-      const bytes = await readStableFileHandleBounded(file, MAX_ATTACHMENT_FILE_BYTES)
-      assertBoundedOfficeArchive(bytes)
-      throwIfCancelled(cancellation)
-      const office = await parseOfficePreview(bytes, file.filePath, () =>
-        throwIfCancelled(cancellation)
+      const bytes = await readStableFileHandleBounded(file, MAX_ATTACHMENT_DOCUMENT_BYTES).catch(
+        (error) => {
+          if (error instanceof StableBoundedReadError && error.failure !== "changed") {
+            error.message = `Office 文件超过 ${MAX_ATTACHMENT_DOCUMENT_BYTES / 1024 / 1024} MiB 预览上限，请保存原文件查看。`
+          }
+          throw error
+        }
       )
-      throwIfCancelled(cancellation)
+      const check = () => throwIfCancelled(cancellation)
+      check()
+      verifyOfficeEntries(assertBoundedOfficeArchive(bytes), false, check)
+      const office = await parseOfficePreview(bytes, file.filePath, check, true).catch((error) => {
+        check()
+        if (
+          error instanceof Error &&
+          /^(Office 预览内容|工作表|文档内容过多|XLSX )/.test(error.message)
+        )
+          throw error
+        throw new Error("Office 文档无法解析，请检查文件格式和内容是否完整。")
+      })
+      check()
+      await file.assertPathIdentity()
+      check()
       return {
         resolvedPath: file.filePath,
         result: {

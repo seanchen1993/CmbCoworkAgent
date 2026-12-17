@@ -28,7 +28,8 @@ import {
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import { isBotSkill, type BotSkillSelection } from "../../../../shared/bots/skill-selection"
-import { botTaskPreview } from "@/lib/bot-task-view"
+import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
+import { botTaskPreview, botVisualAdmissions } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
 import { BotMessageFilePreview } from "./BotMessageFilePreview"
@@ -147,6 +148,7 @@ export function BotConversation({
   useEffect(() => { onReadyChange?.(ready) }, [onReadyChange, ready])
   const [error, setError] = useState<string | null>(null)
   const [draftStorageError, setDraftStorageError] = useState<string | null>(null)
+  const savedDraftError = useRef<string | null>(null)
   const [workSettingsError, setWorkSettingsError] = useState<string | null>(null)
   const [workSettingsRetry, setWorkSettingsRetry] = useState(0)
   const threadContext = useThreadContext()
@@ -267,7 +269,7 @@ export function BotConversation({
       }
       if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
       setError(null)
-      const { message, inputFileIds, explicitSkill, mentions } = getQueuedBotWorkCreationInput(draft)
+      const { message, inputFileIds, explicitSkill, mentions, attachmentSubmission } = getQueuedBotWorkCreationInput(draft)
       if (message.length > 30_000) throw new Error("新任务的交办正文不能超过 30000 字符。")
       const workspace: BotWorkWorkspaceRequest | undefined = "projectId" in target
         ? { kind: "project", projectId: target.projectId }
@@ -300,6 +302,7 @@ export function BotConversation({
       if (!committed) return
       const result = await client.works.create({
         botId: bot.id, operationId: draft.id, title: target.title, goal: message, inputFileIds, explicitSkill,
+        ...(attachmentSubmission ? { attachmentSubmission } : {}),
         ...(mentions?.length ? { mentions } : {}),
         ...(workspace ? { workspace } : {})
       })
@@ -418,7 +421,10 @@ export function BotConversation({
             bot.id,
             threadId,
             (message) => {
-              if (!disposed) setDraftStorageError(message)
+              if (!disposed) {
+                savedDraftError.current = message
+                setDraftStorageError(message)
+              }
             },
             projectId ? `project-thread:${threadId}` : workId,
             draftThreadCreatedAt === undefined ? undefined : {
@@ -472,20 +478,15 @@ export function BotConversation({
   const conversationTasks = workId ? tasks : tasks.filter(task =>
     task.origin.kind !== "work_result" || !task.origin.review)
   const running = conversationTasks.find(active)
-  const queued = conversationTasks.filter((task) => task.state === "queued")
-  const visualAdmissions = useMemo(() => {
-    const states = new Map(sender.visualAdmissions)
-    for (const task of tasks) {
-      if (task.threadId !== threadId) continue
-      if (task.origin.kind !== "user" || task.origin.imageAdmission !== "pending")
-        states.delete(task.requestId)
-      else if (task.state === "queued") states.set(task.requestId, "queued")
-      else if (task.state === "running" || task.state === "waiting_user")
-        states.set(task.requestId, "admitting")
-      else states.delete(task.requestId)
-    }
-    return states
-  }, [sender, sendingRevision, tasks, threadId])
+  const drafts = useThreadStateSelector(threadId, state => state.queuedMessages)
+  // Pending attachment drafts already have a queue row with receipt-aware withdrawal.
+  const queued = conversationTasks.filter(task => task.state === "queued" &&
+    !(task.origin.kind === "user" && task.origin.imageAdmission === "pending" &&
+      drafts?.some(draft => draft.id === task.requestId && draft.botInputFileIds?.length)))
+  const visualAdmissions = useMemo(
+    () => botVisualAdmissions(tasks, threadId, sender.visualAdmissions, sender.sending),
+    [sender, sendingRevision, tasks, threadId]
+  )
   const submit = useCallback<ManagedChatTurn["submit"]>(
     async (input, options) => {
       const messages = input?.messages
@@ -529,8 +530,15 @@ export function BotConversation({
     if (workId) return cancelConversation()
     throw new Error("任务状态已变化，请根据当前状态重试")
   }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation, projectId])
-  const readAttachmentImages = useCallback(async (inputId: string) =>
-    await client.readAttachmentImages?.(bot.id, inputId) ?? [], [bot.id, client])
+  const readAttachmentImages = useCallback(async (inputId: string, query: import("../../../../shared/attachment-preview").PreviewPixels) =>
+    await client.previewFigures?.({ kind: "draft", botId: bot.id, inputId }, query) ?? [], [bot.id, client])
+  const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
+    (files, userText, allowTextOnly, displayOnly) => client.preflightAttachments({
+      botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
+      userText, allowTextOnly, ...(displayOnly ? { displayOnly } : {}), ...botDraftExcerpts(files)
+    }), [client, bot.id, workId])
+  const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number, existingBytes: number) =>
+    client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars, undefined, existingBytes), [client, bot.id, threadId])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       independentWork: Boolean(work),
@@ -544,10 +552,6 @@ export function BotConversation({
       } : {}),
       templateSkills: projectId ? undefined : templateCatalog,
       allowedSkillNames: projectId ? [] : bot.allowedSkillNames,
-      ...(projectId ? { textOnlyReason: "项目主会话目前仅支持文字消息。" }
-        : work?.source && work.source.transport !== "im"
-          ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
-          : {}),
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
       ...(work && !work.source && work.boardStatus !== "cancelled" ? {
         composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
@@ -561,8 +565,8 @@ export function BotConversation({
         userOwnsComposer,
         controlColor: botWorkControlColor(bot.color)
       } : {}),
-      ...(!work && !projectId
-        ? {
+      ...(projectId ? { textOnlyReason: "项目主会话目前仅支持文字消息。" }
+        : !work ? {
             mentionOptions: {
               bots: bots.filter(
                 (peer) =>
@@ -574,15 +578,20 @@ export function BotConversation({
               groups: mentionGroups
             }
           }
-        : {}),
+        : work.source && work.source.transport !== "im"
+          ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
+          : { mentionOptions: { filesOnly: true, bots: [], groups: [] } }),
       submit,
       submitDraft,
+      preflightAttachments,
+      attachmentRecipient: { id: bot.id, modelRef: bot.modelRef },
       chooseSkillTarget: !projectId && !work && workDirectory && client.hostId === "local" ? draft => {
         if (draft.botExplicitSkill && !draft.botSkillTarget && !draft.handoffRequestedAt && !draft.botHandoffTarget && queue.getQueuedMessage(draft.id) === draft) setSkillDraft({ draft })
       } : undefined,
       discardDraft: (draft) => { void sender.discard(draft, visualAdmissions.get(draft.id) === "queued") },
       validateDraft: draft => inputBlockedReason() ?? validateBotDraft(draft),
       reconcileDrafts,
+      activeAttachmentDraftId: running?.origin.kind === "user" ? running.requestId : undefined,
       sendingDraftIds: new Set([...sender.sending, ...Array.from(visualAdmissions).flatMap(([id, state]) =>
         state === "admitting" ? [id] : [])]),
       queuedVisualDraftIds: new Set(Array.from(visualAdmissions).flatMap(([id, state]) =>
@@ -592,9 +601,16 @@ export function BotConversation({
         const admission = task.origin.kind === "user" ? task.origin.imageAdmission ?? "" : ""
         return `${task.id}:${task.updatedAt}:${task.state}:${admission}`
       }).join("|"),
+      ...(client.hostId === "local" && !work?.source ? {
+        fileJobScope: { kind: "bot" as const, botId: bot.id, threadId, ...(work ? { workId: work.id } : {}) },
+        fileDraftSaveError: () => savedDraftError.current
+      } : {}),
       attachFiles: (maxFiles, maxChars) => client.attachFiles(bot.id, maxFiles, maxChars),
       attachFileBytes: (files, maxChars) => client.attachFileBytes(bot.id, files, maxChars),
-      ...(client.readAttachmentImages ? { readAttachmentImages } : {}),
+      ...(client.previewFigures ? { readAttachmentImages } : {}),
+      ...(client.hostId === "local" && !work?.source && client.inspectWorkspaceMention ? {
+        inspectWorkspaceMention
+      } : {}),
       ...(client.hostId === "local" && !work?.source && client.attachWorkspaceFile ? {
         attachWorkspaceFile: (fileId: string, maxChars: number) =>
           client.attachWorkspaceFile!(bot.id, threadId, fileId, maxChars)
@@ -614,8 +630,11 @@ export function BotConversation({
       mentionGroups,
       work,
       bot.hostId,
+      preflightAttachments,
+      inspectWorkspaceMention,
       bot.allowedSkillNames,
       templateCatalog,
+      bot.modelRef,
       reconcileDrafts,
       work?.source,
       work?.conversation?.state,

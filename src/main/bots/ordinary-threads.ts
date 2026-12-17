@@ -1,3 +1,4 @@
+import { deliveredHistoryInputs } from "./provider-input-projection"
 import { createHash } from "node:crypto"
 import { BotError } from "../../shared/bots/contracts"
 import { botThreadHistoryHref, type BotOrdinaryThreadsPort, type BotOrdinaryThreadRef,
@@ -11,6 +12,7 @@ import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/
 import { isOrdinaryBotConversation } from "./ordinary-thread-policy"
 import { localWorkConversationRef } from "./conversation-link-validation"
 import { botHistoryMessageBody, hasUnmigratedConversationHistory } from "./work-history"
+import { admittedTranscriptContent } from "../../shared/user-attachment-display"
 import { botHistoricalMessageReader, botHistoryHidesTitle, renamedBotHistoryTitleMetadata } from "./history-input-projection"
 import type { LocalBotHost } from "./host"
 
@@ -127,7 +129,8 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
       const source = (id: string) => ({ conversation: ref, messageId: id })
       const row = getThreadCore(ref.threadId)
       if (!row || !matchesThreadIncarnation(row, ref.incarnation)) throw unavailable()
-      const projections = (ids: readonly string[]) => getHost().ordinaryThreadInputProjections(ref.threadId, ids, row)
+      const projections = (ids: readonly string[]) => deliveredHistoryInputs(ref.threadId, ids,
+        keys => getHost().ordinaryThreadInputProjections(ref.threadId, keys, row))
       const origins = botHistoricalMessageReader(ref.threadId, () => row)
       const replies = origins ? (ids: string[]) => new Map([...origins(ids)].flatMap(([id, origin]) =>
         origin.replyTo ? [[id, origin.replyTo] as const] : [])) : undefined
@@ -157,7 +160,8 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
         entries = rows.flatMap(message => {
           const accepted = message.role === "user" ? prepared.get(message.id) : undefined
           if (accepted === null || accepted === "") return []
-          const body = botHistoryMessageBody(typeof accepted === "string" ? { ...message, content: accepted } : message,
+          const body = botHistoryMessageBody(typeof accepted === "string"
+            ? { ...message, content: admittedTranscriptContent(message.content, accepted) } : message,
             replyOrigins?.get(message.id))
           if (!body || !Number.isSafeInteger(message.ordinal)) return []
           return [{ source: source(message.id), href: botThreadHistoryHref(source(message.id)),

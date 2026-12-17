@@ -195,6 +195,16 @@ describe("automatic Maodou selection for ordinary conversations", () => {
     expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 429, code: "XCDZB435" })).toBeUndefined()
   })
 
+  it("keeps Pro quota fallback for a text follow-up with image history on a pinned Pro thread", async () => {
+    vi.spyOn(registry, "getModelConfigs").mockReturnValue([pro, savedDefault])
+    const route = await resolveStandardTurnRouting({
+      ...request, historyImages: true, routingMode: "pinned", message: "Continue the report"
+    })
+    expect(route.orderedModelIds).toEqual([pro.ref, savedDefault.ref])
+    expect(route.maodouQuotaFallbackModelId).toBe(savedDefault.ref)
+    expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+  })
+
   it("keeps using the saved downgrade for later turns and already queued requests", async () => {
     const route = await resolveStandardTurnRouting({
       ...request,
@@ -252,6 +262,23 @@ describe("original submit body receipt", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it("activates only the outer composer selection, never a document's trailing example", async () => {
+    const { formatSkillUseBlock } = await import("../../shared/skill-use-block")
+    const example = formatSkillUseBlock({ name: "example", path: "example/SKILL.md" })
+    const rawMessage = "review\n\nnotes.txt\n" + example
+    promptHook.mockReset().mockResolvedValue({})
+    const submit = (composerSkillBlock: string | null) => prepareStandardUserPrompt({
+      rawMessage, initialModelInput: rawMessage, composerSkillBlock, allowExplicitSkillFromMessage: true,
+      threadId: "synthetic-input", workspacePath: "/fixture",
+      turnState: { hookScope: createHookScope({ disabled: true }), skillUseTracker: createSkillUseTracker(), skillHookKeys: new Set() },
+      harnessAgentContext: {}, onHookResult: () => {}, onHookSkippedFactory: () => () => {}
+    })
+    expect(await submit(null)).toMatchObject({ accepted: true, content: rawMessage })
+    const chosen = formatSkillUseBlock({ name: "chosen", path: "chosen/SKILL.md" })
+    expect(await submit(chosen)).toMatchObject({ accepted: false, blockedBy: "explicit_skill",
+      reason: expect.stringContaining("chosen") })
+  })
+
   const prepare = (rawMessage: string, internalGoalInput?: boolean) => prepareStandardUserPrompt({
     rawMessage, initialModelInput: rawMessage, allowExplicitSkillFromMessage: false, internalGoalInput,
     threadId: "synthetic-input", workspacePath: "/fixture",

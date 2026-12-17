@@ -37,8 +37,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils"
 import { createRequirementWithSkills, type RequirementSkillStatus } from "./requirement-creation"
 import { fromPersistedRequirement, type RequirementRecord } from "./requirement-data"
+import { MAX_REQUIREMENT_DRAFT_BYTES } from "../../../../shared/file-attachment"
 import { displayRequirementSystemName } from "./requirement-store"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../../../shared/file-attachment"
 import {
   getRequirementSessionCapabilities,
   isRequirementSkillOrChild,
@@ -299,7 +299,7 @@ export function NewRequirementDialog({
       toast.error("仅支持 .docx 格式的需求草稿")
       return
     }
-    if (nextFile && nextFile.size > MAX_ATTACHMENT_FILE_BYTES) {
+    if (nextFile && nextFile.size > MAX_REQUIREMENT_DRAFT_BYTES) {
       toast.error("需求草稿超过 5MB 限制")
       return
     }

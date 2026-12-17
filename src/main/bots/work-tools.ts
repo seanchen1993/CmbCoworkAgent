@@ -1,4 +1,5 @@
 import { canReadBotFeatures } from "./mock-runtime-policy"
+import { MAX_ATTACHMENT_PICKER_FILES } from "../../shared/file-attachment"
 import { tool } from "langchain"
 import { BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT } from "./work-result-settlement"
 import { z } from "zod"
@@ -7,6 +8,7 @@ import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
+import type { BotToolReferences } from "./input-images"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
 import { BOT_SKILL_DISPATCH_TOOL } from "../agent/bot-skill-dispatch"
@@ -29,13 +31,15 @@ export function createBotWorkTools(
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void,
   allowWorkOutcome = false,
-  work?: { projectId: string | null; featureSlug?: string | null; completionPolicy?: string }
+  work?: { projectId: string | null; featureSlug?: string | null; completionPolicy?: string },
+  references?: BotToolReferences
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const canReadFeatures = canReadBotFeatures(task)
   const canUpdateFeature = canReadFeatures && Boolean(task.spaceId && !task.workId)
   const invalidFollowupTime = () => `预约跟进时间无效（${getHost().botWorkFollowupClockHint()}）`
   const retries = new BotToolRetries()
+  const resolveFiles = (ids: string[]) => references ? ids.map(references.resolve) : ids
   // An introduction can receive a live user submission through steering. The
   // Host still checks that authority on invocation, including for introductions.
   const desktopConversation = !task.spaceId && !task.workId && !task.mockSource &&
@@ -93,8 +97,9 @@ export function createBotWorkTools(
     threadId: z.string().min(1).max(256),
     incarnation: z.object({ token: z.string().min(1).max(4096).nullable(), legacyCreatedAt: z.number().int().nonnegative() })
   }).strict()
-  const inputFiles = z.array(id).max(3).optional().describe(
-    "Select the input_id of each attachment this task needs, including documents containing images. When the request contains images but this task can be done without them, explicitly pass []. Never paste attachment XML or substitute source paths."
+  const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).optional().describe(
+    (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
+    " The host transfers their retained bytes. Do not substitute source paths. If images are present but not needed, explicitly pass []."
   )
   const invoke = async (
     name: string,
@@ -198,10 +203,13 @@ export function createBotWorkTools(
             }
           ),
           ...(canUpdateFeature ? [tool(
-            async ({ remainingRequest: _remainingRequest, finding: _finding, confirmation: _confirmation, ...input }, config) =>
-              invoke("bot_feature_update", config, async (host) =>
+            async ({ remainingRequest, finding, confirmation, ...input }, config) => {
+              // Legacy schema fields are intentionally excluded from the native command.
+              void [remainingRequest, finding, confirmation]
+              return invoke("bot_feature_update", config, async (host) =>
                 (await import("./feature-command")).runBotFeatureCommand(host, taskId, input)
-              ),
+              )
+            },
             {
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
@@ -479,7 +487,7 @@ export function createBotWorkTools(
           }
           signal.throwIfAborted()
           if (schedule) {
-            if (inputFileIds.length || contextMessageIds.length)
+            if (inputFileIds.length || contextMessageIds.length || (admitted.origin.kind === "user" && admitted.origin.attachmentDelivery))
               throw new Error("定时执行需要可重复读取的输入，请提供工作目录中的文件或长期有效的链接。尚未保存日程。")
             const { afterSeconds, ...timing } = schedule
             if (afterSeconds !== undefined && (timing.frequency !== "once" || timing.runAt !== undefined ||
@@ -539,7 +547,7 @@ export function createBotWorkTools(
               goal: goal ?? title,
               contextMessageIds,
               workspace,
-              inputFileIds
+              ...(inputFileIds ? { inputFileIds: resolveFiles(inputFileIds) } : {})
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
@@ -585,7 +593,7 @@ export function createBotWorkTools(
         invoke("bot_work_send", config, (host) => {
           const source = { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           return inputFileIds?.length
-            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, inputFileIds)
+            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, resolveFiles(inputFileIds))
             : host.sendWork(source, workId, message, expectedVersion, inputFileIds)
         }),
       {

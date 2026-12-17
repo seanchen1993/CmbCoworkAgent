@@ -8,7 +8,8 @@ import { isAbsolute, join, sep } from "node:path"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import type { Message } from "../types"
 import { verifyWorkDeletionThread } from "./conversation-link-authority"
-import { parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
+import { botAttachmentReceiptStatus, parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
+import { attachmentDisplayText } from "../../shared/user-attachment-display"
 
 export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "threadContext" | "conversation"> & {
   spaceId?: string | null
@@ -22,11 +23,14 @@ export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "s
 type Projection = (ids: readonly string[], purpose?: "reply") => ReadonlyMap<string, string | null>
 export type HistoricalBotMessageOrigin = import("../../shared/bots/contracts").BotMessageOrigin & {
   imageSelection?: { botId: string; workId: string; ids: string[] }
+  documentSelection?: { botId: string; workId: string; ids: string[] }
 }
 type HistorySource = {
-  imageInput?(botId: string, workId: string, messageId: string, inputId: string): import("../../shared/bots/input-files").BotInputFile
+  nativeBotId?(threadId: string, row: ThreadIncarnationRow): string | undefined
+  rememberPreviewSizes?: import("./image-import").RememberPreviewSizes
+  imageInputs?(botId: string, workId: string, messageId: string, purpose?: "document"): import("../../shared/bots/input-files").BotInputFile[]
   forkInputs?(threadId: string, ids: readonly string[]): ReadonlyMap<string, string | null>
-  origins?(threadId: string, incarnation: ReturnType<typeof captureThreadIncarnation>, ids: readonly string[], row?: ThreadIncarnationRow): HistoricalBotMessageOrigin[]
+  origins?(threadId: string, incarnation: ReturnType<typeof captureThreadIncarnation>, ids: readonly string[], row?: ThreadIncarnationRow, purpose?: "document"): HistoricalBotMessageOrigin[]
   legacyRequests?(threadId: string, owners: readonly BotHistoryOwner[], ids: readonly string[]): readonly string[]
   works(threadId: string): readonly BotHistoryOwner[]
   inputs(botId: string, threadId: string, ids: readonly string[], workIds?: readonly string[], purpose?: "reply"): ReadonlyMap<string, string | null>
@@ -42,6 +46,11 @@ export function tracksBotInputPreparation(task: Pick<BotTask, "origin" | "mockSo
 
 /** Installed only by the existing Bot Host. This grants no execution or reading capability. */
 export function setBotHistoryInputSource(value: HistorySource | undefined): void { source = value }
+
+export const rememberHistoricalPreviewSizes: import("./image-import").RememberPreviewSizes = (file, sizes) => {
+  if (!source?.rememberPreviewSizes) throw new Error("消息附件授权已变更")
+  source.rememberPreviewSizes(file, sizes)
+}
 
 /** Reading ordinary history must not start the Bot Host or recover any tasks. */
 export function botHistoricalMessageReader(threadId: string, readRow: () => ThreadIncarnationRow | null | undefined) {
@@ -60,6 +69,9 @@ export function botHistoricalMessageReader(threadId: string, readRow: () => Thre
         const origin = entry.origin
         if (origin.kind === "user") origins.set(entry.requestId, {
           ...(entry.imageSelection ? { hasInputImages: true as const } : {}),
+          ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
+            attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed,
+            attachmentDeliveryStatus: entry.attachmentDeliveryStatus ?? botAttachmentReceiptStatus(origin, entry.state) } : {}),
           ...(origin.replyTo ? { replyTo: {
             id: origin.replyTo.id, ordinal: origin.replyTo.ordinal, role: origin.replyTo.role
           } } : {}),
@@ -71,16 +83,32 @@ export function botHistoricalMessageReader(threadId: string, readRow: () => Thre
   }
 }
 
-/** Resolve the original desktop work receipt again when the UI actually requests its pixels. */
-export function historicalMessageImageInputs(threadId: string, row: ThreadIncarnationRow, messageId: string) {
-  const history = source
-  if (!history?.origins || !history.imageInput) return []
-  const readInput = history.imageInput
-  const entries = history.origins(threadId, captureThreadIncarnation(row), [messageId], row)
+export function historicalMessageImageSelection(threadId: string, row: ThreadIncarnationRow, messageId: string) {
+  if (!source?.origins || !source.imageInputs) return
+  const entries = source.origins(threadId, captureThreadIncarnation(row), [messageId], row)
   const matches = entries.filter(entry => entry.requestId === messageId && entry.imageSelection)
-  const selected = matches[0]?.imageSelection
-  if (matches.length !== 1 || !selected) return []
-  return selected.ids.map(id => readInput(selected.botId, selected.workId, messageId, id))
+  return matches.length === 1 ? matches[0].imageSelection : undefined
+}
+
+/** Resolve the original work and its ordered receipt again before releasing preview pixels. */
+export function historicalMessageImageInputs(threadId: string, row: ThreadIncarnationRow, messageId: string) {
+  const selected = historicalMessageImageSelection(threadId, row, messageId)
+  if (!selected || !source?.imageInputs) return []
+  const authorized = new Set(selected.ids)
+  return source.imageInputs(selected.botId, selected.workId, messageId).filter(file => authorized.has(file.id))
+}
+
+/** A native history preview must find one original owner, including after a work was detached. */
+export function historicalMessageDocumentInputs(threadId: string, row: ThreadIncarnationRow, messageId: string) {
+  if (!source?.origins || !source.imageInputs) return []
+  const entries = source.origins(threadId, captureThreadIncarnation(row), [messageId], row, "document")
+  const matches = entries.filter(entry => entry.requestId === messageId && entry.documentSelection)
+  const selected = matches.length === 1 ? matches[0].documentSelection : undefined
+  if (!selected) return []
+  const files = source.imageInputs(selected.botId, selected.workId, messageId, "document")
+  const ids = files.filter(file => !file.id.startsWith("excerpt-")).map(file => file.id)
+  const authorized = new Set(selected.ids)
+  return ids.length === authorized.size && ids.every(id => authorized.has(id)) ? files : []
 }
 
 export const BOT_FORK_DELIVERY_BOUNDARY = "cmb_bot_fork_delivery_boundary"
@@ -138,8 +166,11 @@ export async function decorateBotHistoryPage<T extends { messages: Message[] }>(
   const read = ids.length ? botHistoricalMessageReader(threadId, readRow) : undefined
   const origins = read?.(ids) ?? new Map<string, BotHistoryInputOrigin>()
   if (readForkReplies) {
-    const forkIds = page.messages.flatMap(message => message.role === "user" && !origins.get(message.id)?.replyTo &&
-      typeof message.content === "string" && parseBotMessageReply(message.content) ? [message.id] : [])
+    const forkIds = page.messages.flatMap(message => {
+      if (message.role !== "user" || origins.get(message.id)?.replyTo) return []
+      const text = attachmentDisplayText(message.content) ?? message.content
+      return typeof text === "string" && parseBotMessageReply(text) ? [message.id] : []
+    })
     if (forkIds.length) for (const [id, replyTo] of readForkReplies(threadId, forkIds))
       origins.set(id, { ...origins.get(id), replyTo })
   }
@@ -242,13 +273,16 @@ export function botHistoryInputProjection(
     if (!workIds.has(current.botId)) workIds.set(current.botId, new Set())
     workIds.get(current.botId)!.add(current.workId)
   }
-  if (!workIds.size && !current && !history.forkInputs) return undefined
+  const nativeBot = current ? undefined : history.nativeBotId?.(threadId, row)
+  if (!workIds.size && !nativeBot && !current && !history.forkInputs) return undefined
   return (ids, purpose) => {
     const result = new Map<string, string | null>(history.forkInputs?.(threadId, ids))
-    for (const [botId, workIdsForBot] of workIds)
-      for (const [id, text] of history.inputs(botId, threadId, ids, [...workIdsForBot], purpose)) result.set(id, text)
-    if (current && !current.workId)
-      for (const [id, text] of history.inputs(current.botId, threadId, ids, undefined, purpose)) result.set(id, text)
+    const merge = (decisions: ReadonlyMap<string, string | null>) => {
+      for (const [id, text] of decisions) if (result.get(id) !== null) result.set(id, text)
+    }
+    for (const [botId, workIdsForBot] of workIds) merge(history.inputs(botId, threadId, ids, [...workIdsForBot], purpose))
+    const privateBot = current && !current.workId ? current.botId : nativeBot
+    if (privateBot) merge(history.inputs(privateBot, threadId, ids, undefined, purpose))
     return result
   }
 }
@@ -275,11 +309,14 @@ export function clearBotWorkInputHistory(
         [row.request_id, row.bot_id, createHash("sha256").update(canonicalBotMessageInput(String(row.message),
           origin.kind === "user" ? origin.mentions : undefined,
           origin.kind === "user" ? origin.inputFileIds : undefined,
-          origin.kind === "user" ? origin.explicitSkill : undefined)).digest("hex"), row.updated_at, row.work_id,
+          origin.kind === "user" ? origin.explicitSkill : undefined,
+          origin.kind === "user" ? origin.attachmentSubmission : undefined,
+          origin.kind === "user" ? origin.workReference : undefined)).digest("hex"), row.updated_at, row.work_id,
           row.mock_source_json])
       db.run(`UPDATE bot_tasks SET message='',prepared_input=NULL,input_preparation_required=0,error=NULL,
         origin_json=json_remove(origin_json,'$.replyTo','$.explicitSkill','$.mentions','$.inputFileIds',
-          '$.visualInputFileIds','$.allowedInputFileIds')
+          '$.visualInputFileIds','$.allowedInputFileIds','$.attachmentSubmission','$.attachmentDelivery',
+          '$.attachmentParts','$.attachmentDisplayAdmitted')
         WHERE id=?`, [row.id])
     }
   } finally { warm.free() }
@@ -292,7 +329,9 @@ export function clearBotWorkInputHistory(
     db.run(`UPDATE bot_work_commands SET receipt=json_remove(
       json_set(receipt,'${path}.message','','${path}.error',NULL),
       '${path}.origin.replyTo','${path}.origin.explicitSkill','${path}.origin.mentions',
-      '${path}.origin.inputFileIds','${path}.origin.visualInputFileIds','${path}.origin.allowedInputFileIds')
+      '${path}.origin.inputFileIds','${path}.origin.visualInputFileIds','${path}.origin.allowedInputFileIds',
+      '${path}.origin.attachmentSubmission','${path}.origin.attachmentDelivery',
+      '${path}.origin.attachmentParts','${path}.origin.attachmentDisplayAdmitted')
       WHERE json_extract(receipt,'${path}.botId')=? AND json_extract(receipt,'${path}.workId')=?
         AND json_extract(receipt,'${path}.threadId')=?
         AND json_extract(receipt,'${path}.origin.kind') IN ('user','work')`, identity)

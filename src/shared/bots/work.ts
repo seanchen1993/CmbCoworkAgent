@@ -456,6 +456,7 @@ export type BotNamedSkill = import("./skill-selection").BotSkillSelection & {
 }
 export interface CreateBotWorkInput {
   featureSlug?: string
+  attachmentSubmission?: import("./contracts").BotAttachmentSubmission
   botId: string
   /** Local binding selected in the desktop group panel. Tool calls inherit their own audience. */
   imConversationId?: string

@@ -1,10 +1,18 @@
 import { DatabaseSync } from "node:sqlite"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { snapshotBotDeliveryFile } from "./file-copy"
+import { createGroupInputReader } from "./group-delivery"
+import { compileBotParts } from "./input-images"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import { LocalBotHost, type BotRunLease, type BotRunPort } from "./host"
 import { buildBotPrompt, buildBotTurnContext } from "./prompt"
+import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { BotTask } from "../../shared/bots/contracts"
+import type { FileAttachment } from "../../shared/file-attachment"
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -71,6 +79,113 @@ function fixture() {
     wait: (value: boolean) => waiting(value)
   }
 }
+
+it.each(["v1", "v2"])("grants only the selected group task its original source and complete paginated text (%s)", async version => {
+  const f = fixture()
+  const dir = await mkdtemp(join(tmpdir(), "bot-group-input-access-"))
+  try {
+    const c = f.store.create({ name: "C", instructions: "", color: "#123456", modelRef: null })
+    const group = f.store.saveGroup({ name: "Office", memberIds: [f.bot.id, c.id] })
+    f.db.run("INSERT INTO bot_group_messages(id,group_id,author_bot_id,text,targets_json,created_at) VALUES(?,?,?,'Earlier','[]',1)",
+      ["quote-c", group.id, c.id])
+    const originals = ["print('private source')", "A".repeat(11998) + "作者" + "B".repeat(3000) + " END"]
+    const files: FileAttachment[] = []
+    const storage = join(dir, "owner")
+    await mkdir(storage)
+    for (const [index, filename] of ["report.py", "long.txt"].entries()) {
+      const path = join(dir, filename)
+      await writeFile(path, originals[index])
+      const snapshot = await snapshotBotDeliveryFile(storage, path, new AbortController().signal, dir)
+      const [file] = f.store.retainImageSelection(f.bot.id, group.id, undefined, [{
+        path: snapshot.attachmentPath, attachment: { filePath: "", filename, content: index ? "excerpt" : "",
+          mimeType: index ? "text/plain" : "application/octet-stream", size: snapshot.size, truncated: !!index } }])
+      files.push(file)
+    }
+    const ids = files.map(f => f.botInputId!)
+    const input = { groupId: group.id, requestId: "group-originals", targetBotIds: [f.bot.id], replyToId: "quote-c",
+      text: "Review originals" + buildAttachmentMessageParts(files).attachmentModelBlocks }
+    expect(() => f.host.sendGroup(input)).toThrow("缺少原件授权")
+    const userText = "Review originals"
+    const parts = [{ type: "text" as const, text: userText },
+      ...ids.map(attachmentId => ({ type: "attachment" as const, attachmentId }))]
+    f.store.attachmentEndpoint = () => ({ capability: "text", modelId: "text" })
+    const ordered = version === "v2"
+    f.host.sendGroup({ ...input, inputImageIds: ids, ...(ordered ? { text: userText,
+      attachmentSubmission: { parts, userText, recipients: f.store.preflightAttachments({
+        groupId: group.id, targetBotIds: input.targetBotIds, inputIds: ids, userText
+      }) } } : {}) })
+    const row = f.store.groupMessages(group.id).find(m => m.id === input.requestId)!
+    expect(row.text).toContain("📎 report.py")
+    expect(row.text).not.toContain("excerpt")
+    expect(row.text).not.toContain(ids[0])
+    expect(row.hasInputImages).toBeUndefined()
+    if (!ordered) expect(row.attachmentDeliveries).toBeUndefined()
+    const a = f.store.pendingConversationTasks(f.bot.id, group.id)[0]
+    const notified = f.store.pendingConversationTasks(c.id, group.id)[0]
+    expect(notified.origin.kind).toBe("discussion")
+    expect(notified.message).not.toContain("excerpt")
+    expect(notified.message).not.toContain(ids[1])
+    await vi.waitFor(() => expect(f.store.getTask(a.id).state).toBe("running"))
+    const compiled = ordered ? compileBotParts(a, parts, f.host.inputFilesForTask(a.id)) : undefined
+    const reader = createGroupInputReader(a.id, () => f.host, new AbortController().signal, compiled?.toolReferences)
+    const selectors = ordered ? reader.description.match(/document-\d+/g)! : ids
+    if (ordered) {
+      expect(selectors).toEqual(["document-1", "document-2"])
+      expect(compiled!.message).not.toContain(ids[0])
+      expect(reader.description).not.toContain(ids[1])
+    }
+    const read = async (inputId: string, offset = 0) => JSON.parse(await reader.invoke({ inputId, offset, encoding: "utf8" }))
+    await expect(read(selectors[0])).rejects.toThrow("读取授权")
+    f.host.recordGroupInputAccess(a.id, compiled?.message ?? a.message)
+    await expect(read(selectors[0])).resolves.toMatchObject({ content: originals[0], nextOffset: null })
+    const first = await read(selectors[1]), last = await read(selectors[1], first.nextOffset)
+    expect(first.content + last.content).toBe(originals[1])
+    expect(last.nextOffset).toBeNull()
+    f.host.recordGroupInputAccess(a.id, buildAttachmentMessageParts([files[0]]).attachmentModelBlocks)
+    await expect(read(selectors[1])).rejects.toThrow("读取授权")
+    await expect(f.host.readGroupInput(notified.id, ids[0], 0, "base64")).rejects.toThrow("授权")
+    f.store.saveGroup({ ...group, memberIds: [c.id] }, group)
+    f.store.saveGroup(group, f.store.getGroup(group.id))
+    await expect(read(selectors[0])).rejects.toThrow("授权")
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it.each(["vision", "text"] as const)("gates the original illustrated document by the recipient's %s scope", async capability => {
+  const f = fixture()
+  const dir = await mkdtemp(join(tmpdir(), "bot-group-document-access-"))
+  try {
+    const group = f.store.saveGroup({ name: "Reports", memberIds: [f.bot.id] })
+    f.store.attachmentEndpoint = () => ({ capability, modelId: "model-" + capability })
+    const filename = "long.html"
+    const path = join(dir, filename), storage = join(dir, "owner")
+    await mkdir(storage)
+    const original = "<p>excerpt</p><img src='data:image/png;base64,AA=='><p>" + "A".repeat(13000) + "final row</p>"
+    await writeFile(path, original)
+    const snapshot = await snapshotBotDeliveryFile(storage, path, new AbortController().signal, dir)
+    const [file] = f.store.retainImageSelection(f.bot.id, group.id, undefined, [{ path: snapshot.attachmentPath,
+      attachment: { filename, filePath: "", mimeType: "text/html", size: snapshot.size, truncated: true,
+        content: "excerpt", embeddedImageCount: 1, textSource: { firstAuthorOffset: 0 } } }])
+    const scope = { groupId: group.id, targetBotIds: [f.bot.id], inputIds: [file.botInputId!], userText: "Read final row" }
+    f.host.sendGroup({ groupId: group.id, requestId: "illustrated", targetBotIds: scope.targetBotIds,
+      inputImageIds: scope.inputIds, text: scope.userText + buildAttachmentMessageParts([file], true).attachmentModelBlocks,
+      attachmentSubmission: { userText: scope.userText, recipients: f.store.preflightAttachments(scope) } })
+    const task = f.store.pendingConversationTasks(f.bot.id, group.id)[0]
+    await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe("running"))
+    const compiled = compileBotParts(task, [{ type: "attachment", attachmentId: file.botInputId! }],
+      f.host.inputFilesForTask(task.id))
+    expect(compiled.toolReferences.description.includes("document-1")).toBe(capability === "vision")
+    f.host.recordGroupInputAccess(task.id, task.message)
+    const read = (offset: number) => f.host.readGroupInput(task.id, file.botInputId!, offset, "utf8")
+    if (capability === "vision") {
+      const first = await read(0)
+      const last = await read(first.nextOffset!)
+      expect(first.content + last.content).toBe(original)
+      expect(last.content).toContain("final row")
+    } else {
+      await expect(read(0)).rejects.toThrow("授权")
+    }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
 async function running(f: ReturnType<typeof fixture>) {
   const root = f.host.send({ botId: f.bot.id, requestId: "root", message: "Original goal" })
@@ -362,6 +477,37 @@ describe("independent work uses beta's interactive inbox", () => {
 })
 
 describe("Bot messages during a user run", () => {
+  it.each(["user", "work", "group"] as const)("queues frozen image and zero-image %s submissions on independent leases", async surface => {
+    const f = fixture()
+    const group = surface === "group" ? f.store.saveGroup({ name: "Review", memberIds: [f.bot.id] }) : undefined
+    const work = surface === "work" ? f.store.createWork({ botId: f.bot.id, operationId: "create", title: "Test", goal: "Original" }) : undefined
+    if (group) f.host.sendGroup({ groupId: group.id, requestId: "parent", text: "Original", targetBotIds: [f.bot.id] })
+    const root = group ? f.store.pendingConversationTasks(f.bot.id, group.id)[0] : work?.task ?? await running(f)
+    await vi.waitFor(() => expect(f.store.getTask(root.id).state).toBe("running"))
+    f.host.onSteeringReady(root.id)
+    const report = { filename: "report.docx", filePath: "", content: "written", mimeType: "application/docx",
+      size: 100, truncated: false, embeddedImageCount: 2, textSource: { firstAuthorOffset: 0 } }
+    const file = group ? f.store.retainGroupImage(group.id, report, "/held") : f.store.retainInputFile(f.bot.id, report, "/held", work?.work.id)
+    const inputIds = [file.botInputId!], body = buildAttachmentMessageParts([file]).attachmentModelBlocks.trim()
+    for (const capability of ["vision", "text"] as const) {
+      f.store.attachmentEndpoint = () => ({ modelId: capability, capability })
+      const recipients = f.store.preflightAttachments({ botId: group ? undefined : f.bot.id, groupId: group?.id,
+        targetBotIds: [f.bot.id], workId: work?.work.id, userText: "", inputIds })
+      const attachmentSubmission = { userText: "", recipients }
+      if (group) f.host.sendGroup({ groupId: group.id, requestId: capability, text: body, targetBotIds: [f.bot.id],
+        inputImageIds: inputIds, attachmentSubmission })
+      else f.host.send({ botId: f.bot.id, workId: work?.work.id, requestId: capability, message: body, inputFileIds: inputIds, attachmentSubmission })
+    }
+    const queued = f.store.pendingTasksForThread(root.threadId).filter(task => task.state === "queued")
+    expect(queued).toHaveLength(2)
+    // The format is allowed to evolve. The independent lease follows the persisted scope.
+    for (const task of queued) f.db.run("UPDATE bot_tasks SET message='future structured input' WHERE id=?", [task.id])
+    f.host.onSteeringReady(root.id)
+    expect(f.steer).not.toHaveBeenCalled()
+    expect(f.yieldToUser).not.toHaveBeenCalled()
+    expect(f.store.getTask(root.id).state).toBe("running")
+    expect(queued.map(task => task.requestId)).not.toContain(root.requestId)
+  })
   it("reoffers a temporarily unready addition within the same live run", async () => {
     const f = fixture(), root = await running(f)
     f.steer.mockResolvedValueOnce(false)

@@ -132,6 +132,19 @@ export function formatFilePreviewError(error: FilePreviewErrorState): FriendlyFi
         detail: "请稍后重试；切换文件产生的旧请求会自动取消。"
       }
     default:
+      if (/^(?:Office (?:文件|附件|预览内容)|工作表|文档).*(?:超过|上限|内容过多)/.test(message)) {
+        return {
+          title: "文档超出预览范围",
+          description: message,
+          detail: message.includes("保存原文件") ? undefined : "请保存原文件后用本地应用打开。"
+        }
+      }
+      if (/^(?:Office (?:附件|文档无法解析)|XLSX )/.test(message)) {
+        return {
+          title: "无法预览该文档",
+          description: "请检查文件是否完整，格式与扩展名是否一致，或用本地应用打开。"
+        }
+      }
       return {
         title: "文件加载失败",
         description: "预览时发生异常，请稍后重试。",

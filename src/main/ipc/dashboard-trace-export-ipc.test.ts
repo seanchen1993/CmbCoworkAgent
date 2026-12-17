@@ -34,6 +34,7 @@ const source = createSourceFile(
   ScriptTarget.Latest
 )
 const names = [
+  "registerScopedDashboardHandler",
   "asRecord",
   "asString",
   "asNumber",
@@ -177,10 +178,11 @@ function fixture() {
   const platformAccess = vi.fn(() => ({ upperOrgLv1: "平台本室" }))
   const projectAccess = vi.fn(() => ({ upperOrgLv1: "项目本室" }))
   const context = {
-    _ipcMain: {},
-    registerScopedDashboardHandler: (_ipc: unknown, channel: string, handler: ExportHandler) =>
-      registrations.set(channel, handler),
     BOT_TRACE_FIELDS,
+    runDashboardHandlerInProjectScope: (_channel: string, _args: unknown[], run: () => Promise<unknown>) => run(),
+    _ipcMain: {
+      handle: (channel: string, handler: ExportHandler) => registrations.set(channel, handler)
+    },
     AdmZip,
     Buffer,
     console: { error: vi.fn(), warn: vi.fn() },

@@ -1,10 +1,12 @@
 import type { QueuedMessage, SkillMetadata } from "@/types"
+import { compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
 import { formatBotMessageReply } from "../../../shared/bots/message-reply"
+import { userAttachmentSpans } from "../../../shared/user-attachment-display"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../../shared/user-input-transport"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import type { BotMessageMention } from "../../../shared/bots/contracts"
 import { parseBotInputFileIds } from "../../../shared/bots/input-files"
-import { readBtwReferences } from "../../../shared/btw-references"
+import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 // Relative (not "@/") so this module stays importable from tsx unit tests, which
 // don't resolve the "@/" path alias for runtime values. skill-marker has no
 // imports of its own, so the chain stays alias-free.
@@ -24,16 +26,25 @@ import {
 
 export function getQueuedModelContent(
   message: QueuedMessage,
-  browserTarget: "workbench" | "bot" = "workbench"
+  browserTarget: "workbench" | "bot" = "workbench",
+  verifiedBody?: string
 ): string {
   const workbenchReply = browserTarget === "workbench" ? message.botReplyTo : undefined
+  const inputs = message.attachmentInputs
+  const compiled = verifiedBody ?? (inputs?.partsV2 ? compileAttachmentMessageV2(inputs.partsV2, inputs.files,
+    message.attachmentConsent?.mode === "text").message : message.text)
+  const authored = appendBtwReferences(compiled, message.attachmentSideReferences ?? [])
   const text =
     message.builtinBrowser && browserTarget === "bot"
-      ? `${BOT_BROWSER_PROMPT_PREFIX}${message.text}`
-      : formatBuiltinBrowserTransportMessage(message.text, !workbenchReply && message.builtinBrowser === true)
+      ? `${BOT_BROWSER_PROMPT_PREFIX}${authored}`
+      : formatBuiltinBrowserTransportMessage(authored, !workbenchReply && message.builtinBrowser === true)
   const primary = `${text}${message.attachmentModelBlocks ?? ""}`.trim()
   const content = [primary, message.skillBlock].filter((part) => part && part.trim()).join("\n\n")
   if (!message.botReplyTo) return content
+  // Insert a real quote before the entire authored V2 question. Inferring
+  // browser selection from its first words would split a literal prefix.
+  if (browserTarget === "bot" && message.botAttachmentSubmission?.parts && !message.builtinBrowser)
+    return formatBotMessageReply("", message.botReplyTo) + content
   const quoted = formatBotMessageReply(content, message.botReplyTo, browserTarget)
   // The workbench browser prefix stays outermost. The quote is only model
   // context here; this path cannot issue a Bot reply receipt.
@@ -41,12 +52,16 @@ export function getQueuedModelContent(
 }
 
 export function getQueuedDisplayContent(message: QueuedMessage, includeWorkbenchReply = false): string {
-  const primary = message.attachmentDisplayPrefix
+  const inputs = message.attachmentInputs
+  const botParts = message.botAttachmentSubmission?.parts
+  const primary = botParts ? botParts.map(p => p.type === "text" ? p.text : `📎 ${message.botAttachmentLabels?.[p.attachmentId] ?? "附件"}`).join("") :
+    inputs?.partsV2 ? compileAttachmentMessageV2(inputs.partsV2, inputs.files).displayMessage : message.attachmentDisplayPrefix
     ? [message.attachmentDisplayPrefix, message.text.trim()].filter(Boolean).join("\n\n")
     : message.text.trim()
+  const withReferences = appendBtwReferences(primary, message.attachmentSideReferences ?? [])
   const body = includeWorkbenchReply && message.botReplyTo
-    ? formatBotMessageReply(primary, message.botReplyTo, "workbench")
-    : primary
+    ? formatBotMessageReply(withReferences, message.botReplyTo, "workbench")
+    : withReferences
   const visible = formatBuiltinBrowserTranscriptMessage(body, message.builtinBrowser === true)
   const visibleSkillBlock = message.contextLabel === "requirement-workbench" ? undefined : message.skillBlock
   return [visible, visibleSkillBlock].filter((part) => part && part.trim()).join("\n\n")
@@ -58,24 +73,27 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
   mentions?: BotMessageMention[]
   inputFileIds?: string[]
   explicitSkill?: QueuedMessage["botExplicitSkill"]
+  attachmentSubmission?: QueuedMessage["botAttachmentSubmission"]
 } {
   const explicitSkill = draft.botExplicitSkill
   const transport = explicitSkill
     ? { ...draft, skillBlock: undefined, text: draft.text.trim() ? draft.text : `使用技能 ${explicitSkill.name}` }
     : draft
-  const message = getQueuedModelContent(transport, "bot").trim()
+  const admitted = draft.botAttachmentSubmission?.parts ? { ...transport, attachmentModelBlocks: undefined } : transport
+  const message = getQueuedModelContent(admitted, "bot").trim()
   const selected = parseBotMessageMentions(draft.text, draft.botMentions)
   const inputFileIds = parseBotInputFileIds(draft.botInputFileIds)
   const fields = {
     ...(inputFileIds.length ? { inputFileIds } : {}),
-    ...(explicitSkill ? { explicitSkill } : {})
+    ...(explicitSkill ? { explicitSkill } : {}),
+    ...(draft.botAttachmentSubmission ? { attachmentSubmission: draft.botAttachmentSubmission } : {})
   }
   if (!selected.length) return { message, ...fields }
   const prefix = draft.builtinBrowser ? BOT_BROWSER_PROMPT_PREFIX : ""
-  const primary = prefix + draft.text + (draft.attachmentModelBlocks ?? "")
+  const primary = prefix + admitted.text + (admitted.attachmentModelBlocks ?? "")
   const leading = primary.length - primary.trimStart().length
-  const unquoted = getQueuedModelContent({ ...transport, botReplyTo: undefined }, "bot")
-  const quoted = getQueuedModelContent(transport, "bot")
+  const unquoted = getQueuedModelContent({ ...admitted, botReplyTo: undefined }, "bot")
+  const quoted = getQueuedModelContent(admitted, "bot")
   const offset = prefix.length - leading + quoted.length - unquoted.length
   const mentions = selected.map((mention) => ({
     ...mention,
@@ -89,12 +107,17 @@ export function getQueuedBotMessageInput(draft: QueuedMessage): {
 export function getQueuedBotWorkCreationInput(draft: QueuedMessage): ReturnType<typeof getQueuedBotMessageInput> {
   const input = getQueuedBotMessageInput({ ...draft, attachmentModelBlocks: undefined })
   const ids = input.inputFileIds ?? []
-  // The composer escapes closing tags in file contents. Only inspect each block's
-  // opening header and compare it to the separate picker receipts, never derive a receipt from the text.
-  const blocks = (draft.attachmentModelBlocks ?? "").trim().split("\n</attachment>")
-  const trailing = blocks.pop()
-  if (trailing || blocks.length !== ids.length || (!blocks.length && draft.attachmentDisplayPrefix?.trim()) ||
-      blocks.some((block, i) => /^\s*<attachment filename="[^"]*" input_id="([^"]+)"(?=\s)/.exec(block)?.[1] !== ids[i]))
+  if (draft.botAttachmentSubmission?.parts) return input
+  const source = draft.attachmentModelBlocks ?? ""
+  const spans = Array.from(userAttachmentSpans(source))
+  let end = 0
+  const invalid = spans.some((span, i) => {
+    const extra = source.slice(end, span.start).trim()
+    end = span.end
+    return Boolean(extra || span.incomplete || span.selfClosing ||
+      /^ input_id="([^"]+)"(?=\s)/.exec(span.attrs)?.[1] !== ids[i])
+  })
+  if (invalid || spans.length !== ids.length || source.slice(end).trim() || (!spans.length && draft.attachmentDisplayPrefix?.trim()))
     throw new Error("原草稿已保留。请在输入框重新选择附件，再交办新任务。")
   return input
 }
@@ -104,23 +127,34 @@ export function getQueuedPreview(message: QueuedMessage, sideConversation = fals
   const content = getQueuedDisplayContent(references?.quotes.length
     ? { ...message, text: references.body, builtinBrowser: false }
     : message)
-  const display = (parseSkillUseBlock(content)?.rest ?? content).replace(/\s+/g, " ").trim()
+  const display = (message.skillBlock && message.contextLabel !== "requirement-workbench"
+    ? parseSkillUseBlock(content)?.rest ?? content : content).replace(/\s+/g, " ").trim()
   return display || (references?.quotes.length ? `${references.quotes.length} 条注释` : "待执行消息")
 }
 
 /** Parked drafts only resume on request. A possibly accepted handoff still fences the whole queue. */
 export function nextOrdinaryQueuedMessage(messages: readonly QueuedMessage[]): QueuedMessage | undefined {
   if (hasUnresolvedQueuedHandoff(messages)) return
-  return messages.find(message => !message.parkedForConversationLink && !message.botExplicitSkill && !message.botWorkReference)
+  return messages.find(message => !message.parkedForConversationLink && !message.botExplicitSkill && !message.botWorkReference && !hasBotAttachmentInputs(message))
+}
+
+export function hasBotAttachmentInputs(message: QueuedMessage): boolean {
+  return Boolean(message.botInputFileIds?.length || message.botAttachmentSubmission)
+}
+
+/** Parked originals remain bound to their work, even when a later association reuses its thread. */
+export function isParkedBotAttachment(message: QueuedMessage): boolean {
+  return Boolean(message.parkedForConversationLink && message.botHandoffTarget &&
+    !message.handoffRequestedAt && hasBotAttachmentInputs(message))
 }
 
 export function hasUnresolvedQueuedHandoff(messages: readonly QueuedMessage[]): boolean {
-  return messages.some(message => message.handoffRequestedAt || message.botHandoffTarget)
+  return messages.some(message => message.handoffRequestedAt || (message.botHandoffTarget && !isParkedBotAttachment(message)))
 }
 
 export function canResumeParkedQueuedMessage(message: QueuedMessage): boolean {
   return message.parkedForConversationLink === true && !message.handoffRequestedAt &&
-    !message.botHandoffTarget && !message.botSkillTarget && !message.botWorkReference
+    !message.botHandoffTarget && !message.botSkillTarget && !message.botWorkReference && !hasBotAttachmentInputs(message)
 }
 
 /** Only an explicitly resumed parked skill can leave the Bot queue with its original selection. */
@@ -184,6 +218,7 @@ export function canClaimQueuedMessage(
     !current.handoffRequestedAt &&
     !current.parkedForConversationLink &&
     !current.botHandoffTarget &&
+    !hasBotAttachmentInputs(current) &&
     !current.botExplicitSkill && !current.botWorkReference &&
     current.updated_at.getTime() === expected.updated_at.getTime()
   )

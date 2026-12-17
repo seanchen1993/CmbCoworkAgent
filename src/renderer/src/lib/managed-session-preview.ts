@@ -1,7 +1,7 @@
 import type { Message } from "../types"
 import { stripSkillUseBlockForDisplay } from "../../../shared/skill-use-block"
 import { stripThinkBlocksForDisplay } from "../../../shared/think-block-display"
-import { cleanUserAttachmentContentForDisplay } from "../../../shared/user-attachment-display"
+import { cleanUserAttachmentContentForDisplay, displayControls } from "../../../shared/user-attachment-display"
 import { stripBuiltinBrowserPrompt } from "../features/builtin-browser/chat-integration"
 
 export const MANAGED_SESSION_PREVIEW_PAGE_OPTIONS = { limit: 32, byteBudget: 128 * 1024 }
@@ -29,8 +29,10 @@ export function buildManagedSessionPreview(
             .map((block) => block.text || "")
             .join("\n")
     if (message.role === "user") {
-      content = stripSkillUseBlockForDisplay(content)?.rest ?? content
-      content = cleanUserAttachmentContentForDisplay(stripBuiltinBrowserPrompt(content))
+      const controls = displayControls(message.content)
+      if (controls?.skill !== false) content = stripSkillUseBlockForDisplay(content)?.rest ?? content
+      if (controls?.browser !== false) content = stripBuiltinBrowserPrompt(content)
+      if (!controls) content = cleanUserAttachmentContentForDisplay(content)
     } else {
       content = stripThinkBlocksForDisplay(content)
     }

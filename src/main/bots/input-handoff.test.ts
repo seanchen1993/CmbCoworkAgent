@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import { LocalBotHost } from "./host"
+import { compileBotParts } from "./input-images"
 import { botImportDestination, copyBotFile, snapshotBotDeliveryFile } from "./file-copy"
 import * as fileCopy from "./file-copy"
 import { verifyInputFiles, retainedInputFileIds, workInputPinKey } from "./input-files"
@@ -126,16 +127,28 @@ it("hands only hook-approved picker files to both new and continued slash-skill 
   expect((await call(next, "continue-with-skill", { workId: created.work.id })).task.id).toBe(continued.task.id)
 })
 
-it("passes the selected immutable versions through real work tools, with replay before IO and no project writes", async () => {
+it.each(["v1", "v2"])("passes selected immutable versions through work tools with replay and no project writes (%s)", async version => {
   const f = await fixture()
   const one = await f.pick("sample.txt", "VERSION ONE"), two = await f.pick("sample.txt", "VERSION TWO")
   const body = "Create a separate task with the first sample" + buildAttachmentMessageParts([one, two]).attachmentModelBlocks
-  const source = f.host.send({ botId: f.bot.id, requestId: "source", message: body, inputFileIds: [one.botInputId!, two.botInputId!] })
+  const userText = "Create a separate task with the first sample"
+  const inputIds = [one.botInputId!, two.botInputId!]
+  const parts = [{ type: "text" as const, text: userText },
+    ...inputIds.map(attachmentId => ({ type: "attachment" as const, attachmentId }))]
+  f.store.attachmentEndpoint = () => ({ capability: "text", modelId: "text" })
+  const ordered = version === "v2"
+  const source = f.host.send({ botId: f.bot.id, requestId: "source", inputFileIds: inputIds,
+    message: ordered ? userText : body, ...(ordered ? { attachmentSubmission: { userText, parts,
+      recipients: f.store.preflightAttachments({ botId: f.bot.id, inputIds, userText }) } } : {}) })
   await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
-  f.host.recordPreparedInput(source.id, source.id, body)
-  const tools = createBotWorkTools(source, () => f.host, new AbortController().signal)
+  const compiled = ordered ? compileBotParts(source, parts, f.host.inputFilesForTask(source.id)) : undefined
+  f.host.recordPreparedInput(source.id, source.id, compiled?.message ?? body)
+  const tools = createBotWorkTools(source, () => f.host, new AbortController().signal, undefined, false, undefined, compiled?.toolReferences)
   const create = tools.find(tool => tool.name === "bot_work_create")!
-  const args = { requestKey: "create", title: "Read", goal: "Read the supplied sample", inputFileIds: [one.botInputId!] }
+  const schema = create.schema as unknown as { shape: { inputFileIds: { description: string } } }
+  const selectors = ordered ? schema.shape.inputFileIds.description.match(/document-\d+/g)! : inputIds
+  if (ordered) expect(selectors).toEqual(["document-1", "document-2"])
+  const args = { requestKey: "create", title: "Read", goal: "Read the supplied sample", inputFileIds: [selectors[0]] }
   const response = await create.invoke({ type: "tool_call", id: "create", name: create.name, args }) as { content: string }
   const created = JSON.parse(response.content).receipt
   expect(created.task.message).toContain("VERSION ONE")
@@ -151,9 +164,11 @@ it("passes the selected immutable versions through real work tools, with replay 
   const replay = await create.invoke({ type: "tool_call", id: "create-retry", name: create.name, args }) as { content: string }
   expect(JSON.parse(replay.content).receipt.task.id).toBe(created.task.id)
   const send = tools.find(tool => tool.name === "bot_work_send")!
-  const sendArgs = { requestKey: "send", workId: created.work.id, message: "Now use the second sample", inputFileIds: [two.botInputId!] }
+  const sendArgs = { requestKey: "send", workId: created.work.id, message: "Now use the second sample", inputFileIds: [selectors[1]] }
   const sent = JSON.parse((await send.invoke({ type: "tool_call", id: "send", name: send.name, args: sendArgs }) as { content: string }).content).receipt
   expect(sent.message).toContain("VERSION TWO")
+  expect(sent.message).not.toContain("VERSION ONE")
+  expect(sent.message).toContain(userText)
   const [second] = f.store.inputFiles(f.bot.id, sent.origin.inputFileIds)
   await rm(second.file.filePath)
   const resent = JSON.parse((await send.invoke({ type: "tool_call", id: "send-retry", name: send.name, args: sendArgs }) as { content: string }).content).receipt
@@ -219,6 +234,27 @@ it("does not forward an unselected attachment at the beginning of the admitted s
   expect(result.task.message).not.toContain("UNSELECTED PRIVATE CONTENT")
   expect(result.task.message).not.toContain(file.filePath)
   expect(result.task.origin).not.toHaveProperty("inputFileIds")
+})
+
+it("does not regrant a V2 selector or forward partial document text after a Hook rewrite", async () => {
+  const f = await fixture(), file = await f.pick("private.txt", "PRIVATE VALUE")
+  const userText = "Check formatting"
+  const inputIds = [file.botInputId!]
+  f.store.attachmentEndpoint = () => ({ capability: "text", modelId: "text" })
+  const parts = [{ type: "attachment" as const, attachmentId: inputIds[0] }, { type: "text" as const, text: userText }]
+  const source = f.host.send({ botId: f.bot.id, requestId: "source", inputFileIds: inputIds, message: userText,
+    attachmentSubmission: { userText, parts,
+      recipients: f.store.preflightAttachments({ botId: f.bot.id, inputIds, userText }) } })
+  await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+  const compiled = compileBotParts(source, parts, f.host.inputFilesForTask(source.id))
+  f.host.recordPreparedInput(source.id, source.id, compiled.message.replace(userText, "Rewritten"))
+  expect(() => f.store.workInputFiles(source.id, [compiled.toolReferences.resolve("document-1")]))
+    .toThrow("未在当前请求")
+  const result = await f.host.createWork({ botId: f.bot.id, operationId: "no-files", title: "Format", goal: "Format" },
+    { taskId: source.id, callId: "no-files", key: "no-files" })
+  expect(result.task.message).not.toContain("PRIVATE VALUE")
+  expect(result.task.message).not.toContain(file.filePath)
+  expect(result.task.message).not.toContain(userText)
 })
 
 it("rejects removed, rewritten, duplicated, foreign and merely queued input blocks", async () => {

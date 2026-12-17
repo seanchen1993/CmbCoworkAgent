@@ -9,8 +9,6 @@ export const TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH = 32_768
 export const TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES = 5_000
 export const TURN_FILE_PATCH_TIMEOUT_MS = 75
 export const TURN_FILE_REQUEST_TIMEOUT_MS = 2000
-export const TURN_FILE_CHECKOUT_TIMEOUT_MS = 1100
-export const TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS = 500
 
 export const TURN_FILES_SCHEMA = `
   CREATE TABLE IF NOT EXISTS turn_file_changes (
@@ -26,8 +24,7 @@ export const TURN_FILES_SCHEMA = `
   CREATE INDEX IF NOT EXISTS turn_file_snapshot_retention
     ON turn_file_changes(id) WHERE result IS NOT NULL AND state IN ('active','reverted');
   DROP INDEX IF EXISTS turn_file_image_retention;
-  CREATE INDEX IF NOT EXISTS turn_file_active_path
-    ON turn_file_changes(thread,root,path,id DESC) WHERE state='active';
+  DROP INDEX IF EXISTS turn_file_active_path;
   CREATE TABLE IF NOT EXISTS turn_file_capture_events (
     thread TEXT NOT NULL, turn TEXT NOT NULL, event TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','recorded')),
@@ -79,11 +76,12 @@ export interface FileGuard {
   head?: [branch: string, commit: string]
 }
 
-/** Earlier summary previews recorded the Git index. Rewind acts on working files. */
-export function parseFileGuard(serialized: string): FileGuard {
-  const guard = JSON.parse(serialized) as FileGuard & { index?: string }
-  delete guard.index
-  return guard
+// New snapshots bind to the resolved workspace path. Keep stricter checks for older records.
+export function parseRecordedLocation(serialized: string): { physicalRoot: string; legacy?: FileGuard } {
+  const stored = JSON.parse(serialized) as FileGuard | { physicalRoot: string }
+  return "identity" in stored
+    ? { physicalRoot: stored.identity[0], legacy: stored }
+    : { physicalRoot: stored.physicalRoot }
 }
 
 export type FileIdentity = [device: string, inode: string, changedNs: string, modifiedNs: string]
@@ -95,14 +93,10 @@ export function evidenceIdentity(stat: BigIntStats): FileIdentity {
 export interface TurnFileWrite {
   /** A path without a usable baseline only needs an incomplete history record. */
   canSnapshot?: boolean
-  /** Pick up already-resolved checkout evidence immediately before changing disk. */
-  beforeWrite?(): void
   /** Sample the written path under the file lock and queue the history save. */
   complete(
     before: Buffer | null | undefined,
     after: Buffer | null | undefined,
-    identity?: FileIdentity | Promise<FileIdentity | undefined>,
-    beforeIdentity?: FileIdentity,
     encoding?: string
   ): Promise<void>
   cancel(): void | Promise<void>
@@ -110,13 +104,10 @@ export interface TurnFileWrite {
 
 export interface TurnFileCaptureOptions {
   marketChecked?: true
-  firstCreatedParent?: string
   edit?: true
 }
 
 export interface TurnFileObserver {
-  /** Give a previous Windows write a bounded opportunity to verify its image before editing again. */
-  waitForPendingWrite?(physicalPath: string, signal?: AbortSignal): Promise<void> | undefined
   /** The file tool can supply its market authorization for the hook-adjusted path. */
   begin(
     file: string,

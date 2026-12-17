@@ -51,10 +51,21 @@ export function canonicalBotMessageInput(
   mentions?: readonly BotMessageMention[],
   inputFileIds?: readonly string[],
   explicitSkill?: import("./skill-selection").BotSkillSelection,
+  submission?: import("./contracts").BotAttachmentSubmission,
   reference?: import("./work-reference").BotWorkReference
 ): string {
   const selected = parseBotMessageMentions(message, mentions)
   const files = parseBotInputFileIds(inputFileIds)
+  if (submission) return "\0bot-delivery-v1:" + JSON.stringify([
+    canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill, undefined, reference),
+      submission.userText, !!submission.allowTextOnly,
+      ...(submission.parts ? [["parts-v2", submission.parts]] : []),
+    [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
+      [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages,
+        ...(scope.textPlan ? [scope.textPlan.chars, scope.textPlan.digest, scope.textPlan.partial] : [])]),
+    ...(submission.excerpts?.length ? [submission.excerpts.map(e =>
+      [e.position, e.filename, e.mimeType, e.size, e.truncated, e.content, !!e.literalXml])] : [])
+  ])
   // A rename must not break reconciliation. Another quoted task is a different request.
   if (reference) return "\0bot-reference-v1:" + JSON.stringify([
     message, selected, files, explicitSkill?.name, explicitSkill?.path, reference.workId,

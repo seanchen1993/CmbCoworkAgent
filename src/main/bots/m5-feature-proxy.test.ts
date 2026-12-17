@@ -115,7 +115,8 @@ vi.mock("../harness-board/auto-mode-action-executor", () => ({
 vi.mock("../services/thread-service", () => ({
   createThreadService: io.createThread
 }))
-vi.mock("../agent/agent-run-service", () => ({
+vi.mock("../agent/agent-run-service", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../agent/agent-run-service")>(),
   steerAgentRun: io.steerAgentRun,
   startAgentRun: io.startAgentRun,
   hasActiveTopLevelAgentRun: io.hasActiveTopLevel,

@@ -1,3 +1,4 @@
+import { BotAttachmentHistoryUnavailableError } from "./agent-run-service"
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises"
 import { join } from "node:path"
@@ -6,6 +7,7 @@ import { setImmediate } from "node:timers/promises"
 import {
   coerceMessageLikeToMessage,
   ToolMessage,
+  type BaseMessage,
   type BaseMessageLike
 } from "@langchain/core/messages"
 import type { Checkpoint } from "@langchain/langgraph-checkpoint"
@@ -237,6 +239,7 @@ export async function inheritForkSummarization(input: {
         providerOccurrence?: number
       }
     | undefined
+  projectArchiveHistory?: (messages: BaseMessage[]) => BaseMessage[]
   archiveTarget?: { workspacePath: string; threadId: string }
   readSourceArchiveDirectories?: () => Promise<string[]>
 }): Promise<void> {
@@ -259,6 +262,22 @@ export async function inheritForkSummarization(input: {
     event.cutoffIndex > messages.length
   ) {
     return
+  }
+  if (input.projectArchiveHistory) {
+    // The target builds its own handoff from its own receipts. Never publish a copy of
+    // raw source history or an old summary that may paraphrase a restricted attachment.
+    try {
+      for (let start = 0; start < event.cutoffIndex; start += ARCHIVE_BATCH_MESSAGES) {
+        const end = Math.min(start + ARCHIVE_BATCH_MESSAGES, event.cutoffIndex)
+        const batch = [...readHistoryMessages(messages.slice(start, end))]
+        const allowed = input.projectArchiveHistory(batch)
+        if (batch.length !== allowed.length || batch.some((message, i) => message !== allowed[i])) return
+        if (end < event.cutoffIndex) await setImmediate()
+      }
+    } catch (error) {
+      if (error instanceof BotAttachmentHistoryUnavailableError) throw error
+      return
+    }
   }
   // A cutoff may end immediately before an assistant or user message, but
   // starting the effective tail with a tool result would orphan its call.

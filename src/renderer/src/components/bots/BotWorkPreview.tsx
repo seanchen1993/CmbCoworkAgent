@@ -22,7 +22,7 @@ import { parseBotMessageReply, projectBotReplyInput } from "../../../../shared/b
 import { BOT_ROUTINE_SILENT, isBotRoutineSilent } from "../../../../shared/bots/routine-silence"
 import { botContinuationTaskId } from "../../../../shared/bots/task-continuation"
 import { useBotReadState } from "./use-bot-read-state"
-import type { BotClient, BotMessageOrigin, BotTask } from "../../../../shared/bots/contracts"
+import { usesBotAttachmentLayout, type BotClient, type BotMessageOrigin, type BotTask } from "../../../../shared/bots/contracts"
 import { nativeBotWorkAudience, nativeBotWorkSource, isLocalBotWork, type BotWorkItem } from "../../../../shared/bots/work"
 import { isVisibleTranscriptMessage, mergeCheckpointAuthorityTranscriptMessages } from "../../../../shared/checkpoint-transcript"
 import { projectVisibleChatSearchContent } from "../../../../shared/chat-search-visible-content"
@@ -351,19 +351,21 @@ export function BotWorkPreview({
   const rawGoal = work?.goal ?? ""
   const goalKey = JSON.stringify([work?.botId, work?.id, rawGoal])
   const [goalOrigin, setGoalOrigin] = useState<{ key: string; origin?: BotMessageOrigin["origin"]; error?: true } | null>(null)
-  const hasQuotedGoal = Boolean(parseBotMessageReply(rawGoal))
+  const needsGoalOrigin = Boolean(parseBotMessageReply(rawGoal)) || /<\/?attachment\b/i.test(rawGoal)
   useEffect(() => {
-    if (!work || !hasQuotedGoal) return
+    if (!work || !needsGoalOrigin) return
     let disposed = false
     void window.api.bots.messageOrigins(work.botId, [`work-start-${work.id}`], undefined, work.id)
       .then(origins => { if (!disposed) setGoalOrigin({ key: goalKey, origin: origins[0]?.origin }) })
       .catch(() => { if (!disposed) setGoalOrigin({ key: goalKey, error: true }) })
     return () => { disposed = true }
-  }, [goalKey, hasQuotedGoal, retry])
+  }, [goalKey, needsGoalOrigin, retry])
   const goalReply = goalOrigin?.key === goalKey && goalOrigin.origin?.kind === "user" ? goalOrigin.origin.replyTo : undefined
-  const goal = useMemo(() => projectVisibleChatSearchContent(
-    "user", cleanUserAttachmentContentForDisplay(projectBotReplyInput(rawGoal, goalReply, true))
-  ).trim(), [rawGoal, goalReply])
+  const literalGoal = goalOrigin?.key === goalKey && usesBotAttachmentLayout(goalOrigin.origin)
+  const goal = useMemo(() => {
+    const text = projectBotReplyInput(rawGoal, goalReply, true)
+    return projectVisibleChatSearchContent("user", literalGoal ? text : cleanUserAttachmentContentForDisplay(text)).trim()
+  }, [rawGoal, goalReply, literalGoal])
 
   useLayoutEffect(() => {
     if (narrow) return
@@ -478,7 +480,7 @@ export function BotWorkPreview({
         )}
         {hasTimeline && progress ? (
           <BotWorkTimeline client={client} work={work}
-            goal={hasQuotedGoal && (goalOrigin?.key !== goalKey || goalOrigin.error) ? "" : goal} context={timeline} />
+            goal={needsGoalOrigin && (goalOrigin?.key !== goalKey || goalOrigin.error) ? "" : goal} context={timeline} />
         ) : <>
           {work?.resultNeedsUser && onOpenMain && (
             <p className="bot-work-preview-note">
@@ -492,7 +494,7 @@ export function BotWorkPreview({
               {onOpenMain && <button type="button" className="shrink-0" onClick={onOpenMain}>前往主对话</button>}
             </p>
           )}
-          {hasQuotedGoal && (goalOrigin?.key !== goalKey || goalOrigin.error) ? (
+          {needsGoalOrigin && (goalOrigin?.key !== goalKey || goalOrigin.error) ? (
             <p className="bot-work-preview-note">
               {goalOrigin?.key === goalKey && goalOrigin.error ? <button onClick={() => setRetry(value => value + 1)}>重试读取任务要求</button> : "正在读取任务要求…"}
             </p>

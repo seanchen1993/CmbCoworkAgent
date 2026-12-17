@@ -188,8 +188,8 @@ function testRemoteTurnMirrorsCompleteRendererLifecycle(): void {
   const streamConverter = source("src/main/agent/stream-converter.ts")
 
   assert(
-    remoteRunner.includes('mirrorStandardTurnStreamToRenderer(threadId, { type: "started" })'),
-    "a remote turn must explicitly start the passive renderer stream"
+    remoteRunner.includes('mirrorStandardTurnStreamToRenderer(threadId, { type: "started", internalNotificationTurn })'),
+    "a remote turn must start the renderer stream and distinguish internal notifications"
   )
   assert(
     /signal\.aborted \|\| completionSucceeded[\s\S]*\? \{ type: "done" \}[\s\S]*type: "error"/u.test(

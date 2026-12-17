@@ -15,6 +15,20 @@ import type { ApiErrorSummary } from "./failover"
 /** Model-facing request text from trusted Bot preparation. The visible transcript is separate. */
 export const BOT_PREPARED_USER_REQUEST_KEY = "cmb_bot_prepared_user_request"
 
+export class BotAttachmentHistoryUnavailableError extends Error {
+  constructor() { super("Bot 消息附件回执暂不可用，请稍后重试。") }
+}
+
+export const BOT_ATTACHMENT_INPUT_KEY = "cmb_bot_attachment_input"
+
+/** Receipt identity is supplied only by the host. A legacy prepared string alone is ambiguous. */
+export function botAttachmentOrigin(metadata: Record<string, unknown> | undefined): "attachment" | "ambiguous" | undefined {
+  if (metadata?.cmb_chat_images_source === "bot" || metadata?.[BOT_ATTACHMENT_INPUT_KEY] === true) return "attachment"
+  if (metadata?.[BOT_ATTACHMENT_INPUT_KEY] === false) return
+  const prepared = metadata?.[BOT_PREPARED_USER_REQUEST_KEY]
+  return typeof prepared === "string" && /<attachment(?:\s|>)/i.test(prepared) ? "ambiguous" : undefined
+}
+
 export interface AgentRunSteerRequest {
   threadId: string
   owner: LocalThreadRunOwner
@@ -139,6 +153,8 @@ export interface AgentRunExecutionContext {
   botTrace?: BotTraceAttribution
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
+  /** Captured from the invoking desktop frame, never from request data or a transport shim. */
+  attachmentOwner?: number
   source: StandardTurnSource
   /** Opt-in per-run model pin from a trusted caller; omitted callers keep global routing. */
   modelRoutingMode?: "pinned"
@@ -231,6 +247,16 @@ export interface AgentRunExecutionContext {
     memoryUserText?: string
     extraSystemPrompt?: string
   } | undefined
+  botAttachmentInput?: boolean
+  /** Visible order resolved from the Bot host’s authorized originals for this turn. */
+  botAttachmentPresentation?: string
+  botAttachmentLabelRanges?: number[][]
+  botFileInfoPositions?: number[]
+  botAttachmentBrowser?: boolean
+  botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  onBotAttachmentDeliveryConfirmed?: () => void
+  onBotAttachmentDeliveryAttempt?: () => void
+  onBotAttachmentDeliveryRejected?: (status: number) => void
   /** Main-process Bot admission only. Resolve the Hook-approved submission against its input receipts. */
   prepareBotChatImages?: (submittedBody: string, signal: AbortSignal) =>
     Promise<import("../../shared/file-attachment").SubmittedChatImage[]>
@@ -240,7 +266,7 @@ export interface AgentRunExecutionContext {
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */
-  persistedUserInputProjections?: (messageIds: readonly string[]) => ReadonlyMap<string, string | null>
+  persistedUserInputProjections?: import("../bots/provider-input-projection").ProviderInputProjection
   projectHistoryOwner?: string
   projectGroupHistory?: CreateAgentRuntimeOptions["projectGroupHistory"]
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.

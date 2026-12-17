@@ -37,6 +37,14 @@ const turn: Message[] = [
   }
 ]
 describe("quiet Bot routine visibility", () => {
+  it("updates a continuation's cached attachment receipt from its live source task", () => {
+    const live: BotMessageOrigin = { id: "router", requestId: "parent", state: "completed",
+      origin: { kind: "user" }, attachmentDeliveryStatus: "unknown" }
+    const alias: BotMessageOrigin = { ...live, requestId: "continuation", attachmentDeliveryStatus: "pending" }
+    expect(mergeBotMessageOrigins([alias], [live]).get(alias.requestId)).toEqual({
+      ...alias, attachmentDeliveryStatus: "unknown"
+    })
+  })
   it("keeps silent routine calls inspectable when execution details are opened", () => {
     const origins = new Map([[source.requestId, source]])
     expect(hiddenBotTaskMessageIds(turn, origins)).toEqual(new Set(turn.map(m => m.id)))

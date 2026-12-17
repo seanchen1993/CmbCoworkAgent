@@ -1,4 +1,6 @@
 import AdmZip from "adm-zip"
+import sharp from "sharp"
+import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
 import * as XLSX from "xlsx"
 import { describe, expect, it, vi } from "vitest"
 import { OFFICE_PREVIEW_MAX_OUTPUT_BYTES } from "../../shared/workspace-file-preview"
@@ -75,10 +77,9 @@ describe("bounded Office semantic preview", () => {
     )
     zip.addFile(
       "word/media/image.png",
-      Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j5qkAAAAASUVORK5CYII=",
-        "base64"
-      )
+      await sharp({ create: { width: 2, height: 2, channels: 3, background: "red" } })
+        .png()
+        .toBuffer()
     )
     const mammoth = await import("mammoth")
     const originalConverter = mammoth.images.imgElement
@@ -105,6 +106,30 @@ describe("bounded Office semantic preview", () => {
     } finally {
       converter.mockRestore()
     }
+    const preview = await parseOfficePreview(zip.toBuffer(), "images.docx", () => {}, true)
+    if (preview.kind !== "docx") throw new Error("expected docx")
+    expect(preview.html).toContain('data-office-image="0"')
+    expect(preview.images).toHaveLength(1)
+    expect(preview.html).toContain("图片为外部链接或无法读取")
+    expect(preview.html).not.toMatch(/<img\b|data:|https:|src=|example.invalid/)
+  })
+
+  it("refuses disguised vectors, over-wide images and more than 32 drawings", async () => {
+    const png = async (width: number) =>
+      sharp({ create: { width, height: 1, channels: 3, background: "blue" } })
+        .png()
+        .toBuffer()
+    const data = visualDocx([
+      Buffer.from('<svg><image href="file:///secret"/></svg>'),
+      await png(8193),
+      ...Array(31).fill(await png(4))
+    ])
+    const preview = await parseOfficePreview(data, "images.docx", () => {}, true)
+    if (preview.kind !== "docx") throw new Error("expected docx")
+    expect(preview.html.match(/图片格式或尺寸不支持/g)).toHaveLength(2)
+    expect(preview.html).toContain("配图超过预览上限")
+    expect(preview.images).toHaveLength(30)
+    expect(preview.html).not.toMatch(/file:|secret|<svg/)
   })
 
   it("keeps uncached formulas visible without fabricating zero or executing them", async () => {

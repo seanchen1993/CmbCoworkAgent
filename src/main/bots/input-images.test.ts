@@ -1,6 +1,6 @@
-import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { visualDocx, visualPdf, visualPptx } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { parseFileBytes } from "../file-parser"
-import { expect, it, vi } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { DatabaseSync } from "node:sqlite"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -10,9 +10,10 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
-import { attachmentFallbackText } from "../../shared/file-attachment"
-import { botBoundImageIds, isBotImageInput, prepareBotInputImages } from "./input-images"
+import { MAX_CHAT_IMAGE_REFERENCES, attachmentFallbackText } from "../../shared/file-attachment"
+import { botBoundImageIds, botTaskParts, compileBotParts, isBotImageInput, prepareBotInputImages } from "./input-images"
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
+import { botSkillAttachmentLabel, projectTextBotAttachments, recoverBotTextSource } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { formatBotMessageReply } from "../../shared/bots/message-reply"
@@ -100,6 +101,34 @@ it("keeps a visual document's exhausted text budget when it moves to a work snap
   expect(projected).toMatchObject({ filePath: "work-snapshot.docx", content: "", embeddedImageCount: 1 })
 })
 
+it("loads each ordered Bot or group receipt list in one query and rejects mixed owners", () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  try {
+    const store = new BotStore(db)
+    const def = { instructions: "", color: "#123456", modelRef: null }
+    const a = store.create({ ...def, name: "A" }), b = store.create({ ...def, name: "B" })
+    const group = store.saveGroup({ name: "Review", memberIds: [a.id] })
+    const other = store.saveGroup({ name: "Other", memberIds: [b.id] })
+    const ids = Array.from({ length: 256 }, (_, i) =>
+      store.retainInputFile(a.id, png, "/file-" + i).botInputId!).reverse()
+    const groupIds = [0, 1, 2].map(i => store.retainGroupImage(group.id, png, "/file-" + i).botInputId!).reverse()
+    const foreign = store.retainInputFile(b.id, png, "/foreign").botInputId!
+    const foreignGroup = store.retainGroupImage(other.id, png, "/foreign").botInputId!
+    const queries = vi.spyOn(db, "prepare")
+    expect(store.desktopDraftInputFiles(ids).map(file => file.id)).toEqual(ids)
+    expect(queries).toHaveBeenCalledTimes(1)
+    queries.mockClear()
+    expect(store.groupImageInputs(group.id, groupIds).map(file => file.id)).toEqual(groupIds)
+    expect(queries).toHaveBeenCalledTimes(1)
+    expect(() => store.inputFiles(a.id, [ids[1], foreign])).toThrow("不属于当前 Bot")
+    expect(() => store.groupImageInputs(group.id, [groupIds[0], foreignGroup])).toThrow("不属于当前群聊")
+    db.run("DELETE FROM bot_input_files WHERE id=?", [ids[1]])
+    expect(() => store.desktopDraftInputFiles(ids)).toThrow("已不可用")
+  } finally {
+    db.close()
+  }
+})
+
 it("freezes group images by source group, request and selected member", () => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   try {
@@ -108,17 +137,18 @@ it("freezes group images by source group, request and selected member", () => {
     const a = store.create({ ...def, name: "A" }), b = store.create({ ...def, name: "B" })
     const group = store.saveGroup({ name: "Review", memberIds: [a.id, b.id] })
     const other = store.saveGroup({ name: "Other", memberIds: [b.id] })
-    const first = store.retainGroupImage(group.id, png, "/host-snapshot")
+    const privatePng = { ...png, filePath: "" }
+    const first = store.retainGroupImage(group.id, privatePng, "/host-snapshot")
     const second = store.retainGroupImage(other.id, png, "/other-snapshot")
     const text = buildAttachmentMessageParts([first]).attachmentModelBlocks.trim()
     const req = { groupId: group.id, requestId: "review-image", text, targetBotIds: [a.id],
       inputImageIds: [first.botInputId!] }
-    const doc = store.retainGroupImage(group.id, { ...png, filename: "report.docx",
+    const doc = store.retainGroupImage(group.id, { ...privatePng, filename: "report.docx",
       mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      embeddedImageCount: 3 }, "/group-doc")
+      embeddedImageCount: MAX_CHAT_IMAGE_REFERENCES }, "/group-doc")
     const overBudget = buildAttachmentMessageParts([first, doc], true).attachmentModelBlocks
     expect(() => store.sendGroup({ ...req, text: overBudget, inputImageIds: [first.botInputId!, doc.botInputId!] }))
-      .toThrow("最多发送 3 张图片")
+      .toThrow("客户端处理上限")
     expect(store.groupMessages(group.id)).toHaveLength(0)
     expect(() => store.sendGroup({ ...req, inputImageIds: [second.botInputId!] })).toThrow()
     expect(() => store.sendGroup({ ...req, text: text + text })).toThrow()
@@ -129,6 +159,10 @@ it("freezes group images by source group, request and selected member", () => {
     expect(store.sendGroup(req)).toBe(true)
     expect(store.groupMessages(group.id)[0]).toMatchObject({ text: "📎 diagram.png", hasInputImages: true })
     expect(store.groupMessageImageInputs(group.id, req.requestId).map(file => file.id)).toEqual([first.botInputId])
+    const [selected] = store.groupMessageImageInputs(group.id, req.requestId)
+    store.rememberPreviewSizes(selected, [137])
+    expect(store.groupMessageImageInputs(group.id, req.requestId)[0].attachment?.previewImageBytes).toEqual([137])
+    expect(() => store.rememberPreviewSizes({ ...selected, botId: other.id }, [1])).toThrow()
     expect(store.groupMessageImageInputs(other.id, req.requestId)).toEqual([])
     expect(store.groupMessageImageInputs(group.id, first.botInputId!)).toEqual([])
     expect(store.sendGroup(req, deny)).toBe(false)
@@ -167,6 +201,10 @@ it("stages only the uniquely approved version and checks the same bytes it gives
     const body = buildAttachmentMessageParts([selected]).attachmentModelBlocks
     const task = store.enqueue({ botId: bot.id, requestId: "image", message: body, inputFileIds: [file.id] })
     expect(store.desktopMessageImageInput(bot.id, file.id, "image").id).toBe(file.id)
+    expect(store.desktopMessageImageInputs(bot.id, "image").map(item => item.id)).toEqual([file.id])
+    store.rememberPreviewSizes(file, [170])
+    expect(store.desktopMessageImageInputs(bot.id, "image")[0].attachment?.previewImageBytes).toEqual([170])
+    expect(() => store.desktopMessageImageInputs(bot.id, "other-message")).toThrow()
     expect(() => store.desktopMessageImageInput(bot.id, file.id, "other-message")).toThrow()
     expect(store.messageOrigins(bot.id, ["image"])[0].origin).toMatchObject({ visualInputFileIds: [file.id] })
     const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer) => {
@@ -293,43 +331,88 @@ it("acknowledges and withdraws an exact visual request while another private tur
 
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
-    parse: ({ fileName, bytes }: { fileName: string; bytes: ArrayBuffer },
-      maxLength?: number, _key?: string, includeImageBytes?: boolean) =>
-      parseFileBytes(fileName, bytes, maxLength, includeImageBytes),
+    parse: (source: import("../file-attachment-parser/protocol").FileAttachmentParserSource,
+      maxLength?: number, _key?: string, includeImageBytes?: Parameters<typeof parseFileBytes>[3]) =>
+      parseFileBytes(source.fileName, source.bytes, maxLength, includeImageBytes, false, undefined, source),
     cancelLatest: () => undefined
   })
 }))
 
-it("extracts ordered pixels from the authorized immutable Word version and binds their resume identities", async () => {
+it.each(["legacy.docx", "literal.html"])("recovers author offsets without changing the immutable legacy receipt for %s", async filename => {
+  const root = await mkdtemp(join(tmpdir(), "bot-legacy-text-source-"))
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  try {
+    const bytes = filename === "legacy.docx" ? visualDocx([Buffer.from("img")]) :
+      Buffer.from("<p>first</p><p>&lt;/attachment&gt;</p><p>last</p>")
+    const digest = createHash("sha256").update(bytes).digest("hex")
+    const dir = join(root, ".bot-deliveries", digest)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, filename)
+    await writeFile(path, bytes)
+    const parsed = await parseFileBytes(filename, Uint8Array.from(bytes).buffer)
+    if (filename === "literal.html") expect(parsed.content).toContain("</attachment>")
+    const reference = `Original file retained in your workspace: ${JSON.stringify(filename)}.\n\n`
+    const store = new BotStore(db), bot = store.create({ name: "Legacy", modelRef: null, color: "#112233", instructions: "" })
+    const file = store.retainInputFile(bot.id, { ...parsed, textSource: undefined, filePath: filename,
+      content: reference + parsed.content }, path)
+    const [receipt] = store.inputFiles(bot.id, [file.botInputId!])
+    const recovered = await recoverBotTextSource(receipt)
+    expect(parsed.textSource?.firstAuthorOffset).toEqual(expect.any(Number))
+    expect(recovered).toEqual({ firstAuthorOffset: parsed.textSource!.firstAuthorOffset! + reference.length })
+    store.rememberAttachmentTextSource(receipt, recovered!, false)
+    const restored = store.inputFiles(bot.id, [receipt.id])[0]
+    expect(restored.attachment?.textSource).toEqual(recovered)
+    expect(inputAttachmentHash(restored.attachment!)).toBe(receipt.blockHash)
+    expect(buildAttachmentMessageParts([restored.attachment!], true)).toEqual(buildAttachmentMessageParts([file], true))
+    await writeFile(path, "different")
+    await expect(recoverBotTextSource(receipt)).rejects.toThrow("已变化")
+  } finally {
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([3, 4])("binds only the %i figures admitted from the immutable Word version", async count => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const root = await mkdtemp(join(tmpdir(), "bot-visual-doc-"))
   try {
     const store = new BotStore(db)
     const bot = store.create({ name: "Word Review", instructions: "", color: "#112233", modelRef: null })
-    const pixels = [Buffer.from("first"), Buffer.from("second")]
+    const pixels = ["first", "second", "third", "fourth"].map(value => Buffer.from(value))
     const data: Buffer = visualDocx(pixels)
     const digest = createHash("sha256").update(data).digest("hex")
     const dir = join(root, ".bot-deliveries", digest)
     await mkdir(dir, { recursive: true })
     const path = join(dir, "report.docx")
     await writeFile(path, data)
-    const parsed = await parseFileBytes("report.docx", Uint8Array.from(data).buffer)
+    const parsed = await parseFileBytes("report.docx", Uint8Array.from(data).buffer,
+      undefined, false, false, undefined, count === 3 ? { legacyImageLimit: 3 } : undefined)
+    if (count === 3) {
+      expect(parsed.visualNotice).toContain("超过图片数量上限")
+      delete parsed.textSource
+      delete parsed.figureAnchors
+    }
     const selected = store.retainInputFile(bot.id, parsed, path)
     const [file] = store.inputFiles(bot.id, [selected.botInputId!])
     const body = buildAttachmentMessageParts([selected], true).attachmentModelBlocks
+    if (count === 3) expect(await recoverBotTextSource(file)).toBeDefined()
     const task = store.enqueue({ botId: bot.id, requestId: "word", message: body, inputFileIds: [file.id] })
     const approved = [...botBoundImageIds(task, [file])]
-    const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer) => {
+    const signal = new AbortController().signal
+    const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer, options?: { signal?: AbortSignal }) => {
+      expect(options?.signal).toBe(signal)
       const index = pixels.findIndex(pixel => pixel.equals(Buffer.from(bytes)))
       expect(index).toBeGreaterThanOrEqual(0)
       return { ...png, image: { id: approved[index], filename, width: 1, height: 1 } }
     })
     const invoke = (message: string) => prepareBotInputImages(task, task.threadId, message, [file],
-      new AbortController().signal, stage)
+      signal, stage)
     expect(await invoke("hook removed the Word attachment")).toEqual([])
     expect(await invoke(body + body)).toEqual([])
     expect(stage).not.toHaveBeenCalled()
     const images = await invoke(body)
+    expect(images).toHaveLength(count)
+    expect(stage.mock.calls.map(args => Buffer.from(args[2]))).toEqual(pixels.slice(0, count))
     expect(images.map(item => item.id)).toEqual(approved)
     expect(images[0].filename).toContain("report.docx · 图 1")
     expect(images[1].filename).toContain("report.docx · 图 2")
@@ -338,5 +421,120 @@ it("extracts ordered pixels from the authorized immutable Word version and binds
   } finally {
     db.close()
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each(["pdf", "pptx"])("keeps the selected figure ordinal when reopening a private %s", async ext => {
+  const data = ext === "pdf" ? visualPdf(2) : visualPptx(Buffer.from("89504e470d0a1a0a", "hex"), 2)
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const root = await mkdtemp(join(tmpdir(), "bot-paged-"))
+  try {
+    const store = new BotStore(db)
+    const bot = store.create({ name: "Review", instructions: "", color: "#112233", modelRef: null })
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const filename = "pages." + ext
+    const path = join(dir, filename)
+    await writeFile(path, data)
+    const { documentImages, ...parsed } = await parseFileBytes(filename, Uint8Array.from(data).buffer,
+      undefined, true, false, undefined, { chatFile: true })
+    expect(documentImages).toHaveLength(2)
+    const receipt = store.retainInputFile(bot.id, { ...parsed, filePath: "", embeddedImageCount: 1,
+      embeddedImageSources: [1], figureAnchors: [], previewImageBytes: [100] }, path)
+    const [file] = store.inputFiles(bot.id, [receipt.botInputId!])
+    const body = buildAttachmentMessageParts([receipt], true).attachmentModelBlocks
+    const task = store.enqueue({ botId: bot.id, requestId: "paged", message: body, inputFileIds: [file.id] })
+    const [id] = botBoundImageIds(task, [file])
+    const stage = vi.fn(async (_thread: string, name: string, bytes: ArrayBuffer) => {
+      expect(Buffer.from(bytes).equals(Buffer.from(documentImages![1].bytes))).toBe(true)
+      return { ...png, image: { id, filename: name, width: 1, height: 1 } }
+    })
+    const invoke = () => prepareBotInputImages(task, task.threadId, body, [file], new AbortController().signal, stage)
+    expect(await invoke()).toHaveLength(1)
+    for (const sources of [undefined, [2], [-1], [0, 0]]) {
+      file.attachment!.embeddedImageSources = sources
+      await expect(invoke()).rejects.toThrow(/清单/)
+    }
+    expect(stage).toHaveBeenCalledTimes(1)
+  } finally {
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+describe("frozen private skill figures", () => {
+  for (const ordered of [false, true]) {
+    for (const followUp of [false, true]) {
+      it.each([true, false])(`binds V${ordered ? 2 : 1} ${followUp ? "continued" : "new"} work (scan=%s)`, async scan => {
+        const root = await mkdtemp(join(tmpdir(), "bot-paged-skill-"))
+        const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+        try {
+          const store = new BotStore(db)
+          const bot = store.create({ name: "Reader", instructions: "", color: "#112233", modelRef: null })
+          store.attachmentEndpoint = () => ({ modelId: "vision", capability: "vision" })
+          const data = visualPdf(1, scan)
+          const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
+          await mkdir(dir, { recursive: true })
+          const path = join(dir, "source.pdf")
+          await writeFile(path, data)
+          const { documentImages, ...document } = await parseFileBytes("report.pdf", Uint8Array.from(data).buffer,
+            undefined, true, false, undefined, { chatFile: true })
+          expect(document.textSource?.firstAuthorOffset === null).toBe(scan)
+          const selected = store.retainInputFile(bot.id, { ...document, filePath: "", embeddedImageSources: [0],
+            previewImageBytes: [documentImages![0].bytes.byteLength] }, path)
+          const ids = [selected.botInputId!]
+          const userText = scan ? "" : "Review"
+          const recipients = store.preflightAttachments({ botId: bot.id, inputIds: ids, userText })
+          expect(recipients[0].scope.mode).toBe("images")
+          const parts = [{ type: "attachment" as const, attachmentId: ids[0] },
+            ...(userText ? [{ type: "text" as const, text: userText }] : [])]
+          const parent = store.enqueue({ botId: bot.id, requestId: "parent", inputFileIds: ids,
+            explicitSkill: { name: "review", path: "/skills/review" },
+            attachmentSubmission: { userText, recipients, ...(ordered ? { parts } : {}) },
+            message: ordered ? userText || "📎 附件" : (userText + buildAttachmentMessageParts([selected]).attachmentModelBlocks).trim() })
+          store.transition(parent.id, "running")
+          store.beginInputPreparation(parent.id)
+          const sourceFiles = store.inputFiles(bot.id, ids)
+          store.recordPreparedInput(parent.id, ordered ? botSkillAttachmentLabel(sourceFiles[0]) + userText :
+            projectTextBotAttachments(parent, sourceFiles, true))
+          expect(store.getTask(parent.id).origin).toMatchObject({ allowedInputFileIds: [] })
+          const command = { taskId: parent.id, callId: "dispatch", key: "skill:parent" }
+          const work = { botId: bot.id, operationId: "review", title: "Document", goal: "Review" }
+          const { task } = followUp
+            ? store.continueSkillWork(command, store.createWork(work).work.id, "Continue")
+            : store.createWork(work, command)
+          expect(task.origin).toMatchObject({ kind: "work", attachmentDelivery: recipients[0].scope })
+          if (task.origin.kind !== "work") throw new Error("missing work task")
+          const files = store.inputFiles(bot.id, task.origin.inputFileIds ?? [])
+          expect(files).toHaveLength(1)
+          expect(files[0].file.filePath).toBe(path)
+          expect(files[0].attachment?.filePath).toBe("")
+          const layout = botTaskParts(task)
+          const body = layout ? compileBotParts(task, layout, files).message : task.message
+          expect(body).not.toContain("图片未发送")
+          expect(body).not.toContain(root)
+          if (!scan) expect(body).toContain("D3_PAGE_1")
+          store.transition(task.id, "running")
+          store.recordPreparedInput(task.id, body)
+          expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [files[0].id] })
+          expect(store.acceptedDesktopInputFile(task.id, files[0].id)).toBeUndefined()
+          expect(store.acceptedDesktopInputFile(task.id, path)).toBeUndefined()
+          expect(() => store.workInputFiles(task.id, [files[0].id])).toThrow()
+          const [id] = botBoundImageIds(task, files)
+          const refs = await prepareBotInputImages(task, task.threadId, body, files, new AbortController().signal,
+            async (_, name, bytes) => {
+              expect(Buffer.from(bytes).equals(Buffer.from(documentImages![0].bytes))).toBe(true)
+              return { ...png, image: { id, filename: name, width: 1, height: 1 } }
+            })
+          expect(refs.map(ref => ref.id)).toEqual([id])
+          store.attachmentTransportEvent(task.id, "attempt")
+          store.attachmentTransportEvent(task.id, "confirmed")
+          expect(store.messageOrigins(bot.id, [parent.requestId])[0]?.attachmentDeliveryStatus).toBe("confirmed")
+        } finally {
+          db.close()
+          await rm(root, { recursive: true, force: true })
+        }
+      })
+    }
   }
 })

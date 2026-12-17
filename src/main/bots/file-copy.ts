@@ -6,22 +6,23 @@ import { Transform, Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { openStableFileHandle } from "../services/stable-file-handle"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
+import { attachmentFileLimitError } from "../../shared/file-attachment"
 import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
 
 export const MAX_BOT_IMPORT_FILE_BYTES = 100 * 1024 * 1024
 
 /**
  * Persist renderer-provided drag data without ever accepting a renderer path.
- * The composer has already bounded files to the parser's 5 MiB limit; repeat
- * that bound at the IPC boundary before materialising an ArrayBuffer on disk.
+ * Check again against the final destination name before writing to disk.
  */
-export async function copyBotFileBytes(destination: string, bytes: ArrayBuffer): Promise<void> {
-  if (!(bytes instanceof ArrayBuffer) || bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES)
-    throw new Error("拖入文件无效或超过 5 MiB")
+export async function copyBotFileBytes(destination: string, bytes: ArrayBuffer, signal?: AbortSignal): Promise<void> {
+  if (!(bytes instanceof ArrayBuffer)) throw new Error("拖入文件无效")
+  const error = attachmentFileLimitError(basename(destination), bytes.byteLength)
+  if (error) throw new Error(error)
   const temporary = join(dirname(destination), `.${randomUUID()}.part`)
   try {
-    await writeFile(temporary, new Uint8Array(bytes), { flag: "wx", mode: 0o600 })
+    await writeFile(temporary, new Uint8Array(bytes), { flag: "wx", mode: 0o600, signal })
+    signal?.throwIfAborted()
     await rename(temporary, destination)
   } finally {
     await rm(temporary, { force: true }).catch(() => {})
@@ -145,7 +146,7 @@ export async function withBotDeliverySnapshotBatch<T>(
   })
 }
 
-async function removeUncommittedSnapshotEntry(path: string, identity: BigIntStats): Promise<void> {
+export async function removeUncommittedSnapshotEntry(path: string, identity: BigIntStats): Promise<void> {
   if (await realpath(dirname(path)) !== dirname(path)) return
   const current = await lstat(path, { bigint: true })
   if (current.dev !== identity.dev || current.ino !== identity.ino ||
@@ -191,7 +192,8 @@ async function linkBotDeliverySnapshot(
 
 /** Promote a snapshot made in this attachment operation's private staging directory. */
 export async function publishStagedBotDeliveryFile(
-  batch: BotDeliverySnapshotBatch, staging: string, source: string, signal: AbortSignal
+  batch: BotDeliverySnapshotBatch, staging: string, source: string, signal: AbortSignal,
+  privateName?: string
 ): Promise<string> {
   const [directory, digest, name, ...tail] = relative(staging, source).split(sep)
   if (directory !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest) || !name || tail.length)
@@ -200,7 +202,9 @@ export async function publishStagedBotDeliveryFile(
   await ensureBotDeliveryDirectory(destination, batch)
   const contentDirectory = join(destination, digest)
   await ensureBotDeliveryDirectory(contentDirectory, batch)
-  return linkBotDeliverySnapshot(batch.workspace, source, join(contentDirectory, name), digest, signal, batch)
+  if (privateName && (basename(privateName) !== privateName || privateName === "." || privateName === ".."))
+    throw new Error("附件版本名称无效")
+  return linkBotDeliverySnapshot(batch.workspace, source, join(contentDirectory, privateName ?? name), digest, signal, batch)
 }
 
 /** Publish only this batch's separately editable workspace copy. */
@@ -228,7 +232,8 @@ export async function publishStagedBotImport(workspace: string, staging: string,
   return async () => {
     if (await realpath(destination) !== destination) return
     const published = await lstat(path)
-    if (original.dev !== published.dev || original.ino !== published.ino) return
+    if (original.dev !== published.dev || original.ino !== published.ino ||
+        original.size !== published.size || original.mtimeMs !== published.mtimeMs) return
     await rm(path, { force: true })
     await rmdir(destination)
   }
@@ -334,6 +339,16 @@ export async function hashBotFile(
   }
 }
 
+export function botImportFilename(sourceName: string): string {
+  const safeName = Array.from(basename(sourceName), character =>
+    character.charCodeAt(0) < 32 ? "_" : character).join("")
+  const name =
+    safeName.replace(/[<>:"/\\|?*]/g, "_")
+      .replace(/[. ]+$/, "")
+      .slice(-150) || "file"
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) ? `_${name}` : name
+}
+
 export async function botImportDestination(
   workspace: string,
   sourceName: string,
@@ -342,15 +357,9 @@ export async function botImportDestination(
   const directory = join(await realpath(workspace), "shared")
   await mkdir(directory, { recursive: true })
   if ((await lstat(directory)).isSymbolicLink()) throw new Error("资料目录不能是符号链接")
-  const safeName = Array.from(basename(sourceName), character =>
-    character.charCodeAt(0) < 32 ? "_" : character).join("")
-  let name =
-    safeName.replace(/[<>:"/\\|?*]/g, "_")
-      .replace(/[. ]+$/, "")
-      .slice(-150) || "file"
   // A per-import directory keeps duplicate uploads distinct while preserving the
   // actual basename used by native browser uploads on Mac and Windows.
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = `_${name}`
+  const name = botImportFilename(sourceName)
   // Verified peer versions keep their identity through tool rebuilds/resumes.
   // Ordinary user uploads remain separate, even when their names/bytes match.
   const importId = receiptKey

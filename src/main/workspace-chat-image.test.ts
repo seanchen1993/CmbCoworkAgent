@@ -17,6 +17,10 @@ vi.mock("./bots/conversation-link-authority", async importOriginal => ({
   ...await importOriginal<typeof import("./bots/conversation-link-authority")>(), findBotWorkThreadOwner: owner
 }))
 vi.mock("./chat-images", () => ({ stageChatImage: stage }))
+vi.mock("./ordinary-attachment-delivery", () => ({
+  ordinaryAttachmentEndpoint: (_thread: string, _scope: unknown, modelId: string) => () =>
+    ({ modelId, capability: modelId === "vision" ? "vision" : "text" })
+}))
 
 describe("ordinary workspace image attachment", () => {
   let root: string
@@ -30,10 +34,42 @@ describe("ordinary workspace image attachment", () => {
   })
   afterEach(async () => { await rm(root, { recursive: true, force: true }) })
 
+  it("checks the existing draft bytes before reading the next workspace document", async () => {
+    const full = 100 * 1024 * 1024
+    await writeFile(join(root, "extra.docx"), "bad")
+    await expect(stageWorkspaceChatImage({ ...request(), filePath: "/extra.docx",
+      existingBytes: full - 2 }, sender, {})).rejects.toThrow("100 MiB")
+    await expect(stageWorkspaceChatImage({ ...request(), existingBytes: full - 3 }, sender, {}))
+      .resolves.toMatchObject({ imageCount: 1 })
+  })
+
+  it.each(["archive.pdf", "slides.pptx"])("strips workspace paths and seals from opaque %s", async filename => {
+    const scope = captureOrdinaryImageDraft("thread", root, sender)
+    const card = await stageOrdinaryDocument("thread", {
+      filename, content: "", filePath: join(root, filename), mimeType: "application/octet-stream",
+      size: 3, truncated: false, fileInfoOnly: true, textSource: { firstAuthorOffset: null }
+    }, scope)
+    expect(card.filePath).toBe("")
+    expect(card.sourceSeal).toBeUndefined()
+    expect(stage).not.toHaveBeenCalled()
+  })
+
   const projectScopes = [
     { harnessProjectSession: { projectId: "project", kind: "chat" } },
     { harnessFeature: { projectId: "project", slug: "feature" } }
   ]
+
+  it.each([{}, ...projectScopes])("inspects each authorized draft without publishing pixels %j", async project => {
+    thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ workspacePath: root, ...project }) })
+    for (const modelId of ["text", "vision"]) {
+      const result = await stageWorkspaceChatImage(request(), sender, { modelId })
+      expect(result).toEqual({ filename: "chart.png", mimeType: "image/png", size: 3, chars: 0,
+        firstAuthorOffset: null, imageCount: 1, endpoint: { modelId, capability: modelId } })
+    }
+    expect(stage).not.toHaveBeenCalled()
+    thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ workspacePath: root, remoteReadOnly: true }) })
+    await expect(stageWorkspaceChatImage(request(), sender, { modelId: "vision" })).rejects.toThrow()
+  })
 
   it.each(projectScopes)(
     "invalidates project scopes after ownership or incarnation changes %j",
@@ -86,7 +122,7 @@ describe("ordinary workspace image attachment", () => {
           mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
           size: 3,
           truncated: false,
-          documentImages: [{ index: 0, extension: ".png", bytes: new ArrayBuffer(3) }]
+          documentImages: [{ index: 0, sourceIndex: 0, extension: ".png", bytes: new ArrayBuffer(3) }]
         },
         scope
       )

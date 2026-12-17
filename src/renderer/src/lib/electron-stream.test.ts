@@ -59,6 +59,34 @@ async function run(events: Event[]) {
 }
 
 describe("Electron stream snapshot regression", () => {
+  it("resets the last error before a new submission, including an immediate failure", async () => {
+    const events: string[] = []
+    let fail = true
+    const stream = createElectronStream({
+      threadId: "test",
+      onTurnStart: () => events.push("start"),
+      onCustomEvent: data => events.push((data as { type: string }).type),
+      onError: () => events.push("error"),
+      transport: {
+        async stream() {
+          return (async function* () {
+            if (fail) {
+              yield { event: "custom", data: { type: "error_detail", detail: { status: 485 } } }
+              yield { event: "error", data: { error: "485" } }
+            } else {
+              yield chunk(ai("reply", "正常回复"))
+            }
+          })()
+        }
+      }
+    })
+    await stream.submit(null)
+    expect(events).toEqual(["start", "error_detail", "error"])
+    fail = false
+    await stream.submit({ messages: [{ type: "human", content: "继续" }] })
+    expect(events).toEqual(["start", "error_detail", "error", "start"])
+  })
+
   it.each([false, true])("only acknowledges admitted user prompts (accepted=%s)", async accepted => {
     const receipt = vi.fn()
     const stream = createElectronStream({

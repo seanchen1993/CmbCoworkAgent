@@ -115,6 +115,27 @@ describe("招乎输入框的原消息引用", () => {
 })
 
 describe("private Bot reply references", () => {
+  it("preserves attachment markup and hand-typed labels when quoting a current desktop turn", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const text = '📎 handwritten\n<attachment filename="example.txt">literal needle</attachment>'
+    const store = new BotStore(db, Date.now, undefined, (_thread, id) => ({
+      id, ordinal: 1, role: "user", text
+    }))
+    try {
+      const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
+      const task = store.enqueue({ botId: bot.id, requestId: "literal", message: text })
+      store.transition(task.id, "running")
+      store.beginInputPreparation(task.id)
+      store.recordPreparedInput(task.id, text)
+      store.transition(task.id, "completed")
+      const reply = store.messageReply(bot.id, task.requestId)
+      expect(reply).toMatchObject({ text, attachmentLayoutVersion: 2 })
+      expect(parseBotMessageReply(formatBotMessageReply("continue", reply))?.reply).toEqual(reply)
+      // Historical unmarked rows continue projecting genuine legacy attachment wrappers.
+      expect(store.messageReply(bot.id, "legacy").text).not.toContain("literal needle")
+    } finally { db.close() }
+  })
+
   it("accepts the exact old desktop attachment quote when a saved draft has not been sent yet", () => {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     const old = { id: "file-card", ordinal: 1, role: "assistant" as const,
@@ -189,7 +210,8 @@ describe("private Bot reply references", () => {
       const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
       const instruction = "Validate the current rows using the referenced format; keep the CSV local."
       const { work, task } = store.createWork({ botId: bot.id, operationId: mode, title: "Review",
-        goal: formatBotMessageReply(instruction, store.messageReply(bot.id, quoted.id)), explicitSkill: { name: "Review", path: "/skills/review/SKILL.md" } })
+        goal: formatBotMessageReply(instruction, store.messageReply(bot.id, quoted.id)),
+        explicitSkill: { name: "Review", path: "/skills/review/SKILL.md" } })
       store.transition(task.id, "running")
       store.recordPreparedInput(task.id, task.message)
       if (mode === "review") expect(store.armWorkResultReview(task.id, "incarnation")).toBe(true)
@@ -234,7 +256,7 @@ describe("private Bot reply references", () => {
 
   it("prioritizes a long referenced supplement only after its real injection", () => {
     const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
-    const quoted = { id: "reference", ordinal: 1, role: "assistant" as const, text: "<format>[reference]\n".repeat(220) }
+    const quoted = { id: "reference", ordinal: 1, role: "assistant" as const, text: "`<format>[reference]`\n".repeat(220) }
     const store = new BotStore(raw, Date.now, undefined, (_thread, id) => id === quoted.id ? quoted : null)
     try {
       const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })

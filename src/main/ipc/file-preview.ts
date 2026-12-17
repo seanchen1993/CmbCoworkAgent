@@ -1,7 +1,9 @@
+import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
+import type { PreviewPixels, PreviewQuery, SentDocumentQuery } from "../../shared/attachment-preview"
 import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent, type WebContents } from "electron"
 import path from "node:path"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
-import type { ChatImageOwnerRequest, ChatImageStatusRequest, DraftChatImageRequest, DraftAttachmentImage } from "../../shared/file-attachment"
+import type { ChatImageOwnerRequest, ChatImageStatusRequest, DraftChatImageRequest } from "../../shared/file-attachment"
 import { threadIncarnationKey } from "../../shared/thread-incarnation"
 import {
   WORKSPACE_FILE_PREVIEW_CANCELLED,
@@ -314,6 +316,14 @@ export function registerWorkspaceFilePreviewHandlers(
     const { stageWorkspaceChatImage } = await import("../workspace-chat-image")
     return stageWorkspaceChatImage(request, () => { assertChatAttachmentWindow(event, getMainWindow) })
   })
+  ipcMain.handle("workspace:inspectMentionAttachment", async (event, request, modelId?: string) => {
+    const assertWindow = () => { assertChatAttachmentWindow(event, getMainWindow) }
+    assertWindow()
+    if (modelId !== undefined && (typeof modelId !== "string" || modelId.length > 512)) throw new Error("无效的模型标识")
+    const { stageWorkspaceChatImage } = await import("../workspace-chat-image")
+    const { withPreviewRead } = await import("../attachment-preview")
+    return withPreviewRead(() => stageWorkspaceChatImage(request, assertWindow, { modelId }))
+  })
   ipcMain.handle("workspace:readDraftChatImage", async (event, request: DraftChatImageRequest) => {
     const assertWindow = () => assertChatAttachmentWindow(event, getMainWindow)
     assertWindow()
@@ -322,9 +332,26 @@ export function registerWorkspaceFilePreviewHandlers(
     const { captureOrdinaryImageDraft } = await import("../workspace-chat-image")
     const { readDraftChatImage } = await import("../chat-images")
     const { assertCurrent } = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertWindow)
-    return readDraftChatImage(request.threadId, request.imageId, assertCurrent)
+    const { withPreviewRead } = await import("../attachment-preview")
+    return withPreviewRead(() => readDraftChatImage(request.threadId, request.imageId, assertCurrent))
   })
-  ipcMain.handle("workspace:readMessageChatImages", async (event, request: ChatImageStatusRequest) => {
+  ipcMain.handle("workspace:preflightAttachmentDelivery", async (event, request: import("../../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => {
+    const assertWindow = () => { assertChatAttachmentWindow(event, getMainWindow) }
+    assertWindow()
+    const { preflightOrdinaryAttachmentDelivery } = await import("../ordinary-attachment-delivery")
+    return preflightOrdinaryAttachmentDelivery(request, assertWindow)
+  })
+  ipcMain.handle("workspace:previewDraftFigures", async (event, request: Omit<DraftChatImageRequest, "imageId">, query: PreviewPixels) => {
+    const assertWindow = () => assertChatAttachmentWindow(event, getMainWindow)
+    assertWindow()
+    if (!request || !(request.workspacePath === null || typeof request.workspacePath === "string"))
+      throw new Error("图片草稿所属工作区无效")
+    const { captureOrdinaryImageDraft } = await import("../workspace-chat-image")
+    const { previewDraftFigures } = await import("../chat-images")
+    const { assertCurrent } = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertWindow)
+    return previewDraftFigures(request.threadId, query, assertCurrent)
+  })
+  const messageImages = async (event: IpcMainInvokeEvent, request: ChatImageStatusRequest, query?: PreviewQuery, document?: SentDocumentQuery) => {
     const assertWindow = () => assertChatAttachmentWindow(event, getMainWindow)
     assertWindow()
     if (!request || !validBoundedString(request.messageId, 1024) ||
@@ -333,26 +360,58 @@ export function registerWorkspaceFilePreviewHandlers(
     const { captureMessageImageHistory } = await import("../workspace-chat-image")
     const { assertCurrent, identity } = captureMessageImageHistory(request.threadId, request.workspacePath, assertWindow)
     if (threadIncarnationKey(identity) !== request.incarnation) throw new Error("图片所属会话已变更")
-    const { historicalMessageImageInputs } = await import("../bots/history-input-projection")
+    const { historicalMessageImageSelection, historicalMessageImageInputs, historicalMessageDocumentInputs, rememberHistoricalPreviewSizes } =
+      await import("../bots/history-input-projection")
     const selection = () => historicalMessageImageInputs(request.threadId, assertCurrent(), request.messageId)
+    const historical = () => historicalMessageImageSelection(request.threadId, assertCurrent(), request.messageId)
+    if (document) {
+      const { validateSentDocumentQuery } = await import("../attachment-preview")
+      validateSentDocumentQuery(document)
+      const inputs = () => historicalMessageDocumentInputs(request.threadId, assertCurrent(), request.messageId)
+      if (inputs().length) {
+        const { previewBotDocument } = await import("../bots/image-import")
+        return previewBotDocument(inputs, document)
+      }
+      const { previewMessageDocument } = await import("../chat-images")
+      return previewMessageDocument(request.threadId, request.messageId, document, () => {
+        if (inputs().length || historical()) throw new Error("消息附件授权已变更")
+      })
+    }
+    if (query !== undefined) {
+      if (historical()) {
+        const { previewBotFigures } = await import("../bots/image-import")
+        return previewBotFigures(selection, query, rememberHistoricalPreviewSizes)
+      }
+      const { previewMessageFigures } = await import("../chat-images")
+      return previewMessageFigures(request.threadId, request.messageId, query, () => {
+        if (historical()) throw new Error("图片消息已变更")
+      })
+    }
     const files = selection()
     if (files.length) {
-      const { readBotAttachmentImages, withBotImagePreview } = await import("../bots/image-import")
+      const { readBotMessageImages, withBotImagePreview } = await import("../bots/image-import")
       const assertSelection = () => {
         if (JSON.stringify(files) !== JSON.stringify(selection())) throw new Error("图片消息已变更")
       }
       return withBotImagePreview(async () => {
         assertSelection()
-        const images: DraftAttachmentImage[] = []
-        for (const file of files) {
-          images.push(...await readBotAttachmentImages(file, "chat-history:" + file.id))
-        }
+        const images = await readBotMessageImages(files)
         assertSelection()
         return images
       })
     }
     const { readMessageChatImages } = await import("../chat-images")
-    return readMessageChatImages(request.threadId, request.messageId, assertCurrent)
+    const { withPreviewRead } = await import("../attachment-preview")
+    return withPreviewRead(() => readMessageChatImages(request.threadId, request.messageId, assertCurrent))
+  }
+  ipcMain.handle("workspace:readMessageChatImages", (event, request) => messageImages(event, request))
+  ipcMain.handle("workspace:previewMessageDocument", (event, request, document) => {
+    if (!document) throw new Error("缺少文档预览请求")
+    return messageImages(event, request, undefined, document)
+  })
+  ipcMain.handle("workspace:previewMessageFigures", (event, request, query) => {
+    if (!query) throw new Error("缺少预览请求")
+    return messageImages(event, request, query)
   })
   ipcMain.handle("workspace:updateChatImageOwners", async (event, request: ChatImageOwnerRequest) => {
     const assertWindow = () => { assertChatAttachmentWindow(event, getMainWindow) }
@@ -371,12 +430,12 @@ export function registerWorkspaceFilePreviewHandlers(
     if (request.incarnation !== undefined && request.incarnation !== threadIncarnationKey(identity))
       throw new Error("图片所属会话已变更")
     if (request.action === "pin") {
-      if (request.previousMessageId && getChatImageSubmissionStatus(request.threadId, request.previousMessageId) !== "rejected")
+      if (request.previousMessageId && !["missing", "rejected"].includes(getChatImageSubmissionStatus(request.threadId, request.previousMessageId)))
         throw new Error("原消息尚未明确拒收，请先核对记录")
       return pinQueuedChatImages(request.threadId, root, request.messageId, request.ids, request.previousMessageId)
     }
     if (request.action === "unpin") return unpinQueuedChatImages(request.threadId, request.messageId, root)
-    if (request.action !== "discard" || !Array.isArray(request.ids) || request.ids.length > 3)
+    if (request.action !== "discard" || !Array.isArray(request.ids) || request.ids.length > MAX_CHAT_IMAGE_REFERENCES)
       throw new Error("图片草稿请求无效")
     for (const id of request.ids) {
       assertCurrent()

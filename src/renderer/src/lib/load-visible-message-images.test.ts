@@ -57,6 +57,29 @@ describe("loadVisibleMessageImages", () => {
     expect(complete).not.toHaveBeenCalled()
   })
 
+  it("bounds pixel IPCs even when all 256 draft chips fit and skips unmounted queued chips", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined)
+    let releaseReads!: () => void
+    const gate = new Promise<void>(resolve => { releaseReads = resolve })
+    let active = 0
+    let peak = 0
+    const read = vi.fn(async () => {
+      peak = Math.max(peak, ++active)
+      await gate
+      active--
+      return images
+    })
+    const complete = vi.fn()
+    const release = Array.from({ length: 256 }, () =>
+      loadVisibleMessageImages(element, read, complete, "0px", true))
+    await Promise.resolve()
+    expect(read).toHaveBeenCalledTimes(4)
+    release[255]()
+    releaseReads()
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledTimes(255))
+    expect(peak).toBe(4)
+  })
+
   it("keeps an empty receipt distinct from a failed read", async () => {
     vi.stubGlobal("IntersectionObserver", undefined)
     const complete = vi.fn()

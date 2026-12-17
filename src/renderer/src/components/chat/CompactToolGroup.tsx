@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -52,6 +53,12 @@ import { buildStreamingMarkdownRenderPlan } from "@/lib/streaming-markdown-sched
 import "./compact-tool-group.css"
 
 type Result = { content: unknown; is_error?: boolean }
+
+// A sibling finishing rebuilds the result map, including unchanged receipts.
+function sameFileReceipt(a?: Result, b?: Result) {
+  return a?.content === b?.content && a?.is_error === b?.is_error
+}
+
 interface GroupProps {
   group: CompactGroup
   threadId: string
@@ -464,12 +471,35 @@ function ToolFailure({
   )
 }
 
+const SubmissionContent = memo(function SubmissionContent({ value }: { value: string | ToolCall["args"] }) {
+  const content = typeof value === "string" ? value : JSON.stringify(value, null, 2)
+  let prose = typeof value === "string"
+  if (prose && /^\s*(?:\{|\[)/.test(content)) {
+    try {
+      // Validate once but highlight the source, so long numeric IDs stay exact.
+      JSON.parse(content)
+      prose = false
+    } catch {
+      // Plain text can also start with a bracket.
+    }
+  }
+
+  return prose ? (
+    <p className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-background-elevated px-4 py-3 text-sm leading-5 text-foreground">{content}</p>
+  ) : (
+    <div className="compact-workflow-json overflow-hidden rounded-xl border border-border bg-background-elevated">
+      <CodeViewer filePath="result.json" content={content} hideHeader />
+    </div>
+  )
+})
+
 // Workflow compilation and result submission are standalone rows, including inside an agent transcript.
-export function CompactWorkflowToolRow({ call, result, status, draftContext, expanded, onToggle }: {
+export function CompactWorkflowToolRow({ call, result, status, draftContext, submissionText, expanded, onToggle }: {
   call: ToolCall
   result?: Result
   status: ToolCallStatus
   draftContext?: React.ReactNode
+  submissionText?: string
   expanded: boolean
   onToggle: () => void
 }) {
@@ -492,10 +522,10 @@ export function CompactWorkflowToolRow({ call, result, status, draftContext, exp
 
   const Icon = submission ? ClipboardCheck : Workflow
   const preview = useMemo(() => {
-    if (submission) return compactSubmissionPreview(call.args)
+    if (submission) return submissionText?.trimStart() ?? compactSubmissionPreview(call.args)
     if (draft) return ""
     return typeof call.args.scriptPath === "string" ? call.args.scriptPath : ""
-  }, [submission, draft, call.args])
+  }, [submission, submissionText, draft, call.args])
   const script = typeof call.args.script === "string" ? call.args.script : ""
   const expandable = submission ? !failed && (!pending || Object.keys(call.args).length > 0) : !pending || status === "awaiting_approval"
   const heading = (
@@ -530,7 +560,7 @@ export function CompactWorkflowToolRow({ call, result, status, draftContext, exp
           {submission ? (
             <>
               <div className="text-xs text-muted-foreground">提交内容</div>
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-background-elevated px-3 py-2">{JSON.stringify(call.args, null, 2)}</pre>
+              <SubmissionContent value={submissionText ?? call.args} />
             </>
           ) : (
             <>
@@ -633,8 +663,7 @@ function CompactItemRow({
     result: typeof result
     counts?: { added: number; removed: number }
   }>()
-  const unavailableReview = useRef<{ key: string; result: typeof result } | null>(null)
-  const fileReview = reviewedFile?.key === item.key && reviewedFile.result === result ? reviewedFile : undefined
+  const fileReview = reviewedFile?.key === item.key && sameFileReceipt(reviewedFile.result, result) ? reviewedFile : undefined
   const editCounts = fileReview?.counts
   const slotCall = message?.tool_calls?.[item.slot]
   const { label: collapsedLabel, path, target: collapsedTarget, callId, applied, status } = activityOf(item, context)
@@ -649,7 +678,7 @@ function CompactItemRow({
   const isEdit = slotCall?.name === "edit_file"
   const reviewId = !agentChange && !result?.is_error && (isEdit
     ? occurrences || hasCompactFileMutationReceipt("edit_file", result?.content)
-    : standaloneChange && applied) ? callId : undefined
+    : applied) ? callId : undefined
   const { threadId } = context
   const messageId = message?.id
   const itemKey = item.key
@@ -660,14 +689,12 @@ function CompactItemRow({
     [open, occurrences, group, messages, toolResults, editPaths, item]
   )
   const applyFileReview = useEffectEvent((review: Awaited<ReturnType<typeof readCompactFileReview>>) => {
-    const counts = isEdit ? review?.counts : undefined
-    if (counts || (standaloneChange && !running)) setReviewedFile({ key: itemKey, result, counts })
-    else if (!running) unavailableReview.current = { key: itemKey, result }
+    const counts = review?.counts
+    if (counts || !running) setReviewedFile({ key: itemKey, result, counts })
     if (review?.path) context.onResolvedEditPath(itemKey, review.path, result)
   })
   useEffect(() => {
     if (!reviewId || !messageId || fileReview || open) return
-    if (!running && unavailableReview.current?.key === itemKey && unavailableReview.current.result === result) return
     const request = new AbortController()
     // While tools are still writing, use only recorded per-call counts. A legacy
     // turn diff can include only some of the edits until the turn has finished.
@@ -677,11 +704,11 @@ function CompactItemRow({
       if (!request.signal.aborted) applyFileReview(review)
     })
     return () => request.abort()
-  }, [threadId, messageId, reviewId, before, after, occurrences, result, itemKey, fileReview, open, running])
+  }, [threadId, messageId, reviewId, before, after, occurrences, result?.content, result?.is_error, itemKey, fileReview, open, running])
   const onResolvedPath = useCallback((path: string | undefined) => {
     context.onResolvedEditPath(item.key, path, result)
     if (standaloneChange && open) {
-      setReviewedFile(previous => previous?.key === item.key && previous.result === result
+      setReviewedFile(previous => previous?.key === item.key && sameFileReceipt(previous.result, result)
         ? previous : { key: item.key, result })
     }
   }, [context.onResolvedEditPath, item.key, result, standaloneChange, open])
@@ -935,7 +962,7 @@ function CompactItemRow({
               applied={applied}
               occurrences={occurrences}
               neighbors={neighbors}
-              onReplacementMatch={isEdit
+              onReplacementMatch={isEdit || applied
                 ? (counts) => setReviewedFile({ key: item.key, result, counts }) : undefined}
               isSourceCurrent={isSourceCurrent}
               onResolvedPath={onResolvedPath}
@@ -1623,7 +1650,7 @@ function CompactToolGroupView(props: GroupProps) {
     const active = activeGroup.current
     const latest = active?.toolResults?.get(key)
     return Boolean(active?.group.items.some(item => item.key === key) &&
-      latest?.content === result?.content && latest?.is_error === result?.is_error)
+      sameFileReceipt(latest, result))
   }, [])
   // Learn exact targets only from file reviews the UI already performs. The cache
   // is local to this thread and workspace, keyed by the source message and tool slot.
