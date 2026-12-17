@@ -150,6 +150,8 @@ export interface AgentGoalControlResult {
 export interface AgentRunExecutionContext {
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
+  /** Captured from the invoking desktop frame, never from request data or a transport shim. */
+  attachmentOwner?: number
   source: StandardTurnSource
   /** Opt-in per-run model pin from a trusted caller; omitted callers keep global routing. */
   modelRoutingMode?: "pinned"
@@ -246,6 +248,7 @@ export interface AgentRunExecutionContext {
   /** Visible order resolved from the Bot host’s authorized originals for this turn. */
   botAttachmentPresentation?: string
   botAttachmentLabelRanges?: number[][]
+  botFileInfoPositions?: number[]
   botAttachmentBrowser?: boolean
   botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onBotAttachmentDeliveryConfirmed?: () => void

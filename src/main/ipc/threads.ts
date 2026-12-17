@@ -752,11 +752,12 @@ async function copyForkedThreadMessages(input: {
       })
       const legacy = botLegacyHistoryRequests(input.sourceThreadId, input.sourceRow,
         inputs.filter(message => message.text === null).map(message => message.id))
-      const { copyBoundChatImages, getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } = await import("../chat-images")
+      const { copyBoundChatImages, copyMessageDocuments, getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } = await import("../chat-images")
       const userIds = messages.filter(item => item.role === "user").map(item => item.id)
       for (const id of getChatImageHistoryProjections(input.sourceThreadId, userIds).keys()) {
         await copyBoundChatImages(input.sourceThreadId, input.targetThreadId, id)
       }
+      copyMessageDocuments(input.sourceThreadId, input.targetThreadId, userIds)
       copyForkInputProjections({
         sourceThreadId: input.sourceThreadId,
         targetThreadId: input.targetThreadId,

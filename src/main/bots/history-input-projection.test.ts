@@ -8,7 +8,7 @@ import { captureThreadIncarnation } from "../services/thread-incarnation"
 import { BotStore } from "./store"
 import { LocalBotHost } from "./host"
 import { BOT_FORK_DELIVERY_BOUNDARY, botHistoryHidesTitle, botHistoryInputProjection, botHistoricalMessageReader,
-  botLegacyHistoryRequests, historicalMessageImageInputs, decorateBotHistoryPage, deleteBotThreadHistory, protectedBotHistoryTitle,
+  botLegacyHistoryRequests, historicalMessageDocumentInputs, historicalMessageImageInputs, decorateBotHistoryPage, deleteBotThreadHistory, protectedBotHistoryTitle,
   setBotHistoryInputSource } from "./history-input-projection"
 import { botAttachmentReceiptStatus, formatBotMessageReply } from "../../shared/bots/message-reply"
 import type { BotMessageReply } from "../../shared/bots/contracts"
@@ -144,9 +144,16 @@ it("keeps exact sent image inputs in native history across detachment without fo
     store.transition(task.id, "running")
     store.acceptDesktopImageInput(task.id)
     store.settle(task.id, "completed", null)
+    const note = store.retainInputFile(bot.id, { filename: "readme.txt", filePath: "", content: "note",
+      size: 4, mimeType: "text/plain", truncated: false }, "/retained/readme.txt", work.id)
+    const text = store.enqueue({ botId: bot.id, workId: work.id, requestId: "text",
+      message: buildAttachmentMessageParts([note]).attachmentModelBlocks.trim(), inputFileIds: [note.botInputId!] })
+    store.transition(text.id, "running")
+    store.settle(text.id, "completed", null)
     setBotHistoryInputSource({ works: id => store.desktopDeliveryWorks(id), inputs: () => new Map(),
-      origins: (id, incarnation, ids, nativeRow) => store.historicalMessageOrigins(id, incarnation, ids, true, nativeRow),
-      imageInputs: (botId, workId, message) => store.desktopMessageImageInputs(botId, message, workId) })
+      origins: (id, incarnation, ids, nativeRow, purpose) =>
+        store.historicalMessageOrigins(id, incarnation, ids, true, nativeRow, purpose),
+      imageInputs: (botId, workId, message, purpose) => store.desktopMessageImageInputs(botId, message, workId, purpose) })
     const queries = vi.spyOn(db, "prepare")
     const page = { messages: [{ id: "sent", role: "user", content: "Read", created_at: new Date() }] } as
       { messages: import("../types").Message[] }
@@ -157,12 +164,17 @@ it("keeps exact sent image inputs in native history across detachment without fo
       expect(historicalMessageImageInputs(ref.threadId, row, "sent").map(input => input.id)).toEqual(ids)
       expect(queries.mock.calls.length).toBeLessThan(20)
       expect(historicalMessageImageInputs(ref.threadId, row, "copied-text")).toEqual([])
+      expect(historicalMessageImageInputs(ref.threadId, row, "text")).toEqual([])
+      expect(historicalMessageDocumentInputs(ref.threadId, row, "text").map(f => f.id)).toEqual([note.botInputId])
+      expect(historicalMessageDocumentInputs(ref.threadId, { ...row, metadata: "{}" }, "text")).toEqual([])
+      expect(historicalMessageDocumentInputs(ref.threadId, row, "copied-text")).toEqual([])
       expect(historicalMessageImageInputs("other-thread", row, "sent")).toEqual([])
       expect(historicalMessageImageInputs(ref.threadId, { ...row, metadata: "{}" }, "sent")).toEqual([])
     }
     await check()
     store.conversations.beginDetach(bot.id, work.id, store.getWork(bot.id, work.id).version)
     expect(historicalMessageImageInputs(ref.threadId, row, "sent")).toEqual([])
+    expect(historicalMessageDocumentInputs(ref.threadId, row, "text")).toEqual([])
     store.conversations.detached(bot.id, work.id)
     await check()
     const next = store.conversations.prepare({ botId: bot.id, operationId: "image-relink", conversation: ref,

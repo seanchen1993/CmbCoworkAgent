@@ -226,13 +226,11 @@ async function checkTextOnlyTail(context) {
   ])
   await chat.getByRole("button", { name: "移除附件 long.log", exact: true }).waitFor()
   await chat.locator('button[aria-label="发送消息"]:enabled').waitFor()
-  const confirmation = page.waitForEvent("dialog", { timeout: 15000 }).then(async dialog => {
-    const prompt = dialog.message()
-    await dialog.accept()
-    return prompt
-  })
-  const [prompt] = await Promise.all([confirmation, editor.press("Enter")])
-  assert.match(prompt, /省略 1 张图/)
+  await editor.press("Enter")
+  const confirmation = page.locator("[data-attachment-confirmation]")
+  await confirmation.waitFor({ timeout: 15000 })
+  assert.match(await confirmation.innerText(), /省略 1 张图/)
+  await confirmation.getByRole("button", { name: "不带图片发送" }).click()
   const body = JSON.stringify(await waitForCall(requests, question, "d41-wide"))
   assert.ok(body.includes(tail), "A skipped DOCX must not displace the long line's last character")
   assert.doesNotMatch(body, /BEYOND_LIMIT|image_url|only\.docx/)
@@ -335,13 +333,15 @@ async function checkOrdinary(context) {
   for (const [test, sequence] of [
     ["long-first", [[large, small]]],
     ["short-first", [[small, large]]],
-    ["switch", [[large], [small]]]
+    ["switch", [[large], [small]]],
+    ["narrow", [[large, small]]]
   ]) {
     const changeModel = test === "switch"
+    const narrow = test === "narrow"
     const { chat, editor } = await setupChatFiles(
       context,
       "D41 " + test,
-      changeModel ? "custom:image-history" : wide
+      changeModel || narrow ? "custom:image-history" : wide
     )
     const question = "D41_QUESTION_" + test
     await editor.fill(question)
@@ -353,8 +353,21 @@ async function checkOrdinary(context) {
     const warning = chat
       .locator("[data-draft-attachment]")
       .filter({ hasText: /仅发送部分正文|正文已截取/ })
+    const previewShort = async () => {
+      await chat.getByRole("button", { name: "预览文档 short.txt", exact: true }).click()
+      const dialog = page.getByRole("region", { name: "short.txt", exact: true })
+      await dialog.getByText(/D41_SHORT_END/).waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /D41_LONG_START/)
+      await page.keyboard.press("Escape")
+      await dialog.waitFor({ state: "hidden" })
+    }
     if (changeModel) {
       await warning.first().waitFor()
+      await chat.getByRole("button", { name: "预览文档 long.txt", exact: true }).click()
+      const longPreview = page.getByRole("region", { name: "long.txt", exact: true })
+      await longPreview.getByText(/D41_LONG_END/).waitFor()
+      await previewShort()
+      await longPreview.waitFor({ state: "hidden" })
       await chat
         .getByRole("button", { name: /Image history/ })
         .first()
@@ -368,12 +381,13 @@ async function checkOrdinary(context) {
         .first()
         .waitFor()
     }
-    await warning.first().waitFor({ state: "hidden" })
+    await warning.first().waitFor({ state: narrow ? "visible" : "hidden" })
+    await previewShort()
     await chat.locator('button[aria-label="发送消息"]:enabled').waitFor()
     assert.equal(await editor.inputValue(), question)
     await editor.press("Enter")
-    const content = await waitForCall(requests, question, "d41-wide")
-    const bytes = verifyText(content, true)
+    const content = await waitForCall(requests, question, narrow ? "image-history" : "d41-wide")
+    const bytes = verifyText(content, !narrow)
     const order = JSON.stringify(content)
     assert.equal(
       order.indexOf("D41_LONG_START") < order.indexOf("D41_SHORT_START"),
@@ -386,6 +400,17 @@ async function checkOrdinary(context) {
       /D41_LONG_START|D41_SHORT_START|正文已截取|仅发送部分正文/
     )
     await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
+    if (narrow) {
+      // Even after a cold read, the model only saw the prefix and the sidebar keeps the tail.
+      await page.reload({ waitUntil: "domcontentloaded" })
+      await page.getByText("D41 narrow", { exact: true }).first().click()
+      await bubble.getByRole("button", { name: "预览文档 long.txt", exact: true }).click()
+      const preview = page.locator("[data-sent-document]")
+      await preview.getByText(/D41_LONG_END/).first().waitFor()
+      assert.doesNotMatch(await preview.textContent(), /D41_SHORT_START|仅预览部分正文/)
+      await page.keyboard.press("Escape")
+      await preview.waitFor({ state: "hidden" })
+    }
     console.log("D4.1 ordinary HTTP text bytes", test, bytes)
   }
 }
@@ -417,6 +442,7 @@ async function checkGroup({ page, requests, baseUrl }) {
   await dispatchFiles(page, group, [large, small])
   const notice = group.getByRole("status").filter({ hasText: "仅发送部分正文" }).first()
   await notice.waitFor()
+  await notice.locator("summary").click()
   assert.match(await notice.innerText(), /long\.txt — 仅发送部分正文/)
   assert.match(await notice.innerText(), /short\.txt — 发送全部已提取正文/)
   await group.getByRole("button", { name: "移除附件 short.txt" }).waitFor()

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../shared/file-attachment"
 import { allocateAttachmentText, fitDocumentExcerpt } from "./attachment-allocation"
+import type { PendingDocumentPreviews } from "./sent-document"
 
 type Seal = (file: FileAttachment) => string
 type Candidate = {
@@ -61,7 +62,7 @@ export class DraftTextCandidates {
   }
 
   allocate(owner: number, draft: string, files: FileAttachment[], budget: number, seal: Seal,
-    previewOnly = false, textOnly = false): FileAttachment[] {
+    previewOnly = false, textOnly = false, pending?: PendingDocumentPreviews): FileAttachment[] {
     const seen = new Set<string>()
     const candidates = files.map(file => {
       const token = file.draftTextToken
@@ -80,14 +81,30 @@ export class DraftTextCandidates {
       }
       return { ...file, ...item.file, visualNotice: item.file.visualNotice, fairText: true as const }
     })
-    return allocateAttachmentText(candidates, budget, textOnly).map(file => {
+    return allocateAttachmentText(candidates, budget, textOnly).map((file, position) => {
       if (!file.draftTextToken) return file
       const output = { ...file }
       if (!previewOnly) {
         delete output.draftTextToken
         delete output.fairText
+        if (pending && candidates[position].content !== output.content &&
+            (output.truncated || !output.content)) output.previewTextKey = randomUUID()
+        // textView removed parser-owned labels before budgeting. Keep their positions
+        // in the admitted prefix without putting the labels back in the model input.
+        const anchors = candidates[position].figureAnchors
+        if (textOnly && anchors?.length && !output.figureAnchors?.length) {
+          const offsets: [number, number][] = []
+          let removed = 0
+          for (const { index, start, end } of anchors) {
+            if (start - removed > output.content.length) break
+            offsets.push([index, start - removed])
+            removed += end - start
+          }
+          if (offsets.length) output.previewFigureOffsets = offsets
+        }
       }
       output.sourceSeal = seal(output)
+      if (output.previewTextKey) pending?.remember(owner, output, candidates[position])
       return output
     })
   }

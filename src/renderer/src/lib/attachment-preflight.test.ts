@@ -1,3 +1,4 @@
+import { askAboutAttachments, useAttachmentConfirmation } from "./attachment-confirmation"
 import { describe, expect, it, vi } from "vitest"
 import { ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
   inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
@@ -90,7 +91,7 @@ describe("renderer attachment delivery decisions", () => {
     const scope = { ...text, omittedImages: 1 }
     const fileSummaries = summarizeAttachmentFiles([doc], scope)
     const lines = describeRecipientDelivery({ botId: "", scope, fileSummaries })
-    expect(lines[1]).toBe("附件 1 · mixed.docx — 完全跳过该文档，未发送附件正文，省略 1 张图")
+    expect(lines[1]).toBe("附件 1 · mixed.docx — 不发送正文，省略 1 张图")
     expect(fileSummaries[0].mode).toBe("omitted")
   })
   it("preserves itemized image decisions for a document with no text in a partial delivery", () => {
@@ -100,9 +101,9 @@ describe("renderer attachment delivery decisions", () => {
     const line = (scope: AttachmentDeliveryScope) => describeRecipientDelivery({
       botId: "b", scope, fileSummaries: summarizeAttachmentFiles([doc], scope)
     })[1]
-    expect(line(partial)).toContain("完全跳过该文档，未发送附件正文，省略 1 张图")
+    expect(line(partial)).toContain("不发送正文，省略 1 张图")
     doc.truncated = false
-    expect(line(partial)).toContain("完全跳过纯图文档，省略 1 张图")
+    expect(line(partial)).toContain("文档只有图片，不发送（共 1 张）")
     expect(line({ ...partial, mode: "images", capability: "vision", omittedImages: 0 }))
       .toContain("未发送附件正文，发送 1 张图")
   })
@@ -133,7 +134,7 @@ describe("renderer attachment delivery decisions", () => {
       return recipient
     })
     const cancel = vi.fn(() => false)
-    await expect(authorizeAttachmentDelivery(check, cancel)).rejects.toThrow("草稿已保留")
+    await expect(authorizeAttachmentDelivery(check, cancel)).rejects.toThrow("已保留草稿")
     expect(cancel).toHaveBeenCalledWith(recipient)
     await expect(authorizeAttachmentDelivery(check, () => true)).resolves.toEqual({ recipients: recipient, allowTextOnly: true })
     expect(check.mock.calls).toEqual([[false], [true], [false], [true]])
@@ -153,44 +154,52 @@ describe("renderer attachment delivery decisions", () => {
     const vision = { ...text, modelId: "vision", mode: "images", capability: "vision", omittedImages: 0 } as const
     const recipients = [{ botId: "a", scope: vision, fileSummaries: summarizeAttachmentFiles(files, vision) },
       { botId: "b", scope: textScope, fileSummaries: summarizeAttachmentFiles(files, textScope) }]
-    const confirm = vi.fn(() => true)
-    vi.stubGlobal("window", { confirm })
+    const lines: string[] = []
+    const release = useAttachmentConfirmation.subscribe(({ pending }) => {
+      if (!pending) return
+      lines.push(...pending.groups.flat())
+      pending.answer(true)
+    })
     try {
       const planned = await authorizeAttachmentDelivery(async yes => {
         if (!yes) throw Error("confirm mixed delivery")
         return recipients
       }, value => confirmTextDelivery(value, id => id.toUpperCase()))
       expect(planned).toEqual({ allowTextOnly: true, recipients: [{ botId: "a", scope: vision }, { botId: "b", scope: textScope }] })
-      const lines = (confirm.mock.calls[0] as unknown as [string])[0].split("\n")
       expect(lines.slice(0, 4)).toEqual(["A：正文和图片", "附件 1 · same.docx — 发送文档内容和 2 张图",
         "附件 2 · chart.png — 发送独立图片", "附件 3 · same.docx — 发送文档内容和 4 张图"])
       expect(lines.slice(4, 8)).toEqual(["B：" + describeDelivery(textScope),
-        "附件 1 · same.docx — 仅发送正文和表格，省略 2 张图", "附件 2 · chart.png — 完全跳过独立图片，省略 1 张图",
-        "附件 3 · same.docx — 完全跳过纯图文档，省略 4 张图"])
+        "附件 1 · same.docx — 仅发送正文和表格，省略 2 张图", "附件 2 · chart.png — 不发送这张图片",
+        "附件 3 · same.docx — 文档只有图片，不发送（共 4 张）"])
       expect(describeRecipientDelivery(recipient[0])).toEqual(["m：" + describeDelivery(text)])
-    } finally { vi.unstubAllGlobals() }
+    } finally { release() }
   })
 
-  it("requires a fresh decision when a displayed image plan becomes text-only under the same model ID", () => {
+  it("requires a fresh decision when a displayed image plan changes and keeps concurrent requests separate", async () => {
     const prior = [{ botId: "b", scope: { ...text, mode: "images", capability: "vision", omittedImages: 0 } }] as const
-    const confirm = vi.fn(() => false)
-    vi.stubGlobal("window", { confirm })
-    try {
-      reviewAttachmentChange(recipient, recipient)
-      expect(confirm).not.toHaveBeenCalled()
-      expect(() => reviewAttachmentChange(prior, recipient)).toThrow("草稿已保留")
-      expect(() => reviewAttachmentChange(undefined, recipient)).toThrow("草稿已保留")
-      confirm.mockReturnValue(true)
-      reviewAttachmentChange(prior, recipient)
-      expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("省略 20 张图"))
-    } finally { vi.unstubAllGlobals() }
+    const pending = () => useAttachmentConfirmation.getState().pending
+    await reviewAttachmentChange(recipient, recipient)
+    expect(pending()).toBeNull()
+    for (const before of [prior, undefined]) {
+      const review = reviewAttachmentChange(before, recipient)
+      const dialog = pending()!
+      expect(dialog.groups.flat().join(" ")).toContain("省略 20 张图")
+      await expect(askAboutAttachments(dialog)).resolves.toBe(false)
+      expect(pending()).toBe(dialog)
+      dialog.answer(false)
+      await expect(review).rejects.toThrow("已保留草稿")
+    }
+    const next = reviewAttachmentChange(prior, recipient)
+    pending()!.answer(true)
+    await next
+    expect(pending()).toBeNull()
   })
 
   it("distinguishes an unsent budget failure, HTTP refusal, uncertain handoff, and endpoint confirmation", () => {
     expect(deliveryReceiptLabel("stopped-unconfirmed")).toBe("已停止，未收到投递确认")
     expect(deliveryReceiptLabel("stopped-unsent")).toBe("已停止，未发送")
     expect((["not-attempted", "rejected", "pending", "confirmed"] as const).map(deliveryReceiptLabel))
-      .toEqual(["未向端点发送", "投递已拒绝", "投递范围待确认", "端点已确认"])
+      .toEqual(["未发送", "发送被拒绝", "正在确认发送结果", "已发送"])
   })
 
   it("does not count resolved file labels or selected recipient names as authored text", () => {
@@ -204,7 +213,7 @@ describe("renderer attachment delivery decisions", () => {
     expect(deliveryScope(result)).toEqual(text)
     expect(sameDeliveryScope(text, result)).toBe(true)
     expect(sameDeliveryScope(text, { ...text, capability: "undeclared" })).toBe(false)
-    expect(describeDelivery(text)).toContain("0 张图")
+    expect(describeDelivery(text)).toBe("不支持图片，省略 20 张图")
     expect(describeDelivery({ ...text, capability: "catalog-unavailable" })).toContain("目录暂不可读")
     expect(describeDelivery({ ...text, capability: "undeclared" })).toContain("未声明")
     await expect(inspectAttachmentDelivery(async () => recipient)).resolves.toEqual({ recipients: recipient, allowTextOnly: false })

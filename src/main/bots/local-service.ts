@@ -414,9 +414,10 @@ export function getLocalBotHost(): LocalBotHost {
       },
       forkInputs: readForkInputProjections,
       rememberPreviewSizes: (file, sizes) => getLocalBotHost().rememberPreviewSizes(file, sizes),
-      imageInputs: (bot, work, message) => getLocalBotHost().desktopMessagePreviewInputs(bot, message, work),
+      imageInputs: (bot, work, message, purpose) => getLocalBotHost().desktopMessagePreviewInputs(bot, message, work, purpose),
       legacyRequests: (...args) => host?.legacyHistoryRequests(...args) ?? [],
-      origins: (threadId, incarnation, ids, row) => host?.historicalMessageOrigins(threadId, incarnation, ids, true, row) ?? [],
+      origins: (threadId, incarnation, ids, row, purpose) =>
+        host?.historicalMessageOrigins(threadId, incarnation, ids, true, row, purpose) ?? [],
       works: threadId => host?.desktopDeliveryWorks(threadId) ?? [],
       inputs: (botId, threadId, ids, workIds, purpose) => host?.inputProjections(botId, threadId, ids, workIds, purpose) ?? new Map()
     })

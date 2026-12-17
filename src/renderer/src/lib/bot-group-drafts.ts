@@ -1,3 +1,4 @@
+import { AttachmentSendCancelled } from "./attachment-confirmation"
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "./attachment-write-rollout"
@@ -145,8 +146,8 @@ export function hasUnchangedGroupRequest(draft: Pick<GroupDraft, "request" | "re
 
 /** Keep the in-flight lock and retry identity outside the mounted conversation. */
 export async function sendGroupDraft(client: BotClient, group: BotGroup,
-  confirm: (recipients: BotAttachmentRecipient[]) => boolean = confirmTextDelivery,
-  showPlan?: (recipients: BotAttachmentRecipient[]) => void, entry: "bot-group" | "bot-new" = "bot-group"): Promise<void> {
+  confirm: (recipients: BotAttachmentRecipient[]) => boolean | Promise<boolean> = confirmTextDelivery,
+  showPlan?: (recipients: BotAttachmentRecipient[]) => void | Promise<void>, entry: "bot-group" | "bot-new" = "bot-group"): Promise<void> {
   const key = groupDraftKey(client.hostId, group.id)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   if (draft.sending) return
@@ -251,13 +252,14 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
           userText, targetBotIds, mentions: sentMentions, allowTextOnly
         })
         const outcome = await authorizeAttachmentDelivery(check, recipients =>
-          useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), recipients => {
+          useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), async recipients => {
             if ((visual || recipients.some(r => r.scope.textPlan?.partial)) &&
-              useBotGroupDrafts.getState().drafts[key] === draft) showPlan?.(recipients)
+              useBotGroupDrafts.getState().drafts[key] === draft) await showPlan?.(recipients)
           })
         if (useBotGroupDrafts.getState().drafts[key] !== draft) return
         attachmentSubmission = { userText, ...(parts ? { parts } : {}), recipients: outcome.recipients, ...(outcome.allowTextOnly ? { allowTextOnly: true } : {}) }
       } catch (cause) {
+        if (cause instanceof AttachmentSendCancelled) return
         useBotGroupDrafts.setState(state => state.drafts[key] !== draft ? state : {
           drafts: { ...state.drafts, [key]: { ...draft, error: botErrorMessage(cause) } }
         })

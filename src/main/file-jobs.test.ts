@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { DraftDocumentSnapshots } from "./draft-document-snapshots"
 import { registerBotFileJobAdapter, registerFileJobs, type FileJobAdapter } from "./file-jobs"
 import { trackChatDocumentNavigation } from "./ipc/chat-attachment-window"
 
@@ -57,6 +58,77 @@ describe("file job IPC with native selection and workspace adapters", () => {
     database.close()
     await rm(root, { recursive: true, force: true })
   })
+  it("keeps the local reading snapshot out of model allocation and retires revoked job tickets", async () => {
+    const input = new TextEncoder().encode("original")
+    const item = { attachmentId: "one", attempt: 1, source: { kind: "bytes", filename: "draft.txt", size: input.length } }
+    let valid = true
+    adapter.assertPreviewInput = id => {
+      if (!valid || id !== "valid") throw new Error("revoked")
+    }
+    run.mockImplementation(async request => {
+      const file = { filename: "draft.txt", filePath: "never shown", content: "original",
+        size: input.length, truncated: false, mimeType: "text/plain", botInputId: "valid" }
+      request.onPreview?.(file)
+      return file
+    })
+    const importJob = async () => {
+      const [ticket] = await call("reserve", { ...scope, fairText: true }, [item], initial) as FileJobTicket[]
+      expect(await call("read-document", ticket)).toBeNull()
+      await call("activate", ticket)
+      const result = await call("run", ticket, input.buffer, 2)
+      expect(result).toMatchObject({ content: "or", truncated: true })
+      return ticket
+    }
+    const first = await importJob()
+    await call("accept", first)
+    const snapshot = await call("read-document", first)
+    expect(snapshot).toMatchObject({ content: "original", truncated: false })
+    expect(snapshot).not.toHaveProperty("filePath")
+    expect(snapshot).not.toHaveProperty("botInputId")
+    expect(await call("read-document", { ...first, attempt: 2 })).toBeNull()
+    expect(await call("read-document", { ...first, attachmentId: "forged" })).toBeNull()
+    sender.id++
+    expect(await call("read-document", first)).toBeNull()
+    await call("release-document", first)
+    sender.id--
+    expect(await call("read-document", first)).toEqual(snapshot)
+    valid = false
+    expect(await call("read-document", first)).toBeNull()
+    valid = true
+    expect(await call("read-document", first)).toBeNull()
+    const second = await importJob()
+    await call("cancel", second)
+    expect(await call("read-document", second)).toBeNull()
+    const third = await importJob()
+    await call("accept", third)
+    await call("release-document", third)
+    expect(await call("read-document", third)).toBeNull()
+    const fourth = await importJob()
+    await call("accept", fourth)
+    allowed = false
+    expect(await call("read-document", fourth)).toBeNull()
+    allowed = true
+    expect(await call("read-document", fourth)).toBeNull()
+  })
+
+  it("limits retained preview memory and lifetime independently of admission", () => {
+    const cache = new DraftDocumentSnapshots(8)
+    const file = { content: "abcd", truncated: false }
+    const first = { token: "x", attachmentId: "one", attempt: 1 }
+    const second = { ...first, token: "y" }
+    cache.remember(1, first, file, () => {})
+    cache.remember(1, second, file, () => {})
+    expect(cache.read(1, first)).toBeNull()
+    expect(cache.read(1, second)).toEqual(file)
+    cache.expire(Date.now() + 3600_001)
+    expect(cache.read(1, second)).toBeNull()
+    cache.remember(1, first, { ...file, pdf: new ArrayBuffer(1) }, () => {})
+    expect(cache.read(1, first)).toBeNull()
+    cache.remember(1, first, file, () => {})
+    cache.expire(Date.now(), 1)
+    expect(cache.read(1, first)).toBeNull()
+  })
+
   it("requires one recipient for atomic handoff even when the group shares its budget", async () => {
     const tickets: unknown[] = []
     for (const botId of ["first", "second"]) {

@@ -439,6 +439,37 @@ function displayWorkAssignment(text: string): string {
   }
 }
 
+/** Only the authorized inputs participate. V2 editor order can differ from picker order. */
+function messageCardOrder<T extends { id: string }>(
+  files: T[], parts?: readonly import("../../shared/attachment-message-v2").AttachmentPartV2[],
+  allIds?: string[]
+): (T & { cardPosition?: number })[] {
+  if (!parts) return files
+  const byId = new Map(files.map(file => [file.id, file]))
+  const remaining = new Set(allIds ?? byId.keys())
+  const ordered: (T & { cardPosition: number })[] = []
+  let cardPosition = 0
+  for (const part of parts) {
+    if (part.type !== "attachment") continue
+    if (!remaining.delete(part.attachmentId)) return []
+    const file = byId.get(part.attachmentId)
+    if (file) ordered.push({ ...file, cardPosition })
+    cardPosition++
+  }
+  return remaining.size ? [] : ordered
+}
+
+function groupInputNames(names: unknown, parts: unknown) {
+  if (!names) return {}
+  const labels = JSON.parse(String(names)) as { id: string; filename: string | null; infoOnly?: number }[]
+  const files = messageCardOrder(labels, parts ? JSON.parse(String(parts)) : undefined)
+  const inputFileNames = files.map(file => file.filename)
+  if (!inputFileNames.length || !inputFileNames.every((name): name is string =>
+    typeof name === "string" && !!name && !/[\\/\0\r\n]/.test(name))) return {}
+  const inputFileInfoPositions = files.flatMap((file, index) => file.infoOnly === 1 ? [index] : [])
+  return { inputFileNames, ...(inputFileInfoPositions.length ? { inputFileInfoPositions } : {}) }
+}
+
 function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAttachmentPreflight["excerpts"]) {
   const sources = [...files.map(file => file.file), ...(excerpts ?? [])]
   const error = attachmentSourceBudgetError(sources)
@@ -4028,11 +4059,15 @@ export class BotStore {
     if (!group.getRowsModified()) throw new BotError("CONFLICT", "消息附件授权已变更")
   }
 
-  groupMessageImageInputs(groupId: string, messageId: string): BotInputFile[] {
-    const row = this.rows(`SELECT i.inputs_json FROM bot_group_message_images i
+  groupMessageImageInputs(groupId: string, messageId: string, purpose?: "document"): BotInputFile[] {
+    const row = this.rows(`SELECT i.inputs_json, (SELECT a.parts_json FROM bot_group_attachment_attempts a
+        WHERE a.group_id=i.group_id AND a.message_id=i.message_id AND a.attempt=1 LIMIT 1) AS parts_json
+      FROM bot_group_message_images i
       JOIN bot_group_messages m ON m.group_id=i.group_id AND m.id=i.message_id
       WHERE i.group_id=? AND i.message_id=? AND m.author_bot_id IS NULL`, [groupId, messageId])[0]
-    return row ? this.groupImageInputs(groupId, JSON.parse(String(row.inputs_json))).filter(hasBotInputImages) : []
+    const files = row ? this.groupImageInputs(groupId, JSON.parse(String(row.inputs_json))) : []
+    const ordered = messageCardOrder(files, row?.parts_json ? JSON.parse(String(row.parts_json)) : undefined)
+    return purpose === "document" ? ordered : ordered.filter(hasBotInputImages)
   }
 
   groupImagesForTask(task: BotTask): BotInputFile[] {
@@ -4095,7 +4130,7 @@ export class BotStore {
     })
   }
 
-  desktopMessageImageInputs(botId: string, messageId: string, workId?: string): BotInputFile[] {
+  desktopMessageImageInputs(botId: string, messageId: string, workId?: string, purpose?: "document"): BotInputFile[] {
     const threadId = workId ? this.getWork(botId, workId).threadId : this.getBot(botId).threadId
     const row = this.rows(`SELECT origin_json FROM bot_exchange_records WHERE bot_id=? AND thread_id=?
       AND work_id IS ? AND request_id=? AND audience_key='desktop'
@@ -4103,13 +4138,24 @@ export class BotStore {
       AND COALESCE(json_extract(origin_json,'$.imageAdmission'),'')!='withdrawn'`,
       [botId, threadId, workId ?? null, messageId])[0]
     if (!row) throw new BotError("NOT_FOUND", "此消息没有可预览的附件")
-    const origin = JSON.parse(String(row.origin_json))
+    const origin = JSON.parse(String(row.origin_json)) as Extract<BotTaskOrigin, { kind: "user" }>
     const ids = parseBotInputFileIds(origin.inputFileIds ?? [])
     const visual = new Set(parseBotInputFileIds(origin.visualInputFileIds ?? ids))
-    const files = this.inputFiles(botId, ids.filter(id => visual.has(id)))
+    const files = this.inputFiles(botId, purpose === "document" ? ids : ids.filter(id => visual.has(id)))
     if (files.some(file => file.workId !== workId && !(workId && !file.workId && origin.explicitSkill)))
       throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
-    return files.filter(hasBotInputImages)
+    const parts = origin.attachmentSubmission?.parts
+    if (purpose !== "document") {
+      const excerptIds = origin.attachmentSubmission?.excerpts?.map(e => "excerpt-" + e.position) ?? []
+      return messageCardOrder(files.filter(hasBotInputImages), parts, [...ids, ...excerptIds])
+    }
+    if (files.some(file => hasBotInputImages(file) && !visual.has(file.id))) return []
+    // Excerpt-only drafts consume a card position but never grant access to an original.
+    for (const excerpt of origin.attachmentSubmission?.excerpts ?? []) {
+      const { position, filename, size, mimeType } = excerpt
+      files.splice(position - 1, 0, { id: "excerpt-" + position, botId, file: { filename, size, mimeType, filePath: "" } })
+    }
+    return messageCardOrder(files, parts)
   }
 
   desktopMessageImageInput(botId: string, inputId: string, messageId: string, workId?: string): BotInputFile {
@@ -5563,7 +5609,8 @@ export class BotStore {
     incarnation: import("../../shared/bots/thread-history").BotOrdinaryThreadRef["incarnation"],
     messageIds: readonly string[],
     includeBound = false,
-    nativeRow?: ThreadIncarnationRow
+    nativeRow?: ThreadIncarnationRow,
+    purpose?: "document"
   ): HistoricalBotMessageOrigin[] {
     if (!messageIds.length) return []
     if (messageIds.length > 100) throw new BotError("INVALID_INPUT", "消息来源查询过多")
@@ -5589,10 +5636,14 @@ export class BotStore {
         const origin = JSON.parse(String(row.origin_json)) as Extract<BotTaskOrigin, { kind: "user" }>
         const ids = origin.imageAdmission === "withdrawn" ? undefined :
           origin.inputFileIds?.filter(id => !origin.visualInputFileIds || origin.visualInputFileIds.includes(id))
-        if (!origin.explicitSkill && !origin.replyTo && !ids?.length) return []
+        const documents = purpose === "document" && origin.imageAdmission !== "withdrawn" ? origin.inputFileIds : undefined
+        if (!origin.explicitSkill && !origin.replyTo && !ids?.length && !documents?.length) return []
         const state = row.state as BotTaskState
         return [{ id: String(row.id), requestId: String(row.request_id), state,
           ...this.attachmentReceiptFields(origin, state),
+          ...(documents?.length ? { documentSelection: {
+            botId: String(row.bot_id), workId: String(row.work_id), ids: documents
+          } } : {}),
           ...(ids?.length ? { imageSelection: { botId: String(row.bot_id), workId: String(row.work_id), ids } } : {}),
           origin: { kind: "user" as const,
             ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
@@ -11557,6 +11608,12 @@ export class BotStore {
     return this.rows(
       `WITH page AS (SELECT * FROM bot_group_messages WHERE group_id=? AND ordinal${targeted ? "<=" : "<"}? ${includeQuestions ? "" : "AND question_json IS NULL"} ORDER BY ordinal DESC LIMIT 50)
        SELECT m.*, i.has_images, COALESCE(d.id,da.id,r.id,ra.id) AS exchange_id,
+        ${includeQuestions ? `(SELECT json_group_array(json_object('id',s.value,'filename',json_extract(f.payload,'$.file.filename'),
+          'infoOnly',json_extract(f.payload,'$.attachment.fileInfoOnly')) ORDER BY s.key)
+          FROM json_each(i.inputs_json) s LEFT JOIN bot_group_image_inputs f ON f.group_id=i.group_id AND f.id=s.value
+          WHERE m.author_bot_id IS NULL) AS input_names,
+        (SELECT a.parts_json FROM bot_group_attachment_attempts a
+          WHERE a.group_id=i.group_id AND a.message_id=i.message_id AND a.attempt=1 LIMIT 1) AS input_parts,` : ""}
         ${includeQuestions ? `(SELECT json_group_array(json_object('botId',a.bot_id,'scope',json(a.scope_json),
           'status',a.status,'attempt',a.attempt) ORDER BY a.bot_id) FROM bot_group_attachment_attempts a
           WHERE a.group_id=m.group_id AND a.message_id=m.id AND a.attempt=(SELECT MAX(b.attempt)
@@ -11605,6 +11662,7 @@ export class BotStore {
           authorBotId: row.author_bot_id == null ? null : String(row.author_bot_id),
           text: String(row.text),
           ...(row.attachment_layout === 2 ? { attachmentLayoutVersion: 2 as const } : {}),
+          ...groupInputNames(row.input_names, row.input_parts),
           ...(row.has_images && row.author_bot_id == null ? { hasInputImages: true as const } : {}),
           ...(row.delivery_json && row.delivery_json !== "[]" ? {
             attachmentDeliveries: JSON.parse(String(row.delivery_json)) as BotAttachmentDelivery[] } : {}),

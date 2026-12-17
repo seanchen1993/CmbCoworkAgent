@@ -1,3 +1,4 @@
+import { rememberDraftDocument } from "./draft-document-tickets"
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
@@ -438,6 +439,7 @@ export class ComposerFileJobs {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath
       }
+      rememberDraftDocument(tagged, ticket)
       this.transfers.set(id, () => retract(id))
       ComposerFileJobs.saving.set(this.key, this)
       this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })

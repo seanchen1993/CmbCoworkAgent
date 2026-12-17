@@ -14,6 +14,8 @@ export function createFileJobsBridge(): FileJobsApi {
     setTimeout(() => { canPaste = false }, 0)
   }, true)
   return {
+    readDraftDocument: ticket => ipcRenderer.invoke("file-jobs:read-document", ticket),
+    releaseDraftDocument: ticket => ipcRenderer.invoke("file-jobs:release-document", ticket),
     allocateDraft: (scope, files) => ipcRenderer.invoke("file-jobs:allocate", scope, files),
     releaseDraftText: tokens => ipcRenderer.invoke("file-jobs:release-text", tokens),
     reserveJobs: (scope, items, existing) => ipcRenderer.invoke("file-jobs:reserve", scope, items, existing),

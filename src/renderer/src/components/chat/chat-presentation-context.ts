@@ -47,7 +47,7 @@ export const ChatMessagePresentationContext = createContext<
 >(null)
 
 export const ChatUserImagePresentationContext = createContext<
-  ((message: Message, names?: string[]) => { gallery: ReactNode; receipt: ReactNode } | null | undefined) | null
+  ((message: Message, names?: string[], infoPositions?: number[]) => { gallery: ReactNode; receipt: ReactNode } | null | undefined) | null
 >(null)
 
 /** Host-verified Bot mention presentation; ordinary user text remains plain. */

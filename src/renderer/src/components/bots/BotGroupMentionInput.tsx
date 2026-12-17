@@ -20,6 +20,7 @@ import {
 import type { EditorView } from "@tiptap/pm/view"
 import { EditorState, TextSelection } from "@tiptap/pm/state"
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history"
+import { retainDocumentForUndo } from "@/lib/draft-document-tickets"
 import { BotUndoFiles } from "@/lib/bot-undo-files"
 import { FileText, Users } from "lucide-react"
 import type { BotDefinition, BotMessageMention } from "../../../../shared/bots/contracts"
@@ -266,7 +267,8 @@ function BotMentionInput<M extends Mention>({
       for (const id of before.filter(id => !now.includes(id))) {
         const file = attached.find(f => f.attachmentId === id)
         if (file) {
-          retained.current.remember(id, file, Math.max(file.size, file.content.length * 2))
+          retained.current.remember(id, file, Math.max(file.size, file.content.length * 2),
+            retainDocumentForUndo(file))
           next = next.filter(f => f !== file)
         }
         else {

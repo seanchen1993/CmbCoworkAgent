@@ -1908,6 +1908,7 @@ interface CustomAPI {
   }
   file: import("../shared/file-jobs").FileJobsApi & {
     readDraftChatImage: (request: DraftChatImageRequest) => Promise<string>
+    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) => Promise<import("../shared/attachment-preview").SentDocument | null>
     previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
     preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => Promise<import("../shared/ordinary-attachment-delivery").AttachmentPreflightResult>
     previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) => Promise<import("../shared/attachment-preview").PreviewFigure[]>

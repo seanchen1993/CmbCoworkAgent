@@ -486,7 +486,7 @@ async function dropFormats(page, target, chat, png, name, marker) {
     ["report.pdf", Array.from(visualPdf())], ["slides.pptx", Array.from(visualPptx(png))]
   ])
   await chat.getByRole("button", { name: "移除附件 " + name }).waitFor()
-  for (const text of ["payload.pdf — 仅文件信息", "report.pdf — 发送文档内容和 1 张图", "slides.pptx — 发送文档内容和 1 张图"])
+  for (const text of ["payload.pdf — 只发送文件名和大小", "report.pdf — 发送文档内容和 1 张图", "slides.pptx — 发送文档内容和 1 张图"])
     await chat.getByRole("status").filter({ hasText: text }).first().waitFor()
 }
 
@@ -586,7 +586,7 @@ async function verifyLiteralCopy(page, row, button, literal) {
   }
 }
 
-export async function verifyBotJobs({ page, png, requests, baseUrl, large = false, formats = false, releasePrivate, stopQuestion, botStopEarly }) {
+export async function verifyBotJobs({ page, png, requests, baseUrl, large = false, formats = false, releasePrivate, finishPrivate, stopQuestion, botStopEarly }) {
   const groupTitle = "B file job group"
   const privateTitle = "B file job visual"
   const privateThread = await page.evaluate(async ({ baseUrl, groupTitle, privateTitle }) => {
@@ -620,6 +620,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   if (formats) {
     assert.equal(privateTurn.filter(part => part.type === "image_url").length, 2)
     await checkPagedFigures(privateTurn)
+    await privateChat.getByRole("button", { name: "查看文件信息 payload.pdf · 仅发文件名和大小" }).first().waitFor()
   }
   const privateBody = JSON.stringify(privateTurn)
   assert.match(privateBody, /B private pasted content[\s\S]*PRIVATE_SOURCE_318[\s\S]*private trailing question/)
@@ -669,6 +670,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     await dispatchFiles(page, group, [["group.txt", { largeExcerpt: "D1_GROUP" }]])
     const notice = group.getByRole("status").filter({ hasText: "group.txt — 仅发送部分正文" }).first()
     await notice.waitFor()
+    if (!await notice.locator("details[open]").count()) await notice.locator("summary").click()
     const details = await notice.innerText()
     assert.match(details, /B file job visual：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，发送 1 张图\n附件 2 · group\.txt — 仅发送部分正文/)
     assert.match(details, /B file job text：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，省略 1 张图\n附件 2 · group\.txt — 仅发送部分正文/)
@@ -689,6 +691,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   if (formats) {
     for (const body of [visual, text]) checkFormats(body, "D2_GROUP_SOURCE")
     await checkPagedFigures(visual)
+    await page.locator(".bot-group-message").getByRole("button", { name: "查看文件信息 payload.pdf · 仅发文件名和大小" }).first().waitFor()
   }
   if (large) {
     // Both models reserve output, safety, history and the minimum question allowance.
@@ -713,7 +716,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     await page.locator("button[data-bot-row-key]").and(page.getByRole("button", {
       name: privateTitle, exact: true
     })).click()
-    await verifyBotCardInput(page, privateChat.locator("[data-bot-composer]"), png, requests, "private", releasePrivate)
+    await verifyBotCardInput(page, privateChat.locator("[data-bot-composer]"), png, requests, "private", releasePrivate, finishPrivate)
     await dispatchFiles(page, privateEditor, [
       ["cancel.docx", Array.from(visualDocx([png]))], ["cancel.png", Array.from(png), "image/png"]
     ])
@@ -758,6 +761,10 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     await checkStopped()
     const next = "AFTER_BOT_STOP"
     await privateEditor.fill(next)
+    // On reload the editor can mount before the thread stream is available.
+    // Wait for the real send control to accept this draft. Press Enter exactly once.
+    await privateChat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
+    assert.equal(await privateEditor.innerText(), next)
     await privateEditor.press("Enter")
     await waitForCall(requests, next, "image-history")
     const call = callsFor(requests, next, "image-history")[0]
@@ -770,9 +777,21 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   }
 }
 
-async function verifyBotCardInput(page, composer, png, requests, kind, releasePrivate) {
+async function verifyBotCardInput(page, composer, png, requests, kind, releasePrivate, finishPrivate) {
   const editor = composer.locator('[role="textbox"][contenteditable="true"]')
   await editor.waitFor()
+  const longName = "undo-" + kind + ".txt"
+  await dispatchFiles(page, editor, [[longName, "1234567890\n".repeat(11000) + "UNDO_TAIL", "text/plain"]])
+  const preview = composer.getByRole("button", { name: "预览文档 " + longName })
+  const region = page.getByRole("region", { name: longName })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await editor.press("Control+z")
+    await preview.click({ timeout: 10000 })
+    await region.getByText(/UNDO_TAIL/).first().waitFor({ timeout: 8000 })
+    await composer.getByRole("button", { name: "移除附件 " + longName }).click()
+    await region.waitFor({ state: "hidden" })
+  }
+  console.log(kind, "Bot restored the preview tail after undo")
   const blur = () => editor.evaluate(el => el.blur())
   const focused = () => editor.evaluate(el => document.activeElement === el)
   const prompt = () => editor.evaluate(el => getComputedStyle(el.querySelector("p"), "::before").content)
@@ -816,11 +835,7 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   if (process.env.ATTACHMENT_SCREENSHOTS) await composer.screenshot({
     path: join(process.env.ATTACHMENT_SCREENSHOTS, kind + "-typed.png")
   })
-  const confirmation = kind === "group" && page.waitForEvent("dialog", { timeout: 10000 }).then(async dialog => {
-    const message = dialog.message()
-    await dialog.accept()
-    assert.match(message, /省略 3 张图/)
-  })
+  const confirmation = page.locator("[data-attachment-confirmation]")
   // The initial announcement, streaming snapshot and saved history can each
   // replace the same bubble. Detect even a transient delivery payload.
   const watch = kind === "private" && await page.evaluateHandle(question => {
@@ -836,7 +851,11 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
     return { state, observer }
   }, question)
   await page.keyboard.press("Enter")
-  await confirmation
+  if (kind === "group") {
+    await confirmation.waitFor({ timeout: 10000 })
+    assert.match(await confirmation.innerText(), /省略 3 张图/)
+    await confirmation.getByRole("button", { name: /确认发送|不带图片发送/ }).click()
+  }
   const body = await waitForCall(requests, question, "image-history")
   assert.equal(body.filter(part => part.type === "image_url").length, 3)
   assert.ok(body.at(-1).text.includes(question))
@@ -849,13 +868,25 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
       assert.equal(await bubble.locator("[data-user-message-text]").innerText(), question)
       assert.equal(await bubble.locator("[data-file-card]").count(), 2)
     }
+    const chat = page.locator('[data-chat-surface="bot"]').filter({ has: page.getByText(question, { exact: true }) }).last()
+    const checkActive = async label => {
+      await chat.locator(".bot-activity").filter({ hasText: label }).waitFor({ timeout: 10000 })
+      assert.equal(await chat.locator("[data-chat-queued-list], .bot-composer-queue").count(), 0)
+      await chat.getByRole("button", { name: "停止生成" }).waitFor()
+      assert.equal(await chat.getByText(/Private card reply/).count(), 0, "unclassified draft exposed")
+    }
     try {
       assert.match(JSON.stringify(body), /Row 1/)
       await check()
+      await checkActive("正在等待模型响应")
       if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
         path: join(process.env.ATTACHMENT_SCREENSHOTS, "bot-live.png")
       })
     } finally { releasePrivate() }
+    try {
+      await checkActive("正在生成回复")
+      await check()
+    } finally { finishPrivate() }
     await page.locator('[data-chat-surface="bot"]').getByText("Private card reply completed.",
       { exact: true }).last().waitFor()
     await check()

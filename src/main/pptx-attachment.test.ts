@@ -25,6 +25,28 @@ const parse = (zip: AdmZip, preview: true | DocumentPreviewPage = true, limit = 
   parseFileBytes("slides.PPTX", bytes(zip), limit, preview, false, undefined, { chatFile: true })
 
 describe("PPTX chat attachments", () => {
+  it("places images after the delivery cutoff without exposing internal tokens or splitting Unicode", async () => {
+    for (const length of [98000, 1048574, 1048576 + 2048 - 18]) {
+      const zip = deck()
+      edit(zip, slide, xml => xml.replace("D3_SLIDE_1", "x".repeat(length) + "😀".repeat(2)))
+      let snapshot: import("./file-attachment-parser/protocol").DraftPreviewText | undefined
+      const model = await parseFileBytes("slides.pptx", bytes(zip), 96000, true, false, undefined,
+        { chatFile: true, fairText: true }, value => { snapshot = value })
+      expect(model.content).toHaveLength(96000)
+      expect(model.figureAnchors).toEqual([])
+      expect(snapshot).toBeDefined()
+      expect(snapshot!.content).not.toMatch(/cmb-figure-|[\ud800-\udfff]$/u)
+      if (length === 98000) {
+        expect(snapshot!.content).toContain("😀😀")
+        expect(snapshot!.content).toContain("【图 1】")
+        expect(snapshot!.figureAnchors?.[0].start).toBe(snapshot!.content.indexOf("【图 1】"))
+      } else {
+        expect(snapshot!.truncated).toBe(true)
+        expect(snapshot!.content.length).toBeLessThanOrEqual(1048576)
+      }
+    }
+  })
+
   it.each(["jpeg", "webp"] as const)(
     "keeps an explicitly embedded %s without transcoding it",
     async (format) => {

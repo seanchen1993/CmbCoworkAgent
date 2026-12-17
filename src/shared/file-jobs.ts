@@ -41,7 +41,14 @@ export interface FileJobBudget {
   imageRefs?: string[]
 }
 
+/** Display-only data. No path, job proof, model receipt or arbitrary binary payload. */
+export type DraftDocumentSnapshot = Pick<FileAttachment,
+  "content" | "figureAnchors" | "truncated" | "visualNotice"
+> & { pdf?: ArrayBuffer }
+
 export interface FileJobsApi {
+  readDraftDocument?(ticket: FileJobTicket): Promise<DraftDocumentSnapshot | null>
+  releaseDraftDocument?(ticket: FileJobTicket): Promise<void>
   allocateDraft(scope: FileJobScope, files: FileAttachment[]): Promise<FileAttachment[]>
   releaseDraftText(tokens: string[]): Promise<void>
   reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>

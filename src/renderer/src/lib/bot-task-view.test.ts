@@ -5,6 +5,8 @@ import { BOT_REPLY_FILES_PREFIX } from "../../../shared/bots/file-delivery"
 import { formatSkillUseBlock } from "../../../shared/skill-use-block"
 import {
   privateBotTasksByBot,
+  botAttachmentProgress,
+  botVisualAdmissions,
   botTaskPreview,
   botConversationState,
   botFileRefreshKey
@@ -39,6 +41,39 @@ function task(id: string, origin: BotTaskOrigin, threadId = bot.threadId): BotTa
 }
 
 describe("Bot activity follows the original Runtime", () => {
+  it("separates the scheduler's initial enqueue, real queue, in-flight and terminal drafts", () => {
+    const queued = task("one", { kind: "user", imageAdmission: "pending" })
+    const sending = new Set([queued.requestId])
+    const restored = new Map([["one", "queued" as const]])
+    const observe = (row: BotTask) => botVisualAdmissions([row], bot.threadId, restored, new Set()).get("one")
+    expect(botVisualAdmissions([queued], bot.threadId, new Map(), sending).size).toBe(0)
+    expect(botVisualAdmissions([queued], bot.threadId, new Map(), new Set()).get("one")).toBe("queued")
+    expect(observe({ ...queued, state: "running" })).toBe("admitting")
+    expect(observe({ ...queued, state: "waiting_user" })).toBe("admitting")
+    expect(observe({ ...queued, state: "cancelled" })).toBeUndefined()
+    expect(observe({ ...queued, state: "failed" })).toBeUndefined()
+    expect(observe({ ...queued, state: "running", threadId: "other" })).toBe("queued")
+    expect(observe(task("one", { kind: "user", imageAdmission: "accepted" }))).toBeUndefined()
+  })
+
+  it("reports live transport progress without marking the answer complete or overriding cancellation", () => {
+    const origin = {
+      kind: "user", imageAdmission: "pending",
+      attachmentDelivery: { version: 1, mode: "text", modelId: "test", capability: "text", omittedImages: 0 }
+    } as const
+    const active = { ...task("send", origin), state: "running" as const }
+    expect(botAttachmentProgress(active)).toBe("正在准备附件")
+    const started = { ...active, origin: { ...origin, attachmentTransport: "started" as const } }
+    expect(botAttachmentProgress(started)).toBe("正在等待模型响应")
+    const accepted = { ...started, origin: { ...started.origin, attachmentDeliveryConfirmed: true as const } }
+    expect(botAttachmentProgress(accepted)).toBe("正在生成回复")
+    for (const state of ["queued", "waiting_user", "cancelled", "completed", "failed"] as const)
+      expect(botAttachmentProgress({ ...accepted, state })).toBeUndefined()
+    for (const attachmentTransport of ["rejected", "unknown"] as const)
+      expect(botAttachmentProgress({ ...active, origin: { ...origin, attachmentTransport } })).toBeUndefined()
+    expect(botAttachmentProgress({ ...active, origin: { kind: "user" } })).toBeUndefined()
+  })
+
   const idle = {
     hasPendingApproval: false,
     hasPendingUserInput: false,

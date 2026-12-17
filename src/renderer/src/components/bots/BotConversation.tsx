@@ -26,7 +26,7 @@ import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/
 import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
-import { botTaskPreview } from "@/lib/bot-task-view"
+import { botTaskPreview, botVisualAdmissions } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
 import { BotMessageFilePreview } from "./BotMessageFilePreview"
@@ -416,20 +416,15 @@ export function BotConversation({
   const conversationTasks = workId ? tasks : tasks.filter(task =>
     task.origin.kind !== "work_result" || !task.origin.review)
   const running = conversationTasks.find(active)
-  const queued = conversationTasks.filter((task) => task.state === "queued")
-  const visualAdmissions = useMemo(() => {
-    const states = new Map(sender.visualAdmissions)
-    for (const task of tasks) {
-      if (task.threadId !== threadId) continue
-      if (task.origin.kind !== "user" || task.origin.imageAdmission !== "pending")
-        states.delete(task.requestId)
-      else if (task.state === "queued") states.set(task.requestId, "queued")
-      else if (task.state === "running" || task.state === "waiting_user")
-        states.set(task.requestId, "admitting")
-      else states.delete(task.requestId)
-    }
-    return states
-  }, [sender, sendingRevision, tasks, threadId])
+  const drafts = useThreadStateSelector(threadId, state => state.queuedMessages)
+  // Pending attachment drafts already have a queue row with receipt-aware withdrawal.
+  const queued = conversationTasks.filter(task => task.state === "queued" &&
+    !(task.origin.kind === "user" && task.origin.imageAdmission === "pending" &&
+      drafts?.some(draft => draft.id === task.requestId && draft.botInputFileIds?.length)))
+  const visualAdmissions = useMemo(
+    () => botVisualAdmissions(tasks, threadId, sender.visualAdmissions, sender.sending),
+    [sender, sendingRevision, tasks, threadId]
+  )
   const submit = useCallback<ManagedChatTurn["submit"]>(
     async (input, options) => {
       const messages = input?.messages
@@ -525,6 +520,7 @@ export function BotConversation({
       discardDraft: (draft) => { void sender.discard(draft, visualAdmissions.get(draft.id) === "queued") },
       validateDraft: draft => inputBlockedReason() ?? validateBotDraft(draft),
       reconcileDrafts,
+      activeAttachmentDraftId: running?.origin.kind === "user" ? running.requestId : undefined,
       sendingDraftIds: new Set([...sender.sending, ...Array.from(visualAdmissions).flatMap(([id, state]) =>
         state === "admitting" ? [id] : [])]),
       queuedVisualDraftIds: new Set(Array.from(visualAdmissions).flatMap(([id, state]) =>

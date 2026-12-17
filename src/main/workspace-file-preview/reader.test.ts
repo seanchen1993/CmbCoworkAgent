@@ -1,4 +1,8 @@
-import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { randomBytes } from "node:crypto"
+import sharp from "sharp"
+import { MAX_ATTACHMENT_DOCUMENT_BYTES } from "../../shared/file-attachment"
+import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { mkdtemp, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises"
 import { dirname, join, posix, win32 } from "node:path"
 import { tmpdir } from "node:os"
 import { afterEach, describe, expect, it } from "vitest"
@@ -90,11 +94,49 @@ describe("workspace file preview reader", () => {
     ).rejects.toThrow(/DOCX、XLSX/)
   })
 
-  it("enforces the existing raw and declared ZIP budgets before Office parsing", async () => {
-    const tooBig = await tempFile("large.xlsx", Buffer.alloc(5 * 1024 * 1024 + 1))
+  it("previews a 9,368,059-byte workspace DOCX with re-encoded images in paragraphs and tables", async () => {
+    const png = await sharp({ create: { width: 1600, height: 80, channels: 3, background: "red" } })
+      .png()
+      .toBuffer()
+    const zip = new AdmZip(visualDocx([png, png]))
+    const target = 9_368_059
+    zip.addFile("word/media/padding.bin", randomBytes(target - 16384))
+    zip.addZipComment("x".repeat(target - zip.toBuffer().length))
+    const data = zip.toBuffer()
+    expect(data.length).toBe(target)
+    const filePath = await tempFile("报告.docx", data)
+    const { result } = await readPreviewTextPage(
+      workspaceSource("报告.docx", "relative"),
+      dirname(filePath),
+      0,
+      cancellation(),
+      true
+    )
+    expect(result.size).toBe(target)
+    const doc = result.office
+    if (doc?.kind !== "docx") throw new Error("expected docx")
+    expect(doc.html).toMatch(
+      /Row 1<span data-office-image="0".*<table>.*Row 2<span data-office-image="1"/
+    )
+    expect(doc.html).not.toMatch(/src=|data:|file:|https?:/)
+    expect(doc.images).toHaveLength(2)
+    for (const image of doc.images ?? []) {
+      expect(await sharp(Buffer.from(image)).metadata()).toMatchObject({
+        format: "webp",
+        width: 1024
+      })
+    }
+  }, 20_000)
+
+  it("enforces the raw and declared ZIP budgets before Office parsing", async () => {
+    const tooBig = await tempFile("large.xlsx", "")
+    await truncate(tooBig, MAX_ATTACHMENT_DOCUMENT_BYTES + 1)
     await expect(
       readPreviewTextPage(externalSource(tooBig), undefined, 0, cancellation(), true)
-    ).rejects.toMatchObject({ failure: "initial-too-large" })
+    ).rejects.toMatchObject({
+      failure: "initial-too-large",
+      message: expect.stringContaining("50 MiB")
+    })
     const zip = new AdmZip()
     zip.addFile("word/document.xml", Buffer.from("x"))
     const data = zip.toBuffer()
@@ -104,6 +146,13 @@ describe("workspace file preview reader", () => {
     await expect(
       readPreviewTextPage(externalSource(expanded), undefined, 0, cancellation(), true)
     ).rejects.toThrow(/32MB/)
+
+    // A forged small declaration must not let the Office parser inflate unchecked bytes.
+    data.writeUInt32LE(0, centralHeader + 24)
+    const forged = await tempFile("forged.docx", data)
+    await expect(
+      readPreviewTextPage(externalSource(forged), undefined, 0, cancellation(), true)
+    ).rejects.toThrow(/实际解压长度|压缩方式或条目长度/)
   })
 
   it("pages a large log by both byte and line budgets without reading it whole", async () => {

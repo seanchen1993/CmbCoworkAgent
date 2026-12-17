@@ -5,7 +5,7 @@ import * as chardet from "jschardet"
 import * as iconv from "iconv-lite"
 import AdmZip from "adm-zip"
 import { PagedDocument, UnreadableDocument } from "./paged-document"
-import type { LegacyDocumentOptions } from "./file-attachment-parser/protocol"
+import { MAX_DRAFT_PREVIEW_CHARS, type DraftPreviewText, type LegacyDocumentOptions } from "./file-attachment-parser/protocol"
 import { DocumentImages, spreadsheetImageLabels, type DocumentImage, type DocumentPreviewPage } from "./document-attachment-images"
 import {
   attachmentExtensions,
@@ -77,7 +77,8 @@ export async function parseFileBytes(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true }
+  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true },
+  onPreview?: (preview: DraftPreviewText) => void
 ): Promise<ParsedDocument> {
   if (
     typeof fileName !== "string" ||
@@ -89,7 +90,7 @@ export async function parseFileBytes(
   }
   if (!(bytes instanceof ArrayBuffer)) throw new Error("无效的附件内容")
   const filename = path.basename(fileName)
-  return parseAttachmentBuffer(Buffer.from(bytes), filename, filename, maxLength, includeImageBytes, allowHtmlSource, checkCancelled, legacy)
+  return parseAttachmentBuffer(Buffer.from(bytes), filename, filename, maxLength, includeImageBytes, allowHtmlSource, checkCancelled, legacy, onPreview)
 }
 
 async function parseAttachmentBuffer(
@@ -100,7 +101,8 @@ async function parseAttachmentBuffer(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true }
+  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true },
+  onPreview?: (preview: DraftPreviewText) => void
 ): Promise<ParsedDocument> {
   checkCancelled?.()
   if (
@@ -112,6 +114,7 @@ async function parseAttachmentBuffer(
   const limitError = attachmentFileLimitError(filename, buffer.byteLength)
   if (limitError) throw new Error(limitError)
   const limit = Math.min(maxLength ?? DEFAULT_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TEXT_LENGTH)
+  const retainLimit = onPreview ? MAX_DRAFT_PREVIEW_CHARS : limit
   const ext = path.extname(filename).toLowerCase()
   const known = SUPPORTED_EXTENSIONS.has(ext)
   if (legacy?.chatFile && [".htm", ".html", ".xls"].includes(ext)) {
@@ -125,12 +128,14 @@ async function parseAttachmentBuffer(
   })
   if (legacy?.chatFile && !paged && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
     const { readChatDocument } = await import("./chat-document")
-    let text = readChatDocument(buffer, ext, known, limit, checkCancelled)
+    let text = readChatDocument(buffer, ext, known, limit, checkCancelled, retainLimit)
     if (text === null) return metadata()
     // A recognized legacy encoding still gets the same bounded, scalar-safe candidate.
-    if (text === undefined && legacy.fairText) text = decodeTextFileAutoEncoding(buffer, limit, checkCancelled)
+    if (text === undefined && legacy.fairText) text = decodeTextFileAutoEncoding(buffer, retainLimit, checkCancelled)
     if (text !== undefined) {
       const excerpt = truncateContent(text, [".csv", ".jsonl", ".log", ".tsv"].includes(ext), limit, legacy.fairText)
+      if (onPreview && excerpt.truncated)
+        onPreview(truncateContent(text, false, retainLimit, true))
       const first = excerpt.content.search(/\S/u)
       return { filename, filePath, size: buffer.byteLength, mimeType: attachmentMimeTypes[ext] ?? "text/plain",
         ...excerpt, textSource: { firstAuthorOffset: first < 0 ? null : first } }
@@ -155,11 +160,15 @@ async function parseAttachmentBuffer(
     checkCancelled, index => `${figurePrefix}${index};`, legacy?.legacyImageLimit, legacy?.legacyEmbeddedBytes)
 
   let content: string
+  // Some readers also cap a single HTML text node or a sheet traversal before
+  // truncating the final excerpt. Never mark that intermediate copy as complete.
+  let clipped = false
+  const noteClip = () => { clipped = true }
   const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
   const mimeType = ext === ".pdf" ? "application/pdf" : ext === ".pptx"
     ? presentationMime
     : attachmentMimeTypes[ext]
-  const pages = paged ? new PagedDocument(images, checkCancelled ?? (() => {}), !!page) : undefined
+  const pages = paged ? new PagedDocument(images, checkCancelled ?? (() => {}), !!page, onPreview ? retainLimit : undefined) : undefined
   const isLineBased = [".csv", ".xls", ".xlsx", ".jsonl", ".log", ".tsv"].includes(ext)
   switch (ext) {
     case ".pdf":
@@ -199,7 +208,7 @@ async function parseAttachmentBuffer(
         encoding = declared && iconv.encodingExists(declared) ? declared : detectEncoding(buffer)
       }
       const source = iconv.decode(buffer, encoding)
-      content = extractHtmlText(source, src => images.htmlSource(src), textSource)
+      content = extractHtmlText(source, src => images.htmlSource(src), textSource, noteClip)
       if (!content.trim()) {
         if (!allowHtmlSource) throw new Error("HTML 缺少静态正文，可用 @文件 分析源码")
         content = source
@@ -208,17 +217,17 @@ async function parseAttachmentBuffer(
       break
     }
     case ".docx":
-      content = await parseDocx(buffer, archive!, images, textSource)
+      content = await parseDocx(buffer, archive!, images, textSource, noteClip)
       break
     case ".xlsx":
     case ".xls":
       {
         const labels = ext === ".xlsx" && archive ? spreadsheetImageLabels(archive, images) : undefined
-        content = page ? "" : await parseExcel(buffer, textSource, labels, checkCancelled, legacy?.legacySheetLayout)
+        content = page ? "" : await parseExcel(buffer, textSource, labels, checkCancelled, legacy?.legacySheetLayout, noteClip)
       }
       break
     default:
-      content = decodeTextFileAutoEncoding(buffer, limit, checkCancelled)
+      content = decodeTextFileAutoEncoding(buffer, retainLimit, checkCancelled)
       textSource.firstAuthorOffset = content.search(/\S/u)
   }
 
@@ -263,6 +272,17 @@ async function parseAttachmentBuffer(
   const visualNotice = [
     ...(pages?.notices ?? []), images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
   ].filter(Boolean).join(" ")
+
+  if (onPreview && (truncated || clipped)) {
+    const split = anchors.find(anchor => anchor.start < retainLimit && retainLimit < anchor.end)
+    const body = truncateContent(content, false, split?.start ?? retainLimit, true)
+    onPreview({
+      content: body.content,
+      truncated: body.truncated || clipped || !!pages?.truncated,
+      figureAnchors: anchors.filter(anchor => anchor.end <= body.content.length),
+      visualNotice: [...(pages?.notices ?? []), images.notice].filter(Boolean).join(" ") || undefined
+    })
+  }
 
   const retainedAuthor = textSource.firstAuthorOffset !== null && textSource.firstAuthorOffset >= 0 &&
     textSource.firstAuthorOffset < finalContent.length ? textSource.firstAuthorOffset : null
@@ -319,7 +339,7 @@ export function assertBoundedOfficeArchive(buffer: Buffer, allowUnreadable = fal
   return archive
 }
 
-function verifyOfficeEntries(archive: AdmZip, page: boolean, checkCancelled?: () => void) {
+export function verifyOfficeEntries(archive: AdmZip, page: boolean, checkCancelled?: () => void) {
   for (const entry of archive.getEntries()) {
     checkCancelled?.()
     const { size, method } = entry.header
@@ -373,7 +393,7 @@ function decodeTextFileAutoEncoding(buffer: Buffer, limit: number, checkCancelle
 // ---------------------------------------------------------------------------
 
 async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages,
-  textSource: NonNullable<FileAttachment["textSource"]>): Promise<string> {
+  textSource: NonNullable<FileAttachment["textSource"]>, onClip: () => void): Promise<string> {
   const mammoth = await import("mammoth")
   const { extractHtmlText } = await import("./html-attachment")
   const labels = new Map<string, string>()
@@ -397,7 +417,7 @@ async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages
     images.omit("页眉或页脚中的图片")
   if (doc.messages.some(message => /image|blip/i.test(message.message)))
     images.omit("部分 Word 图片原件无法读取")
-  const text = extractHtmlText(doc.value, src => labels.get(src) ?? images.omit("图片原件无法读取"), textSource)
+  const text = extractHtmlText(doc.value, src => labels.get(src) ?? images.omit("图片原件无法读取"), textSource, onClip)
   return text || images.notice || ""
 }
 
@@ -416,7 +436,7 @@ function firstCellValue(csv: string) {
 
 async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment["textSource"]>,
   imageLabels?: ReadonlyMap<string, string[]>, checkCancelled?: () => void,
-  legacySheetLayout = false): Promise<string> {
+  legacySheetLayout = false, onClip?: () => void): Promise<string> {
   const XLSX = await import("xlsx")
   const workbook = XLSX.read(buffer, { type: "buffer" })
 
@@ -437,6 +457,7 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
       const end = range.s.r + Math.ceil((MAX_ATTACHMENT_TEXT_LENGTH + 1) / columns)
       if (range.e.r > end) {
         clipped = true
+        onClip?.()
         range.e.r = end
         sheet["!ref"] = XLSX.utils.encode_range(range)
       }

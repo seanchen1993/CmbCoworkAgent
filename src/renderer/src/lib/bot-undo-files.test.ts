@@ -2,6 +2,23 @@ import { describe, expect, it, vi } from "vitest"
 import { BotUndoFiles } from "./bot-undo-files"
 
 describe("deleted Bot attachments", () => {
+  it("distinguishes a restored preview from expired, evicted and cleared grants", () => {
+    vi.useFakeTimers()
+    try {
+      const cache = new BotUndoFiles<string>()
+      const finished = vi.fn()
+      cache.remember("a", "first", 1, finished)
+      expect(cache.take("a")).toBe("first")
+      expect(finished).toHaveBeenCalledWith(true)
+      cache.remember("b", "removed", 1, finished)
+      vi.advanceTimersByTime(120000)
+      cache.remember("c", "evicted", 1, finished)
+      cache.remember("d", "cleared", 100 * 1024 * 1024, finished)
+      cache.clear()
+      expect(finished.mock.calls).toEqual([[true], [false], [false], [false]])
+    } finally { vi.useRealTimers() }
+  })
+
   it("releases payloads on restore, eviction, timeout and accepted drafts", () => {
     vi.useFakeTimers()
     try {

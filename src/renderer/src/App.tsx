@@ -74,6 +74,9 @@ const DashboardView = lazy(() =>
   import("@/components/dashboard/DashboardView").then((m) => ({ default: m.DashboardView }))
 )
 import { ResizeHandle } from "@/components/ui/resizable"
+import { DocumentPreviewSlot } from "@/components/panels/DocumentPreviewSlot"
+import { closeDocumentPanel, useDocumentPanel } from "@/lib/document-preview-panel"
+import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
 import { ResourcePanelOverlay } from "@/components/panels/ResourcePanelOverlay"
 import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
 import { PetStateBridge } from "@/components/pet/PetStateBridge"
@@ -86,6 +89,7 @@ import { ElectronIPCTransport } from "@/lib/electron-transport"
 import { getThemeDefinition } from "@/lib/theme-registry"
 import { getThemePreference, subscribeThemePreference } from "@/lib/theme-preference"
 import { initMMJ, updateMMJUserInfo } from "../js/mmjUtils"
+import { AttachmentConfirmationDialog } from "@/components/chat/AttachmentConfirmationDialog"
 import { toast, Toaster } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 import { evolutionApi } from "@/api/evolution"
@@ -785,6 +789,17 @@ function App(): React.JSX.Element {
       ? { fullSideView: null }
       : s)
   }, [fullSideView, fullSideHasTab])
+  const documentInPanel = !rightPanelCollapsed && !showBtwTabs &&
+    ((renderedMainView === "thread" && !isAgentFocusActive) ||
+      (renderedMainView === "harness" && !!renderedHarnessSessionThreadId && !isHarnessAgentFocusActive))
+  const showDocument = useCallback(() => {
+    closeResourcePanelOverlay()
+    if (documentInPanel) setRightModule("preview")
+  }, [documentInPanel, setRightModule])
+  const documentOpen = useDocumentPanel(
+    JSON.stringify([mainView, activeRightPanelThreadId, showCustomizeView]),
+    documentInPanel, panelModule, showDocument
+  )
   const sideFull = showBtwTabs && fullSideView?.parentId === renderedThreadId
   const mainTabVisible = sideFull && fullSideView.showMain
   const sideChatSplit = showBtwTabs && !sideFull
@@ -1439,6 +1454,7 @@ function App(): React.JSX.Element {
                           <RightPanel
                             threadId={renderedThreadId}
                             moduleMode={panelModule}
+                            showDocument={documentOpen && documentInPanel}
                             restoreThreadPreview={restoreThreadPreview}
                             listenForResourcePreview={listenForRenderedThreadPreview}
                             onRequestPreviewMode={requestThreadPreviewModule}
@@ -1585,6 +1601,7 @@ function App(): React.JSX.Element {
                           threadId={renderedHarnessSessionThreadId}
                           compactSessionDiff={restoreThreadPreview}
                           moduleMode={panelModule}
+                          showDocument={documentOpen && documentInPanel}
                           showSystemConstraints={renderedMainView === "harness"}
                           onRequestPreviewMode={selectPreviewModule}
                           onRequestWorkMode={selectWorkModule}
@@ -1634,6 +1651,12 @@ function App(): React.JSX.Element {
                 </main>
               </div>
             )}
+            {documentOpen && !documentInPanel && (
+              <OverlayDrawer open title="文件预览" onClose={closeDocumentPanel} nonModal
+                dockedSidebarWidth={renderedMainView === "thread" ? threadSidebarWidth : 0}>
+                <DocumentPreviewSlot />
+              </OverlayDrawer>
+            )}
             {renderRoutePending && (
               <div
                 className="pointer-events-auto absolute inset-0 z-50 flex items-center justify-center bg-background/20 backdrop-blur-[1px]"
@@ -1682,6 +1705,7 @@ function App(): React.JSX.Element {
         accountRevision={accountRevision}
         enabled={dashboardAllowed === true}
       />
+      <AttachmentConfirmationDialog />
       <Toaster position="top-center" richColors duration={2200} theme={toastTheme} />
     </ThreadProvider>
   )

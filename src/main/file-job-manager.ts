@@ -17,6 +17,7 @@ export interface PreparedFileJob {
   textBudget?(images: number): number | Promise<number>
   /** Bound the renderer preview only after the parser has retained its independent candidate. */
   previewText?(file: FileAttachment, limit: number): FileAttachment
+  publishPreview?(ticket: FileJobTicket, file: FileAttachment): void
   trustedBudget?(budget: FileJobBudget): ObservedFileJobBudget
   handoffScope: string
   begin?(token: string): void
@@ -325,6 +326,7 @@ export class FileJobManager {
         throw new Error("附件正文合计超过可用上下文额度，请减少附件或切换模型后重试")
       const imageBytes = (entry.budget.imageBytes ?? 0) + measuredBytes(result)
       validateFileJobBudget({ ...entry.budget, chars, images, imageBytes })
+      entry.task.publishPreview?.(entry.ticket, result)
       Object.assign(entry.budget, { chars, images, imageBytes })
       entry.pendingText.delete(entry.task)
       entry.result = result

@@ -2387,6 +2387,8 @@ const api = {
     ...createFileJobsBridge(),
     readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
+    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) =>
+      ipcRenderer.invoke("workspace:previewMessageDocument", request, query),
     previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
       ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
     preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) =>

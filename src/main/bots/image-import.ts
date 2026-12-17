@@ -1,10 +1,13 @@
-import { botFigureRead } from "../file-attachment-parser/protocol"
+import { displayFile } from "../sent-document"
+import { botFigureRead, legacyDocumentOptions } from "../file-attachment-parser/protocol"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
-import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "../attachment-preview"
+import { selectPreviewFigures, validatePreviewQuery, validateSentDocumentQuery, withPreviewRead } from "../attachment-preview"
 import { AsyncSemaphore } from "../agent/async-lock"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
-import { botPreviewFigureId, type PreviewFigure, type PreviewQuery } from "../../shared/attachment-preview"
-import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
+import {
+  botPreviewFigureId, type PreviewFigure, type PreviewQuery, type SentDocument, type SentDocumentQuery
+} from "../../shared/attachment-preview"
+import { attachmentDisplayName, MAX_ATTACHMENT_TOTAL_CHARS, MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
 import { botInputImageCount, isBotImageInput, storedBotFigureSizes } from "../../shared/bots/input-files"
 import { BotError } from "../../shared/bots/contracts"
 import { createHash, randomUUID } from "node:crypto"
@@ -70,8 +73,11 @@ function accountFullPreview(files: BotInputFile[], target: { file: BotInputFile;
   if (update) remember(target.file, update)
 }
 
-function revalidatePreviewFiles(files: BotInputFile[], lookup: () => BotInputFile[]) {
-  const identity = (items: BotInputFile[]) => JSON.stringify(items.map(f => [f.id, f.botId, f.file, f.blockHash, f.workId]))
+type PreviewInput = BotInputFile & { cardPosition?: number }
+
+function revalidatePreviewFiles(files: PreviewInput[], lookup: () => PreviewInput[]) {
+  const identity = (items: PreviewInput[]) =>
+    JSON.stringify(items.map(f => [f.id, f.botId, f.file, f.blockHash, f.workId, f.cardPosition]))
   const current = lookup()
   if (identity(current) !== identity(files)) throw new Error("消息附件授权已变更")
   return current
@@ -84,8 +90,56 @@ async function availableOriginal(path: string, expectedSize: number) {
   return stat.isFile() && stat.size === expectedSize
 }
 
-export async function previewBotFigures(lookup: () => BotInputFile[], query: PreviewQuery,
-  rememberSizes: RememberPreviewSizes) {
+async function readVerifiedPreview(file: BotInputFile) {
+  const { path, directory, digest } = inputFileSnapshot(file)
+  if (!await availableOriginal(path, file.file.size)) throw new Error("原附件已变化")
+  const bytes = await readBotImageSelection(directory, path)
+  if (bytes.byteLength !== file.file.size || createHash("sha256").update(Buffer.from(bytes)).digest("hex") !== digest)
+    throw new Error("原附件已变化")
+  return bytes
+}
+
+/** Reparse only the retained selection. Never copy model text, generated path prefixes or picker receipts. */
+export async function previewBotDocument(lookup: () => BotInputFile[], query: SentDocumentQuery): Promise<SentDocument | null> {
+  validateSentDocumentQuery(query)
+  return withPreviewRead(async () => {
+    const files = lookup()
+    const file = files[query.position]
+    if (!file?.attachment || !file.blockHash || isBotImageInput(file)) return null
+    const { filename, size, mimeType } = file.file
+    const count = botInputImageCount(file)
+    if ((count ? file.id : undefined) !== query.parentAttachmentId ||
+        (filename !== query.filename && attachmentDisplayName(file.attachment) !== query.filename)) return null
+    if (file.attachment.fileInfoOnly)
+      return { file: { filename, filePath: "", size, mimeType, fileInfoOnly: true, content: "", truncated: false } }
+
+    let result: SentDocument | null = null
+    try {
+      const bytes = await readVerifiedPreview(file)
+      const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
+      const options = count ? botFigureRead(file.attachment, count).options : legacyDocumentOptions(file.attachment)
+      const sources = file.attachment.embeddedImageSources
+      const parsed = await getFileAttachmentParserClient("preview").parse({
+        kind: "bytes", fileName: filename, bytes, ...options, chatFile: true, fairText: true
+      }, MAX_ATTACHMENT_TOTAL_CHARS, "bot-document:" + file.id, !!sources?.length, undefined, (preview, pdf) => {
+        const projected = displayFile({ ...preview, filename, size, mimeType, filePath: "" })
+        if (preview.visualNotice) projected.visualNotice = preview.visualNotice
+        result = { file: projected, ...(pdf && mimeType === "application/pdf" ? { pdf } : {}) }
+      })
+      if (parsed.fileInfoOnly || (parsed.embeddedImageCount ?? 0) !== count ||
+          (sources && (sources.length !== count ||
+            sources.some((source, index) => parsed.documentImages?.[index]?.sourceIndex !== source)))) return null
+    } catch {
+      // A transient read or worker failure is retryable. Never expose managed paths.
+      throw new Error("无法读取消息文档，请稍后重试")
+    }
+    revalidatePreviewFiles(files, lookup)
+    return result
+  })
+}
+
+export async function previewBotFigures(lookup: () => PreviewInput[], query: PreviewQuery,
+  rememberSizes: RememberPreviewSizes, draft = false) {
   validatePreviewQuery(query)
   const perform = async () => {
     const files = lookup()
@@ -105,6 +159,8 @@ export async function previewBotFigures(lookup: () => BotInputFile[], query: Pre
         const id = botPreviewFigureId(file.id, index)
         entries.set(id, { file, index })
         manifest.push({ id, available, filename: direct ? file.file.filename : file.file.filename + " · 图片 " + (index + 1),
+          ...(!draft && !direct && query.kind === "manifest" && file.cardPosition !== undefined
+            ? { cardPosition: file.cardPosition } : {}),
           ...(direct ? {} : { parentAttachmentId: file.id, group: file.file.filename, figureIndex: index }) })
       }
     }
@@ -119,11 +175,7 @@ export async function previewBotFigures(lookup: () => BotInputFile[], query: Pre
     for (const file of new Set(selected.map(item => entries.get(item.id)!.file))) {
       const items = selected.filter(item => entries.get(item.id)!.file === file)
       try {
-        const { path, directory, digest } = inputFileSnapshot(file)
-        if (!await availableOriginal(path, file.file.size)) continue
-        const bytes = await readBotImageSelection(directory, path)
-        if (bytes.byteLength !== file.file.size || createHash("sha256").update(Buffer.from(bytes)).digest("hex") !== digest)
-          continue
+        const bytes = await readVerifiedPreview(file)
         const images = isBotImageInput(file) ? [{ index: 0, extension: extname(file.file.filename), bytes }]
           : (await (await import("../file-attachment-parser/client")).getFileAttachmentParserClient("preview")
             .parse({ kind: "bytes", fileName: file.file.filename, bytes,

@@ -1,3 +1,4 @@
+import { askAboutAttachments, AttachmentSendCancelled } from "@/lib/attachment-confirmation"
 import { BotEditor } from "./BotEditor"
 import { BotConversation } from "./BotConversation"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
@@ -140,6 +141,7 @@ import { BotImConversationRows, SidebarTime } from "./BotImConversationRows"
 import { useHeldSidebarUnread, useStableSidebarOrder } from "./use-bot-sidebar-order"
 import { botChatAccent } from "@/lib/bot-chat-accent"
 import { BotWorkspaceMenu } from "./BotWorkspaceMenu"
+import { closeDocumentPanel, useDocumentPanelOpen } from "@/lib/document-preview-panel"
 import { BotPanelDivider } from "./BotPanelDivider"
 import {
   useBotViewStore,
@@ -381,7 +383,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       useBotViewStore.getState().update(client.hostId, { imHistoryCollapsed }),
     [client.hostId]
   )
-  const { groupId, showArchived, detailOpen, detailTab } = view
+  const { groupId, showArchived, detailTab } = view
+  // Borrow the details column without changing the user's saved tab or open preference.
+  const documentOpen = useDocumentPanelOpen()
+  const detailOpen = view.detailOpen && !documentOpen
   // Old service routes are view preferences, never local Bot identities.
   const legacySelection =
     view.selectedId === "service-expert-conversation" ||
@@ -392,6 +397,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const setShowArchived = (showArchived: boolean) => updateView({ showArchived })
   const detailTriggerRef = useRef<HTMLButtonElement>(null)
   const setDetailOpen = (detailOpen: boolean) => {
+    if (detailOpen) closeDocumentPanel()
     if (detailOpen !== view.detailOpen) workPreviewNavigation.current = { preview: null }
     if (!detailOpen && document.activeElement?.closest(".bot-details")) {
       detailTriggerRef.current?.focus({ preventScroll: true })
@@ -675,7 +681,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         !trigger?.isConnected ||
         trigger.disabled ||
         trigger.closest("[inert]") ||
-        document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')
+        // A closed native popover (including the Git switcher) stays mounted.
+        document.querySelector(':is([role="dialog"], [role="alertdialog"], [role="menu"]):not([popover]:not(:popover-open))')
       )
         return
       event.preventDefault()
@@ -1343,12 +1350,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           preparedMembers
         )
         if (attempt !== newChatAttempt.current) return
-        if (send && (!needsReview || window.confirm(needsReview))) {
+        if (send && (!needsReview || await confirmNewChatFiles(needsReview))) {
+          if (attempt !== newChatAttempt.current) return
           // Ownership passes to the existing persistent group draft before any network call.
           clearNewChatDraft()
           const label = (id: string) => (preparedMembers ?? snapshot?.bots)?.find(bot => bot.id === id)?.name ?? id
           await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, label), recipients =>
-            toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")), "bot-new")
+            { toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")) }, "bot-new")
         }
         if (attempt !== newChatAttempt.current) return
         setGroupId(group.id)
@@ -1400,8 +1408,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         if (send) {
           const infoNotice = newChatInfoNotice(attachments)
           if (infoNotice && !text.trim() && attachments.every(file => file.fileInfoOnly))
-            throw new Error("附件仅含文件信息，请输入问题后发送。")
-          if (infoNotice && !window.confirm(infoNotice)) return
+            throw new Error("模型只能看到文件名和大小。请先输入问题，或换成可读取的文件。")
+          if (infoNotice && !await confirmNewChatFiles(infoNotice)) return
+          if (attempt !== newChatAttempt.current) return
           if (
             threadContext.getThreadState(bot.threadId).queuedMessages.length >=
             BOT_REQUEST_RECEIPT_LIMIT
@@ -1509,7 +1518,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       privateChatRecipient.current = null
       setNewChat(false)
     } catch (cause) {
-      if (attempt === newChatAttempt.current) setNewChatError(botErrorMessage(cause))
+      if (attempt === newChatAttempt.current && !(cause instanceof AttachmentSendCancelled)) setNewChatError(botErrorMessage(cause))
     } finally {
       creatingChat.current = false
       setNewChatBusy(false)
@@ -2043,6 +2052,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     <TooltipProvider delayDuration={250} skipDelayDuration={150}>
       <div
         className="bots-workspace"
+        data-document-open={documentOpen || undefined}
         data-details-open={!newChat && personalDetailOpen}
         style={
           {
@@ -2625,9 +2635,11 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               detailsTriggerRef={detailTriggerRef}
               onOpenBot={(bot) => openPrivateMain(bot.id)}
               onBrowser={() => {
+                closeDocumentPanel()
                 updateView({ groupDetailTab: "computer", detailOpen: true })
               }}
               onFiles={() => {
+                closeDocumentPanel()
                 updateView({ groupDetailTab: "files", detailOpen: true })
               }}
             />
@@ -3339,4 +3351,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
       </div>
     </TooltipProvider>
   )
+}
+
+function confirmNewChatFiles(notice: string) {
+  return askAboutAttachments({
+    title: "请确认附件内容",
+    description: "返回修改会保留你添加的文件。",
+    action: "确认发送",
+    groups: [notice.split("\n")]
+  })
 }

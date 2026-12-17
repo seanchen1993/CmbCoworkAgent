@@ -1,3 +1,4 @@
+import { useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
 import { attachmentV2WriteEnabled, fairTextEnabled } from "@/lib/attachment-write-rollout"
@@ -902,9 +903,11 @@ export function BotGroupConversation({
                                         finally { retryingDeliveries.current.delete(key) }
                                       }}>重试此收件人</button>}
                                   </div>)}
-                                {(item.hasInputImages || Boolean(item.attachmentDeliveries?.length)) && client.previewFigures && (
+                                {(item.hasInputImages || Boolean(item.inputFileNames?.length || item.attachmentDeliveries?.length)) && client.previewFigures && (
                                   <MessageImageGallery
+                                    names={item.inputFileNames} infoPositions={item.inputFileInfoPositions}
                                     sourceKey={JSON.stringify([client.hostId, group.id, item.id])}
+                                    readDocument={client.previewDocument && (query => client.previewDocument!({ kind: "group-message", groupId: group.id, messageId: item.id }, query))}
                                     read={query => client.previewFigures!({ kind: "group-message", groupId: group.id, messageId: item.id }, query)}
                                   />
                                 )}
@@ -1199,6 +1202,7 @@ function GroupComposer({
   onDeliveryPresented: (recipients: BotAttachmentRecipient[] | undefined) => void
 }) {
   const draft = useBotGroupDrafts((state) => state.drafts[draftKey] ?? EMPTY_GROUP_DRAFT)
+  useDraftDocumentLifetime(draftKey, draft.attachments)
   const input = draft.text
   const [expandedInput, setExpandedInput] = useState(false)
   const mentioned = groupMessageRecipients(draft.mentions, group.memberIds, {
@@ -1283,8 +1287,6 @@ function GroupComposer({
           </button>
         </div>
       )}
-      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
-        name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       {(draft.attachments.length > 0 || jobs.blocked) && (
         <ul
           className="flex max-h-64 flex-wrap items-start gap-2 overflow-y-auto p-0.5 pb-2"
@@ -1305,6 +1307,8 @@ function GroupComposer({
           })}
         </ul>
       )}
+      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
+        name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       <div
         className="bot-group-composer-fields"
         data-expanded={expandedInput || draft.attachments.length > 0}

@@ -391,6 +391,9 @@ export interface BotGroupMessage {
   exchange?: { taskId: string; botId: string }
   files?: BotDeliveredFile[]
   hasInputImages?: true
+  /** Display labels only. A local message receipt is still required to load a preview. */
+  inputFileNames?: string[]
+  inputFileInfoPositions?: number[]
   attachmentDeliveries?: BotAttachmentDelivery[]
   /** A group transcript entry; answers are read from the exact original Runtime receipt. */
   question?: {
@@ -667,6 +670,8 @@ export interface BotClient {
     groupId?: string,
     workId?: string
   ): Promise<import("../file-attachment").FileAttachment[]>
+  previewDocument?(scope: import("../attachment-preview").BotPreviewScope,
+    query: import("../attachment-preview").SentDocumentQuery): Promise<import("../attachment-preview").SentDocument | null>
   previewFigures?(scope: import("../attachment-preview").BotPreviewScope,
     query: import("../attachment-preview").PreviewQuery): Promise<import("../attachment-preview").PreviewFigure[]>
   readGroupMessageImages?(groupId: string, messageId: string): Promise<import("../file-attachment").DraftAttachmentImage[]>

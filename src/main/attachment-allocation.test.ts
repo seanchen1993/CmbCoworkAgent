@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto"
 import { describe, expect, it } from "vitest"
 import { allocateAttachmentText, fitDocumentExcerpt } from "./attachment-allocation"
 import { DraftTextCandidates } from "./draft-text-candidates"
+import { PendingDocumentPreviews, snapshotDocuments } from "./sent-document"
 import { FileJobManager, type PreparedFileJob } from "./file-job-manager"
 import type { FileAttachment } from "../shared/file-attachment"
 
@@ -17,6 +18,26 @@ const seal = (file: FileAttachment) => createHmac("sha256", "test")
 const lengths = (files: FileAttachment[]) => files.map(file => file.content.length)
 
 describe("D4.1 draft allocation", () => {
+  it("bounds the main-process handoff and preserves every fallback in a large selection", () => {
+    const pending = new PendingDocumentPreviews()
+    const tiny = new PendingDocumentPreviews(96_000)
+    const originals = Array.from({ length: 5 }, (_, i) => doc(String(i), "文".repeat(96_000)))
+    const files = originals.map((file, index) => ({
+      ...file, content: "文", previewTextKey: String(index), sourceSeal: seal(file), truncated: true
+    }))
+    files.forEach((file, i) => {
+      pending.remember(8, file, originals[i])
+      tiny.remember(8, file, originals[i])
+    })
+    const lookup = (file: FileAttachment) => file.sourceSeal!
+    expect(tiny.take(8, files[0], lookup)).toBeUndefined()
+    expect(tiny.take(8, files[4], lookup)?.content).toHaveLength(96_000)
+    const documents = snapshotDocuments({ files, userText: "", allowTextOnly: false },
+      file => pending.take(8, file, lookup))
+    expect(documents.map(item => item?.file.content.length)).toEqual([96_000, 96_000, 96_000, 1, 1])
+    expect(documents.map(item => item?.file.truncated)).toEqual([false, false, false, true, true])
+  })
+
   for (const order of ["long", "short"] as const) {
     for (const mode of ["parallel", "serial", "split"] as const) {
       it(`recovers short-file slack with ${order} first, ${mode}`, async () => {
@@ -89,9 +110,24 @@ describe("D4.1 draft allocation", () => {
     expect(text).toMatchObject({ content: "原文【图 1】", figureAnchors: [],
       embeddedImageCount: 1, textSource: { firstAuthorOffset: 0 }, truncated: false })
     expect(text.sourceSeal).toBe(seal(text))
+    expect(text.previewFigureOffsets).toBeUndefined()
+    const [sent] = store.allocate(1, "draft", [card], 7, seal, false, true)
+    expect(sent.content).toBe(text.content)
+    expect(sent.previewFigureOffsets).toEqual([[0, 0]])
     const [vision] = store.allocate(1, "draft", [card], 12, seal)
     expect(vision.content).toBe(chart.content)
     expect(vision.figureAnchors).toEqual(chart.figureAnchors)
+  })
+
+  it("keeps positions only for parser figures in a clipped text-only prefix", () => {
+    const original = { ...doc("c", "🙂【图 1】【图 2】中间【图 3】末尾"), embeddedImageCount: 3,
+      figureAnchors: [{ index: 0, start: 2, end: 7 }, { index: 1, start: 7, end: 12 },
+        { index: 2, start: 14, end: 19 }] }
+    const store = new DraftTextCandidates()
+    const draft = store.preview(1, "draft", original, 3, seal)
+    const [sent] = store.allocate(1, "draft", [draft], 3, seal, false, true)
+    expect(sent).toMatchObject({ content: "🙂中", truncated: true, figureAnchors: [],
+      previewFigureOffsets: [[0, 2], [1, 2]] })
   })
 
   it("keeps full characters and complete anchors, including an indivisible next unit", () => {

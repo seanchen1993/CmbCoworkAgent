@@ -349,8 +349,8 @@ export class BotDraftSender {
             ...(previous.excerpts ? { excerpts: previous.excerpts } : {}) })
         }, recipients => current() && (previous.allowTextOnly === true && recipients.every(item =>
           sameDeliveryScope(previous.recipients.find(prior => prior.botId === item.botId)?.scope, item.scope)) ||
-          confirmTextDelivery(recipients)), recipients => {
-          if (current()) reviewAttachmentChange(previous.recipients, recipients, undefined, false)
+          confirmTextDelivery(recipients)), async recipients => {
+          if (current()) await reviewAttachmentChange(previous.recipients, recipients, undefined, false)
         })
         if (!current()) return
         const submission = { ...previous, ...outcome }

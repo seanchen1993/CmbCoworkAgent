@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { attachmentDisplayBlock } from "../../../shared/user-attachment-display"
-import { attachmentLabelRanges, compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, checkpointDisplayContent, displayControls } from "../../../shared/user-attachment-display"
+import { fileInfoPositions, attachmentLabelRanges, compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
 import { previewSlots, splitAttachmentCards } from "./attachment-cards"
 import { attachmentModelName, describeRecipientDelivery } from "./attachment-preflight"
 
@@ -22,6 +22,23 @@ describe("attachment card presentation", () => {
     expect(content[0].text).toBe(visible)
   })
 
+  it("uses parser flags in editor order even when a real filename looks like a label", () => {
+    const raw = "仅文件信息 · notes.txt"
+    const file = { filename: raw, filePath: "", content: "text", mimeType: "text/plain", size: 4, truncated: false }
+    const files = [{ ...file, attachmentId: "a" },
+      { ...file, attachmentId: "b", fileInfoOnly: true as const, content: "" }]
+    const partsV2 = ["b", "a"].map(attachmentId => ({ type: "attachment" as const, attachmentId }))
+    const { displayMessage } = compileAttachmentMessageV2(partsV2, files)
+    const ranges = attachmentLabelRanges(displayMessage, { partsV2, files })
+    const positions = fileInfoPositions({ partsV2, files })
+    const content = checkpointDisplayContent(displayMessage, 2, ranges, { fileInfoPositions: positions })
+    expect(displayControls(content)?.fileInfoPositions).toEqual([0])
+    expect(splitAttachmentCards(content, displayMessage)?.names).toEqual([raw, raw])
+    const legacy = checkpointDisplayContent(displayMessage, 2, ranges)
+    expect(displayControls(legacy)?.fileInfoPositions).toBeUndefined()
+    expect(splitAttachmentCards(legacy, displayMessage)?.names).toEqual(["仅文件信息 · " + raw, raw])
+  })
+
   it("does not guess names in legacy messages or rewritten and corrupt layouts", () => {
     const text = "📎 a.txt"
     expect(splitAttachmentCards(text, text)).toBeUndefined()
@@ -40,6 +57,11 @@ describe("attachment card presentation", () => {
     expect(previewSlots([doc, doc, photo], [doc, photo])).toEqual([-1, 2])
     expect(previewSlots(names, ["renamed.docx", photo])).toEqual([-1, -1])
     expect(previewSlots(names, [])).toEqual([])
+    expect(previewSlots([doc, doc, photo], [doc, photo], [1])).toEqual([1, 2])
+    expect(previewSlots([doc, doc], [doc], [0])).toEqual([0])
+    expect(previewSlots(names, [doc, photo], [2, 1])).toEqual([-1, -1])
+    expect(previewSlots(names, [doc], [1])).toEqual([-1])
+    expect(previewSlots(names, [doc], [256])).toEqual([-1])
   })
 
   it("uses readable route names without rewriting model references", () => {

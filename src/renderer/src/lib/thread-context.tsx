@@ -43,6 +43,7 @@ import {
   type UserInputDraft
 } from "./user-input-answer"
 import { rebaseGroupMentions } from "./bot-group-mentions"
+import { shouldRetainImageReview } from "./image-outbox"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import {
   LOCAL_BOT_HOST_ID,
@@ -1228,10 +1229,12 @@ function persistQueuedMessages(threadId: string, messages: QueuedMessage[]): str
 
 function removeQueuedMessagesById(
   queuedMessages: QueuedMessage[],
-  messageIds: ReadonlySet<string>
+  messageIds: ReadonlySet<string>,
+  durable?: readonly Message[]
 ): QueuedMessage[] {
   if (messageIds.size === 0) return queuedMessages
-  const next = queuedMessages.filter((message) => !messageIds.has(message.id))
+  const next = queuedMessages.filter((message) =>
+    !messageIds.has(message.id) || (durable && shouldRetainImageReview(message, durable)))
   return next.length === queuedMessages.length ? queuedMessages : next
 }
 
@@ -3137,7 +3140,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           requireReloadableGap: true
         })
         const ordered = restoreAttachmentDeliveries(boundedWindow.messages, persistedMessages)
-        const queuedMessages = removeQueuedMessagesById(state.queuedMessages, requiredMessageIdSet)
+        const queuedMessages = removeQueuedMessagesById(state.queuedMessages, requiredMessageIdSet, persistedMessages)
         if (queuedMessages !== state.queuedMessages) {
           persistQueuedMessages(threadId, queuedMessages)
         }
@@ -7397,7 +7400,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         if (!canMutateHistory()) return {}
         const nextQueuedMessages = removeQueuedMessagesById(
           state.queuedMessages,
-          restoredMessageIds
+          restoredMessageIds,
+          visiblePersistedThreadMessages
         )
         if (nextQueuedMessages === state.queuedMessages) return {}
         persistQueuedMessages(threadId, nextQueuedMessages)

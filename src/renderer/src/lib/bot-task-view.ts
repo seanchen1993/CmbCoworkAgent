@@ -33,6 +33,39 @@ export function botConversationState(
   return tasks.some((task) => task.state === "queued") ? "queued" : null
 }
 
+/** Transport confirmation is an HTTP receipt, not completion of the answer. */
+export function botAttachmentProgress(task?: BotTask): string | undefined {
+  if (task?.state !== "running" || task.origin.kind !== "user") return
+  const { attachmentDelivery, attachmentDeliveryConfirmed, attachmentTransport,
+    attachmentTargetTaskId, imageAdmission } = task.origin
+  if (!attachmentDelivery || attachmentTargetTaskId || imageAdmission === "withdrawn") return
+  if (attachmentDeliveryConfirmed) return "正在生成回复"
+  if (attachmentTransport === "started") return "正在等待模型响应"
+  return attachmentTransport ? undefined : "正在准备附件"
+}
+
+/** A freshly submitted task passes through queued before the scheduler first
+ * runs. Only advertise a queue after the send returns or on a restored draft. */
+export function botVisualAdmissions(
+  tasks: readonly BotTask[],
+  threadId: string,
+  receipts: ReadonlyMap<string, "queued" | "admitting">,
+  sending: ReadonlySet<string>
+) {
+  const states = new Map(receipts)
+  for (const task of tasks) {
+    if (task.threadId !== threadId) continue
+    if (task.origin.kind !== "user" || task.origin.imageAdmission !== "pending")
+      states.delete(task.requestId)
+    else if (task.state === "queued") {
+      if (!sending.has(task.requestId)) states.set(task.requestId, "queued")
+    } else if (task.state === "running" || task.state === "waiting_user")
+      states.set(task.requestId, "admitting")
+    else states.delete(task.requestId)
+  }
+  return states
+}
+
 /** File scans follow settled turns, not token updates or unrelated Bot activity. */
 export function botFileRefreshKey(tasks: readonly BotTask[]): string {
   return tasks

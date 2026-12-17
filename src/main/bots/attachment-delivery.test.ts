@@ -64,12 +64,36 @@ describe("frozen Bot attachment delivery", () => {
         { type: "text" as const, text: "read" }]
       store.sendGroup({ ...f.request, replyToId: undefined, text: "read", inputImageIds: inputIds,
         targetBotIds, attachmentSubmission: { userText: "read", parts, recipients, allowTextOnly: true } })
+      const sent = store.groupMessages(group.id).find(m => m.id === f.request.requestId)!
+      expect(store.groupMessageImageInputs(group.id, sent.id)).toMatchObject([{ id: chart, cardPosition: 0 }])
+      expect(sent.inputFileNames).toEqual(["report.docx", "text.txt"])
+      expect(JSON.stringify(sent)).not.toContain("/private")
+      expect(store.groupMessages(group.id, undefined, false).find(m => m.id === sent.id)?.inputFileNames).toBeUndefined()
       const task = f.tasks(b.id)[0]
       store.attachmentTextBudget = () => 1
       const result = compileBotParts(task, botTaskParts(task)!, store.groupImagesForTask(task))
       expect(result.message).toContain("1234567END")
       expect(result.message).not.toContain("【图 1】")
     } finally { f.db.close() }
+  })
+
+  it("keeps a sent visual in the second same-name document slot without expanding image scope", () => {
+    const { db, store, a } = fixture()
+    try {
+      const chart = store.retainInputFile(a.id, report, "/private/chart").botInputId!
+      const text = store.retainInputFile(a.id, { ...report, content: "text only",
+        embeddedImageCount: undefined, previewImageBytes: undefined }, "/private/text").botInputId!
+      const userText = "read"
+      const parts = [text, chart].map(attachmentId => ({ type: "attachment" as const, attachmentId }))
+      const recipients = store.preflightAttachments({ botId: a.id, inputIds: [text, chart], userText })
+      const task = store.enqueue({ botId: a.id, requestId: "same-name", message: userText,
+        inputFileIds: [chart, text], attachmentSubmission: {
+          userText, parts: [...parts, { type: "text", text: userText }], recipients
+        } })
+      expect(store.desktopMessageImageInputs(a.id, task.requestId)).toMatchObject([{ id: chart, cardPosition: 1 }])
+      expect(store.desktopMessageImageInputs(a.id, task.requestId, undefined, "document").map(file => file.id))
+        .toEqual([text, chart])
+    } finally { db.close() }
   })
 
   it("reports no authored text when a replay budget cannot fit one complete emoji", () => {
@@ -114,6 +138,9 @@ describe("frozen Bot attachment delivery", () => {
       expect(() => store.sendGroup(changed)).toThrow("范围已变化")
       expect(store.sendGroup(request)).toBe(true)
       expect(store.sendGroup(request)).toBe(false)
+      expect(store.groupMessageImageInputs(group.id, request.requestId, "document").map(f => f.id)).toEqual([short, long])
+      expect(store.groupMessages(group.id).find(m => m.id === request.requestId)?.inputFileNames)
+        .toEqual(["same.txt", "same.txt"])
       expect(() => store.sendGroup(changed)).toThrow("标识已被使用")
       const compile = (task: ReturnType<BotStore["getTask"]>) =>
         compileBotParts(task, botTaskParts(task)!, store.groupImagesForTask(task)).message
@@ -955,6 +982,8 @@ describe("frozen Bot attachment delivery", () => {
       expect(() => store.enqueue({ ...request, attachmentSubmission: { ...submission, excerpts: [{ ...excerpt, position: 2 }] } })).toThrow()
       const task = store.enqueue(request)
       expect(store.enqueue(request).id).toBe(task.id)
+      expect(store.desktopMessageImageInputs(b.id, request.requestId, work.id, "document").map(f => f.id))
+        .toEqual(["excerpt-1", ...inputIds])
       const projection = projectTextBotAttachments(task, store.inputFiles(b.id, inputIds))
       expect(projection).toContain(note.content)
       expect(projection).toContain("1 张图片未发送")
@@ -980,6 +1009,9 @@ describe("frozen Bot attachment delivery", () => {
       const recipients = f.store.preflightAttachments({ botId: f.b.id, inputIds: ids, userText: "" })
       const task = f.store.enqueue({ botId: f.b.id, requestId: "literal", inputFileIds: ids,
         message: buildAttachmentMessageParts(files).attachmentModelBlocks.trim(), attachmentSubmission: { userText: "", recipients } })
+      expect(f.store.desktopMessageImageInputs(f.b.id, task.requestId, undefined, "document").map(f => f.id)).toEqual(ids)
+      expect(f.store.desktopMessageImageInputs(f.b.id, task.requestId).map(f => f.id)).toEqual([visual.botInputId])
+      expect(f.store.desktopMessageImageInputs(f.b.id, task.requestId)[0]).not.toHaveProperty("cardPosition")
       expect(projectTextBotAttachments(task, f.store.inputFiles(f.b.id, ids))).toContain(literal)
     } finally { f.db.close() }
   })

@@ -234,6 +234,8 @@ export interface FileAttachment {
   fairText?: true
   /** Temporary lookup key for an ordinary draft, never a filesystem grant. */
   draftTextToken?: string
+  /** One final desktop allocation. Bound by sourceSeal, never a file read grant. */
+  previewTextKey?: string
   /** D2 chat receipt. Generated descriptions never establish authored content or a tool grant. */
   fileInfoOnly?: true
   /** Local selection identity, independent of display name and retained bytes. */
@@ -245,6 +247,8 @@ export interface FileAttachment {
   embeddedImageSources?: number[]
   /** UTF-16 ranges of parser-generated figure labels in content. */
   figureAnchors?: Array<{ index: number; start: number; end: number }>
+  /** Signed [figure index, UTF-16 offset] pairs after desktop text-only delivery strips figure labels. */
+  previewFigureOffsets?: [number, number][]
   /** Normalized byte lengths measured by the decoder for this retained Bot original. */
   previewImageBytes?: (number | null)[]
   /** First non-whitespace author character in the parser output. Null means only generated content survived. */

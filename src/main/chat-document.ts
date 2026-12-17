@@ -16,7 +16,8 @@ export function assertTextOrWorkbook(bytes: Buffer, ext: string, checkCancelled?
 
 /** Validate even the tail beyond the excerpt. Keep only the prefix and one decoder chunk. */
 export function readChatDocument(
-  bytes: Buffer, ext: string, knownText: boolean, limit: number, checkCancelled?: () => void
+  bytes: Buffer, ext: string, knownText: boolean, limit: number, checkCancelled?: () => void,
+  retainLimit = limit
 ): string | null | undefined {
   if (!bytes.length || binaryExtension.test(ext) || binaryHeader.test(bytes.toString("latin1", 0, 16))) return null
   const bom = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" :
@@ -41,7 +42,7 @@ export function readChatDocument(
       return undefined
     }
     if (controls.test(text)) return null
-    if (prefix.length <= limit) prefix += text
+    if (prefix.length <= retainLimit) prefix += text
   }
   return prefix.trim() || prefix.length > limit ? prefix : null
 }

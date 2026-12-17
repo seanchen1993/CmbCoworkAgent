@@ -998,8 +998,8 @@ function MessageBubbleImpl({
 
   if (isUser) {
     const names = userText?.names
-    const presentationMedia = presentUserImages?.(message, names)
-    const media = presentationMedia?.gallery ?? (names && <PlainAttachmentCards names={names} />)
+    const presentationMedia = presentUserImages?.(message, names, controls?.fileInfoPositions)
+    const media = presentationMedia?.gallery ?? (names && <PlainAttachmentCards names={names} infoPositions={controls?.fileInfoPositions} />)
     const cardsOnly = names && !userText.body.trim() && !userText.browserSelected && !userText.skillName &&
       !historicalSkillName && !contextualSkillName && !userText.quotes.length && !quotedReply
     return withReplyMenu(

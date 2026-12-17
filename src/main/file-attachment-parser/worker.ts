@@ -3,6 +3,8 @@ import { parseFileBytes } from "../file-parser"
 import {
   FILE_ATTACHMENT_PARSE_CANCELLED,
   isBoundedParseResponse,
+  boundedDraftPreview,
+  type DraftPreviewText,
   type FileAttachmentParserWorkerRequest,
   type FileAttachmentParserWorkerResponse
 } from "./protocol"
@@ -38,6 +40,7 @@ parentPort.on("message", (request: FileAttachmentParserWorkerRequest) => {
     const cancellation = new Int32Array(request.cancellationBuffer)
     try {
       throwIfCancelled(cancellation)
+      let preview: DraftPreviewText | undefined
       const attachment = await parseFileBytes(
         request.source.fileName,
         request.source.bytes,
@@ -45,18 +48,27 @@ parentPort.on("message", (request: FileAttachmentParserWorkerRequest) => {
         request.includeImageBytes,
         request.source.allowHtmlSource,
         () => throwIfCancelled(cancellation),
-        request.source
+        request.source,
+        request.capturePreview ? value => { if (boundedDraftPreview(value)) preview = value } : undefined
       )
       throwIfCancelled(cancellation)
       if (!isBoundedParseResponse(attachment)) {
         throw new Error("Parsed attachment response exceeds the IPC budget")
       }
+      // Return only an accepted PDF by transfer. Its original buffer belongs to the worker
+      // during parsing, and never becomes part of the sealed attachment or model submission.
+      const pdf = request.capturePreview && !attachment.fileInfoOnly &&
+        attachment.mimeType === "application/pdf" ? request.source.bytes : undefined
+      const transfer = (attachment.documentImages ?? []).map(image => image.bytes)
+      if (pdf) transfer.push(pdf)
       parentPort?.postMessage({
         type: "parse-result",
         requestId: request.requestId,
         ok: true,
-        attachment
-      } satisfies FileAttachmentParserWorkerResponse, (attachment.documentImages ?? []).map(image => image.bytes))
+        attachment,
+        preview,
+        pdf
+      } satisfies FileAttachmentParserWorkerResponse, transfer)
     } catch (error) {
       const serialized = serializeError(error)
       if (Atomics.load(cancellation, 0) !== 0) serialized.code = FILE_ATTACHMENT_PARSE_CANCELLED

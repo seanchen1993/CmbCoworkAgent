@@ -2,11 +2,16 @@ import { useMemo, useState } from "react"
 import { botPreviewFigureId, type PreviewFigure, type PreviewPixels } from "../../../../shared/attachment-preview"
 import { attachmentImages, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../../../../shared/file-attachment"
 import { sharePreviewReads } from "@/lib/load-visible-message-images"
-import { AttachmentFigureList } from "./AttachmentFigureList"
+import { FigurePage } from "./AttachmentFigureList"
+import { DraftDocumentPreview } from "./DraftDocumentPreview"
 
 export type DraftFigureReader = (file: FileAttachment, query: PreviewPixels) => Promise<PreviewFigure[]>
 
-export function AttachmentImagePreview({ attachment, read }: { attachment: FileAttachment; read: DraftFigureReader }) {
+export function AttachmentImagePreview({ attachment, read, preview }: {
+  attachment: FileAttachment
+  read: DraftFigureReader
+  preview: FileAttachment
+}) {
   const source = useMemo(() => {
     const refs = attachmentImages(attachment)
     const input = attachment.botInputId
@@ -18,12 +23,15 @@ export function AttachmentImagePreview({ attachment, read }: { attachment: FileA
       filename: refs[index]?.filename ?? (count ? attachment.filename + " · 图片 " + (index + 1) : attachment.filename),
       ...(count ? { group: attachment.filename, parentAttachmentId: input ?? refs[0].id, figureIndex: index } : {})
     }))
-    return { figures, pixels: sharePreviewReads(query => read(attachment, query)) }
+    return { direct, figures, pixels: sharePreviewReads(query => read(attachment, query)) }
   }, [attachment, read])
   const [binding, setBinding] = useState({ source, version: 0 })
   if (binding.source !== source) {
     setBinding({ source, version: binding.version + 1 })
     return null
   }
-  return <AttachmentFigureList key={binding.version} draftName={attachment.filename} figures={source.figures} read={source.pixels} />
+  if (source.direct) return <FigurePage key={binding.version} figures={source.figures}
+    read={source.pixels} inline={false} tile />
+  return <DraftDocumentPreview key={binding.version} file={attachment} fallback={preview}
+    figures={source.figures} read={source.pixels} />
 }

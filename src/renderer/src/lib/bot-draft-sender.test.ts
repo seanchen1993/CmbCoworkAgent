@@ -1,3 +1,4 @@
+import { useAttachmentConfirmation } from "./attachment-confirmation"
 import { createHash, webcrypto } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "../../../main/db/native-sqlite-adapter"
@@ -951,10 +952,14 @@ it("reconciles an A2 work rejection, preserves attachments, and re-preflights a 
   expect(updated.botInputFileIds).toEqual([input])
   expect(updated.text).toBe(before.text)
   expect(client.send).not.toHaveBeenCalled()
-  const confirm = vi.fn(() => true)
-  vi.stubGlobal("window", { confirm })
-  await sender.send(updated)
-  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("正文和图片"))
+  const lines: string[] = []
+  const release = useAttachmentConfirmation.subscribe(({ pending }) => {
+    if (!pending) return
+    lines.push(...pending.groups.flat())
+    pending.answer(true)
+  })
+  try { await sender.send(updated) } finally { release() }
+  expect(lines.join(" ")).toContain("正文和图片")
   expect(client.preflightAttachments).toHaveBeenCalledWith({ ...destination, userText: updated.text, allowTextOnly: false, inputIds: [input] })
   expect(client.send).toHaveBeenCalledOnce()
   const request = client.send.mock.calls[0][0]

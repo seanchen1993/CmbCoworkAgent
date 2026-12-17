@@ -1,3 +1,4 @@
+import { askAboutAttachments, AttachmentSendCancelled } from "./attachment-confirmation"
 import { attachmentVisualCount, type AttachmentDeliveryScope, type AttachmentReceiptStatus } from "../../../shared/attachment-delivery"
 import { presentationImageNotice, type FileAttachment } from "../../../shared/file-attachment"
 import { withoutOriginalReference } from "../../../shared/attachment-message-parts"
@@ -6,11 +7,11 @@ import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 export function deliveryReceiptLabel(status?: AttachmentReceiptStatus) {
   if (status === "stopped-unconfirmed") return "已停止，未收到投递确认"
   if (status === "stopped-unsent") return "已停止，未发送"
-  if (status === "confirmed") return "端点已确认"
-  if (status === "rejected") return "投递已拒绝"
-  if (status === "not-attempted") return "未向端点发送"
-  if (status === "unknown") return "投递结果待核对"
-  return "投递范围待确认"
+  if (status === "confirmed") return "已发送"
+  if (status === "rejected") return "发送被拒绝"
+  if (status === "not-attempted") return "未发送"
+  if (status === "unknown") return "发送结果待核对"
+  return "正在确认发送结果"
 }
 
 /** A detached work draft owns its extracted text, never the Bot's file capability. */
@@ -31,10 +32,10 @@ export function describeDelivery(scope: AttachmentDeliveryScope, files?: BotAtta
     : undefined
   if (scope.mode === "images") return text ? "发送图片，" + text : "正文和图片"
   if (scope.omittedImages === 0) return text ?? "文字和可读附件"
-  const reason = scope.capability === "text" ? "模型仅支持文字"
+  const reason = scope.capability === "text" ? "不支持图片"
     : scope.capability === "catalog-unavailable" ? "模型目录暂不可读，图片能力未确认"
-    : "模型未声明图片能力"
-  return `${text ?? "文字和可读附件"}，发送 0 张图，省略 ${scope.omittedImages} 张图（${reason}）`
+    : "模型未声明是否支持图片"
+  return [reason, text, `省略 ${scope.omittedImages} 张图`].filter(Boolean).join("，")
 }
 
 export function attachmentModelName(ref: string, models?: readonly { id: string; name: string }[]) {
@@ -61,11 +62,11 @@ export function describeRecipientDelivery(recipient: BotAttachmentRecipient, nam
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${file.filename}`
     if (file.mode === "info") {
-      lines.push(`${label} — 仅文件信息，未提取正文`)
+      lines.push(`${label} — 只发送文件名和大小，模型看不到内容`)
     } else if (file.mode === "omitted" && file.textCoverage === "none") {
-      lines.push(`${label} — 完全跳过该文档，未发送附件正文，省略 ${file.imageCount} 张图`)
+      lines.push(`${label} — 不发送正文，省略 ${file.imageCount} 张图`)
     } else if (file.mode === "omitted") {
-      lines.push(`${label} — 完全跳过${file.kind === "image" ? "独立图片" : "纯图文档"}，省略 ${file.imageCount} 张图`)
+      lines.push(`${label} — ${file.kind === "image" ? "不发送这张图片" : `文档只有图片，不发送（共 ${file.imageCount} 张）`}`)
     } else if (file.textCoverage === "none") {
       const images = file.mode === "images" ? `，发送 ${file.imageCount} 张图` : ""
       lines.push(`${label} — 未发送附件正文${images}`)
@@ -116,24 +117,27 @@ export function sameRecipientDelivery(prior: readonly BotAttachmentRecipient[], 
 }
 
 /** A changed scope can be reviewed in the submit gesture, including before a refreshed notice paints. */
-export function reviewAttachmentChange(prior: readonly BotAttachmentRecipient[] | undefined,
+export async function reviewAttachmentChange(prior: readonly BotAttachmentRecipient[] | undefined,
   actual: BotAttachmentRecipient[], name?: (id: string) => string, compareFiles = true) {
   if (prior ? sameRecipientDelivery(prior, actual, compareFiles) :
     actual.every(item => item.scope.mode === "images" && !item.scope.textPlan?.partial)) return
-  const lines = actual.flatMap(item => describeRecipientDelivery(item, name))
-  if (!window.confirm([...lines, "", "请核对当前附件发送范围。确认发送？"].join("\n")))
-    throw new Error("草稿已保留，请核对当前附件发送范围。")
+  const accepted = await askAboutAttachments({
+    title: "请确认发送内容",
+    description: "附件的发送范围有变化，请核对后再发送。",
+    action: "确认发送",
+    groups: actual.map(item => describeRecipientDelivery(item, name))
+  })
+  if (!accepted) throw new AttachmentSendCancelled()
 }
 
 export type DeliveryCheck = (allowTextOnly: boolean) => Promise<BotAttachmentRecipient[]>
 
 /** Text previews can still be debouncing when Enter is pressed. A partial text
  * notice needs no extra consent. Keep image and already frozen queue checks. */
-export function presentDraftDelivery(prior: readonly BotAttachmentRecipient[] | undefined,
+export async function presentDraftDelivery(prior: readonly BotAttachmentRecipient[] | undefined,
   actual: BotAttachmentRecipient[], warn: (message: string) => void, name?: (id: string) => string) {
   if (actual.some(item => item.scope.mode === "images" || item.scope.omittedImages)) {
-    reviewAttachmentChange(prior, actual, name)
-    return
+    return reviewAttachmentChange(prior, actual, name)
   }
   const partial = actual.filter(item => item.scope.textPlan?.partial)
   if (partial.length && !(prior && sameRecipientDelivery(prior, actual, false)))
@@ -151,17 +155,24 @@ export async function inspectAttachmentDelivery(check: DeliveryCheck) {
 }
 
 export async function authorizeAttachmentDelivery(check: DeliveryCheck,
-  confirm?: (recipients: BotAttachmentRecipient[]) => boolean,
-  present?: (recipients: BotAttachmentRecipient[]) => void) {
+  confirm?: (recipients: BotAttachmentRecipient[]) => boolean | Promise<boolean>,
+  present?: (recipients: BotAttachmentRecipient[]) => void | Promise<void>) {
   const outcome = await inspectAttachmentDelivery(check)
-  if (outcome.allowTextOnly && !confirm?.(outcome.recipients))
-    throw new Error("草稿已保留。可更换视觉模型，或确认仅发送文字和可读附件。")
-  if (!outcome.allowTextOnly) present?.(outcome.recipients)
+  if (outcome.allowTextOnly && !await confirm?.(outcome.recipients))
+    throw new AttachmentSendCancelled()
+  if (!outcome.allowTextOnly) await present?.(outcome.recipients)
   return { allowTextOnly: outcome.allowTextOnly,
     recipients: outcome.recipients.map(({ botId, scope }) => ({ botId, scope: deliveryScope(scope) })) }
 }
 
 export function confirmTextDelivery(recipients: BotAttachmentRecipient[], name?: (botId: string) => string) {
-  const lines = recipients.flatMap(recipient => describeRecipientDelivery(recipient, name))
-  return window.confirm([...lines, "", "确认仅向上述文本端点发送文字和可读附件？取消将保留草稿。"].join("\n"))
+  const mixed = recipients.some(item => item.scope.mode === "images")
+  return askAboutAttachments({
+    title: mixed ? "部分成员收不到图片" : "不发送图片，继续吗？",
+    description: mixed
+      ? "支持看图的成员会收到图片，其他成员只能收到文字和可读的附件内容。"
+      : "仅发送文字和可读取的附件内容。返回修改可保留草稿。",
+    action: mixed ? "确认发送" : "不带图片发送",
+    groups: recipients.map(item => describeRecipientDelivery(item, name))
+  })
 }

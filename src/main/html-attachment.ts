@@ -101,7 +101,7 @@ class AttachmentTokenizer extends Tokenizer {
 const foldLayout = (value: string) => value.replace(/(?<! ) +\n/g, "\n").replace(/\n{3,}/g, "\n\n")
 const trimLayout = (value: string) => value.replace(/^[\r\n ]+|(?<![\r\n ])[\r\n ]+$/g, "")
 
-function parseDocument(source: string) {
+function parseDocument(source: string, onClip?: () => void) {
   if (source.length <= 256 * 1024) return parse(source)
   // The default tree adapter concatenates a new string for every word and separator.
   // Once a single node already fills the largest possible normalized excerpt, skip
@@ -117,6 +117,7 @@ function parseDocument(source: string) {
         if (node.value.length > threshold) {
           node.value = foldLayout(node.value)
           if (trimLayout(node.value).length > MAX_ATTACHMENT_TOTAL_CHARS && /\S/u.test(node.value)) {
+            onClip?.()
             nextCheck.set(node, 0)
             return
           }
@@ -132,8 +133,8 @@ function parseDocument(source: string) {
 }
 
 export function extractHtmlText(source: string, image?: (src: string) => string,
-  origin?: { firstAuthorOffset: number | null }): string {
-  const doc = parseDocument(source)
+  origin?: { firstAuthorOffset: number | null }, onClip?: () => void): string {
+  const doc = parseDocument(source, onClip)
   const html = doc.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "html")
   if (!html) return ""
   const head = html.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "head")

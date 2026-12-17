@@ -64,8 +64,15 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
       attachmentFileLimitError(file.filename, file.size) ||
       (file.sourceSeal !== undefined &&
         (typeof file.sourceSeal !== "string" || !/^[a-f0-9]{64}$/.test(file.sourceSeal))) ||
+      (file.previewTextKey !== undefined && (!file.sourceSeal || file.draftTextToken || file.image ||
+        typeof file.previewTextKey !== "string" || !/^[a-f0-9-]{36}$/.test(file.previewTextKey))) ||
       (file.figureAnchors !== undefined && (!Array.isArray(file.figureAnchors) ||
         file.figureAnchors.length > MAX_CHAT_IMAGE_REFERENCES)) ||
+      (file.previewFigureOffsets !== undefined && (!file.sourceSeal || file.figureAnchors?.length ||
+        !Array.isArray(file.previewFigureOffsets) || file.previewFigureOffsets.length > MAX_CHAT_IMAGE_REFERENCES ||
+        file.previewFigureOffsets.some((pair, i, offsets) => !Array.isArray(pair) || pair.length !== 2 ||
+          !Number.isSafeInteger(pair[0]) || pair[0] < 0 || pair[0] >= (file.embeddedImages?.length ?? 0) ||
+          !Number.isSafeInteger(pair[1]) || pair[1] < (i ? offsets[i - 1][1] : 0) || pair[1] > file.content.length))) ||
       (file.fileInfoOnly !== undefined && (file.fileInfoOnly !== true || file.mimeType !== "application/octet-stream" ||
         file.content !== "" || file.image || file.embeddedImages || file.figureAnchors || file.sourceSeal ||
         file.textSource?.firstAuthorOffset !== null)) ||

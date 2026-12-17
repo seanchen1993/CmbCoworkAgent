@@ -34,6 +34,16 @@ export function orderedAttachmentFiles(parts: readonly AttachmentPartV2[], files
   return ordered
 }
 
+/** Zero-based positions in transcript order, never inferred from the file name. */
+export function fileInfoPositions(inputs?: {
+  partsV2?: readonly AttachmentPartV2[]
+  files: readonly FileAttachment[]
+}) {
+  if (!inputs?.partsV2 || !inputs.files.some(file => file.fileInfoOnly)) return
+  return orderedAttachmentFiles(inputs.partsV2, inputs.files)
+    .flatMap((file, index) => file.fileInfoOnly ? [index] : [])
+}
+
 /** Bounds refer only to the visible transcript. They never identify or authorize an original. */
 export function attachmentLabelRanges(visible: string, inputs?: {
   partsV2?: readonly AttachmentPartV2[]

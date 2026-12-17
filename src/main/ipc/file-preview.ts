@@ -1,5 +1,5 @@
 import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
-import type { PreviewPixels, PreviewQuery } from "../../shared/attachment-preview"
+import type { PreviewPixels, PreviewQuery, SentDocumentQuery } from "../../shared/attachment-preview"
 import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent, type WebContents } from "electron"
 import path from "node:path"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
@@ -351,7 +351,7 @@ export function registerWorkspaceFilePreviewHandlers(
     const { assertCurrent } = captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertWindow)
     return previewDraftFigures(request.threadId, query, assertCurrent)
   })
-  const messageImages = async (event: IpcMainInvokeEvent, request: ChatImageStatusRequest, query?: PreviewQuery) => {
+  const messageImages = async (event: IpcMainInvokeEvent, request: ChatImageStatusRequest, query?: PreviewQuery, document?: SentDocumentQuery) => {
     const assertWindow = () => assertChatAttachmentWindow(event, getMainWindow)
     assertWindow()
     if (!request || !validBoundedString(request.messageId, 1024) ||
@@ -360,11 +360,24 @@ export function registerWorkspaceFilePreviewHandlers(
     const { captureMessageImageHistory } = await import("../workspace-chat-image")
     const { assertCurrent, identity } = captureMessageImageHistory(request.threadId, request.workspacePath, assertWindow)
     if (threadIncarnationKey(identity) !== request.incarnation) throw new Error("图片所属会话已变更")
-    const { historicalMessageImageSelection, historicalMessageImageInputs, rememberHistoricalPreviewSizes } =
+    const { historicalMessageImageSelection, historicalMessageImageInputs, historicalMessageDocumentInputs, rememberHistoricalPreviewSizes } =
       await import("../bots/history-input-projection")
     const selection = () => historicalMessageImageInputs(request.threadId, assertCurrent(), request.messageId)
+    const historical = () => historicalMessageImageSelection(request.threadId, assertCurrent(), request.messageId)
+    if (document) {
+      const { validateSentDocumentQuery } = await import("../attachment-preview")
+      validateSentDocumentQuery(document)
+      const inputs = () => historicalMessageDocumentInputs(request.threadId, assertCurrent(), request.messageId)
+      if (inputs().length) {
+        const { previewBotDocument } = await import("../bots/image-import")
+        return previewBotDocument(inputs, document)
+      }
+      const { previewMessageDocument } = await import("../chat-images")
+      return previewMessageDocument(request.threadId, request.messageId, document, () => {
+        if (inputs().length || historical()) throw new Error("消息附件授权已变更")
+      })
+    }
     if (query !== undefined) {
-      const historical = () => historicalMessageImageSelection(request.threadId, assertCurrent(), request.messageId)
       if (historical()) {
         const { previewBotFigures } = await import("../bots/image-import")
         return previewBotFigures(selection, query, rememberHistoricalPreviewSizes)
@@ -392,6 +405,10 @@ export function registerWorkspaceFilePreviewHandlers(
     return withPreviewRead(() => readMessageChatImages(request.threadId, request.messageId, assertCurrent))
   }
   ipcMain.handle("workspace:readMessageChatImages", (event, request) => messageImages(event, request))
+  ipcMain.handle("workspace:previewMessageDocument", (event, request, document) => {
+    if (!document) throw new Error("缺少文档预览请求")
+    return messageImages(event, request, undefined, document)
+  })
   ipcMain.handle("workspace:previewMessageFigures", (event, request, query) => {
     if (!query) throw new Error("缺少预览请求")
     return messageImages(event, request, query)

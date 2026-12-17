@@ -1,3 +1,4 @@
+import { rememberDraftDocument } from "./draft-document-tickets"
 import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
@@ -213,7 +214,7 @@ export function newChatInfoNotice(files: readonly FileAttachment[]) {
   const notices: string[] = []
   if (files.some(file => /\.pptx$/i.test(file.filename) && file.embeddedImageCount))
     notices.push(presentationImageNotice)
-  if (names.length) notices.push("以下文件仅发送文件名和大小，未提取正文。确认发送？\n" + names.join("\n"))
+  if (names.length) notices.push("以下文件仅发送文件名和大小，模型看不到文件内容。\n" + names.join("\n"))
   return notices.length ? notices.join("\n") : undefined
 }
 
@@ -529,7 +530,9 @@ export class BotDraftFileTransfer {
             Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
           const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
           check()
-          this.retained.set(file, { ...result, attachmentId: labelId(file) })
+          const tagged = { ...result, attachmentId: labelId(file) }
+          rememberDraftDocument(tagged, ticket)
+          this.retained.set(file, tagged)
           state.phase = "ready"
         } catch (error) {
           await api.cancelJob(ticket).catch(() => undefined)

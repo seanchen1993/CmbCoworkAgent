@@ -9,6 +9,8 @@ import {
   isBoundedParseResponse,
   FILE_ATTACHMENT_PARSE_TIMEOUT,
   FILE_ATTACHMENT_PARSE_TIMEOUT_MS,
+  boundedDraftPreview,
+  type CaptureDraftPreview,
   type FileAttachmentParserSource,
   type FileAttachmentParserWorkerResponse
 } from "./protocol"
@@ -23,6 +25,7 @@ interface ParseJob {
   maxLength?: number
   includeImageBytes: boolean | DocumentPreviewPage
   latestKey: string
+  onPreview?: CaptureDraftPreview
   resolve: (result: ParsedDocument) => void
   reject: (error: unknown) => void
   unsubscribe: () => void
@@ -79,7 +82,8 @@ export class FileAttachmentParserClient {
     maxLength: number | undefined,
     latestKey: string,
     includeImageBytes: boolean | DocumentPreviewPage = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onPreview?: CaptureDraftPreview
   ): Promise<ParsedDocument> {
     if (this.closing) throw cancelledError("File attachment parser is closing")
     if (signal?.aborted) throw cancelledError()
@@ -93,11 +97,11 @@ export class FileAttachmentParserClient {
       throw new Error("文件解析队列已满，请稍后重试")
     // A short note can complete while an office library is parsing a large archive.
     if (this.smallTextLane && size <= 256 * 1024 && smallTextExtensions.has(extname(source.fileName).toLowerCase()))
-      return this.smallTextLane.parse(source, maxLength, latestKey, includeImageBytes, signal)
+      return this.smallTextLane.parse(source, maxLength, latestKey, includeImageBytes, signal, onPreview)
     return new Promise((resolve, reject) => {
       const cancel = () => this.cancel(job)
       const job: ParseJob = {
-        requestId: this.nextRequestId++, source, size, maxLength, includeImageBytes, latestKey,
+        requestId: this.nextRequestId++, source, size, maxLength, includeImageBytes, latestKey, onPreview,
         resolve, reject, cancelled: false,
         unsubscribe: () => signal?.removeEventListener("abort", cancel)
       }
@@ -174,6 +178,12 @@ export class FileAttachmentParserClient {
       } else if (!isBoundedParseResponse(response.attachment)) {
         result.reject(new Error("Parsed attachment response exceeds the IPC budget"))
       } else {
+        const preview = response.preview ?? response.attachment
+        if (job.onPreview && !response.attachment.fileInfoOnly && boundedDraftPreview(preview)) {
+          const pdf = response.attachment.mimeType === "application/pdf" &&
+            response.pdf instanceof ArrayBuffer && response.pdf.byteLength === job.size ? response.pdf : undefined
+          job.onPreview(preview, pdf)
+        }
         result.resolve(response.attachment)
       }
     }
@@ -192,7 +202,7 @@ export class FileAttachmentParserClient {
     try {
       worker.postMessage({ type: "parse", requestId: job.requestId, source: job.source,
         maxLength: job.maxLength, includeImageBytes: job.includeImageBytes,
-        cancellationBuffer: cancellation.buffer }, [job.source.bytes])
+        capturePreview: Boolean(job.onPreview), cancellationBuffer: cancellation.buffer }, [job.source.bytes])
       return await result.promise
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ERR_WORKER_OUT_OF_MEMORY")

@@ -15,10 +15,11 @@ import { transformSync } from "esbuild"
 import { AIMessage, HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import sharp from "sharp"
 import { buildAttachmentMessageParts, chatImageMarker } from "../shared/attachment-message-parts"
+import { attachmentDisplayBlock, attachmentLabelRanges, compileAttachmentMessageV2 } from "../shared/attachment-message-v2"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages,
   mergeCheckpointAuthorityTranscriptMessages } from "../shared/checkpoint-transcript"
 import { threadIncarnationKey } from "../shared/thread-incarnation"
-import type { ChatImageRef } from "../shared/file-attachment"
+import type { ChatImageRef, FileAttachment } from "../shared/file-attachment"
 import {
   createChatImageMiddleware,
   estimateChatImageTokens,
@@ -34,6 +35,7 @@ import {
   boundChatImageReceipt,
   boundChatImages,
   copyBoundChatImages,
+  copyMessageDocuments,
   captureDesktopImageAccess,
   getChatImageHistoryProjections,
   getUnconfirmedDesktopAttachmentMessageIds,
@@ -47,6 +49,8 @@ import {
   pinQueuedChatImages,
   readChatImage,
   readMessageChatImages,
+  persistMessageDocuments,
+  previewMessageDocument,
   previewMessageFigures,
   previewDraftFigures,
   stageChatImage,
@@ -104,6 +108,308 @@ afterAll(async () => {
 })
 
 describe("chat image input", () => {
+  it.each([24_000, 48_000])("keeps the same signed text and figure beyond a %i model budget", async budget => {
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { DraftTextCandidates } = await import("./draft-text-candidates")
+    const { pendingDocumentPreviews } = await import("./sent-document")
+    const threadId = crypto.randomUUID(), messageId = crypto.randomUUID(), owner = 232
+    db.createThread(threadId)
+    const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+    const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
+    const content = "文".repeat(24_000) + "【图 1】ending"
+    const figureAnchors = [{ index: 0, start: 24_000, end: 24_005 }]
+    const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "blue" } }).png().toBuffer()
+    const file = await stageOrdinaryDocument(threadId, { filename: "report.docx", filePath: "",
+      size: 91_000, mimeType: "application/test", content, truncated: false, figureAnchors,
+      embeddedImageCount: 1, textSource: { firstAuthorOffset: 0 },
+      documentImages: [{ index: 0, sourceIndex: 0, extension: ".png", bytes: Uint8Array.from(png).buffer }]
+    }, scope)
+    const jobs = new DraftTextCandidates()
+    const draft = jobs.preview(owner, "draft", { ...file, attachmentId: "doc" }, budget, seal)
+    const files = jobs.allocate(owner, "draft", [draft], budget, seal, false, true, pendingDocumentPreviews)
+    jobs.release(owner, draft.draftTextToken)
+    const partsV2 = [{ type: "attachment" as const, attachmentId: "doc" }]
+    const inputs = { files, partsV2, userText: "", allowTextOnly: true }
+    const { message, displayMessage, chatImages } = compileAttachmentMessageV2(partsV2, files, true)
+    expect(message.includes("ending")).toBe(budget === 48_000)
+    expect(message).not.toContain("【图 1】")
+    if (budget === 24_000) expect(JSON.stringify(inputs)).not.toContain("ending")
+    const claim = beginChatImageSubmission({ threadId, userMessageId: messageId, message, chatImages,
+      modelId: "test", attachmentInputs: inputs, attachmentDelivery: {
+        modelId: "test", version: 1, mode: "text", capability: "text", omittedImages: 1 } })
+    if (!claim || !("owner" in claim)) throw new Error("missing claim")
+    try {
+      db.upsertThreadMessages(threadId, [{ id: messageId, role: "user", created_at: new Date(),
+        content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }])
+      claim.owner.accept(message, [])
+      persistMessageDocuments(threadId, messageId, displayMessage, inputs, true, owner)
+      const result = await previewMessageDocument(threadId, messageId, {
+        position: 0, filename: file.filename, parentAttachmentId: chatImages[0].parentAttachmentId
+      }, () => {})
+      expect(result?.file).toMatchObject({ content, figureAnchors, truncated: false, filePath: "" })
+      expect(result?.file).not.toHaveProperty("previewTextKey")
+      expect(boundChatImageReceipt(threadId, messageId)?.preparedText).toBe(message)
+    } finally {
+      claim.owner.release()
+      pendingDocumentPreviews.expire(Date.now(), owner)
+      db.deleteThread(threadId)
+      await sweepChatImageStorage()
+    }
+  })
+
+  it("requires the original owner and current signed allocation even for plain V2 previews", async () => {
+    const { persistPlainAttachmentInput } = await import("./bots/fork-input-projection")
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { captureOrdinaryImageDraft } = await import("./workspace-chat-image")
+    const { DraftTextCandidates } = await import("./draft-text-candidates")
+    const { pendingDocumentPreviews } = await import("./sent-document")
+    const threadId = crypto.randomUUID(), other = crypto.randomUUID(), owner = 233
+    db.createThread(threadId)
+    db.createThread(other)
+    const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+    const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
+    const jobs = new DraftTextCandidates()
+    const allocate = (suffix: string) => {
+      const original = { filename: "same.txt", filePath: "private", content: "body" + suffix,
+        attachmentId: "doc", size: 100, mimeType: "text/plain", truncated: false }
+      const draft = jobs.preview(owner, "draft", original, 4, seal)
+      return jobs.allocate(owner, "draft", [draft], 4, seal, false, false, pendingDocumentPreviews)[0]
+    }
+    const send = async (file: FileAttachment, thread = threadId, caller = owner) => {
+      const id = crypto.randomUUID(), partsV2 = [{ type: "attachment" as const, attachmentId: "doc" }]
+      const inputs = { files: [file], partsV2, userText: "", allowTextOnly: false }
+      const { message, displayMessage } = compileAttachmentMessageV2(partsV2, [file])
+      db.upsertThreadMessages(thread, [{ id, role: "user", created_at: new Date(),
+        content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }])
+      persistPlainAttachmentInput(thread, id, displayMessage, message)
+      persistMessageDocuments(thread, id, displayMessage, inputs, false, caller)
+      return (await previewMessageDocument(thread, id, { position: 0, filename: file.filename }, () => {}))?.file
+    }
+    try {
+      const a = allocate("A"), b = allocate("B")
+      expect(a.sourceSeal).not.toBe(b.sourceSeal)
+      expect(await send(a, other)).toMatchObject({ content: "body", truncated: true })
+      expect(await send(a, threadId, owner + 1)).toMatchObject({ content: "body", truncated: true })
+      expect(await send({ ...a, content: "fake" })).toMatchObject({ content: "fake", truncated: true })
+      expect(await send({ ...a, previewTextKey: b.previewTextKey })).toMatchObject({ content: "body", truncated: true })
+      expect(await send(b)).toMatchObject({ content: "bodyB", truncated: false })
+      expect(await send(a)).toMatchObject({ content: "bodyA", truncated: false })
+      expect(await send(a)).toMatchObject({ content: "body", truncated: true })
+      const expired = allocate("C")
+      pendingDocumentPreviews.expire(Date.now() + 31 * 60_000)
+      expect(await send(expired)).toMatchObject({ content: "body", truncated: true })
+      const changed = allocate("D")
+      db.updateThread(threadId, { metadata: JSON.stringify({ workspacePath: "/other" }) })
+      expect(await send(changed)).toMatchObject({ content: "body", truncated: true })
+      db.deleteThread(threadId)
+      db.createThread(threadId)
+      expect(await send(changed)).toMatchObject({ content: "body", truncated: true })
+    } finally {
+      pendingDocumentPreviews.expire(Date.now(), owner)
+      db.deleteThread(threadId)
+      db.deleteThread(other)
+    }
+  })
+
+  it.each(["images", "text"] as const)("previews the original V2 document, never the %s model prompt", async mode => {
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const threadId = "sent-" + mode, fork = threadId + "-fork", messageId = crypto.randomUUID()
+    const metadata = { harnessProjectSession: { projectId: "p", kind: "chat" } }
+    db.createThread(threadId, metadata)
+    db.createThread(fork, metadata)
+    const check = () => {}
+    const count = mode === "images" ? 18 : 20
+    const pixels = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer()
+    const figureAnchors: { index: number; start: number; end: number }[] = []
+    let content = "开头"
+    const documentImages = Array.from({ length: count }, (_, index) => {
+      const start = content.length
+      content += "【图 " + (index + 1) + "】"
+      figureAnchors.push({ index, start, end: content.length })
+      content += "段落"
+      return { index, sourceIndex: index, extension: ".png", bytes: Uint8Array.from(pixels).buffer }
+    })
+    content += "结尾"
+    const scope = captureOrdinaryImageDraft(threadId, null, check)
+    const original = { ...await stageOrdinaryDocument(threadId, {
+      filename: "报告.docx", filePath: "private/source.docx", content, textSource: { firstAuthorOffset: 0 },
+      size: pixels.length * count, mimeType: "application/test", truncated: false, embeddedImageCount: count,
+      documentImages, figureAnchors
+    }, scope), attachmentId: "doc" }
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { DraftTextCandidates } = await import("./draft-text-candidates")
+    const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
+    const candidates = new DraftTextCandidates()
+    const draft = candidates.preview(1, "draft", original, 30, seal)
+    const [file] = candidates.allocate(1, "draft", [draft], 96000, seal, false, mode === "text")
+    if (mode === "text") {
+      expect(file.previewFigureOffsets).toHaveLength(count)
+      expect(file.content).not.toContain("【图")
+      expect(file.figureAnchors).toEqual([])
+      expect(seal({ ...file, previewFigureOffsets: undefined })).not.toBe(file.sourceSeal)
+    } else {
+      expect(file.previewFigureOffsets).toBeUndefined()
+      expect(file.sourceSeal).toEqual(original.sourceSeal)
+    }
+    const userText = "能看到结尾是什么文字吗"
+    const partsV2 = [{ type: "attachment" as const, attachmentId: "doc" }, { type: "text" as const, text: userText }]
+    const inputs = { files: [file], userText, partsV2, allowTextOnly: mode === "text" }
+    if (mode === "text") {
+      inputs.files.push({ filename: file.filename, filePath: "", content: "同名无图", size: 100,
+        mimeType: file.mimeType, truncated: false, attachmentId: "other" })
+      partsV2.unshift({ type: "attachment", attachmentId: "other" })
+    }
+    const { message, displayMessage, chatImages } = compileAttachmentMessageV2(partsV2, inputs.files, mode === "text")
+    const claim = beginChatImageSubmission({ threadId, userMessageId: messageId, message, chatImages,
+      modelId: "test", attachmentInputs: inputs, attachmentDelivery: {
+        modelId: "test", version: 1, mode, capability: mode === "text" ? "text" : "vision",
+        omittedImages: mode === "text" ? count : 0 } })
+    if (!claim || !("owner" in claim)) throw new Error("missing claim")
+    const row = { id: messageId, role: "user" as const, created_at: new Date(),
+      content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }
+    db.upsertThreadMessages(threadId, [row])
+    const prepared = message.replace("段落", "hook-private")
+    const query = { position: mode === "text" ? 1 : 0, filename: file.filename,
+      parentAttachmentId: chatImages[0].parentAttachmentId }
+    try {
+      claim.owner.accept(prepared, mode === "images" ? chatImages : [])
+      claim.owner.start()
+      claim.owner.dispatching()
+      claim.owner.confirmed()
+      claim.owner.finish("success")
+      // Pre-snapshot receipts have all 18 markers, but no reliable boundary for hook additions.
+      expect(await previewMessageDocument(threadId, messageId, query, check)).toBeNull()
+      const manifest = await previewMessageFigures(threadId, messageId, { kind: "manifest" }, check)
+      expect(manifest).toHaveLength(count)
+      expect(manifest.every(ref => ref.cardPosition === query.position)).toBe(true)
+      persistMessageDocuments(threadId, messageId, displayMessage, inputs, true)
+      const preview = await previewMessageDocument(threadId, messageId, query, check)
+      expect(preview?.file).toEqual({ filename: file.filename, filePath: "", content, figureAnchors,
+        mimeType: file.mimeType, size: file.size, truncated: false })
+      expect(boundChatImageReceipt(threadId, messageId)?.preparedText).toBe(prepared)
+      expect(await previewMessageDocument(threadId, messageId, { ...query, parentAttachmentId: "other" }, check)).toBeNull()
+      expect(await previewMessageDocument(threadId, messageId, { ...query, position: 1 - query.position }, check)).toBeNull()
+      if (mode === "text") {
+        const other = await previewMessageDocument(threadId, messageId, { position: 0, filename: file.filename }, check)
+        expect(other?.file.content).toBe("同名无图")
+      }
+      db.upsertThreadMessages(fork, [row])
+      copyMessageDocuments(threadId, fork, [messageId])
+      expect(await previewMessageDocument(fork, messageId, query, check)).toBeNull()
+      await copyBoundChatImages(threadId, fork, messageId)
+      expect(await previewMessageDocument(fork, messageId, query, check)).toEqual(preview)
+      const renamed = crypto.randomUUID()
+      expect(db.replaceThreadMessageId(threadId, messageId, renamed, "user")).toBe(true)
+      expect(await previewMessageDocument(threadId, messageId, query, check)).toBeNull()
+      expect(await previewMessageDocument(threadId, renamed, query, check)).toEqual(preview)
+      db.updateThread(threadId, { metadata: JSON.stringify({ workspacePath: "/changed" }) })
+      expect(await previewMessageDocument(threadId, renamed, query, check)).toBeNull()
+      db.deleteThread(fork)
+      expect(await previewMessageDocument(fork, messageId, query, check)).toBeNull()
+    } finally {
+      claim.owner.release()
+      db.deleteThread(threadId)
+      db.deleteThread(fork)
+      await sweepChatImageStorage()
+    }
+  })
+
+  it("previews plain V2 duplicate filenames by position without reading the private model input", async () => {
+    const { persistPlainAttachmentInput, copyForkInputProjections } = await import("./bots/fork-input-projection")
+    const threadId = "plain-previews", messageId = crypto.randomUUID(), fork = threadId + "-fork"
+    db.createThread(threadId)
+    db.createThread(fork)
+    const files = ["first", "second"].map(content => ({ filename: "same.txt", filePath: "private",
+      size: content.length, mimeType: "text/plain", content, truncated: false, attachmentId: content }))
+    const partsV2 = files.map(file => ({ type: "attachment" as const, attachmentId: file.attachmentId })).reverse()
+    const inputs = { files, userText: "", partsV2, allowTextOnly: false }
+    const { displayMessage } = compileAttachmentMessageV2(partsV2, files)
+    const row = { id: messageId, role: "user" as const, created_at: new Date(),
+      content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }
+    const check = () => {}
+    const query = { position: 0, filename: "same.txt" }
+    try {
+      db.upsertThreadMessages(threadId, [row])
+      persistPlainAttachmentInput(threadId, messageId, displayMessage, "hook-private")
+      expect(await previewMessageDocument(threadId, messageId, query, check)).toBeNull()
+      persistMessageDocuments(threadId, messageId, displayMessage, inputs, false)
+      expect((await previewMessageDocument(threadId, messageId, query, check))?.file.content).toBe("second")
+      expect((await previewMessageDocument(threadId, messageId, { ...query, position: 1 }, check))?.file.content).toBe("first")
+      expect(await previewMessageDocument(threadId, messageId, { ...query, filename: "other" }, check)).toBeNull()
+      db.upsertThreadMessages(fork, [row])
+      copyMessageDocuments(threadId, fork, [messageId])
+      copyForkInputProjections({ sourceThreadId: threadId, targetThreadId: fork, persistedMessages: [row],
+        messages: [row], prepared: [] })
+      expect((await previewMessageDocument(fork, messageId, query, check))?.file.content).toBe("second")
+      const alias = crypto.randomUUID(), different = crypto.randomUUID()
+      db.upsertThreadMessages(fork, [{ ...row, id: alias }, { ...row, id: different }])
+      persistPlainAttachmentInput(fork, different, displayMessage, "other-private")
+      expect(db.replaceThreadMessageId(fork, messageId, different, "user")).toBe(false)
+      expect(db.replaceThreadMessageId(fork, messageId, alias, "user")).toBe(true)
+      expect((await previewMessageDocument(fork, alias, query, check))?.file.content).toBe("second")
+      db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=?", [threadId])
+      expect(await previewMessageDocument(threadId, messageId, query, check)).toBeNull()
+    } finally {
+      db.deleteThread(threadId)
+      db.deleteThread(fork)
+    }
+  })
+
+  it("copies fork previews one message at a time and skips missing or invalid bindings", async () => {
+    const { persistPlainAttachmentInput } = await import("./bots/fork-input-projection")
+    const source = "preview-page", target = "preview-page-fork"
+    db.createThread(source)
+    db.createThread(target)
+    try {
+      const ids = ["first", "changed", "last"]
+      for (const id of ids) {
+        const filename = "same.txt"
+        const inputs = {
+          files: [{ filename, attachmentId: id, filePath: "", content: id, truncated: false,
+            size: id.length, mimeType: "text/plain" }],
+          partsV2: [{ type: "attachment" as const, attachmentId: id }],
+          userText: "", allowTextOnly: false
+        }
+        const { displayMessage } = compileAttachmentMessageV2(inputs.partsV2, inputs.files)
+        const row = { id, role: "user" as const, created_at: new Date(),
+          content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }
+        for (const thread of [source, target]) {
+          db.upsertThreadMessages(thread, [row])
+          persistPlainAttachmentInput(thread, id, displayMessage, "private-" + id)
+        }
+        persistMessageDocuments(source, id, displayMessage, inputs, false)
+      }
+      db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=? AND message_id='changed'", [source])
+      const bulkRead = vi.spyOn(db.getDb(), "exec")
+      try {
+        copyMessageDocuments(source, target, ["missing", ...ids, "first"])
+        expect(bulkRead.mock.calls.some(([sql]) => sql.includes("desktop_attachment_preview"))).toBe(false)
+      } finally {
+        bulkRead.mockRestore()
+      }
+      const read = (id: string) => previewMessageDocument(target, id, { position: 0, filename: "same.txt" }, () => {})
+      expect((await read("first"))?.file.content).toBe("first")
+      expect(await read("changed")).toBeNull()
+      expect((await read("last"))?.file.content).toBe("last")
+    } finally {
+      db.deleteThread(source)
+      db.deleteThread(target)
+    }
+  })
+
+  it("counts standalone images when locating a file-info-only snapshot", async () => {
+    const { snapshotDocuments, readDocumentSnapshot } = await import("./sent-document")
+    const image = { filename: "image.png", filePath: "private", content: "", mimeType: "image/png",
+      size: 10, truncated: false, image: { id: crypto.randomUUID(), filename: "image.png", width: 1, height: 1 } }
+    const info = { filename: "old.doc", filePath: "private", content: "", mimeType: "application/octet-stream",
+      size: 20, truncated: false, fileInfoOnly: true as const }
+    const snapshots = snapshotDocuments({ files: [image, info], userText: "", allowTextOnly: false })
+    expect(readDocumentSnapshot(snapshots, { position: 0, filename: image.filename })).toBeNull()
+    expect(readDocumentSnapshot(snapshots, { position: 1, filename: "仅文件信息 · old.doc" }))
+      .toEqual({ file: { ...info, filePath: "" } })
+  })
+
   it("reclaims only unfinished direct and embedded image assets after reopening SQLite", async () => {
     const { beginPendingFileJob, registerPendingChatAsset, hasPendingFileJob } = await import("./db/file-job-receipts")
     const { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } = await import("./file-job-recovery")

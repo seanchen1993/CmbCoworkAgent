@@ -52,7 +52,8 @@ import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { botBrowserHelpHistory } from "@/lib/bot-browser-help-history"
 import { BotDeliveredFile, BotDeliveredFiles } from "./BotDeliveredFile"
 import { BotFileDeliveryPreview } from "./BotMessageFilePreview"
-import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
+import { acceptPanelRequest } from "@/lib/document-preview-panel"
+import { reservePreviewIntent, type OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { botGroupBrowserScope, usesBotAttachmentLayout } from "../../../../shared/bots/contracts"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
 import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
@@ -69,7 +70,7 @@ import { botAttachmentReceiptStatus, parseBotMessageReply } from "../../../../sh
 import { botDeliveredFileReferences } from "@/lib/bot-delivered-file-references"
 import { useBotViewStore } from "./view-store"
 import { BotActivity } from "./BotActivity"
-import { botConversationState } from "@/lib/bot-task-view"
+import { botAttachmentProgress, botConversationState } from "@/lib/bot-task-view"
 import { botActiveTaskCreatedAt } from "@/lib/bot-avatar-mood"
 import { projectPrivateBotMentions } from "@/lib/bot-private-mentions"
 import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
@@ -135,6 +136,9 @@ export function BotConversationTools({
     Boolean(state.hosts[client.hostId]?.showExecutionDetails)
   )
   const showExecutionDetails = executionDetails ?? savedExecutionDetails
+  const attachmentProgress = !groupId && !imConversationId
+    ? botAttachmentProgress(tasks.find(task => task.threadId === threadId && task.state === "running"))
+    : undefined
   // The window identity is stable during streamed token updates; source lookups need no per-token work.
   const windowKey = useThreadStateSelector(
     threadId,
@@ -241,19 +245,20 @@ export function BotConversationTools({
           },
     [client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
   )
-  const presentUserImages = useCallback((message: Message, names?: string[]) => {
+  const presentUserImages = useCallback((message: Message, names?: string[], infoPositions?: number[]) => {
     const read = client.previewFigures
     if (!read || !threadId || groupId || imConversationId) return null
     const task = taskByMessage.get(message.id)
     if (task?.origin.kind !== "user" || task.origin.imageAdmission === "withdrawn") return null
     const origin = task.origin
-    const ids = origin.visualInputFileIds ?? origin.inputFileIds
+    const ids = origin.visualInputFileIds?.length ? origin.visualInputFileIds : origin.inputFileIds
     if (!ids?.length) return null
     const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
     return {
       receipt: origin.attachmentDelivery && <AttachmentReceipt scope={origin.attachmentDelivery}
         status={task.attachmentDeliveryStatus ?? botAttachmentReceiptStatus(origin, task.state)} />,
-      gallery: <MessageImageGallery names={names} key={key} sourceKey={key}
+      gallery: <MessageImageGallery names={names} infoPositions={infoPositions} key={key} sourceKey={key}
+        readDocument={client.previewDocument && (query => client.previewDocument!({ kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query))}
         read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} />
     }
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
@@ -395,6 +400,7 @@ export function BotConversationTools({
         if (attachment) {
           if (imConversationId || client.hostId !== "local" || !threadId || threadId !== bot?.threadId ||
               !client.works?.resolveSource || !client.authorizeDeliveredFile) throw unavailable()
+          const intentId = reservePreviewIntent()
           const { callId, fileIndex, ...historySource } = attachment
           const target = await client.works.resolveSource(botId, historySource)
           if (!isCurrent()) return
@@ -404,10 +410,11 @@ export function BotConversationTools({
           const authorized = await client.authorizeDeliveredFile(source)
           if (!isCurrent()) return
           if (isThreadDeletionPending(target.threadId) || isThreadRetired(target.threadId)) throw unavailable()
-          // The main chat owns this dialog. Its read-only content keeps the original
+          if (!acceptPanelRequest(intentId)) return
+          // The main chat owns this panel. Its read-only content keeps the original
           // source thread, preserving the previewer's receipt and Markdown checks.
           setAttachmentPreview({ ownerThreadId: threadId, client, botId, request: {
-            threadId: target.threadId, intentId: navigation, filePath: authorized.filePath,
+            threadId: target.threadId, intentId, filePath: authorized.filePath,
             workspacePathKind: "absolute", externalPreviewGrant: authorized.grant,
             externalPreviewGrantExpiresAt: authorized.expiresAt,
             ...(authorized.markdownBasePath ? { markdownBasePath: authorized.markdownBasePath } : {}),
@@ -769,11 +776,12 @@ export function BotConversationTools({
                     <ChatFilePresentationContext.Provider value={presentFile}>
                       <ChatActivityPresentationContext.Provider
                         value={
-                          !showExecutionDetails && bot && threadId ? (
+                          (!showExecutionDetails || attachmentProgress) && bot && threadId ? (
                             <BotActivity
                               bot={bot}
                               threadId={threadId}
                               taskCreatedAt={botActiveTaskCreatedAt(tasks, threadId)}
+                              attachmentProgress={attachmentProgress}
                               waiting={botConversationState(tasks) === "waiting_user"}
                             />
                           ) : null

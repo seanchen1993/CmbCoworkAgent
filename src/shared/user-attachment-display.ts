@@ -77,7 +77,11 @@ export function projectUserAttachmentContent(content: string): { text: string; i
 }
 
 /** Structured transcript text stops legacy XML projection from consuming user-authored examples. */
-export interface DisplayControls { skill: boolean; browser: boolean }
+export interface DisplayControls {
+  skill: boolean
+  browser: boolean
+  fileInfoPositions?: number[]
+}
 
 // V2 author text may itself contain complete transport examples. Only the
 // separately supplied outer controls are decorations. Legacy strings have no layout.
@@ -88,12 +92,17 @@ export function displayControls(content: unknown): DisplayControls | undefined {
 
 function readControls(value: unknown): DisplayControls {
   const flags = value as Partial<DisplayControls> | undefined
-  return { skill: flags?.skill === true, browser: flags?.browser === true }
+  const positions = flags?.fileInfoPositions
+  return {
+    skill: flags?.skill === true, browser: flags?.browser === true,
+    ...(Array.isArray(positions) && positions.length && positions.every(i => Number.isSafeInteger(i) && i >= 0)
+      ? { fileInfoPositions: positions } : {})
+  }
 }
 
 export function attachmentDisplayBlock(text: string, ranges?: unknown, controls?: DisplayControls) {
   return { type: "text" as const, text, attachmentLayoutVersion: 2 as const,
-    ...(controls?.skill || controls?.browser ? { attachmentControls: controls } : {}),
+    ...(controls?.skill || controls?.browser || controls?.fileInfoPositions?.length ? { attachmentControls: controls } : {}),
     ...(Array.isArray(ranges) && ranges.length ? { attachmentLabelRanges: ranges } : {}) }
 }
 

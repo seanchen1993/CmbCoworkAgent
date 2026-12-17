@@ -1,6 +1,6 @@
 import { botFigureRead } from "../file-attachment-parser/protocol"
 import { createHash } from "node:crypto"
-import { attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
+import { attachmentLabelRanges, fileInfoPositions, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
 import { canReadGroupOriginal, frozenBotInputs, withoutOriginalReference } from "./attachment-delivery"
@@ -95,7 +95,8 @@ function compileProjectedParts(task: BotTask, parts: AttachmentPartV2[], files: 
   // Match the private runtime's literal projection before binding the post-Hook
   // grants. Display and edit text still carry the author's original example.
   const body = origin.kind === "group" ? message.message : literalBotSkillMarker(message.message)
-  return { ...message, message: body, displayMessage, prefix, labelRanges, toolReferences: {
+  return { ...message, message: body, displayMessage, prefix, labelRanges,
+    fileInfoPositions: fileInfoPositions({ partsV2: parts, files: selectedFiles }), toolReferences: {
     description: "Use these input IDs in message order (count visible documents including excerpts " +
       "and standalone photos separately, starting at 1): " + ([...selectors.keys()].join(", ") || "none") + ".",
     resolve: (id: string) => selectors.get(id) ?? id

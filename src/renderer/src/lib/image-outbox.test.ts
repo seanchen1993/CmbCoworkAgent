@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { QueuedMessage } from "../types"
 import type { ChatImageSubmissionStatus } from "../../../shared/file-attachment"
-import { canReplayLegacyImageModel, claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, replaceEditableImageOutbox, runFrozenImageOutbox } from "./image-outbox"
+import { canDismissImageReview, canReplayLegacyImageModel, claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, replaceEditableImageOutbox, runFrozenImageOutbox, shouldRetainImageReview } from "./image-outbox"
 
 const ref = { id: "4b48c1c3-066f-43cf-af84-b4050459db25", filename: "chart.png", slot: 0 }
 const composer = { draftInput: "请分析图表", draftAttachments: [{
@@ -216,6 +216,41 @@ describe("ordinary image outbox", () => {
     expect(io.replace.mock.calls[0][0].id).toBe(entry.id)
     expect(io.pin).not.toHaveBeenCalled()
     expect(io.unpin).not.toHaveBeenCalled()
+  })
+
+  it("preserves only a matching frozen submission without a terminal receipt when the transcript is restored", () => {
+    const row = { role: "user", id: scoped.id, attachmentDeliveryStatus: "unknown" } as const
+    expect(shouldRetainImageReview(scoped, [row])).toBe(true)
+    expect(shouldRetainImageReview(entry, [row])).toBe(false)
+    expect(shouldRetainImageReview({ ...scoped, imageDelivery: undefined }, [row])).toBe(false)
+    expect(shouldRetainImageReview(scoped, [{ ...row, id: "other" }])).toBe(false)
+    expect(shouldRetainImageReview(scoped, [{ ...row, role: "assistant" }])).toBe(false)
+    for (const status of ["pending", undefined] as const) {
+      expect(shouldRetainImageReview(scoped, [{ ...row, attachmentDeliveryStatus: status }])).toBe(true)
+    }
+    for (const status of ["confirmed", "rejected", "stopped-unconfirmed", "not-attempted", "stopped-unsent"] as const) {
+      expect(shouldRetainImageReview(scoped, [{ ...row, attachmentDeliveryStatus: status }])).toBe(false)
+    }
+  })
+
+  it("shows unconfirmed receipts separately from pending sends and ordinary drafts", () => {
+    expect(imageQueuePresentation(scoped, undefined, true, "checking")).toBe("checking")
+    expect(imageQueuePresentation(scoped, "accepted", false, "checking")).toBe("hidden")
+    expect(imageQueuePresentation(scoped, "submitted", false, "checking")).toBe("sending")
+    expect(imageQueuePresentation(scoped, undefined, true, "review")).toBe("review")
+    expect(imageQueuePresentation(scoped, undefined, false, "review")).toBe("review")
+    expect(imageQueuePresentation({ ...scoped, imageDelivery: undefined }, undefined, false, "review"))
+      .toBe("queued")
+    expect(imageQueuePresentation(scoped, undefined, false)).toBe("queued")
+  })
+
+  it("keeps late receipts in reconciliation when acknowledging an unconfirmed delivery", () => {
+    expect(canDismissImageReview("unknown")).toBe(true)
+    expect(canDismissImageReview("missing")).toBe(true)
+    for (const status of ["pending", "running", "awaiting", "accepted", "failed", "succeeded",
+      "cancelled", "rejected"] as const) {
+      expect(canDismissImageReview(status)).toBe(false)
+    }
   })
 
   it.each(["unknown", "rejected", "failed"] as const)(

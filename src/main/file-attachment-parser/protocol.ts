@@ -1,3 +1,4 @@
+import type { DraftDocumentSnapshot } from "../../shared/file-jobs"
 import { MAX_FIGURES } from "../paged-document"
 import type { ParsedDocument } from "../file-parser"
 import type { DocumentPreviewPage } from "../document-attachment-images"
@@ -5,6 +6,16 @@ import {
   MAX_ATTACHMENT_EMBEDDED_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_CHAT_IMAGE_REFERENCES, isParsedPagedDocument, type FileAttachment
 } from "../../shared/file-attachment"
+
+/** Local reader safety ceiling, independent of the model context and delivery limits. */
+export const MAX_DRAFT_PREVIEW_CHARS = 1024 * 1024
+export type DraftPreviewText = Omit<DraftDocumentSnapshot, "pdf">
+export type CaptureDraftPreview = (preview: DraftPreviewText, pdf?: ArrayBuffer) => void
+export function boundedDraftPreview(preview: DraftPreviewText) {
+  return typeof preview.content === "string" && preview.content.length <= MAX_DRAFT_PREVIEW_CHARS &&
+    (preview.figureAnchors?.length ?? 0) <= MAX_CHAT_IMAGE_REFERENCES &&
+    (preview.visualNotice?.length ?? 0) <= 8192
+}
 
 export const FILE_ATTACHMENT_PARSE_CANCELLED = "FILE_ATTACHMENT_PARSE_CANCELLED"
 export const FILE_ATTACHMENT_PARSE_TIMEOUT = "FILE_ATTACHMENT_PARSE_TIMEOUT"
@@ -71,6 +82,7 @@ export interface FileAttachmentParserRequest {
   source: FileAttachmentParserSource
   maxLength?: number
   includeImageBytes?: boolean | DocumentPreviewPage
+  capturePreview?: boolean
   cancellationBuffer: SharedArrayBuffer
 }
 
@@ -87,6 +99,8 @@ export interface FileAttachmentParserSuccess {
   requestId: number
   ok: true
   attachment: ParsedDocument
+  preview?: DraftPreviewText
+  pdf?: ArrayBuffer
 }
 
 export interface FileAttachmentParserFailure {

@@ -1544,6 +1544,7 @@ export function createLocalBotRunPort(
           const presentation = compiled ? {
             botAttachmentPresentation: compiled.displayMessage,
             botAttachmentLabelRanges: compiled.labelRanges,
+            botFileInfoPositions: compiled.fileInfoPositions,
             botAttachmentBrowser: compiled.prefix.startsWith(BOT_BROWSER_PROMPT_PREFIX)
           } : (task.origin.kind === "user" || task.origin.kind === "group") && task.origin.attachmentLayoutVersion === 2
             ? { botAttachmentPresentation: task.message } : undefined
@@ -1634,7 +1635,8 @@ export function createLocalBotRunPort(
                     ? "后台命令结果"
                     : presentation
                       ? checkpointDisplayContent(presentation.botAttachmentPresentation, 2,
-                          presentation.botAttachmentLabelRanges, { browser: presentation.botAttachmentBrowser })
+                          presentation.botAttachmentLabelRanges, { browser: presentation.botAttachmentBrowser,
+                            fileInfoPositions: presentation.botFileInfoPositions })
                       : message
             })
           const promptMemories = isBotMemoryEnabled(bot) ? memory.forPrompt(bot.id, memoryContext) : []

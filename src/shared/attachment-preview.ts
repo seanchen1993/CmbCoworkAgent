@@ -1,3 +1,19 @@
+import type { FileAttachment } from "./file-attachment"
+
+/** Card position includes direct images. A label alone never grants file access. */
+export interface SentDocumentQuery {
+  position: number
+  filename: string
+  parentAttachmentId?: string
+}
+
+export interface SentDocument {
+  file: FileAttachment
+  pdf?: ArrayBuffer
+}
+
+export type SentDocumentReader = (query: SentDocumentQuery) => Promise<SentDocument | null>
+
 /** Display metadata. The main process resolves selectors inside their authorized message or draft. */
 export interface PreviewFigure {
   id: string
@@ -5,6 +21,8 @@ export interface PreviewFigure {
   group?: string
   parentAttachmentId?: string
   figureIndex?: number
+  /** Position in the authorized, ordered submission including text-only files. */
+  cardPosition?: number
   available: boolean
   url?: string
 }

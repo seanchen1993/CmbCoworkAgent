@@ -3,8 +3,10 @@ import { lstatSync } from "node:fs"
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { decodeChatImage, decodePreviewImage } from "./chat-image-decoder"
-import { selectPreviewFigures, validatePreviewQuery, withPreviewRead } from "./attachment-preview"
-import type { PreviewFigure, PreviewPixels, PreviewQuery } from "../shared/attachment-preview"
+import { selectPreviewFigures, validatePreviewQuery, validateSentDocumentQuery, withPreviewRead } from "./attachment-preview"
+import type { PreviewFigure, PreviewPixels, PreviewQuery, SentDocument, SentDocumentQuery } from "../shared/attachment-preview"
+import { pendingDocumentPreviews, readDocumentSnapshot, snapshotDocuments } from "./sent-document"
+import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
 import { createModelImageBlock } from "./models/image-request"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
 import { captureMessageImageHistory, captureOrdinaryImageDraft } from "./workspace-chat-image"
@@ -13,7 +15,8 @@ import { registerPendingChatAsset, type FileJobReceiptOwner } from "./db/file-jo
 import { captureThreadIncarnation } from "./services/thread-incarnation"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import type { AgentInvokeParams } from "./types"
-import { validateOrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
+import { validateOrdinaryAttachmentInputs, type OrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
+import { attachmentLabelRanges, orderedAttachmentFiles } from "../shared/attachment-message-v2"
 import { chatImageMarker } from "../shared/attachment-message-parts"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { threadIncarnationKey, type ThreadIncarnationSnapshot } from "../shared/thread-incarnation"
@@ -214,6 +217,99 @@ async function readSelectedFigures(threadId: string, selected: PreviewFigure[], 
   return results
 }
 
+interface MessageDocuments {
+  binding: string
+  visual: boolean
+  documents: ReturnType<typeof snapshotDocuments>
+}
+
+function boundDocuments(threadId: string, display: string, json: string) {
+  const scope = currentSubmissionScope(threadId)
+  if (!scope) return
+  let snapshot: MessageDocuments
+  try { snapshot = JSON.parse(json) } catch { return }
+  if (snapshot?.binding === submissionDigest([threadId, scope, display]) &&
+      typeof snapshot.visual === "boolean" && Array.isArray(snapshot.documents)) return snapshot
+  return undefined
+}
+
+function writeDocuments(threadId: string, scope: SubmissionScope, messageId: string, display: string,
+  snapshot: Pick<MessageDocuments, "visual" | "documents">) {
+  const json = JSON.stringify({ ...snapshot, binding: submissionDigest([threadId, scope, display]) })
+  getDb().run(`UPDATE thread_messages SET desktop_attachment_preview=? WHERE thread_id=? AND message_id=?
+    AND role='user' AND content_json=? AND desktop_attachment_preview IS NULL`,
+    [json, threadId, messageId, display])
+}
+
+/** Pin the exact V2 transcript row at admission. A renamed row carries its own snapshot. */
+export function persistMessageDocuments(threadId: string, messageId: string, visible: string,
+  inputs: OrdinaryAttachmentInputs, visual: boolean, owner?: number) {
+  if (!inputs.partsV2 || !inputs.files.some(file => !file.image)) return
+  const scope = currentSubmissionScope(threadId)
+  const ranges = attachmentLabelRanges(visible, inputs)
+  if (!scope || !ranges) return
+  const db = getDb()
+  const display = db.exec(`SELECT content_json FROM thread_messages
+    WHERE thread_id=? AND message_id=? AND role='user' AND desktop_attachment_preview IS NULL
+    AND json_extract(content_json,'$[0].attachmentLayoutVersion')=2
+    AND json_extract(content_json,'$[0].attachmentLabelRanges')=?
+    AND json_extract(content_json,'$[0].text')=?`, [threadId, messageId, JSON.stringify(ranges), visible])[0]?.values[0]?.[0]
+  if (typeof display !== "string") return
+  const draft = owner !== undefined && inputs.files.some(file => file.previewTextKey)
+    ? captureOrdinaryImageDraft(threadId, undefined, () => {}) : undefined
+  const documents = snapshotDocuments(inputs, file => draft && owner !== undefined
+    ? pendingDocumentPreviews.take(owner, file, input => ordinaryDocumentSeal(threadId, draft, input))
+    : undefined)
+  writeDocuments(threadId, scope, messageId, display, { visual, documents })
+}
+
+/** Only matching user rows in this fork batch inherit previews. Never copy the source scope. */
+export function copyMessageDocuments(source: string, target: string, ids: string[]) {
+  if (!ids.length) return
+  const scope = currentSubmissionScope(target)
+  if (!scope) return
+  // Validate and rebind one snapshot at a time. Release each cursor before
+  // writing the target so a fork never holds a page of preview bodies in JS.
+  const read = getDb().prepare(`SELECT content_json, desktop_attachment_preview FROM thread_messages
+    WHERE thread_id=? AND message_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL`)
+  try {
+    for (const id of new Set(ids)) {
+      read.bind([source, id])
+      if (!read.step()) continue
+      const { content_json, desktop_attachment_preview } = read.getAsObject()
+      read.reset()
+      if (typeof content_json !== "string" || typeof desktop_attachment_preview !== "string") continue
+      const snapshot = boundDocuments(source, content_json, desktop_attachment_preview)
+      if (snapshot) writeDocuments(target, scope, id, content_json, snapshot)
+    }
+  } finally {
+    read.free()
+  }
+}
+
+export async function previewMessageDocument(threadId: string, messageId: string, query: SentDocumentQuery,
+  assertCurrent: () => void): Promise<SentDocument | null> {
+  validateSentDocumentQuery(query)
+  assertCurrent()
+  const row = getDb().exec(`SELECT content_json, desktop_attachment_preview, length(bot_input_projection)>0
+    FROM thread_messages WHERE thread_id=? AND message_id=? AND role='user'
+    AND desktop_attachment_preview IS NOT NULL`, [threadId, messageId])[0]?.values[0]
+  // A pre-snapshot V2 receipt may contain hook rewrites even between two valid image markers.
+  // Never infer the document body from preparedText, a filename or a path.
+  if (!row) return null
+  const snapshot = boundDocuments(threadId, String(row[0]), String(row[1]))
+  if (!snapshot) return null
+  const receipt = boundChatImageReceipt(threadId, messageId)
+  if (snapshot.visual) {
+    if (!receipt?.attachmentDelivery || receipt.source === "bot") return null
+    if (query.parentAttachmentId && !(receipt.previewImages ?? receipt.images)
+      .some(ref => ref.parentAttachmentId === query.parentAttachmentId && ref.group === query.filename)) return null
+  } else if (receipt || !row[2]) return null
+  const result = readDocumentSnapshot(snapshot.documents, query)
+  assertCurrent()
+  return result
+}
+
 export async function previewMessageFigures(threadId: string, messageId: string, query: PreviewQuery,
   assertCurrent: () => void) {
   validatePreviewQuery(query)
@@ -224,8 +320,9 @@ export async function previewMessageFigures(threadId: string, messageId: string,
     const refs: ChatPreviewImage[] = receipt.previewImages ?? receipt.images
     if (refs.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("预览图片数量超过上限")
     return [...refs].sort((a, b) => a.slot - b.slot).map(ref => {
-      const { id, filename, group, parentAttachmentId, figureIndex } = ref
-      return { id, filename, group, parentAttachmentId, figureIndex, available: !ref.unavailable }
+      const { id, filename, group, parentAttachmentId, figureIndex, cardPosition } = ref
+      return { id, filename, group, parentAttachmentId, figureIndex, available: !ref.unavailable,
+        ...(cardPosition !== undefined ? { cardPosition } : {}) }
     })
   }
   const manifest = (refs: PreviewFigure[]): PreviewFigure[] => {
@@ -323,7 +420,20 @@ export async function approveChatImages(threadId: string, initial: string, prepa
 }
 
 /** A fork keeps the figure's position even when it could not copy the source pixels. */
-type ChatPreviewImage = SubmittedChatImage & { unavailable?: true }
+type ChatPreviewImage = SubmittedChatImage & { unavailable?: true; cardPosition?: number }
+
+function previewManifest(inputs: OrdinaryAttachmentInputs, images: SubmittedChatImage[]): ChatPreviewImage[] {
+  const positions = new Map<string, number>()
+  if (inputs.partsV2) orderedAttachmentFiles(inputs.partsV2, inputs.files).forEach((file, i) => {
+    const parent = file.embeddedImages?.[0]?.id
+    if (parent) positions.set(parent, i)
+  })
+  return images.map(({ id, filename, slot, group, parentAttachmentId, figureIndex, layoutVersion }) => ({
+    id, filename, slot, group, parentAttachmentId, figureIndex,
+    ...(layoutVersion === 2 ? { layoutVersion } : {}),
+    ...(parentAttachmentId && positions.has(parentAttachmentId) ? { cardPosition: positions.get(parentAttachmentId) } : {})
+  }))
+}
 
 export interface ChatImageReceipt {
   images: SubmittedChatImage[]
@@ -766,8 +876,8 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
         throw new Error("已确认的图片范围不完整，请编辑后重新发送")
       for (const image of delivery ? chatImages : images) assertImageInputOwner(threadId, image.id, userMessageId)
       const receipt: ChatImageReceipt = { submissionId: userMessageId, preparedText, images,
-        ...(delivery ? { previewImages: chatImages.map(({ id, filename, slot, group, parentAttachmentId, figureIndex, layoutVersion }) =>
-          ({ id, filename, slot, group, parentAttachmentId, figureIndex, ...(layoutVersion === 2 ? { layoutVersion } : {}) })), attachmentDelivery: delivery } : {}) }
+        ...(delivery ? { previewImages: previewManifest(request.attachmentInputs!, chatImages),
+          attachmentDelivery: delivery } : {}) }
       db.run("SAVEPOINT accept_chat_image_submission")
       try {
         transition("accepted", receipt)

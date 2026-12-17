@@ -1,3 +1,4 @@
+import { releaseDraftDocuments, useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
 import { appendDesignPrompt, editDesignDraftText, findDesignHandoffSkill, referencedDesignSnapshots, withoutDesignDirectives,
   validateDesignDraft, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
@@ -297,7 +298,7 @@ import {
 } from "../../../../shared/file-attachment"
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay, displayControls } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
-import { attachmentDisplayBlock, attachmentLabelRanges, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
 import { editQueueLayout, resolveSubmissionParts, submissionText, type QueueEditLayout } from "../../lib/ordered-submission"
 import { InlineComposerSession } from "../../lib/inline-composer-session"
 import { inlineDisplay, inlineRanges, pasteCharacterCount, type InlineDraft } from "../../lib/inline-composer"
@@ -305,7 +306,8 @@ import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, p
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import type { AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
-import { ordinarySubmissionFile, reviewAttachmentChange, presentDraftDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { AttachmentSendCancelled } from "@/lib/attachment-confirmation"
+import { attachmentModelName, ordinarySubmissionFile, reviewAttachmentChange, presentDraftDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -329,6 +331,7 @@ import { readHarnessBoardCatalogCache } from "@/components/harness-board/harness
 import { bindOrdinaryImageDraft, chatFileJobDraftKey, threadDraftIncarnation } from "@/lib/bot-conversation-draft"
 import {
   claimImageComposer,
+  canDismissImageReview,
   imageComposerSource,
   imageDeliveryAction,
   imageQueuePresentation,
@@ -1100,6 +1103,7 @@ export interface ManagedChatTurn {
   reconcileDrafts?(drafts: QueuedMessage[]): Promise<void>
   draftReceiptRevision?: string
   sendingDraftIds?: ReadonlySet<string>
+  activeAttachmentDraftId?: string
   queuedVisualDraftIds?: ReadonlySet<string>
   maxPendingDrafts?: number
   submit: NonNullable<ReturnType<typeof useThreadStream>["stream"]>["submit"]
@@ -1215,11 +1219,11 @@ const THINKING_MESSAGES = [
 
 const ATTACH_FILE_POPOVER_CONTENT = (
   <div className="space-y-1">
-    <div>1. 添加文件（任意格式）</div>
-    <div>2. doc文件：不要直接改后缀，在文件系统“另存为”docx之后，再选择上传。</div>
+    <div className="font-medium">添加文件</div>
+    <div>旧版 Word（.doc）、压缩包（.zip）等文件无法读取内容，模型只能看到文件名和大小。</div>
+    <div>添加后可在每张附件卡片上查看限制。要读取 .doc，请用 Word 或 WPS 另存为 .docx。</div>
   </div>
 )
-const DOC_SAVE_AS_DOCX_HINT = "doc文件不要直接改后缀，在文件系统“另存为”docx之后上传。"
 const MAX_ATTACHMENTS = MAX_ATTACHMENT_PICKER_FILES
 const MAX_TOTAL_CHARS = MAX_ATTACHMENT_TOTAL_CHARS
 const AT_FILE_PREVIEW_LANE = "chat-at-file-submit"
@@ -1235,7 +1239,7 @@ const liveSubmitPreparingThreads = new Set<string>()
 const imageSendPhases = new Map<string, ImageSendPhase>()
 const imageQueueErrors = new Map<string, { id: string; message: string; preflightModel?: string }>()
 const REJECTED_IMAGE_QUEUE_ERROR = "附件投递未成功。原文与图片已保留，可编辑草稿，或选择模型后重新发送。"
-const UNKNOWN_IMAGE_QUEUE_ERROR = "附件投递结果待核对。原提交已保留，请先查看会话记录。"
+const LEGACY_IMAGE_RECEIPT_ERROR = "旧图片草稿缺少完整提交记录，请核对会话后移除草稿。"
 const LEGACY_FROZEN_MODEL_ERROR = "旧图片草稿的原视觉模型不可用或缺少记录。可选择视觉模型，核对后作为新提交发送。"
 const LEGACY_IMAGE_QUEUE_SCOPE_ERROR = "旧图文草稿缺少可核对的正文来源，请选择视觉模型，或重新添加附件后发送。"
 const IMAGE_QUEUE_MODEL_REQUIRED_ERROR = "图文草稿的原模型不可用，请选择支持图片的模型后重试。"
@@ -1966,6 +1970,7 @@ export function ChatContainer({
   const shouldShowWelcomeHeadline = surfaceConfig.showWelcomeHeadline
   const shouldShowWelcomeSkillTabs = surfaceConfig.showWelcomeSkillTabs && !hideWelcomeSkillTabs
   const shouldShowHarnessDialogTips = surfaceConfig.showHarnessDialogTips && !readOnly
+  const modelTrigger = useRef<HTMLButtonElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const botInputRef = useRef<BotGroupInputControl | null>(null)
   const [botSelectionRevision, setBotSelectionRevision] = useState(0)
@@ -2206,6 +2211,7 @@ export function ChatContainer({
   const guidingQueuedMessageIdsRef = useRef(new Set<string>())
   const [queuePumpTick, setQueuePumpTick] = useState(0)
   const [checkedImageReceiptKey, setCheckedImageReceiptKey] = useState("")
+  const [unconfirmedImageIds, setUnconfirmedImageIds] = useState<ReadonlySet<string>>(() => new Set())
   const [observedImageReceipt, setObservedImageReceipt] = useState<{
     threadId: string
     id: string
@@ -3055,8 +3061,10 @@ export function ChatContainer({
   const [compositionText, setCompositionText] = useState<string | null>(null)
   const retainedInlineFiles = useMemo(() => new Map<string, FileAttachment>(), [inline])
   const retainedInlineJobs = useMemo(() => new Map<string, { filename: string; attempt: number }>(), [inline])
+  useDraftDocumentLifetime(threadId, attachments, retainedInlineFiles)
   const releaseInlineFiles = useCallback((expired: readonly FileAttachment[]) => {
     const draft = threadContext.getThreadState(threadId).draftAttachments
+    releaseDraftDocuments(expired, draft)
     releaseDraftText(expired, draft)
     const visible = new Set(draft.flatMap(file => attachmentImages(file).map(image => image.id)))
     const ids = [...new Set(expired.flatMap(file => attachmentImages(file).map(image => image.id)))].filter(id => !visible.has(id))
@@ -3159,7 +3167,7 @@ export function ChatContainer({
       if (!managedUpload && !imageCount && !file.fileInfoOnly && !file.content.trim() &&
         !(file.fairText && file.truncated)) {
         throw new Error(file.filename.toLowerCase().endsWith(".docx") ?
-          `文件“${file.filename}”内容为空；若原始文件为 doc，请${DOC_SAVE_AS_DOCX_HINT}` : `文件“${file.filename}”内容为空`)
+          `文件“${file.filename}”内容为空；若原文件为 .doc，请用 Word 或 WPS 另存为 .docx，直接修改后缀无效。` : `文件“${file.filename}”内容为空`)
       }
       if (!managedUpload && file.image) file.image = { ...file.image, draftWorkspace: normalizeGitWorkspacePathKey(workspacePath ?? "") }
     },
@@ -6898,21 +6906,22 @@ export function ChatContainer({
   const parentImagePresentation = useContext(ChatUserImagePresentationContext)
   const linkedImageHistory = surface === "bot" && Boolean(desktopWorkId) &&
     currentThread?.metadata?.botLocalConversation === true
-  const presentUserImages = useCallback((message: Message, names?: string[]) => {
+  const presentUserImages = useCallback((message: Message, names?: string[], infoPositions?: number[]) => {
     // A re-linked thread may contain inputs owned by an earlier work of the same Bot.
     if (!(linkedImageHistory && message.botHistoryInputOrigin?.hasInputImages) &&
         (!desktopImageSurface || surface === "requirement-session" || managedUpload)) {
-      const managedImages = parentImagePresentation?.(message, names)
+      const managedImages = parentImagePresentation?.(message, names, infoPositions)
       if (managedImages != null || surface !== "bot" || !desktopWorkId) return managedImages
     }
     const delivery = message.attachmentDelivery ?? message.botHistoryInputOrigin?.attachmentDelivery
-    if (!imageIncarnation || !(delivery || message.hasChatImages || message.botHistoryInputOrigin?.hasInputImages)) return null
+    if (!imageIncarnation || !(names?.length || delivery || message.hasChatImages || message.botHistoryInputOrigin?.hasInputImages)) return null
     const request = { threadId, messageId: message.id, incarnation: imageIncarnation, workspacePath: workspacePath ?? null }
     const status = message.attachmentDeliveryStatus ?? message.botHistoryInputOrigin?.attachmentDeliveryStatus ??
       (message.botHistoryInputOrigin?.attachmentDeliveryConfirmed ? "confirmed" : undefined)
     return {
       receipt: delivery && <AttachmentReceipt scope={delivery} status={status} />,
-      gallery: <MessageImageGallery names={names} sourceKey={JSON.stringify([request, desktopWorkId])}
+      gallery: <MessageImageGallery names={names} infoPositions={infoPositions} sourceKey={JSON.stringify([request, desktopWorkId])}
+        readDocument={window.api.file.previewMessageDocument && (query => window.api.file.previewMessageDocument(request, query))}
         read={query => window.api.file.previewMessageFigures(request, query)} />
     }
   }, [
@@ -7483,6 +7492,7 @@ export function ChatContainer({
         ...(options.hasChatImages ? { hasChatImages: true as const } : {}),
         ...(options.attachmentDelivery ? { attachmentDelivery: options.attachmentDelivery } : {}),
         content: options.layoutV2?.partsV2 ? [attachmentDisplayBlock(content, attachmentLabelRanges(content, options.layoutV2), {
+          fileInfoPositions: fileInfoPositions(options.layoutV2),
           skill: Boolean(options.controls?.skillBlock?.trim() && options.contextLabel !== "requirement-workbench" &&
             content.trimEnd().endsWith(options.controls.skillBlock.trim())),
           browser: options.controls?.builtinBrowser === true
@@ -7692,7 +7702,19 @@ export function ChatContainer({
     ? JSON.stringify([threadId, imageReceiptCandidates.map(message => [message.id, message.updated_at.getTime()])
       .sort(([left], [right]) => String(left).localeCompare(String(right)))])
     : ""
-  const imageReceiptCheckPending = imageReceiptKey !== "" && checkedImageReceiptKey !== imageReceiptKey
+  // Unconfirmed deliveries fence the FIFO independently of the dismissible chat error.
+  const checkingImageReceipts = imageReceiptKey !== "" && checkedImageReceiptKey !== imageReceiptKey
+  const imageReceiptCheckPending = checkingImageReceipts ||
+    imageReceiptCandidates.some(message => unconfirmedImageIds.has(message.id))
+  const markImageReview = useCallback((id: string, needed: boolean) => {
+    setUnconfirmedImageIds(previous => {
+      if (previous.has(id) === needed) return previous
+      const next = new Set(previous)
+      if (needed) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }, [])
   const activeImageReceipt = observedImageReceipt?.threadId === threadId &&
     imageReceiptCandidates.some(message => message.id === observedImageReceipt.id)
       ? observedImageReceipt : null
@@ -7701,11 +7723,12 @@ export function ChatContainer({
     setError(message)
   }, [setError, threadId])
   const clearImageQueueError = useCallback((id: string) => {
+    markImageReview(id, false)
     const saved = imageQueueErrors.get(threadId)
     if (saved?.id !== id) return
     imageQueueErrors.delete(threadId)
     if (threadContext.getThreadState(threadId).error === saved.message) clearError()
-  }, [clearError, threadContext, threadId])
+  }, [clearError, markImageReview, threadContext, threadId])
   const reportQueuedImageFailure = useCallback((queuedId: string, attributedId?: string) => {
     if (attributedId || compactEnabled) recordCompactTurnOutcome(attributedId ?? queuedId, "failed")
     setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
@@ -8102,6 +8125,11 @@ export function ChatContainer({
               draft.draftBotMentions !== draftBotMentions || draft.draftBuiltinBrowser !== selectedBuiltinBrowser ||
               draft.draftAttachments.length !== attachments.length + added.size ||
               !draft.draftAttachments.every(file => attachments.includes(file) || added.has(fileJobId(file) ?? ""))) return
+          // A typed @path can become a card only during submit. Let the user see its limits first.
+          if (draft.draftAttachments.some(file => file.fileInfoOnly && added.has(fileJobId(file) ?? ""))) {
+            toast.info("部分引用文件只能发送文件名和大小。请查看附件卡片，确认后再次发送。")
+            return
+          }
           claimedAttachments = draft.draftAttachments
         }
       }
@@ -8340,7 +8368,7 @@ export function ChatContainer({
 
       const attachmentPayload = resolvedAttachments.length > 0 ? resolvedAttachments : undefined
       if (attachmentPayload?.every(file => file.fileInfoOnly) && !legacyInput.trim()) {
-        toast.warning("附件仅含文件信息，请输入问题后发送。")
+        toast.warning("模型只能看到文件名和大小。请先输入问题，或换成可读取的文件。")
         return
       }
       const fallbackUserText = attachmentPayload && !skill ? attachmentFallbackText(attachmentPayload) : ""
@@ -8426,10 +8454,12 @@ export function ChatContainer({
             allow => preflightFiles(resolvedAttachments, botParts && !legacyInput ? "" : authoredInput,
               allow, false, botParts ?? ordered), recipients =>
               chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
-              latestModelSelection.current === currentModel && confirmTextDelivery(recipients),
+              latestModelSelection.current === currentModel &&
+              confirmTextDelivery(recipients, () => attachmentModelName(recipients[0].scope.modelId, models)),
             recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning)
           )
         } catch (error) {
+          if (error instanceof AttachmentSendCancelled) return
           setError(error instanceof Error ? error.message : "附件发送范围无法确认，草稿已保留。")
           return
         }
@@ -9099,7 +9129,9 @@ export function ChatContainer({
   )
 
   const handleDeleteQueuedMessage = useCallback(
-    async (message: QueuedMessage): Promise<void> => {
+    async (message: QueuedMessage, acknowledge = false): Promise<void> => {
+      if (acknowledge && (!unconfirmedImageIds.has(message.id) ||
+          !imageReceiptCandidates.includes(message) || readOnlyRef.current || managedTurnRef.current)) return
       if (managedTurn?.submitDraft) {
         managedTurn.discardDraft?.(message)
         return
@@ -9130,8 +9162,22 @@ export function ChatContainer({
             await window.api.file.updateImageOwners({ action: "abandon", ...scope })
           } else {
             const status = await window.api.file.chatImageSubmissionStatus(scope)
-            if (status === "unknown" && message.imageDelivery.frozen?.attachmentDelivery) {
-              setImageQueueError(message.id, UNKNOWN_IMAGE_QUEUE_ERROR)
+            if (getQueuedMessage(message.id) !== message) return
+            if (acknowledge) {
+              if (!chatViewMountedRef.current || currentThreadIdRef.current !== threadId ||
+                  readOnlyRef.current || managedTurnRef.current ||
+                  !isSameGitWorkspacePath(savedWorkspace, workspacePathRef.current)) return
+              if (!canDismissImageReview(status)) {
+                // A late receipt belongs to normal reconciliation, including rejection and stop.
+                if (status !== "accepted") {
+                  setCheckedImageReceiptKey("")
+                  markImageReview(message.id, false)
+                }
+                toast.message("投递状态已变化，请查看最新会话记录。")
+                return
+              }
+            } else if (status === "unknown" && message.imageDelivery.frozen) {
+              markImageReview(message.id, true)
               return
             }
             if (isActiveImageReceipt(status) || status === "accepted") {
@@ -9150,12 +9196,15 @@ export function ChatContainer({
           })
           if (removed && !staleWorkspace) {
             await window.api.file.updateImageOwners({ action: "unpin", ...scope })
+            // A review only owns its queue pin. History and any new draft retain their assets.
+            if (acknowledge) return
             const resident = new Set(threadContext.getThreadState(threadId).draftAttachments.flatMap(attachmentImages).map(image => image.id))
             const ids = (message.chatImages ?? []).map(ref => ref.id).filter(id => !resident.has(id))
             if (ids.length) await window.api.file.updateImageOwners({ action: "discard", ...scope, ids })
           }
         } catch (error) {
-          setError(error instanceof Error ? error.message : "图片消息移除失败。")
+          if (acknowledge) toast.error("无法更新附件状态，请稍后再试。")
+          else setError(error instanceof Error ? error.message : "图片消息移除失败。")
         } finally {
           editingImageIds.delete(message.id)
           setQueuePumpTick(tick => tick + 1)
@@ -9174,7 +9223,9 @@ export function ChatContainer({
             messageId: message.id }).catch(() => undefined)
       })
     },
-    [clearImageQueueError, deleteQueuedMessage, getQueuedMessage, setError, setImageQueueError, threadContext, threadId, workspacePath, managedTurn?.submitDraft, managedTurn?.discardDraft]
+    [clearImageQueueError, deleteQueuedMessage, getQueuedMessage, imageReceiptCandidates,
+      markImageReview, setError, threadContext, threadId, unconfirmedImageIds, workspacePath,
+      managedTurn?.submitDraft, managedTurn?.discardDraft]
   )
 
   const handleGuideQueuedMessage = useCallback(
@@ -9340,7 +9391,8 @@ export function ChatContainer({
             if (status === "failed") reportQueuedImageFailure(queued.id)
             return false
           case "review":
-            setImageQueueError(queued.id, status === "rejected" ? REJECTED_IMAGE_QUEUE_ERROR : UNKNOWN_IMAGE_QUEUE_ERROR)
+            if (status === "unknown" && delivery?.frozen) markImageReview(queued.id, true)
+            else setImageQueueError(queued.id, status === "rejected" ? REJECTED_IMAGE_QUEUE_ERROR : LEGACY_IMAGE_RECEIPT_ERROR)
             return false
           case "wait":
             if (isActiveImageReceipt(status)) setObservedImageReceipt({ threadId, id: queued.id, status })
@@ -9444,9 +9496,10 @@ export function ChatContainer({
           })
           if (isActiveImageReceipt(status)) {
             setObservedImageReceipt({ threadId, id: entry.id, status })
-          } else if (status === "unknown" || status === "rejected" || status === "missing") {
-            setImageQueueError(entry.id, status === "unknown" ? UNKNOWN_IMAGE_QUEUE_ERROR :
-              status === "rejected" ? REJECTED_IMAGE_QUEUE_ERROR : "图片消息未获接纳，原输入已保留在队列中。")
+          } else if (status === "unknown") {
+            if (getQueuedMessage(entry.id) === entry) markImageReview(entry.id, true)
+          } else if (status === "rejected" || status === "missing") {
+            setImageQueueError(entry.id, status === "rejected" ? REJECTED_IMAGE_QUEUE_ERROR : "图片消息未获接纳，原输入已保留在队列中。")
           }
         } finally {
           setActiveTurnStartTime(null)
@@ -9498,10 +9551,10 @@ export function ChatContainer({
         }, recipients => getQueuedMessage(queued.id) === queued && chatViewMountedRef.current &&
           currentThreadIdRef.current === threadId && (inputs.allowTextOnly &&
           sameDeliveryScope(queued.attachmentConsent, recipients[0].scope) || confirmTextDelivery(recipients)),
-          recipients => {
+          async recipients => {
             if (queued.attachmentConsent && getQueuedMessage(queued.id) === queued && chatViewMountedRef.current &&
                 currentThreadIdRef.current === threadId)
-              reviewAttachmentChange([{ botId: "", scope: queued.attachmentConsent }], recipients, undefined, false)
+              await reviewAttachmentChange([{ botId: "", scope: queued.attachmentConsent }], recipients, undefined, false)
           }).catch(cause => {
           if (getQueuedMessage(queued.id) === queued) setImageQueueError(queued.id,
             cause instanceof Error ? cause.message : "附件发送范围无法确认，请保留草稿。", currentModel)
@@ -9777,6 +9830,7 @@ export function ChatContainer({
       syncDurableTranscript,
       setActiveTurnStartTime,
       setError,
+      markImageReview,
       setImageQueueError,
       sideComposer,
       stream,
@@ -9859,10 +9913,13 @@ export function ChatContainer({
                 if (status === "failed") reportQueuedImageFailure(entry.id)
               }
             })
-          } else if ((status === "unknown" || status === "rejected") &&
-            !threadContext.getThreadState(threadId).error &&
-            nextOrdinaryQueuedMessage(threadContext.getThreadState(threadId).queuedMessages)?.id === entry.id) {
-            setImageQueueError(entry.id, status === "rejected" ? REJECTED_IMAGE_QUEUE_ERROR : UNKNOWN_IMAGE_QUEUE_ERROR)
+          } else if (status === "unknown") {
+            markImageReview(entry.id, true)
+          } else if (status === "rejected") {
+            if (unconfirmedImageIds.has(entry.id)) markImageReview(entry.id, false)
+            const state = threadContext.getThreadState(threadId)
+            if (!state.error && nextOrdinaryQueuedMessage(state.queuedMessages)?.id === entry.id)
+              setImageQueueError(entry.id, REJECTED_IMAGE_QUEUE_ERROR)
           }
         } catch {
           // A temporary read failure does not make the in-flight request retryable.
@@ -9888,7 +9945,8 @@ export function ChatContainer({
       if (timer) clearTimeout(timer)
     }
   }, [clearImageQueueError, deleteQueuedMessage, getQueuedMessage, imageReceiptCandidates, imageReceiptKey,
-    reportQueuedImageFailure, setImageQueueError, stoppingImage, submitReleaseVersion, syncDurableTranscript, threadContext, threadId])
+    markImageReview, reportQueuedImageFailure, setImageQueueError, stoppingImage, submitReleaseVersion,
+    syncDurableTranscript, threadContext, threadId, unconfirmedImageIds])
 
   // Reconcile handed-off drafts against main-process state instead of guessing
   // from an idle transition. Durable messages leave the draft queue, messages
@@ -10390,7 +10448,7 @@ export function ChatContainer({
 
   const modelAndModeControls = (
     <>
-      <ModelSwitcher threadId={threadId} />
+      <ModelSwitcher threadId={threadId} triggerRef={modelTrigger} />
       <AgentModeSwitcher
         showWorkflow
         mode={
@@ -11438,11 +11496,24 @@ export function ChatContainer({
   const immediateQueueHead = canPresentImmediateImage && !isLoading
     ? nextOrdinaryQueuedMessage(queuedMessages)
     : undefined
-  const presentedQueue = queuedMessages.map(message => ({
-    message,
-    presentation: activeImageReceipt?.id === message.id ? "hidden" : imageQueuePresentation(message, managedTurn ? undefined : imageSendPhases.get(message.id),
-      message === immediateQueueHead)
-  }))
+  const presentedQueue = queuedMessages.map(message => {
+    // The durable Bot copy survives until transport confirmation. It is not
+    // another waiting message once the host is already running this request.
+    if (managedTurn?.submitDraft && message.botInputFileIds?.length) {
+      if (managedTurn.activeAttachmentDraftId === message.id)
+        return { message, presentation: "hidden" }
+      if (managedTurn.sendingDraftIds?.has(message.id) && !managedTurn.queuedVisualDraftIds?.has(message.id))
+        return { message, presentation: "submitting-attachment" }
+    }
+    const receipt = message.imageDelivery?.frozen && imageReceiptCandidates.includes(message)
+      ? unconfirmedImageIds.has(message.id) ? "review" : checkingImageReceipts ? "checking" : undefined
+      : undefined
+    return {
+      message,
+      presentation: activeImageReceipt?.id === message.id ? "hidden" : imageQueuePresentation(
+        message, managedTurn ? undefined : imageSendPhases.get(message.id), message === immediateQueueHead, receipt)
+    }
+  })
   const pendingImage = presentedQueue.find(item =>
     item.presentation === "preparing" || item.presentation === "sending")
   const visibleQueuedMessages = presentedQueue.filter(item => item.presentation === "queued").map(item => item.message)
@@ -12330,8 +12401,6 @@ export function ChatContainer({
                 <div className="flex flex-col gap-2">
                   {composerNotice}
                   {textPreview?.error && <div role="status" className="text-xs text-status-warning">{textPreview.error}</div>}
-                  {(draftHasVisuals || attachments.some(file => file.fileInfoOnly || (file.fairText && file.botInputId))) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}
-                    models={models} selectedModel={surface === "bot" ? undefined : currentModel} />}
                   {botReplyActions && draftBotReplyTo && (
                     <div className="bot-group-reply-draft">
                       <button
@@ -12377,6 +12446,33 @@ export function ChatContainer({
                       )}
                     </div>
                   )}
+                  {presentedQueue.some(item => item.presentation === "submitting-attachment") && (
+                    <div role="status" className="flex items-center gap-2 px-1 py-1 text-xs text-muted-foreground">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      正在提交附件…
+                    </div>
+                  )}
+                  {presentedQueue.some(item => item.presentation === "checking" &&
+                    item.message.id !== stoppingImage?.id) && (
+                    <div role="status" className="px-1 py-1 text-xs text-muted-foreground">
+                      正在核对附件状态…
+                    </div>
+                  )}
+                  {presentedQueue.filter(item => item.presentation === "review").map(({ message }) => (
+                    <div key={message.id} data-attachment-review
+                      className="flex items-center gap-2 rounded-md bg-amber-500/10 px-2 py-1.5 text-xs">
+                      <CircleAlert className="size-3.5 shrink-0 text-amber-600" />
+                      <span role="status" className="min-w-0 flex-1">
+                        未收到模型确认，连接可能已中断。请核对会话，本条不会自动重发。
+                        {visibleQueuedMessages.length > 0 && "后续消息已暂停。"}
+                      </span>
+                      <button type="button" disabled={readOnly || historyLoading}
+                        className="shrink-0 rounded-md px-2 py-1 hover:bg-muted disabled:opacity-50"
+                        onClick={() => void handleDeleteQueuedMessage(message, true)}>
+                        不重发，继续
+                      </button>
+                    </div>
+                  ))}
                   {visibleQueuedMessages.length > 0 && (
                     <div className="px-1 py-1">
                       <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
@@ -13041,6 +13137,9 @@ export function ChatContainer({
                           )}
                         </div>
                       )}
+                      {(draftHasVisuals || attachments.some(file => file.fileInfoOnly || (file.fairText && file.botInputId))) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}
+                        onChangeModel={!managedTurn && surface !== "bot" ? () => modelTrigger.current?.click() : undefined}
+                        models={models} selectedModel={surface === "bot" ? undefined : currentModel} />}
                       {surface === "default" && !managedTurn && workspacePath && (
                         <DesignAttachmentChips
                           key={JSON.stringify([threadId, workspacePath])}
@@ -13336,7 +13435,7 @@ export function ChatContainer({
                           {!sideComposer && !managedTurn && modelAndModeControls}
                         </div>
                         <div className={cn("ml-auto flex items-center justify-end gap-1.5", sideComposer ? "min-w-0 max-w-[65%]" : "shrink-0")}>
-                          {sideComposer && <ModelSwitcher threadId={threadId} />}
+                          {sideComposer && <ModelSwitcher threadId={threadId} triggerRef={modelTrigger} />}
                           <BackgroundShellStopButton key={threadId} threadId={threadId} />
                           {isLoading ? (
                             <>

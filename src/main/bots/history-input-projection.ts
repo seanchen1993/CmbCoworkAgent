@@ -22,13 +22,14 @@ export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "s
 type Projection = (ids: readonly string[], purpose?: "reply") => ReadonlyMap<string, string | null>
 export type HistoricalBotMessageOrigin = import("../../shared/bots/contracts").BotMessageOrigin & {
   imageSelection?: { botId: string; workId: string; ids: string[] }
+  documentSelection?: { botId: string; workId: string; ids: string[] }
 }
 type HistorySource = {
   nativeBotId?(threadId: string, row: ThreadIncarnationRow): string | undefined
   rememberPreviewSizes?: import("./image-import").RememberPreviewSizes
-  imageInputs?(botId: string, workId: string, messageId: string): import("../../shared/bots/input-files").BotInputFile[]
+  imageInputs?(botId: string, workId: string, messageId: string, purpose?: "document"): import("../../shared/bots/input-files").BotInputFile[]
   forkInputs?(threadId: string, ids: readonly string[]): ReadonlyMap<string, string | null>
-  origins?(threadId: string, incarnation: ReturnType<typeof captureThreadIncarnation>, ids: readonly string[], row?: ThreadIncarnationRow): HistoricalBotMessageOrigin[]
+  origins?(threadId: string, incarnation: ReturnType<typeof captureThreadIncarnation>, ids: readonly string[], row?: ThreadIncarnationRow, purpose?: "document"): HistoricalBotMessageOrigin[]
   legacyRequests?(threadId: string, owners: readonly BotHistoryOwner[], ids: readonly string[]): readonly string[]
   works(threadId: string): readonly BotHistoryOwner[]
   inputs(botId: string, threadId: string, ids: readonly string[], workIds?: readonly string[], purpose?: "reply"): ReadonlyMap<string, string | null>
@@ -94,6 +95,19 @@ export function historicalMessageImageInputs(threadId: string, row: ThreadIncarn
   if (!selected || !source?.imageInputs) return []
   const authorized = new Set(selected.ids)
   return source.imageInputs(selected.botId, selected.workId, messageId).filter(file => authorized.has(file.id))
+}
+
+/** A native history preview must find one original owner, including after a work was detached. */
+export function historicalMessageDocumentInputs(threadId: string, row: ThreadIncarnationRow, messageId: string) {
+  if (!source?.origins || !source.imageInputs) return []
+  const entries = source.origins(threadId, captureThreadIncarnation(row), [messageId], row, "document")
+  const matches = entries.filter(entry => entry.requestId === messageId && entry.documentSelection)
+  const selected = matches.length === 1 ? matches[0].documentSelection : undefined
+  if (!selected) return []
+  const files = source.imageInputs(selected.botId, selected.workId, messageId, "document")
+  const ids = files.filter(file => !file.id.startsWith("excerpt-")).map(file => file.id)
+  const authorized = new Set(selected.ids)
+  return ids.length === authorized.size && ids.every(id => authorized.has(id)) ? files : []
 }
 
 export const BOT_FORK_DELIVERY_BOUNDARY = "cmb_bot_fork_delivery_boundary"

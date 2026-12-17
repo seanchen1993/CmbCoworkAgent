@@ -1,7 +1,7 @@
 import { File, FileCode2, FileSpreadsheet, FileText, Images } from "lucide-react"
 
-export function DocumentFace({ filename, count, sent }: {
-  filename: string; count: number; sent: boolean
+export function DocumentFace({ filename, count, sent, infoOnly }: {
+  filename: string; count: number; sent: boolean; infoOnly?: boolean
 }) {
   const type = filename.match(/\.([\w]{1,10})$/)?.[1].toUpperCase() ?? "文件"
   const sheet = ["XLSX", "XLS", "CSV", "TSV"].includes(type)
@@ -16,7 +16,7 @@ export function DocumentFace({ filename, count, sent }: {
     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
       <span className="truncate text-sm font-medium text-foreground" data-chat-search-text>{filename}</span>
       <span className="flex items-center gap-2 text-xs text-muted-foreground">
-        {type}{count > 0 && <span className="inline-flex items-center gap-1"><Images className="size-3" />{count}</span>}
+        {infoOnly ? "仅发文件名和大小" : type}{count > 0 && <span className="inline-flex items-center gap-1"><Images className="size-3" />{count}</span>}
       </span>
     </span>
   </> : <>

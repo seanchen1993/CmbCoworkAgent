@@ -545,7 +545,7 @@ import {
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
 import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
-import { attachmentDisplayBlock, attachmentLabelRanges } from "../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions } from "../../shared/attachment-message-v2"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -7597,6 +7597,9 @@ export function registerAgentHandlers(
           runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentLabelRanges :
           attachmentLabelRanges(visibleTranscriptUserMessage, request.attachmentInputs ?? request.attachmentPresentationV2)
         const presentationControls = {
+          fileInfoPositions: !labelRanges ? undefined : runExecutionContext.source === "bot"
+            ? runExecutionContext.botFileInfoPositions
+            : fileInfoPositions(request.attachmentInputs ?? request.attachmentPresentationV2),
           skill: Boolean(runExecutionContext.trustedExplicitSkill ||
             (controls?.skillBlock && visibleTranscriptUserMessage.trimEnd().endsWith(controls.skillBlock))),
           browser: runExecutionContext.source === "bot"
@@ -8975,7 +8978,7 @@ export function registerAgentHandlers(
             }
           }
 
-          const { approveChatImages, bindBotChatImages } = await import("../chat-images")
+          const { approveChatImages, bindBotChatImages, persistMessageDocuments } = await import("../chat-images")
           let approvedImages: SubmittedChatImage[] = []
           if (imageAdmission?.recovered) {
             effectiveMessage = imageAdmission.recovered.preparedText!
@@ -9038,6 +9041,18 @@ export function registerAgentHandlers(
           if (request.attachmentPresentationV2 && request.attachmentPresentationV2.files.length && userMessageId) {
             const { persistPlainAttachmentInput } = await import("../bots/fork-input-projection")
             persistPlainAttachmentInput(threadId, userMessageId, visibleTranscriptUserMessage, effectiveMessage)
+          }
+          const desktopInputs = request.attachmentInputs ?? request.attachmentPresentationV2
+          if (runExecutionContext.source === "desktop" && desktopInputs?.files.length && userMessageId &&
+              visibleTranscriptUserMessage === originalPresentation && labelRanges) {
+            try {
+              runExecutionContext.validateChatDocument?.()
+              persistMessageDocuments(threadId, userMessageId, visibleTranscriptUserMessage, desktopInputs,
+                Boolean(imageAdmission), runExecutionContext.attachmentOwner)
+            } catch {
+              // A failed optional preview must not turn an admitted request into a delivery error.
+              console.warn("[Attachments] Unable to save sent document preview")
+            }
           }
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
@@ -9391,7 +9406,7 @@ export function registerAgentHandlers(
             userHumanMessage.additional_kwargs.cmb_attachment_layout_version = 2
             if (labelRanges && visibleTranscriptUserMessage === originalPresentation)
               userHumanMessage.additional_kwargs.cmb_attachment_label_ranges = labelRanges
-            if (visibleTranscriptUserMessage === originalPresentation && (presentationControls.skill || presentationControls.browser))
+            if (visibleTranscriptUserMessage === originalPresentation && (presentationControls.skill || presentationControls.browser || presentationControls.fileInfoPositions?.length))
               userHumanMessage.additional_kwargs.cmb_attachment_controls = presentationControls
           }
           if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
@@ -11690,7 +11705,7 @@ export function registerAgentHandlers(
     const validateChatDocument = () => { assertChatAttachmentWindow(event, getChatWindow) }
     const imageInvoke = request.chatImages?.length ? trackDesktopImageInvoke(request.threadId) : undefined
     void startAgentRun(request, createBrowserWindowAgentRunDelivery(window), {
-      source: "desktop", validateChatDocument, signal: imageInvoke?.signal
+      source: "desktop", validateChatDocument, attachmentOwner: event.sender.id, signal: imageInvoke?.signal
     })
       .then((handle) => {
         void handle.completion.finally(imageInvoke?.release).catch((error) => {

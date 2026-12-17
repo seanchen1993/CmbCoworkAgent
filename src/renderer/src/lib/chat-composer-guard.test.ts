@@ -7,7 +7,7 @@ import { chatUploadLabel, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHAR
 import { renderToStaticMarkup } from "react-dom/server"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
-import { canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
+import { canDismissImageReview, canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
 import { referencedDesignSnapshots } from "./design-attachment-handoff"
 import { createElectronStream } from "./electron-stream"
 import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
@@ -350,6 +350,7 @@ it("keeps a classic legacy approval resume attributable after switching to compa
 it.each([
   ["accepted", "old-A", "succeeded", undefined, true, false],
   ["missing", "old-A", "succeeded", undefined, true, false],
+  ["missing", "old-A", "unknown", "committed-guide", true, false],
   ["missing", undefined, "succeeded", undefined, true, false],
   ["accepted", "old-A", "failed", undefined, true, false],
   ["failed", undefined, "failed", undefined, true, false],
@@ -414,7 +415,7 @@ it.each([
     LEGACY_FROZEN_MODEL_ERROR: "legacy frozen model unavailable",
     deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(),
     imageSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
-    isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(),
+    isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(), markImageReview: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), recordCompactTurnOutcome,
     currentModel: "new-B", models: [
       { id: "new-B", available: true, inputModalities: ["text", "image"] },
@@ -453,6 +454,15 @@ it.each([
         model_id: modelId, agent_mode: "workflow", legacy_frozen_image_replay: true,
         chat_images: queued.chatImages } } }))
   } else expect(send).not.toHaveBeenCalled()
+  if (terminalStatus === "unknown") {
+    await submit(queued)
+    expect(send).toHaveBeenCalledOnce()
+    expect(bindings.markImageReview).toHaveBeenCalledWith(queued.id, true)
+    expect(bindings.setImageQueueError).not.toHaveBeenCalled()
+    expect(bindings.setError).not.toHaveBeenCalled()
+    expect(deleted).not.toHaveBeenCalled()
+    return
+  }
   if (terminalStatus === "failed") {
     expect(recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(guideId ?? queued.id, "failed")
     expect(bindings.setError).toHaveBeenCalledWith("图片消息已接纳，但本次运行失败，请查看会话记录。")
@@ -461,6 +471,52 @@ it.each([
   expect(bindings.loadResolvedAgentMode).not.toHaveBeenCalled()
   expect(deleted).toHaveBeenCalledWith(queued.id)
 })
+
+it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as const)(
+  "rechecks the scoped receipt before acknowledging a disconnected submission (%s)", async result => {
+    const message = { id: "frozen", chatImages: [{ id: "history-asset" }], imageDelivery: {
+      workspacePath: "/work", incarnation: "inc", frozen: { attachmentDelivery: {} }
+    } }
+    const currentThreadIdRef = { current: "thread" }
+    const status = vi.fn(async () => {
+      if (result === "stale") currentThreadIdRef.current = "other"
+      if (result === "offline") throw Error("private transport diagnostics")
+      return result === "stale" ? "unknown" : result
+    })
+    const updateImageOwners = vi.fn()
+    const bindings = {
+      canDismissImageReview, currentThreadIdRef, threadId: "thread", managedTurn: undefined,
+      imageReceiptCandidates: [message], unconfirmedImageIds: new Set([message.id]),
+      workspacePath: "/work", workspacePathRef: { current: "/work" }, managedTurnRef: { current: null },
+      isSameGitWorkspacePath: (a: string, b: string) => a === b, isActiveImageReceipt,
+      readOnlyRef: { current: false }, chatViewMountedRef: { current: true },
+      editingImageIds: new Set(), parkingImageIds: new Set(), imageSendPhases: new Map(),
+      getQueuedMessage: () => message, setError: vi.fn(), setQueuePumpTick: vi.fn(),
+      markImageReview: vi.fn(), setCheckedImageReceiptKey: vi.fn(), clearImageQueueError: vi.fn(),
+      threadContext: { getThreadState: () => ({ draftAttachments: [] }) }, attachmentImages: vi.fn(),
+      toast: { error: vi.fn(), message: vi.fn() },
+      deleteQueuedMessage: vi.fn((_id: string, callback: () => void) => callback()),
+      window: { api: { file: { chatImageSubmissionStatus: status, updateImageOwners } } }
+    }
+    const script = ts.transpileModule(`const remove = ${findCallback("handleDeleteQueuedMessage")}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const remove = new Function(...Object.keys(bindings), script + "\nreturn remove")(...Object.values(bindings))
+    await remove(message, true)
+    const scope = { threadId: "thread", workspacePath: "/work", incarnation: "inc", messageId: message.id }
+    expect(status).toHaveBeenCalledExactlyOnceWith(scope)
+    expect(bindings.editingImageIds.size).toBe(0)
+    expect(bindings.setError).not.toHaveBeenCalled()
+    if (result === "unknown") {
+      expect(bindings.deleteQueuedMessage).toHaveBeenCalledOnce()
+      expect(updateImageOwners).toHaveBeenCalledExactlyOnceWith({ ...scope, action: "unpin" })
+    } else {
+      expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+      expect(updateImageOwners).not.toHaveBeenCalled()
+    }
+    if (result === "offline") expect(bindings.toast.error).toHaveBeenCalledWith("无法更新附件状态，请稍后再试。")
+    else expect(bindings.toast.error).not.toHaveBeenCalled()
+  })
 
 it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   "keeps queued text when the replacement model is smaller (V2=%s, chars=%s)", async (ordered, chars) => {

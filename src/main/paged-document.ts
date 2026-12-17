@@ -17,7 +17,8 @@ export class PagedDocument {
   constructor(
     readonly images: DocumentImages,
     readonly check: () => void,
-    readonly preview: boolean
+    readonly preview: boolean,
+    private readonly textLimit = MAX_ATTACHMENT_TOTAL_CHARS
   ) {}
 
   page(number: number, label: string) {
@@ -31,11 +32,11 @@ export class PagedDocument {
     return true
   }
 
-  append(value: string, authored = false) {
-    if (this.preview || !value) return
+  append(value: string, authored = false, atomic = false) {
+    if (this.preview || this.truncated || !value) return
     // Keep ordinals stable beyond the text budget without accumulating all page text.
-    const remaining = MAX_ATTACHMENT_TOTAL_CHARS + 1 + MAX_FIGURES * 64 - this.content.length
-    if (remaining <= 0) {
+    const remaining = this.textLimit + 1 + MAX_FIGURES * 64 - this.content.length
+    if (remaining <= 0 || (atomic && value.length > remaining)) {
       this.truncated = true
       return
     }
@@ -43,7 +44,10 @@ export class PagedDocument {
       const index = value.search(/\S/u)
       if (index >= 0) this.firstAuthorOffset = this.content.length + index
     }
-    this.content += value.slice(0, remaining)
+    if (value.length > remaining) this.truncated = true
+    const split = this.truncated && /[\uD800-\uDBFF]/.test(value[remaining - 1]) &&
+      /[\uDC00-\uDFFF]/.test(value[remaining])
+    this.content += value.slice(0, split ? remaining - 1 : remaining)
   }
 
   async figure(mime: string, read: () => Promise<Buffer>) {
@@ -52,7 +56,7 @@ export class PagedDocument {
       this.images.omit("仅处理前 32 个图像候选")
       return
     }
-    this.append(await this.images.addAsync(mime, read))
+    this.append(await this.images.addAsync(mime, read), false, true)
     this.check()
   }
 }

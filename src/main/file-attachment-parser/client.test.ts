@@ -1,3 +1,5 @@
+import { createRequire } from "node:module"
+import { visualPdf } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -7,7 +9,7 @@ import { build } from "esbuild"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../shared/file-attachment"
 import { closeFileAttachmentParserWorker, FileAttachmentParserClient, getFileAttachmentParserClient } from "./client"
-import { FILE_ATTACHMENT_PARSE_CANCELLED } from "./protocol"
+import { FILE_ATTACHMENT_PARSE_CANCELLED, MAX_DRAFT_PREVIEW_CHARS, type CaptureDraftPreview } from "./protocol"
 import { FILE_ATTACHMENT_PARSE_TIMEOUT } from "./protocol"
 
 let workerBuildDirectory = ""
@@ -24,6 +26,16 @@ beforeAll(async () => {
     bundle: true,
     platform: "node",
     format: "cjs",
+    // The worker is bundled in TEMP. Resolve the native decoder and PDFium WASM from the project.
+    define: { "import.meta.url": JSON.stringify(import.meta.url) },
+    plugins: [{
+      name: "test-native-decoder",
+      setup(builder) {
+        builder.onResolve({ filter: /^sharp$/ }, () => ({
+          path: createRequire(import.meta.url).resolve("sharp"), external: true
+        }))
+      }
+    }],
     target: "node22"
   })
 })
@@ -55,6 +67,59 @@ function textBytes(value: string): ArrayBuffer {
 }
 
 describe("file attachment parser worker", () => {
+  it("returns only an independent, bounded reading copy beside an unchanged model excerpt", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    const long = "长".repeat(120_000) + "TAIL"
+    const source = () => ({ kind: "bytes" as const, fileName: "log.txt", bytes: textBytes(long),
+      chatFile: true as const, fairText: true as const })
+    const model = await client.parse(source(), 2, "plain")
+    const actual = await client.parse(source(), 2, "preview", false, undefined, read)
+    expect(actual).toEqual(model)
+    expect(actual.content).toBe("长长")
+    expect(read.mock.calls[0][0]).toEqual({ content: long, truncated: false })
+    const oversized = "x".repeat(MAX_DRAFT_PREVIEW_CHARS - 1) + "🙂"
+    await client.parse({ ...source(), bytes: textBytes(oversized) }, 2, "large", false, undefined, read)
+    expect(read.mock.calls[1][0].content.length).toBe(MAX_DRAFT_PREVIEW_CHARS - 1)
+    expect(read.mock.calls[1][0].truncated).toBe(true)
+    const binary = await client.parse({ kind: "bytes", chatFile: true, bytes: textBytes("binary"), fileName: "old.doc" }, 2, "info", false, undefined, read)
+    expect(binary.fileInfoOnly).toBe(true)
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it("retains parser-owned inline anchors after an authored lookalike and a tiny model excerpt", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    const result = await client.parse({
+      kind: "bytes", fileName: "body.html", chatFile: true,
+      bytes: textBytes("<p>【图 1】before<img src='data:image/png;base64,AAAA'>after</p>")
+    }, 2, "html", true, undefined, read)
+    expect(result.content.length).toBeLessThanOrEqual(2)
+    const draft = read.mock.calls[0][0]
+    expect(draft.figureAnchors).toHaveLength(1)
+    const first = draft.figureAnchors![0]
+    expect(draft.content.slice(0, first.start)).toContain("【图 1】before")
+    expect(draft.content.slice(first.end)).toContain("after")
+    expect(draft.truncated).toBe(false)
+  })
+
+  it("transfers the accepted PDF only to a requested preview and never for metadata-only inputs", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    const pdf = visualPdf(2)
+    const source = () => ({ kind: "bytes" as const, chatFile: true as const, fileName: "report.pdf",
+      bytes: Uint8Array.from(pdf).buffer })
+    const ordinary = await client.parse(source(), 9, "pdf-model", true)
+    const visual = await client.parse(source(), 9, "pdf-preview", true, undefined, read)
+    expect(ordinary).toEqual(visual)
+    expect(ordinary).not.toHaveProperty("pdf")
+    expect(read.mock.calls[0][0].content).toContain("D3_PAGE_2")
+    expect(Buffer.from(read.mock.calls[0][1]!)).toEqual(pdf)
+    const invalid = await client.parse({ ...source(), bytes: textBytes("not a pdf") }, 9, "fake", true, undefined, read)
+    expect(invalid.fileInfoOnly).toBe(true)
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
   it("isolates history preview parsing from upload worker cancellations and shutdown", async () => {
     const upload = getFileAttachmentParserClient()
     const preview = getFileAttachmentParserClient("preview")
@@ -119,8 +184,11 @@ describe("file attachment parser worker", () => {
     text.fill("x")
     text.write("<p>Start &amp; ")
     text.write("</p>", text.length - 4)
+    const read = vi.fn<CaptureDraftPreview>()
     const file = await client.parse({ kind: "bytes", fileName: "text.html", bytes },
-      MAX_ATTACHMENT_TOTAL_CHARS, "large-html")
+      MAX_ATTACHMENT_TOTAL_CHARS, "large-html", false, undefined, read)
+    expect(read.mock.calls[0][0].truncated).toBe(true)
+    expect(read.mock.calls[0][0].content.length).toBeLessThanOrEqual(MAX_DRAFT_PREVIEW_CHARS)
     expect(file.content.startsWith("Start & x")).toBe(true)
     expect(file.content).toHaveLength(MAX_ATTACHMENT_TOTAL_CHARS)
     expect(file.truncated).toBe(true)

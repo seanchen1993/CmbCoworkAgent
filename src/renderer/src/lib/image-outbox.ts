@@ -1,5 +1,5 @@
 import type { ThreadState } from "./thread-context"
-import type { QueuedMessage } from "../types"
+import type { Message, QueuedMessage } from "../types"
 import type { ChatImageSubmissionStatus } from "../../../shared/file-attachment"
 
 const preparing = new Set<string>()
@@ -140,13 +140,32 @@ export type ImageSendPhase = "preparing" | "submitted" | "accepted"
 
 /** A durable recovery record can coexist with the in-flight turn. */
 export function imageQueuePresentation(
-  entry: QueuedMessage, phase: ImageSendPhase | undefined, canSendImmediately: boolean
+  entry: QueuedMessage, phase: ImageSendPhase | undefined, canSendImmediately: boolean,
+  receipt?: "checking" | "review"
 ) {
   if (!entry.imageDelivery) return "queued"
+  if (receipt === "review" || (receipt === "checking" && !phase)) return receipt
   if (phase === "accepted") return "hidden"
   if (phase === "submitted") return "sending"
   if (canSendImmediately && (phase === "preparing" || entry.imageDelivery.immediate)) return "preparing"
   return "queued"
+}
+
+/** A durable user bubble proves local admission, not receipt by the model.
+ * Preserve only existing recovery records, never recreate one from history. */
+export function shouldRetainImageReview(
+  entry: QueuedMessage,
+  durable: readonly Pick<Message, "role" | "id" | "attachmentDeliveryStatus">[]
+): boolean {
+  return Boolean(entry.imageDelivery?.frozen?.attachmentDelivery) &&
+    durable.some(row => row.role === "user" && row.id === entry.id &&
+      (row.attachmentDeliveryStatus === "unknown" || row.attachmentDeliveryStatus === "pending" ||
+        row.attachmentDeliveryStatus === undefined))
+}
+
+/** Acknowledge only the local recovery item. Never replay or consume a changed receipt. */
+export function canDismissImageReview(status: ChatImageSubmissionStatus): boolean {
+  return status === "unknown" || status === "missing"
 }
 
 export function isActiveImageReceipt(status: ChatImageSubmissionStatus | undefined):

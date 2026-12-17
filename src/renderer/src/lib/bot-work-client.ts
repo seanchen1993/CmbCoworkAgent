@@ -92,6 +92,15 @@ export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
       owner(botId, groupId)
       return client.attachFileBytes(botId, files, maxChars, undefined, work.id)
     },
+    ...(client.previewDocument ? {
+      previewDocument: (scope: import("../../../shared/attachment-preview").BotPreviewScope,
+        query: import("../../../shared/attachment-preview").SentDocumentQuery) => {
+        if (scope.kind !== "message" || (scope.workId !== undefined && scope.workId !== work.id))
+          throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+        owner(scope.botId)
+        return client.previewDocument!({ ...scope, workId: work.id }, query)
+      }
+    } : {}),
     ...(client.previewFigures ? {
       previewFigures: (scope: import("../../../shared/attachment-preview").BotPreviewScope,
         query: import("../../../shared/attachment-preview").PreviewQuery) => {
