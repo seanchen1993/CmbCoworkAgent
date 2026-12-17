@@ -1,5 +1,5 @@
 import { createFileJobsBridge } from "./file-jobs"
-import type { SidebarGuard, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
 import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
@@ -1199,8 +1199,10 @@ const api = {
       ipcRenderer.on("threads:sidebar-invalidated", listener)
       return () => { ipcRenderer.removeListener("threads:sidebar-invalidated", listener) }
     },
-    sidebarPreferences: (): Promise<SidebarPreferences> =>
-      ipcRenderer.invoke("threads:sidebar-preferences"),
+    sidebarPreferences: (includeLastChat?: boolean): Promise<SidebarPreferences> =>
+      ipcRenderer.invoke("threads:sidebar-preferences", includeLastChat),
+    rememberSidebarChat: (target: SidebarIdentity, session: string): Promise<void> =>
+      ipcRenderer.invoke("threads:sidebar-remember", target, session),
     sidebarChange: (request: SidebarWrite): Promise<SidebarPreferences> =>
       ipcRenderer.invoke("threads:sidebar-change", request),
     sidebarPage: (query: SidebarQuery, session: string): Promise<ThreadSummaryPage> =>
