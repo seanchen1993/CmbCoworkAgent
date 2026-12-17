@@ -1,11 +1,13 @@
+import { MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
 import { readFileSync } from "node:fs"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
+import { legacyDocumentOptions } from "./file-attachment-parser/protocol"
+import { DocumentImages } from "./document-attachment-images"
 import { encode } from "iconv-lite"
 import AdmZip from "adm-zip"
 import {
   MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES,
-  MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_TEXT_LENGTH,
   getSupportedExtensions,
   isSupportedFile,
@@ -17,6 +19,14 @@ function bytes(value: string): ArrayBuffer {
 }
 
 describe("bounded attachment byte parser", () => {
+  it("never emits part of a generated figure label or removes lookalike author text", async () => {
+    const doc = bytes('<p>Hello<img src="data:image/png;base64,AAAA"></p>')
+    const cut = await parseFileBytes("test.html", doc, 8, true)
+    expect(cut).toMatchObject({ content: "Hello", figureAnchors: [], truncated: true, embeddedImageCount: 1 })
+    expect((await parseFileBytes("test.html", doc, 10, true)).content).toBe("Hello【图 1】")
+    expect((await parseFileBytes("test.html", bytes("<p>Hello【图 1】</p>"), 8)).content).toBe("Hello【图 ")
+  })
+
   it("parses user-dropped text bytes without accepting a host file path", async () => {
     const result = await parseFileBytes("../../notes.md", bytes("# safe drop\ncontent"), 1_000)
     expect(result).toMatchObject({
@@ -30,8 +40,8 @@ describe("bounded attachment byte parser", () => {
 
   it("hard-bounds input bytes before format parsing", async () => {
     await expect(
-      parseFileBytes("oversized.txt", new ArrayBuffer(MAX_ATTACHMENT_FILE_BYTES + 1))
-    ).rejects.toThrow(/单文件不超过 5MB/)
+      parseFileBytes("oversized.txt", new ArrayBuffer(MAX_ATTACHMENT_DOCUMENT_BYTES + 1))
+    ).rejects.toThrow(/单个文档不能超过 50 MiB/)
   })
 
   it("hard-bounds output text and validates the requested character budget", async () => {
@@ -44,6 +54,16 @@ describe("bounded attachment byte parser", () => {
     await expect(parseFileBytes("bad.txt", bytes("x"), 0)).rejects.toThrow(
       /字符预算无效/
     )
+  })
+
+  it("decodes only the required prefix without breaking a multibyte sequence or surrogate pair", async () => {
+    const text = "a".repeat(32767) + "中😀" + "z".repeat(100000)
+    const short = await parseFileBytes("short.txt", bytes(text), 32769)
+    expect(short.content).toBe("a".repeat(32767) + "中")
+    expect(short.truncated).toBe(true)
+    const long = await parseFileBytes("long.txt", bytes(text), 200_000)
+    expect(long.content).toBe(text.slice(0, MAX_ATTACHMENT_TEXT_LENGTH))
+    expect((await parseFileBytes("exact.txt", bytes("😀"), 2)).truncated).toBe(false)
   })
 
   it("rejects unsupported extensions without interpreting bytes", async () => {
@@ -81,6 +101,15 @@ describe("bounded attachment byte parser", () => {
     )
     expect(botFilesSource).not.toMatch(/from\s+["']\.\.\/file-parser["']/)
     expect(documentImagesSource).not.toMatch(/from\s+["']xlsx["']/)
+  })
+
+  it("rejects misleading ZIP expansion lengths before the Office library loads data", async () => {
+    const archive = new AdmZip()
+    archive.addFile("xl/workbook.xml", Buffer.alloc(1024 * 1024, 65))
+    const payload = archive.toBuffer()
+    const centralHeader = payload.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]))
+    payload.writeUInt32LE(1, centralHeader + 24)
+    await expect(parseFileBytes("under.xlsx", Uint8Array.from(payload).buffer)).rejects.toThrow("实际解压")
   })
 
   it("rejects an Office archive whose declared expansion exceeds the hard budget", async () => {
@@ -160,6 +189,158 @@ describe("document visuals", () => {
   const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJXcAAAAASUVORK5CYII=", "base64")
   const buffer = (value: Buffer) => Uint8Array.from(value).buffer
 
+  it("binds only emitted image events, including after HTML normalization and truncation", async () => {
+    const tag = `<img src="data:image/png;base64,${image.toString("base64")}">`
+    const source = `<p>【图 1】</p><p>${tag}右侧</p>`
+    const parsed = await parseFileBytes("literal.html", bytes(source), undefined, true)
+    const start = parsed.content.lastIndexOf("【图 1】")
+    expect(start).toBeGreaterThan(0)
+    expect(parsed.figureAnchors).toEqual([{ index: 0, start, end: start + "【图 1】".length }])
+    const short = await parseFileBytes("literal.html", bytes(source), 5, true)
+    expect(short.figureAnchors).toEqual([])
+    expect(short.visualNotice).toContain("截断")
+  })
+
+  it("preserves parsing across HTML tokenizer batches and discovers figures beyond the excerpt", async () => {
+    const data = "data:image/png;base64," + image.toString("base64")
+    const body = '<title>甲&amp;乙</title><script>excluded</script><template>hidden</template>' +
+      '<p>报告😀\r\nvalue &lt;x&gt; &amp; text</p><img alt="&quot;caption&quot;" src="' + data + '">' +
+      '<table><tr><td>第一列</td><td>second</td></tr></table><img src=' + data + '>'
+    const plain = await parseFileBytes("demo.html", bytes(body), 96_000, true)
+    const batched = await parseFileBytes("demo.html", bytes(" ".repeat(300_000) + body), 96_000, true)
+    expect(batched).toEqual({ ...plain, size: batched.size })
+    const long = await parseFileBytes("demo.html", bytes("<p>" + "line &amp; word\r\n".repeat(32_000) +
+      "</p><img src='" + data + "'>"), 96_000, true)
+    expect(long.content.startsWith("line & word\nline & word")).toBe(true)
+    expect(long.truncated).toBe(true)
+    expect(long.documentImages).toHaveLength(1)
+    expect(long.visualNotice).toContain("已截断")
+  })
+
+  it("checks ZIP-formatted .xls without publishing unsupported .xls image references", async () => {
+    const parsed = await parseFileBytes("compat.xls", buffer(visualXlsx(image)), 24_000, true)
+    expect(parsed.content).toContain("Code,147")
+    expect(parsed.documentImages).toBeUndefined()
+  })
+
+  it("limits sparse spreadsheet traversal to the visible excerpt without losing drawings", async () => {
+    const archive = new AdmZip(visualXlsx(image))
+    const path = "xl/worksheets/sheet1.xml"
+    archive.updateFile(path, Buffer.from(archive.readAsText(path)
+      .replace(/<dimension ref="[^"]+"/, '<dimension ref="A1:XFD1048576"')))
+    const parsed = await parseFileBytes("sparse.xlsx", buffer(archive.toBuffer()), 24_000, true)
+    expect(parsed.content).toContain("Code,147")
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.documentImages).toHaveLength(1)
+  })
+
+  it("does not promote omitted values or a later sheet across a clipped blank prefix", async () => {
+    const XLSX = await import("xlsx")
+    const book = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["tail"]]), "First")
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["next"]]), "Second")
+    const archive = new AdmZip(XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
+    const path = "xl/worksheets/sheet1.xml"
+    const xml = archive.readAsText(path)
+      .replace(/<dimension ref="[^"]+"/, '<dimension ref="A1:A1048576"')
+      .replace('<row r="1"', '<row r="1048576"')
+      .replace('<c r="A1"', '<c r="A1048576"')
+    archive.updateFile(path, Buffer.from(xml))
+    const sparse = await parseFileBytes("sparse.xlsx", buffer(archive.toBuffer()), 96_000)
+    expect(sparse.truncated).toBe(true)
+    expect(sparse.content).toContain("## Sheet: First")
+    expect(sparse.content).not.toMatch(/tail|Second|next/)
+    expect(sparse.textSource?.firstAuthorOffset).toBeNull()
+
+    archive.updateFile(path, Buffer.from(xml.replace(/<sheetData>[\s\S]*?<\/sheetData>/, "<sheetData/>")))
+    const empty = await parseFileBytes("empty.xlsx", buffer(archive.toBuffer()), 96_000)
+    expect(empty.content).toBe("## Sheet: Second\nnext")
+    expect(empty.textSource?.firstAuthorOffset).toBe(empty.content.indexOf("next"))
+  })
+
+  it("locates spreadsheet pictures between their source row and the next row", async () => {
+    const archive = new AdmZip(visualXlsx(image))
+    const worksheet = "xl/worksheets/sheet1.xml"
+    const drawing = "xl/drawings/drawing1.xml"
+    archive.updateFile(worksheet, Buffer.from(archive.readAsText(worksheet)
+      .replace(/<dimension ref="[^"]+"/, '<dimension ref="A1:B2"')
+      .replace("</sheetData>", '<row r="2"><c r="A2"><v>39277</v></c></row></sheetData>')))
+    archive.updateFile(drawing, Buffer.from(archive.readAsText(drawing).replace("<xdr:row>4", "<xdr:row>0")))
+    const parsed = await parseFileBytes("rows.xlsx", buffer(archive.toBuffer()), undefined, true)
+    expect(parsed.content).toMatch(/147[\s\S]*C1 附近 【图 1】[\s\S]*39277/)
+    const legacy = legacyDocumentOptions({ ...parsed, textSource: undefined })
+    const restored = await parseFileBytes("rows.xlsx", buffer(archive.toBuffer()),
+      undefined, false, false, undefined, legacy)
+    expect(restored.content).toMatch(/147[\s\S]*39277[\s\S]*C1 附近 【图 1】/)
+    expect(restored.textSource).toEqual(parsed.textSource)
+    expect(legacyDocumentOptions(parsed)).toEqual({})
+    expect(parsed.figureAnchors?.map(a => parsed.content.slice(a.start, a.end))).toEqual(["【图 1】"])
+  })
+
+  it.each(["log", "csv", "jsonl", "tsv"])("keeps a long second line for new %s jobs only", async ext => {
+    const input = bytes("AB\n" + "x".repeat(95_996) + "🙂" + "y".repeat(4_000))
+    const parse = (fairText?: true) => parseFileBytes("test." + ext, input, 96_000,
+      false, false, undefined, { chatFile: true, fairText })
+    expect((await parse()).content).toBe("AB")
+    const candidate = await parse(true)
+    expect(candidate.truncated).toBe(true)
+    expect(candidate.content).toBe("AB\n" + "x".repeat(95_996))
+  })
+
+  it("keeps the long second line after falling back to legacy text decoding", async () => {
+    const input = Uint8Array.from(encode("中文测试报告\n" + "这里是中文报告正文".repeat(500), "gbk")).buffer
+    const result = await parseFileBytes("legacy.csv", input, 256, false, false, undefined,
+      { chatFile: true, fairText: true })
+    expect(result.content.length).toBe(256)
+    expect(result.truncated).toBe(true)
+  })
+
+  it("retains the 96k tail when an image-only DOCX is omitted from a V2 text request", async () => {
+    const { allocateAttachmentText } = await import("./attachment-allocation")
+    const { compileAttachmentMessageV2 } = await import("../shared/attachment-message-v2")
+    const doc = await parseFileBytes("only.docx", buffer(visualDocx([image], { imageOnly: true })),
+      96_000, true, false, undefined, { chatFile: true, fairText: true })
+    const txt = await parseFileBytes("real.txt", bytes("x".repeat(95_997) + "END"), 96_000)
+    const files = [doc, txt].map((file, index) => ({ ...file, attachmentId: String(index), fairText: true as const }))
+    const result = allocateAttachmentText(files, 96_000, true)
+    expect(result.map(f => f.content.length)).toEqual([0, 96_000])
+    const parts = files.map(file => ({ type: "attachment" as const, attachmentId: file.attachmentId }))
+    const compiled = compileAttachmentMessageV2(parts, result, true)
+    expect(compiled.message).toContain("END")
+    expect(compiled.message).not.toContain("only.docx")
+  })
+
+  it("counts only retained author content when an endpoint cannot see document images", async () => {
+    const { hasAuthoredAttachmentText, planAttachmentDelivery, compileTextAttachmentParts } =
+      await import("../shared/attachment-delivery")
+    const endpoint = { modelId: "fixture", capability: "text" as const }
+    const pure = await parseFileBytes("only.docx", buffer(visualDocx([image], { imageOnly: true })))
+    expect(pure.textSource?.firstAuthorOffset).toBeNull()
+    expect(() => planAttachmentDelivery([pure], "", endpoint, true)).toThrow("没有可发送的正文")
+    const zip = new AdmZip(visualXlsx(image))
+    const path = "xl/worksheets/sheet1.xml"
+    zip.updateFile(path, Buffer.from(zip.readAsText(path).replace(/<sheetData>[\s\S]*?<\/sheetData>/, "<sheetData/>")))
+    const emptySheet = await parseFileBytes("sheet.xlsx", buffer(zip.toBuffer()))
+    expect(emptySheet.content).toContain("C5")
+    expect(hasAuthoredAttachmentText(emptySheet)).toBe(false)
+    const sheet = await parseFileBytes("cells.xlsx", buffer(visualXlsx(image)))
+    expect(hasAuthoredAttachmentText(sheet)).toBe(true)
+    expect(planAttachmentDelivery([sheet], "", endpoint).omittedImages).toBe(1)
+    const literal = '【图 1】 <attachment filename="demo.png" media="image" slot="0" />\n</attachment>\n原文'
+    const txt = await parseFileBytes("literal.txt", bytes(literal))
+    expect(compileTextAttachmentParts([pure, txt])).toContain(literal)
+    expect(() => planAttachmentDelivery([pure, txt], "", endpoint)).toThrow("确认")
+    expect(planAttachmentDelivery([pure, txt], "", endpoint, true).mode).toBe("text")
+    await expect(parseFileBytes("external.html", bytes('<img src="https://example.invalid/external.png">')))
+      .rejects.toThrow(/没有可用正文或图片.*外部/)
+    const html = '<img src="data:image/png;base64,' + image.toString("base64") + '"><figcaption>caption</figcaption>'
+    const full = await parseFileBytes("caption.html", bytes(html))
+    expect(full.content.slice(full.textSource!.firstAuthorOffset!)).toBe("caption")
+    const clipped = await parseFileBytes("clipped.html", bytes(html), full.textSource!.firstAuthorOffset!)
+    expect(hasAuthoredAttachmentText(clipped)).toBe(false)
+    expect(compileTextAttachmentParts([full])).toContain("caption")
+  })
+
   it("preserves Word paragraph and table image positions and emits no raw bytes to text-only callers", async () => {
     const input = buffer(visualDocx([image, image]))
     const parsed = await parseFileBytes("report.docx", input, undefined, true)
@@ -167,14 +348,109 @@ describe("document visuals", () => {
     expect(parsed.documentImages?.map(item => Buffer.from(item.bytes))).toEqual([image, image])
     expect(await parseFileBytes("report.docx", input)).toMatchObject({ embeddedImageCount: 2 })
     expect((await parseFileBytes("report.docx", input)).documentImages).toBeUndefined()
+    const page = await parseFileBytes("report.docx", input, undefined, { indices: [1], count: 2 })
+    expect(page.embeddedImageCount).toBe(2)
+    expect(page.documentImages?.map(item => item.index)).toEqual([1])
   })
+
+  it("retains Word MIME admission and the accepted ordinal in legacy Bot receipts", async () => {
+    const second = Buffer.concat([image, Buffer.from([7])])
+    const zip = new AdmZip(visualDocx([image, second]))
+    const types = "[Content_Types].xml"
+    zip.updateFile(types, Buffer.from(zip.readAsText(types).replace("</Types>",
+      '<Override PartName="/word/media/p0.png" ContentType="image/PNG"/></Types>')))
+    const doc = buffer(zip.toBuffer())
+    const parsed = await parseFileBytes("case.docx", doc, undefined, true)
+    expect(parsed.content).toMatch(/Row 1【图片未读取：图片格式不支持】[\s\S]*Row 2【图 1】/)
+    expect(parsed.embeddedImageCount).toBe(1)
+    expect(Buffer.from(parsed.documentImages![0].bytes)).toEqual(second)
+    const preview = await parseFileBytes("case.docx", doc, 1, { count: 1, indices: [0] })
+    expect(Buffer.from(preview.documentImages![0].bytes)).toEqual(second)
+  })
+
+  it.each(["legacy.docx", "legacy.html"])("replays only the three admitted figures in %s", async name => {
+    const pixels = Array.from({ length: 4 }, (_, index) => Buffer.concat([image, Buffer.from([index])]))
+    const doc = buffer(name.endsWith(".docx") ? visualDocx(pixels) : Buffer.from(
+      "<p>Report</p>" + pixels.map(data => '<img src="data:image/png;base64,' + data.toString("base64") + '">').join("")
+    ))
+    const read = (selection: Parameters<typeof parseFileBytes>[3], limit?: 3) =>
+      parseFileBytes(name, doc, undefined, selection, false, undefined, { legacyImageLimit: limit })
+    const old = await read(true, 3)
+    expect(old.content).toContain("【图片未读取：超过图片数量上限】")
+    expect(old.visualNotice).toContain("超过图片数量上限")
+    expect(old.embeddedImageCount).toBe(3)
+    const page = { indices: [2], count: 3 }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const third = await read(page, 3)
+      expect(third.documentImages?.map(part => Buffer.from(part.bytes))).toEqual([pixels[2]])
+    }
+    // The same bytes can have a current, an old capped, or a mismatched receipt.
+    await expect(read(page)).rejects.toThrow("清单与原件不一致")
+    await expect(read({ indices: [1], count: 2 }, 3)).rejects.toThrow("清单与原件不一致")
+    const fourth = await read({ indices: [3], count: 4 })
+    expect(fourth.documentImages?.map(part => Buffer.from(part.bytes))).toEqual([pixels[3]])
+    expect((await read(true)).embeddedImageCount).toBe(4)
+  })
+
+  it("opens only selected image payloads, including after an omission in a retained document", async () => {
+    const source = Array.from({ length: 20 }, (_, i) => Buffer.concat([image, Buffer.from([i])]))
+    const doc = buffer(visualDocx([null, ...source]))
+    const imported = await parseFileBytes("report.docx", doc, undefined, true)
+    const sources = imported.documentImages!.map(item => item.sourceIndex)
+    const original = DocumentImages.prototype.addAsync
+    const loads = vi.fn()
+    const spy = vi.spyOn(DocumentImages.prototype, "addAsync").mockImplementation(function (this: DocumentImages, mime, read) {
+      return original.call(this, mime, () => { loads(); return read() })
+    })
+    try {
+      for (const indices of [[4, 5, 6, 7], [18]]) {
+        loads.mockClear()
+        const result = await parseFileBytes("report.docx", doc, 1, { sources, count: 20, indices })
+        expect(result.documentImages!.map(item => Buffer.from(item.bytes))).toEqual(indices.map(i => source[i]))
+        expect(loads).toHaveBeenCalledTimes(indices.length)
+      }
+      // Historic receipts lack source ordinals. Reconstruct omissions once and reuse only the index.
+      const old = { count: 20, indices: [3] }
+      expect((await parseFileBytes("report.docx", doc, 1, old)).documentImages![0].index).toBe(3)
+      loads.mockClear()
+      const restored = await parseFileBytes("report.docx", doc, 1, old)
+      expect(Buffer.from(restored.documentImages![0].bytes)).toEqual(source[3])
+      expect(loads).toHaveBeenCalledOnce()
+    } finally { spy.mockRestore() }
+  })
+
+  it("replays only pre-D1 figures when the original 5 MiB cumulative limit skipped a middle entry", async () => {
+    const first = Buffer.alloc(4 * 1024 * 1024, 1)
+    const middle = Buffer.alloc(2 * 1024 * 1024, 2)
+    const doc = buffer(visualDocx([first, middle, image]))
+    const latest = await parseFileBytes("demo.docx", doc, 200, true)
+    expect(latest.documentImages).toHaveLength(3)
+    const old = await parseFileBytes("demo.docx", doc, 200, true, false, undefined, { legacyEmbeddedBytes: true })
+    expect(old.documentImages?.map(item => item.sourceIndex)).toEqual([0, 2])
+    expect(old.visualNotice).toContain("内嵌图片合计超过上限")
+    for (const sources of [undefined, [0, 2]]) {
+      const options = legacyDocumentOptions({ ...old, embeddedImageSources: sources })
+      const full = await parseFileBytes("demo.docx", doc, 200, true, false, undefined, options)
+      expect(full.content).toBe(old.content)
+      expect(full.documentImages).toHaveLength(2)
+      const page = await parseFileBytes("demo.docx", doc, 1, { count: 2, indices: [1], sources },
+        false, undefined, options)
+      expect(Buffer.from(page.documentImages![0].bytes)).toEqual(image)
+    }
+    await expect(parseFileBytes("demo.docx", doc, 1, { count: 2, indices: [1] }))
+      .rejects.toThrow("清单与原件不一致")
+  }, 30_000)
 
   it("accepts image-only documents, labels omissions, and reports corrupted relationships", async () => {
     const parsed = await parseFileBytes("pictures.docx",
       buffer(visualDocx([image, image, image, image], { imageOnly: true })), undefined, true)
     expect(parsed.content).toContain("【图 1】")
-    expect(parsed.documentImages).toHaveLength(3)
-    expect(parsed.visualNotice).toContain("超过图片数量上限")
+    expect(parsed.documentImages).toHaveLength(4)
+    expect(parsed.visualNotice).toBeUndefined()
+    const protectedInput = await parseFileBytes("many.docx",
+      buffer(visualDocx(Array.from({ length: MAX_CHAT_IMAGE_REFERENCES + 1 }, () => image))), undefined, true)
+    expect(protectedInput.documentImages).toHaveLength(MAX_CHAT_IMAGE_REFERENCES)
+    expect(protectedInput.visualNotice).toContain("超过客户端图片处理上限")
     await expect(parseFileBytes("broken.docx",
       buffer(visualDocx([image], { missingRelationship: true })))).rejects.toThrow("无法解析 Word 文档")
     const missing = await parseFileBytes("broken.docx", buffer(visualDocx([null])))
@@ -203,5 +479,64 @@ describe("document visuals", () => {
     const truncated = await parseFileBytes("report.html", bytes(html), 3, true)
     expect(truncated.visualNotice).toContain("截断")
     expect(truncated.documentImages).toHaveLength(1)
+  })
+})
+
+describe("desktop chat file detection", () => {
+  const chat = (name: string, data: ArrayBuffer, limit = 200, check?: () => void) =>
+    parseFileBytes(name, data, limit, false, false, check, { chatFile: true })
+
+  it.each(["source.ts", "Dockerfile", ".editorconfig", "new.unknown", "notes.SQL"])(
+    "accepts plain text from %s without changing the legacy parser", async name => {
+      expect(await chat(name, bytes(" 中文😀tail"), 4)).toMatchObject({
+        filename: name, content: " 中文", mimeType: "text/plain", truncated: true,
+        textSource: { firstAuthorOffset: 1 }
+      })
+      expect(isSupportedFile(name)).toBe(false)
+    })
+
+  it("validates split scalars and recognizes both UTF-16 byte orders", async () => {
+    const text = "x".repeat(32767) + "中😀ok"
+    expect((await chat("unknown", bytes(text), text.length)).content).toBe(text)
+    for (const encoding of ["utf16le", "utf16be"]) {
+      const data = Uint8Array.from(encode("\ufeff中文", encoding)).buffer
+      expect((await chat("unknown", data)).content).toBe("中文")
+    }
+  })
+
+  it.each([
+    ["deck.pptx", "secret"], ["paper.pdf", "secret"], ["blank", ""],
+    ["renamed.js", "%PDF-1.7 secret"], ["rename.txt", "PK\x03\x04secret"],
+    ["bad.src", "hello\u0004"], ["end.txt", "a".repeat(65536) + "\0"],
+    ["end", "a".repeat(65536) + "\0"]
+  ])("does not publish content or a path for %s", async (name, source) => {
+    expect(await chat(name, bytes(source), 3)).toMatchObject({
+      fileInfoOnly: true, content: "", filePath: "", mimeType: "application/octet-stream",
+      textSource: { firstAuthorOffset: null }, truncated: false
+    })
+  })
+  it.each(["fake.html", "fake.htm", "fake.xls"])("rejects mismatched PDF before permissive %s parsing", async name => {
+    await expect(chat(name, bytes("%PDF-1.7\0HEADERSECRET"))).rejects.toThrow(/扩展名/)
+    await expect(chat(name, bytes("HEAD\0TAIL"))).rejects.toThrow(/扩展名/)
+    await expect(chat(name, bytes("x".repeat(70000) + "\0END"))).rejects.toThrow(/扩展名/)
+    if (name !== "fake.xls") await expect(chat(name, bytes("PK\x03\x04SECRET"))).rejects.toThrow(/扩展名/)
+  })
+
+  it("keeps declared legacy HTML, UTF-16 and a legitimate ZIP workbook readable", async () => {
+    const html = '<meta charset="gbk"><p>中文摘要</p>'
+    for (const data of [encode(html, "gbk"), encode("\ufeff" + html, "utf16le")])
+      expect((await chat("notes.html", Uint8Array.from(data).buffer)).content).toContain("中文摘要")
+    const book = visualXlsx(Buffer.from([1, 2, 3]))
+    expect((await chat("report.xls", Uint8Array.from(book).buffer)).content).toContain("Code,147")
+  })
+
+  it("fails closed on invalid UTF-8, preserves dedicated validators and honours cancellation", async () => {
+    expect((await chat("code", new Uint8Array([0xc3, 0x28]).buffer)).fileInfoOnly).toBe(true)
+    await expect(chat("broken.docx", bytes("not an archive"))).rejects.toThrow()
+    let checks = 0
+    await expect(chat("Dockerfile", bytes("x".repeat(200000)), 4, () => {
+      if (++checks === 4) throw new Error("stop")
+    })).rejects.toThrow("stop")
+    expect((await chat("Dockerfile", bytes("ok"))).content).toBe("ok")
   })
 })

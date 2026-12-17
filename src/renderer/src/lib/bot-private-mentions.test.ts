@@ -9,6 +9,46 @@ import { parseUserVisibleBuiltinBrowserContent } from "../features/builtin-brows
 import { projectPrivateBotMentions } from "./bot-private-mentions"
 
 describe("private Bot history mention projection", () => {
+  it("keeps the selected mention when the authored suffix is a skill example", () => {
+    const example = formatSkillUseBlock({ name: "demo", path: "demo/SKILL.md" })
+    const text = "@A 解释" + example
+    const origin: BotTaskOrigin = { kind: "user", mentions: [
+      { start: 0, end: 2, botId: "selected", label: "A" }
+    ] }
+    const content = [{ type: "text", text, attachmentLayoutVersion: 2 }]
+    expect(projectPrivateBotMentions(origin, content, text).mentions).toEqual(origin.mentions)
+  })
+
+  it("maps a private mention past its duplicate in the filename and a verified quote", () => {
+    const reply = { id: "prior", ordinal: 1, role: "assistant" as const, text: "@A" }
+    const label = "📎 @A.txt"
+    const prefix = formatBotMessageReply("", reply)
+    const text = prefix + label + "@A"
+    const ranges = [[prefix.length, prefix.length + label.length]]
+    const content = [{ type: "text", text, attachmentLayoutVersion: 2, attachmentLabelRanges: ranges }]
+    const origin: BotTaskOrigin = { kind: "user", replyTo: reply, mentions: [
+      { start: prefix.length, end: prefix.length + 2, botId: "selected", label: "A" }
+    ] }
+    expect(projectPrivateBotMentions(origin, content, label + "@A").mentions).toEqual([
+      { start: label.length, end: label.length + 2, botId: "selected", label: "A" }
+    ])
+    expect(projectPrivateBotMentions(origin, content, "@A").mentions).toEqual([])
+    expect(projectPrivateBotMentions(origin, content, "@A", true).mentions).toEqual([
+      { start: 0, end: 2, botId: "selected", label: "A" }
+    ])
+  })
+
+  it("keeps verified mentions next to a typed paperclip when labels move to cards", () => {
+    const label = "📎 @A.txt"
+    const author = "@A 看一下 📎 示例"
+    const block = { type: "text", text: label + author, attachmentLayoutVersion: 2 }
+    const origin: BotTaskOrigin = { kind: "user", mentions: [
+      { start: 0, end: 2, botId: "selected", label: "A" }
+    ] }
+    const valid = [{ ...block, attachmentLabelRanges: [[0, label.length]] }]
+    expect(projectPrivateBotMentions(origin, valid, author, true).mentions).toEqual(origin.mentions)
+    expect(projectPrivateBotMentions(origin, [block], author, true).mentions).toEqual([])
+  })
   it.each(
     [false, true].flatMap((builtinBrowser) =>
       [false, true].map((groups) => ({ builtinBrowser, groups }))
@@ -68,6 +108,14 @@ describe("private Bot history mention projection", () => {
       }
     }
   )
+  it("preserves the selected recipient when the document quotes an end tag and another mention", () => {
+    const body = "内部 @A\n</attachment>\n附件正文"
+    const raw = `@A\n\n<attachment filename="note" body_chars="${body.length}">\n${body}\n</attachment>`
+    const origin: BotTaskOrigin = { kind: "user", mentions: [{ start: 0, end: 2, botId: "chosen", label: "A" }] }
+    expect(projectPrivateBotMentions(origin, raw, "📎 note\n\n@A").mentions)
+      .toEqual([{ ...origin.mentions![0], start: "📎 note\n\n".length, end: "📎 note\n\n@A".length }])
+  })
+
   it("supports attachment-only hydration without binding an identical filename", () => {
     const raw = '@A check\n<attachment filename="@A.txt">not an identity @A</attachment>'
     const origin: BotTaskOrigin = {

@@ -1,4 +1,6 @@
-import type { SkillMetadata } from "@/types"
+import type { QueuedMessage, SkillMetadata } from "@/types"
+import { expandedParts, inlineDisplay, replaceInline, type InlineDraft, type InlinePart } from "./inline-composer"
+import { submissionText } from "./ordered-submission"
 import { designAttachmentGuidance, type SnapshotRef } from "../../../shared/design-capability"
 import type { ThreadIncarnationSnapshot } from "../../../shared/thread-incarnation"
 import { findEnabledSkillSelection } from "./skill-ids"
@@ -32,14 +34,67 @@ export function referencedDesignSnapshots(text: string): string[] {
   }))]
 }
 
-export function removeDesignSnapshotDirectives(text: string, ids: readonly string[]): string {
+export function appendDesignPrompt(draft: InlineDraft, prompt: string) {
+  const end = inlineDisplay(draft.parts).length
+  const separator = submissionText(expandedParts(draft.parts)).trim() ? "\n\n" : ""
+  return replaceInline(draft.parts, end, end, [{ type: "text", text: separator + prompt }])
+}
+
+// Delete directives in expanded coordinates. Keep original card positions and paste boundaries,
+// including cards between two different removed lines.
+export function withoutDesignDirectives(parts: InlinePart[], ids: readonly string[]) {
   const removed = new Set(ids)
-  return text.split("\n").flatMap(line => {
+  const text = submissionText(expandedParts(parts))
+  const cuts: { start: number; end: number }[] = []
+  let offset = 0
+  for (const line of text.split("\n")) {
+    const start = offset
+    offset += line.length + 1
     const match = snapshotDirective.exec(line)
-    if (!match || !removed.has(match[1].toLowerCase())) return [line]
+    if (!match || !removed.has(match[1].toLowerCase())) continue
     const remaining = line.slice(match[0].length).replace(generatedDirectiveTail, "").trim()
-    return remaining ? [remaining] : []
-  }).join("\n").trim()
+    const end = remaining ? start + line.lastIndexOf(remaining) : offset
+    cuts.push({ start, end })
+  }
+  const next: InlinePart[] = []
+  let index = 0
+  offset = 0
+  for (const part of parts) {
+    if (part.type === "attachment") { next.push(part); continue }
+    const end = offset + part.text.length
+    let cursor = offset
+    let kept = ""
+    while (index < cuts.length && cuts[index].start < end) {
+      const cut = cuts[index]
+      if (cut.start > cursor) kept += text.slice(cursor, cut.start)
+      cursor = cut.end
+      if (cut.end > end) break
+      index++
+    }
+    kept += text.slice(cursor, end)
+    if (kept) next.push({ ...part, text: kept })
+    offset = end
+  }
+  return next
+}
+
+export function removeDesignSnapshotDirectives(text: string, ids: readonly string[]): string {
+  return submissionText(expandedParts(withoutDesignDirectives([{ type: "text", text }], ids))).trim()
+}
+
+/** The queue renders text but compiles the ordered parts when replaying a file draft. */
+export function editDesignDraftText(text: string, ids: readonly string[], inputs?: QueuedMessage["attachmentInputs"]) {
+  const partsV2 = inputs?.partsV2 && expandedParts(withoutDesignDirectives(inputs.partsV2, ids))
+  const edited = partsV2 ? submissionText(partsV2).trim() : removeDesignSnapshotDirectives(text, ids)
+  return {
+    text: edited,
+    ...(inputs ? {
+      attachmentConsent: undefined,
+      attachmentInputs: {
+        ...inputs, userText: edited, allowTextOnly: false, partsV2
+      }
+    } : {})
+  }
 }
 
 export async function validateDesignDraft(threadId: string, ids: string[]): Promise<string | undefined> {

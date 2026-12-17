@@ -1,4 +1,5 @@
-import { getChatImageHistoryProjections } from "../chat-images"
+import { getMessageProviderSourceId } from "../../shared/message-role-collision"
+import { getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } from "../chat-images"
 import type { BaseMessage } from "@langchain/core/messages"
 import type { CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import {
@@ -9,7 +10,8 @@ import {
   getThreadMessagesForForkReplay
 } from "../db"
 import { withCheckpointer } from "../agent/runtime"
-import { BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
+import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
+import { attachmentDisplayText } from "../../shared/attachment-message-v2"
 import type { SqlJsSaver } from "../checkpointer/sqljs-saver"
 import { forkReplayMessageDigest, readGraphInputForkReplay } from "../checkpointer/fork-replay-proof"
 import type { Message } from "../types"
@@ -261,6 +263,7 @@ export async function getDurableRuntimeTail(
   options: {
     excludeMessageIds?: readonly string[]
     excludeMessages?: readonly Pick<Message, "id" | "role">[]
+    activeAttachmentMessageId?: string
     /** Set only after invoke replacement proves every predecessor settled. */
     allowBoundedCheckpointRecovery?: boolean
     /** Opt-in managed input decisions; visible rows and checkpoint identity stay intact. */
@@ -310,14 +313,18 @@ export async function getDurableRuntimeTail(
     transcript.visibleMessages,
     options
   )
-  const inputProjections = options.userInputProjections?.(
-    persistedTail.filter(message => message.role === "user").map(message => message.id)
-  )
-  const images = getChatImageHistoryProjections(threadId,
-    persistedTail.filter(message => message.role === "user").map(message => message.id))
-  const acceptedTail = persistedTail.filter(message =>
-    message.role !== "user" || (images.get(message.id) !== null &&
-    (!inputProjections?.has(message.id) || Boolean(inputProjections.get(message.id)))))
+  const userMessages = persistedTail.filter(message => message.role === "user")
+  const userIds = [...new Set(userMessages.flatMap(message => [message.id, getMessageProviderSourceId(message)]))]
+  const inputProjections = options.userInputProjections?.(userIds)
+  const images = getChatImageHistoryProjections(threadId, userIds)
+  const blocked = getUnconfirmedDesktopAttachmentMessageIds(threadId, userIds, options.activeAttachmentMessageId)
+  const acceptedTail = persistedTail.filter(message => {
+    if (message.role !== "user") return true
+    const sourceId = getMessageProviderSourceId(message)
+    return !blocked.has(message.id) && !blocked.has(sourceId) && images.get(message.id) !== null &&
+      inputProjections?.get(sourceId) !== null &&
+      (!inputProjections?.has(message.id) || Boolean(inputProjections.get(message.id)))
+  })
   return {
     checkpointTuple,
     messages: acceptedTail
@@ -327,13 +334,20 @@ export async function getDurableRuntimeTail(
           typeof content === "string" ? { ...message, content } : message)
         if (projected && typeof content === "string") {
           projected.additional_kwargs.cmb_coordinator_augmented_user_message = true
-          projected.additional_kwargs.cmb_visible_user_message = message.content
+          projected.additional_kwargs.cmb_visible_user_message = attachmentDisplayText(message.content) ?? message.content
           projected.additional_kwargs[BOT_PREPARED_USER_REQUEST_KEY] = content
         }
+        const visible = attachmentDisplayText(message.content)
+        if (projected && message.role === "user" && visible !== undefined) {
+          projected.additional_kwargs.cmb_visible_user_message = visible
+          projected.additional_kwargs.cmb_attachment_layout_version = 2
+        }
         const receipt = message.role === "user" ? images.get(message.id) : undefined
+        if (projected && receipt?.source === "bot") projected.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = true
         if (projected && receipt && receipt.source !== "bot" && typeof content !== "string") {
           if (receipt.preparedText !== undefined) projected.content = receipt.preparedText
           if (receipt.images.length) projected.additional_kwargs.cmb_chat_images = receipt.images
+          if (receipt.attachmentDelivery) projected.additional_kwargs.cmb_attachment_delivery = receipt.attachmentDelivery
         }
         return projected
       })

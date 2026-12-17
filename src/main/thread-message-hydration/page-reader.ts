@@ -8,6 +8,7 @@ import {
   beginLegacyCheckpointRecoveryHash, legacyCheckpointReplayRowSql, NATIVE_DURABLE_CHECKPOINT_ID
 } from "../checkpointer/legacy-checkpoint-source"
 import { EMPTY_SQLITE_RECOVERY_FAMILY_KEY, sqliteRecoveryFamilyKey } from "../db/sqlite-recovery-family"
+import { THREAD_TRANSCRIPT_COLUMNS } from "../db/thread-transcript-columns"
 import { hasThreadMessageFragmentGenerations, publishedThreadMessageFragmentsSql } from "../db/thread-message-fragment-storage"
 import {
   clampToolCalls,
@@ -730,11 +731,16 @@ function readRowsById(
 ): Map<string, ThreadMessageRow> {
   const rows = new Map<string, ThreadMessageRow>()
   const uniqueIds = [...new Set(messageIds.filter(Boolean))]
+  if (!uniqueIds.length) return rows
+  // Older read-only databases may lack columns such as recovery_integrity.
+  // Use schema names only to narrow the allowlist, never as SQL identifiers.
+  const available = new Set(database.prepare("PRAGMA table_info(thread_messages)").all().map(row => row.name))
+  const columns = THREAD_TRANSCRIPT_COLUMNS.filter(name => available.has(name)).join(", ")
   for (let offset = 0; offset < uniqueIds.length; offset += 500) {
     const batch = uniqueIds.slice(offset, offset + 500)
     const placeholders = batch.map(() => "?").join(", ")
     const statement = database.prepare(
-      `SELECT * FROM thread_messages WHERE thread_id = ? AND message_id IN (${placeholders})`
+      `SELECT ${columns} FROM thread_messages WHERE thread_id = ? AND message_id IN (${placeholders})`
     )
     for (const raw of statement.iterate(threadId, ...batch)) {
       throwIfCancelled(cancellation)

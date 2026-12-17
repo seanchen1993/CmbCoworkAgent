@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "../shared/chat-image-budget"
 import type { ThreadIncarnationSnapshot } from "../shared/thread-incarnation"
 import type { HookConfig } from "./hooks/types"
 import type { TranscriptReasoningUpdate } from "../shared/transcript-reasoning"
@@ -33,6 +34,11 @@ export type ThreadStatus = "idle" | "busy" | "interrupted" | "error"
 export interface AgentInvokeParams {
   referencedDesignSnapshotIds?: string[]
   chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
+  attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
+  attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+  attachmentPresentationV2?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+  /** Old desktop outbox replay restricts routing to the model in the original digest. */
+  legacyFrozenImageReplay?: true
   threadId: string
   streamRequestId?: string
   message: string
@@ -150,7 +156,9 @@ export interface Provider {
 
 // Model configuration
 export interface ModelConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
+  inputModalitiesDeclared?: boolean
   id: string
   name: string
   provider: ProviderId
@@ -164,6 +172,7 @@ export interface ModelConfig {
   notice?: string
   unavailableReason?: string
   maxTokens?: number
+  maxOutputTokens?: number
   /** Routing tier — absent means premium */
   tier?: "premium" | "economy"
 }
@@ -231,6 +240,8 @@ export interface Message {
   id: string
   /** A sent-image receipt exists; only the scoped preview IPC may read its pixels. */
   hasChatImages?: true
+  attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope
+  attachmentDeliveryStatus?: import("../shared/attachment-delivery").AttachmentReceiptStatus
   /** Added only to desktop history responses; storage and model inputs ignore it. */
   botHistoryInputOrigin?: import("../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../shared/bots/file-delivery").BotHistoryDeliveryScope

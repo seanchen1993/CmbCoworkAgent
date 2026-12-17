@@ -5,6 +5,11 @@ import { createHash } from "node:crypto"
 import { mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, sep, relative } from "node:path"
+import { fileURLToPath } from "node:url"
+import { Worker, type WorkerOptions } from "node:worker_threads"
+import sharp from "sharp"
+import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import type { FileJobScope } from "../../shared/file-jobs"
 import type { IpcMain, IpcMainInvokeEvent } from "electron"
 import { LocalBotHost } from "../bots/host"
 import { BotStore } from "../bots/store"
@@ -20,7 +25,8 @@ import { deleteProjectThreadDataDirectory } from "../agent/context-history-path"
 
 const fixtures = vi.hoisted(() => ({
   root: "", picked: "", pickedBatch: [] as string[], saved: "", workspace: "",
-  mediaHost: undefined as LocalBotHost | undefined
+  mediaHost: undefined as LocalBotHost | undefined,
+  slowJob: undefined as { started: () => void; resume: Promise<void> } | undefined
 }))
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: () => ({}) },
@@ -34,17 +40,41 @@ vi.mock("../storage", () => ({
   getDbPath: () => join(fixtures.root, "threads.sqlite"),
   getOpenworkDir: () => join(fixtures.root, "app"),
   getBuiltinRobotSettings: () => ({ enabled: false }),
+  getStoredBotContextBudget: () => 500_000,
   getMemorySessionOptInMigrationState: () => ({ migrated: true }),
   markMemorySessionOptInMigrated: vi.fn(),
   isMemoryEnabled: () => false
 }))
 vi.mock("../bots/runtime-adapter", () => ({ prepareBotThread: () => fixtures.workspace }))
 vi.mock("../bots/local-service", () => ({ getLocalBotHost: () => fixtures.mediaHost }))
+vi.mock("../chat-image-worker?nodeWorker", () => ({
+  default(options: WorkerOptions) {
+    const file = fileURLToPath(new URL("../chat-image-worker.ts", import.meta.url))
+    return new Worker('require("tsx/cjs");require(' + JSON.stringify(file) + ")", { ...options, eval: true })
+  }
+}))
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
     cancelLatest: vi.fn(),
-    parse: async (input: { fileName: string; bytes: ArrayBuffer }) => {
+    parse: async (input: { fileName: string; bytes: ArrayBuffer }, maxLength: number, _lane: string, images: boolean) => {
+      if (input.fileName === "report.DOCX") {
+        const { parseFileBytes } = await vi.importActual<typeof import("../file-parser")>("../file-parser")
+        return parseFileBytes(input.fileName, input.bytes, maxLength, images)
+      }
       if (input.fileName === "bad.txt") throw new Error("无法解析附件")
+      if (input.fileName === "slow-job.txt" && fixtures.slowJob) {
+        fixtures.slowJob.started()
+        await fixtures.slowJob.resume
+      }
+      if (input.fileName === "worker-transfer.docx") {
+        const copy = structuredClone(input.bytes, { transfer: [input.bytes] })
+        return { content: new TextDecoder().decode(copy), mimeType: "application/octet-stream",
+          textSource: { firstAuthorOffset: 0 }, truncated: false }
+      }
+      if (input.fileName === "mention-preview.docx") return {
+        content: "body", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        textSource: { firstAuthorOffset: 0 }, embeddedImageCount: 2, truncated: false
+      }
       return { content: new TextDecoder().decode(input.bytes), mimeType: "text/plain", truncated: false }
     }
   })
@@ -93,6 +123,276 @@ afterAll(async () => {
   await rm(fixtures.root, { recursive: true, force: true })
 })
 
+async function createFileJobStorage() {
+  const database = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const store = new BotStore(database)
+  const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
+  const ipc = { handle: (key: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(key, handler) } as unknown as IpcMain
+  const frame = {}
+  const sender = { id: 8013, mainFrame: frame, isDestroyed: () => false, on: vi.fn(), once: vi.fn() }
+  const window = { webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow
+  const invoke = async (key: string, ...args: unknown[]) => handlers.get("file-jobs:" + key)!(
+    { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent, ...args)
+  const { registerFileJobs } = await import("../file-jobs")
+  registerBotFileHandlers(ipc, () => host, () => window)
+  const close = registerFileJobs(ipc, () => window)
+  return { database, store, host, invoke, close }
+}
+
+it("binds Bot file jobs to the workspace and removes only the cancelled selection's authorized original", async () => {
+  const { database, store, host, invoke, close } = await createFileJobStorage()
+  try {
+    const bot = store.create({ name: "File jobs", color: "#123456", instructions: "", modelRef: null })
+    db.createThread(bot.threadId, { workspacePath: fixtures.workspace })
+    const scope = { kind: "bot", botId: bot.id, threadId: bot.threadId }
+    const budget = { count: 0, bytes: 0, chars: 0, images: 0 }
+    const source = { kind: "bytes", filename: "same.txt", size: 2 }
+    const items = ["one", "two"].map(attachmentId => ({ attachmentId, attempt: 1, source }))
+    const [one, two] = await invoke("reserve", scope, items, budget)
+    await Promise.all([invoke("activate", one), invoke("activate", two)])
+    const [first, second] = await Promise.all([one, two].map(ticket =>
+      invoke("run", ticket, Uint8Array.from([52, 50]).buffer, 1000))) as FileAttachment[]
+    const inputs = store.inputFiles(bot.id, [first.botInputId!, second.botInputId!])
+    expect(inputs.map(f => f.file.filename)).toEqual(["same.txt", "same.txt"])
+    expect(inputs[0].file.filePath).not.toBe(inputs[1].file.filePath)
+    await invoke("accept", two)
+    await invoke("cancel", one)
+    expect(() => store.desktopInputFiles(bot.id, [first.botInputId!])).toThrow()
+    await expect(stat(inputs[0].file.filePath)).rejects.toMatchObject({ code: "ENOENT" })
+    await expect(stat(join(fixtures.workspace, first.filePath))).rejects.toMatchObject({ code: "ENOENT" })
+    expect(await readFile(inputs[1].file.filePath, "utf8")).toBe("42")
+    expect(await readFile(join(fixtures.workspace, second.filePath), "utf8")).toBe("42")
+    const mention = [{ attachmentId: "mention", attempt: 1, source: { kind: "workspace", filePath: "changed.txt" } }]
+    const original = join(fixtures.workspace, "changed.txt")
+    await writeFile(original, "before")
+    await expect(invoke("reserve", { ...scope, threadId: "wrong" }, mention, budget)).rejects.toThrow()
+    const [ticket] = await invoke("reserve", scope, mention, budget)
+    await writeFile(original, "different")
+    await invoke("activate", ticket)
+    await expect(invoke("run", ticket)).rejects.toThrow(/变更|变化/)
+    await invoke("cancel", ticket)
+
+    await mkdir(join(fixtures.root, "app"), { recursive: true })
+    const other = store.create({ name: "Other", color: "#334455", instructions: "", modelRef: null })
+    const group = store.saveGroup({ name: "File job group", memberIds: [bot.id, other.id] })
+    const groupScope = { kind: "bot", botId: bot.id, groupId: group.id }
+    db.createThread(`group-${group.id}-${bot.id}`, { workspacePath: fixtures.workspace })
+    await expect(invoke("reserve", groupScope, mention, budget)).rejects.toThrow(/引用/)
+    const [groupTicket] = await invoke("reserve", groupScope, [{
+      attachmentId: "group-doc", attempt: 1, source: { ...source, filename: "worker-transfer.docx" }
+    }], budget)
+    await invoke("activate", groupTicket)
+    const groupDoc = await invoke("run", groupTicket, Uint8Array.from([52, 50]).buffer, 1000)
+    expect(groupDoc.content).toBe("42")
+    expect(groupDoc.filePath).toBe("")
+    const [groupInput] = store.groupImageInputs(group.id, [groupDoc.botInputId])
+    expect(await readFile(groupInput.file.filePath, "utf8")).toBe("42")
+    await invoke("cancel", groupTicket)
+    await expect(stat(groupInput.file.filePath)).rejects.toMatchObject({ code: "ENOENT" })
+
+    const workThread = db.createThread("file-job-work-concurrency", { workspacePath: fixtures.workspace })
+    const work = { id: "job-work", threadId: workThread.thread_id, audienceKey: "desktop",
+      workspace: { kind: "default", path: fixtures.workspace } } as BotWorkItem
+    vi.spyOn(host, "getWork").mockReturnValue(work)
+    vi.spyOn(host, "initializeWorkThread").mockImplementation(() => {})
+    vi.spyOn(host, "retainImageSelection").mockImplementation((_id, _group, _work, inputs) =>
+      inputs.map(({ attachment }) => ({ ...attachment, botInputId: "input-" + crypto.randomUUID() })))
+    const [slow, fast] = await invoke("reserve", { kind: "bot", botId: bot.id, workId: work.id, threadId: work.threadId },
+      ["slow-job.txt", "fast.bin"].map(filename => ({ attachmentId: filename, attempt: 1, source: { ...source, filename } })), budget)
+    let resume!: () => void, started!: () => void
+    const parsing = new Promise<void>(resolve => { started = resolve })
+    fixtures.slowJob = { started, resume: new Promise<void>(resolve => { resume = resolve }) }
+    await invoke("activate", slow)
+    const pending = invoke("run", slow, Uint8Array.from([52, 50]).buffer, 1000)
+    try {
+      await parsing
+      await invoke("activate", fast)
+      const first = await invoke("run", fast, Uint8Array.from([52, 50]).buffer, 1000)
+      expect(first.filename).toBe("fast.bin")
+      await invoke("accept", fast)
+    } finally { resume(); fixtures.slowJob = undefined }
+    expect((await pending).filename).toBe("slow-job.txt")
+    await invoke("accept", slow)
+  } finally { close(); await host.stop(); database.close() }
+})
+
+it("reopens durable Bot job preparations and retains only adopted inputs or changed physical files", async () => {
+  const { beginPendingFileJob } = await import("../db/file-job-receipts")
+  const { rollbackPendingFileJob } = await import("../file-job-recovery")
+  const { prepareBotFileJob, pendingBotSnapshotPaths } = await import("../bots/file-job-recovery")
+  const { managedRoot, sweepBotImageInputs } = await import("../bots/image-import")
+  await mkdir(join(fixtures.root, "app"), { recursive: true })
+  const root = await realpath(await mkdtemp(join(fixtures.root, "recover-job-")))
+  const privateRoot = await managedRoot(true)
+  const control = join(root, "control.sqlite")
+  let database = new NativeSqliteAdapter(new DatabaseSync(control))
+  let store = new BotStore(database)
+  const bot = store.create({ name: "Recovery", color: "#123456", instructions: "", modelRef: null })
+  const peer = store.create({ name: "Peer", color: "#345678", instructions: "", modelRef: null })
+  const group = store.saveGroup({ name: "Recovery", memberIds: [bot.id, peer.id] })
+  const { work } = store.createWork({ botId: bot.id, operationId: "recovery-work", title: "Work", goal: "Read" },
+    undefined, { kind: "default", path: root })
+  const owner = { threadId: bot.threadId, workspacePath: root, incarnation: { token: crypto.randomUUID(), legacyCreatedAt: 0 } }
+  const signal = new AbortController().signal
+  const sweep = () => sweepBotImageInputs(dir => [...store.managedImageSnapshotPaths(dir), ...pendingBotSnapshotPaths()])
+  const start = async (filename: string, scope: Extract<FileJobScope, { kind: "bot" }>, privateInput: boolean, stagingOnly = false) => {
+    const job = { token: crypto.randomUUID(), owner, scope }
+    beginPendingFileJob(db.getDb(), job)
+    const bytes = Uint8Array.of(52, 50).buffer
+    const prepared = await prepareBotFileJob(job.token, privateInput ? privateRoot : root, filename, bytes,
+      { privateInput, editable: !privateInput }, signal)
+    const attachment = { filename, content: "42", size: 2, filePath: privateInput ? "" : prepared.editableId,
+      mimeType: "text/plain", truncated: false }
+    if (!stagingOnly) {
+      await prepared.publish(() => {})
+      // The final UUID directory already exists, but the separate control transaction has not committed.
+      if (privateInput) {
+        await sweep()
+        expect(await readFile(prepared.snapshot, "utf8")).toBe("42")
+      }
+      store.retainImageSelection(bot.id, scope.groupId, scope.workId,
+        [{ path: prepared.snapshot, attachment, inputId: prepared.inputId }])
+    }
+    return { job, prepared, attachment }
+  }
+  const scope = { kind: "bot", botId: bot.id } as const
+  try {
+    const changed = await start("note.txt", scope, false)
+    const groupDoc = await start("report.docx", { ...scope, groupId: group.id }, true)
+    const workFile = await start("result.txt", { ...scope, workId: work.id }, false)
+    const adopted = await start("sent.txt", scope, false)
+    const alsoOwned = await start("shared.txt", scope, false)
+    const replaced = await start("chart.png", { ...scope, groupId: group.id }, true)
+    const interrupted = await start("pending.txt", scope, false, true)
+    const stagedNeighbor = join(interrupted.prepared.staging, "user-note.txt")
+    await writeFile(stagedNeighbor, "unrelated")
+    const modifiedPath = join(root, changed.prepared.editableId)
+    await writeFile(modifiedPath, "84")
+    await rename(replaced.prepared.snapshot, replaced.prepared.snapshot + ".old")
+    await writeFile(replaced.prepared.snapshot, "42")
+    const otherInput = store.retainInputFile(peer.id, alsoOwned.attachment, alsoOwned.prepared.snapshot)
+    store.enqueue({ botId: bot.id, requestId: "accepted-before-native-cleanup", message: "read",
+      inputFileIds: [adopted.prepared.inputId] })
+    database.close()
+    database = new NativeSqliteAdapter(new DatabaseSync(control))
+    store = new BotStore(database)
+    const jobs = [changed, groupDoc, workFile, adopted, alsoOwned, replaced, interrupted]
+    const reopenedLedger = new NativeSqliteAdapter(new DatabaseSync(join(fixtures.root, "threads.sqlite")))
+    try {
+      for (const { job, prepared } of jobs) {
+        const rows = reopenedLedger.exec("SELECT json_extract(bot_preparation,'$.inputId') FROM file_job_pending WHERE token=?", [job.token])
+        expect(rows[0].values).toEqual([[prepared.inputId]])
+      }
+    } finally { reopenedLedger.close() }
+    await expect(rollbackPendingFileJob(changed.job.token, async () => { throw Error("control offline") })).rejects.toThrow("offline")
+    expect(pendingBotSnapshotPaths()).toContain(changed.prepared.snapshot)
+    fixtures.mediaHost = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    for (const { job } of jobs) {
+      await rollbackPendingFileJob(job.token)
+      await rollbackPendingFileJob(job.token)
+    }
+    await sweep()
+    expect(await readFile(modifiedPath, "utf8")).toBe("84")
+    expect(await readFile(stagedNeighbor, "utf8")).toBe("unrelated")
+    expect(await readFile(replaced.prepared.snapshot, "utf8")).toBe("42")
+    expect(await readFile(adopted.prepared.snapshot, "utf8")).toBe("42")
+    expect(await readFile(alsoOwned.prepared.snapshot, "utf8")).toBe("42")
+    expect(store.inputFiles(peer.id, [otherInput.botInputId!])).toHaveLength(1)
+    expect(store.inputFiles(bot.id, [adopted.prepared.inputId])).toHaveLength(1)
+    for (const { prepared: { snapshot } } of [changed, groupDoc, workFile])
+      await expect(stat(snapshot)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const path of [interrupted.prepared.path, join(root, workFile.prepared.editableId)])
+      await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const { job, prepared } of jobs.filter(item => item !== adopted)) {
+      expect(() => job.scope.groupId ? store.groupImageInputs(group.id, [prepared.inputId])
+        : store.inputFiles(bot.id, [prepared.inputId])).toThrow()
+      expect(pendingBotSnapshotPaths()).not.toContain(prepared.snapshot)
+    }
+  } finally {
+    await fixtures.mediaHost?.stop()
+    fixtures.mediaHost = undefined
+    database.close()
+  }
+})
+
+it("binds ordinary job confirmations to their project and clears them when the thread is deleted", async () => {
+  const { database, host, invoke, close } = await createFileJobStorage()
+  const threadId = "project-ack-owner"
+  const scope = { kind: "thread", threadId, workspacePath: fixtures.workspace }
+  const metadata = { workspacePath: fixtures.workspace, agentMode: "normal" }
+  try {
+    db.createThread(threadId, metadata)
+    const [ticket] = await invoke("reserve", scope, [{ attachmentId: "note", attempt: 1,
+      source: { kind: "bytes", filename: "note.txt", size: 2 } }], { count: 0, bytes: 0, chars: 0, images: 0 })
+    await invoke("activate", ticket)
+    await invoke("run", ticket, Uint8Array.of(52, 50).buffer)
+    await invoke("accept", ticket, true)
+    expect(await invoke("accepted", scope, [ticket])).toEqual(["note"])
+    await expect(invoke("accepted", { ...scope, workspacePath: null }, [ticket])).rejects.toThrow()
+    db.deleteThread(threadId)
+    expect(db.getDb().exec("SELECT count(*) FROM file_job_handoffs WHERE thread_id=?", [threadId])[0].values).toEqual([[0]])
+    db.createThread(threadId, metadata)
+    expect(await invoke("accepted", scope, [ticket])).toEqual([])
+  } finally { close(); await host.stop(); database.close() }
+})
+
+it("normalizes Bot byte job names before classifying, decoding and retaining private, group and work inputs", async () => {
+  const { database, store, host, invoke, close } = await createFileJobStorage()
+  try {
+    await mkdir(join(fixtures.root, "app"), { recursive: true })
+    const bot = store.create({ name: "Names", color: "#223344", instructions: "", modelRef: null })
+    const peer = store.create({ name: "Peer", color: "#334455", instructions: "", modelRef: null })
+    const group = store.saveGroup({ name: "Names", memberIds: [bot.id, peer.id] })
+    const { work } = store.createWork({ botId: bot.id, operationId: "names", title: "Names", goal: "Read" },
+      undefined, { kind: "default", path: fixtures.workspace })
+    for (const id of [bot.threadId, `group-${group.id}-${bot.id}`, work.threadId])
+      db.createThread(id, { workspacePath: fixtures.workspace })
+    const scopes: Extract<FileJobScope, { kind: "bot" }>[] = [
+      { kind: "bot", botId: bot.id, threadId: bot.threadId },
+      { kind: "bot", botId: bot.id, groupId: group.id },
+      { kind: "bot", botId: bot.id, workId: work.id, threadId: work.threadId }
+    ]
+    const png = await sharp({ create: { width: 3, height: 2, channels: 3, background: "red" } }).png().toBuffer()
+    const doc = visualDocx([png])
+    const budget = { count: 0, bytes: 0, chars: 0, images: 0 }
+    for (const scope of scopes) {
+      const start = async (filename: string, original: Buffer, maxLength: number) => {
+        const [ticket] = await invoke("reserve", scope, [{ attachmentId: crypto.randomUUID(), attempt: 1,
+          source: { kind: "bytes", filename, size: original.byteLength } }], budget)
+        await invoke("activate", ticket)
+        const attachment = await invoke("run", ticket, Uint8Array.from(original).buffer, maxLength) as FileAttachment
+        await invoke("accept", ticket, true)
+        for (const candidate of scopes)
+          expect(await invoke("accepted", candidate, [ticket])).toEqual(candidate === scope ? [ticket.attachmentId] : [])
+        await invoke("forget-accepted", scope, [ticket])
+        expect(await invoke("accepted", scope, [ticket])).toEqual([])
+        const ids = [attachment.botInputId!]
+        const [input] = scope.groupId ? store.groupImageInputs(scope.groupId, ids)
+          : store.desktopInputFiles(scope.botId, ids, scope.workId)
+        expect(input.attachment).toEqual(attachment)
+        expect(input.file.filename).toBe(attachment.filename)
+        expect(await readFile(input.file.filePath)).toEqual(original)
+        expect(buildAttachmentMessageParts([attachment], true).attachmentModelBlocks)
+          .toContain('filename="' + input.file.filename + '"')
+        return { attachment, path: input.file.filePath }
+      }
+      const image = await start("photo.PNG. ", png, 0)
+      expect(image.attachment).toMatchObject({ filename: "photo.PNG", mimeType: "image/png", filePath: "",
+        previewImageBytes: [expect.any(Number)] })
+      expect(basename(image.path)).toBe("source.png")
+      const report = await start("report.DOCX.  ", doc, 1000)
+      expect(report.attachment).toMatchObject({ filename: "report.DOCX", embeddedImageCount: 1,
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" })
+      expect(report.attachment.content).toContain("Row 1")
+      if (scope.groupId) expect(report.attachment.filePath).toBe("")
+      else expect(report.attachment.filePath.endsWith("report.DOCX")).toBe(true)
+      await expect(start("photo.PNG.exe. ", png, 0)).rejects.toThrow("正文字数")
+      await expect(start("broken.PNG. ", Buffer.from("broken"), 0)).rejects.toThrow()
+    }
+  } finally { close(); await host.stop(); database.close() }
+})
+
 it("publishes an import when the storage path uses a directory alias", async () => {
   const { botImportDestination, publishStagedBotImport } = await import("../bots/file-copy")
   const storage = join(fixtures.root, "canonical upload directory")
@@ -107,6 +407,70 @@ it("publishes an import when the storage path uses a directory alias", async () 
   })
 })
 
+function mentionHandler(managed: boolean, name: string) {
+  const thread = db.createThread(`mention-thread-${name}-${managed}`, { workspacePath: fixtures.workspace })
+  const work = managed ? {
+    id: "work", botId: "bot", threadId: thread.thread_id, audienceKey: "desktop",
+    workspace: { kind: "directory", path: fixtures.workspace }
+  } as BotWorkItem : undefined
+  const retainInputFile = vi.fn<LocalBotHost["retainInputFile"]>((_bot, attachment) =>
+    ({ ...attachment, botInputId: "input-id" }))
+  const host = {
+    getWork: () => work, getBot: () => ({ id: "bot", archived: false, threadId: managed ? "main" : thread.thread_id }),
+    workspaceMentionEndpoint: () => ({ modelId: "custom:text", capability: "text" }),
+    initializeWorkThread: vi.fn(), retainInputFile
+  } as unknown as LocalBotHost
+  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
+  registerBotFileHandlers({
+    handle: (name: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(name, handler)
+  } as unknown as IpcMain, () => host)
+  const frame = {}, sender = { id: 12347, mainFrame: frame, once: vi.fn(), removeListener: vi.fn() }
+  const invoke = (id: string, path: string, senderFrame = frame, inspect = false, maxChars = 1000) => handlers.get("bots:files:attach-workspace")!(
+    { sender, senderFrame } as unknown as IpcMainInvokeEvent, "local", "bot", id, path, maxChars, work?.id, inspect)
+
+  return { thread, work, retainInputFile, invoke, frame }
+}
+
+it.each([false, true])("inspects workspace @file without creating a Bot original or grant (work=%s)", async managed => {
+  fixtures.workspace = join(fixtures.root, `inspect-only-${managed}`)
+  await mkdir(fixtures.workspace)
+  await writeFile(join(fixtures.workspace, "report.txt"), "x".repeat(1200))
+  const { thread, retainInputFile, invoke, frame } = mentionHandler(managed, "inspect")
+  await expect(invoke(thread.thread_id, "report.txt", {}, true)).rejects.toThrow("桌面窗口")
+  await expect(invoke("wrong-thread", "report.txt", frame, true)).rejects.toThrow("当前桌面 Bot 会话")
+  const inspection = await invoke(thread.thread_id, "report.txt", frame, true)
+  expect(inspection).toMatchObject({ filename: "report.txt", size: 1200, chars: 1000, imageCount: 0,
+    endpoint: { modelId: "custom:text", capability: "text" } })
+  expect(inspection).not.toHaveProperty("content")
+  expect(inspection).not.toHaveProperty("botInputId")
+  await expect(invoke(thread.thread_id, "../other.txt", frame, true)).rejects.toThrow("工作区文件引用")
+  expect(retainInputFile).not.toHaveBeenCalled()
+
+  expect(await readdir(fixtures.workspace)).toEqual(["report.txt"])
+  await writeFile(join(fixtures.workspace, "mention-preview.docx"), "document fixture")
+  const doc = await invoke(thread.thread_id, "mention-preview.docx", frame, true)
+  expect(doc).toMatchObject({ filename: "mention-preview.docx", imageCount: 2, endpoint: inspection.endpoint })
+  expect(doc.firstAuthorOffset).toBeGreaterThan(0)
+  expect(doc.chars - doc.firstAuthorOffset).toBe(4)
+  expect(doc).not.toHaveProperty("content")
+  expect(doc).not.toHaveProperty("embeddedImages")
+  await expect(invoke(thread.thread_id, "mention-preview.docx", frame, true, 0))
+    .resolves.toMatchObject({ chars: 0, firstAuthorOffset: null, imageCount: 2 })
+  await expect(invoke(thread.thread_id, "report.txt", frame, true, 0)).rejects.toThrow("正文字数已达上限")
+  await writeFile(join(fixtures.workspace, "no-images.docx"), "plain body")
+  for (const inspect of [true, false]) {
+    await expect(invoke(thread.thread_id, "no-images.docx", frame, inspect, 0)).rejects.toThrow("正文字数已达上限")
+  }
+  await writeFile(join(fixtures.workspace, "empty.png"), "")
+  await expect(invoke(thread.thread_id, "empty.png", frame, true, 0)).rejects.toThrow("非空")
+  const outside = join(fixtures.root, "outside-preview-" + managed)
+  await mkdir(outside)
+  await writeFile(join(outside, "secret.txt"), "outside")
+  await symlink(outside, join(fixtures.workspace, "alias"), process.platform === "win32" ? "junction" : "dir")
+  await expect(invoke(thread.thread_id, "alias/secret.txt", frame, true)).rejects.toThrow("链接超出")
+  expect(retainInputFile).not.toHaveBeenCalled()
+})
+
 it.each([false, true])("signs workspace @file against the original thread and keeps its selected bytes (work=%s)", async managed => {
   fixtures.workspace = join(fixtures.root, `workspace-mention-${managed}`)
   await mkdir(fixtures.workspace)
@@ -116,24 +480,7 @@ it.each([false, true])("signs workspace @file against the original thread and ke
   await writeFile(source, original)
   await writeFile(outside, "unrelated")
   await symlink(outside, join(fixtures.workspace, "outside.txt"))
-  const thread = db.createThread(`mention-thread-${managed}`, { workspacePath: fixtures.workspace })
-  const work = managed ? {
-    id: "work", botId: "bot", threadId: thread.thread_id, audienceKey: "desktop",
-    workspace: { kind: "directory", path: fixtures.workspace }
-  } as BotWorkItem : undefined
-  const retainInputFile = vi.fn<LocalBotHost["retainInputFile"]>((_bot, attachment) =>
-    ({ ...attachment, botInputId: "input-id" }))
-  const host = {
-    getWork: () => work, getBot: () => ({ id: "bot", archived: false, threadId: managed ? "main" : thread.thread_id }),
-    initializeWorkThread: vi.fn(), retainInputFile
-  } as unknown as LocalBotHost
-  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
-  registerBotFileHandlers({
-    handle: (name: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(name, handler)
-  } as unknown as IpcMain, () => host)
-  const frame = {}, sender = { id: 12347, mainFrame: frame, once: vi.fn(), removeListener: vi.fn() }
-  const invoke = (id: string, path: string, senderFrame = frame) => handlers.get("bots:files:attach-workspace")!(
-    { sender, senderFrame } as unknown as IpcMainInvokeEvent, "local", "bot", id, path, 1000, work?.id)
+  const { thread, work, retainInputFile, invoke } = mentionHandler(managed, "sign")
 
   await expect(invoke(thread.thread_id, "report.txt", {})).rejects.toThrow("桌面窗口")
   await expect(invoke("wrong-thread", "report.txt")).rejects.toThrow("当前桌面 Bot 会话")

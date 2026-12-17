@@ -62,6 +62,20 @@ function checkpoint(messages: BaseMessage[], cutoffIndex: number): Checkpoint {
 }
 
 describe("fork summary state", () => {
+  it("keeps a restricted source handoff and its archive out of the target", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "fork-excluded-attachment-"))
+    try {
+      const value = checkpoint([new HumanMessage({ id: "rejected", content: "rejected attachment" }),
+        new AIMessage("tail")], 1)
+      await inheritForkSummarization({ checkpoint: value, persistedMessageCount: 2,
+        projectArchiveHistory: batch => batch.filter(message => message.id !== "rejected"),
+        archiveTarget: { threadId: "fork", workspacePath: directory } })
+      expect(value.channel_values._summarizationEvent).toBeUndefined()
+      expect(await readdir(directory)).toEqual([])
+      expect(value.channel_values.messages).toHaveLength(2)
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+
   it("keeps exact Unicode edges for a large initial request", () => {
     const desiredHead = "a" + "𐐷".repeat(1_499)
     const desiredTail = "𐐷".repeat(1_499) + "b"

@@ -13,6 +13,7 @@ import {
 } from "./store"
 import { useChatSourceNavigation } from "./chat-source-navigation"
 import * as threadDirectoryPagination from "./thread-directory-pagination"
+import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
 import { getThreadPreview, updateThreadPreview } from "@/components/panels/thread-preview-memory"
 import { beginOpenResourcePreviewIntent, isCurrentOpenResourcePreviewIntent } from "./resource-preview-events"
@@ -387,6 +388,30 @@ describe("app store thread-directory loading", () => {
       })
     await useAppStore.getState().loadThreads()
     expect(recordedIds).toEqual([parentId])
+  })
+
+  it("retires only the deleted private editor, including any memory-only edits", () => {
+    const saved = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => saved.get(key) ?? null,
+      removeItem: (key: string) => saved.delete(key),
+      setItem: (key: string, value: string) => {
+        if (key.endsWith("memory")) throw Error("quota")
+        saved.set(key, value)
+      }
+    }
+    vi.stubGlobal("window", { localStorage: storage })
+    vi.stubGlobal("localStorage", storage)
+    const draft = { text: "private", doc: { type: "doc" }, parts: [], mentions: [], from: 1, to: 1 }
+    for (const id of ["deleted", "memory", "kept"]) {
+      saveBotEditorLayout("private:" + id, draft)
+      expect(loadBotEditorLayout("private:" + id, "private")).toBeDefined()
+    }
+    for (const id of ["deleted", "memory"]) {
+      retireRendererThread(id, true)
+      expect(loadBotEditorLayout("private:" + id, "private")).toBeUndefined()
+    }
+    expect(loadBotEditorLayout("private:kept", "private")).toBeDefined()
   })
 
   it("releases remembered previews when their ordinary or side conversation is retired", () => {

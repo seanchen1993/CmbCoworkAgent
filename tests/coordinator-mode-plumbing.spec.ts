@@ -1002,7 +1002,7 @@ async function testMainResolvesAndPersistsMode(): Promise<void> {
     sliceBetween(
       agentIpc,
       "const initialInvokeCoordinatorRequest = resolveCoordinatorModeRequest(",
-      "const initialInvokeWorkspacePath ="
+      "let rootUserPrompt ="
     ),
     /allowForcedRequests:\s*messageControlsEnabled\s*&&\s*allowsForcedCoordinatorRequests\(initialInvokeMetadata\)/,
     "initial invoke also enforces the trusted message-controls policy"
@@ -1095,8 +1095,13 @@ async function testMainResolvesAndPersistsMode(): Promise<void> {
   assertOccurrenceCount(
     agentIpc,
     "neutralizeCoordinatorInternalUserText(",
-    1,
-    "final model-input handling uses the shared marker neutralizer"
+    2,
+    "both the model body and attachment presentation use the shared marker neutralizer"
+  )
+  assertIncludes(
+    agentIpc,
+    "neutralizeCoordinatorInternalUserText(attachmentPresentation)",
+    "an ordered attachment cannot inject a notification marker into the visible transcript"
   )
   assertIncludes(
     prefixCommitHelper,
@@ -1401,7 +1406,7 @@ async function testMainResolvesAndPersistsMode(): Promise<void> {
   )
   assertMatches(
     agentIpc,
-    /const parsedCoordinatorSelectedSkill =\s+extractCoordinatorSelectedSkill\(effectiveMessage\) \?\? undefined/,
+    /const composerSkillBlock = orderedInput \? controls\?\.skillBlock \?\? null : undefined\s+const parsedCoordinatorSelectedSkill =\s+extractCoordinatorSelectedSkill\(effectiveMessage, composerSkillBlock\) \?\? undefined\s+effectiveMessage = adaptCoordinatorSkillUseForWorkerDelegation\(effectiveMessage, composerSkillBlock\)/,
     "agent invoke extracts structured selected skill metadata before prompt adaptation"
   )
   assertMatches(

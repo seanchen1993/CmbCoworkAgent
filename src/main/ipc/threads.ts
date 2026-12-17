@@ -1,6 +1,9 @@
+import { forkProviderInputProjection } from "../bots/provider-input-projection"
+import { attachmentArchiveHistory } from "../agent/chat-image-middleware"
 import { registerChatSidebar, checkSidebarGuard, checkSession } from "./chat-sidebar"
 import type { SidebarGuard } from "../../shared/chat-sidebar"
 import { captureImageScopeCleanup } from "../chat-images"
+import { attachmentClosingStart, checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { readChatProject, type ChatProjectChange, type ChatProject } from "../../shared/chat-project"
 import { saveWorkspaceProject } from "../db/chat-project"
 import { readThreadWorkspacePathProvenance, setThreadWorkspacePathProvenance } from "../services/workspace-metadata"
@@ -9,7 +12,7 @@ import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { notifyChatProjectEdit } from "../services/chat-project-reporter"
 import { createBotThreadReplyResolver } from "../bots/thread-message-replies"
 import { copyForkInputProjections, readForkReplyOrigins } from "../bots/fork-input-projection"
-import { BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
+import { BOT_PREPARED_USER_REQUEST_KEY, botAttachmentOrigin } from "../agent/agent-run-service"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { BOT_FORK_DELIVERY_BOUNDARY, botHistoricalMessageReader, botHistoryHidesTitle, botLegacyHistoryRequests,
   decorateBotHistoryPage, protectedBotHistoryTitle, renamedBotHistoryTitleMetadata } from "../bots/history-input-projection"
@@ -680,6 +683,7 @@ async function copyForkedThreadMessages(input: {
   sourceRow: ThreadSummaryRow
 }): Promise<void> {
   if (input.visibleMessages.length === 0) return
+  const botInputs = forkProviderInputProjection(input.sourceThreadId, input.sourceRow)
   for (
     let offset = 0;
     offset < input.visibleMessages.length;
@@ -748,16 +752,29 @@ async function copyForkedThreadMessages(input: {
       })
       const legacy = botLegacyHistoryRequests(input.sourceThreadId, input.sourceRow,
         inputs.filter(message => message.text === null).map(message => message.id))
-      const { copyBoundChatImages, getChatImageHistoryProjections } = await import("../chat-images")
+      const { copyBoundChatImages, copyMessageDocuments, getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } = await import("../chat-images")
       const userIds = messages.filter(item => item.role === "user").map(item => item.id)
       for (const id of getChatImageHistoryProjections(input.sourceThreadId, userIds).keys()) {
         await copyBoundChatImages(input.sourceThreadId, input.targetThreadId, id)
       }
+      copyMessageDocuments(input.sourceThreadId, input.targetThreadId, userIds)
       copyForkInputProjections({
         sourceThreadId: input.sourceThreadId,
         targetThreadId: input.targetThreadId,
         messages,
         persistedMessages,
+        excludedInputIds: ids => {
+          const excluded = getUnconfirmedDesktopAttachmentMessageIds(input.sourceThreadId, ids)
+          const known: string[] = [], ambiguous: string[] = []
+          for (const message of visibleBatch) {
+            if (normalizeIpcMessageRole(message.role) !== "user" || typeof message.rawIndex !== "number") continue
+            const checkpoint = input.checkpointMessages?.[message.rawIndex]
+            const origin = checkpoint && botAttachmentOrigin(getCheckpointMessageAdditionalKwargs(checkpoint))
+            if (origin) (origin === "attachment" ? known : ambiguous).push(message.id, message.renderId || message.id)
+          }
+          for (const [id, decision] of botInputs(ids, known, ambiguous)) if (decision === null) excluded.add(id)
+          return excluded
+        },
         prepared: inputs.filter(message => message.text !== null || legacy.has(message.id))
       })
     }
@@ -1946,6 +1963,7 @@ export async function forkThread(params: ThreadForkParams, verify?: () => void):
                   ]
                 )
             : undefined
+          const forkBotInputs = forkProviderInputProjection(sourceThreadId, sourceRow)
           for (const { checkpoint } of checkpointHistory) {
             const isSelected = checkpoint.id === checkpointId
             // The synthetic latest tail must not make an invalid persisted cutoff valid.
@@ -1953,6 +1971,7 @@ export async function forkThread(params: ThreadForkParams, verify?: () => void):
               checkpoint,
               readDurableUserHead,
               readSourceArchiveDirectories,
+              projectArchiveHistory: messages => attachmentArchiveHistory(sourceThreadId, messages, forkBotInputs),
               persistedMessageCount: savedMessageCount.get(checkpoint.id) ?? 0,
               ...(isSelected &&
                 targetWorkspacePath && {
@@ -2591,9 +2610,10 @@ function getCheckpointMessageTranscriptContent(
   msg: CheckpointMessage,
   role: ExportMessageRole
 ): CheckpointMessage["content"] {
-  const visibleUserMessage = getCheckpointMessageAdditionalKwargs(msg)?.cmb_visible_user_message
+  const metadata = getCheckpointMessageAdditionalKwargs(msg)
+  const visibleUserMessage = metadata?.cmb_visible_user_message
   if (role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0) {
-    return visibleUserMessage
+    return checkpointDisplayContent(visibleUserMessage, metadata?.cmb_attachment_layout_version, metadata?.cmb_attachment_label_ranges, metadata?.cmb_attachment_controls)
   }
   return getCheckpointMessageContent(msg)
 }
@@ -2642,17 +2662,20 @@ function sanitizeAttachmentContent(content: string): {
   attachments: ExportAttachment[]
 } {
   const attachments: ExportAttachment[] = []
-  const cleaned = content
-    .replace(
-      /<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g,
-      (_match, encodedName: string) => {
-        attachments.push({ filename: decodeXmlAttribute(encodedName) })
-        return ""
-      }
-    )
-    .trim()
-
-  return { content: cleaned, attachments }
+  const opener = /<attachment\s+filename="([^"]*)"([^>]*)>/g
+  const text: string[] = []
+  let end = 0
+  for (let match = opener.exec(content); match; match = opener.exec(content)) {
+    if (match[2].trimEnd().endsWith("/")) continue
+    const close = attachmentClosingStart(content, opener.lastIndex - 1, match[2])
+    if (close < 0) break
+    text.push(content.slice(end, match.index))
+    attachments.push({ filename: decodeXmlAttribute(match[1]) })
+    end = close + "</attachment>".length
+    opener.lastIndex = end
+  }
+  text.push(content.slice(end))
+  return { content: text.join("").trim(), attachments }
 }
 
 function safeFileName(value: string): string {
@@ -3393,8 +3416,10 @@ export function registerThreadHandlers(
       if (receipts.size) {
         page = { ...page, messages: page.messages.map(message => {
           const receipt = message.role === "user" ? receipts.get(message.id) : undefined
-          return receipt?.images.length && receipt.source !== "bot"
-            ? { ...message, hasChatImages: true as const } : message
+          if (!receipt || receipt.source === "bot") return message
+          return { ...message, ...((receipt.previewImages ?? receipt.images).length ? { hasChatImages: true as const } : {}),
+            ...(receipt.attachmentDelivery ? { attachmentDelivery: receipt.attachmentDelivery,
+              attachmentDeliveryStatus: receipt.deliveryStatus } : {}) }
         }) }
       }
     } catch (error) {

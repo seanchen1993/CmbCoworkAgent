@@ -314,14 +314,21 @@ async function main() {
     const threadId = setup.thread.thread_id
     const chat = () => page.locator(`[data-chat-thread-id="${threadId}"]`)
     const editor = () => chat().locator('textarea, [role="textbox"][contenteditable="true"]').last()
-    const fileChip = chat().getByRole("button", { name: "查看文件路径 existing.md", exact: true })
+    const fileChip = chat().getByRole("button", { name: "移除附件 existing.md", exact: true })
+    const assertLinkedDraft = async () => {
+      const workEditor = chat().locator(
+        '[data-bot-owner-composer] [role="textbox"][contenteditable="true"]'
+      )
+      await workEditor.locator("[data-bot-attachment]").waitFor({ state: "attached" })
+      assert.equal(await workEditor.textContent(), "LINK_RETAINED_DRAFT ")
+    }
     const addExistingFile = async (text: string) => {
       await editor().fill(`${text} @existing`)
       await chat().getByRole("option", { name: /existing\.md/ }).click()
       await fileChip.waitFor()
     }
-    const send = async (text: string) => {
-      await editor().fill(text)
+    const send = async (text?: string) => {
+      if (text !== undefined) await editor().fill(text)
       await page.evaluate(
         () =>
           new Promise<void>((done) =>
@@ -359,7 +366,9 @@ async function main() {
     }
     const assertComposerLayout = async () => {
       const composer = page.locator("[data-bot-owner-composer]").last()
-      const inputBox = await composer.locator('textarea, [role="textbox"][contenteditable="true"]').boundingBox(),
+      const inputBox = await composer
+          .locator('[role="textbox"][contenteditable="true"]')
+          .boundingBox(),
         actionsBox = await composer.locator("[data-composer-actions]").boundingBox()
       assert.ok(
         inputBox && actionsBox && inputBox.y + inputBox.height <= actionsBox.y + 1,
@@ -422,7 +431,10 @@ async function main() {
     await page.getByText("另一目录的独立会话", { exact: true }).first().click()
     const otherChat = page.locator(`[data-chat-thread-id="${setup.otherThread.thread_id}"]`)
     await otherChat.locator("textarea").last().waitFor()
-    assert.equal(await otherChat.getByRole("button", { name: "查看文件路径 existing.md", exact: true }).count(), 0)
+    assert.equal(
+      await otherChat.getByRole("button", { name: "移除附件 existing.md", exact: true }).count(),
+      0
+    )
     await page.getByText("既有本机讨论", { exact: true }).first().click()
     await fileChip.waitFor()
     const before = await page.evaluate(
@@ -442,11 +454,20 @@ async function main() {
     assert.equal(linked.workspacePath, originalWorkspace)
     const taskHeader = page.locator("[data-bot-task-header]")
     assert.ok(!(await taskHeader.innerText()).includes(originalWorkspace))
-    await taskHeader.getByRole("button", { name: "工作目录：original-workspace", exact: true }).click()
+    await taskHeader.getByRole("button", { name: "更多任务操作", exact: true }).click()
+    await page.getByRole("button", { name: "工作目录：original-workspace", exact: true }).click()
     await page.getByText(originalWorkspace, { exact: true }).last().waitFor()
     await page.getByRole("button", { name: "打开文件夹", exact: true }).last().waitFor()
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: async (text: string) => { Reflect.set(window, "copiedWorkspace", text) }
+      } })
+    })
     await page.getByRole("button", { name: "复制路径", exact: true }).click()
     await page.getByRole("button", { name: "已复制", exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => Reflect.get(window, "copiedWorkspace")), originalWorkspace)
+    await page.evaluate(() => Reflect.deleteProperty(navigator, "clipboard"))
+    await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     await page.screenshot({ path: join(out, "artifacts", "bot-task-custom-workspace.png"), fullPage: true })
     assert.equal(
@@ -463,6 +484,57 @@ async function main() {
     assert.equal(preserved.metadata.workspacePath, originalWorkspace)
     console.log("stage: existing-associated-no-execution", threadId, linked.work.id)
     await assertManagedGoalReadOnly()
+    if (process.argv.includes("--attachments")) {
+      await takeControl()
+      await assertLinkedDraft()
+      await chat().getByRole("button", { name: "归还控制权", exact: true }).click()
+      await assertManagedGoalReadOnly()
+      await takeControl()
+      await assertLinkedDraft()
+      const reselect = process.argv.includes("--reselect-file")
+      const fromBot = reselect || process.argv.includes("--detach-file")
+      if (reselect) {
+        await editor().press("Control+End")
+        await page.keyboard.insertText("LINK_UNLINKED")
+        await app.evaluate(({ dialog }, selected) => {
+          const original = dialog.showOpenDialog
+          dialog.showOpenDialog = async () => {
+            dialog.showOpenDialog = original
+            return { canceled: false, filePaths: [selected] }
+          }
+        }, join(originalWorkspace, "existing.md"))
+        const choose = chat().getByRole("button", { name: "重新选择原文件 existing.md" })
+        await choose.click()
+        await choose.waitFor({ state: "hidden" })
+        assert.equal(await editor().textContent(), "LINK_RETAINED_DRAFT LINK_UNLINKED")
+        assert.equal(await editor().locator("[data-bot-attachment]").count(), 1)
+      } else if (fromBot) {
+        await fileChip.click()
+        await fileChip.waitFor({ state: "hidden" })
+        await addExistingFile("LINK_UNLINKED")
+      }
+      await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
+      await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
+      await page.getByRole("button", { name: "确认解除", exact: true }).click()
+      await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
+      await fileChip.waitFor()
+      assert.equal(await editor().inputValue(), reselect ? "LINK_RETAINED_DRAFT LINK_UNLINKED" :
+        fromBot ? "LINK_UNLINKED " : "LINK_RETAINED_DRAFT ")
+      assert.ok(!calls.some(call => call.user.includes("LINK_RETAINED_DRAFT") || call.user.includes("LINK_UNLINKED")))
+      if (fromBot) {
+        await send()
+        await page.getByText(/LINK_UNLINKED_REPLY/).last().waitFor({ timeout: 45_000 })
+        const prefix = reselect ? "LINK_RETAINED_DRAFT" : "LINK_UNLINKED"
+        const posted = calls.find(call => call.user.startsWith(prefix))?.user ?? ""
+        if (reselect) assert.match(posted, /LINK_RETAINED_DRAFT[\s\S]*Original workspace content\.[\s\S]*LINK_UNLINKED/)
+        assert.match(posted, /existing\.md[\s\S]*Original workspace content\./)
+        assert.doesNotMatch(posted, /input_id=|Unrelated workspace content\.|<attachment\b|Original file retained|\.bot-deliveries/)
+        assert.ok(!posted.includes(originalWorkspace))
+        console.log("Detached Bot file reached ordinary HTTP as extracted text")
+      } else console.log("Draft position survived link, owner control changes and unlink without a send")
+      assert.deepEqual(errors, [])
+      return
+    }
     await returnToTask(linked.work.id)
     await assertManagedGoalReadOnly()
     // Main chat learns the association and can retrieve pre-link history without running that work.
@@ -567,12 +639,13 @@ async function main() {
     await page.keyboard.press("Escape")
     await page.getByRole("tab", { name: "详情", exact: true }).click()
     await takeControl()
-    assert.equal((await editor().inputValue()).trim(), "LINK_RETAINED_DRAFT")
+    await assertLinkedDraft()
     await chat().getByRole("button", { name: "继续 Goal", exact: true }).waitFor()
     await fileChip.waitFor()
     await page.getByRole("button", { name: "打开原会话", exact: true }).click()
     await page.getByRole("button", { name: "任务选项", exact: true }).waitFor()
     await fileChip.waitFor()
+    await assertLinkedDraft()
     await returnToTask(linked.work.id)
     await fileChip.waitFor()
     const originalUserRow = chat().locator("[data-chat-message-id]").filter({
@@ -587,20 +660,29 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "编辑后重新发送", exact: true }).count(), 0)
     await page.keyboard.press("Escape")
     await takeControl()
-    assert.equal((await editor().inputValue()).trim(), "LINK_RETAINED_DRAFT")
+    await assertLinkedDraft()
     await quote.getByText(/LINK_INITIAL/).waitFor()
     await fileChip.waitFor()
     await chat().getByRole("button", { name: "取消回复", exact: true }).click()
     await chat().getByRole("button", { name: "清除 Goal", exact: true }).click()
     await waitForBotAppState(page, async (id) => !(await (window as any).api.threads.getGoalState(id)).goal, threadId)
-    await send("LINK_MODIFY_FROM_BOT：从 Bot 入口修改。")
+    // Replace the retained words without selecting the adjacent attachment atom.
+    await editor().focus()
+    await editor().evaluate((element) => {
+      const words = element.querySelector("p")!.firstChild!
+      window.getSelection()!.setBaseAndExtent(words, 0, words, "LINK_RETAINED_DRAFT".length)
+    })
+    await page.keyboard.insertText("LINK_MODIFY_FROM_BOT：从 Bot 入口修改。")
+    await editor().locator("[data-bot-attachment]").waitFor({ state: "attached" })
+    await send()
     await fileChip.waitFor({ state: "hidden" })
     await page
       .getByText(/LINK_BOT_REPLY/)
       .last()
       .waitFor({ timeout: 90000 })
     const managedInput = calls.find((call) => call.user.startsWith("LINK_MODIFY_FROM_BOT"))?.user ?? ""
-    assert.match(managedInput, /<attachment filename="existing\.md" input_id="input-[^"]+"/)
+    assert.match(managedInput, /existing\.md\nOnly extracted text is available/)
+    assert.doesNotMatch(managedInput, /<attachment\b|input_id=|LINK_RETAINED_DRAFT/)
     assert.match(managedInput, /Original workspace content\./)
     assert.doesNotMatch(managedInput, /Unrelated workspace content\./)
     await waitForBotAppState(
@@ -783,7 +865,7 @@ async function main() {
     await page.getByRole("button", { name: "确认解除", exact: true }).click()
     await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).waitFor()
     await fileChip.waitFor()
-    assert.equal((await editor().inputValue()).trim(), unlinkedDraft)
+    assert.equal(await editor().inputValue(), unlinkedDraft + " ")
     assert.ok(!calls.some((call) => call.user.startsWith(unlinkedDraft)), "unlink must preserve the draft without sending it")
     assert.equal(
       await page.evaluate(
@@ -804,14 +886,15 @@ async function main() {
       { botId: setup.bot.id, source: sourceReference }
     )
     assert.notEqual(stale, "unexpected success", "an old source cannot reopen an unlinked task")
-    await send(unlinkedDraft)
+    await send()
     await fileChip.waitFor({ state: "hidden" })
     await page
       .getByText(/LINK_UNLINKED_REPLY/)
       .last()
       .waitFor({ timeout: 90000 })
     const ordinaryInput = calls.find((call) => call.user.startsWith(unlinkedDraft))?.user ?? ""
-    assert.match(ordinaryInput, /<attachment filename="existing\.md" path="[^"]+existing\.md"/)
+    assert.match(ordinaryInput, /existing\.md\n/)
+    assert.doesNotMatch(ordinaryInput, /<attachment\b/)
     assert.match(ordinaryInput, /Original workspace content\./)
     assert.doesNotMatch(ordinaryInput, /input_id=|Unrelated workspace content\./)
     const final = await page.evaluate(async (id) => (window as any).api.threads.get(id), threadId)
@@ -861,12 +944,14 @@ async function main() {
     )
     assert.equal(newLink.work.id, created.work.id)
     const defaultLabel = `${setup.bot.name} · 默认工作区`
+    await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).waitFor()
-    await page.getByText(defaultLabel, { exact: true }).first().waitFor()
+    await page.getByText("默认", { exact: true }).last().waitFor()
     assert.ok(!(await page.locator("[data-bot-task-header]").innerText()).includes(newLink.workspacePath))
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).click()
     await page.getByText(newLink.workspacePath, { exact: true }).last().waitFor()
     await page.screenshot({ path: join(out, "artifacts", "bot-task-default-workspace-detail.png"), fullPage: true })
+    await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     await page
       .getByText(/LINK_NEW_REPLY/)
@@ -901,6 +986,7 @@ async function main() {
     const backBounds = await page.getByRole("button", { name: "返回 Bot 任务", exact: true }).boundingBox()
     const moreBounds = await page.getByRole("button", { name: "更多任务操作", exact: true }).boundingBox()
     assert.ok(backBounds && moreBounds && Math.abs(backBounds.y - moreBounds.y) < 10, "header actions stay together on one line")
+    await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).click()
     await page.getByRole("button", { name: "复制路径", exact: true }).waitFor()
     await page.screenshot({ path: join(out, "artifacts", "bot-task-workspace-dark-compact.png"), fullPage: true })

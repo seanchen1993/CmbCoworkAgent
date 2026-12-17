@@ -81,7 +81,8 @@ const FORBIDDEN_ADDITIONAL_KWARGS = new Set([
   "is_error",
   "cmb_internal_coordinator_notification",
   "cmb_coordinator_augmented_user_message",
-  "cmb_visible_user_message"
+  "cmb_visible_user_message",
+  "cmb_attachment_layout_version"
 ])
 
 const premergedReasoningByPayload = new WeakMap<object, string>()

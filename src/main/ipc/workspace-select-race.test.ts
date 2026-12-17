@@ -220,6 +220,8 @@ vi.mock("../agent/coordinator-worker-manager", () => ({
 
 vi.mock("../agent/local-sandbox", () => ({
   LocalSandbox: {
+    prewarmForWorkspace: vi.fn(),
+    prepareWorkspaceForSelection: async () => ({ ready: true }),
     hasActiveBackgroundTasks: () => false
   }
 }))
@@ -277,6 +279,25 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
   })
 
   const makeValidEvent = () => ({ sender: mocks.sender, senderFrame: mocks.mainFrame })
+
+  it("preserves design file and selection limits while accepting a larger chat selection", async () => {
+    const file = join(realpathSync(tempHome), "large.md")
+    writeFileSync(file, Buffer.alloc(5 * 1024 * 1024 + 1, 65))
+    const select = mocks.handlers.get("file:select")!
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [file] })
+    await expect(select(makeValidEvent(), "document")).resolves.toMatchObject({
+      files: [], error: expect.stringContaining("5 MiB")
+    })
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: Array(4).fill(file) })
+    await expect(select(makeValidEvent(), "document")).resolves.toMatchObject({
+      files: [], error: expect.stringContaining("3 个")
+    })
+    mocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [file] })
+    const picked = await select(makeValidEvent()) as AttachmentFileSelectionResult
+    expect(picked.files).toHaveLength(1)
+    await expect(mocks.handlers.get("file:parseSelectedDocument")!(makeValidEvent(), picked.files[0]))
+      .resolves.toMatchObject({ success: false })
+  })
 
   it("filters native attachments and parses a visual document without a thread", async () => {
     const html = join(realpathSync(tempHome), "visual.HTML")
@@ -458,7 +479,7 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     expect((await sharp(animated).metadata()).pages).toBe(2)
     const fixtures = {
       "corrupt.png": Buffer.from("not an image"),
-      "oversized.png": Buffer.alloc(5 * 1024 * 1024 + 1),
+      "oversized.png": Buffer.alloc(20 * 1024 * 1024 + 1),
       "document.txt": Buffer.from("document"),
       "animated.webp": animated
     }
@@ -645,13 +666,22 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     const extHtml = join(extDir, "legacy.html")
     const otherHtml = join(extDir, "other.html")
     const envFile = join(extDir, ".env")
-    const wsEscapeLink = join(wsDir, "escape.html")
-    const wsEnvEscapeLink = join(wsDir, "escape-env.txt")
+    let wsEscapeLink = join(wsDir, "escape.html")
+    let wsEnvEscapeLink = join(wsDir, "escape-env.txt")
     writeFileSync(extHtml, "<h1>Restored</h1>", "utf8")
     writeFileSync(otherHtml, "<h1>Other</h1>", "utf8")
     writeFileSync(envFile, "TOKEN=secret", "utf8")
-    symlinkSync(extHtml, wsEscapeLink)
-    symlinkSync(envFile, wsEnvEscapeLink)
+    try {
+      symlinkSync(extHtml, wsEscapeLink)
+      symlinkSync(envFile, wsEnvEscapeLink)
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error
+      // A directory junction still exercises real-path escapes on Windows without developer mode.
+      const link = join(wsDir, "outside")
+      symlinkSync(extDir, link, "junction")
+      wsEscapeLink = join(link, "legacy.html")
+      wsEnvEscapeLink = join(link, ".env")
+    }
 
     const readText = mocks.handlers.get("file:read-text")!
     const reauthorizePath = mocks.handlers.get("file:reauthorize-path")!

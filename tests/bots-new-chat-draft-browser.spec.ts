@@ -14,6 +14,10 @@ import React,{useState} from 'react';import {createRoot} from 'react-dom/client'
 import {BotsWorkspace} from './src/renderer/src/components/bots/BotsWorkspace';
 import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
+import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels,newChatFileText} from './src/renderer/src/lib/bot-new-chat-files';
+import {loadBotConversationDraft,saveBotConversationDraft} from './src/renderer/src/lib/bot-conversation-draft';
+import {botSubmissionParts,saveBotEditorLayout} from './src/renderer/src/lib/bot-editor-layout';
+import {useThreadContext} from '@/lib/thread-context';
 const f=window.fixture={change:null,host:null,groups:[],imports:[],sent:[],creates:[],privateSent:[],opens:[],updates:[],createCalls:0,failBotCreate:false,failQueue:false,failImport:false,failGroupSend:false,deferCreate:false,deferBotCreate:false,releaseBot:null,release:null,store:useBotViewStore,groupStore:useBotGroupDrafts};
 const clientFor=hostId=>({hostId,
  create:async input=>{f.createCalls++;if(f.failBotCreate){f.failBotCreate=false;if(f.deferBotCreate){f.deferBotCreate=false;await new Promise(resolve=>f.releaseBot=resolve)}throw new Error('synthetic create failed')}const bot={...input,id:'created-'+hostId+'-'+(f.creates.length+1),hostId,threadId:'created-thread-'+(f.creates.length+1),archived:false,deleting:false,version:1,createdAt:1,updatedAt:1};f.creates.push(bot);f.snapshots[hostId]={...f.snapshots[hostId],bots:[...f.snapshots[hostId].bots,bot]};if(f.deferBotCreate){f.deferBotCreate=false;await new Promise(resolve=>f.releaseBot=resolve)}return bot},
@@ -25,8 +29,154 @@ const clientFor=hostId=>({hostId,
  attachFileBytes:async(botId,files,remaining,groupId)=>{f.imports.push({hostId,botId,groupId,files:await Promise.all(files.map(async x=>({name:x.fileName,bytes:Array.from(new Uint8Array(x.bytes))})))});if(f.failImport)throw new Error('synthetic import failure');return files.map(x=>({filename:x.fileName,filePath:'synthetic/'+x.fileName,content:'synthetic bytes only',mimeType:'text/plain',size:x.bytes.byteLength,truncated:false}))},
  sendGroup:async input=>{f.sent.push({hostId,...input});if(f.failGroupSend){f.failGroupSend=false;throw new Error('synthetic group send failed')}return []}
 });
-const clients={synthetic:clientFor('synthetic'),other:clientFor('other')};f.retryGroup=id=>{const group=f.groups.find(g=>g.id===id);return sendGroupDraft(clients[group.hostId],group)};
+const clients={synthetic:clientFor('synthetic'),other:clientFor('other'),local:clientFor('local')};f.retryGroup=id=>{const group=f.groups.find(g=>g.id===id);return sendGroupDraft(clients[group.hostId],group)};
 window.api={models:{getUserInfo:async()=>null}};window.electron={onNotifyMsg:()=>()=>{}};
+f.seedDestination = (target,failSave) => {
+  const bot=f.snapshots.local.bots[0], group={id:"existing",hostId:"local",name:"Existing group",
+    memberIds:[bot.id],version:1,createdAt:1,updatedAt:1};
+  const isGroup=target==="group", groupKey=JSON.stringify(["local",group.id]);
+  const key=isGroup ? groupKey : "private:"+bot.threadId;
+  const recordKey=isGroup ? "cmb-bot-group-draft-v1:"+key : "cmb-bot-conversation-draft-v1:"+JSON.stringify(["local",bot.id]);
+  const attachmentId=crypto.randomUUID(), botInputId="input-"+crypto.randomUUID();
+  const attachments=[{attachmentId,botInputId,filename:"image.png",filePath:"synthetic/image.png",
+    mimeType:"image/png",size:1,content:"",truncated:false}];
+  if(isGroup){
+    f.snapshots.local={...f.snapshots.local,groups:[group]};
+    f.groupStore.getState().edit(key,{text:"LR",attachments});
+  } else {
+    // A prepared private recipient retries the draft handoff instead of creating a group.
+    f.store.getState().newChatDrafts.local.privateRecipient.current=bot;
+    localStorage.setItem(recordKey,JSON.stringify({version:2,text:"LR",attachments}));
+  }
+  const left={type:"text",text:"L"}, right={type:"text",text:"R"};
+  const atom={type:"botAttachment",attrs:{attachmentId}};
+  saveBotEditorLayout(key,{text:"LR",mentions:[],from:2,to:2,
+    doc:{type:"doc",content:[{type:"paragraph",content:[left,atom,right]}]},
+    parts:[left,{type:"attachment",attachmentId},right]});
+  f.destinationParts=()=>{
+    const draft=JSON.parse(localStorage.getItem(recordKey));
+    return botSubmissionParts(key,draft.text,draft.attachments).map(part=>part.text??part.attachmentId);
+  };
+  if(!failSave)return botInputId;
+  const save=Storage.prototype.setItem;
+  Storage.prototype.setItem=function(k,v){
+    if(k===recordKey){Storage.prototype.setItem=save;throw Error("synthetic destination failure")}
+    save.call(this,k,v);
+  };
+  return botInputId;
+};
+f.rejectFileHandoff=(concurrentEdit)=>{
+  f.cancelled=[];f.accepted=[];
+  window.api.file={
+    reserveJobs:async (_scope,items)=>items.map(item=>({attachmentId:item.attachmentId,attempt:item.attempt,token:item.source.filename})),
+    activateJob:async()=>{},
+    runJob:async(ticket,bytes)=>({filename:ticket.token,filePath:'synthetic/'+ticket.token,content:'text',mimeType:'text/plain',size:bytes.byteLength,truncated:false}),
+    cancelJob:async ticket=>{f.cancelled.push(ticket.token)},
+    acceptJobs:async tickets=>{
+      if(concurrentEdit==='group'){
+        const store=f.groupStore.getState(),key=JSON.stringify(['local',f.groups[0].id]),draft=store.drafts[key];
+        store.edit(key,{text:draft.text+'later text',attachments:[...draft.attachments,{...draft.attachments[0],filePath:'synthetic/later'}]});
+      }else{
+        const target=f.threads[f.creates[0].threadId];
+        f.accepted.push({names:tickets.map(x=>x.token),queued:target.queuedMessages.length});
+        if(concurrentEdit==='private'){
+          target.draftInput='rewritten text';
+          target.draftAttachments=[...target.draftAttachments,{...target.draftAttachments[0],filePath:'synthetic/later'}];
+        }
+      }
+      throw new Error('synthetic handoff rejected')
+    }
+  };
+};
+// The browser reloads the React tree. Only these synthetic main-process rows survive it.
+f.delayedHandoff = (confirmed=true) => {
+  const stored=(name, fallback=null)=>JSON.parse(localStorage.getItem('fixture:batch:'+name)??'null')??fallback;
+  const write=(name,value)=>localStorage.setItem('fixture:batch:'+name,JSON.stringify(value));
+  const snapshot=stored('snapshot');
+  if(snapshot) f.snapshots.local=snapshot;
+  const files=new Map();
+  const ticketKey=t=>[t.token,t.attachmentId,t.attempt].join('/');
+  const match=(scope,tickets)=>{
+    const row=stored('receipt');
+    if(!row||row.scope.botId!==scope.botId||row.scope.groupId!==scope.groupId) return [];
+    return tickets.filter(t=>row.tickets.some(old=>ticketKey(old)===ticketKey(t))).map(t=>t.attachmentId);
+  };
+  window.api.file={
+    reserveJobs:async (_scope,items)=>items.map(item=>{
+      const ticket={attachmentId:item.attachmentId,attempt:item.attempt,token:crypto.randomUUID()};
+      files.set(ticket.token,item.source);return ticket;
+    }),
+    activateJob:async()=>{},
+    runJob:async(ticket,bytes)=>({filename:files.get(ticket.token).filename,botInputId:'input-'+ticket.token,
+      filePath:'batch/'+files.get(ticket.token).filename,content:'batch body',mimeType:'text/plain',size:bytes.byteLength,truncated:false}),
+    cancelJob:async()=>{},
+    acceptJobs:async tickets=>{
+      const record=pendingNewChatHandoff();
+      if(!record) throw Error('expected persisted owner before acceptance');
+      write('accepts',stored('accepts',0)+1);write('owner',record);write('snapshot',f.snapshots.local);
+      if(confirmed) write('receipt',{scope:record.scope,tickets});
+      await new Promise(resolve=>f.releaseAck=resolve);
+    },
+    acceptedJobIds:async(scope,tickets)=>{
+      const ids=match(scope,tickets);write('query',{scope,tickets,ids});return ids;
+    },
+    forgetAcceptedJobs:async(scope,tickets)=>{
+      write('forgot',{scope,tickets});write('receipt',null);
+    }
+  };
+  f.batchState=()=>{
+    const record=stored('owner'),{scope,threadId}=record;
+    let target;
+    if(scope.groupId){
+      const key=JSON.stringify(['local',scope.groupId]);
+      f.groupStore.getState().restore(key);
+      target=f.groupStore.getState().drafts[key];
+    }else target=loadBotConversationDraft('local',scope.botId).draft;
+    return {record,target:target.attachments.map(file=>file.botInputId),text:target.text,
+      parts:botSubmissionParts(scope.groupId?JSON.stringify(['local',scope.groupId]):"private:"+threadId,
+        target.text,target.attachments)?.map(part=>part.text??part.attachmentId),
+      labels:newChatFileLabels('local').map(file=>file.name),sourceText:newChatFileText('local'),pending:!!pendingNewChatHandoff(),
+      accepts:stored('accepts',0),query:stored('query'),forgot:stored('forgot'),opens:f.opens.length,view:f.store.getState().hosts.local};
+  };
+  f.appendTargetNeighbor=()=>{
+    const {scope,threadId}=stored('owner');
+    const append=files=>[...files,{...files[0],botInputId:'input-00000000-0000-4000-8000-000000000099'}];
+    if(scope.groupId){
+      const key=JSON.stringify(['local',scope.groupId]),store=f.groupStore.getState();
+      store.edit(key,{text:store.drafts[key].text+" (later edit)",attachments:append(store.drafts[key].attachments)});
+    }else{
+      const ctx=useThreadContext(),current=ctx.getThreadState(threadId);
+      ctx.getThreadActions(threadId).setDraftInput(current.draftInput+" (later edit)");
+      ctx.getThreadActions(threadId).setDraftAttachments(append(current.draftAttachments));
+      const error=saveBotConversationDraft(ctx,'local',scope.botId,threadId);
+      if(error) throw Error(error);
+    }
+  };
+};
+f.nativeAbortProbe = async () => {
+      const transfer = new BotDraftFileTransfer()
+      const file = new File([new Uint8Array(1024 * 1024)], "abort.txt")
+      const reader = FileReader.prototype.readAsArrayBuffer
+      let nativeAbort = false, publishes = 0
+      FileReader.prototype.readAsArrayBuffer = function(blob) {
+        this.addEventListener("abort", () => { nativeAbort = true }, { once: true })
+        this.addEventListener("loadstart", () => transfer.cancel(file), { once: true })
+        return reader.call(this, blob)
+      }
+      const api = (window as any).api
+      api.file = {
+        reserveJobs: async (_scope: unknown, items: any[]) => items.map(item => ({ ...item, token: "test" })),
+        activateJob: async () => {}, cancelJob: async () => {}, runJob: async () => { publishes++ }
+      }
+      try {
+        await transfer.retain({ hostId: "local" }, "bot", undefined, [file], [], () => true).catch(() => {})
+        return { nativeAbort, publishes, phase: transfer.state(file).phase, blocked: transfer.blocked([file]) }
+      } finally {
+        FileReader.prototype.readAsArrayBuffer = reader
+        transfer.clear()
+        delete api.file
+      }
+};
 function Fixture(){const [view,setView]=useState('bots'),[host,setHost]=useState('synthetic');f.change=setView;f.host=setHost;return <div data-fixture-host={host}>{view==='bots'?<BotsWorkspace client={clients[host]}/>:<button onClick={()=>setView('bots')}>Return synthetic Bots</button>}</div>}
 createRoot(document.getElementById('root')).render(<Fixture/>);
 `
@@ -49,7 +199,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
                 /(?:^@\/lib\/(?:store|thread-context)$|^\.\/use-bots$|^\.\/use-bot-read-state$|^\.\/use-bot-works$|^\.\/client$|^\.\/Bot[A-Z]|^@\/components\/chat\/CustomModelDialog$)/
             },
             (a) => {
-              if (["./BotNewChat", "./BotChatRecipientPicker", "./BotEditor", "./BotSkillSelect"].includes(a.path))
+              if (["./BotNewChat", "./BotChatRecipientPicker", "./BotEditor", "./BotSkillSelect", "./BotGroupMentionInput", "./BotMentionLabel"].includes(a.path))
                 return undefined
               return { path: a.path, namespace: "fixture" }
             }
@@ -207,6 +357,12 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
 
     await page.keyboard.press("Control+Shift+N")
     const draft = page.getByRole("textbox", { name: "新聊天草稿", exact: true })
+    const authoredDraft = () => draft.evaluate(element => {
+      if (element instanceof HTMLTextAreaElement) return element.value
+      const copy = element.cloneNode(true) as HTMLElement
+      for (const chip of copy.querySelectorAll("[data-bot-attachment]")) chip.remove()
+      return copy.textContent ?? ""
+    })
     await draft.fill("Synthetic unsent draft retained during navigation")
     await page.getByRole("combobox", { name: "选择聊天收件人", exact: true }).fill("Synthetic")
     await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
@@ -215,14 +371,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       mimeType: "text/plain",
       buffer: Buffer.from("synthetic bytes only")
     })
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     assert.deepEqual(
@@ -235,14 +391,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     // Closing the composer retains the original draft, matching its existing text/file contract.
     await page.getByRole("button", { name: "关闭新聊天", exact: true }).click()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     // Different hosts must never see each other's unsubmitted source File or recipients.
     await page.evaluate(() => (window as any).fixture.host("other"))
     await page.locator('[data-fixture-host="other"]').waitFor()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 0)
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 0)
     await draft.fill("Other host draft")
@@ -250,7 +406,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.locator('[data-fixture-host="synthetic"]').waitFor()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     // New chat state does not write or serialize File references through view persistence.
     assert.deepEqual(
       await page.evaluate(() =>
@@ -269,7 +425,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       }
     })
     await draft.fill("storage failure must not block editing")
-    assert.equal(await draft.inputValue(), "storage failure must not block editing")
+    assert.equal(await authoredDraft(), "storage failure must not block editing")
     await draft.fill("Synthetic unsent draft retained during navigation")
     assert.equal(await page.evaluate(() => (window as any).fixture.storageWrites), 0)
     await page.evaluate(() => (Storage.prototype.setItem = (window as any).fixture.oldSetItem))
@@ -278,7 +434,11 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const recipients = page.getByRole("combobox", { name: "选择聊天收件人", exact: true })
     await recipients.press("Enter")
     await page.getByRole("alert").getByText("synthetic import failure", { exact: true }).waitFor()
-    assert.equal(await draft.inputValue(), "Synthetic unsent draft retained during navigation")
+    assert.equal(await page.getByRole("button", { name: "发送新聊天消息", exact: true }).isDisabled(), true)
+    assert.equal(await recipients.isDisabled(), true)
+    await draft.press("Enter")
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").imports.length), 1)
+    assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     assert.equal(await page.getByLabel("移除附件 synthetic.txt", { exact: true }).count(), 1)
     assert.equal(await page.evaluate(() => (window as any).fixture.groups.length), 1)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
@@ -286,6 +446,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
     await page.evaluate(() => ((window as any).fixture.failImport = false))
+    assert.equal(await recipients.isDisabled(), true)
+    await page.getByRole("button", { name: "重试", exact: true }).click()
     await recipients.press("Enter")
     await page
       .locator(".bot-new-chat")
@@ -329,7 +491,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       }
     )
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 0)
     // A late group-create response cannot move data or send after workspace unmount/host switch.
     await draft.fill("Late creation draft")
@@ -344,19 +506,19 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Other host draft")
+    assert.equal(await authoredDraft(), "Other host draft")
     await draft.fill("Other host edited while old create pending")
     await page.evaluate(() => (window as any).fixture.release())
     await page.waitForFunction(
       () => !(window as any).fixture.store.getState().newChatDrafts.synthetic.busy
     )
-    assert.equal(await draft.inputValue(), "Other host edited while old create pending")
+    assert.equal(await authoredDraft(), "Other host edited while old create pending")
     assert.equal(await page.evaluate(() => (window as any).fixture.sent.length), 0)
     await page.evaluate(() => (window as any).fixture.host("synthetic"))
     await page.locator('[data-fixture-host="synthetic"]').waitFor()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Late creation draft")
+    assert.equal(await authoredDraft(), "Late creation draft")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 1)
     const beforeRetry = await page.evaluate(() => (window as any).fixture.groups.length)
     await page.getByRole("button", { name: "发送新聊天消息", exact: true }).click()
@@ -390,7 +552,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       "Late creation draft"
     )
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除 Synthetic Bot", { exact: true }).count(), 0)
     // A new private Bot's first send keeps the established durable queue ownership contract.
     await draft.fill("Private synthetic first send")
@@ -413,14 +575,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       .getByRole("alert")
       .getByText("synthetic queue write failed", { exact: true })
       .waitFor()
-    assert.equal(await draft.inputValue(), "Private synthetic first send")
+    assert.equal(await authoredDraft(), "Private synthetic first send")
     assert.equal(await page.getByLabel("移除附件 private.txt", { exact: true }).count(), 1)
     const retainedFileImports = await page.evaluate(() => (window as any).fixture.imports.length)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Private synthetic first send")
+    assert.equal(await authoredDraft(), "Private synthetic first send")
     assert.equal(await page.getByLabel("移除 Private synthetic", { exact: true }).count(), 1)
     await page.evaluate(() => ((window as any).fixture.failQueue = false))
     await page.getByRole("button", { name: "发送新聊天消息", exact: true }).click()
@@ -461,7 +623,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       { creates: 1, sends: 1, queued: 0, imports: retainedFileImports, opens: 0 }
     )
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "")
+    assert.equal(await authoredDraft(), "")
     assert.equal(await page.getByLabel("移除附件 private.txt", { exact: true }).count(), 0)
     await page.getByRole("button", { name: "Synthetic workbench menu", exact: true }).click()
     assert.equal(
@@ -499,6 +661,36 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
       await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
       await page.waitForFunction(() => typeof (window as any).fixture.releaseBot === "function")
     }
+    // Before the recipient exists, review transfers the browser File and the question without dispatching.
+    await resetFixture()
+    await stageNewRecipient("Report reviewer", "Review this report", "report.docx")
+    await page.getByRole("button", { name: "查看附件发送范围" }).click()
+    const profile = page.getByRole("dialog")
+    await profile.getByRole("button", { name: "创建", exact: true }).click()
+    await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+    assert.deepEqual(await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      const target = f.threads[f.creates[0].threadId]
+      return [target.draftInput, target.draftAttachments.map((file: { filename: string }) => file.filename),
+        f.privateSent.length, target.queuedMessages.length]
+    }), ["Review this report", ["report.docx"], 0, 0])
+
+    // Enter has the same review action for a group. Its durable draft owns the attachment.
+    await resetFixture()
+    await draft.fill("Check the chart")
+    await recipients.fill("Synthetic")
+    await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "chart.png", mimeType: "image/png", buffer: Buffer.from("synthetic chart")
+    })
+    await draft.press("Enter")
+    await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+    assert.deepEqual(await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      const target = f.groupStore.getState().drafts[JSON.stringify(["synthetic", f.groups[0].id])]
+      return [target.text, target.attachments.map((file: { filename: string }) => file.filename),
+        f.sent.length, target.request]
+    }), ["Check the chart", ["chart.png"], 0, null])
     // Same-host remount: the old completion may cache its profile, but must not send old text,
     // overwrite recipients, or clear newly edited File/text. Explicit retry reuses that profile.
     await resetFixture()
@@ -554,7 +746,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         .newChatDrafts.synthetic.createdRecipients.current.has("new:private pending remount")
     )
     assert.equal(await page.evaluate(() => (window as any).fixture.cacheBeforeRelease), true)
-    assert.equal(await draft.inputValue(), "New source edited after remount")
+    assert.equal(await authoredDraft(), "New source edited after remount")
     assert.equal(await page.getByLabel("移除 Private pending remount", { exact: true }).count(), 1)
     assert.equal(await page.getByLabel("移除附件 new.txt", { exact: true }).count(), 1)
     assert.deepEqual(
@@ -614,7 +806,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         .getState()
         .newChatDrafts.synthetic.createdRecipients.current.has("new:private pending host")
     )
-    assert.equal(await draft.inputValue(), "Other host independent draft")
+    assert.equal(await authoredDraft(), "Other host independent draft")
     assert.equal(await page.getByLabel("移除附件 host-new.txt", { exact: true }).count(), 1)
     assert.deepEqual(
       await page.evaluate(() => {
@@ -671,7 +863,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("dialog").getByRole("button", { name: "取消", exact: true }).click()
     await page.getByRole("button", { name: "关闭新聊天", exact: true }).click()
     await page.keyboard.press("Control+Shift+N")
-    assert.equal(await draft.inputValue(), "Keep a draft only")
+    assert.equal(await authoredDraft(), "Keep a draft only")
     assert.equal(await page.getByLabel("移除附件 cancel.txt", { exact: true }).count(), 1)
     await recipients.press("Enter")
     await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
@@ -1027,8 +1219,13 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         }
       f.groups.push(group)
       f.snapshots.synthetic = { ...snapshot, groups: [group] }
+      f.groupStore.getState().edit(JSON.stringify(["synthetic", group.id]), {
+        text: "@甲 请看", mentions: [{ start: 0, end: 2, botId: group.memberIds[0], label: "甲" }]
+      })
     })
-    await draft.fill("Existing group draft with attachment")
+    await draft.fill("左右")
+    await draft.press("End")
+    await draft.press("ArrowLeft")
     await page.locator('input[type="file"]').setInputFiles({
       name: "existing.txt",
       mimeType: "text/plain",
@@ -1049,7 +1246,9 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
           sent: f.sent.length,
           member: f.imports[0].botId,
           bytes: f.imports[0].files[0].bytes,
-          target: [target.text, target.attachments.length]
+          target: [target.text, target.attachments.length, target.mentions[0]?.botId],
+          parts: JSON.parse(localStorage.getItem('bot-editor-v2:["synthetic","preexisting-group"]')!).parts
+            .map((part: { type: string; text?: string }) => part.type === "text" ? part.text : "[file]")
         }
       }),
       {
@@ -1059,9 +1258,305 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
         sent: 0,
         member: "synthetic-bot-synthetic",
         bytes: Array.from(Buffer.from("existing group bytes")),
-        target: ["Existing group draft with attachment", 1]
+        target: ["@甲 请看\n\n左右", 1, "synthetic-bot-synthetic"],
+        parts: ["@甲 请看\n\n左右", "[file]"]
       }
     )
+    await resetFixture()
+    const openLocalComposer = async () => {
+      await page.evaluate(() => {
+        const f = Reflect.get(window, "fixture")
+        f.rejectFileHandoff()
+        f.host("local")
+      })
+      await page.locator('[data-fixture-host="local"]').waitFor()
+      await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+      await page.keyboard.press("Control+Shift+N")
+    }
+    await openLocalComposer()
+    const sourceStorage = () => page.evaluate(() => [
+      localStorage.getItem("bot-new-chat-files:v1:local"),
+      localStorage.getItem("bot-new-chat-file-text:v1:local"),
+      localStorage.getItem("bot-editor-v2:new:local")
+    ])
+    await draft.fill("左右")
+    assert.deepEqual(await sourceStorage(), [null, null, null])
+    const inside = { name: "inside.txt", mimeType: "text/plain", buffer: Buffer.from("x") }
+    await page.locator('input[type="file"]').setInputFiles(inside)
+    assert.equal((await sourceStorage())[1], "左右")
+    await page.getByLabel("移除附件 inside.txt", { exact: true }).click()
+    assert.equal(await authoredDraft(), "左右")
+    assert.deepEqual(await sourceStorage(), [null, null, null])
+    await draft.click()
+    await draft.press("End")
+    await draft.press("ArrowLeft")
+    await page.locator('input[type="file"]').setInputFiles(inside)
+    await draft.press("End")
+    await draft.press("!")
+    assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
+      (part: { text?: string }) => part.text ?? "[file]"
+    ), ["左", "[file]", "右!"])
+    // Reload before choosing a recipient or starting a handoff. No live File survives.
+    await page.reload()
+    await page.addScriptTag({ content: result.outputFiles[0].text })
+    await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+    await openLocalComposer()
+    await page.getByText("原件需重新选择", { exact: true }).waitFor()
+    assert.equal(await authoredDraft(), "左右!")
+    assert.equal(await draft.textContent(), "左右!")
+    assert.equal(await draft.locator("[data-bot-attachment]").isHidden(), true)
+    assert.equal(await recipients.isDisabled(), true)
+    await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      const group = { id: "local-mentioned", hostId: "local", name: "Local mentioned", memberIds: ["synthetic-bot-local"],
+        version: 1, createdAt: 1, updatedAt: 1 }
+      f.groups.push(group)
+      f.snapshots.local = { ...f.snapshots.local, groups: [group] }
+      f.groupStore.getState().edit(JSON.stringify(["local", group.id]), { text: "@甲 请看",
+        mentions: [{ start: 0, end: 2, botId: group.memberIds[0], label: "甲" }] })
+      Reflect.get(window, "api").file.acceptJobs = async () => {}
+    })
+    const chooser = page.waitForEvent("filechooser")
+    await page.getByRole("button", { name: "重新选择", exact: true }).click()
+    await (await chooser).setFiles(inside)
+    const removeInside = page.getByLabel("移除附件 inside.txt", { exact: true })
+    await removeInside.click()
+    await removeInside.waitFor({ state: "detached" })
+    await draft.press("Control+z")
+    await removeInside.waitFor()
+    assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
+      (part: { text?: string }) => part.text ?? "[file]"
+    ), ["左", "[file]", "右!"])
+    await draft.press("Control+y")
+    await removeInside.waitFor({ state: "detached" })
+    await draft.press("Control+z")
+    await removeInside.waitFor()
+    await recipients.fill("Local mentioned")
+    await page.getByRole("option", { name: "Local mentioned", exact: true }).click()
+    await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+    assert.deepEqual(await page.evaluate(() => {
+      const layout = JSON.parse(localStorage.getItem('bot-editor-v2:["local","local-mentioned"]')!)
+      return [layout.mentions[0].botId, ...layout.parts.map((part: { type: string; text?: string }) =>
+        part.type === "text" ? part.text : "[file]")]
+    }), ["synthetic-bot-local", "@甲 请看\n\n左", "[file]", "右!"])
+    assert.deepEqual(await sourceStorage(), [null, null, null])
+    const reloadHandoff = async () => {
+      await page.reload()
+      await page.addScriptTag({ content: result.outputFiles[0].text })
+      await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+      await page.evaluate(() => {
+        const f = Reflect.get(window, "fixture")
+        f.delayedHandoff()
+        f.host("local")
+      })
+      await page.waitForFunction(() => !!Reflect.get(window, "fixture").batchState().forgot)
+    }
+    for (const target of ["group", "private"]) for (const scenario of ["quota", "cold", "late"]) {
+      const cold = scenario === "cold"
+      const late = scenario === "late"
+      await resetFixture()
+      await openLocalComposer()
+      if (target === "private") {
+        await recipients.fill("Synthetic")
+        await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+      }
+      const receipt = await page.evaluate(
+        ({ target, cold, late }) => {
+          const f = Reflect.get(window, "fixture")
+          if (cold) f.delayedHandoff(false)
+          if (late) {
+            f.delayedHandoff()
+            const file = Reflect.get(window, "api").file
+            const run = file.runJob
+            file.runJob = async (...args: unknown[]) => {
+              file.runJob = run
+              await new Promise(resolve => { f.releaseJob = resolve })
+              return run(...args)
+            }
+          }
+          return f.seedDestination(target, !cold && !late)
+        },
+        { target, cold, late }
+      )
+      await draft.fill("NEW")
+      if (cold || late) await page.locator('input[type="file"]').setInputFiles(inside)
+      const commit = async () => {
+        if (target === "private") return recipients.press("Enter")
+        await recipients.click()
+        await recipients.fill("Existing group")
+        await page.getByRole("option", { name: "Existing group", exact: true }).click()
+      }
+      const parts = () => page.evaluate(() => Reflect.get(window, "fixture").destinationParts())
+      await commit()
+      if (late) {
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseJob)
+        await draft.click()
+        await draft.press("End")
+        await draft.evaluate(element => {
+          const data = new DataTransfer()
+          data.setData("text/plain", "pasted")
+          data.items.add(new File(["second"], "second.txt", { type: "text/plain" }))
+          element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+        })
+        await page.locator(".bot-new-chat").getByText("second.txt", { exact: true }).waitFor()
+        await page.evaluate(() => Reflect.get(window, "fixture").releaseJob())
+        await page.getByRole("alert").getByText(/附件已变化/).waitFor()
+        assert.equal(await authoredDraft(), "NEWpasted")
+        assert.deepEqual(await parts(), ["L", receipt, "R"])
+        assert.equal(await page.evaluate(() => !!Reflect.get(window, "fixture").releaseAck), false)
+        await commit()
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
+        const batch = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.equal(batch.text, "LR\n\nNEWpasted")
+        assert.equal(batch.accepts, 1)
+        assert.equal(batch.target.length, 3)
+        assert.equal(new Set(batch.target).size, 3)
+        await page.evaluate(() => Reflect.get(window, "fixture").releaseAck())
+        await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+        continue
+      }
+      if (cold) {
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
+        const before = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.equal(before.text, "LR\n\nNEW")
+        await reloadHandoff()
+        const after = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.deepEqual(after.target, [receipt])
+        assert.equal(after.text, "LR")
+        assert.equal(after.sourceText, "NEW")
+        assert.deepEqual(after.parts, ["L", receipt, "R"])
+        continue
+      }
+      await page.getByRole("alert").getByText(/草稿暂未保存到本机/).waitFor()
+      assert.deepEqual(await parts(), ["L", receipt, "R"])
+      assert.equal(await authoredDraft(), "NEW")
+      await commit()
+      await page.locator(".bot-new-chat").waitFor({ state: "detached" })
+      assert.deepEqual(await parts(), ["L", receipt, "R\n\nNEW"])
+    }
+    await resetFixture()
+    await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
+    await page.locator('[data-fixture-host="local"]').waitFor()
+    await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+    await page.keyboard.press("Control+Shift+N")
+    await page.evaluate(() => Reflect.get(window, "fixture").rejectFileHandoff())
+    await stageNewRecipient("Atomic handoff", "Keep both sources", "one.txt")
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "two.txt", mimeType: "text/plain", buffer: Buffer.from("second")
+    })
+    await draft.press("Enter")
+    await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
+    await page.getByRole("alert").getByText("synthetic handoff rejected", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      return [f.accepted, f.cancelled.sort(), f.privateSent.length, f.threads[f.creates[0].threadId].queuedMessages.length]
+    }), [[{ names: ["one.txt", "two.txt"], queued: 1 }], ["one.txt", "two.txt"], 0, 0])
+    assert.equal(await page.getByRole("button", { name: "重试", exact: true }).count(), 2)
+    assert.equal(await page.getByRole("button", { name: "发送新聊天消息", exact: true }).isDisabled(), true)
+    for (const target of ["private", "group"]) {
+      await resetFixture()
+      await page.evaluate(() => Reflect.get(window, "fixture").host("local"))
+      await page.locator('[data-fixture-host="local"]').waitFor()
+      await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+      await page.keyboard.press("Control+Shift+N")
+      await page.evaluate(target => Reflect.get(window, "fixture").rejectFileHandoff(target), target)
+      if (target === "private") {
+        await stageNewRecipient("Edited target", "handoff", "report.docx")
+        await draft.press("Enter")
+        await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
+      } else {
+        await draft.fill("handoff")
+        await recipients.fill("Synthetic")
+        await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+        await page.locator('input[type="file"]').setInputFiles({
+          name: "report.docx", mimeType: "application/octet-stream", buffer: Buffer.from("fixture")
+        })
+        await draft.press("Enter")
+      }
+      await page.getByRole("alert").getByText("synthetic handoff rejected", { exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(target => {
+        const f = Reflect.get(window, "fixture")
+        const current = target === "group" ? f.groupStore.getState().drafts[JSON.stringify(["local", f.groups[0].id])] :
+          f.threads[f.creates[0].threadId]
+        return [current.text ?? current.draftInput, (current.attachments ?? current.draftAttachments).map((file: { filePath: string }) => file.filePath)]
+      }, target), [target === "group" ? "later text" : "rewritten text", ["synthetic/later"]])
+    }
+    for (const target of ["private", "group"]) {
+      for (const outcome of ["late", "accepted-reload", "unconfirmed-reload"]) {
+        await resetFixture()
+        await page.evaluate(confirmed => {
+          const f = Reflect.get(window, "fixture")
+          f.delayedHandoff(confirmed)
+          f.host("local")
+        }, outcome !== "unconfirmed-reload")
+        await page.locator('[data-fixture-host="local"]').waitFor()
+        await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+        await page.keyboard.press("Control+Shift+N")
+        const text = "Batch " + target + " " + outcome
+        if (target === "private") await stageNewRecipient("Recipient " + outcome, text, "one.docx")
+        else {
+          await draft.fill(text)
+          await recipients.fill("Synthetic")
+          await page.getByRole("option", { name: "Synthetic Bot", exact: true }).first().click()
+          await page.locator('input[type="file"]').setInputFiles({
+            name: "one.docx", mimeType: "application/octet-stream", buffer: Buffer.from("first")
+          })
+        }
+        await page.locator('input[type="file"]').setInputFiles({
+          name: "two.txt", mimeType: "text/plain", buffer: Buffer.from("second")
+        })
+        await page.getByRole("button", { name: "查看附件发送范围" }).click()
+        if (target === "private")
+          await page.getByRole("dialog").getByRole("button", { name: "创建", exact: true }).click()
+        await page.waitForFunction(() => !!Reflect.get(window, "fixture").releaseAck)
+        const before = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        const ids = before.record.items.map((item: { inputId: string }) => item.inputId)
+        const tickets = before.record.items.map((item: { ticket: unknown }) => item.ticket)
+        assert.equal(ids.length, 2)
+        assert.equal(new Set(ids).size, 2)
+        assert.deepEqual(before.target, ids)
+        assert.equal(before.text, text)
+        assert.deepEqual(before.labels, ["one.docx", "two.txt"])
+        if (outcome === "late") {
+          await page.evaluate(() => Reflect.get(window, "fixture").change("thread"))
+          const otherView = page.getByRole("button", { name: "Return synthetic Bots", exact: true })
+          await otherView.waitFor()
+          await page.evaluate(() => {
+            const f = Reflect.get(window, "fixture")
+            f.store.getState().update("local", { selectedId: "synthetic-bot-local", groupId: null })
+            f.releaseAck()
+          })
+          await page.waitForFunction(() => !Reflect.get(window, "fixture").batchState().pending)
+          assert.equal(await otherView.isVisible(), true)
+        } else {
+          // Same filename, distinct retained input. Only the failed batch may be withdrawn.
+          if (outcome === "unconfirmed-reload") await page.evaluate(() => Reflect.get(window, "fixture").appendTargetNeighbor())
+          await reloadHandoff()
+        }
+        const after = await page.evaluate(() => Reflect.get(window, "fixture").batchState())
+        assert.equal(after.accepts, 1, "the two-file batch must reach host acceptance once")
+        assert.deepEqual(after.target, outcome === "unconfirmed-reload"
+          ? ["input-00000000-0000-4000-8000-000000000099"] : ids)
+        assert.equal(after.text, outcome === "unconfirmed-reload" ? " (later edit)" : text)
+        assert.equal(after.sourceText, outcome === "unconfirmed-reload" ? text : "")
+        assert.deepEqual(after.labels, outcome === "unconfirmed-reload" ? ["one.docx", "two.txt"] : [])
+        assert.equal(after.pending, false)
+        assert.deepEqual(after.forgot, { scope: before.record.scope, tickets })
+        if (outcome !== "late") assert.deepEqual(after.query, {
+          scope: before.record.scope, tickets, ids: outcome === "accepted-reload" ? tickets.map((t: {attachmentId: string}) => t.attachmentId) : []
+        })
+        if (outcome === "late") {
+          assert.equal(after.opens, before.opens, "no recipient may be reopened after leaving")
+          assert.equal(after.view.selectedId, "synthetic-bot-local")
+          assert.equal(after.view.groupId, null)
+        }
+      }
+    }
+    console.log("PASS private and group batch handoff after navigation, reload with receipt, and reload without receipt")
+
+    // Abort a native Chromium FileReader while it is actively reading for a local new-chat job.
+    assert.deepEqual(await page.evaluate(() => Reflect.get(window, "fixture").nativeAbortProbe()),
+      { nativeAbort: true, publishes: 0, phase: "cancelled", blocked: true })
     assert.deepEqual(errors, [])
     console.log(
       "PASS actual new-chat draft/File/host handoff; editor pending-key ownership, editable retry, failure release, different-key and ordinary-profile controls, late-cache identity isolation; immutable all-new/mixed/existing group File transfer and persistent retry"

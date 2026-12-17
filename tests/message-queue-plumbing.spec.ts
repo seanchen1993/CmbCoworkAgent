@@ -1964,7 +1964,9 @@ function testCancelSuppressesAutoDrain(): void {
 function testGuideFallbackResumesStopPausedQueue(): void {
   const guideStart = chat.indexOf("const handleGuideQueuedMessage = useCallback(")
   assert(guideStart >= 0, "handleGuideQueuedMessage not found")
-  const guideBody = chat.slice(guideStart, guideStart + 4000)
+  const guideEnd = chat.indexOf("const submitQueuedMessage = useCallback(", guideStart)
+  assert(guideEnd > guideStart, "handleGuideQueuedMessage end not found")
+  const guideBody = chat.slice(guideStart, guideEnd)
   assertOccurrences(
     guideBody,
     "setQueueAutoDrainSuppressed(false)",
@@ -2068,7 +2070,9 @@ function testRetryReusesStableMessageId(): void {
 function testAtFileWarningsDoNotBlockQueuePump(): void {
   const warningStart = chat.indexOf("if (mentionCountLimitHit) {")
   assert(warningStart >= 0, "@file warning branch not found")
-  const warningBody = chat.slice(warningStart, warningStart + 900)
+  const warningEnd = chat.indexOf("const attachmentPayload =", warningStart)
+  assert(warningEnd > warningStart, "@file warning boundary not found")
+  const warningBody = chat.slice(warningStart, warningEnd)
   assertOccurrences(
     warningBody,
     "toast.warning(",
@@ -2815,7 +2819,9 @@ function testEditLengthErrorDoesNotPolluteThreadError(): void {
   // from the edit that produced it.
   const saveStart = chat.indexOf("const saveEditingQueuedMessage = useCallback")
   assert(saveStart >= 0, "saveEditingQueuedMessage not found")
-  const saveBody = chat.slice(saveStart, saveStart + 2000)
+  const saveEnd = chat.indexOf("\n  }, [", saveStart)
+  assert(saveEnd > saveStart, "saveEditingQueuedMessage callback end not found")
+  const saveBody = chat.slice(saveStart, saveEnd)
   assertIncludes(
     saveBody,
     "if (nextBody.length > MAX_INPUT_CHARS) {\n      toast.error(",

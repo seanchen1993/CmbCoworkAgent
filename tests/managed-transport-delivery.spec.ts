@@ -347,6 +347,7 @@ function testAManagedTurnCanShowItsUserMessageImmediately(): void {
       "t1",
       {
         type: "turn-messages",
+        userPreview: true,
         messages: [{ id: "im:42:user", role: "user", content: "  重建索引要改应用代码吗  " }]
       }
     ]

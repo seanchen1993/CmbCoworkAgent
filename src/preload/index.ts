@@ -1,3 +1,4 @@
+import { createFileJobsBridge } from "./file-jobs"
 import type { SidebarGuard, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
@@ -657,6 +658,8 @@ async function invokeProjectAgent<T>(
 }
 
 const api = {
+  disabledAttachmentV2Writes: process.env.CMB_ATTACHMENT_V2_DISABLED ?? "",
+  disabledAttachmentD41: process.env.CMB_ATTACHMENT_D41_DISABLED === "1",
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>
@@ -711,6 +714,9 @@ const api = {
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
+      legacyFrozenImageReplay?: true,
       referencedDesignSnapshotIds?: string[]
     ): (() => void) => {
       const ambientChannel = command
@@ -746,6 +752,9 @@ const api = {
           coordinatorInternalNotification,
           userMessageId,
           chatImages,
+          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : attachmentInputs?.partsV2
+            ? { attachmentPresentationV2: attachmentInputs } : {}),
+          ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {}),
           ...(referencedDesignSnapshotIds?.length ? { referencedDesignSnapshotIds } : {})
         })
       }
@@ -1512,6 +1521,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1531,6 +1542,8 @@ const api = {
           name: string
           baseUrl: string
           model: string
+          inputModalities?: ("text" | "image")[]
+          inputModalitiesDeclared?: boolean
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
@@ -1552,6 +1565,8 @@ const api = {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1569,6 +1584,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1591,6 +1608,8 @@ const api = {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1640,6 +1659,8 @@ const api = {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1655,6 +1676,7 @@ const api = {
       return ipcRenderer.invoke("models:setCustomConfig", config) as Promise<void>
     },
     upsertCustomConfig: (config: {
+      inputModalitiesDeclared?: boolean
       inputModalities?: ("text" | "image")[]
       id?: string
       name: string
@@ -2362,14 +2384,25 @@ const api = {
     }
   },
   file: {
+    ...createFileJobsBridge(),
     readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
+    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) =>
+      ipcRenderer.invoke("workspace:previewMessageDocument", request, query),
+    previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
+      ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
+    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) =>
+      ipcRenderer.invoke("workspace:preflightAttachmentDelivery", request),
+    previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) =>
+      ipcRenderer.invoke("workspace:previewDraftFigures", request, query),
     readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>
       ipcRenderer.invoke("workspace:readMessageChatImages", request),
     updateImageOwners: (request: ChatImageOwnerRequest): Promise<void> =>
       ipcRenderer.invoke("workspace:updateChatImageOwners", request),
     chatImageSubmissionStatus: (request: ChatImageStatusRequest): Promise<ChatImageSubmissionStatus> =>
       ipcRenderer.invoke("workspace:chatImageSubmissionStatus", request),
+    inspectMentionAttachment: (request: WorkspaceChatImageRequest, modelId?: string) =>
+      ipcRenderer.invoke("workspace:inspectMentionAttachment", request, modelId),
     attachWorkspaceImage: (request: WorkspaceChatImageRequest): Promise<ParsedAttachment> =>
       ipcRenderer.invoke("workspace:attachChatImage", request),
     parseSelected: (
@@ -2404,8 +2437,8 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseBytes", request)
     },
-    select: (kind?: AttachmentPickerKind): Promise<AttachmentFileSelectionResult> => {
-      return ipcRenderer.invoke("file:select", kind)
+    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope): Promise<AttachmentFileSelectionResult> => {
+      return scope && typeof scope === "object" ? ipcRenderer.invoke("file-jobs:select", scope) : ipcRenderer.invoke("file:select", scope)
     },
     selectDirectory: (options?: {
       title?: string

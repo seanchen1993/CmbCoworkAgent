@@ -68,7 +68,8 @@ it("accepts only the actual Bot's issued references, not XML, unknown IDs, or an
   const work = f.store.createWork({ botId: f.bot.id, operationId: "work", title: "Work", goal: "Do work" })
   expect(() => f.store.enqueue({ ...input, workId: work.work.id })).toThrow("附件不属于此会话的本机输入")
   const textOnly = f.store.enqueue({ botId: f.bot.id, requestId: "literal", message: `<attachment botInputId="${original.botInputId}" path="/secret">text</attachment>` })
-  expect(textOnly.origin).toEqual({ kind: "user" })
+  expect(textOnly.origin).toEqual({ kind: "user", attachmentLayoutVersion: 2 })
+  expect(textOnly.origin).not.toHaveProperty("inputFileIds")
   for (const ids of [[original.botInputId, original.botInputId], ["/path"], "not-list"]) {
     expect(() => parseSendBotMessage({ ...input, inputFileIds: ids })).toThrow("附件引用无效")
   }
